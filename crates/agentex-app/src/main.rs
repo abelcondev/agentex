@@ -26,6 +26,27 @@ use tokio::sync::oneshot;
 
 use settings::{SettingsEvent, SettingsPanel};
 
+actions!(agentex, [Stop, CycleMode, NewSession, OpenFolder, Allow, AllowAlways, Deny]);
+
+/// The window's key context, the chat composer's and the permission card's.
+const APP_CONTEXT: &str = "Agentex";
+const COMPOSER_CONTEXT: &str = "Composer";
+const PERMISSION_CONTEXT: &str = "Permission";
+
+fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("escape", Stop, Some(APP_CONTEXT)),
+        KeyBinding::new("shift-tab", CycleMode, Some(APP_CONTEXT)),
+        // The composer's textarea outdents on shift-tab; this, bound later, wins.
+        KeyBinding::new("shift-tab", CycleMode, Some("Composer > Input")),
+        KeyBinding::new("cmd-n", NewSession, Some(APP_CONTEXT)),
+        KeyBinding::new("cmd-o", OpenFolder, Some(APP_CONTEXT)),
+        KeyBinding::new("enter", Allow, Some(PERMISSION_CONTEXT)),
+        KeyBinding::new("a", AllowAlways, Some(PERMISSION_CONTEXT)),
+        KeyBinding::new("escape", Deny, Some(PERMISSION_CONTEXT)),
+    ]);
+}
+
 enum Item {
     User(SharedString),
     Assistant(Entity<TextViewState>),
@@ -118,6 +139,10 @@ struct AgentexApp {
     usage: Usage,
     running: bool,
     pending: Option<PendingPermission>,
+    /// Holds focus while a permission card waits, so its keys answer it.
+    permission_focus: FocusHandle,
+    /// Set when a permission card arrives; render moves focus to it.
+    focus_permission: bool,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
     _events: Task<()>,
@@ -168,6 +193,8 @@ impl AgentexApp {
             usage: Usage::default(),
             running: false,
             pending: None,
+            permission_focus: cx.focus_handle(),
+            focus_permission: false,
             input,
             scroll: ScrollHandle::new(),
             _events: events,
@@ -319,6 +346,7 @@ impl AgentexApp {
             AgentEvent::PermissionRequest { tool, summary, diff, reply } => {
                 let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
                 self.pending = Some(PendingPermission { tool, summary, diff, reply });
+                self.focus_permission = true;
             }
             AgentEvent::Todos(t) => self.todos = t,
             AgentEvent::Usage(u) => self.usage = u,
@@ -346,11 +374,21 @@ impl AgentexApp {
         cx.notify();
     }
 
-    fn respond(&mut self, decision: Decision, cx: &mut Context<Self>) {
+    fn respond(&mut self, decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.pending.take() {
             let _ = p.reply.send(decision);
         }
+        if self.permission_focus.is_focused(window) {
+            self.input.update(cx, |s, cx| s.focus(window, cx));
+        }
         cx.notify();
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            self.session.cancel();
+            cx.notify();
+        }
     }
 
     fn cycle_mode(&mut self, cx: &mut Context<Self>) {
@@ -419,7 +457,7 @@ impl AgentexApp {
                     .ghost()
                     .small()
                     .label(folder)
-                    .tooltip(self.cwd.display().to_string())
+                    .tooltip(format!("{} — Open folder (⌘O)", self.cwd.display()))
                     .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
             )
             .child(div().flex_1())
@@ -440,6 +478,7 @@ impl AgentexApp {
                     .outline()
                     .small()
                     .label(self.mode.label())
+                    .tooltip("Permission mode (Shift+Tab)")
                     .on_click(cx.listener(|this, _, _, cx| this.cycle_mode(cx))),
             )
             .child(
@@ -454,6 +493,7 @@ impl AgentexApp {
                     .ghost()
                     .small()
                     .label("New")
+                    .tooltip("New session (⌘N)")
                     .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
             )
     }
@@ -600,6 +640,8 @@ impl AgentexApp {
         let p = self.pending.as_ref()?;
         Some(
             v_flex()
+                .key_context(PERMISSION_CONTEXT)
+                .track_focus(&self.permission_focus)
                 .w_full()
                 .gap_2()
                 .p_3()
@@ -625,21 +667,24 @@ impl AgentexApp {
                                 .primary()
                                 .small()
                                 .label("Allow")
-                                .on_click(cx.listener(|this, _, _, cx| this.respond(Decision::Allow, cx))),
+                                .tooltip("Enter")
+                                .on_click(cx.listener(|this, _, window, cx| this.respond(Decision::Allow, window, cx))),
                         )
                         .child(
                             Button::new("always")
                                 .outline()
                                 .small()
                                 .label(format!("Always allow {}", p.tool))
-                                .on_click(cx.listener(|this, _, _, cx| this.respond(Decision::AllowAlways, cx))),
+                                .tooltip("A")
+                                .on_click(cx.listener(|this, _, window, cx| this.respond(Decision::AllowAlways, window, cx))),
                         )
                         .child(
                             Button::new("deny")
                                 .ghost()
                                 .small()
                                 .label("Deny")
-                                .on_click(cx.listener(|this, _, _, cx| this.respond(Decision::Deny, cx))),
+                                .tooltip("Esc")
+                                .on_click(cx.listener(|this, _, window, cx| this.respond(Decision::Deny, window, cx))),
                         ),
                 ),
         )
@@ -665,7 +710,10 @@ impl AgentexApp {
 }
 
 impl Render for AgentexApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.focus_permission) && self.pending.is_some() {
+            window.focus(&self.permission_focus, cx);
+        }
         let history = match &self.settings {
             Some(panel) => Some(panel.clone().into_any_element()),
             None => self.past.as_ref().map(|p| self.render_history(p, cx)),
@@ -687,6 +735,16 @@ impl Render for AgentexApp {
         );
 
         v_flex()
+            .key_context(APP_CONTEXT)
+            .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
+            .on_action(cx.listener(|this, _: &CycleMode, _, cx| this.cycle_mode(cx)))
+            .on_action(cx.listener(|this, _: &NewSession, _, cx| this.reset(cx)))
+            .on_action(cx.listener(|this, _: &OpenFolder, _, cx| this.open_folder(cx)))
+            .on_action(cx.listener(|this, _: &Allow, window, cx| this.respond(Decision::Allow, window, cx)))
+            .on_action(cx.listener(|this, _: &AllowAlways, window, cx| {
+                this.respond(Decision::AllowAlways, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Deny, window, cx| this.respond(Decision::Deny, window, cx)))
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -729,7 +787,7 @@ impl Render for AgentexApp {
                     .gap_2()
                     .children(self.render_todos(cx))
                     .children(self.render_permission(cx))
-                    .child(Textarea::new(&self.input))
+                    .child(div().key_context(COMPOSER_CONTEXT).child(Textarea::new(&self.input)))
                     .child(
                         h_flex()
                             .gap_2()
@@ -743,10 +801,8 @@ impl Render for AgentexApp {
                                     .danger()
                                     .small()
                                     .label("Stop")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.session.cancel();
-                                        cx.notify();
-                                    }))
+                                    .tooltip("Esc")
+                                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                             } else {
                                 Button::new("send")
                                     .primary()
@@ -831,6 +887,7 @@ fn main() {
 
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
+        bind_keys(cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(980.), px(760.)), cx)),
             ..Default::default()

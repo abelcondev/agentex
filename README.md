@@ -59,6 +59,19 @@ other entries are kept), makes it the default and switches the session to it.
 A key typed there goes to the macOS Keychain (service `agentex`, account = the
 provider name), never to the config file.
 
+### Keyboard shortcuts (app)
+
+| Keys | Action |
+|---|---|
+| Esc | Stop the running turn |
+| Shift+Tab | Cycle the permission mode |
+| ⌘N | New session |
+| ⌘O | Open a folder |
+| Enter / A / Esc | On a permission card: allow / always allow / deny |
+
+A permission card takes focus when it appears, so its keys answer it; focus
+goes back to the message box afterwards.
+
 ## Configuration
 
 `~/.config/agentex/config.toml` (optional). Built-in presets:
