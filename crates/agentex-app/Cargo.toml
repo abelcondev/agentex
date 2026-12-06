@@ -1,0 +1,15 @@
+[package]
+name = "agentex-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agentex-app"
+path = "src/main.rs"
+
+[dependencies]
+agentex-core.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+gpui-kit = "0.12"

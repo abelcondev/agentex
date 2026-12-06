@@ -1,0 +1,487 @@
+//! The built-in tool set: bash, read, write, edit, glob, grep, todo_write.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
+
+use crate::provider::{ToolSpec, truncate};
+
+const MAX_OUTPUT_CHARS: usize = 30_000;
+const DEFAULT_READ_LINES: usize = 2000;
+const MAX_LINE_CHARS: usize = 2000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    ReadOnly,
+    Edit,
+    Exec,
+}
+
+pub fn kind(name: &str) -> ToolKind {
+    match name {
+        "write" | "edit" => ToolKind::Edit,
+        "bash" => ToolKind::Exec,
+        _ => ToolKind::ReadOnly,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Todo {
+    pub content: String,
+    /// pending | in_progress | completed
+    pub status: String,
+}
+
+#[derive(Default)]
+pub struct ToolState {
+    /// Files read this session; write/edit of an existing file requires a read first.
+    read_files: HashSet<PathBuf>,
+    pub todos: Vec<Todo>,
+}
+
+pub struct ToolOutput {
+    pub content: String,
+    pub is_error: bool,
+}
+
+pub fn specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "bash",
+            description: "Run a shell command with bash in the working directory. Use for builds, tests, git and other CLI tools. Output (stdout+stderr) is truncated to 30000 chars. Prefer the read/glob/grep tools over cat/find/grep.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "The command to run." },
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 120, max 600)." }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "read",
+            description: "Read a text file. Returns lines prefixed with line numbers (cat -n style). Reads up to 2000 lines by default; use offset/limit for large files.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File path, absolute or relative to the working directory." },
+                    "offset": { "type": "integer", "description": "1-based line to start at." },
+                    "limit": { "type": "integer", "description": "Maximum number of lines." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "write",
+            description: "Create or overwrite a file with the given content. Overwriting an existing file requires reading it first. Prefer edit for changes to existing files.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path", "content"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "edit",
+            description: "Replace an exact string in a file. old_string must match exactly (including whitespace) and be unique unless replace_all is true. The file must have been read first.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "old_string": { "type": "string" },
+                    "new_string": { "type": "string" },
+                    "replace_all": { "type": "boolean" }
+                },
+                "required": ["path", "old_string", "new_string"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "glob",
+            description: "Find files by glob pattern (e.g. \"src/**/*.rs\"), respecting .gitignore. Results are sorted by modification time, newest first.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string", "description": "Directory to search (default: working directory)." }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "grep",
+            description: "Search file contents with a regular expression, respecting .gitignore. output_mode \"files\" (default) lists matching files; \"content\" shows matching lines as path:line:text.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Rust regex syntax." },
+                    "path": { "type": "string", "description": "File or directory to search (default: working directory)." },
+                    "glob": { "type": "string", "description": "Only search files matching this glob, e.g. \"*.ts\"." },
+                    "case_insensitive": { "type": "boolean" },
+                    "output_mode": { "type": "string", "enum": ["files", "content"] }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "todo_write",
+            description: "Replace the task list for the current work. Use it for multi-step tasks: keep exactly one item in_progress and mark items completed as soon as they are done.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "todos": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": { "type": "string" },
+                                "status": { "type": "string", "enum": ["pending", "in_progress", "completed"] }
+                            },
+                            "required": ["content", "status"],
+                            "additionalProperties": false
+                        }
+                    }
+                },
+                "required": ["todos"],
+                "additionalProperties": false
+            }),
+        },
+    ]
+}
+
+/// One-line description of a call, for transcripts and permission prompts.
+pub fn summarize(name: &str, input: &Value) -> String {
+    let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
+    match name {
+        "bash" => s("command"),
+        "read" | "write" | "edit" => s("path"),
+        "glob" => s("pattern"),
+        "grep" => match input["path"].as_str() {
+            Some(p) => format!("{} in {p}", s("pattern")),
+            None => s("pattern"),
+        },
+        "todo_write" => format!("{} items", input["todos"].as_array().map_or(0, |a| a.len())),
+        _ => input.to_string(),
+    }
+}
+
+fn str_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
+    input[key]
+        .as_str()
+        .ok_or_else(|| anyhow!("missing or invalid string argument '{key}'"))
+}
+
+fn resolve(cwd: &Path, p: &str) -> PathBuf {
+    let path = Path::new(p);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+fn cap(mut s: String) -> String {
+    if s.chars().count() > MAX_OUTPUT_CHARS {
+        s = format!("{}\n… [output truncated]", truncate(&s, MAX_OUTPUT_CHARS));
+    }
+    s
+}
+
+pub async fn execute(
+    name: &str,
+    input: &Value,
+    cwd: &Path,
+    state: &mut ToolState,
+    cancel: &CancellationToken,
+) -> ToolOutput {
+    let result = if input.get("__invalid_json").is_some() {
+        Err(anyhow!(
+            "tool input was not valid JSON (possibly truncated); retry the call"
+        ))
+    } else {
+        match name {
+            "bash" => bash(input, cwd, cancel).await,
+            "read" => read(input, cwd, state),
+            "write" => write(input, cwd, state),
+            "edit" => edit(input, cwd, state),
+            "glob" => glob(input, cwd),
+            "grep" => grep(input, cwd),
+            "todo_write" => todo_write(input, state),
+            _ => Err(anyhow!("unknown tool '{name}'")),
+        }
+    };
+    match result {
+        Ok(content) => ToolOutput {
+            content: cap(content),
+            is_error: false,
+        },
+        Err(e) => ToolOutput {
+            content: format!("Error: {e:#}"),
+            is_error: true,
+        },
+    }
+}
+
+async fn bash(input: &Value, cwd: &Path, cancel: &CancellationToken) -> Result<String> {
+    let command = str_arg(input, "command")?;
+    let timeout = input["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 600);
+    let mut child = tokio::process::Command::new("bash")
+        .arg("-c")
+        // Merge stderr into stdout so output keeps its order.
+        .arg(format!("exec 2>&1\n{command}"))
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .context("failed to spawn bash")?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut buf = Vec::new();
+    let status = tokio::select! {
+        _ = cancel.cancelled() => {
+            let _ = child.kill().await;
+            bail!("cancelled by user");
+        }
+        _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
+            let _ = child.kill().await;
+            let _ = stdout.read_to_end(&mut buf).await;
+            return Ok(format!("{}\n[timed out after {timeout}s]", String::from_utf8_lossy(&buf)));
+        }
+        r = async {
+            stdout.read_to_end(&mut buf).await?;
+            child.wait().await
+        } => r?,
+    };
+    let mut out = String::from_utf8_lossy(&buf).into_owned();
+    if out.trim().is_empty() {
+        out = "(no output)".into();
+    }
+    if !status.success() {
+        out.push_str(&format!(
+            "\n[exit code {}]",
+            status.code().map_or("signal".into(), |c| c.to_string())
+        ));
+    }
+    Ok(out)
+}
+
+fn read(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
+    let path = resolve(cwd, str_arg(input, "path")?);
+    let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    if bytes.iter().take(8000).any(|&b| b == 0) {
+        bail!("{} looks like a binary file", path.display());
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
+    let limit = input["limit"].as_u64().map_or(DEFAULT_READ_LINES, |l| l as usize);
+    let total = text.lines().count();
+    let mut out = String::new();
+    for (i, line) in text.lines().enumerate().skip(offset - 1).take(limit) {
+        out.push_str(&format!("{:>6}\t{}\n", i + 1, truncate(line, MAX_LINE_CHARS)));
+    }
+    if total == 0 {
+        out = "(empty file)".into();
+    } else if offset - 1 + limit < total {
+        out.push_str(&format!("… [{total} lines total; use offset to read more]"));
+    }
+    state.read_files.insert(path);
+    Ok(out)
+}
+
+fn write(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
+    let path = resolve(cwd, str_arg(input, "path")?);
+    let content = str_arg(input, "content")?;
+    if path.exists() && !state.read_files.contains(&path) {
+        bail!("{} exists; read it before overwriting", path.display());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, content)?;
+    state.read_files.insert(path.clone());
+    Ok(format!("Wrote {} lines to {}", content.lines().count(), path.display()))
+}
+
+fn edit(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
+    let path = resolve(cwd, str_arg(input, "path")?);
+    let old = str_arg(input, "old_string")?;
+    let new = str_arg(input, "new_string")?;
+    let all = input["replace_all"].as_bool().unwrap_or(false);
+    if !state.read_files.contains(&path) {
+        bail!("read {} before editing it", path.display());
+    }
+    if old == new {
+        bail!("old_string and new_string are identical");
+    }
+    let text = std::fs::read_to_string(&path)?;
+    let count = text.matches(old).count();
+    let updated = match (count, all) {
+        (0, _) => bail!("old_string not found in {}", path.display()),
+        (1, _) | (_, true) => text.replace(old, new),
+        (n, false) => bail!(
+            "old_string appears {n} times; add surrounding context to make it unique or set replace_all"
+        ),
+    };
+    std::fs::write(&path, updated)?;
+    Ok(format!("Edited {} ({count} replacement{})", path.display(), if count == 1 { "" } else { "s" }))
+}
+
+fn walker(root: &Path) -> ignore::Walk {
+    ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .filter_entry(|e| e.file_name() != ".git")
+        .build()
+}
+
+fn glob(input: &Value, cwd: &Path) -> Result<String> {
+    let pattern = str_arg(input, "pattern")?;
+    let root = input["path"].as_str().map_or(cwd.to_path_buf(), |p| resolve(cwd, p));
+    let matcher = globset::Glob::new(pattern)?.compile_matcher();
+    let mut hits: Vec<(SystemTime, PathBuf)> = walker(&root)
+        .flatten()
+        .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        .filter(|e| {
+            let rel = e.path().strip_prefix(&root).unwrap_or(e.path());
+            matcher.is_match(rel)
+        })
+        .map(|e| {
+            let mtime = e.metadata().ok().and_then(|m| m.modified().ok());
+            (mtime.unwrap_or(SystemTime::UNIX_EPOCH), e.into_path())
+        })
+        .collect();
+    if hits.is_empty() {
+        return Ok("No files found".into());
+    }
+    hits.sort_by(|a, b| b.0.cmp(&a.0));
+    let total = hits.len();
+    let mut out: Vec<String> = hits.into_iter().take(200).map(|(_, p)| p.display().to_string()).collect();
+    if total > 200 {
+        out.push(format!("… [{total} files total, showing 200]"));
+    }
+    Ok(out.join("\n"))
+}
+
+fn grep(input: &Value, cwd: &Path) -> Result<String> {
+    let pattern = str_arg(input, "pattern")?;
+    let root = input["path"].as_str().map_or(cwd.to_path_buf(), |p| resolve(cwd, p));
+    let re = regex::RegexBuilder::new(pattern)
+        .case_insensitive(input["case_insensitive"].as_bool().unwrap_or(false))
+        .build()?;
+    let filter = match input["glob"].as_str() {
+        Some(g) => Some(globset::Glob::new(g)?.compile_matcher()),
+        None => None,
+    };
+    let content_mode = input["output_mode"].as_str() == Some("content");
+    let mut out = Vec::new();
+    let mut files = 0;
+    for entry in walker(&root).flatten() {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        if let Some(m) = &filter
+            && !m.is_match(path.file_name().unwrap_or_default()) && !m.is_match(path) {
+                continue;
+            }
+        let Ok(bytes) = std::fs::read(path) else { continue };
+        if bytes.iter().take(8000).any(|&b| b == 0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let mut matched = false;
+        for (i, line) in text.lines().enumerate() {
+            if re.is_match(line) {
+                matched = true;
+                if !content_mode {
+                    break;
+                }
+                out.push(format!("{}:{}:{}", path.display(), i + 1, truncate(line, 300)));
+            }
+        }
+        if matched {
+            files += 1;
+            if !content_mode {
+                out.push(path.display().to_string());
+            }
+        }
+        if out.len() >= 500 {
+            out.push("… [results truncated at 500]".into());
+            break;
+        }
+    }
+    if files == 0 {
+        return Ok("No matches found".into());
+    }
+    Ok(out.join("\n"))
+}
+
+fn todo_write(input: &Value, state: &mut ToolState) -> Result<String> {
+    let todos: Vec<Todo> = serde_json::from_value(input["todos"].clone())
+        .context("todos must be an array of {content, status}")?;
+    state.todos = todos;
+    let list: Vec<String> = state
+        .todos
+        .iter()
+        .map(|t| {
+            let mark = match t.status.as_str() {
+                "completed" => "[x]",
+                "in_progress" => "[~]",
+                _ => "[ ]",
+            };
+            format!("{mark} {}", t.content)
+        })
+        .collect();
+    Ok(format!("Todo list updated:\n{}", list.join("\n")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn run(name: &str, input: Value, cwd: &Path, state: &mut ToolState) -> ToolOutput {
+        execute(name, &input, cwd, state, &CancellationToken::new()).await
+    }
+
+    #[tokio::test]
+    async fn edit_requires_read_and_unique_match() {
+        let dir = std::env::temp_dir().join(format!("agentex-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "foo\nbar\nfoo\n").unwrap();
+        let mut st = ToolState::default();
+
+        let o = run("edit", json!({"path":"a.txt","old_string":"bar","new_string":"baz"}), &dir, &mut st).await;
+        assert!(o.is_error && o.content.contains("read"));
+        let o = run("write", json!({"path":"a.txt","content":"x"}), &dir, &mut st).await;
+        assert!(o.is_error);
+
+        run("read", json!({"path":"a.txt"}), &dir, &mut st).await;
+        let o = run("edit", json!({"path":"a.txt","old_string":"foo","new_string":"x"}), &dir, &mut st).await;
+        assert!(o.is_error && o.content.contains("2 times"));
+        let o = run("edit", json!({"path":"a.txt","old_string":"bar","new_string":"baz"}), &dir, &mut st).await;
+        assert!(!o.is_error, "{}", o.content);
+        let o = run("edit", json!({"path":"a.txt","old_string":"foo","new_string":"q","replace_all":true}), &dir, &mut st).await;
+        assert!(!o.is_error);
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "q\nbaz\nq\n");
+
+        let o = run("grep", json!({"pattern":"ba.","output_mode":"content"}), &dir, &mut st).await;
+        assert!(o.content.contains("a.txt:2:baz"), "{}", o.content);
+        let o = run("bash", json!({"command":"echo out; echo err >&2; exit 3"}), &dir, &mut st).await;
+        assert!(o.content.contains("out") && o.content.contains("err") && o.content.contains("exit code 3"));
+        let o = run("read", json!({"__invalid_json":"{"}), &dir, &mut st).await;
+        assert!(o.is_error);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

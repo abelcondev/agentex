@@ -1,0 +1,87 @@
+# agentex
+
+A minimalist coding agent written in Rust, inspired by ZCode: just the coding
+agent, without the browser, emulator, document or presentation plugins.
+
+## Structure
+
+| Crate | What it does |
+|---|---|
+| `crates/agentex-core` | Agent loop, providers (Anthropic Messages and OpenAI-compatible Chat Completions, both streaming), tools and permissions. No UI. |
+| `crates/agentex-cli` | `agentex` binary: terminal REPL for using and testing the core. |
+| `crates/agentex-app` | `agentex-app` binary: desktop interface built with GPUI ([gpui-kit](https://github.com/longbridge/gpui-kit)). |
+
+### Tools
+
+`bash`, `read`, `write`, `edit`, `glob`, `grep`, `todo_write`. `glob` and
+`grep` respect `.gitignore`. `edit` and `write` require the file to have been
+read first.
+
+### Permission modes
+
+| Mode | Edits | Bash |
+|---|---|---|
+| Ask (default) | asks | asks |
+| Accept edits | automatic | asks |
+| Plan | refused (read-only) | refused |
+| Bypass | automatic | automatic |
+
+"Always allow" approves that tool for the rest of the session.
+
+## Usage
+
+```sh
+export DEEPSEEK_API_KEY=...       # DeepSeek, or
+export ZAI_API_KEY=...            # Z.ai (GLM), or
+export ANTHROPIC_API_KEY=...      # Anthropic (Claude)
+
+cargo run -p agentex-cli -- --mode edits          # REPL in the current directory
+cargo run -p agentex-cli -- --provider deepseek --model deepseek-flash
+cargo run -p agentex-cli -- -p "explain src/main.rs"
+cargo run -p agentex-app -- /path/to/project      # desktop app
+```
+
+The provider is chosen in this order: `--provider` / `AGENTEX_PROVIDER`,
+`default` in the config file, then the first preset whose key is in the
+environment (anthropic, deepseek, zai). `--model` / `AGENTEX_MODEL` overrides
+the model.
+
+Any provider with an OpenAI-compatible (`api = "openai"`) or
+Anthropic-compatible (`api = "anthropic"`) API works: add it to the config file
+as shown below.
+
+## Configuration
+
+`~/.config/agentex/config.toml` (optional). Built-in presets:
+
+| Preset | API | Default model |
+|---|---|---|
+| `anthropic` | Anthropic | `claude-opus-5-5` |
+| `deepseek` | OpenAI-compatible | `deepseek-v4-pro` (also `deepseek-flash`) |
+| `deepseek-anthropic` | Anthropic-compatible | `deepseek-v4-pro` |
+| `zai` | Anthropic-compatible | `GLM-5.4` |
+| `zai-openai` | OpenAI-compatible | `GLM-5.4` |
+
+Any entry can be overridden or new ones added:
+
+```toml
+default = "zai"
+
+[providers.zai]
+api = "anthropic"
+base_url = "https://api.z.ai/api/anthropic"
+model = "GLM-5.4"
+api_key_env = ["ZAI_API_KEY"]
+
+[providers.local]
+api = "openai"                       # any OpenAI-compatible server
+base_url = "http://localhost:11434/v1"
+model = "qwen3-coder"
+api_key_env = ["LOCAL_KEY"]
+```
+
+Fields that only apply to the native Anthropic API: `thinking` (adaptive,
+summarized), `effort`, `prompt_cache`, `eager_tools`, `fallbacks`. The
+`anthropic` preset enables them all with `claude-opus-5-5` and effort `high`.
+
+`AGENTS.md` (or `CLAUDE.md`) in the project root is added to the system prompt.

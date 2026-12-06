@@ -1,0 +1,316 @@
+//! The agent loop: send history, stream the reply, run requested tools behind a
+//! permission check, repeat until the model stops asking for tools.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::ProviderConfig;
+use crate::message::{Block, Message, Role, StopReason, Usage};
+use crate::provider::{self, Request, StreamEvent, ToolSpec};
+use crate::tools::{self, Todo, ToolKind, ToolState};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Ask before edits and shell commands.
+    Default,
+    /// Apply edits without asking; ask before shell commands.
+    AcceptEdits,
+    /// Read-only: edits and shell commands are refused.
+    Plan,
+    /// Never ask.
+    Bypass,
+}
+
+impl Mode {
+    pub const ALL: [Mode; 4] = [Mode::Default, Mode::AcceptEdits, Mode::Plan, Mode::Bypass];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Default => "Ask",
+            Mode::AcceptEdits => "Accept edits",
+            Mode::Plan => "Plan",
+            Mode::Bypass => "Bypass",
+        }
+    }
+
+    pub fn next(self) -> Mode {
+        let i = Mode::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        Mode::ALL[(i + 1) % Mode::ALL.len()]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    /// Allow this tool for the rest of the session.
+    AllowAlways,
+    Deny,
+}
+
+pub enum AgentEvent {
+    TurnStarted,
+    TextDelta(String),
+    ThinkingDelta(String),
+    ToolCall {
+        id: String,
+        name: String,
+        summary: String,
+        input: Value,
+    },
+    ToolResult {
+        id: String,
+        content: String,
+        is_error: bool,
+    },
+    PermissionRequest {
+        tool: String,
+        summary: String,
+        reply: oneshot::Sender<Decision>,
+    },
+    Todos(Vec<Todo>),
+    /// Cumulative usage for the session.
+    Usage(Usage),
+    Error(String),
+    TurnEnded,
+}
+
+pub struct Agent {
+    pub provider: ProviderConfig,
+    pub cwd: PathBuf,
+    pub mode: Mode,
+    pub history: Vec<Message>,
+    pub usage: Usage,
+    state: ToolState,
+    always_allow: HashSet<String>,
+    specs: Vec<ToolSpec>,
+    http: reqwest::Client,
+}
+
+impl Agent {
+    pub fn new(provider: ProviderConfig, cwd: PathBuf) -> Self {
+        Self {
+            provider,
+            cwd,
+            mode: Mode::Default,
+            history: Vec::new(),
+            usage: Usage::default(),
+            state: ToolState::default(),
+            always_allow: HashSet::new(),
+            specs: tools::specs(),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.history.clear();
+        self.state = ToolState::default();
+        self.usage = Usage::default();
+    }
+
+    pub async fn run_turn(
+        &mut self,
+        prompt: String,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) {
+        let _ = tx.send(AgentEvent::TurnStarted);
+        self.history.push(Message::user_text(prompt));
+        let system = crate::prompt::system_prompt(&self.cwd, self.mode);
+
+        loop {
+            let req = Request {
+                system: &system,
+                messages: &self.history,
+                tools: &self.specs,
+            };
+            let mut on_event = |ev: StreamEvent| {
+                let _ = tx.send(match ev {
+                    StreamEvent::TextDelta(t) => AgentEvent::TextDelta(t),
+                    StreamEvent::ThinkingDelta(t) => AgentEvent::ThinkingDelta(t),
+                });
+            };
+            let out = match provider::complete(&self.http, &self.provider, &req, &mut on_event, cancel).await {
+                Ok(out) => out,
+                Err(e) => {
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(AgentEvent::Error(format!("{e:#}")));
+                    }
+                    break;
+                }
+            };
+            self.usage.add(out.usage);
+            let _ = tx.send(AgentEvent::Usage(self.usage));
+
+            let calls: Vec<(String, String, Value)> = out
+                .blocks
+                .iter()
+                .filter_map(|b| match b {
+                    Block::ToolUse { id, name, input } => Some((id.clone(), name.clone(), input.clone())),
+                    _ => None,
+                })
+                .collect();
+            if !out.blocks.is_empty() {
+                self.history.push(Message {
+                    role: Role::Assistant,
+                    content: out.blocks,
+                });
+            }
+            match out.stop_reason {
+                StopReason::Refusal => {
+                    let _ = tx.send(AgentEvent::Error("The model declined this request.".into()));
+                }
+                StopReason::MaxTokens if calls.is_empty() => {
+                    let _ = tx.send(AgentEvent::Error(
+                        "Response hit the max_tokens limit and was cut off.".into(),
+                    ));
+                }
+                _ => {}
+            }
+            if calls.is_empty() {
+                break;
+            }
+
+            // Every tool_use needs a matching tool_result in one user message.
+            let truncated = out.stop_reason == StopReason::MaxTokens;
+            let mut results = Vec::with_capacity(calls.len());
+            for (id, name, input) in calls {
+                let summary = tools::summarize(&name, &input);
+                let _ = tx.send(AgentEvent::ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    summary: summary.clone(),
+                    input: input.clone(),
+                });
+                let (content, is_error) = if cancel.is_cancelled() {
+                    ("Cancelled by user.".to_string(), true)
+                } else if truncated {
+                    ("Not run: the response was cut off by max_tokens. Retry with a smaller call.".into(), true)
+                } else if let Some(reason) = self.check_permission(&name, &summary, tx, cancel).await {
+                    (reason, true)
+                } else {
+                    let o = tools::execute(&name, &input, &self.cwd, &mut self.state, cancel).await;
+                    if name == "todo_write" && !o.is_error {
+                        let _ = tx.send(AgentEvent::Todos(self.state.todos.clone()));
+                    }
+                    (o.content, o.is_error)
+                };
+                let _ = tx.send(AgentEvent::ToolResult {
+                    id: id.clone(),
+                    content: content.clone(),
+                    is_error,
+                });
+                results.push(Block::ToolResult {
+                    tool_use_id: id,
+                    content,
+                    is_error,
+                });
+            }
+            self.history.push(Message {
+                role: Role::User,
+                content: results,
+            });
+            if cancel.is_cancelled() {
+                break;
+            }
+        }
+        let _ = tx.send(AgentEvent::TurnEnded);
+    }
+
+    /// Returns `Some(reason)` when the call must not run.
+    async fn check_permission(
+        &mut self,
+        name: &str,
+        summary: &str,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        let kind = tools::kind(name);
+        let ask = match (self.mode, kind) {
+            (_, ToolKind::ReadOnly) | (Mode::Bypass, _) => false,
+            (Mode::Plan, _) => {
+                return Some("Refused: plan mode is read-only. Describe the change instead of making it.".into());
+            }
+            (Mode::AcceptEdits, ToolKind::Edit) => false,
+            _ => !self.always_allow.contains(name),
+        };
+        if !ask {
+            return None;
+        }
+        let (reply, rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::PermissionRequest {
+            tool: name.into(),
+            summary: summary.into(),
+            reply,
+        });
+        let decision = tokio::select! {
+            _ = cancel.cancelled() => Decision::Deny,
+            d = rx => d.unwrap_or(Decision::Deny),
+        };
+        match decision {
+            Decision::Allow => None,
+            Decision::AllowAlways => {
+                self.always_allow.insert(name.into());
+                None
+            }
+            Decision::Deny => Some("The user denied this tool call.".into()),
+        }
+    }
+}
+
+pub enum Command {
+    Prompt(String),
+    SetMode(Mode),
+    SetProvider(ProviderConfig),
+    Clear,
+}
+
+/// Runs an [`Agent`] on a tokio runtime and talks to it over channels, so a UI
+/// thread never blocks on it.
+#[derive(Clone)]
+pub struct SessionHandle {
+    cmd: mpsc::UnboundedSender<Command>,
+    cancel: Arc<Mutex<CancellationToken>>,
+}
+
+impl SessionHandle {
+    pub fn spawn(
+        rt: &tokio::runtime::Handle,
+        mut agent: Agent,
+    ) -> (Self, mpsc::UnboundedReceiver<AgentEvent>) {
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
+        let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+        let cancel = Arc::new(Mutex::new(CancellationToken::new()));
+        let slot = cancel.clone();
+        rt.spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                match cmd {
+                    Command::Prompt(p) => {
+                        let token = CancellationToken::new();
+                        *slot.lock().unwrap() = token.clone();
+                        agent.run_turn(p, &ev_tx, &token).await;
+                    }
+                    Command::SetMode(m) => agent.mode = m,
+                    Command::SetProvider(p) => agent.provider = p,
+                    Command::Clear => {
+                        agent.clear();
+                        let _ = ev_tx.send(AgentEvent::Usage(agent.usage));
+                    }
+                }
+            }
+        });
+        (Self { cmd: cmd_tx, cancel }, ev_rx)
+    }
+
+    pub fn send(&self, cmd: Command) {
+        let _ = self.cmd.send(cmd);
+    }
+
+    pub fn cancel(&self) {
+        self.cancel.lock().unwrap().cancel();
+    }
+}

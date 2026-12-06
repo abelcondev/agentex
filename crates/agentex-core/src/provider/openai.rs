@@ -1,0 +1,202 @@
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use super::{Request, StreamEvent, TurnOutput, parse_tool_input, read_sse};
+use crate::config::{Credential, ProviderConfig};
+use crate::message::{Block, Role, StopReason};
+
+fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
+    let mut messages = vec![json!({ "role": "system", "content": req.system })];
+    for m in req.messages {
+        match m.role {
+            Role::User => {
+                let mut text = String::new();
+                for b in &m.content {
+                    match b {
+                        Block::ToolResult {
+                            tool_use_id,
+                            content,
+                            ..
+                        } => messages.push(json!({
+                            "role": "tool",
+                            "tool_call_id": tool_use_id,
+                            "content": content,
+                        })),
+                        Block::Text { text: t } => {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(t);
+                        }
+                        _ => {}
+                    }
+                }
+                if !text.is_empty() {
+                    messages.push(json!({ "role": "user", "content": text }));
+                }
+            }
+            Role::Assistant => {
+                let mut text = String::new();
+                let mut reasoning = String::new();
+                let mut calls = Vec::new();
+                for b in &m.content {
+                    match b {
+                        Block::Text { text: t } => text.push_str(t),
+                        Block::Thinking { thinking, .. } => reasoning.push_str(thinking),
+                        Block::ToolUse { id, name, input } => calls.push(json!({
+                            "id": id,
+                            "type": "function",
+                            "function": { "name": name, "arguments": input.to_string() },
+                        })),
+                        _ => {}
+                    }
+                }
+                let mut msg = json!({ "role": "assistant", "content": text });
+                // DeepSeek and GLM thinking modes require the reasoning back
+                // on assistant turns that made tool calls.
+                if !reasoning.is_empty() {
+                    msg["reasoning_content"] = json!(reasoning);
+                }
+                if !calls.is_empty() {
+                    msg["tool_calls"] = json!(calls);
+                }
+                messages.push(msg);
+            }
+        }
+    }
+    let tools: Vec<Value> = req
+        .tools
+        .iter()
+        .map(|t| {
+            json!({
+                "type": "function",
+                "function": { "name": t.name, "description": t.description, "parameters": t.schema },
+            })
+        })
+        .collect();
+    json!({
+        "model": cfg.model,
+        "max_tokens": cfg.max_tokens,
+        "messages": messages,
+        "tools": tools,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    })
+}
+
+#[derive(Default)]
+struct Call {
+    id: String,
+    name: String,
+    args: String,
+}
+
+pub async fn complete(
+    http: &reqwest::Client,
+    cfg: &ProviderConfig,
+    req: &Request<'_>,
+    on_event: &mut (dyn FnMut(StreamEvent) + Send),
+    cancel: &CancellationToken,
+) -> Result<TurnOutput> {
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let token = match cfg.credential()? {
+        Credential::ApiKey(k) | Credential::Bearer(k) => k,
+    };
+    let rb = http.post(url).bearer_auth(token).json(&build_body(cfg, req));
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => bail!("cancelled"),
+        r = rb.send() => r?,
+    };
+
+    let mut out = TurnOutput::default();
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut calls: Vec<Call> = Vec::new();
+
+    read_sse(resp, cancel, |data| {
+        if data.trim() == "[DONE]" {
+            return Ok(false);
+        }
+        let ev: Value = serde_json::from_str(data)?;
+        if let Some(err) = ev.get("error") {
+            bail!("API error: {err}");
+        }
+        if let Some(u) = ev.get("usage").filter(|u| u.is_object()) {
+            out.usage.input_tokens = u["prompt_tokens"].as_u64().unwrap_or(0);
+            out.usage.output_tokens = u["completion_tokens"].as_u64().unwrap_or(0);
+            out.usage.cache_read_tokens = u["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0);
+        }
+        let Some(choice) = ev["choices"].get(0) else {
+            return Ok(true);
+        };
+        let d = &choice["delta"];
+        if let Some(t) = d["reasoning_content"].as_str().filter(|t| !t.is_empty()) {
+            reasoning.push_str(t);
+            on_event(StreamEvent::ThinkingDelta(t.into()));
+        }
+        if let Some(t) = d["content"].as_str().filter(|t| !t.is_empty()) {
+            text.push_str(t);
+            on_event(StreamEvent::TextDelta(t.into()));
+        }
+        if let Some(tcs) = d["tool_calls"].as_array() {
+            for tc in tcs {
+                let idx = tc["index"].as_u64().unwrap_or(calls.len() as u64) as usize;
+                if calls.len() <= idx {
+                    calls.resize_with(idx + 1, Call::default);
+                }
+                let c = &mut calls[idx];
+                if let Some(id) = tc["id"].as_str() {
+                    c.id = id.into();
+                }
+                if let Some(n) = tc["function"]["name"].as_str() {
+                    c.name.push_str(n);
+                }
+                if let Some(a) = tc["function"]["arguments"].as_str() {
+                    c.args.push_str(a);
+                }
+            }
+        }
+        if let Some(fr) = choice["finish_reason"].as_str() {
+            out.stop_reason = match fr {
+                "stop" => StopReason::EndTurn,
+                "tool_calls" => StopReason::ToolUse,
+                "length" => StopReason::MaxTokens,
+                "content_filter" => StopReason::Refusal,
+                _ => StopReason::Other,
+            };
+        }
+        Ok(true)
+    })
+    .await?;
+
+    if !reasoning.is_empty() {
+        out.blocks.push(Block::Thinking {
+            thinking: reasoning,
+            signature: None,
+        });
+    }
+    if !text.is_empty() {
+        out.blocks.push(Block::Text { text });
+    }
+    for (i, c) in calls.into_iter().enumerate() {
+        out.blocks.push(Block::ToolUse {
+            id: if c.id.is_empty() {
+                format!("call_{i}")
+            } else {
+                c.id
+            },
+            name: c.name,
+            input: parse_tool_input(&c.args),
+        });
+    }
+    // Some providers report "stop" even when tool calls are present.
+    if out.blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }))
+        && out.stop_reason == StopReason::EndTurn
+    {
+        out.stop_reason = StopReason::ToolUse;
+    }
+    Ok(out)
+}

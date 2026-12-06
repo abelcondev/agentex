@@ -1,0 +1,194 @@
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use super::{Request, StreamEvent, TurnOutput, parse_tool_input, read_sse};
+use crate::config::{Credential, ProviderConfig};
+use crate::message::{Block, StopReason};
+
+enum Partial {
+    Text(String),
+    Thinking { text: String, signature: Option<String> },
+    Redacted(String),
+    ToolUse { id: String, name: String, json: String },
+}
+
+fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
+    // Thinking blocks without a signature (e.g. produced by an OpenAI-compatible
+    // provider earlier in the session) cannot be replayed to Anthropic.
+    let messages: Vec<Value> = req
+        .messages
+        .iter()
+        .map(|m| {
+            let content: Vec<&Block> = m
+                .content
+                .iter()
+                .filter(|b| !matches!(b, Block::Thinking { signature: None, .. }))
+                .collect();
+            json!({ "role": m.role, "content": content })
+        })
+        .collect();
+
+    let tools: Vec<Value> = req
+        .tools
+        .iter()
+        .map(|t| {
+            let mut v = json!({
+                "name": t.name,
+                "description": t.description,
+                "input_schema": t.schema,
+            });
+            if cfg.eager_tools {
+                v["eager_input_streaming"] = json!(true);
+            }
+            v
+        })
+        .collect();
+
+    let mut body = json!({
+        "model": cfg.model,
+        "max_tokens": cfg.max_tokens,
+        "system": req.system,
+        "messages": messages,
+        "tools": tools,
+        "stream": true,
+    });
+    if cfg.thinking {
+        body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
+    }
+    if let Some(effort) = &cfg.effort {
+        body["output_config"] = json!({ "effort": effort });
+    }
+    if cfg.prompt_cache {
+        body["cache_control"] = json!({ "type": "ephemeral" });
+    }
+    if cfg.fallbacks {
+        body["fallbacks"] = json!("default");
+    }
+    body
+}
+
+pub async fn complete(
+    http: &reqwest::Client,
+    cfg: &ProviderConfig,
+    req: &Request<'_>,
+    on_event: &mut (dyn FnMut(StreamEvent) + Send),
+    cancel: &CancellationToken,
+) -> Result<TurnOutput> {
+    let url = format!("{}/v1/messages", cfg.base_url.trim_end_matches('/'));
+    let mut rb = http
+        .post(url)
+        .header("anthropic-version", "2023-06-01")
+        .json(&build_body(cfg, req));
+    rb = match cfg.credential()? {
+        Credential::ApiKey(k) => rb.header("x-api-key", k),
+        Credential::Bearer(t) => rb.bearer_auth(t),
+    };
+    if cfg.fallbacks {
+        rb = rb.header("anthropic-beta", "server-side-fallback-2026-07-01");
+    }
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => bail!("cancelled"),
+        r = rb.send() => r?,
+    };
+
+    let mut out = TurnOutput::default();
+    let mut parts: Vec<Option<Partial>> = Vec::new();
+
+    read_sse(resp, cancel, |data| {
+        let ev: Value = serde_json::from_str(data)?;
+        match ev["type"].as_str().unwrap_or("") {
+            "message_start" => {
+                let u = &ev["message"]["usage"];
+                out.usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0)
+                    + u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+                out.usage.cache_read_tokens = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+            }
+            "content_block_start" => {
+                let idx = ev["index"].as_u64().unwrap_or(0) as usize;
+                let cb = &ev["content_block"];
+                let part = match cb["type"].as_str().unwrap_or("") {
+                    "text" => Some(Partial::Text(cb["text"].as_str().unwrap_or("").into())),
+                    "thinking" => Some(Partial::Thinking {
+                        text: String::new(),
+                        signature: None,
+                    }),
+                    "redacted_thinking" => {
+                        Some(Partial::Redacted(cb["data"].as_str().unwrap_or("").into()))
+                    }
+                    "tool_use" => Some(Partial::ToolUse {
+                        id: cb["id"].as_str().unwrap_or("").into(),
+                        name: cb["name"].as_str().unwrap_or("").into(),
+                        json: String::new(),
+                    }),
+                    _ => None,
+                };
+                if parts.len() <= idx {
+                    parts.resize_with(idx + 1, || None);
+                }
+                parts[idx] = part;
+            }
+            "content_block_delta" => {
+                let idx = ev["index"].as_u64().unwrap_or(0) as usize;
+                let d = &ev["delta"];
+                match (parts.get_mut(idx).and_then(|p| p.as_mut()), d["type"].as_str()) {
+                    (Some(Partial::Text(s)), Some("text_delta")) => {
+                        let t = d["text"].as_str().unwrap_or("");
+                        s.push_str(t);
+                        on_event(StreamEvent::TextDelta(t.into()));
+                    }
+                    (Some(Partial::Thinking { text, .. }), Some("thinking_delta")) => {
+                        let t = d["thinking"].as_str().unwrap_or("");
+                        text.push_str(t);
+                        on_event(StreamEvent::ThinkingDelta(t.into()));
+                    }
+                    (Some(Partial::Thinking { signature, .. }), Some("signature_delta")) => {
+                        signature
+                            .get_or_insert_with(String::new)
+                            .push_str(d["signature"].as_str().unwrap_or(""));
+                    }
+                    (Some(Partial::ToolUse { json, .. }), Some("input_json_delta")) => {
+                        json.push_str(d["partial_json"].as_str().unwrap_or(""));
+                    }
+                    _ => {}
+                }
+            }
+            "message_delta" => {
+                out.stop_reason = match ev["delta"]["stop_reason"].as_str() {
+                    Some("end_turn") | Some("stop_sequence") => StopReason::EndTurn,
+                    Some("tool_use") => StopReason::ToolUse,
+                    Some("max_tokens") => StopReason::MaxTokens,
+                    Some("refusal") => StopReason::Refusal,
+                    _ => StopReason::Other,
+                };
+                if let Some(n) = ev["usage"]["output_tokens"].as_u64() {
+                    out.usage.output_tokens = n;
+                }
+            }
+            "message_stop" => return Ok(false),
+            "error" => bail!("API error: {}", ev["error"]),
+            _ => {}
+        }
+        Ok(true)
+    })
+    .await?;
+
+    out.blocks = parts
+        .into_iter()
+        .flatten()
+        .map(|p| match p {
+            Partial::Text(text) => Block::Text { text },
+            Partial::Thinking { text, signature } => Block::Thinking {
+                thinking: text,
+                signature,
+            },
+            Partial::Redacted(data) => Block::RedactedThinking { data },
+            Partial::ToolUse { id, name, json } => Block::ToolUse {
+                id,
+                name,
+                input: parse_tool_input(&json),
+            },
+        })
+        .collect();
+    Ok(out)
+}
