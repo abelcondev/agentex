@@ -75,14 +75,17 @@ fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
             })
         })
         .collect();
-    json!({
+    let mut body = json!({
         "model": cfg.model,
         "max_tokens": cfg.max_tokens,
         "messages": messages,
-        "tools": tools,
         "stream": true,
         "stream_options": { "include_usage": true },
-    })
+    });
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
+    body
 }
 
 #[derive(Default)]
@@ -124,6 +127,7 @@ pub async fn complete(
         }
         if let Some(u) = ev.get("usage").filter(|u| u.is_object()) {
             out.usage.input_tokens = u["prompt_tokens"].as_u64().unwrap_or(0);
+            out.context_tokens = out.usage.input_tokens;
             out.usage.output_tokens = u["completion_tokens"].as_u64().unwrap_or(0);
             out.usage.cache_read_tokens = u["prompt_tokens_details"]["cached_tokens"]
                 .as_u64()

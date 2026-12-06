@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use agentex_core::{
-    Agent, AgentEvent, Command, Config, Decision, Mode, ProviderConfig, Session, SessionHandle,
+    Agent, AgentEvent, Command, compact, Config, Decision, Mode, ProviderConfig, Session, SessionHandle,
     message::{Block, Message, Role, Usage},
     session::{self, SessionMeta},
     tools::{self, Todo},
@@ -33,6 +33,7 @@ enum Item {
         expanded: bool,
     },
     Error(String),
+    Notice(String),
 }
 
 struct PendingPermission {
@@ -201,6 +202,12 @@ impl AgentexApp {
             return;
         }
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        if text == "/compact" {
+            self.running = true;
+            self.session.send(Command::Compact);
+            cx.notify();
+            return;
+        }
         self.items.push(Item::User(text.clone().into()));
         self.running = true;
         self.session.send(Command::Prompt(text));
@@ -247,6 +254,9 @@ impl AgentexApp {
             AgentEvent::Todos(t) => self.todos = t,
             AgentEvent::Usage(u) => self.usage = u,
             AgentEvent::Error(e) => self.items.push(Item::Error(e)),
+            AgentEvent::Compacted { summarized, kept } => self.items.push(Item::Notice(format!(
+                "Context compacted: {summarized} earlier messages summarized, {kept} kept"
+            ))),
             AgentEvent::TurnEnded => {
                 self.running = false;
                 self.pending = None;
@@ -427,6 +437,13 @@ impl AgentexApp {
                 .text_sm()
                 .text_color(theme.danger)
                 .child(e.clone())
+                .into_any_element(),
+            Item::Notice(n) => div()
+                .w_full()
+                .text_center()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(n.clone())
                 .into_any_element(),
         }
     }
@@ -633,6 +650,9 @@ fn items_from_history(history: &[Message], cx: &mut Context<AgentexApp>) -> Vec<
     for m in history {
         for b in &m.content {
             match (m.role, b) {
+                (Role::User, Block::Text { text }) if text.starts_with(compact::SUMMARY_MARKER) => {
+                    items.push(Item::Notice("Earlier conversation was summarized".into()))
+                }
                 (Role::User, Block::Text { text }) => items.push(Item::User(text.clone().into())),
                 (Role::Assistant, Block::Text { text }) => {
                     let state = cx.new(|cx| TextViewState::markdown(text, cx));

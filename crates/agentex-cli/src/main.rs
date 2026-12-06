@@ -123,6 +123,11 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     Some(l) if l.trim() == "/exit" => break,
+                    Some(l) if l.trim() == "/compact" => {
+                        session.send(Command::Compact);
+                        run_turn(&session, &mut events, &mut stdin).await?;
+                        continue;
+                    }
                     Some(l) if l.trim().is_empty() => continue,
                     Some(l) => l,
                     None => break,
@@ -256,6 +261,9 @@ async fn run_turn(
                 }
             }
             AgentEvent::Usage(u) => usage = Some(u),
+            AgentEvent::Compacted { summarized, kept } => {
+                println!("{DIM}[compacted: {summarized} earlier messages summarized, {kept} kept]{RESET}");
+            }
             AgentEvent::Error(e) => println!("\n{RED}error: {e}{RESET}"),
             AgentEvent::TurnEnded => {
                 println!();

@@ -31,6 +31,9 @@ pub struct ProviderConfig {
     pub api_key_cmd: Option<String>,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
+    /// Context window in tokens; history is compacted as it gets close.
+    #[serde(default = "default_context_window")]
+    pub context_window: u64,
     /// Anthropic only: send `thinking: {type: "adaptive", display: "summarized"}`.
     #[serde(default)]
     pub thinking: bool,
@@ -50,6 +53,10 @@ pub struct ProviderConfig {
 
 fn default_max_tokens() -> u32 {
     32_000
+}
+
+fn default_context_window() -> u64 {
+    128_000
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -75,6 +82,7 @@ fn basic(name: &str, api: ApiKind, base_url: &str, model: &str, key_env: &str) -
         api_key_env: vec![key_env.into()],
         api_key_cmd: None,
         max_tokens: 32_000,
+        context_window: default_context_window(),
         thinking: false,
         effort: None,
         prompt_cache: false,
@@ -91,6 +99,7 @@ fn presets() -> Vec<ProviderConfig> {
             api_key_env: vec!["ANTHROPIC_API_KEY".into(), "ANTHROPIC_AUTH_TOKEN".into()],
             api_key_cmd: Some("ant auth print-credentials --access-token".into()),
             max_tokens: 64_000,
+            context_window: 1_000_000,
             thinking: true,
             effort: Some("high".into()),
             prompt_cache: true,

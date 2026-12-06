@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod compact;
 pub mod config;
 pub mod message;
 pub mod prompt;
