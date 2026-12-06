@@ -30,22 +30,36 @@ impl fmt::Display for Transient {
 impl std::error::Error for Transient {}
 
 pub(crate) fn transient(message: impl Into<String>) -> anyhow::Error {
-    Transient { message: message.into(), retry_after: None }.into()
+    Transient {
+        message: message.into(),
+        retry_after: None,
+    }
+    .into()
 }
 
 /// Rate limits, timeouts, server errors and Anthropic's 529 "overloaded".
 /// An exhausted quota also comes as a 429, but waiting will not fix it.
 pub(crate) fn retryable_status(status: u16, body: &str) -> bool {
-    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529) && !body.contains("insufficient_quota")
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
+        && !body.contains("insufficient_quota")
 }
 
 /// An `error` object sent inside the stream (Anthropic `{type}`, OpenAI-style `{type, code}`).
 pub(crate) fn retryable_stream_error(err: &serde_json::Value) -> bool {
-    ["type", "code"].iter().filter_map(|k| err[*k].as_str()).any(|t| {
-        ["overloaded", "rate_limit", "server_error", "api_error", "timeout"]
+    ["type", "code"]
+        .iter()
+        .filter_map(|k| err[*k].as_str())
+        .any(|t| {
+            [
+                "overloaded",
+                "rate_limit",
+                "server_error",
+                "api_error",
+                "timeout",
+            ]
             .iter()
             .any(|p| t.contains(p))
-    })
+        })
 }
 
 /// Failures to connect or to read the body. Building the request is not one.
@@ -107,7 +121,10 @@ mod tests {
         for s in [400, 401, 403, 404, 413, 422, 501] {
             assert!(!retryable_status(s, ""), "{s}");
         }
-        assert!(!retryable_status(429, r#"{"error":{"code":"insufficient_quota"}}"#));
+        assert!(!retryable_status(
+            429,
+            r#"{"error":{"code":"insufficient_quota"}}"#
+        ));
     }
 
     #[test]
@@ -133,8 +150,14 @@ mod tests {
         let at = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
         h.insert("retry-after", HeaderValue::from_str(&at).unwrap());
         let d = retry_after(&h).unwrap();
-        assert!(d > Duration::from_secs(25) && d <= Duration::from_secs(30), "{d:?}");
-        h.insert("retry-after", HeaderValue::from_static("Mon, 01 Jan 2001 00:00:00 GMT"));
+        assert!(
+            d > Duration::from_secs(25) && d <= Duration::from_secs(30),
+            "{d:?}"
+        );
+        h.insert(
+            "retry-after",
+            HeaderValue::from_static("Mon, 01 Jan 2001 00:00:00 GMT"),
+        );
         assert_eq!(retry_after(&h), Some(Duration::ZERO));
         h.insert("retry-after", HeaderValue::from_static("soon"));
         assert_eq!(retry_after(&h), None);
@@ -147,7 +170,10 @@ mod tests {
             let d = delay(attempt, None).unwrap();
             assert!(d >= full / 2 && d <= full, "attempt {attempt}: {d:?}");
         }
-        assert_eq!(delay(1, Some(Duration::from_secs(5))), Some(Duration::from_secs(5)));
+        assert_eq!(
+            delay(1, Some(Duration::from_secs(5))),
+            Some(Duration::from_secs(5))
+        );
         assert_eq!(delay(1, Some(Duration::from_secs(600))), None);
     }
 }

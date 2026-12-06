@@ -2,15 +2,25 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{Request, StreamEvent, TurnOutput, parse_tool_input, read_sse, retryable_stream_error, send, transient};
+use super::{
+    Request, StreamEvent, TurnOutput, parse_tool_input, read_sse, retryable_stream_error, send,
+    transient,
+};
 use crate::config::{Credential, ProviderConfig};
 use crate::message::{Block, StopReason};
 
 enum Partial {
     Text(String),
-    Thinking { text: String, signature: Option<String> },
+    Thinking {
+        text: String,
+        signature: Option<String>,
+    },
     Redacted(String),
-    ToolUse { id: String, name: String, json: String },
+    ToolUse {
+        id: String,
+        name: String,
+        json: String,
+    },
 }
 
 fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
@@ -23,7 +33,15 @@ fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
             let content: Vec<&Block> = m
                 .content
                 .iter()
-                .filter(|b| !matches!(b, Block::Thinking { signature: None, .. }))
+                .filter(|b| {
+                    !matches!(
+                        b,
+                        Block::Thinking {
+                            signature: None,
+                            ..
+                        }
+                    )
+                })
                 .collect();
             json!({ "role": m.role, "content": content })
         })
@@ -132,7 +150,10 @@ pub async fn complete(
             "content_block_delta" => {
                 let idx = ev["index"].as_u64().unwrap_or(0) as usize;
                 let d = &ev["delta"];
-                match (parts.get_mut(idx).and_then(|p| p.as_mut()), d["type"].as_str()) {
+                match (
+                    parts.get_mut(idx).and_then(|p| p.as_mut()),
+                    d["type"].as_str(),
+                ) {
                     (Some(Partial::Text(s)), Some("text_delta")) => {
                         let t = d["text"].as_str().unwrap_or("");
                         s.push_str(t);

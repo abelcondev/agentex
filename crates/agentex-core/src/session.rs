@@ -75,7 +75,11 @@ pub fn new_id() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    format!("{}-{:04x}", now.format("%Y%m%d-%H%M%S"), (nanos ^ std::process::id()) & 0xffff)
+    format!(
+        "{}-{:04x}",
+        now.format("%Y%m%d-%H%M%S"),
+        (nanos ^ std::process::id()) & 0xffff
+    )
 }
 
 fn path_for(id: &str) -> Result<PathBuf> {
@@ -154,7 +158,11 @@ pub fn ago(ms: u64) -> String {
         3600..86_400 => format!("{}h ago", secs / 3600),
         86_400..604_800 => format!("{}d ago", secs / 86_400),
         _ => chrono::DateTime::from_timestamp_millis(ms as i64)
-            .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+            .map(|d| {
+                d.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d")
+                    .to_string()
+            })
             .unwrap_or_default(),
     }
 }
@@ -175,9 +183,14 @@ mod tests {
             Message {
                 role: Role::Assistant,
                 content: vec![
-                    Block::Thinking { thinking: "hmm".into(), signature: Some("sig==".into()) },
+                    Block::Thinking {
+                        thinking: "hmm".into(),
+                        signature: Some("sig==".into()),
+                    },
                     Block::RedactedThinking { data: "xyz".into() },
-                    Block::Text { text: "done".into() },
+                    Block::Text {
+                        text: "done".into(),
+                    },
                 ],
             },
         ];
@@ -190,14 +203,21 @@ mod tests {
             mode: Mode::Plan,
             created_at: 1,
             updated_at: now_ms(),
-            usage: Usage { input_tokens: 5, output_tokens: 7, cache_read_tokens: 0 },
+            usage: Usage {
+                input_tokens: 5,
+                output_tokens: 7,
+                cache_read_tokens: 0,
+            },
             history,
         };
         assert_eq!(s.title, "fix the bug");
         s.save().unwrap();
 
         let back = Session::load(&s.id).unwrap();
-        assert_eq!(serde_json::to_value(&back.history).unwrap(), serde_json::to_value(&s.history).unwrap());
+        assert_eq!(
+            serde_json::to_value(&back.history).unwrap(),
+            serde_json::to_value(&s.history).unwrap()
+        );
         assert_eq!(back.mode, Mode::Plan);
         assert_eq!(back.usage.output_tokens, 7);
 

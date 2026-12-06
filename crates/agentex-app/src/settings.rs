@@ -75,13 +75,26 @@ impl SettingsPanel {
         let model = input("model id", window, cx);
         let key_env = input("EXAMPLE_API_KEY (comma-separated, optional)", window, cx);
         let key = cx.new(|cx| InputState::new(window, cx).masked(true));
-        let models = cx.new(|cx| SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx).searchable(true));
-        let sub = cx.subscribe_in(&models, window, |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
-            let SelectEvent::Confirm(Some(id)) = ev else { return };
-            let id = id.clone();
-            this.model.update(cx, |s, cx| s.set_value(id, window, cx));
+        let models = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
+                .searchable(true)
         });
-        let base = config.providers.get(&current).cloned().unwrap_or_else(|| ProviderConfig::new("", ApiKind::Openai, "", ""));
+        let sub = cx.subscribe_in(
+            &models,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
+                let SelectEvent::Confirm(Some(id)) = ev else {
+                    return;
+                };
+                let id = id.clone();
+                this.model.update(cx, |s, cx| s.set_value(id, window, cx));
+            },
+        );
+        let base = config
+            .providers
+            .get(&current)
+            .cloned()
+            .unwrap_or_else(|| ProviderConfig::new("", ApiKind::Openai, "", ""));
         let mut this = Self {
             rt,
             config,
@@ -112,7 +125,10 @@ impl SettingsPanel {
             .unwrap_or_else(|| ProviderConfig::new("", ApiKind::Openai, "", ""));
         self.editing = name.filter(|n| self.config.providers.contains_key(n));
         self.api = p.api;
-        let set = |state: &Entity<InputState>, value: String, window: &mut Window, cx: &mut Context<Self>| {
+        let set = |state: &Entity<InputState>,
+                   value: String,
+                   window: &mut Window,
+                   cx: &mut Context<Self>| {
             state.update(cx, |s, cx| s.set_value(value, window, cx));
         };
         set(&self.name, p.name.clone(), window, cx);
@@ -125,10 +141,13 @@ impl SettingsPanel {
         } else {
             "Paste a key to store it in the Keychain"
         };
-        self.key.update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+        self.key
+            .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
         self.base = p;
         self.message = None;
-        self.models.update(cx, |s, cx| s.set_items(SearchableVec::new(Vec::<String>::new()), window, cx));
+        self.models.update(cx, |s, cx| {
+            s.set_items(SearchableVec::new(Vec::<String>::new()), window, cx)
+        });
         self.models_state = Models::Idle;
         self.fetch_gen += 1;
         if self.editing.is_some() {
@@ -165,7 +184,9 @@ impl SettingsPanel {
         self.fetch_gen += 1;
         let generation = self.fetch_gen;
         self.models_state = Models::Loading;
-        let job = self.rt.spawn(async move { provider::list_models(&p).await });
+        let job = self
+            .rt
+            .spawn(async move { provider::list_models(&p).await });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
@@ -181,7 +202,9 @@ impl SettingsPanel {
                             s.set_selected_value(&current, window, cx);
                         });
                     }
-                    Ok(_) => this.models_state = Models::Failed("the provider listed no models".into()),
+                    Ok(_) => {
+                        this.models_state = Models::Failed("the provider listed no models".into())
+                    }
                     Err(e) => this.models_state = Models::Failed(format!("{e:#}")),
                 }
                 cx.notify();
@@ -215,27 +238,43 @@ impl SettingsPanel {
         let saved = self.config.providers.get(&p.name).cloned().unwrap_or(p);
         self.current = saved.name.clone();
         self.load(Some(saved.name.clone()), window, cx);
-        self.message = Some((format!("Saved to {}", config::config_dir().join("config.toml").display()), false));
+        self.message = Some((
+            format!(
+                "Saved to {}",
+                config::config_dir().join("config.toml").display()
+            ),
+            false,
+        ));
         cx.emit(SettingsEvent::Use(saved));
         cx.notify();
     }
 
     /// Removes the edited provider from the config file and the Keychain.
     fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.editing.clone() else { return };
+        let Some(name) = self.editing.clone() else {
+            return;
+        };
         let result = Config::remove_provider(&name).and_then(|()| Config::load());
         match result {
             Ok(c) => {
                 self.config = c;
                 let still_there = self.config.providers.contains_key(&name);
                 self.load(still_there.then_some(name.clone()), window, cx);
-                let what = if still_there { "reset to its built-in settings" } else { "removed" };
+                let what = if still_there {
+                    "reset to its built-in settings"
+                } else {
+                    "removed"
+                };
                 self.message = Some((format!("'{name}' {what}"), false));
                 if name == self.current
                     && let Some(p) = self.config.providers.get(&self.config.default).cloned()
                 {
                     // The removed provider was in use: fall back to the default.
-                    let p = if still_there { self.config.providers[&name].clone() } else { p };
+                    let p = if still_there {
+                        self.config.providers[&name].clone()
+                    } else {
+                        p
+                    };
                     self.current = p.name.clone();
                     cx.emit(SettingsEvent::Use(p));
                 }
@@ -273,8 +312,16 @@ impl SettingsPanel {
                         h_flex()
                             .gap_2()
                             .text_sm()
-                            .child(div().flex_1().overflow_hidden().text_ellipsis().child(p.name.clone()))
-                            .when(p.name == self.current, |d| d.child(div().text_xs().text_color(theme.success).child("in use"))),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(p.name.clone()),
+                            )
+                            .when(p.name == self.current, |d| {
+                                d.child(div().text_xs().text_color(theme.success).child("in use"))
+                            }),
                     )
                     .child(
                         div()
@@ -285,7 +332,9 @@ impl SettingsPanel {
                             .whitespace_nowrap()
                             .child(format!("{tag} · {}", p.model)),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| this.load(Some(name.clone()), window, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.load(Some(name.clone()), window, cx)
+                    }))
             }))
             .child(
                 div().pt_2().child(
@@ -310,7 +359,11 @@ impl SettingsPanel {
         };
         let api_button = |id: &'static str, label: &'static str, kind: ApiKind| {
             let b = Button::new(id).small().label(label);
-            let b = if self.api == kind { b.primary() } else { b.outline() };
+            let b = if self.api == kind {
+                b.primary()
+            } else {
+                b.outline()
+            };
             b.on_click(cx.listener(move |this, _, _, cx| {
                 this.api = kind;
                 cx.notify();
@@ -319,10 +372,17 @@ impl SettingsPanel {
         let models_hint = match &self.models_state {
             Models::Idle => None,
             Models::Loading => Some("Loading models…".to_string()),
-            Models::Loaded(n) => Some(format!("{n} models available: pick one above or type an id")),
+            Models::Loaded(n) => Some(format!(
+                "{n} models available: pick one above or type an id"
+            )),
             Models::Failed(e) => Some(format!(
                 "Could not list models ({}); type the model id",
-                e.lines().next().unwrap_or("").chars().take(160).collect::<String>()
+                e.lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(160)
+                    .collect::<String>()
             )),
         };
         let loaded = matches!(self.models_state, Models::Loaded(_));
@@ -334,7 +394,10 @@ impl SettingsPanel {
             ApiKind::Openai => "Requests go to {base URL}/chat/completions".to_string(),
             ApiKind::Anthropic => "Requests go to {base URL}/v1/messages".to_string(),
         });
-        let removable = self.editing.as_ref().is_some_and(|n| self.config.in_file.contains(n));
+        let removable = self
+            .editing
+            .as_ref()
+            .is_some_and(|n| self.config.in_file.contains(n));
         let remove_label = match &self.editing {
             Some(n) if config::is_preset(n) => "Reset to built-in",
             _ => "Delete",
@@ -344,25 +407,49 @@ impl SettingsPanel {
             .flex_1()
             .min_w_0()
             .gap_4()
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(match &self.editing {
-                Some(n) => format!("Provider '{n}'"),
-                None => "New provider".to_string(),
-            }))
-            .child(field("Name", rename_hint, Input::new(&self.name).small().into_any_element()))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(match &self.editing {
+                        Some(n) => format!("Provider '{n}'"),
+                        None => "New provider".to_string(),
+                    }),
+            )
+            .child(field(
+                "Name",
+                rename_hint,
+                Input::new(&self.name).small().into_any_element(),
+            ))
             .child(field(
                 "API",
                 None,
                 h_flex()
                     .gap_2()
-                    .child(api_button("api-openai", "OpenAI-compatible", ApiKind::Openai))
-                    .child(api_button("api-anthropic", "Anthropic-compatible", ApiKind::Anthropic))
+                    .child(api_button(
+                        "api-openai",
+                        "OpenAI-compatible",
+                        ApiKind::Openai,
+                    ))
+                    .child(api_button(
+                        "api-anthropic",
+                        "Anthropic-compatible",
+                        ApiKind::Anthropic,
+                    ))
                     .into_any_element(),
             ))
-            .child(field("Base URL", url_hint, Input::new(&self.base_url).small().into_any_element()))
+            .child(field(
+                "Base URL",
+                url_hint,
+                Input::new(&self.base_url).small().into_any_element(),
+            ))
             .child(field(
                 "API key",
                 Some("Stored in the macOS Keychain, never in the config file.".into()),
-                Input::new(&self.key).small().mask_toggle().into_any_element(),
+                Input::new(&self.key)
+                    .small()
+                    .mask_toggle()
+                    .into_any_element(),
             ))
             .child(field(
                 "Key environment variables",
@@ -393,7 +480,9 @@ impl SettingsPanel {
                             .small()
                             .label("Fetch models")
                             .disabled(matches!(self.models_state, Models::Loading))
-                            .on_click(cx.listener(|this, _, window, cx| this.fetch_models(window, cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.fetch_models(window, cx)),
+                            ),
                     )
                     .into_any_element(),
             ))
@@ -419,7 +508,9 @@ impl SettingsPanel {
                                 .ghost()
                                 .small()
                                 .label(remove_label)
-                                .on_click(cx.listener(|this, _, window, cx| this.remove(window, cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.remove(window, cx)),
+                                ),
                         )
                     }),
             )

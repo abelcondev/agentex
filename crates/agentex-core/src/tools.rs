@@ -286,11 +286,17 @@ fn read(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
     }
     let text = String::from_utf8_lossy(&bytes);
     let offset = input["offset"].as_u64().unwrap_or(1).max(1) as usize;
-    let limit = input["limit"].as_u64().map_or(DEFAULT_READ_LINES, |l| l as usize);
+    let limit = input["limit"]
+        .as_u64()
+        .map_or(DEFAULT_READ_LINES, |l| l as usize);
     let total = text.lines().count();
     let mut out = String::new();
     for (i, line) in text.lines().enumerate().skip(offset - 1).take(limit) {
-        out.push_str(&format!("{:>6}\t{}\n", i + 1, truncate(line, MAX_LINE_CHARS)));
+        out.push_str(&format!(
+            "{:>6}\t{}\n",
+            i + 1,
+            truncate(line, MAX_LINE_CHARS)
+        ));
     }
     if total == 0 {
         out = "(empty file)".into();
@@ -312,7 +318,11 @@ fn write(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
     }
     std::fs::write(&path, content)?;
     state.read_files.insert(path.clone());
-    Ok(format!("Wrote {} lines to {}", content.lines().count(), path.display()))
+    Ok(format!(
+        "Wrote {} lines to {}",
+        content.lines().count(),
+        path.display()
+    ))
 }
 
 fn edit(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
@@ -336,7 +346,11 @@ fn edit(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
         ),
     };
     std::fs::write(&path, updated)?;
-    Ok(format!("Edited {} ({count} replacement{})", path.display(), if count == 1 { "" } else { "s" }))
+    Ok(format!(
+        "Edited {} ({count} replacement{})",
+        path.display(),
+        if count == 1 { "" } else { "s" }
+    ))
 }
 
 fn walker(root: &Path) -> ignore::Walk {
@@ -348,7 +362,9 @@ fn walker(root: &Path) -> ignore::Walk {
 
 fn glob(input: &Value, cwd: &Path) -> Result<String> {
     let pattern = str_arg(input, "pattern")?;
-    let root = input["path"].as_str().map_or(cwd.to_path_buf(), |p| resolve(cwd, p));
+    let root = input["path"]
+        .as_str()
+        .map_or(cwd.to_path_buf(), |p| resolve(cwd, p));
     let matcher = globset::Glob::new(pattern)?.compile_matcher();
     let mut hits: Vec<(SystemTime, PathBuf)> = walker(&root)
         .flatten()
@@ -365,9 +381,13 @@ fn glob(input: &Value, cwd: &Path) -> Result<String> {
     if hits.is_empty() {
         return Ok("No files found".into());
     }
-    hits.sort_by(|a, b| b.0.cmp(&a.0));
+    hits.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
     let total = hits.len();
-    let mut out: Vec<String> = hits.into_iter().take(200).map(|(_, p)| p.display().to_string()).collect();
+    let mut out: Vec<String> = hits
+        .into_iter()
+        .take(200)
+        .map(|(_, p)| p.display().to_string())
+        .collect();
     if total > 200 {
         out.push(format!("… [{total} files total, showing 200]"));
     }
@@ -376,7 +396,9 @@ fn glob(input: &Value, cwd: &Path) -> Result<String> {
 
 fn grep(input: &Value, cwd: &Path) -> Result<String> {
     let pattern = str_arg(input, "pattern")?;
-    let root = input["path"].as_str().map_or(cwd.to_path_buf(), |p| resolve(cwd, p));
+    let root = input["path"]
+        .as_str()
+        .map_or(cwd.to_path_buf(), |p| resolve(cwd, p));
     let re = regex::RegexBuilder::new(pattern)
         .case_insensitive(input["case_insensitive"].as_bool().unwrap_or(false))
         .build()?;
@@ -393,10 +415,14 @@ fn grep(input: &Value, cwd: &Path) -> Result<String> {
         }
         let path = entry.path();
         if let Some(m) = &filter
-            && !m.is_match(path.file_name().unwrap_or_default()) && !m.is_match(path) {
-                continue;
-            }
-        let Ok(bytes) = std::fs::read(path) else { continue };
+            && !m.is_match(path.file_name().unwrap_or_default())
+            && !m.is_match(path)
+        {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
         if bytes.iter().take(8000).any(|&b| b == 0) {
             continue;
         }
@@ -408,7 +434,12 @@ fn grep(input: &Value, cwd: &Path) -> Result<String> {
                 if !content_mode {
                     break;
                 }
-                out.push(format!("{}:{}:{}", path.display(), i + 1, truncate(line, 300)));
+                out.push(format!(
+                    "{}:{}:{}",
+                    path.display(),
+                    i + 1,
+                    truncate(line, 300)
+                ));
             }
         }
         if matched {
@@ -462,24 +493,73 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "foo\nbar\nfoo\n").unwrap();
         let mut st = ToolState::default();
 
-        let o = run("edit", json!({"path":"a.txt","old_string":"bar","new_string":"baz"}), &dir, &mut st).await;
+        let o = run(
+            "edit",
+            json!({"path":"a.txt","old_string":"bar","new_string":"baz"}),
+            &dir,
+            &mut st,
+        )
+        .await;
         assert!(o.is_error && o.content.contains("read"));
-        let o = run("write", json!({"path":"a.txt","content":"x"}), &dir, &mut st).await;
+        let o = run(
+            "write",
+            json!({"path":"a.txt","content":"x"}),
+            &dir,
+            &mut st,
+        )
+        .await;
         assert!(o.is_error);
 
         run("read", json!({"path":"a.txt"}), &dir, &mut st).await;
-        let o = run("edit", json!({"path":"a.txt","old_string":"foo","new_string":"x"}), &dir, &mut st).await;
+        let o = run(
+            "edit",
+            json!({"path":"a.txt","old_string":"foo","new_string":"x"}),
+            &dir,
+            &mut st,
+        )
+        .await;
         assert!(o.is_error && o.content.contains("2 times"));
-        let o = run("edit", json!({"path":"a.txt","old_string":"bar","new_string":"baz"}), &dir, &mut st).await;
+        let o = run(
+            "edit",
+            json!({"path":"a.txt","old_string":"bar","new_string":"baz"}),
+            &dir,
+            &mut st,
+        )
+        .await;
         assert!(!o.is_error, "{}", o.content);
-        let o = run("edit", json!({"path":"a.txt","old_string":"foo","new_string":"q","replace_all":true}), &dir, &mut st).await;
+        let o = run(
+            "edit",
+            json!({"path":"a.txt","old_string":"foo","new_string":"q","replace_all":true}),
+            &dir,
+            &mut st,
+        )
+        .await;
         assert!(!o.is_error);
-        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "q\nbaz\nq\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "q\nbaz\nq\n"
+        );
 
-        let o = run("grep", json!({"pattern":"ba.","output_mode":"content"}), &dir, &mut st).await;
+        let o = run(
+            "grep",
+            json!({"pattern":"ba.","output_mode":"content"}),
+            &dir,
+            &mut st,
+        )
+        .await;
         assert!(o.content.contains("a.txt:2:baz"), "{}", o.content);
-        let o = run("bash", json!({"command":"echo out; echo err >&2; exit 3"}), &dir, &mut st).await;
-        assert!(o.content.contains("out") && o.content.contains("err") && o.content.contains("exit code 3"));
+        let o = run(
+            "bash",
+            json!({"command":"echo out; echo err >&2; exit 3"}),
+            &dir,
+            &mut st,
+        )
+        .await;
+        assert!(
+            o.content.contains("out")
+                && o.content.contains("err")
+                && o.content.contains("exit code 3")
+        );
         let o = run("read", json!({"__invalid_json":"{"}), &dir, &mut st).await;
         assert!(o.is_error);
         std::fs::remove_dir_all(&dir).unwrap();
