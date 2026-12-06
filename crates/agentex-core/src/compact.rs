@@ -5,7 +5,7 @@
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::ProviderConfig;
+use crate::config::{ApiKind, ProviderConfig};
 use crate::message::{Block, Message, Role, Usage};
 use crate::provider::{self, Request};
 use crate::tools::{self, Todo};
@@ -182,9 +182,8 @@ pub enum Trigger<'a> {
 }
 
 /// Summarizes everything before the split point ([`Trigger::Auto`]) or the
-/// whole history ([`Trigger::Manual`]). Thinking blocks in the kept tail are
-/// dropped: their signatures are bound to the original history, which no
-/// longer exists after the rewrite.
+/// whole history ([`Trigger::Manual`]). See [`rebuild`] for what happens to
+/// thinking in the kept tail.
 pub async fn compact(
     http: &reqwest::Client,
     cfg: &ProviderConfig,
@@ -230,13 +229,39 @@ pub async fn compact(
     if !todos.is_empty() {
         text.push_str(&format!("\n\nCurrent todo list:\n{}", todo_list(todos)));
     }
-    let mut new = vec![Message::user_text(text)];
+    let (new, new_index) = rebuild(Message::user_text(text), history, cut, cfg.api);
+    Ok(Some(Compacted {
+        history: new,
+        usage: out.usage,
+        summarized: cut,
+        new_index,
+    }))
+}
+
+/// The new history: `summary`, then the messages from `cut` on, with where
+/// each old message went.
+///
+/// On the Anthropic API thinking blocks in the kept tail are dropped: their
+/// signatures are bound to the original conversation, which no longer exists
+/// after the rewrite. OpenAI-compatible reasoning (DeepSeek, GLM) has no
+/// signature, and those APIs require it back on assistant turns that made
+/// tool calls, which a compaction in the middle of a turn keeps; so it stays.
+fn rebuild(
+    summary: Message,
+    history: &[Message],
+    cut: usize,
+    api: ApiKind,
+) -> (Vec<Message>, Vec<Option<usize>>) {
+    let mut new = vec![summary];
     let mut new_index = vec![None; history.len()];
     for (i, m) in history.iter().enumerate().skip(cut) {
         let content: Vec<Block> = m
             .content
             .iter()
-            .filter(|b| !matches!(b, Block::Thinking { .. } | Block::RedactedThinking { .. }))
+            .filter(|b| {
+                api == ApiKind::Openai
+                    || !matches!(b, Block::Thinking { .. } | Block::RedactedThinking { .. })
+            })
             .cloned()
             .collect();
         if !content.is_empty() {
@@ -247,12 +272,7 @@ pub async fn compact(
             });
         }
     }
-    Ok(Some(Compacted {
-        history: new,
-        usage: out.usage,
-        summarized: cut,
-        new_index,
-    }))
+    (new, new_index)
 }
 
 #[cfg(test)]
@@ -302,6 +322,32 @@ mod tests {
         assert_eq!(cut, h.len() - 4);
         // Small histories are left alone.
         assert_eq!(split_point(&h[..3], 12_500), None);
+    }
+
+    #[test]
+    fn kept_tail_keeps_reasoning_only_for_openai_apis() {
+        let h = vec![
+            Message::user_text("do it"),
+            assistant_tool("1"),
+            result("1", 10),
+            assistant_tool("2"),
+            result("2", 10),
+        ];
+        let thinking = |m: &Message| {
+            m.content
+                .iter()
+                .any(|b| matches!(b, Block::Thinking { .. }))
+        };
+        let (new, index) = rebuild(Message::user_text("summary"), &h, 3, ApiKind::Openai);
+        assert_eq!(new.len(), 3);
+        assert!(
+            thinking(&new[1]),
+            "DeepSeek and GLM need the reasoning back"
+        );
+        assert_eq!(index, [None, None, None, Some(1), Some(2)]);
+        let (new, _) = rebuild(Message::user_text("summary"), &h, 3, ApiKind::Anthropic);
+        assert!(!thinking(&new[1]), "signatures don't survive the rewrite");
+        assert_eq!(new[1].content.len(), 1);
     }
 
     #[test]
