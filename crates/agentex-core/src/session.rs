@@ -24,6 +24,9 @@ pub struct Session {
     pub provider: String,
     pub model: String,
     pub mode: Mode,
+    /// In plan mode: the mode an approved plan goes back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_plan_mode: Option<Mode>,
     /// Unix milliseconds.
     pub created_at: u64,
     pub updated_at: u64,
@@ -250,6 +253,7 @@ mod tests {
             provider: "anthropic".into(),
             model: "m".into(),
             mode: Mode::Plan,
+            pre_plan_mode: Some(Mode::AcceptEdits),
             created_at: 1,
             updated_at: now_ms(),
             usage: Usage {
@@ -270,6 +274,7 @@ mod tests {
             serde_json::to_value(&s.history).unwrap()
         );
         assert_eq!(back.mode, Mode::Plan);
+        assert_eq!(back.pre_plan_mode, Some(Mode::AcceptEdits));
         assert_eq!(back.usage.output_tokens, 7);
         assert_eq!(back.checkpoints[0].message_index, Some(0));
 

@@ -18,6 +18,7 @@ use agentex_core::{
     mcp::Mcp,
     message::{Block, Message, Role, Usage},
     permissions::Permissions,
+    plan::PlanReply,
     session::{self, SessionMeta},
     tools::{self, Todo},
 };
@@ -51,7 +52,8 @@ actions!(
         AllowAlways,
         AllowProject,
         Deny,
-        SkipQuestions
+        SkipQuestions,
+        KeepPlanning
     ]
 );
 
@@ -66,6 +68,8 @@ const PERMISSION_CONTEXT: &str = "Permission";
 /// The question card's. Not the permission card's: its letter keys would
 /// swallow what is typed in an "Other" answer.
 const QUESTION_CONTEXT: &str = "Question";
+/// The plan approval card's, which also has a text field.
+const PLAN_CONTEXT: &str = "Plan";
 
 /// The permission rules for `cwd`. A broken config file is reported and,
 /// since its deny rules can't be honored, every tool call asks until it is
@@ -103,6 +107,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("p", AllowProject, Some(PERMISSION_CONTEXT)),
         KeyBinding::new("escape", Deny, Some(PERMISSION_CONTEXT)),
         KeyBinding::new("escape", SkipQuestions, Some(QUESTION_CONTEXT)),
+        KeyBinding::new("escape", KeepPlanning, Some(PLAN_CONTEXT)),
     ]);
 }
 
@@ -194,6 +199,15 @@ impl PendingQuestions {
     }
 }
 
+/// A plan from exit_plan_mode waiting for approval.
+struct PendingPlan {
+    plan: Entity<TextViewState>,
+    /// What to change, for "Keep planning" (made in render, which has the
+    /// window).
+    feedback: Option<Entity<InputState>>,
+    reply: oneshot::Sender<PlanReply>,
+}
+
 /// A parsed unified diff, ready to render.
 struct DiffView {
     state: Entity<DiffState>,
@@ -282,6 +296,7 @@ struct AgentexApp {
     /// Images pasted or dropped into the composer.
     attachments: Vec<Attached>,
     questions: Option<PendingQuestions>,
+    plan: Option<PendingPlan>,
     /// Holds focus while a permission or question card waits, so its keys
     /// answer it.
     permission_focus: FocusHandle,
@@ -356,6 +371,7 @@ impl AgentexApp {
             restore_input: None,
             attachments: Vec::new(),
             questions: None,
+            plan: None,
             permission_focus: cx.focus_handle(),
             focus_permission: false,
             input,
@@ -391,7 +407,7 @@ impl AgentexApp {
     fn reset(&mut self, cx: &mut Context<Self>) {
         let mut agent =
             Agent::new(self.provider.clone(), self.cwd.clone()).with_mcp(self.mcp_for_cwd());
-        agent.mode = self.mode;
+        agent.set_mode(self.mode);
         self.install(agent, cx);
     }
 
@@ -800,6 +816,23 @@ impl AgentexApp {
                 });
                 self.focus_permission = true;
             }
+            AgentEvent::PlanApproval { plan, reply, .. } => {
+                self.plan = Some(PendingPlan {
+                    plan: cx.new(|cx| TextViewState::markdown(&plan, cx)),
+                    feedback: None,
+                    reply,
+                });
+                self.focus_permission = true;
+            }
+            AgentEvent::ModeChanged(m) => {
+                self.mode = m;
+                self.items.push(Item::Notice(match m {
+                    Mode::Plan => {
+                        "Plan mode on: the model will plan before changing anything".into()
+                    }
+                    m => format!("Plan approved; mode is back to {}", m.label()),
+                }));
+            }
             AgentEvent::Todos(t) => self.todos = t,
             AgentEvent::Usage(u) => self.usage = u,
             AgentEvent::Retrying {
@@ -835,6 +868,7 @@ impl AgentexApp {
                 self.running = false;
                 self.pending = None;
                 self.questions = None;
+                self.plan = None;
             }
         }
         if follow {
@@ -888,6 +922,21 @@ impl AgentexApp {
         if let Some(p) = self.questions.take() {
             let answers = if submit { p.answers(cx) } else { Vec::new() };
             let _ = p.reply.send(answers);
+        }
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Approves the plan, or keeps planning with the typed feedback.
+    fn answer_plan(&mut self, approve: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.plan.take() {
+            let reply = if approve {
+                PlanReply::Approve
+            } else {
+                let feedback = p.feedback.map(|f| f.read(cx).value().trim().to_string());
+                PlanReply::KeepPlanning(feedback.unwrap_or_default())
+            };
+            let _ = p.reply.send(reply);
         }
         self.input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
@@ -1481,6 +1530,60 @@ impl AgentexApp {
         )
     }
 
+    fn render_plan(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let p = self.plan.as_ref()?;
+        Some(
+            v_flex()
+                .key_context(PLAN_CONTEXT)
+                .track_focus(&self.permission_focus)
+                .w_full()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().info)
+                .child(
+                    div()
+                        .text_sm()
+                        .child("Approve this plan and start implementing?"),
+                )
+                .child(
+                    div()
+                        .id("plan")
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .px_2()
+                        .rounded_md()
+                        .bg(cx.theme().secondary)
+                        .child(TextView::new(&p.plan).selectable(true)),
+                )
+                .children(p.feedback.as_ref().map(|f| Input::new(f).small()))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("approve-plan")
+                                .primary()
+                                .small()
+                                .label("Approve")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.answer_plan(true, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("keep-planning")
+                                .ghost()
+                                .small()
+                                .label("Keep planning")
+                                .tooltip("Esc")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.answer_plan(false, window, cx)
+                                })),
+                        ),
+                ),
+        )
+    }
+
     fn render_todos(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.todos.is_empty() || self.todos.iter().all(|t| t.status == "completed") {
             return None;
@@ -1521,6 +1624,13 @@ impl Render for AgentexApp {
                 })
                 .collect();
         }
+        if let Some(p) = self.plan.as_mut()
+            && p.feedback.is_none()
+        {
+            p.feedback = Some(cx.new(|cx| {
+                InputState::new(window, cx).placeholder("What should change? (for Keep planning)")
+            }));
+        }
         if let Some(prompt) = self.restore_input.take() {
             self.input.update(cx, |s, cx| {
                 s.set_value(prompt, window, cx);
@@ -1528,7 +1638,7 @@ impl Render for AgentexApp {
             });
         }
         if std::mem::take(&mut self.focus_permission)
-            && (self.pending.is_some() || self.questions.is_some())
+            && (self.pending.is_some() || self.questions.is_some() || self.plan.is_some())
         {
             window.focus(&self.permission_focus, cx);
         }
@@ -1583,6 +1693,11 @@ impl Render for AgentexApp {
             .on_action(cx.listener(|this, _: &SkipQuestions, window, cx| {
                 this.answer_questions(false, window, cx)
             }))
+            .on_action(
+                cx.listener(|this, _: &KeepPlanning, window, cx| {
+                    this.answer_plan(false, window, cx)
+                }),
+            )
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -1630,6 +1745,7 @@ impl Render for AgentexApp {
                     .children(self.render_todos(cx))
                     .children(self.render_permission(cx))
                     .children(self.render_questions(cx))
+                    .children(self.render_plan(cx))
                     .child({
                         let this = cx.entity().downgrade();
                         v_flex()

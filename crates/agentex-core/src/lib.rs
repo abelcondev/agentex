@@ -9,6 +9,7 @@ pub mod image;
 pub mod mcp;
 pub mod message;
 pub mod permissions;
+pub mod plan;
 pub mod prompt;
 pub mod provider;
 pub mod search;
