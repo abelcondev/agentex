@@ -101,7 +101,10 @@ pub async fn complete(
 
 /// Sends the request and checks the status. Errors worth retrying come back
 /// as [`retry::Transient`].
-pub(crate) async fn send(rb: reqwest::RequestBuilder, cancel: &CancellationToken) -> Result<reqwest::Response> {
+pub(crate) async fn send(
+    rb: reqwest::RequestBuilder,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response> {
     let resp = tokio::select! {
         _ = cancel.cancelled() => bail!("cancelled"),
         r = rb.send() => r.map_err(retry::network_error)?,
@@ -114,7 +117,11 @@ pub(crate) async fn send(rb: reqwest::RequestBuilder, cancel: &CancellationToken
     let body = resp.text().await.unwrap_or_default();
     let message = format!("HTTP {status}: {}", truncate(&body, 2000));
     if retry::retryable_status(status.as_u16(), &body) {
-        return Err(retry::Transient { message, retry_after }.into());
+        return Err(retry::Transient {
+            message,
+            retry_after,
+        }
+        .into());
     }
     bail!(message)
 }
@@ -134,7 +141,9 @@ pub(crate) async fn read_sse(
             c = stream.next() => c,
         };
         let Some(chunk) = chunk else { break };
-        buf.push_str(&String::from_utf8_lossy(&chunk.map_err(retry::network_error)?).replace("\r\n", "\n"));
+        buf.push_str(
+            &String::from_utf8_lossy(&chunk.map_err(retry::network_error)?).replace("\r\n", "\n"),
+        );
         while let Some(pos) = buf.find("\n\n") {
             let event: String = buf.drain(..pos + 2).collect();
             let data: Vec<&str> = event
@@ -216,7 +225,11 @@ mod tests {
 
     async fn run(responses: Vec<String>) -> (Result<TurnOutput>, Vec<String>) {
         let cfg = config(&mock_server(responses).await);
-        let req = Request { system: "s", messages: &[Message::user_text("hi".to_string())], tools: &[] };
+        let req = Request {
+            system: "s",
+            messages: &[Message::user_text("hi".to_string())],
+            tools: &[],
+        };
         let mut events = Vec::new();
         let out = complete(
             &reqwest::Client::new(),
@@ -226,7 +239,9 @@ mod tests {
                 events.push(match ev {
                     StreamEvent::TextDelta(t) => format!("text:{t}"),
                     StreamEvent::ThinkingDelta(t) => format!("thinking:{t}"),
-                    StreamEvent::Retrying { attempt, reason, .. } => format!("retry {attempt}: {reason}"),
+                    StreamEvent::Retrying {
+                        attempt, reason, ..
+                    } => format!("retry {attempt}: {reason}"),
                 })
             },
             &CancellationToken::new(),
@@ -262,7 +277,10 @@ mod tests {
     #[tokio::test]
     async fn client_errors_are_not_retried() {
         let (out, events) = run(vec![http("400 Bad Request", "", "nope")]).await;
-        assert_eq!(format!("{:#}", out.unwrap_err()), "HTTP 400 Bad Request: nope");
+        assert_eq!(
+            format!("{:#}", out.unwrap_err()),
+            "HTTP 400 Bad Request: nope"
+        );
         assert!(events.is_empty());
     }
 
@@ -279,7 +297,12 @@ mod tests {
 
     #[tokio::test]
     async fn long_retry_after_is_not_waited_for() {
-        let (out, events) = run(vec![http("429 Too Many Requests", "retry-after: 3600\r\n", "slow down")]).await;
+        let (out, events) = run(vec![http(
+            "429 Too Many Requests",
+            "retry-after: 3600\r\n",
+            "slow down",
+        )])
+        .await;
         assert!(out.is_err());
         assert!(events.is_empty());
     }

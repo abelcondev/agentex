@@ -6,7 +6,9 @@
 use std::io::Write;
 
 use agentex_core::message::{Block, Role};
-use agentex_core::{Agent, AgentEvent, Command, Config, Decision, Mode, Session, SessionHandle, session};
+use agentex_core::{
+    Agent, AgentEvent, Command, Config, Decision, Mode, Session, SessionHandle, session,
+};
 use anyhow::{Result, bail};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 
@@ -78,7 +80,9 @@ async fn main() -> Result<()> {
     // An explicit --provider wins; otherwise a resumed session keeps its own
     // provider and model when that provider still exists.
     let keep_saved = provider.is_none()
-        && saved.as_ref().is_some_and(|s| config.providers.contains_key(&s.provider));
+        && saved
+            .as_ref()
+            .is_some_and(|s| config.providers.contains_key(&s.provider));
     let mut cfg = match (&saved, keep_saved) {
         (Some(s), true) => {
             let mut p = config.provider(Some(&s.provider))?;
@@ -152,7 +156,10 @@ enum Resume {
 
 /// Lists this folder's sessions and reads a choice. `None` if there are none
 /// or the user picks nothing.
-async fn pick_session(cwd: &std::path::Path, stdin: &mut Lines<BufReader<Stdin>>) -> Result<Option<String>> {
+async fn pick_session(
+    cwd: &std::path::Path,
+    stdin: &mut Lines<BufReader<Stdin>>,
+) -> Result<Option<String>> {
     let sessions = session::list(Some(cwd));
     if sessions.is_empty() {
         println!("no saved sessions for {}", cwd.display());
@@ -162,7 +169,11 @@ async fn pick_session(cwd: &std::path::Path, stdin: &mut Lines<BufReader<Stdin>>
         println!(
             "{CYAN}{:>2}{RESET}  {}  {DIM}{} · {} · {}{RESET}",
             i + 1,
-            if s.title.is_empty() { "(untitled)" } else { &s.title },
+            if s.title.is_empty() {
+                "(untitled)"
+            } else {
+                &s.title
+            },
             session::ago(s.updated_at),
             s.model,
             s.id
@@ -172,13 +183,25 @@ async fn pick_session(cwd: &std::path::Path, stdin: &mut Lines<BufReader<Stdin>>
     std::io::stdout().flush()?;
     let answer = stdin.next_line().await?.unwrap_or_default();
     let answer = answer.trim();
-    let n: usize = if answer.is_empty() { 1 } else { answer.parse().unwrap_or(0) };
-    Ok(sessions.get(n.wrapping_sub(1)).filter(|_| n <= 20).map(|s| s.id.clone()))
+    let n: usize = if answer.is_empty() {
+        1
+    } else {
+        answer.parse().unwrap_or(0)
+    };
+    Ok(sessions
+        .get(n.wrapping_sub(1))
+        .filter(|_| n <= 20)
+        .map(|s| s.id.clone()))
 }
 
 /// Shows the tail of a resumed conversation.
 fn print_recap(s: &Session) {
-    println!("{DIM}resumed {} · {} · {} messages{RESET}", s.id, s.cwd.display(), s.history.len());
+    println!(
+        "{DIM}resumed {} · {} · {} messages{RESET}",
+        s.id,
+        s.cwd.display(),
+        s.history.len()
+    );
     let texts: Vec<(Role, &str)> = s
         .history
         .iter()
@@ -234,14 +257,21 @@ async fn run_turn(
                 }
                 print!("{t}");
             }
-            AgentEvent::ToolCall { name, summary, diff, .. } => {
+            AgentEvent::ToolCall {
+                name,
+                summary,
+                diff,
+                ..
+            } => {
                 streamed = false;
                 println!("\n{CYAN}● {name}{RESET} {summary}");
                 if let Some(d) = diff {
                     print_diff(&d);
                 }
             }
-            AgentEvent::ToolResult { content, is_error, .. } => {
+            AgentEvent::ToolResult {
+                content, is_error, ..
+            } => {
                 let color = if is_error { RED } else { DIM };
                 let lines: Vec<&str> = content.lines().collect();
                 for l in lines.iter().take(6) {
@@ -251,7 +281,12 @@ async fn run_turn(
                     println!("{DIM}  │ … {} more lines{RESET}", lines.len() - 6);
                 }
             }
-            AgentEvent::PermissionRequest { tool, summary, reply, .. } => {
+            AgentEvent::PermissionRequest {
+                tool,
+                summary,
+                reply,
+                ..
+            } => {
                 print!("{CYAN}? allow {tool}: {summary}{RESET}  [y]es / [a]lways / [n]o: ");
                 std::io::stdout().flush()?;
                 let answer = stdin.next_line().await?.unwrap_or_default();
@@ -271,18 +306,35 @@ async fn run_turn(
                     println!("{DIM}  {mark} {}{RESET}", t.content);
                 }
             }
-            AgentEvent::Retrying { attempt, max, delay, reason } => {
-                let discarded = if streamed { "; partial response discarded" } else { "" };
+            AgentEvent::Retrying {
+                attempt,
+                max,
+                delay,
+                reason,
+            } => {
+                let discarded = if streamed {
+                    "; partial response discarded"
+                } else {
+                    ""
+                };
                 println!(
                     "\n{DIM}[retrying ({attempt}/{max}) in {:.1}s{discarded}: {}]{RESET}",
                     delay.as_secs_f32(),
-                    reason.lines().next().unwrap_or("").chars().take(200).collect::<String>()
+                    reason
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
                 );
                 streamed = false;
             }
             AgentEvent::Usage(u) => usage = Some(u),
             AgentEvent::Compacted { summarized, kept } => {
-                println!("{DIM}[compacted: {summarized} earlier messages summarized, {kept} kept]{RESET}");
+                println!(
+                    "{DIM}[compacted: {summarized} earlier messages summarized, {kept} kept]{RESET}"
+                );
             }
             AgentEvent::Error(e) => println!("\n{RED}error: {e}{RESET}"),
             AgentEvent::TurnEnded => {
@@ -322,6 +374,9 @@ fn print_diff(diff: &str) {
         println!("{color}  │ {l}{RESET}");
     }
     if lines.len() > MAX_DIFF_LINES {
-        println!("{DIM}  │ … {} more lines{RESET}", lines.len() - MAX_DIFF_LINES);
+        println!(
+            "{DIM}  │ … {} more lines{RESET}",
+            lines.len() - MAX_DIFF_LINES
+        );
     }
 }

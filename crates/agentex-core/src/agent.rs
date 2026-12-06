@@ -80,7 +80,10 @@ pub enum AgentEvent {
     },
     Todos(Vec<Todo>),
     /// Older history was replaced by a summary.
-    Compacted { summarized: usize, kept: usize },
+    Compacted {
+        summarized: usize,
+        kept: usize,
+    },
     /// A request failed with a transient error and will be sent again after
     /// `delay`. UIs drop what was streamed for it so far.
     Retrying {
@@ -212,20 +215,31 @@ impl Agent {
                 let _ = tx.send(match ev {
                     StreamEvent::TextDelta(t) => AgentEvent::TextDelta(t),
                     StreamEvent::ThinkingDelta(t) => AgentEvent::ThinkingDelta(t),
-                    StreamEvent::Retrying { attempt, max, delay, reason } => {
-                        AgentEvent::Retrying { attempt, max, delay, reason }
-                    }
+                    StreamEvent::Retrying {
+                        attempt,
+                        max,
+                        delay,
+                        reason,
+                    } => AgentEvent::Retrying {
+                        attempt,
+                        max,
+                        delay,
+                        reason,
+                    },
                 });
             };
-            let out = match provider::complete(&self.http, &self.provider, &req, &mut on_event, cancel).await {
-                Ok(out) => out,
-                Err(e) => {
-                    if !cancel.is_cancelled() {
-                        let _ = tx.send(AgentEvent::Error(format!("{e:#}")));
+            let out =
+                match provider::complete(&self.http, &self.provider, &req, &mut on_event, cancel)
+                    .await
+                {
+                    Ok(out) => out,
+                    Err(e) => {
+                        if !cancel.is_cancelled() {
+                            let _ = tx.send(AgentEvent::Error(format!("{e:#}")));
+                        }
+                        break;
                     }
-                    break;
-                }
-            };
+                };
             self.usage.add(out.usage);
             self.context_tokens = out.context_tokens;
             let _ = tx.send(AgentEvent::Usage(self.usage));
@@ -234,7 +248,9 @@ impl Agent {
                 .blocks
                 .iter()
                 .filter_map(|b| match b {
-                    Block::ToolUse { id, name, input } => Some((id.clone(), name.clone(), input.clone())),
+                    Block::ToolUse { id, name, input } => {
+                        Some((id.clone(), name.clone(), input.clone()))
+                    }
                     _ => None,
                 })
                 .collect();
@@ -277,7 +293,10 @@ impl Agent {
                     ("Cancelled by user.".to_string(), true)
                 } else if truncated {
                     ("Not run: the response was cut off by max_tokens. Retry with a smaller call.".into(), true)
-                } else if let Some(reason) = self.check_permission(&name, &summary, diff, tx, cancel).await {
+                } else if let Some(reason) = self
+                    .check_permission(&name, &summary, diff, tx, cancel)
+                    .await
+                {
                     (reason, true)
                 } else {
                     let o = tools::execute(&name, &input, &self.cwd, &mut self.state, cancel).await;
@@ -313,15 +332,30 @@ impl Agent {
 
     /// Replaces older history with a summary. Failures are reported and the
     /// conversation continues uncompacted.
-    pub async fn compact(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>, cancel: &CancellationToken) {
-        match crate::compact::compact(&self.http, &self.provider, &self.history, &self.state.todos, cancel).await {
+    pub async fn compact(
+        &mut self,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) {
+        match crate::compact::compact(
+            &self.http,
+            &self.provider,
+            &self.history,
+            &self.state.todos,
+            cancel,
+        )
+        .await
+        {
             Ok(Some(c)) => {
                 self.usage.add(c.usage);
                 self.history = c.history;
                 // Unknown until the next request reports it.
                 self.context_tokens = 0;
                 let _ = tx.send(AgentEvent::Usage(self.usage));
-                let _ = tx.send(AgentEvent::Compacted { summarized: c.summarized, kept: self.history.len() - 1 });
+                let _ = tx.send(AgentEvent::Compacted {
+                    summarized: c.summarized,
+                    kept: self.history.len() - 1,
+                });
             }
             Ok(None) => {}
             Err(e) if !cancel.is_cancelled() => {
@@ -344,7 +378,10 @@ impl Agent {
         let ask = match (self.mode, kind) {
             (_, ToolKind::ReadOnly) | (Mode::Bypass, _) => false,
             (Mode::Plan, _) => {
-                return Some("Refused: plan mode is read-only. Describe the change instead of making it.".into());
+                return Some(
+                    "Refused: plan mode is read-only. Describe the change instead of making it."
+                        .into(),
+                );
             }
             (Mode::AcceptEdits, ToolKind::Edit) => false,
             _ => !self.always_allow.contains(name),
@@ -380,7 +417,11 @@ fn last_todos(history: &[Message]) -> Vec<Todo> {
         .iter()
         .flat_map(|m| &m.content)
         .filter_map(|b| match b {
-            Block::ToolResult { tool_use_id, is_error: true, .. } => Some(tool_use_id.as_str()),
+            Block::ToolResult {
+                tool_use_id,
+                is_error: true,
+                ..
+            } => Some(tool_use_id.as_str()),
             _ => None,
         })
         .collect();
@@ -389,7 +430,9 @@ fn last_todos(history: &[Message]) -> Vec<Todo> {
         .rev()
         .flat_map(|m| m.content.iter().rev())
         .find_map(|b| match b {
-            Block::ToolUse { id, name, input } if name == "todo_write" && !failed.contains(id.as_str()) => {
+            Block::ToolUse { id, name, input }
+                if name == "todo_write" && !failed.contains(id.as_str()) =>
+            {
                 serde_json::from_value(input["todos"].clone()).ok()
             }
             _ => None,
@@ -439,7 +482,8 @@ impl SessionHandle {
                         let _ = ev_tx.send(AgentEvent::TurnStarted);
                         agent.compact(&ev_tx, &token).await;
                         if let Err(e) = agent.save() {
-                            let _ = ev_tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
+                            let _ = ev_tx
+                                .send(AgentEvent::Error(format!("could not save session: {e:#}")));
                         }
                         let _ = ev_tx.send(AgentEvent::TurnEnded);
                     }
@@ -450,7 +494,13 @@ impl SessionHandle {
                 }
             }
         });
-        (Self { cmd: cmd_tx, cancel }, ev_rx)
+        (
+            Self {
+                cmd: cmd_tx,
+                cancel,
+            },
+            ev_rx,
+        )
     }
 
     pub fn send(&self, cmd: Command) {

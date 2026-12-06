@@ -131,12 +131,42 @@ fn presets() -> Vec<ProviderConfig> {
             prompt_cache: true,
             eager_tools: true,
             fallbacks: true,
-            ..basic("anthropic", Anthropic, "https://api.anthropic.com", "claude-opus-5-5", "")
+            ..basic(
+                "anthropic",
+                Anthropic,
+                "https://api.anthropic.com",
+                "claude-opus-5-5",
+                "",
+            )
         },
-        basic("deepseek", Openai, "https://api.deepseek.com", "deepseek-v4-pro", "DEEPSEEK_API_KEY"),
-        basic("deepseek-anthropic", Anthropic, "https://api.deepseek.com/anthropic", "deepseek-v4-pro", "DEEPSEEK_API_KEY"),
-        basic("zai", Anthropic, "https://api.z.ai/api/anthropic", "GLM-5.4", "ZAI_API_KEY"),
-        basic("zai-openai", Openai, "https://api.z.ai/api/paas/v4", "GLM-5.4", "ZAI_API_KEY"),
+        basic(
+            "deepseek",
+            Openai,
+            "https://api.deepseek.com",
+            "deepseek-v4-pro",
+            "DEEPSEEK_API_KEY",
+        ),
+        basic(
+            "deepseek-anthropic",
+            Anthropic,
+            "https://api.deepseek.com/anthropic",
+            "deepseek-v4-pro",
+            "DEEPSEEK_API_KEY",
+        ),
+        basic(
+            "zai",
+            Anthropic,
+            "https://api.z.ai/api/anthropic",
+            "GLM-5.4",
+            "ZAI_API_KEY",
+        ),
+        basic(
+            "zai-openai",
+            Openai,
+            "https://api.z.ai/api/paas/v4",
+            "GLM-5.4",
+            "ZAI_API_KEY",
+        ),
     ]
 }
 
@@ -158,7 +188,11 @@ impl Config {
         // First preset whose key is in the environment, else anthropic.
         let detected = presets
             .iter()
-            .find(|p| p.api_key_env.iter().any(|v| std::env::var(v).is_ok_and(|k| !k.is_empty())))
+            .find(|p| {
+                p.api_key_env
+                    .iter()
+                    .any(|v| std::env::var(v).is_ok_and(|k| !k.is_empty()))
+            })
             .map_or_else(|| "anthropic".to_string(), |p| p.name.clone());
         let mut providers: BTreeMap<String, ProviderConfig> =
             presets.into_iter().map(|p| (p.name.clone(), p)).collect();
@@ -228,34 +262,44 @@ impl ProviderConfig {
         }
         for var in &self.api_key_env {
             if let Ok(v) = std::env::var(var)
-                && !v.trim().is_empty() {
-                    // ANTHROPIC_AUTH_TOKEN is a bearer token, everything else is a key.
-                    return Ok(if var.ends_with("AUTH_TOKEN") {
-                        Credential::Bearer(v)
-                    } else {
-                        Credential::ApiKey(v)
-                    });
-                }
+                && !v.trim().is_empty()
+            {
+                // ANTHROPIC_AUTH_TOKEN is a bearer token, everything else is a key.
+                return Ok(if var.ends_with("AUTH_TOKEN") {
+                    Credential::Bearer(v)
+                } else {
+                    Credential::ApiKey(v)
+                });
+            }
         }
         if self.keychain
-            && let Some(k) = keychain::get(&self.name)? {
-                return Ok(Credential::ApiKey(k));
-            }
+            && let Some(k) = keychain::get(&self.name)?
+        {
+            return Ok(Credential::ApiKey(k));
+        }
         if let Some(cmd) = &self.api_key_cmd
-            && let Ok(out) = std::process::Command::new("sh").arg("-c").arg(cmd).output() {
-                let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if out.status.success() && !token.is_empty() {
-                    return Ok(Credential::Bearer(token));
-                }
+            && let Ok(out) = std::process::Command::new("sh").arg("-c").arg(cmd).output()
+        {
+            let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if out.status.success() && !token.is_empty() {
+                return Ok(Credential::Bearer(token));
             }
+        }
         let mut sources: Vec<String> = self.api_key_env.clone();
         if self.keychain {
             sources.push("a key in the Keychain".into());
         }
         if sources.is_empty() {
-            bail!("no credentials for provider '{}': add an API key in Settings", self.name)
+            bail!(
+                "no credentials for provider '{}': add an API key in Settings",
+                self.name
+            )
         }
-        bail!("no credentials for provider '{}': set {}", self.name, sources.join(" or "))
+        bail!(
+            "no credentials for provider '{}': set {}",
+            self.name,
+            sources.join(" or ")
+        )
     }
 }
 

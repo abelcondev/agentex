@@ -2,7 +2,10 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{Request, StreamEvent, TurnOutput, parse_tool_input, read_sse, retryable_stream_error, send, transient};
+use super::{
+    Request, StreamEvent, TurnOutput, parse_tool_input, read_sse, retryable_stream_error, send,
+    transient,
+};
 use crate::config::{Credential, ProviderConfig};
 use crate::message::{Block, Role, StopReason};
 
@@ -106,7 +109,10 @@ pub async fn complete(
     let token = match cfg.credential()? {
         Credential::ApiKey(k) | Credential::Bearer(k) => k,
     };
-    let rb = http.post(url).bearer_auth(token).json(&build_body(cfg, req));
+    let rb = http
+        .post(url)
+        .bearer_auth(token)
+        .json(&build_body(cfg, req));
     let resp = send(rb, cancel).await?;
 
     let mut out = TurnOutput::default();
@@ -204,7 +210,10 @@ pub async fn complete(
         });
     }
     // Some providers report "stop" even when tool calls are present.
-    if out.blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }))
+    if out
+        .blocks
+        .iter()
+        .any(|b| matches!(b, Block::ToolUse { .. }))
         && out.stop_reason == StopReason::EndTurn
     {
         out.stop_reason = StopReason::ToolUse;

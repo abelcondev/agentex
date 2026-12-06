@@ -18,10 +18,22 @@ pub fn unified(path: &str, old: &str, new: &str) -> String {
     let diff = TextDiff::configure()
         .timeout(Duration::from_millis(500))
         .diff_lines(old, new);
-    let from = if old.is_empty() { "/dev/null".to_string() } else { format!("a/{path}") };
-    let to = if new.is_empty() { "/dev/null".to_string() } else { format!("b/{path}") };
+    let from = if old.is_empty() {
+        "/dev/null".to_string()
+    } else {
+        format!("a/{path}")
+    };
+    let to = if new.is_empty() {
+        "/dev/null".to_string()
+    } else {
+        format!("b/{path}")
+    };
     let mut out = format!("--- {from}\n+++ {to}\n");
-    for hunk in diff.unified_diff().context_radius(CONTEXT_LINES).iter_hunks() {
+    for hunk in diff
+        .unified_diff()
+        .context_radius(CONTEXT_LINES)
+        .iter_hunks()
+    {
         out.push_str(&hunk.to_string());
         if !out.ends_with('\n') {
             out.push('\n');
@@ -68,7 +80,13 @@ pub fn from_input(name: &str, input: &Value) -> Option<String> {
         "edit" => {
             let (old, new) = (input["old_string"].as_str()?, input["new_string"].as_str()?);
             // Line diffs need a trailing newline on both sides to pair the last lines.
-            let nl = |s: &str| if s.ends_with('\n') { s.to_string() } else { format!("{s}\n") };
+            let nl = |s: &str| {
+                if s.ends_with('\n') {
+                    s.to_string()
+                } else {
+                    format!("{s}\n")
+                }
+            };
             Some(unified(path, &nl(old), &nl(new)))
         }
         _ => None,
@@ -105,7 +123,10 @@ mod tests {
         // New file: all additions from /dev/null.
         let input = json!({"path": "new.txt", "content": "a\nb\n"});
         let d = for_call("write", &input, &dir).unwrap();
-        assert!(d.starts_with("--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+a\n+b\n"), "{d}");
+        assert!(
+            d.starts_with("--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1,2 @@\n+a\n+b\n"),
+            "{d}"
+        );
 
         // Overwrite with the same content: empty diff.
         let input = json!({"path": "f.txt", "content": text});

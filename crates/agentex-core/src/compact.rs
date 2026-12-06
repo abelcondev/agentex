@@ -80,14 +80,30 @@ fn transcript(messages: &[Message], max_chars: usize) -> String {
         for b in &m.content {
             match (m.role, b) {
                 (Role::User, Block::Text { text }) => out.push_str(&format!("\n## User\n{text}\n")),
-                (Role::Assistant, Block::Text { text }) => out.push_str(&format!("\n## Assistant\n{text}\n")),
-                (_, Block::ToolUse { name, input, .. }) => {
-                    out.push_str(&format!("\n## Tool call: {name}\n{}\n", tool_input(name, input)))
+                (Role::Assistant, Block::Text { text }) => {
+                    out.push_str(&format!("\n## Assistant\n{text}\n"))
                 }
-                (_, Block::ToolResult { content, is_error, .. }) => {
-                    let label = if *is_error { "Tool error" } else { "Tool result" };
+                (_, Block::ToolUse { name, input, .. }) => out.push_str(&format!(
+                    "\n## Tool call: {name}\n{}\n",
+                    tool_input(name, input)
+                )),
+                (
+                    _,
+                    Block::ToolResult {
+                        content, is_error, ..
+                    },
+                ) => {
+                    let label = if *is_error {
+                        "Tool error"
+                    } else {
+                        "Tool result"
+                    };
                     let cut = provider::truncate(content, TOOL_OUTPUT_CHARS);
-                    let more = if cut.len() < content.len() { "\n… [cut]" } else { "" };
+                    let more = if cut.len() < content.len() {
+                        "\n… [cut]"
+                    } else {
+                        ""
+                    };
                     out.push_str(&format!("\n## {label}\n{cut}{more}\n"));
                 }
                 _ => {}
@@ -152,7 +168,11 @@ pub async fn compact(
         transcript(&history[..cut], max_chars)
     );
     let messages = [Message::user_text(prompt)];
-    let req = Request { system: SYSTEM, messages: &messages, tools: &[] };
+    let req = Request {
+        system: SYSTEM,
+        messages: &messages,
+        tools: &[],
+    };
     let mut cfg = cfg.clone();
     cfg.max_tokens = cfg.max_tokens.min(8192);
     let out = provider::complete(http, &cfg, &req, &mut |_| {}, cancel).await?;
@@ -173,16 +193,27 @@ pub async fn compact(
         text.push_str(&format!("\n\nCurrent todo list:\n{}", todo_list(todos)));
     }
     let mut new = vec![Message::user_text(text)];
-    new.extend(history[cut..].iter().map(|m| Message {
-        role: m.role,
-        content: m
-            .content
+    new.extend(
+        history[cut..]
             .iter()
-            .filter(|b| !matches!(b, Block::Thinking { .. } | Block::RedactedThinking { .. }))
-            .cloned()
-            .collect(),
-    }).filter(|m| !m.content.is_empty()));
-    Ok(Some(Compacted { history: new, usage: out.usage, summarized: cut }))
+            .map(|m| Message {
+                role: m.role,
+                content: m
+                    .content
+                    .iter()
+                    .filter(|b| {
+                        !matches!(b, Block::Thinking { .. } | Block::RedactedThinking { .. })
+                    })
+                    .cloned()
+                    .collect(),
+            })
+            .filter(|m| !m.content.is_empty()),
+    );
+    Ok(Some(Compacted {
+        history: new,
+        usage: out.usage,
+        summarized: cut,
+    }))
 }
 
 #[cfg(test)]
@@ -194,8 +225,15 @@ mod tests {
         Message {
             role: Role::Assistant,
             content: vec![
-                Block::Thinking { thinking: "t".into(), signature: Some("s".into()) },
-                Block::ToolUse { id: id.into(), name: "read".into(), input: json!({"path": "a"}) },
+                Block::Thinking {
+                    thinking: "t".into(),
+                    signature: Some("s".into()),
+                },
+                Block::ToolUse {
+                    id: id.into(),
+                    name: "read".into(),
+                    input: json!({"path": "a"}),
+                },
             ],
         }
     }
@@ -203,7 +241,11 @@ mod tests {
     fn result(id: &str, size: usize) -> Message {
         Message {
             role: Role::User,
-            content: vec![Block::ToolResult { tool_use_id: id.into(), content: "x".repeat(size), is_error: false }],
+            content: vec![Block::ToolResult {
+                tool_use_id: id.into(),
+                content: "x".repeat(size),
+                is_error: false,
+            }],
         }
     }
 
@@ -224,7 +266,11 @@ mod tests {
 
     #[test]
     fn transcript_cuts_tool_output_and_keeps_the_end() {
-        let h = vec![Message::user_text("start"), assistant_tool("1"), result("1", 5000)];
+        let h = vec![
+            Message::user_text("start"),
+            assistant_tool("1"),
+            result("1", 5000),
+        ];
         let t = transcript(&h, 100_000);
         assert!(t.contains("## User\nstart") && t.contains("… [cut]"));
         assert!(t.len() < 2000);

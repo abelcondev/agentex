@@ -18,9 +18,11 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      # rustup reads rust-toolchain.toml; clippy comes with that toolchain.
+      # rustup reads rust-toolchain.toml; add clippy and rustfmt to that toolchain.
       - name: Toolchain
-        run: rustup show active-toolchain && rustup component add clippy
+        run: rustup show active-toolchain && rustup component add clippy rustfmt
+      - name: Format
+        run: cargo fmt --all --check
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --workspace --all-targets --locked

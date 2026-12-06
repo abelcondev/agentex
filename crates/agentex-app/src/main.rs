@@ -6,7 +6,8 @@ mod settings;
 use std::path::PathBuf;
 
 use agentex_core::{
-    Agent, AgentEvent, Command, compact, Config, diff, Decision, Mode, ProviderConfig, Session, SessionHandle,
+    Agent, AgentEvent, Command, Config, Decision, Mode, ProviderConfig, Session, SessionHandle,
+    compact, diff,
     message::{Block, Message, Role, Usage},
     session::{self, SessionMeta},
     tools::{self, Todo},
@@ -21,13 +22,24 @@ use gpui_kit::component::{
     text::{TextView, TextViewState},
     v_flex,
 };
-use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
 use tokio::sync::oneshot;
 
 use settings::{SettingsEvent, SettingsPanel};
 
-actions!(agentex, [Stop, CycleMode, NewSession, OpenFolder, Allow, AllowAlways, Deny]);
+actions!(
+    agentex,
+    [
+        Stop,
+        CycleMode,
+        NewSession,
+        OpenFolder,
+        Allow,
+        AllowAlways,
+        Deny
+    ]
+);
 
 /// The window's key context, the chat composer's and the permission card's.
 const APP_CONTEXT: &str = "Agentex";
@@ -98,7 +110,13 @@ impl DiffView {
         // The two ---/+++ lines stand in for the file header row.
         let rows = patch.lines().count();
         let state = cx.new(|cx| DiffState::new(files, cx));
-        Some(Self { state, rows, added, removed, line_numbers })
+        Some(Self {
+            state,
+            rows,
+            added,
+            removed,
+            line_numbers,
+        })
     }
 
     fn render(&self, cx: &App) -> impl IntoElement + use<> {
@@ -167,13 +185,16 @@ impl AgentexApp {
             TextareaState::new(window, cx)
                 .auto_grow(1, 10)
                 .submit_on_enter(true)
-                .placeholder("Ask agentex to do something… (Enter to send, Shift+Enter for a newline)")
+                .placeholder(
+                    "Ask agentex to do something… (Enter to send, Shift+Enter for a newline)",
+                )
         });
-        let subscription = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { shift: false, .. } = ev {
-                this.submit(window, cx);
-            }
-        });
+        let subscription =
+            cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = ev {
+                    this.submit(window, cx);
+                }
+            });
         input.update(cx, |s, cx| s.focus(window, cx));
 
         let agent = Agent::new(provider.clone(), cwd.clone());
@@ -202,7 +223,8 @@ impl AgentexApp {
             _subscriptions: vec![subscription],
         };
         if let Some(prompt) = initial_prompt {
-            this.input.update(cx, |s, cx| s.set_value(prompt, window, cx));
+            this.input
+                .update(cx, |s, cx| s.set_value(prompt, window, cx));
             this.submit(window, cx);
         }
         this
@@ -323,7 +345,13 @@ impl AgentexApp {
                 Some(Item::Thinking(s)) => s.push_str(&t),
                 _ => self.items.push(Item::Thinking(t)),
             },
-            AgentEvent::ToolCall { id, name, summary, diff, .. } => {
+            AgentEvent::ToolCall {
+                id,
+                name,
+                summary,
+                diff,
+                ..
+            } => {
                 let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
                 self.items.push(Item::Tool {
                     id,
@@ -334,32 +362,66 @@ impl AgentexApp {
                     expanded: false,
                 })
             }
-            AgentEvent::ToolResult { id, content, is_error } => {
+            AgentEvent::ToolResult {
+                id,
+                content,
+                is_error,
+            } => {
                 for item in self.items.iter_mut().rev() {
-                    if let Item::Tool { id: tid, output, expanded, .. } = item
-                        && *tid == id {
-                            *output = Some((content, is_error));
-                            *expanded = is_error;
-                            break;
-                        }
+                    if let Item::Tool {
+                        id: tid,
+                        output,
+                        expanded,
+                        ..
+                    } = item
+                        && *tid == id
+                    {
+                        *output = Some((content, is_error));
+                        *expanded = is_error;
+                        break;
+                    }
                 }
             }
-            AgentEvent::PermissionRequest { tool, summary, diff, reply } => {
+            AgentEvent::PermissionRequest {
+                tool,
+                summary,
+                diff,
+                reply,
+            } => {
                 let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
-                self.pending = Some(PendingPermission { tool, summary, diff, reply });
+                self.pending = Some(PendingPermission {
+                    tool,
+                    summary,
+                    diff,
+                    reply,
+                });
                 self.focus_permission = true;
             }
             AgentEvent::Todos(t) => self.todos = t,
             AgentEvent::Usage(u) => self.usage = u,
-            AgentEvent::Retrying { attempt, max, delay, reason } => {
+            AgentEvent::Retrying {
+                attempt,
+                max,
+                delay,
+                reason,
+            } => {
                 // The request starts over; drop what it had streamed.
-                while matches!(self.items.last(), Some(Item::Assistant(_) | Item::Thinking(_))) {
+                while matches!(
+                    self.items.last(),
+                    Some(Item::Assistant(_) | Item::Thinking(_))
+                ) {
                     self.items.pop();
                 }
                 self.items.push(Item::Notice(format!(
                     "Retrying ({attempt}/{max}) in {:.1}s — {}",
                     delay.as_secs_f32(),
-                    reason.lines().next().unwrap_or("").chars().take(200).collect::<String>()
+                    reason
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
                 )));
             }
             AgentEvent::Error(e) => self.items.push(Item::Error(e)),
@@ -430,13 +492,14 @@ impl AgentexApp {
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = paths.await
-                && let Some(dir) = paths.pop() {
-                    launch::remember_folder(&dir);
-                    let _ = this.update(cx, |this, cx| {
-                        this.cwd = dir;
-                        this.reset(cx);
-                    });
-                }
+                && let Some(dir) = paths.pop()
+            {
+                launch::remember_folder(&dir);
+                let _ = this.update(cx, |this, cx| {
+                    this.cwd = dir;
+                    this.reset(cx);
+                });
+            }
         })
         .detach();
     }
@@ -487,7 +550,11 @@ impl AgentexApp {
                 Button::new("history")
                     .ghost()
                     .small()
-                    .label(if self.past.is_some() { "Close history" } else { "History" })
+                    .label(if self.past.is_some() {
+                        "Close history"
+                    } else {
+                        "History"
+                    })
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
             )
             .child(
@@ -526,7 +593,14 @@ impl AgentexApp {
                 .border_color(theme.border)
                 .child(last_lines(text, 3))
                 .into_any_element(),
-            Item::Tool { name, summary, diff, output, expanded, .. } => {
+            Item::Tool {
+                name,
+                summary,
+                diff,
+                output,
+                expanded,
+                ..
+            } => {
                 let (dot, color) = match output {
                     None => ("○", theme.muted_foreground),
                     Some((_, false)) => ("●", theme.success),
@@ -612,11 +686,21 @@ impl AgentexApp {
         v_flex()
             .w_full()
             .gap_1()
-            .child(div().text_sm().text_color(theme.muted_foreground).pb_2().child("Sessions in this folder"))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .pb_2()
+                    .child("Sessions in this folder"),
+            )
             .children(past.iter().enumerate().map(|(ix, m)| {
                 let id = m.id.clone();
                 let current = m.id == self.session_id;
-                let title = if m.title.is_empty() { "(untitled)".to_string() } else { m.title.clone() };
+                let title = if m.title.is_empty() {
+                    "(untitled)".to_string()
+                } else {
+                    m.title.clone()
+                };
                 v_flex()
                     .id(("session", ix))
                     .w_full()
@@ -626,12 +710,23 @@ impl AgentexApp {
                     .cursor_pointer()
                     .when(current, |d| d.bg(theme.secondary))
                     .hover(|d| d.bg(theme.muted))
-                    .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(title))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(title),
+                    )
                     .child(
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child(format!("{} · {} · {}", session::ago(m.updated_at), m.model, m.id)),
+                            .child(format!(
+                                "{} · {} · {}",
+                                session::ago(m.updated_at),
+                                m.model,
+                                m.id
+                            )),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.open_session(&id, cx)))
             }))
@@ -670,7 +765,9 @@ impl AgentexApp {
                                 .small()
                                 .label("Allow")
                                 .tooltip("Enter")
-                                .on_click(cx.listener(|this, _, window, cx| this.respond(Decision::Allow, window, cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.respond(Decision::Allow, window, cx)
+                                })),
                         )
                         .child(
                             Button::new("always")
@@ -678,7 +775,9 @@ impl AgentexApp {
                                 .small()
                                 .label(format!("Always allow {}", p.tool))
                                 .tooltip("A")
-                                .on_click(cx.listener(|this, _, window, cx| this.respond(Decision::AllowAlways, window, cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.respond(Decision::AllowAlways, window, cx)
+                                })),
                         )
                         .child(
                             Button::new("deny")
@@ -686,7 +785,9 @@ impl AgentexApp {
                                 .small()
                                 .label("Deny")
                                 .tooltip("Esc")
-                                .on_click(cx.listener(|this, _, window, cx| this.respond(Decision::Deny, window, cx))),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.respond(Decision::Deny, window, cx)
+                                })),
                         ),
                 ),
         )
@@ -696,18 +797,24 @@ impl AgentexApp {
         if self.todos.is_empty() || self.todos.iter().all(|t| t.status == "completed") {
             return None;
         }
-        Some(v_flex().w_full().gap_0p5().text_xs().children(self.todos.iter().map(|t| {
-            let (mark, color) = match t.status.as_str() {
-                "completed" => ("✔", cx.theme().muted_foreground),
-                "in_progress" => ("▸", cx.theme().foreground),
-                _ => ("○", cx.theme().muted_foreground),
-            };
-            h_flex()
-                .gap_2()
-                .text_color(color)
-                .child(mark)
-                .child(t.content.clone())
-        })))
+        Some(
+            v_flex()
+                .w_full()
+                .gap_0p5()
+                .text_xs()
+                .children(self.todos.iter().map(|t| {
+                    let (mark, color) = match t.status.as_str() {
+                        "completed" => ("✔", cx.theme().muted_foreground),
+                        "in_progress" => ("▸", cx.theme().foreground),
+                        _ => ("○", cx.theme().muted_foreground),
+                    };
+                    h_flex()
+                        .gap_2()
+                        .text_color(color)
+                        .child(mark)
+                        .child(t.content.clone())
+                })),
+        )
     }
 }
 
@@ -742,11 +849,17 @@ impl Render for AgentexApp {
             .on_action(cx.listener(|this, _: &CycleMode, _, cx| this.cycle_mode(cx)))
             .on_action(cx.listener(|this, _: &NewSession, _, cx| this.reset(cx)))
             .on_action(cx.listener(|this, _: &OpenFolder, _, cx| this.open_folder(cx)))
-            .on_action(cx.listener(|this, _: &Allow, window, cx| this.respond(Decision::Allow, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &Allow, window, cx| {
+                    this.respond(Decision::Allow, window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &AllowAlways, window, cx| {
                 this.respond(Decision::AllowAlways, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &Deny, window, cx| this.respond(Decision::Deny, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &Deny, window, cx| this.respond(Decision::Deny, window, cx)),
+            )
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -772,7 +885,10 @@ impl Render for AgentexApp {
                                         .pt_24()
                                         .text_center()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(format!("What should we build in {}?", self.cwd.display())),
+                                        .child(format!(
+                                            "What should we build in {}?",
+                                            self.cwd.display()
+                                        )),
                                 )
                             })
                             .children(history)
@@ -789,7 +905,11 @@ impl Render for AgentexApp {
                     .gap_2()
                     .children(self.render_todos(cx))
                     .children(self.render_permission(cx))
-                    .child(div().key_context(COMPOSER_CONTEXT).child(Textarea::new(&self.input)))
+                    .child(
+                        div()
+                            .key_context(COMPOSER_CONTEXT)
+                            .child(Textarea::new(&self.input)),
+                    )
                     .child(
                         h_flex()
                             .gap_2()
@@ -810,7 +930,9 @@ impl Render for AgentexApp {
                                     .primary()
                                     .small()
                                     .label("Send")
-                                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.submit(window, cx)),
+                                    )
                             }),
                     ),
             )
@@ -831,7 +953,9 @@ fn items_from_history(history: &[Message], cx: &mut Context<AgentexApp>) -> Vec<
                     let state = cx.new(|cx| TextViewState::markdown(text, cx));
                     items.push(Item::Assistant(state));
                 }
-                (Role::Assistant, Block::Thinking { thinking, .. }) if !thinking.trim().is_empty() => {
+                (Role::Assistant, Block::Thinking { thinking, .. })
+                    if !thinking.trim().is_empty() =>
+                {
                     items.push(Item::Thinking(thinking.clone()))
                 }
                 (_, Block::ToolUse { id, name, input }) => items.push(Item::Tool {
@@ -843,7 +967,14 @@ fn items_from_history(history: &[Message], cx: &mut Context<AgentexApp>) -> Vec<
                     output: None,
                     expanded: false,
                 }),
-                (_, Block::ToolResult { tool_use_id, content, is_error }) => {
+                (
+                    _,
+                    Block::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    },
+                ) => {
                     for item in items.iter_mut().rev() {
                         if let Item::Tool { id, output, .. } = item
                             && id == tool_use_id

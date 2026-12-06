@@ -131,10 +131,11 @@ summarized), `effort`, `prompt_cache`, `eager_tools`, `fallbacks`. The
 ## Development
 
 ```sh
+cargo fmt --all --check
 cargo build --workspace --all-targets
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
 CI (`.github/workflows/ci.yml`) runs exactly these on macOS for every push to
-`main` and every pull request; a clippy warning fails the build.
+`main` and every pull request; unformatted code or a clippy warning fails the build (`cargo fmt --all` fixes the first).
