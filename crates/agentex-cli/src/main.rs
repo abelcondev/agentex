@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::sync::Arc;
 
 use agentex_core::agent::Prompt;
 use agentex_core::checkpoint::Scope;
@@ -65,7 +66,8 @@ async fn main() -> Result<()> {
                      @path/to.png in a prompt attaches that image (PNG, JPEG, GIF, WebP)\n\n\
                      lines typed while the agent works are sent as followup = \"queue\" (the\n\
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
-                     commands: /init [notes]  /new  /fork [ID|latest]  /rewind  /compact  /mcp  /exit\n          \
+                     commands: /help [command]  /init [notes]  /new  /resume [ID|latest]  /continue\n          \
+                     /fork [ID|latest]  /rewind  /compact  /mcp  /exit\n          \
                      /model [list|provider|provider/model|model]  /mode [ask|edits|plan|bypass]"
                 );
                 return Ok(());
@@ -117,33 +119,18 @@ async fn main() -> Result<()> {
         }
         None => Agent::new(cfg, cwd),
     };
-    let mcp = Mcp::start(
-        &tokio::runtime::Handle::current(),
-        &config.mcp_servers,
-        &agent.cwd,
-    );
-    let permissions = Permissions::load(&agent.cwd)?;
-    let hooks = Hooks::load(&agent.cwd)?;
-    let mut agent = agent
-        .with_mcp(mcp.clone())
-        .with_web_search(config.web_search.clone())
-        .with_permissions(permissions)
-        .with_hooks(hooks);
+    let mut mcp = None;
+    let mut agent = equip(agent, &config, &mut mcp)?;
     if let Some(m) = mode {
         agent.set_mode(m);
     }
-    println!(
-        "{DIM}agentex · {} · {} · mode {} · session {}{RESET}",
-        agent.provider.name,
-        agent.provider.model,
-        agent.mode.label(),
-        agent.session_id
-    );
-    let cwd = agent.cwd.clone();
+    print_banner(&agent);
+    let mut cwd = agent.cwd.clone();
+    let mut session_id = agent.session_id.clone();
     let one_shot_mode = one_shot.is_some();
     // Lines typed during a turn are sent as follow-ups, except in -p mode.
-    let followup = (!one_shot_mode).then_some((config.followup, cwd.as_path()));
-    let (session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    let followup_mode = (!one_shot_mode).then_some(config.followup);
+    let (mut session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
 
     loop {
         let prompt = match one_shot.take() {
@@ -152,6 +139,51 @@ async fn main() -> Result<()> {
                 print!("\n{CYAN}›{RESET} ");
                 std::io::stdout().flush()?;
                 match stdin.next_line().await? {
+                    Some(l) if is_command(&l, "/help") => {
+                        let text =
+                            slash::help(slash::Client::Cli, &l.trim()["/help".len()..], &cwd);
+                        println!("{DIM}{text}{RESET}");
+                        continue;
+                    }
+                    Some(l) if is_command(&l, "/resume") || is_command(&l, "/continue") => {
+                        let line = l.trim();
+                        let (command, args) = line[1..].split_once(' ').unwrap_or((&line[1..], ""));
+                        // The id may have changed since (/new, /fork).
+                        let (reply, rx) = tokio::sync::oneshot::channel();
+                        session.send(Command::Id(reply));
+                        if let Ok(id) = rx.await {
+                            session_id = id;
+                        }
+                        let target = slash::resume(command, args, &cwd, &session_id);
+                        let id = match target {
+                            Ok(slash::ResumeTarget::Id(id)) => id,
+                            Ok(slash::ResumeTarget::Pick) => {
+                                let sessions: Vec<_> = session::list(Some(&cwd))
+                                    .into_iter()
+                                    .filter(|m| m.id != session_id)
+                                    .collect();
+                                match pick_from(&cwd, sessions, &mut stdin).await? {
+                                    Some(id) => id,
+                                    None => continue,
+                                }
+                            }
+                            Err(text) => {
+                                println!("{DIM}{text}{RESET}");
+                                continue;
+                            }
+                        };
+                        match resume_session(&id, &session, &mut mcp).await {
+                            Ok(agent) => {
+                                print_banner(&agent);
+                                cwd = agent.cwd.clone();
+                                session_id = agent.session_id.clone();
+                                (session, events) =
+                                    SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+                            }
+                            Err(e) => println!("{RED}error: {e:#}{RESET}"),
+                        }
+                        continue;
+                    }
                     Some(l) if matches!(l.trim(), "/new" | "/clear") => {
                         session.send(Command::Clear);
                         println!("{DIM}[new session]{RESET}");
@@ -179,7 +211,13 @@ async fn main() -> Result<()> {
                     }
                     Some(l) if l.trim() == "/compact" => {
                         session.send(Command::Compact);
-                        run_turn(&session, &mut events, &mut stdin, followup).await?;
+                        run_turn(
+                            &session,
+                            &mut events,
+                            &mut stdin,
+                            followup_mode.map(|f| (f, cwd.as_path())),
+                        )
+                        .await?;
                         continue;
                     }
                     Some(l) if l.trim() == "/rewind" || l.trim().starts_with("/rewind ") => {
@@ -203,12 +241,67 @@ async fn main() -> Result<()> {
             text: prompt,
             images,
         }));
-        run_turn(&session, &mut events, &mut stdin, followup).await?;
+        run_turn(
+            &session,
+            &mut events,
+            &mut stdin,
+            followup_mode.map(|f| (f, cwd.as_path())),
+        )
+        .await?;
         if one_shot_mode {
             break;
         }
     }
     Ok(())
+}
+
+/// Gives a new or resumed agent the MCP servers (restarted when its folder
+/// differs from theirs), permission rules and hooks of its folder.
+fn equip(agent: Agent, config: &Config, mcp: &mut Option<Arc<Mcp>>) -> Result<Agent> {
+    if mcp.as_ref().is_none_or(|m| m.cwd() != agent.cwd) {
+        *mcp = Mcp::start(
+            &tokio::runtime::Handle::current(),
+            &config.mcp_servers,
+            &agent.cwd,
+        );
+    }
+    let permissions = Permissions::load(&agent.cwd)?;
+    let hooks = Hooks::load(&agent.cwd)?;
+    Ok(agent
+        .with_mcp(mcp.clone())
+        .with_web_search(config.web_search.clone())
+        .with_permissions(permissions)
+        .with_hooks(hooks))
+}
+
+fn print_banner(agent: &Agent) {
+    println!(
+        "{DIM}agentex · {} · {} · mode {} · session {}{RESET}",
+        agent.provider.name,
+        agent.provider.model,
+        agent.mode.label(),
+        agent.session_id
+    );
+}
+
+/// `/resume`: the agent for saved session `id`, keeping its provider and
+/// model while that provider is configured (the current one otherwise).
+async fn resume_session(
+    id: &str,
+    session: &SessionHandle,
+    mcp: &mut Option<Arc<Mcp>>,
+) -> Result<Agent> {
+    let saved = Session::load(id)?;
+    let config = Config::load()?;
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    session.send(Command::Current(reply));
+    let current = match rx.await {
+        Ok((_, p)) => p,
+        Err(_) => config.provider(None)?,
+    };
+    let provider = slash::resumed_provider(&config, &saved, &current);
+    print_recap(&saved);
+    equip(Agent::resume(saved, provider), &config, mcp)
 }
 
 /// Whether `line` is `name`, alone or followed by arguments.
@@ -428,7 +521,16 @@ async fn pick_session(
     cwd: &std::path::Path,
     stdin: &mut Lines<BufReader<Stdin>>,
 ) -> Result<Option<String>> {
-    let sessions = session::list(Some(cwd));
+    pick_from(cwd, session::list(Some(cwd)), stdin).await
+}
+
+/// Lists `sessions` and reads a choice; `None` if there are none or the
+/// user picks nothing.
+async fn pick_from(
+    cwd: &std::path::Path,
+    sessions: Vec<session::SessionMeta>,
+    stdin: &mut Lines<BufReader<Stdin>>,
+) -> Result<Option<String>> {
     if sessions.is_empty() {
         println!("no saved sessions for {}", cwd.display());
         return Ok(None);
@@ -800,8 +902,23 @@ fn send_followup(
         return None;
     }
     let command = line.split_whitespace().next().unwrap_or("");
+    if command == "/help" {
+        let text = slash::help(slash::Client::Cli, &line["/help".len()..], cwd);
+        println!("\n{DIM}{text}{RESET}");
+        return None;
+    }
     if [
-        "/new", "/clear", "/fork", "/exit", "/mcp", "/compact", "/rewind", "/mode", "/model",
+        "/new",
+        "/clear",
+        "/fork",
+        "/exit",
+        "/mcp",
+        "/compact",
+        "/rewind",
+        "/mode",
+        "/model",
+        "/resume",
+        "/continue",
     ]
     .contains(&command)
     {
