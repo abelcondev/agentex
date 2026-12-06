@@ -66,6 +66,12 @@ pub enum AgentEvent {
         /// For write/edit: the unified diff the call would apply.
         diff: Option<String>,
     },
+    /// Output of a running tool call, as it is produced (whole lines for
+    /// bash). The `ToolResult` that follows still carries all of it.
+    ToolOutput {
+        id: String,
+        text: String,
+    },
     ToolResult {
         id: String,
         content: String,
@@ -299,7 +305,21 @@ impl Agent {
                 {
                     (reason, true)
                 } else {
-                    let o = tools::execute(&name, &input, &self.cwd, &mut self.state, cancel).await;
+                    let mut on_output = |text: &str| {
+                        let _ = tx.send(AgentEvent::ToolOutput {
+                            id: id.clone(),
+                            text: text.to_string(),
+                        });
+                    };
+                    let o = tools::execute(
+                        &name,
+                        &input,
+                        &self.cwd,
+                        &mut self.state,
+                        cancel,
+                        &mut on_output,
+                    )
+                    .await;
                     if name == "todo_write" && !o.is_error {
                         let _ = tx.send(AgentEvent::Todos(self.state.todos.clone()));
                     }

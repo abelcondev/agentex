@@ -78,6 +78,8 @@ enum Item {
         /// For write/edit: what the call changes.
         diff: Option<DiffView>,
         output: Option<(String, bool)>,
+        /// Output streamed while the call runs; cleared when it ends.
+        live: String,
         expanded: bool,
     },
     Error(String),
@@ -101,6 +103,11 @@ struct DiffView {
     /// Off for diffs rebuilt from saved calls, whose line numbers are relative.
     line_numbers: bool,
 }
+
+/// Streamed output kept per running call; only its end is shown.
+const MAX_LIVE_BYTES: usize = 16 * 1024;
+/// Lines of streamed output shown under a running call.
+const LIVE_LINES: usize = 12;
 
 /// Rows shown before a diff scrolls inside its own box.
 const MAX_DIFF_ROWS: usize = 24;
@@ -374,8 +381,26 @@ impl AgentexApp {
                     summary,
                     diff,
                     output: None,
+                    live: String::new(),
                     expanded: false,
                 })
+            }
+            AgentEvent::ToolOutput { id, text } => {
+                for item in self.items.iter_mut().rev() {
+                    if let Item::Tool { id: tid, live, .. } = item
+                        && *tid == id
+                    {
+                        live.push_str(&text);
+                        if live.len() > MAX_LIVE_BYTES {
+                            let mut cut = live.len() - MAX_LIVE_BYTES;
+                            while !live.is_char_boundary(cut) {
+                                cut += 1;
+                            }
+                            live.drain(..cut);
+                        }
+                        break;
+                    }
+                }
             }
             AgentEvent::ToolResult {
                 id,
@@ -386,12 +411,14 @@ impl AgentexApp {
                     if let Item::Tool {
                         id: tid,
                         output,
+                        live,
                         expanded,
                         ..
                     } = item
                         && *tid == id
                     {
                         *output = Some((content, is_error));
+                        *live = String::new();
                         *expanded = is_error;
                         break;
                     }
@@ -615,6 +642,7 @@ impl AgentexApp {
                 summary,
                 diff,
                 output,
+                live,
                 expanded,
                 ..
             } => {
@@ -657,6 +685,20 @@ impl AgentexApp {
                 );
                 if let (Some(d), true) = (diff, *expanded) {
                     col = col.child(div().ml_4().child(d.render(cx)));
+                }
+                // A running command shows the end of its output as it comes.
+                if output.is_none() && !live.trim().is_empty() {
+                    col = col.child(
+                        div()
+                            .ml_4()
+                            .p_2()
+                            .rounded_md()
+                            .bg(theme.muted)
+                            .text_xs()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_color(theme.muted_foreground)
+                            .child(last_lines(live, LIVE_LINES)),
+                    );
                 }
                 // A successful write/edit's diff says more than its one-line result.
                 let show_output = diff.is_none() || output.as_ref().is_some_and(|(_, e)| *e);
@@ -983,6 +1025,7 @@ fn items_from_history(history: &[Message], cx: &mut Context<AgentexApp>) -> Vec<
                     // The file has changed since; rebuild from the call's arguments.
                     diff: diff::from_input(name, input).and_then(|d| DiffView::new(&d, false, cx)),
                     output: None,
+                    live: String::new(),
                     expanded: false,
                 }),
                 (

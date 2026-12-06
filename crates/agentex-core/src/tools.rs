@@ -1,4 +1,5 @@
-//! The built-in tool set: bash, read, write, edit, glob, grep, todo_write.
+//! The built-in tool set: bash (with bash_output/kill_shell for background
+//! shells), read, write, edit, glob, grep, todo_write.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -7,10 +8,10 @@ use std::time::{Duration, SystemTime};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 
 use crate::provider::{ToolSpec, truncate};
+use crate::shell::Shells;
 
 const MAX_OUTPUT_CHARS: usize = 30_000;
 const DEFAULT_READ_LINES: usize = 2000;
@@ -43,6 +44,8 @@ pub struct ToolState {
     /// Files read this session; write/edit of an existing file requires a read first.
     read_files: HashSet<PathBuf>,
     pub todos: Vec<Todo>,
+    /// Commands started with `run_in_background`; killed when this is dropped.
+    shells: Shells,
 }
 
 pub struct ToolOutput {
@@ -54,14 +57,39 @@ pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "bash",
-            description: "Run a shell command with bash in the working directory. Use for builds, tests, git and other CLI tools. Output (stdout+stderr) is truncated to 30000 chars. Prefer the read/glob/grep tools over cat/find/grep.",
+            description: "Run a shell command with bash in the working directory. Use for builds, tests, git and other CLI tools. Output (stdout+stderr) is truncated to 30000 chars. Prefer the read/glob/grep tools over cat/find/grep. For commands that keep running (dev servers, watchers) set run_in_background: it returns a shell id at once; read the output later with bash_output and stop it with kill_shell.",
             schema: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "The command to run." },
-                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 120, max 600)." }
+                    "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 120, max 600). Ignored with run_in_background." },
+                    "run_in_background": { "type": "boolean", "description": "Start the command and return immediately with a shell id." }
                 },
                 "required": ["command"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "bash_output",
+            description: "Read the output a background shell (started with bash run_in_background) produced since the last read, and whether it is still running.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "shell_id": { "type": "string" }
+                },
+                "required": ["shell_id"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
+            name: "kill_shell",
+            description: "Stop a background shell started with bash run_in_background.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "shell_id": { "type": "string" }
+                },
+                "required": ["shell_id"],
                 "additionalProperties": false
             }),
         },
@@ -166,7 +194,11 @@ pub fn specs() -> Vec<ToolSpec> {
 pub fn summarize(name: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
     match name {
+        "bash" if input["run_in_background"].as_bool() == Some(true) => {
+            format!("{} (background)", s("command"))
+        }
         "bash" => s("command"),
+        "bash_output" | "kill_shell" => s("shell_id"),
         "read" | "write" | "edit" => s("path"),
         "glob" => s("pattern"),
         "grep" => match input["path"].as_str() {
@@ -200,12 +232,15 @@ fn cap(mut s: String) -> String {
     s
 }
 
+/// Runs a tool. `on_output` receives a long-running tool's output as it is
+/// produced (whole lines, for bash); the returned content is still complete.
 pub async fn execute(
     name: &str,
     input: &Value,
     cwd: &Path,
     state: &mut ToolState,
     cancel: &CancellationToken,
+    on_output: &mut (dyn FnMut(&str) + Send),
 ) -> ToolOutput {
     let result = if input.get("__invalid_json").is_some() {
         Err(anyhow!(
@@ -213,7 +248,9 @@ pub async fn execute(
         ))
     } else {
         match name {
-            "bash" => bash(input, cwd, cancel).await,
+            "bash" => bash(input, cwd, state, cancel, on_output).await,
+            "bash_output" => str_arg(input, "shell_id").and_then(|id| state.shells.read(id)),
+            "kill_shell" => str_arg(input, "shell_id").and_then(|id| state.shells.kill(id)),
             "read" => read(input, cwd, state),
             "write" => write(input, cwd, state),
             "edit" => edit(input, cwd, state),
@@ -235,47 +272,29 @@ pub async fn execute(
     }
 }
 
-async fn bash(input: &Value, cwd: &Path, cancel: &CancellationToken) -> Result<String> {
+async fn bash(
+    input: &Value,
+    cwd: &Path,
+    state: &mut ToolState,
+    cancel: &CancellationToken,
+    on_output: &mut (dyn FnMut(&str) + Send),
+) -> Result<String> {
     let command = str_arg(input, "command")?;
-    let timeout = input["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 600);
-    let mut child = tokio::process::Command::new("bash")
-        .arg("-c")
-        // Merge stderr into stdout so output keeps its order.
-        .arg(format!("exec 2>&1\n{command}"))
-        .current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("failed to spawn bash")?;
-    let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut buf = Vec::new();
-    let status = tokio::select! {
-        _ = cancel.cancelled() => {
-            let _ = child.kill().await;
-            bail!("cancelled by user");
-        }
-        _ = tokio::time::sleep(Duration::from_secs(timeout)) => {
-            let _ = child.kill().await;
-            let _ = stdout.read_to_end(&mut buf).await;
-            return Ok(format!("{}\n[timed out after {timeout}s]", String::from_utf8_lossy(&buf)));
-        }
-        r = async {
-            stdout.read_to_end(&mut buf).await?;
-            child.wait().await
-        } => r?,
-    };
-    let mut out = String::from_utf8_lossy(&buf).into_owned();
-    if out.trim().is_empty() {
-        out = "(no output)".into();
-    }
-    if !status.success() {
-        out.push_str(&format!(
-            "\n[exit code {}]",
-            status.code().map_or("signal".into(), |c| c.to_string())
+    if input["run_in_background"].as_bool() == Some(true) {
+        let id = state.shells.start(command, cwd)?;
+        return Ok(format!(
+            "Started background shell {id}. Read its output with bash_output, stop it with kill_shell."
         ));
     }
-    Ok(out)
+    let timeout = input["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 600);
+    crate::shell::run(
+        command,
+        cwd,
+        Duration::from_secs(timeout),
+        cancel,
+        on_output,
+    )
+    .await
 }
 
 fn read(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
@@ -483,7 +502,15 @@ mod tests {
     use super::*;
 
     async fn run(name: &str, input: Value, cwd: &Path, state: &mut ToolState) -> ToolOutput {
-        execute(name, &input, cwd, state, &CancellationToken::new()).await
+        execute(
+            name,
+            &input,
+            cwd,
+            state,
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
     }
 
     #[tokio::test]
