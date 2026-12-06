@@ -89,6 +89,11 @@ your home folder; ⌘O picks another) and loads your login shell's environment
 (`$SHELL -l -i`), so `PATH` and API keys exported in `~/.zshrc` work just as in
 a terminal. The icon is drawn by `scripts/make-icon.py`.
 
+The app follows the system's light or dark appearance, and switches with it.
+For visual checks without screen recording permission, start it with
+`AGENTEX_SNAPSHOT=/path/shot.png`: it writes its own window to that PNG about
+once a second (macOS lets a process capture its own windows).
+
 ## Configuration
 
 `~/.config/agentex/config.toml` (optional). Built-in presets:

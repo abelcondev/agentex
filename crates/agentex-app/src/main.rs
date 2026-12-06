@@ -2,6 +2,7 @@
 
 mod launch;
 mod settings;
+mod snapshot;
 
 use std::path::PathBuf;
 
@@ -19,7 +20,9 @@ use gpui_kit::component::{
     diff::{Diff, DiffFile, DiffState},
     h_flex,
     input::{InputEvent, Textarea, TextareaState},
+    scroll::ScrollableElement,
     text::{TextView, TextViewState},
+    theme::Theme,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -40,6 +43,10 @@ actions!(
         Deny
     ]
 );
+
+/// How far from the end of the transcript, in pixels, still counts as
+/// following it: new output keeps it scrolled to the end.
+const FOLLOW_SLACK: f32 = 48.;
 
 /// The window's key context, the chat composer's and the permission card's.
 const APP_CONTEXT: &str = "Agentex";
@@ -329,7 +336,15 @@ impl AgentexApp {
         cx.notify();
     }
 
+    /// Whether the transcript is scrolled to (or near) its end.
+    fn at_bottom(&self) -> bool {
+        let max = self.scroll.max_offset().y;
+        let offset = -self.scroll.offset().y;
+        max - offset <= px(FOLLOW_SLACK)
+    }
+
     fn on_event(&mut self, ev: AgentEvent, cx: &mut Context<Self>) {
+        let follow = self.at_bottom();
         match ev {
             AgentEvent::TurnStarted => self.running = true,
             AgentEvent::TextDelta(t) => match self.items.last() {
@@ -433,7 +448,9 @@ impl AgentexApp {
                 self.pending = None;
             }
         }
-        self.scroll.scroll_to_bottom();
+        if follow {
+            self.scroll.scroll_to_bottom();
+        }
         cx.notify();
     }
 
@@ -805,13 +822,13 @@ impl AgentexApp {
                 .children(self.todos.iter().map(|t| {
                     let (mark, color) = match t.status.as_str() {
                         "completed" => ("✔", cx.theme().muted_foreground),
-                        "in_progress" => ("▸", cx.theme().foreground),
+                        "in_progress" => ("▶", cx.theme().foreground),
                         _ => ("○", cx.theme().muted_foreground),
                     };
                     h_flex()
-                        .gap_2()
+                        .gap_1()
                         .text_color(color)
-                        .child(mark)
+                        .child(div().w_4().flex_none().text_center().child(mark))
                         .child(t.content.clone())
                 })),
         )
@@ -871,6 +888,7 @@ impl Render for AgentexApp {
                     .w_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
+                    .vertical_scrollbar(&self.scroll)
                     .child(
                         v_flex()
                             .w_full()
@@ -1021,6 +1039,7 @@ fn main() {
     );
     let cwd = cwd.canonicalize().unwrap_or(cwd);
     launch::remember_folder(&cwd);
+    snapshot::start_from_env();
 
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
@@ -1030,6 +1049,12 @@ fn main() {
             ..Default::default()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
+            Theme::sync_system_appearance(Some(window), cx);
+            window
+                .observe_window_appearance(|window, cx| {
+                    Theme::sync_system_appearance(Some(window), cx)
+                })
+                .detach();
             cx.new(|cx| AgentexApp::new(handle, cwd, initial_prompt, window, cx))
         })
         .expect("failed to open window");
