@@ -8,6 +8,7 @@ pub mod followup;
 pub mod hooks;
 pub mod image;
 pub mod mcp;
+pub mod memory;
 pub mod message;
 pub mod permissions;
 pub mod plan;

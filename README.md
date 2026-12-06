@@ -90,7 +90,11 @@ As in ZCode, `subagent_type` picks the kind of agent:
   - `injectAgentsMd: false`: leave the project's AGENTS.md out of its
     prompt.
 
-  `memory` is not supported yet.
+  - `memory: user|project|local`: its own persistent memory (see
+    [Memory](#memory)), in `~/.local/share/agentex/agent-memory/<name>/`,
+    `.agentex/agent-memory/<name>/` or `.agentex/agent-memory-local/<name>/`.
+    Its `MEMORY.md` goes into its prompt, and it gets write and edit even if
+    `tools` leaves them out (not if `disallowedTools` names them).
 
 The `agent` tool's description lists the types with their tools, so the model
 picks one. With `run_in_background: true` the call returns at once with the
@@ -487,6 +491,21 @@ asks. Typing `/<name> [args]` in the CLI or the app loads it yourself.
 `${AGENTEX_SKILL_DIR}` (also `${ZCODE_SKILL_DIR}`, `${CLAUDE_SKILL_DIR}`)
 becomes the skill's directory. When two skills share a name, yours wins over
 the project's; a skill that fails to load is reported when the session starts.
+
+### Memory
+
+As in ZCode, the agent keeps a persistent file-based memory per project in
+`~/.local/share/agentex/memories/projects/<folder>-<hash>/memory/`: one
+Markdown file per fact (frontmatter `name`, `description`, `metadata.type`:
+user, feedback, project or reference) and a `MEMORY.md` index with one line
+per memory. The system prompt explains how to use it and carries the index
+(its first 200 lines and 25 KB), so what was saved in one session is known in
+the next. The agent saves memories with the ordinary write and edit tools;
+Markdown files in that directory are written without asking, even in plan
+mode, unless a deny or ask rule matches. Subagents don't see the project's
+memory; custom agents can have their own (`memory` in their frontmatter).
+
+`memory = false` in the config turns it off.
 
 ## Development
 

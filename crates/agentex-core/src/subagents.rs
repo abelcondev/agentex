@@ -90,6 +90,8 @@ pub struct Profile {
     pub mcp_servers: Option<Vec<String>>,
     /// It always runs in the background.
     pub background: bool,
+    /// Its own persistent memory (`memory: user|project|local`).
+    pub memory: Option<crate::memory::Scope>,
     pub source: Source,
     pub path: Option<PathBuf>,
 }
@@ -121,6 +123,7 @@ impl Profile {
             skills: None,
             mcp_servers: None,
             background: false,
+            memory: None,
             source: Source::BuiltIn,
             path: None,
         }
@@ -140,6 +143,13 @@ impl Profile {
 
     /// Whether it may use tool `name` (always false for [`NEVER`]).
     pub fn allows(&self, name: &str) -> bool {
+        self.allows_with(name, false)
+    }
+
+    /// [`Self::allows`], where `memory` adds write and edit to its tools: as
+    /// in ZCode, an agent with memory may write it whatever its tools say
+    /// (but not if it disallows them).
+    pub(crate) fn allows_with(&self, name: &str, memory: bool) -> bool {
         if NEVER.contains(&name) {
             return false;
         }
@@ -165,12 +175,14 @@ impl Profile {
         }
         match &self.tools {
             None => true,
+            Some(_) if memory && matches!(name, "write" | "edit") => true,
             Some(tools) => listed(tools),
         }
     }
 
-    /// The subagent's system prompt, given the main agent's.
-    pub(crate) fn system_prompt(&self, cwd: &Path, main: &str) -> String {
+    /// The subagent's system prompt, given the main agent's and the section
+    /// about its own memory.
+    pub(crate) fn system_prompt(&self, cwd: &Path, main: &str, memory: Option<&str>) -> String {
         let mut s = match &self.prompt {
             None => main.to_string(),
             Some(p) => {
@@ -192,6 +204,10 @@ impl Profile {
                 s
             }
         };
+        if let Some(m) = memory {
+            s.push_str("\n\n");
+            s.push_str(m);
+        }
         s.push_str(crate::prompt::SUBAGENT);
         s
     }
@@ -423,6 +439,8 @@ fn parse(file: &Path, source: Source) -> Result<Profile> {
         _ => None,
     };
     let color = get("color").filter(|c| COLORS.contains(&c.as_str()));
+    let memory = get("memory").and_then(|m| crate::memory::Scope::parse(&m));
+    let tools = list("tools").filter(|t| !t.is_empty() || raw("tools") == Some("[]"));
     let max_turns = get("maxTurns")
         .and_then(|n| n.parse::<usize>().ok())
         .filter(|n| *n > 0);
@@ -430,7 +448,7 @@ fn parse(file: &Path, source: Source) -> Result<Profile> {
         name,
         description,
         prompt: Some(crate::skills::body(&text).trim().to_string()),
-        tools: list("tools").filter(|t| !t.is_empty() || raw("tools") == Some("[]")),
+        tools,
         disallowed: list("disallowedTools").unwrap_or_default(),
         model,
         effort: get("effort").or_else(|| get("thoughtLevel")),
@@ -441,6 +459,7 @@ fn parse(file: &Path, source: Source) -> Result<Profile> {
         skills: list("skills").filter(|l| !l.is_empty()),
         mcp_servers: list("mcpServers").filter(|l| !l.is_empty()),
         background: flag("background").unwrap_or(false),
+        memory,
         source,
         path: Some(file.to_path_buf()),
     })

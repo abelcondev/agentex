@@ -3710,3 +3710,131 @@ async fn manual_compact_passes_instructions_to_the_summary() {
         .collect();
     assert!(events.contains(&"compacted".to_string()), "{events:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Persistent memory (#56)
+
+#[tokio::test]
+async fn memory_is_in_the_prompt_and_writable_even_in_plan_mode() {
+    let dir = TempDir::new();
+    isolate_sessions();
+    let root = agentex_core::memory::project_root(dir.path());
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("MEMORY.md"), "- [A](a.md) — hook\n").unwrap();
+    let r = root.display().to_string();
+    let write =
+        |path: &str| json!({ "path": path, "content": "---\nname: b\n---\nfact\n" }).to_string();
+    let calls = [
+        write(&format!("{r}/b.md")),
+        json!({
+            "path": format!("{r}/MEMORY.md"),
+            "old_string": "— hook",
+            "new_string": "— hook\n- [B](b.md) — b",
+        })
+        .to_string(),
+        write(&format!("{r}/run.sh")),
+        write(&format!("{r}/../escape.md")),
+    ];
+    let mock = mock_calls(&[
+        ("write", &calls[0]),
+        ("edit", &calls[1]),
+        ("write", &calls[2]),
+        ("write", &calls[3]),
+    ])
+    .await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan).with_memory(true);
+    let (_, events) = run_turn(a, "remember b", no_permissions).await;
+    let results: Vec<&String> = events
+        .iter()
+        .filter(|e| e.starts_with("ok:") || e.starts_with("error:"))
+        .collect();
+    assert!(results[0].starts_with("ok:Wrote 4 lines"), "{events:#?}");
+    // MEMORY.md was in the prompt, so it can be edited without a read.
+    assert!(results[1].starts_with("ok:"), "{events:#?}");
+    let plan = "error:Refused: plan mode is read-only. Describe the change instead of making it.";
+    assert_eq!(results[2], plan);
+    assert_eq!(results[3], plan);
+    assert_eq!(
+        std::fs::read_to_string(root.join("MEMORY.md")).unwrap(),
+        "- [A](a.md) — hook\n- [B](b.md) — b\n"
+    );
+    assert!(root.join("b.md").exists());
+
+    let system = mock.requests()[0].body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(system.contains(&format!("persistent file-based memory at `{r}/`")));
+    assert!(system.contains(&format!(
+        "Contents of {r}/MEMORY.md (user's auto-memory, persists across conversations):\n\n- [A](a.md) — hook"
+    )));
+
+    // A deny rule still wins, and without memory there is no section.
+    let mock = mock_calls(&[("write", &calls[0])]).await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default)
+        .with_memory(true)
+        .with_permissions(rules(&[], &["write"], &[]));
+    let (_, events) = run_turn(a, "go", no_permissions).await;
+    assert!(events.contains(&DENIED_BY_RULE.to_string()), "{events:#?}");
+    let mock = mock_calls(&[]).await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    run_turn(a, "go", no_permissions).await;
+    let system = mock.requests()[0].body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!system.contains("# Memory"));
+}
+
+#[tokio::test]
+async fn custom_agent_memory_gets_its_own_directory_and_tools() {
+    let dir = TempDir::new();
+    std::fs::create_dir_all(dir.path().join(".agentex/agents")).unwrap();
+    std::fs::write(
+        dir.path().join(".agentex/agents/notes.md"),
+        "---\nname: notes\ndescription: Keeps notes\ntools: Read\nmemory: project\n---\nYou keep notes.\n",
+    )
+    .unwrap();
+    let root = dir.path().join(".agentex/agent-memory/notes");
+    let note = json!({ "path": format!("{}/n.md", root.display()), "content": "x\n" }).to_string();
+    let mock = MockProvider::routed(vec![
+        (
+            "You keep notes.",
+            vec![
+                Routed::Sse(o_calls_sse(&[("n1", "write", &note)])),
+                Routed::Sse(o_text_sse("noted")),
+            ],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "p1",
+                    "agent",
+                    r#"{"description": "note", "prompt": "Note it.", "subagent_type": "notes"}"#,
+                )])),
+                Routed::Sse(o_text_sse("ok")),
+            ],
+        ),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_memory(true);
+    let (_, events) = run_turn(agent, "go", no_permissions).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("ok:[Subagent") && report_of(e) == "noted"),
+        "{events:#?}"
+    );
+    assert_eq!(std::fs::read_to_string(root.join("n.md")).unwrap(), "x\n");
+
+    let reqs = mock.requests();
+    let (tools, system) = request_with(&reqs, "Note it.");
+    assert_eq!(tools, ["read", "write", "edit"]);
+    assert!(system.contains("# Persistent Agent Memory"));
+    assert!(system.contains(&format!("`{}/`", root.display())));
+    assert!(system.contains("project-scope and shared with your team"));
+    assert!(system.contains("Your MEMORY.md is currently empty."));
+    // Subagents don't get the project's memory.
+    assert!(!system.contains("# Memory\n"));
+}

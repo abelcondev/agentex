@@ -301,6 +301,12 @@ pub struct Agent {
     pub(crate) inbox: Option<Inbox>,
     /// The session's subagents (main agent only).
     subagents: Registry,
+    /// Whether persistent memory is on (`memory` in the config).
+    memory_enabled: bool,
+    /// This agent's memory directory: the project's for the main agent, its
+    /// own for a custom agent with `memory`. Markdown writes there need no
+    /// permission.
+    memory: Option<PathBuf>,
 }
 
 /// What the permission rules and the mode say about a call.
@@ -356,7 +362,16 @@ impl Agent {
             skill_filter: None,
             inbox: None,
             subagents: Registry::default(),
+            memory_enabled: false,
+            memory: None,
         }
+    }
+
+    /// Turns persistent memory on or off (see [`crate::memory`]).
+    pub fn with_memory(mut self, enabled: bool) -> Self {
+        self.memory_enabled = enabled;
+        self.memory = enabled.then(|| crate::memory::project_root(&self.cwd));
+        self
     }
 
     /// Gives the agent the tools of these MCP servers (from the next turn on).
@@ -706,7 +721,7 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> bool {
-        let system = crate::prompt::system_prompt(&self.cwd, self.mode);
+        let system = self.main_system_prompt();
         if let Some(mcp) = self.mcp.clone() {
             let errors = tokio::select! {
                 _ = cancel.cancelled() => Vec::new(),
@@ -725,6 +740,19 @@ impl Agent {
         }
         let _ = tx.send(AgentEvent::TurnEnded);
         ok && !cancel.is_cancelled()
+    }
+
+    /// The main agent's system prompt. Its memory index counts as read, so
+    /// the model can edit it without reading it again, unless only part of it
+    /// was loaded.
+    fn main_system_prompt(&mut self) -> String {
+        if let Some(root) = &self.memory {
+            crate::memory::ensure(root);
+            if let Some((_, true)) = crate::memory::load_index(root) {
+                self.state.mark_read(root.join(crate::memory::INDEX));
+            }
+        }
+        crate::prompt::system_prompt(&self.cwd, self.mode, self.memory.as_deref())
     }
 
     /// Lists the project's agent types in the `agent` tool.
@@ -789,7 +817,7 @@ impl Agent {
             }
             requests += 1;
             if self.mode != system_mode && self.subagent.is_none() {
-                system = crate::prompt::system_prompt(&self.cwd, self.mode);
+                system = self.main_system_prompt();
                 system_mode = self.mode;
                 self.refresh_agent_spec();
             }
@@ -1167,10 +1195,11 @@ impl Agent {
                 .is_none_or(|s| servers.iter().any(|x| x == s)),
             _ => true,
         };
+        let memory = self.memory_enabled && profile.memory.is_some();
         child.specs = self
             .specs
             .iter()
-            .filter(|s| profile.allows(&s.name) && server_ok(&s.name))
+            .filter(|s| profile.allows_with(&s.name, memory) && server_ok(&s.name))
             .cloned()
             .collect();
         child.max_turns = profile.max_turns;
@@ -1179,9 +1208,28 @@ impl Agent {
         child.mcp = self.mcp.clone();
         child.http = self.http.clone();
         child.ask_lock = self.ask_lock.clone();
+        // As in ZCode, subagents don't get the project's memory; a custom
+        // agent with `memory` gets its own.
+        child.memory_enabled = self.memory_enabled;
+        child.memory = profile
+            .memory
+            .filter(|_| self.memory_enabled)
+            .map(|scope| crate::memory::agent_root(scope, &profile.name, &self.cwd));
+        let memory = child
+            .memory
+            .as_ref()
+            .zip(profile.memory)
+            .map(|(root, scope)| {
+                crate::memory::ensure(root);
+                if let Some((_, true)) = crate::memory::load_index(root) {
+                    child.state.mark_read(root.join(crate::memory::INDEX));
+                }
+                crate::memory::agent_prompt(root, scope)
+            });
         child.subagent_system = profile.system_prompt(
             &self.cwd,
-            &crate::prompt::system_prompt(&self.cwd, child.mode),
+            &crate::prompt::system_prompt(&self.cwd, child.mode, None),
+            memory.as_deref(),
         );
         child.subagent = Some(description);
         child
@@ -1852,6 +1900,11 @@ impl Agent {
         if rules.matches(Behavior::Ask, name, input, &self.cwd) {
             return forced;
         }
+        // As in ZCode: Markdown writes to the memory directory are allowed,
+        // even in plan mode, unless a rule above says otherwise.
+        if self.memory_file(name, input) {
+            return Verdict::Allow;
+        }
         // Every MCP call asks, whatever the server's annotations say.
         let mcp_destructive = self.mcp.as_ref().and_then(|m| m.destructive(name));
         let kind = tools::kind(name);
@@ -1900,6 +1953,16 @@ impl Agent {
             }
             _ => ask(),
         }
+    }
+
+    /// Whether the call writes or edits a Markdown file in the memory directory.
+    fn memory_file(&self, name: &str, input: &Value) -> bool {
+        let (Some(root), "write" | "edit") = (&self.memory, name) else {
+            return false;
+        };
+        input["path"]
+            .as_str()
+            .is_some_and(|p| crate::memory::contains(root, &tools::resolve(&self.cwd, p)))
     }
 
     /// Asks the user about a call; `Some(reason)` when denied. `project_rules`

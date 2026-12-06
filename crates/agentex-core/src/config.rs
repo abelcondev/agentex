@@ -96,6 +96,7 @@ struct FileConfig {
     web_search: Option<SearchApi>,
     #[serde(default)]
     followup: Followup,
+    memory: Option<bool>,
 }
 
 #[derive(Clone, Debug)]
@@ -111,6 +112,9 @@ pub struct Config {
     pub web_search: Option<SearchApi>,
     /// How messages sent while a turn runs are delivered (`followup`).
     pub followup: Followup,
+    /// Persistent memory (`memory = false` turns it off); see
+    /// [`crate::memory`].
+    pub memory: bool,
 }
 
 /// A plain provider: no Anthropic-only extras.
@@ -358,6 +362,7 @@ impl Config {
             mcp_servers: file.mcp_servers,
             web_search: file.web_search.or_else(SearchApi::detect),
             followup: file.followup,
+            memory: file.memory.unwrap_or(true),
         })
     }
 
