@@ -28,7 +28,9 @@ read first.
 | Plan | refused (read-only) | refused |
 | Bypass | automatic | automatic |
 
-"Always allow" approves that tool for the rest of the session.
+A prompt can also allow the tool for the rest of the session, or always
+allow matching calls in this project (which saves a rule, see
+[Permission rules](#permission-rules)).
 
 In the CLI, an empty line at a prompt allows the call; end of input (stdin
 closed or redirected, Ctrl+D) denies it, so a script running `agentex -p …`
@@ -74,7 +76,7 @@ provider name), never to the config file.
 | Shift+Tab | Cycle the permission mode |
 | ⌘N | New session |
 | ⌘O | Open a folder |
-| Enter / A / Esc | On a permission card: allow / always allow / deny |
+| Enter / A / P / Esc | On a permission card: allow / allow this session / always allow in this project / deny |
 
 A permission card takes focus when it appears, so its keys answer it; focus
 goes back to the message box afterwards.
@@ -161,13 +163,50 @@ call asks, whatever the server's annotations say:
 
 | Mode | MCP tools |
 |---|---|
-| Ask, Accept edits | ask ("always allow" lasts for the session) |
+| Ask, Accept edits | ask, unless a [permission rule](#permission-rules) allows them |
 | Plan | ask, without "always allow"; tools the server marks `destructiveHint` are refused |
 | Bypass | run without asking |
 
 A server that fails to start is
 reported in the transcript and the session goes on without it. In the CLI,
 `/mcp` lists the servers and their tools. Config changes apply on restart.
+
+### Permission rules
+
+As in ZCode, rules can allow, deny or always ask for calls, in
+`[permissions]` of the user's config file and of the project's
+`.agentex/config.toml` (the rules of both apply):
+
+```toml
+[permissions]
+allow = ["bash(git status:*)", "bash(cargo test:*)", "edit(src/*)"]
+deny = ["bash(rm:*)", "read(.env)"]
+ask = ["mcp__github__*"]
+```
+
+A rule is a tool name (`*` is a wildcard; `edit` also covers `write`),
+optionally with content matched against the call's main argument: the
+command, URL, path or pattern. `git status:*` matches `git status` and
+`git status --short` but not `git statusx`; a `*` elsewhere matches anything;
+otherwise the match is exact. Paths match as written or relative to the
+project. A rule without content matches every call of the tool.
+
+A shell command is split at `;`, `&&`, `||`, `|` and `&`: an allow rule must
+match every part, a deny or ask rule any part. Commands with redirections,
+`$`, backticks or subshells are allowed only by an exact rule.
+
+Order, as in ZCode: bypass mode, then deny rules, ask rules, plan mode,
+allow rules, and last the mode's defaults. So deny always wins, ask beats
+allow (and asks even in plan mode), and allow rules never loosen plan mode.
+Bypass mode ignores the rules.
+
+"Always allow in this project" in a prompt adds the call's rule to the
+project's `.agentex/config.toml`, keeping the rest of the file: for a command
+its prefix, such as `bash(git status:*)` or `bash(npm run build:*)`, when it
+has a clear one (never for shells, `rm`, `sudo` and the like), else the exact
+command; for other tools the exact path or argument. Rules are read when a
+session starts; a broken file is reported (the CLI stops, the app asks before
+every call until it is fixed).
 
 ## Development
 

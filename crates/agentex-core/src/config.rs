@@ -314,7 +314,7 @@ fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
-fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
+pub(crate) fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -325,7 +325,7 @@ fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
 }
 
 /// Writes through a temporary file so a crash never leaves half a config.
-fn write_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
+pub(crate) fn write_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

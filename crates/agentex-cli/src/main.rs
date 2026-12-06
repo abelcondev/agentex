@@ -8,6 +8,7 @@ use std::io::Write;
 
 use agentex_core::mcp::Mcp;
 use agentex_core::message::{Block, Role};
+use agentex_core::permissions::Permissions;
 use agentex_core::{
     Agent, AgentEvent, Command, Config, Decision, Mode, Session, SessionHandle, session,
 };
@@ -110,7 +111,8 @@ async fn main() -> Result<()> {
         &config.mcp_servers,
         &agent.cwd,
     );
-    let mut agent = agent.with_mcp(mcp.clone());
+    let permissions = Permissions::load(&agent.cwd)?;
+    let mut agent = agent.with_mcp(mcp.clone()).with_permissions(permissions);
     if let Some(m) = mode {
         agent.mode = m;
     }
@@ -339,11 +341,21 @@ async fn run_turn(
                 tool,
                 summary,
                 allow_always,
+                project_rules,
                 reply,
                 ..
             } => {
-                let always = if allow_always { "[a]lways / " } else { "" };
-                print!("{CYAN}? allow {tool}: {summary}{RESET}  [y]es / {always}[n]o: ");
+                let always = if allow_always {
+                    "[a]lways this session / "
+                } else {
+                    ""
+                };
+                let project = if project_rules.is_empty() {
+                    String::new()
+                } else {
+                    format!("[p]roject: always allow {} / ", project_rules.join(", "))
+                };
+                print!("{CYAN}? allow {tool}: {summary}{RESET}  [y]es / {always}{project}[n]o: ");
                 std::io::stdout().flush()?;
                 // End of input (closed or redirected stdin, Ctrl+D) means
                 // nobody can answer: deny. Only an empty line allows.
@@ -355,6 +367,7 @@ async fn run_turn(
                 let _ = reply.send(match answer.trim() {
                     "y" | "yes" | "" => Decision::Allow,
                     "a" | "always" if allow_always => Decision::AllowAlways,
+                    "p" | "project" if !project_rules.is_empty() => Decision::AllowProject,
                     _ => Decision::Deny,
                 });
             }

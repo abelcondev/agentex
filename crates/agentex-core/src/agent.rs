@@ -12,6 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::ProviderConfig;
 use crate::mcp::Mcp;
 use crate::message::{Block, Message, Role, StopReason, Usage};
+use crate::permissions::{self, Behavior, Permissions, Rule};
 use crate::provider::{self, Request, StreamEvent, ToolSpec};
 use crate::session::{self, Session};
 use crate::tools::{self, Todo, ToolKind, ToolState};
@@ -52,6 +53,8 @@ pub enum Decision {
     Allow,
     /// Allow this tool for the rest of the session.
     AllowAlways,
+    /// Save the request's `project_rules` to the project's config file.
+    AllowProject,
     Deny,
 }
 
@@ -83,8 +86,12 @@ pub enum AgentEvent {
         summary: String,
         /// For write/edit: the unified diff the call would apply.
         diff: Option<String>,
-        /// Whether "always allow" is offered (not for MCP tools in plan mode).
+        /// Whether "always allow" for the session is offered (not for MCP
+        /// tools in plan mode, nor when an ask rule matched).
         allow_always: bool,
+        /// The rules "always allow in this project" would save, like
+        /// `bash(git status:*)`; empty when that choice is not offered.
+        project_rules: Vec<String>,
         reply: oneshot::Sender<Decision>,
     },
     Todos(Vec<Todo>),
@@ -120,6 +127,8 @@ pub struct Agent {
     pub context_tokens: u64,
     state: ToolState,
     always_allow: HashSet<String>,
+    /// Allow, deny and ask rules from the config files.
+    permissions: Permissions,
     specs: Vec<ToolSpec>,
     mcp: Option<Arc<Mcp>>,
     http: reqwest::Client,
@@ -138,6 +147,7 @@ impl Agent {
             context_tokens: 0,
             state: ToolState::default(),
             always_allow: HashSet::new(),
+            permissions: Permissions::default(),
             specs: tools::specs(),
             mcp: None,
             // No overall timeout: a long response may stream for minutes. A
@@ -153,6 +163,12 @@ impl Agent {
     /// Gives the agent the tools of these MCP servers (from the next turn on).
     pub fn with_mcp(mut self, mcp: Option<Arc<Mcp>>) -> Self {
         self.mcp = mcp;
+        self
+    }
+
+    /// Sets the permission rules (see [`Permissions::load`]).
+    pub fn with_permissions(mut self, permissions: Permissions) -> Self {
+        self.permissions = permissions;
         self
     }
 
@@ -308,14 +324,14 @@ impl Agent {
             let mut results = Vec::with_capacity(calls.len());
             let mut calls = calls.into_iter().peekable();
             while let Some(call) = calls.next() {
-                if !tools::parallel_safe(&call.1) || truncated || cancel.is_cancelled() {
+                if !self.parallel_ok(&call) || truncated || cancel.is_cancelled() {
                     results.push(self.run_call(call, truncated, tx, cancel).await);
                     continue;
                 }
                 // Consecutive read-only calls run together; anything else
                 // ends the group, so a read never races an edit before it.
                 let mut group = vec![call];
-                while let Some(next) = calls.next_if(|c| tools::parallel_safe(&c.1)) {
+                while let Some(next) = calls.next_if(|c| self.parallel_ok(c)) {
                     group.push(next);
                 }
                 results.extend(self.run_parallel(group, tx, cancel).await);
@@ -361,7 +377,7 @@ impl Agent {
                 true,
             )
         } else if let Some(reason) = self
-            .check_permission(&name, &summary, diff, tx, cancel)
+            .check_permission(&name, &input, &summary, diff, tx, cancel)
             .await
         {
             (reason, true)
@@ -404,8 +420,18 @@ impl Agent {
         tool_result(id, content, is_error, tx)
     }
 
-    /// Runs [`tools::parallel_safe`] calls at the same time. They never need
-    /// permission. Results come back in call order.
+    /// Whether a call can join a group of parallel calls: it is
+    /// [`tools::parallel_safe`] and no deny or ask rule applies to it.
+    fn parallel_ok(&self, (_, name, input): &(String, String, Value)) -> bool {
+        tools::parallel_safe(name)
+            && (self.mode == Mode::Bypass
+                || ![Behavior::Deny, Behavior::Ask]
+                    .into_iter()
+                    .any(|b| self.permissions.matches(b, name, input, &self.cwd)))
+    }
+
+    /// Runs [`parallel_ok`](Self::parallel_ok) calls at the same time. They
+    /// never need permission. Results come back in call order.
     async fn run_parallel(
         &mut self,
         group: Vec<(String, String, Value)>,
@@ -482,54 +508,81 @@ impl Agent {
         }
     }
 
-    /// Returns `Some(reason)` when the call must not run.
+    /// Returns `Some(reason)` when the call must not run. As in ZCode:
+    /// bypass mode, then deny rules, ask rules, plan mode, allow rules (and
+    /// tools allowed for the session), then the mode's defaults. So deny
+    /// always wins, ask beats allow, and allow rules don't loosen plan mode.
     async fn check_permission(
         &mut self,
         name: &str,
+        input: &Value,
         summary: &str,
         diff: Option<String>,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        if let Some(destructive) = self.mcp.as_ref().and_then(|m| m.destructive(name)) {
-            // As in ZCode: always ask, except in bypass mode. Plan mode refuses
-            // destructive tools and asks for the rest, even if always allowed.
-            return match self.mode {
-                Mode::Bypass => None,
-                Mode::Plan if destructive => Some(
+        if self.mode == Mode::Bypass {
+            return None;
+        }
+        let rules = &self.permissions;
+        if rules.matches(Behavior::Deny, name, input, &self.cwd) {
+            return Some("Refused: the user's permission rules deny this call.".into());
+        }
+        if rules.matches(Behavior::Ask, name, input, &self.cwd) {
+            // Neither "always" choice: the ask rule would still win.
+            return self
+                .ask(name, summary, diff, false, Vec::new(), tx, cancel)
+                .await;
+        }
+        // Every MCP call asks, whatever the server's annotations say.
+        let mcp_destructive = self.mcp.as_ref().and_then(|m| m.destructive(name));
+        let kind = tools::kind(name);
+        if self.mode == Mode::Plan {
+            return match (mcp_destructive, kind) {
+                (Some(true), _) => Some(
                     "Refused: plan mode does not allow MCP tools the server marks destructive."
                         .into(),
                 ),
-                Mode::Plan => self.ask(name, summary, diff, false, tx, cancel).await,
-                _ if self.always_allow.contains(name) => None,
-                _ => self.ask(name, summary, diff, true, tx, cancel).await,
-            };
-        }
-        let kind = tools::kind(name);
-        let ask = match (self.mode, kind) {
-            (_, ToolKind::ReadOnly) | (Mode::Bypass, _) => false,
-            (Mode::Plan, _) => {
-                return Some(
+                // Asked every time, even if allowed by a rule or for the session.
+                (Some(false), _) => {
+                    self.ask(name, summary, diff, false, Vec::new(), tx, cancel)
+                        .await
+                }
+                (None, ToolKind::ReadOnly) => None,
+                (None, _) => Some(
                     "Refused: plan mode is read-only. Describe the change instead of making it."
                         .into(),
-                );
-            }
-            (Mode::AcceptEdits, ToolKind::Edit) => false,
-            _ => !self.always_allow.contains(name),
+                ),
+            };
+        }
+        if self.always_allow.contains(name)
+            || rules.matches(Behavior::Allow, name, input, &self.cwd)
+        {
+            return None;
+        }
+        let ask = match (mcp_destructive, self.mode, kind) {
+            (Some(_), _, _) => true,
+            (None, _, ToolKind::ReadOnly) | (None, Mode::AcceptEdits, ToolKind::Edit) => false,
+            _ => true,
         };
         if !ask {
             return None;
         }
-        self.ask(name, summary, diff, true, tx, cancel).await
+        let suggested = permissions::suggest(name, input, &self.cwd);
+        self.ask(name, summary, diff, true, suggested, tx, cancel)
+            .await
     }
 
-    /// Asks the user about a call; `Some(reason)` when denied.
+    /// Asks the user about a call; `Some(reason)` when denied. `project_rules`
+    /// are saved if the user picks "always allow in this project".
+    #[allow(clippy::too_many_arguments)]
     async fn ask(
         &mut self,
         name: &str,
         summary: &str,
         diff: Option<String>,
         allow_always: bool,
+        project_rules: Vec<Rule>,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Option<String> {
@@ -539,6 +592,7 @@ impl Agent {
             summary: summary.into(),
             diff,
             allow_always,
+            project_rules: project_rules.iter().map(Rule::to_string).collect(),
             reply,
         });
         let decision = tokio::select! {
@@ -547,9 +601,21 @@ impl Agent {
         };
         match decision {
             Decision::Allow => None,
-            Decision::AllowAlways if !allow_always => None,
             Decision::AllowAlways => {
-                self.always_allow.insert(name.into());
+                if allow_always {
+                    self.always_allow.insert(name.into());
+                }
+                None
+            }
+            Decision::AllowProject => {
+                if !project_rules.is_empty() {
+                    if let Err(e) = permissions::save_project_rules(&self.cwd, &project_rules) {
+                        let _ = tx.send(AgentEvent::Error(format!(
+                            "could not save the permission rule: {e:#}"
+                        )));
+                    }
+                    self.permissions.allow.extend(project_rules);
+                }
                 None
             }
             Decision::Deny => Some("The user denied this tool call.".into()),

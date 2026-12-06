@@ -8,7 +8,7 @@
 //! Permissions follow ZCode: every MCP call needs approval (whatever the
 //! server's annotations say) except in bypass mode; in plan mode a tool the
 //! server marks `destructiveHint` is refused and the others ask, without
-//! "always allow".
+//! "always allow". Permission rules ([`crate::permissions`]) apply to them too.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

@@ -1,0 +1,672 @@
+//! Persistent permission rules, as in ZCode: `[permissions]` in the user's
+//! config file and in the project's `.agentex/config.toml`, with `allow`,
+//! `deny` and `ask` lists such as
+//!
+//! ```toml
+//! [permissions]
+//! allow = ["bash(git status:*)", "edit(src/*)"]
+//! deny = ["bash(rm:*)", "read(.env)"]
+//! ask = ["mcp__github__*"]
+//! ```
+//!
+//! A rule is a tool name, optionally followed by `(content)`. The tool name
+//! may use `*` as a wildcard, and `edit` also covers `write`. The content is
+//! matched against the call's main argument (the first of `command`, `url`,
+//! `file_path`, `path`, `pattern`): `prefix:*` matches the prefix as whole
+//! words, `*` is a wildcard, anything else must match exactly. A rule without
+//! content matches every call of the tool.
+//!
+//! Shell commands are split at `;`, `&&`, `||`, `|`, `&` and newlines. An
+//! allow rule must match every part; a deny or ask rule matches if any part
+//! does. A command with redirections, substitutions or variables is matched
+//! by allow rules only as a whole, exactly.
+//!
+//! How rules combine with the mode is in [`crate::agent`].
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
+use serde_json::Value;
+
+/// Input fields tried, in order, for the argument a rule's content matches.
+const SUBJECT_KEYS: [&str; 5] = ["command", "url", "file_path", "path", "pattern"];
+/// "Always allow in this project" saves at most this many prefix rules for a
+/// compound command; beyond that it saves the exact command.
+const MAX_SUGGESTED: usize = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Behavior {
+    Allow,
+    Deny,
+    Ask,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub tool: String,
+    pub content: Option<String>,
+}
+
+impl Rule {
+    pub fn parse(s: &str) -> Result<Self> {
+        let s = s.trim();
+        let (tool, content) = match s.find('(') {
+            Some(i) => {
+                let rest = s[i + 1..]
+                    .strip_suffix(')')
+                    .ok_or_else(|| anyhow!("permission rule `{s}` is missing a closing `)`"))?;
+                (s[..i].trim(), Some(rest.to_string()))
+            }
+            None => (s, None),
+        };
+        if tool.is_empty() || tool.contains([' ', ')']) {
+            bail!("permission rule `{s}` needs a tool name, like `bash(git status:*)`");
+        }
+        Ok(Self {
+            tool: tool.to_string(),
+            content: content.filter(|c| !c.is_empty()),
+        })
+    }
+
+    fn matches_tool(&self, name: &str) -> bool {
+        let rule = self.tool.to_ascii_lowercase();
+        let name = name.to_ascii_lowercase();
+        if rule.contains('*') {
+            return wildcard(&rule, &name);
+        }
+        rule == name || (rule == "edit" && name == "write")
+    }
+}
+
+impl fmt::Display for Rule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.content {
+            Some(c) => write!(f, "{}({c})", self.tool),
+            None => f.write_str(&self.tool),
+        }
+    }
+}
+
+/// `[permissions]` as written in a config file.
+#[derive(Debug, Default, Deserialize)]
+struct Lists {
+    #[serde(default)]
+    allow: Vec<String>,
+    #[serde(default)]
+    deny: Vec<String>,
+    #[serde(default)]
+    ask: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct File {
+    #[serde(default)]
+    permissions: Lists,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Permissions {
+    pub allow: Vec<Rule>,
+    pub deny: Vec<Rule>,
+    pub ask: Vec<Rule>,
+}
+
+/// The project's config file, where "always allow in this project" writes.
+pub fn project_file(cwd: &Path) -> PathBuf {
+    cwd.join(".agentex").join("config.toml")
+}
+
+impl Permissions {
+    /// Rules from the user's config file and from the project's.
+    pub fn load(cwd: &Path) -> Result<Self> {
+        let mut p = Self::default();
+        p.load_file(&crate::config::config_dir().join("config.toml"))?;
+        p.load_file(&project_file(cwd))?;
+        Ok(p)
+    }
+
+    /// Adds the rules of one config file; a missing file adds none.
+    pub fn load_file(&mut self, path: &Path) -> Result<()> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let file: File =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let parse = |list: Vec<String>| -> Result<Vec<Rule>> {
+            list.iter()
+                .map(|s| Rule::parse(s).with_context(|| format!("in {}", path.display())))
+                .collect()
+        };
+        self.allow.extend(parse(file.permissions.allow)?);
+        self.deny.extend(parse(file.permissions.deny)?);
+        self.ask.extend(parse(file.permissions.ask)?);
+        Ok(())
+    }
+
+    /// Builds rules from lists of rule strings (for tests and embedders).
+    pub fn from_lists(allow: &[&str], deny: &[&str], ask: &[&str]) -> Result<Self> {
+        let parse = |l: &[&str]| l.iter().map(|s| Rule::parse(s)).collect::<Result<Vec<_>>>();
+        Ok(Self {
+            allow: parse(allow)?,
+            deny: parse(deny)?,
+            ask: parse(ask)?,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.allow.is_empty() && self.deny.is_empty() && self.ask.is_empty()
+    }
+
+    /// Whether a rule of `behavior` matches this call.
+    pub fn matches(&self, behavior: Behavior, name: &str, input: &Value, cwd: &Path) -> bool {
+        let list = match behavior {
+            Behavior::Allow => &self.allow,
+            Behavior::Deny => &self.deny,
+            Behavior::Ask => &self.ask,
+        };
+        let rules: Vec<&Rule> = list.iter().filter(|r| r.matches_tool(name)).collect();
+        if rules.is_empty() {
+            return false;
+        }
+        if rules.iter().any(|r| r.content.is_none()) {
+            return true;
+        }
+        let contents: Vec<&str> = rules.iter().filter_map(|r| r.content.as_deref()).collect();
+        if name == "bash"
+            && let Some(cmd) = input.get("command").and_then(Value::as_str)
+        {
+            return bash_matches(behavior, &contents, cmd);
+        }
+        subjects(input, cwd)
+            .iter()
+            .any(|s| contents.iter().any(|c| matches_content(s, c)))
+    }
+}
+
+/// The rules "always allow in this project" saves for a call: for a shell
+/// command, its command prefixes (`git status:*`) when they can be told
+/// apart safely, else the exact command; for other tools the exact main
+/// argument, or the bare tool name when there is none.
+pub fn suggest(name: &str, input: &Value, cwd: &Path) -> Vec<Rule> {
+    let rule = |content: Option<String>| Rule {
+        tool: name.to_string(),
+        content,
+    };
+    if name == "bash"
+        && let Some(cmd) = input.get("command").and_then(Value::as_str)
+    {
+        let cmd = cmd.trim();
+        if let Some(parts) = split_command(cmd) {
+            let prefixes: Option<Vec<String>> = parts.iter().map(|p| stable_prefix(p)).collect();
+            if let Some(mut prefixes) = prefixes {
+                prefixes.dedup();
+                let mut seen = std::collections::HashSet::new();
+                prefixes.retain(|p| seen.insert(p.clone()));
+                if !prefixes.is_empty() && prefixes.len() <= MAX_SUGGESTED {
+                    return prefixes
+                        .into_iter()
+                        .map(|p| rule(Some(format!("{p}:*"))))
+                        .collect();
+                }
+            }
+        }
+        return vec![rule(Some(cmd.to_string()))];
+    }
+    // The relative form of a path inside the project reads better in its file.
+    vec![rule(subjects(input, cwd).pop())]
+}
+
+/// Adds `rules` to `allow` in the project's config file, keeping the rest of
+/// the file (comments included) and skipping rules already there.
+pub fn save_project_rules(cwd: &Path, rules: &[Rule]) -> Result<()> {
+    save_rules_to(&project_file(cwd), rules)
+}
+
+fn save_rules_to(path: &Path, rules: &[Rule]) -> Result<()> {
+    let mut doc = crate::config::read_doc(path)?;
+    let table = doc
+        .entry("permissions")
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| anyhow!("`permissions` in {} is not a table", path.display()))?;
+    let allow = table
+        .entry("allow")
+        .or_insert_with(|| toml_edit::value(toml_edit::Array::new()))
+        .as_array_mut()
+        .ok_or_else(|| anyhow!("`permissions.allow` in {} is not a list", path.display()))?;
+    for rule in rules {
+        let text = rule.to_string();
+        if !allow.iter().any(|v| v.as_str() == Some(text.as_str())) {
+            allow.push(text);
+        }
+    }
+    crate::config::write_doc(path, &doc)
+}
+
+/// The call's main argument, plus its project-relative form when it is a
+/// path inside `cwd`.
+fn subjects(input: &Value, cwd: &Path) -> Vec<String> {
+    if let Some(s) = input.as_str() {
+        return vec![s.to_string()];
+    }
+    let Some((key, value)) = SUBJECT_KEYS
+        .iter()
+        .find_map(|k| Some((*k, input.get(*k)?.as_str()?)))
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![value.to_string()];
+    if key == "path" || key == "file_path" {
+        let p = Path::new(value);
+        let rel = if p.is_absolute() {
+            p.strip_prefix(cwd).ok().map(Path::to_path_buf)
+        } else {
+            p.strip_prefix(".").ok().map(Path::to_path_buf)
+        };
+        if let Some(rel) = rel.and_then(|r| r.to_str().map(str::to_string))
+            && !rel.is_empty()
+            && rel != value
+        {
+            out.push(rel);
+        }
+    }
+    out
+}
+
+fn matches_content(subject: &str, content: &str) -> bool {
+    if let Some(prefix) = content.strip_suffix(":*") {
+        return subject == prefix
+            || subject
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with([' ', '\t']));
+    }
+    if content.contains('*') {
+        return wildcard(content, subject);
+    }
+    subject == content
+}
+
+/// `*` matches any run of characters, anything else itself.
+fn wildcard(pattern: &str, text: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    let (first, last) = (parts[0], parts[parts.len() - 1]);
+    if parts.len() == 1 {
+        return pattern == text;
+    }
+    let Some(mut rest) = text.strip_prefix(first) else {
+        return false;
+    };
+    for part in &parts[1..parts.len() - 1] {
+        match rest.find(part) {
+            Some(i) => rest = &rest[i + part.len()..],
+            None => return false,
+        }
+    }
+    rest.len() >= last.len() && rest.ends_with(last)
+}
+
+fn bash_matches(behavior: Behavior, contents: &[&str], cmd: &str) -> bool {
+    let whole = [cmd, cmd.trim()];
+    if contents.iter().any(|c| whole.contains(c)) {
+        return true;
+    }
+    match (behavior, split_command(cmd)) {
+        (Behavior::Allow, None) => false,
+        (Behavior::Allow, Some(parts)) => {
+            !parts.is_empty()
+                && parts
+                    .iter()
+                    .all(|p| contents.iter().any(|c| matches_content(p, c)))
+        }
+        // Deny and ask look at every part, even of a command too complex to
+        // allow by prefix: they only ever make a call safer.
+        (_, parts) => parts
+            .unwrap_or_else(|| loose_parts(cmd))
+            .iter()
+            .any(|p| contents.iter().any(|c| matches_content(p, c))),
+    }
+}
+
+/// Splits a shell command into its simple commands, each normalized to its
+/// words joined by single spaces (quotes removed). `None` when the command
+/// redirects, substitutes, expands variables or is otherwise too complex to
+/// be sure what runs.
+fn split_command(cmd: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut words: Vec<String> = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = cmd.chars().peekable();
+    let end_word = |words: &mut Vec<String>, word: &mut String, in_word: &mut bool| {
+        if *in_word {
+            words.push(std::mem::take(word));
+            *in_word = false;
+        }
+    };
+    let end_part = |parts: &mut Vec<String>, words: &mut Vec<String>| {
+        if !words.is_empty() {
+            parts.push(std::mem::take(words).join(" "));
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        ch => word.push(ch),
+                    }
+                }
+            }
+            '"' => {
+                in_word = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '$' | '`' | '\\' => return None,
+                        ch => word.push(ch),
+                    }
+                }
+            }
+            '$' | '`' | '\\' | '<' | '(' | ')' | '{' | '}' => return None,
+            '2' if !in_word && chars.peek() == Some(&'>') => {
+                // `2>&1` writes nothing; any other redirection is refused.
+                let rest: String = chars.clone().take(3).collect();
+                if rest == ">&1" && chars.clone().nth(3).is_none_or(|c| c.is_whitespace()) {
+                    chars.nth(2);
+                } else {
+                    return None;
+                }
+            }
+            '>' => return None,
+            ';' | '\n' | '|' | '&' => {
+                end_word(&mut words, &mut word, &mut in_word);
+                end_part(&mut parts, &mut words);
+                if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
+                    chars.next();
+                }
+            }
+            c if c.is_whitespace() => end_word(&mut words, &mut word, &mut in_word),
+            c => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    end_word(&mut words, &mut word, &mut in_word);
+    end_part(&mut parts, &mut words);
+    Some(parts)
+}
+
+/// A best-effort split for commands [`split_command`] gives up on, used only
+/// to find parts a deny or ask rule matches.
+fn loose_parts(cmd: &str) -> Vec<String> {
+    let mut out = vec![cmd.split_whitespace().collect::<Vec<_>>().join(" ")];
+    for part in cmd.split([';', '\n', '|', '&', '(', ')', '`']) {
+        let part = part.trim().trim_start_matches("$").trim();
+        if !part.is_empty() {
+            out.push(part.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+    out
+}
+
+/// Programs never generalized to a prefix rule: shells, wrappers that run
+/// another command, and destructive commands.
+const NO_PREFIX: [&str; 22] = [
+    "bash",
+    "sh",
+    "zsh",
+    "fish",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "rm",
+    "rmdir",
+    "chmod",
+    "chown",
+    "chgrp",
+    "dd",
+    "mkfs",
+    "mount",
+    "umount",
+    "sudo",
+    "env",
+    "xargs",
+    "eval",
+    "exec",
+    "nohup",
+];
+
+/// Programs whose first argument is a subcommand (`git status`).
+const SUBCOMMANDS: [&str; 26] = [
+    "git",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "deno",
+    "go",
+    "docker",
+    "kubectl",
+    "brew",
+    "gh",
+    "pip",
+    "pip3",
+    "uv",
+    "rustup",
+    "swift",
+    "dotnet",
+    "terraform",
+    "helm",
+    "poetry",
+    "bundle",
+    "mix",
+    "composer",
+    "flutter",
+    "just",
+];
+
+/// The command prefix a rule for this simple command would allow, such as
+/// `git status` or `npm run build`; `None` when there is no safe one.
+fn stable_prefix(part: &str) -> Option<String> {
+    let words: Vec<&str> = part.split(' ').collect();
+    let exe = words[0].rsplit('/').next()?.to_ascii_lowercase();
+    if words[0].contains('=') || NO_PREFIX.contains(&exe.as_str()) {
+        return None;
+    }
+    let args = &words[1..];
+    let take = match (exe.as_str(), args) {
+        ("python" | "python3" | "py", ["-m", m, ..]) if stable(m) => 3,
+        ("npm" | "pnpm" | "yarn" | "bun", ["run" | "run-script", s, ..]) if stable(s) => 3,
+        ("deno", ["task", s, ..]) if stable(s) => 3,
+        ("docker", ["compose", s, ..]) | ("kubectl", ["config", s, ..]) if stable(s) => 3,
+        ("aws" | "az", [a, b, ..]) if stable(a) && stable(b) => 3,
+        ("gcloud", [a, b, c, ..]) if stable(a) && stable(b) && stable(c) => 4,
+        ("make", [t, ..]) if stable(t) => 2,
+        (e, [s, ..]) if SUBCOMMANDS.contains(&e) && stable(s) => 2,
+        _ => return None,
+    };
+    Some(words[..take].join(" "))
+}
+
+/// A word that names an action rather than a file, URL or option.
+fn stable(w: &str) -> bool {
+    !w.is_empty()
+        && !w.starts_with(['-', '.', '/', '~'])
+        && !w.contains("://")
+        && !w.contains(['/', '*', '?', '[', '='])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn p(allow: &[&str], deny: &[&str], ask: &[&str]) -> Permissions {
+        Permissions::from_lists(allow, deny, ask).unwrap()
+    }
+
+    fn allows(p: &Permissions, name: &str, input: Value) -> bool {
+        p.matches(Behavior::Allow, name, &input, Path::new("/proj"))
+    }
+
+    #[test]
+    fn parses_and_prints_rules() {
+        let r = Rule::parse(" bash(git status:*) ").unwrap();
+        assert_eq!(r.tool, "bash");
+        assert_eq!(r.content.as_deref(), Some("git status:*"));
+        assert_eq!(r.to_string(), "bash(git status:*)");
+        assert_eq!(Rule::parse("edit").unwrap().content, None);
+        assert_eq!(Rule::parse("edit()").unwrap().content, None);
+        // Parentheses inside the content are kept.
+        let r = Rule::parse("bash(echo (x))").unwrap();
+        assert_eq!(r.content.as_deref(), Some("echo (x)"));
+        assert!(Rule::parse("bash(git").is_err());
+        assert!(Rule::parse("(x)").is_err());
+    }
+
+    #[test]
+    fn prefix_glob_and_exact_content() {
+        let rules = p(
+            &["bash(git status:*)", "read(src/*)", "glob(*.rs)"],
+            &[],
+            &[],
+        );
+        let bash = |c: &str| allows(&rules, "bash", json!({ "command": c }));
+        assert!(bash("git status"));
+        assert!(bash("git status --short"));
+        assert!(!bash("git statusx"));
+        assert!(!bash("git push"));
+        assert!(allows(&rules, "read", json!({"path": "src/a/b.rs"})));
+        assert!(allows(&rules, "read", json!({"path": "/proj/src/main.rs"})));
+        assert!(allows(&rules, "read", json!({"path": "./src/main.rs"})));
+        assert!(!allows(
+            &rules,
+            "read",
+            json!({"path": "/other/src/main.rs"})
+        ));
+        assert!(allows(&rules, "glob", json!({"pattern": "*.rs"})));
+        assert!(!allows(&rules, "glob", json!({"pattern": "*.toml"})));
+    }
+
+    #[test]
+    fn tool_names() {
+        let rules = p(&["edit", "mcp__fs__*", "Bash(ls)"], &[], &[]);
+        assert!(
+            allows(&rules, "write", json!({"path": "a"})),
+            "edit covers write"
+        );
+        assert!(allows(&rules, "mcp__fs__read_file", json!({})));
+        assert!(!allows(&rules, "mcp__git__log", json!({})));
+        assert!(allows(&rules, "bash", json!({"command": "ls"})));
+        assert!(!allows(
+            &p(&["write"], &[], &[]),
+            "edit",
+            json!({"path": "a"})
+        ));
+    }
+
+    #[test]
+    fn compound_commands() {
+        let rules = p(
+            &["bash(git status:*)", "bash(cargo test:*)"],
+            &["bash(rm:*)"],
+            &[],
+        );
+        let allow = |c: &str| allows(&rules, "bash", json!({ "command": c }));
+        let deny = |c: &str| {
+            rules.matches(
+                Behavior::Deny,
+                "bash",
+                &json!({ "command": c }),
+                Path::new("/"),
+            )
+        };
+        assert!(allow("git status && cargo test --all"));
+        assert!(allow("cargo test 2>&1 | git status"));
+        assert!(!allow("git status && rm -rf /"));
+        assert!(!allow("git status > out.txt"));
+        assert!(!allow("git status $(rm -rf /)"));
+        assert!(!allow("cargo test `whoami`"));
+        assert!(allow("git status -- 'a b'"));
+        assert!(deny("ls; rm -rf x"));
+        assert!(deny("echo $(rm -rf x)"));
+        assert!(deny("ls > y && rm x"));
+        assert!(!deny("ls -la"));
+        // An exact rule matches the whole command, however complex.
+        let exact = p(&["bash(make > log.txt)"], &[], &[]);
+        assert!(allows(&exact, "bash", json!({"command": "make > log.txt"})));
+    }
+
+    #[test]
+    fn suggestions() {
+        let s = |cmd: &str| -> Vec<String> {
+            suggest("bash", &json!({ "command": cmd }), Path::new("/proj"))
+                .iter()
+                .map(Rule::to_string)
+                .collect()
+        };
+        assert_eq!(s("git status --short"), ["bash(git status:*)"]);
+        assert_eq!(
+            s("cargo fmt && cargo test -p x"),
+            ["bash(cargo fmt:*)", "bash(cargo test:*)"]
+        );
+        // One part without a prefix (`tail`): the whole command, exactly.
+        assert_eq!(s("cargo test | tail -5"), ["bash(cargo test | tail -5)"]);
+        assert_eq!(s("npm run build"), ["bash(npm run build:*)"]);
+        assert_eq!(s("python3 -m pytest -x"), ["bash(python3 -m pytest:*)"]);
+        assert_eq!(s("ls -la"), ["bash(ls -la)"]);
+        assert_eq!(s("rm -rf target"), ["bash(rm -rf target)"]);
+        assert_eq!(s("git status > x"), ["bash(git status > x)"]);
+        assert_eq!(s("FOO=1 cargo build"), ["bash(FOO=1 cargo build)"]);
+        let edit = suggest(
+            "edit",
+            &json!({"path": "/proj/src/a.rs"}),
+            Path::new("/proj"),
+        );
+        assert_eq!(edit[0].to_string(), "edit(src/a.rs)");
+        let mcp = suggest("mcp__fs__wipe", &json!({}), Path::new("/proj"));
+        assert_eq!(mcp[0].to_string(), "mcp__fs__wipe");
+    }
+
+    #[test]
+    fn saves_rules_keeping_the_file() {
+        let dir = std::env::temp_dir().join(format!("agentex-perm-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            &path,
+            "# project\n[permissions]\n# mine\nallow = [\"edit\"]\n",
+        )
+        .unwrap();
+        let rules = [
+            Rule::parse("bash(git log:*)").unwrap(),
+            Rule::parse("edit").unwrap(),
+        ];
+        save_rules_to(&path, &rules).unwrap();
+        save_rules_to(&path, &rules).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# project") && text.contains("# mine"),
+            "{text}"
+        );
+        let mut loaded = Permissions::default();
+        loaded.load_file(&path).unwrap();
+        let names: Vec<String> = loaded.allow.iter().map(Rule::to_string).collect();
+        assert_eq!(names, ["edit", "bash(git log:*)"]);
+
+        let fresh = dir.join("new").join("config.toml");
+        save_rules_to(&fresh, &rules[..1]).unwrap();
+        let mut loaded = Permissions::default();
+        loaded.load_file(&fresh).unwrap();
+        assert_eq!(loaded.allow.len(), 1);
+    }
+}
