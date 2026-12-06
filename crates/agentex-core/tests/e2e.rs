@@ -12,6 +12,7 @@ use std::time::Duration;
 use agentex_core::config::ApiKind;
 use agentex_core::mcp::{Mcp, ServerConfig};
 use agentex_core::message::{Block, Role};
+use agentex_core::permissions::{self, Permissions};
 use agentex_core::{Agent, AgentEvent, Decision, Mode, ProviderConfig, Session};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -270,11 +271,17 @@ fn describe(ev: &AgentEvent) -> Option<String> {
             summary,
             diff,
             allow_always,
+            project_rules,
             ..
         } => format!(
-            "ask:{tool}:{summary}{}{}",
+            "ask:{tool}:{summary}{}{}{}",
             if diff.is_some() { " [diff]" } else { "" },
-            if *allow_always { "" } else { " [once]" }
+            if *allow_always { "" } else { " [once]" },
+            if project_rules.is_empty() {
+                String::new()
+            } else {
+                format!(" [project: {}]", project_rules.join(", "))
+            }
         ),
         AgentEvent::Todos(t) => format!("todos:{}", t.len()),
         AgentEvent::Compacted { .. } => "compacted".into(),
@@ -630,7 +637,7 @@ async fn permission_flow_allow_always_and_deny() {
         [
             "turn_started",
             "call:bash:echo one",
-            "ask:bash:echo one",
+            "ask:bash:echo one [project: bash(echo one)]",
             "output:one\n",
             "ok:one\n",
             // Allowed for the rest of the session: no second prompt.
@@ -638,7 +645,7 @@ async fn permission_flow_allow_always_and_deny() {
             "output:two\n",
             "ok:two\n",
             "call:write:new.txt",
-            "ask:write:new.txt [diff]",
+            "ask:write:new.txt [diff] [project: write(new.txt)]",
             "error:The user denied this tool call.",
             "text:ok",
             "turn_ended",
@@ -882,7 +889,7 @@ async fn cancel_while_waiting_for_permission() {
         [
             "turn_started",
             "call:bash:touch ran",
-            "ask:bash:touch ran",
+            "ask:bash:touch ran [project: bash(touch ran)]",
             "error:The user denied this tool call.",
             "turn_ended",
         ]
@@ -1103,16 +1110,16 @@ async fn mcp_tools_always_ask_like_zcode() {
             "turn_started",
             // A read-only hint doesn't skip the prompt.
             r#"call:mcp__mock__lookup:{"key":"k1"}"#,
-            r#"ask:mcp__mock__lookup:{"key":"k1"}"#,
+            r#"ask:mcp__mock__lookup:{"key":"k1"} [project: mcp__mock__lookup]"#,
             "ok:found k1",
             // Always allowed for the session.
             r#"call:mcp__mock__lookup:{"key":"k2"}"#,
             "ok:found k2",
             r#"call:mcp__mock__echo:{"text":"hello"}"#,
-            r#"ask:mcp__mock__echo:{"text":"hello"}"#,
+            r#"ask:mcp__mock__echo:{"text":"hello"} [project: mcp__mock__echo]"#,
             "ok:hello",
             "call:mcp__mock__fail:{}",
-            "ask:mcp__mock__fail:{}",
+            "ask:mcp__mock__fail:{} [project: mcp__mock__fail]",
             "error:Error: it broke",
             "text:done",
             "turn_ended",
@@ -1230,6 +1237,247 @@ async fn mcp_bypass_mode_never_asks() {
             "call:mcp__mock__wipe:{}",
             "ok:wiped",
             "text:gone",
+            "turn_ended",
+        ]
+    );
+}
+
+// Persistent permission rules (allow / deny / ask), as in ZCode.
+
+/// A first reply with these OpenAI tool calls, then "ok".
+async fn mock_calls(calls: &[(&str, &str)]) -> MockProvider {
+    let chunks: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, args))| o_call(i, Some((&format!("c{i}"), name)), args))
+        .collect();
+    MockProvider::start(vec![
+        Reply::Sse(openai([chunks, o_finish("tool_calls", 10, 10)].concat())),
+        Reply::Sse(openai(
+            [vec![o_text("ok")], o_finish("stop", 10, 1)].concat(),
+        )),
+    ])
+    .await
+}
+
+fn rules(allow: &[&str], deny: &[&str], ask: &[&str]) -> Permissions {
+    Permissions::from_lists(allow, deny, ask).unwrap()
+}
+
+const DENIED_BY_RULE: &str = "error:Refused: the user's permission rules deny this call.";
+
+#[tokio::test]
+async fn permission_rules_allow_deny_and_ask() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(dir.path().join("secret.txt"), "hidden\n").unwrap();
+    let mock = mock_calls(&[
+        ("bash", r#"{"command": "echo ok one"}"#),
+        ("bash", r#"{"command": "echo ok && rm -rf a.txt"}"#),
+        ("bash", r#"{"command": "echo other"}"#),
+        // A deny rule takes a read-only call out of the parallel group.
+        ("read", r#"{"path": "a.txt"}"#),
+        ("read", r#"{"path": "secret.txt"}"#),
+        ("glob", r#"{"pattern": "*.lock"}"#),
+    ])
+    .await;
+    let agent =
+        agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_permissions(rules(
+            &["bash(echo ok:*)"],
+            &["bash(rm:*)", "read(secret.txt)"],
+            &["glob"],
+        ));
+    let (_, events) = run_turn(agent, "go", |ev, _| {
+        ev.starts_with("ask:").then_some(Decision::Allow)
+    })
+    .await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:bash:echo ok one",
+            "output:ok one\n",
+            "ok:ok one\n",
+            // One part matches a deny rule: the whole command is refused.
+            "call:bash:echo ok && rm -rf a.txt",
+            DENIED_BY_RULE,
+            // No rule: the mode decides, and the prompt offers a project rule.
+            "call:bash:echo other",
+            "ask:bash:echo other [project: bash(echo other)]",
+            "output:other\n",
+            "ok:other\n",
+            "call:read:a.txt",
+            "ok:     1\talpha\n",
+            "call:read:secret.txt",
+            DENIED_BY_RULE,
+            // An ask rule makes a read-only tool ask, with no "always" choice.
+            "call:glob:*.lock",
+            "ask:glob:*.lock [once]",
+            "ok:No files found",
+            "text:ok",
+            "turn_ended",
+        ]
+    );
+    assert!(dir.path().join("a.txt").exists());
+}
+
+#[tokio::test]
+async fn permission_rule_precedence() {
+    // Deny beats allow, ask beats allow.
+    let dir = TempDir::new();
+    let mock = mock_calls(&[
+        ("bash", r#"{"command": "git push --force"}"#),
+        ("bash", r#"{"command": "echo publish"}"#),
+        ("bash", r#"{"command": "echo fine"}"#),
+        ("write", r#"{"path": "Cargo.lock", "content": "x"}"#),
+        ("write", r#"{"path": "notes.txt", "content": "x"}"#),
+    ])
+    .await;
+    let agent =
+        agent(ApiKind::Openai, &mock.url, dir.path(), Mode::AcceptEdits).with_permissions(rules(
+            &["bash"],
+            &["bash(git push:*)"],
+            &["bash(echo publish)", "edit(*.lock)"],
+        ));
+    let (_, events) = run_turn(agent, "go", |ev, _| {
+        ev.starts_with("ask:").then_some(Decision::Deny)
+    })
+    .await;
+    assert_eq!(
+        events[..13],
+        [
+            "turn_started",
+            "call:bash:git push --force",
+            DENIED_BY_RULE,
+            "call:bash:echo publish",
+            "ask:bash:echo publish [once]",
+            "error:The user denied this tool call.",
+            "call:bash:echo fine",
+            "output:fine\n",
+            "ok:fine\n",
+            // `edit` rules cover write; the ask rule beats accept-edits mode.
+            "call:write:Cargo.lock",
+            "ask:write:Cargo.lock [diff] [once]",
+            "error:The user denied this tool call.",
+            "call:write:notes.txt",
+        ]
+    );
+    assert!(events[13].starts_with("ok:Wrote 1 lines to "), "{events:?}");
+    assert_eq!(events[14..], ["text:ok", "turn_ended"]);
+}
+
+#[tokio::test]
+async fn allow_rules_do_not_loosen_plan_mode_and_bypass_skips_rules() {
+    let dir = TempDir::new();
+    let mock = mock_calls(&[
+        ("bash", r#"{"command": "echo hi"}"#),
+        ("read", r#"{"path": "missing.txt"}"#),
+    ])
+    .await;
+    let plan = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan).with_permissions(rules(
+        &["bash"],
+        &[],
+        &[],
+    ));
+    let (_, events) = run_turn(plan, "go", no_permissions).await;
+    assert_eq!(
+        events[1..3],
+        [
+            "call:bash:echo hi",
+            "error:Refused: plan mode is read-only. Describe the change instead of making it.",
+        ]
+    );
+
+    // As in ZCode, bypass mode comes before every rule.
+    let mock = mock_calls(&[("bash", r#"{"command": "echo hi"}"#)]).await;
+    let bypass = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass)
+        .with_permissions(rules(&[], &["bash"], &["bash"]));
+    let (_, events) = run_turn(bypass, "go", no_permissions).await;
+    assert_eq!(
+        events[1..4],
+        ["call:bash:echo hi", "output:hi\n", "ok:hi\n"]
+    );
+}
+
+#[tokio::test]
+async fn always_allow_in_project_saves_the_rule() {
+    let dir = TempDir::new();
+    let file = permissions::project_file(dir.path());
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        "# team rules\n[permissions]\ndeny = [\"bash(rm:*)\"]\n",
+    )
+    .unwrap();
+    let mock = mock_calls(&[
+        ("bash", r#"{"command": "echo hi"}"#),
+        ("bash", r#"{"command": "echo hi"}"#),
+        ("bash", r#"{"command": "echo bye"}"#),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(agent, "go", |ev, _| {
+        if ev.starts_with("ask:bash:echo hi") {
+            Some(Decision::AllowProject)
+        } else {
+            ev.starts_with("ask:").then_some(Decision::Deny)
+        }
+    })
+    .await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:bash:echo hi",
+            "ask:bash:echo hi [project: bash(echo hi)]",
+            "output:hi\n",
+            "ok:hi\n",
+            // The saved rule applies at once, and only to this command.
+            "call:bash:echo hi",
+            "output:hi\n",
+            "ok:hi\n",
+            "call:bash:echo bye",
+            "ask:bash:echo bye [project: bash(echo bye)]",
+            "error:The user denied this tool call.",
+            "text:ok",
+            "turn_ended",
+        ]
+    );
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.starts_with("# team rules\n"), "{text}");
+    let mut saved = Permissions::default();
+    saved.load_file(&file).unwrap();
+    let rule_texts = |r: &[permissions::Rule]| r.iter().map(|r| r.to_string()).collect::<Vec<_>>();
+    assert_eq!(rule_texts(&saved.allow), ["bash(echo hi)"]);
+    assert_eq!(rule_texts(&saved.deny), ["bash(rm:*)"]);
+}
+
+#[tokio::test]
+async fn mcp_tools_follow_permission_rules() {
+    let dir = TempDir::new();
+    let mock = mock_calls(&[
+        ("mcp__mock__echo", r#"{"text": "x"}"#),
+        ("mcp__mock__wipe", "{}"),
+    ])
+    .await;
+    let mcp = Mcp::start(
+        &tokio::runtime::Handle::current(),
+        &mcp_servers(&[("mock", mock_mcp_server())]),
+        dir.path(),
+    );
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default)
+        .with_mcp(mcp)
+        .with_permissions(rules(&["mcp__mock__*"], &["mcp__mock__wipe"], &[]));
+    let (_, events) = run_turn(agent, "go", no_permissions).await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            r#"call:mcp__mock__echo:{"text":"x"}"#,
+            "ok:x",
+            "call:mcp__mock__wipe:{}",
+            DENIED_BY_RULE,
+            "text:ok",
             "turn_ended",
         ]
     );

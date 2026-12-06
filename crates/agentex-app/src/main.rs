@@ -12,6 +12,7 @@ use agentex_core::{
     compact, diff,
     mcp::Mcp,
     message::{Block, Message, Role, Usage},
+    permissions::Permissions,
     session::{self, SessionMeta},
     tools::{self, Todo},
 };
@@ -42,6 +43,7 @@ actions!(
         OpenFolder,
         Allow,
         AllowAlways,
+        AllowProject,
         Deny
     ]
 );
@@ -55,6 +57,21 @@ const APP_CONTEXT: &str = "Agentex";
 const COMPOSER_CONTEXT: &str = "Composer";
 const PERMISSION_CONTEXT: &str = "Permission";
 
+/// The permission rules for `cwd`. A broken config file is reported and,
+/// since its deny rules can't be honored, every tool call asks until it is
+/// fixed.
+fn load_permissions(cwd: &std::path::Path) -> (Permissions, Option<String>) {
+    match Permissions::load(cwd) {
+        Ok(p) => (p, None),
+        Err(e) => (
+            Permissions::from_lists(&[], &[], &["*"]).unwrap_or_default(),
+            Some(format!(
+                "permission rules not loaded, so every tool call will ask: {e:#}"
+            )),
+        ),
+    }
+}
+
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Stop, Some(APP_CONTEXT)),
@@ -65,6 +82,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-o", OpenFolder, Some(APP_CONTEXT)),
         KeyBinding::new("enter", Allow, Some(PERMISSION_CONTEXT)),
         KeyBinding::new("a", AllowAlways, Some(PERMISSION_CONTEXT)),
+        KeyBinding::new("p", AllowProject, Some(PERMISSION_CONTEXT)),
         KeyBinding::new("escape", Deny, Some(PERMISSION_CONTEXT)),
     ]);
 }
@@ -93,6 +111,8 @@ struct PendingPermission {
     summary: String,
     diff: Option<DiffView>,
     allow_always: bool,
+    /// Rules "always allow in this project" saves; empty when not offered.
+    project_rules: Vec<String>,
     reply: oneshot::Sender<Decision>,
 }
 
@@ -217,7 +237,10 @@ impl AgentexApp {
         input.update(cx, |s, cx| s.focus(window, cx));
 
         let mcp = Mcp::start(&rt, &config.mcp_servers, &cwd);
-        let agent = Agent::new(provider.clone(), cwd.clone()).with_mcp(mcp.clone());
+        let (permissions, rules_error) = load_permissions(&cwd);
+        let agent = Agent::new(provider.clone(), cwd.clone())
+            .with_mcp(mcp.clone())
+            .with_permissions(permissions);
         let session_id = agent.session_id.clone();
         let (session, events) = Self::start_session(&rt, agent, cx);
         let mut this = Self {
@@ -231,7 +254,7 @@ impl AgentexApp {
             session_id,
             past: None,
             settings: None,
-            items: Vec::new(),
+            items: rules_error.into_iter().map(Item::Error).collect(),
             todos: Vec::new(),
             usage: Usage::default(),
             running: false,
@@ -284,14 +307,18 @@ impl AgentexApp {
         self.mcp.clone()
     }
 
-    /// Replaces the running agent (the old one is cancelled and dropped).
+    /// Replaces the running agent (the old one is cancelled and dropped),
+    /// giving it the permission rules of its folder.
     fn install(&mut self, agent: Agent, cx: &mut Context<Self>) {
+        let (permissions, rules_error) = load_permissions(&agent.cwd);
+        let agent = agent.with_permissions(permissions);
         self.session.cancel();
         self.session_id = agent.session_id.clone();
         self.mode = agent.mode;
         self.usage = agent.usage;
         self.todos = agent.todos().to_vec();
         self.items = items_from_history(&agent.history, cx);
+        self.items.extend(rules_error.map(Item::Error));
         let (session, events) = Self::start_session(&self.rt, agent, cx);
         self.session = session;
         self._events = events;
@@ -447,6 +474,7 @@ impl AgentexApp {
                 summary,
                 diff,
                 allow_always,
+                project_rules,
                 reply,
             } => {
                 let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
@@ -455,6 +483,7 @@ impl AgentexApp {
                     summary,
                     diff,
                     allow_always,
+                    project_rules,
                     reply,
                 });
                 self.focus_permission = true;
@@ -853,10 +882,22 @@ impl AgentexApp {
                                 Button::new("always")
                                     .outline()
                                     .small()
-                                    .label(format!("Always allow {}", p.tool))
+                                    .label(format!("Allow {} this session", p.tool))
                                     .tooltip("A")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.respond(Decision::AllowAlways, window, cx)
+                                    })),
+                            )
+                        })
+                        .when(!p.project_rules.is_empty(), |row| {
+                            row.child(
+                                Button::new("project")
+                                    .outline()
+                                    .small()
+                                    .label("Always allow in this project")
+                                    .tooltip("P")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.respond(Decision::AllowProject, window, cx)
                                     })),
                             )
                         })
@@ -870,7 +911,18 @@ impl AgentexApp {
                                     this.respond(Decision::Deny, window, cx)
                                 })),
                         ),
-                ),
+                )
+                .when(!p.project_rules.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(format!(
+                                "\u{201c}Always allow in this project\u{201d} adds {} to .agentex/config.toml",
+                                p.project_rules.join(", ")
+                            )),
+                    )
+                }),
         )
     }
 
@@ -938,6 +990,15 @@ impl Render for AgentexApp {
             .on_action(cx.listener(|this, _: &AllowAlways, window, cx| {
                 if this.pending.as_ref().is_some_and(|p| p.allow_always) {
                     this.respond(Decision::AllowAlways, window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AllowProject, window, cx| {
+                if this
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| !p.project_rules.is_empty())
+                {
+                    this.respond(Decision::AllowProject, window, cx)
                 }
             }))
             .on_action(
