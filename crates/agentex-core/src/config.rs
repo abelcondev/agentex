@@ -59,6 +59,10 @@ pub struct ProviderConfig {
     /// Anthropic only: server-side refusal fallbacks (`fallbacks: "default"`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub fallbacks: bool,
+    /// Whether the model takes images (ZCode's `supportsImage`). Unset, it
+    /// is guessed from the model name; see [`ProviderConfig::supports_images`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images: Option<bool>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -119,7 +123,28 @@ impl ProviderConfig {
             prompt_cache: false,
             eager_tools: false,
             fallbacks: false,
+            images: None,
         }
+    }
+
+    /// Whether images can be sent to this model: `images` when set, else
+    /// yes except for the text-only model families agentex knows of
+    /// (DeepSeek, and GLM models without a `v` for vision).
+    pub fn supports_images(&self) -> bool {
+        if let Some(v) = self.images {
+            return v;
+        }
+        let model = self.model.to_ascii_lowercase();
+        let model = model.rsplit('/').next().unwrap_or(&model);
+        if model.starts_with("deepseek") {
+            return false;
+        }
+        if let Some(version) = model.strip_prefix("glm-") {
+            // glm-4.6v, glm-5v-turbo: vision; glm-5.4, glm-4.6: text only.
+            let version = version.split('-').next().unwrap_or("");
+            return version.ends_with('v');
+        }
+        true
     }
 }
 
@@ -434,6 +459,26 @@ mod tests {
             std::env::temp_dir().join(format!("agentex-config-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("config.toml")
+    }
+
+    #[test]
+    fn image_support_by_model() {
+        let supports =
+            |model: &str| ProviderConfig::new("p", ApiKind::Openai, "u", model).supports_images();
+        assert!(supports("claude-opus-5-5"));
+        assert!(supports("gpt-5"));
+        assert!(!supports("deepseek-v4-pro"));
+        assert!(!supports("deepseek/deepseek-chat"));
+        assert!(!supports("GLM-5.4"));
+        assert!(supports("glm-4.6v"));
+        assert!(supports("GLM-5V-Turbo"));
+        let mut p = ProviderConfig::new("p", ApiKind::Openai, "u", "deepseek-v4-pro");
+        p.images = Some(true);
+        assert!(p.supports_images());
+        let p: ProviderConfig =
+            toml::from_str("api = \"openai\"\nbase_url = \"u\"\nmodel = \"m\"\nimages = false\n")
+                .unwrap();
+        assert!(!p.supports_images());
     }
 
     #[test]

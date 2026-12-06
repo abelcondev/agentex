@@ -494,11 +494,13 @@ mod tests {
                         tool_use_id: "1".into(),
                         content: "x".into(),
                         is_error: false,
+                        images: Vec::new(),
                     },
                     Block::ToolResult {
                         tool_use_id: "2".into(),
                         content: "Error".into(),
                         is_error: true,
+                        images: Vec::new(),
                     },
                 ],
             },

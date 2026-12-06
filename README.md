@@ -86,6 +86,23 @@ other entries are kept), makes it the default and switches the session to it.
 A key typed there goes to the macOS Keychain (service `agentex`, account = the
 provider name), never to the config file.
 
+### Images
+
+Like ZCode, prompts can carry images for models with vision. In the app,
+paste an image (or a copied image file) into the message box, or drop image
+files on it; they show as thumbnails above the box until sent (hover one to
+remove it). Other dropped files are typed in as paths. In the CLI, mention an
+image as `@path/to.png` (or `@"path with spaces.png"`) and it is attached.
+`read` returns PNG, JPEG, GIF and WebP files as images. Images over 2000 px or
+3.75 MB are scaled down before sending; other formats a clipboard may hold
+(TIFF, BMP) become PNG.
+
+Whether a model takes images comes from `images = true|false` in its provider
+entry; unset, every model is assumed to except DeepSeek and GLM models without
+a `v` (like `glm-4.6v`). A prompt with images to a text-only model is refused
+with an error, `read` of an image fails, and images already in the
+conversation (after a model switch) are left out of the request with a note.
+
 ### Rewind
 
 Like ZCode, every prompt starts a checkpoint: the first time `write` or `edit`
@@ -175,6 +192,9 @@ api_key_env = ["LOCAL_KEY"]
 
 A key is looked up in this order: the variables in `api_key_env`, the Keychain
 when `keychain = true`, then the output of `api_key_cmd`.
+
+`images = false` marks a model without vision, `images = true` one with it
+(see [Images](#images)).
 
 Fields that only apply to the native Anthropic API: `thinking` (adaptive,
 summarized), `effort`, `prompt_cache`, `eager_tools`, `fallbacks`. The

@@ -23,6 +23,33 @@ enum Partial {
     },
 }
 
+/// A history block as the API takes it: as saved, except that a tool result
+/// with images carries them in a content array.
+fn block_json(b: &Block) -> Value {
+    match b {
+        Block::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            images,
+        } if !images.is_empty() => {
+            let mut parts = vec![json!({ "type": "text", "text": content })];
+            parts.extend(
+                images
+                    .iter()
+                    .map(|source| json!({ "type": "image", "source": source })),
+            );
+            json!({
+                "type": "tool_result",
+                "tool_use_id": tool_use_id,
+                "content": parts,
+                "is_error": is_error,
+            })
+        }
+        b => json!(b),
+    }
+}
+
 fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
     // Thinking blocks without a signature (e.g. produced by an OpenAI-compatible
     // provider earlier in the session) cannot be replayed to Anthropic.
@@ -30,7 +57,7 @@ fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
         .messages
         .iter()
         .map(|m| {
-            let content: Vec<&Block> = m
+            let content: Vec<Value> = m
                 .content
                 .iter()
                 .filter(|b| {
@@ -42,6 +69,7 @@ fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
                         }
                     )
                 })
+                .map(block_json)
                 .collect();
             json!({ "role": m.role, "content": content })
         })

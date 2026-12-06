@@ -5,6 +5,7 @@ pub mod compact;
 pub mod config;
 pub mod diff;
 pub mod hooks;
+pub mod image;
 pub mod mcp;
 pub mod message;
 pub mod permissions;
@@ -16,7 +17,7 @@ pub mod skills;
 pub mod tools;
 pub mod web;
 
-pub use agent::{Agent, AgentEvent, Command, Decision, Mode, SessionHandle};
+pub use agent::{Agent, AgentEvent, Command, Decision, Mode, Prompt, SessionHandle};
 pub use config::{Config, ProviderConfig};
 pub use hooks::Hooks;
 pub use permissions::Permissions;

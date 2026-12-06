@@ -15,7 +15,7 @@ use agentex_core::hooks::{Event as HookEvent, Hook, Hooks};
 use agentex_core::mcp::{Mcp, ServerConfig};
 use agentex_core::message::{Block, Role};
 use agentex_core::permissions::{self, Permissions};
-use agentex_core::{Agent, AgentEvent, Decision, Mode, ProviderConfig, Session};
+use agentex_core::{Agent, AgentEvent, Decision, Mode, Prompt, ProviderConfig, Session};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -321,13 +321,13 @@ fn describe(ev: &AgentEvent) -> Option<String> {
 /// answers none.
 async fn run_turn(
     agent: Agent,
-    prompt: &str,
+    prompt: impl Into<Prompt>,
     mut react: impl FnMut(&str, &CancellationToken) -> Option<Decision>,
 ) -> (Agent, Vec<String>) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
     let token = cancel.clone();
-    let prompt = prompt.to_string();
+    let prompt = prompt.into();
     let task = tokio::spawn(async move {
         let mut agent = agent;
         agent.run_turn(prompt, &tx, &token).await;
@@ -2379,7 +2379,7 @@ async fn parallel_subagents_and_cancellation() {
     let token = cancel.clone();
     let task = tokio::spawn(async move {
         let mut agent = agent;
-        agent.run_turn("go".into(), &tx, &token).await;
+        agent.run_turn("go", &tx, &token).await;
         agent
     });
     tokio::time::timeout(Duration::from_secs(10), cancel_when_both_started)
@@ -2437,5 +2437,178 @@ async fn rewind_undoes_a_subagents_edits() {
     assert!(
         !b.exists(),
         "rewind should remove the file the subagent created"
+    );
+}
+
+// --- Images -------------------------------------------------------------------
+
+/// A tiny PNG, as a file and as the source the agent sends.
+fn png(dir: &Path, name: &str) -> agentex_core::image::ImageSource {
+    let mut bytes = Vec::new();
+    image::RgbImage::from_pixel(2, 2, image::Rgb([200, 10, 10]))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bytes),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+    std::fs::write(dir.join(name), &bytes).unwrap();
+    agentex_core::image::load(&dir.join(name)).unwrap()
+}
+
+fn with_image(text: &str, image: &agentex_core::image::ImageSource) -> Prompt {
+    Prompt {
+        text: text.into(),
+        images: vec![image.clone()],
+    }
+}
+
+#[tokio::test]
+async fn anthropic_images_in_prompt_and_read_results() {
+    let dir = TempDir::new();
+    let shot = png(dir.path(), "shot.png");
+    let mock = MockProvider::start(vec![
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_tool(0, "toolu_1", "read", &[r#"{"path": "shot.png"}"#]),
+                a_stop("tool_use", 5),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_text(0, &["A red square."]),
+                a_stop("end_turn", 5),
+            ]
+            .concat(),
+        )),
+    ])
+    .await;
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let (agent, events) = run_turn(agent, with_image("what is it?", &shot), no_permissions).await;
+    assert_eq!(events.last().unwrap(), "turn_ended", "{events:#?}");
+    assert!(
+        events.contains(&"text:A red square.".to_string()),
+        "{events:#?}"
+    );
+
+    let source = json!({ "type": "base64", "media_type": "image/png", "data": shot.base64() });
+    let reqs = mock.requests();
+    assert_eq!(
+        reqs[0].body["messages"][0]["content"],
+        json!([
+            { "type": "text", "text": "what is it?" },
+            { "type": "image", "source": source },
+        ])
+    );
+    let result = &reqs[1].body["messages"][2]["content"][0];
+    assert_eq!(result["type"], "tool_result");
+    assert_eq!(
+        result["content"][1],
+        json!({ "type": "image", "source": source })
+    );
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Image ")
+    );
+    // Saved with the session, so a resumed conversation still has them.
+    let saved = serde_json::to_value(&agent.history).unwrap();
+    assert_eq!(saved[0]["content"][1]["source"], source);
+    assert_eq!(saved[2]["content"][0]["images"][0], source);
+}
+
+#[tokio::test]
+async fn openai_images_in_prompt_and_read_results() {
+    let dir = TempDir::new();
+    let shot = png(dir.path(), "shot.png");
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[("c1", "read", r#"{"path": "shot.png"}"#)]),
+        o_reply_text("A red square."),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(agent, with_image("what is it?", &shot), no_permissions).await;
+    assert_eq!(events.last().unwrap(), "turn_ended", "{events:#?}");
+
+    let url = shot.data_url();
+    let reqs = mock.requests();
+    assert_eq!(
+        reqs[0].body["messages"][1],
+        json!({ "role": "user", "content": [
+            { "type": "text", "text": "what is it?" },
+            { "type": "image_url", "image_url": { "url": url } },
+        ]})
+    );
+    // Tool messages take text only: the image follows as a user message.
+    let msgs = reqs[1].body["messages"].as_array().unwrap();
+    assert_eq!(msgs[3]["role"], "tool");
+    assert!(msgs[3]["content"].as_str().unwrap().starts_with("Image "));
+    assert_eq!(
+        msgs[4],
+        json!({ "role": "user", "content": [
+            { "type": "image_url", "image_url": { "url": url } },
+        ]})
+    );
+}
+
+#[tokio::test]
+async fn text_only_models_get_a_clear_error_and_no_images() {
+    let dir = TempDir::new();
+    let shot = png(dir.path(), "shot.png");
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[("c1", "read", r#"{"path": "shot.png"}"#)]),
+        o_reply_text("I can't see it."),
+    ])
+    .await;
+    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    agent.provider.model = "deepseek-v4-pro".into();
+
+    // A prompt with an image is not sent at all.
+    let (agent, events) = run_turn(agent, with_image("look", &shot), no_permissions).await;
+    assert_eq!(events.len(), 3, "{events:#?}");
+    assert!(
+        events[1].starts_with(
+            "failed:The current model does not support image input (mock/deepseek-v4-pro)"
+        ),
+        "{events:#?}"
+    );
+    assert!(agent.history.is_empty());
+    assert!(mock.requests().is_empty());
+
+    // read of an image fails instead of sending it.
+    let (_, events) = run_turn(agent, "read shot.png", no_permissions).await;
+    assert!(
+        events.contains(
+            &"error:Error: The current model does not support image input; the image was not read"
+                .to_string()
+        ),
+        "{events:#?}"
+    );
+    let reqs = mock.requests();
+    let body = reqs[1].body.to_string();
+    assert!(!body.contains("image_url"), "{body}");
+}
+
+#[tokio::test]
+async fn switching_to_a_text_only_model_omits_earlier_images() {
+    let dir = TempDir::new();
+    let shot = png(dir.path(), "shot.png");
+    let mock = MockProvider::start(vec![
+        o_reply_text("A red square."),
+        o_reply_text("Still red."),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (mut agent, _) = run_turn(agent, with_image("what is it?", &shot), no_permissions).await;
+    agent.provider.model = "GLM-5.4".into();
+    let (_, events) = run_turn(agent, "and now?", no_permissions).await;
+    assert_eq!(events.last().unwrap(), "turn_ended", "{events:#?}");
+    let reqs = mock.requests();
+    assert_eq!(
+        reqs[1].body["messages"][1],
+        json!({ "role": "user", "content": "what is it?\n[Media omitted from provider request because the selected model does not support image input.]" })
     );
 }
