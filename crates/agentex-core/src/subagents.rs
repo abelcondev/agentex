@@ -228,11 +228,11 @@ impl Profile {
 /// The mode a subagent runs in, given its parent's and the one its profile
 /// declares, as ZCode combines them: acceptEdits and plan apply as
 /// declared, and bypassPermissions (or dontAsk) applies unless the parent
-/// asks before edits. Unlike ZCode, a parent in plan mode keeps its
-/// subagents in plan mode: plan mode means nothing changes.
+/// asks before edits. A subagent with no declared mode inherits its
+/// parent's, plan mode included; one that declares a mode leaves plan mode.
 pub fn child_mode(parent: Mode, declared: Option<Mode>) -> Mode {
     match (parent, declared) {
-        (Mode::Plan, _) | (_, None) => parent,
+        (_, None) => parent,
         (Mode::Default, Some(Mode::Bypass)) => Mode::Default,
         (_, Some(m)) => m,
     }
@@ -965,7 +965,9 @@ mod tests {
         assert_eq!(child_mode(AcceptEdits, Some(Bypass)), Bypass);
         assert_eq!(child_mode(Bypass, Some(AcceptEdits)), AcceptEdits);
         assert_eq!(child_mode(Bypass, Some(Plan)), Plan);
-        assert_eq!(child_mode(Plan, Some(Bypass)), Plan);
+        assert_eq!(child_mode(Plan, None), Plan);
+        assert_eq!(child_mode(Plan, Some(AcceptEdits)), AcceptEdits);
+        assert_eq!(child_mode(Plan, Some(Bypass)), Bypass);
     }
 
     #[test]
