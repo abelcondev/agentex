@@ -8,7 +8,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::mpsc as std_mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use rquickjs::{CatchResultExt, Context, Function, Runtime};
@@ -133,20 +135,97 @@ fn object_end(text: &str, start: usize) -> Result<usize> {
     bail!("Workflow meta object literal is not closed.")
 }
 
+/// How long the `meta` literal may take to evaluate and the body to compile.
+const CHECK_TIME: Duration = Duration::from_secs(2);
+/// How long a script may run without yielding (awaiting an `agent()` call):
+/// longer is a runaway loop.
+const SLICE_TIME: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(30)
+};
+
+/// Interrupts QuickJS when told to stop or when a slice of synchronous work
+/// runs past its deadline. QuickJS polls it, and the error it raises can't
+/// be caught by the script.
+#[derive(Clone, Default)]
+struct Watchdog {
+    stop: Arc<AtomicBool>,
+    deadline: Arc<Mutex<Option<Instant>>>,
+    timed_out: Arc<AtomicBool>,
+}
+
+impl Watchdog {
+    fn install(&self, rt: &Runtime) {
+        let w = self.clone();
+        rt.set_interrupt_handler(Some(Box::new(move || {
+            if w.stop.load(Ordering::Relaxed) {
+                return true;
+            }
+            let late = w
+                .deadline
+                .lock()
+                .unwrap()
+                .is_some_and(|d| Instant::now() > d);
+            if late {
+                w.timed_out.store(true, Ordering::Relaxed);
+            }
+            late
+        })));
+    }
+
+    /// Starts a slice of at most `limit`.
+    fn arm(&self, limit: Duration) {
+        *self.deadline.lock().unwrap() = Some(Instant::now() + limit);
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn explain_check(&self, e: anyhow::Error) -> anyhow::Error {
+        if self.timed_out.load(Ordering::Relaxed) {
+            anyhow!(
+                "Workflow meta must be a pure literal: evaluating it took over {}s.",
+                CHECK_TIME.as_secs()
+            )
+        } else {
+            e
+        }
+    }
+
+    /// The error to report instead of QuickJS's bare "interrupted".
+    fn explain(&self, e: anyhow::Error, limit: Duration) -> anyhow::Error {
+        if self.timed_out.load(Ordering::Relaxed) {
+            anyhow!(
+                "the workflow script ran for over {}s without awaiting anything (an endless loop?)",
+                limit.as_secs()
+            )
+        } else {
+            e
+        }
+    }
+}
+
 /// Reads a script's `meta` (a pure literal, evaluated alone) and checks
 /// that the body compiles.
 pub fn check(script: &str) -> Result<(Meta, String)> {
     let parts = split(script)?;
     let rt = Runtime::new()?;
     rt.set_memory_limit(64 << 20);
+    let watchdog = Watchdog::default();
+    watchdog.install(&rt);
+    watchdog.arm(CHECK_TIME);
     let ctx = Context::full(&rt)?;
-    let meta = ctx.with(|ctx| -> Result<Value> {
-        let json: String = ctx
-            .eval(format!("JSON.stringify(({}))", parts.meta))
-            .catch(&ctx)
-            .map_err(|e| anyhow!("Workflow meta is not a pure literal: {e}"))?;
-        Ok(serde_json::from_str(&json)?)
-    })?;
+    let meta = ctx
+        .with(|ctx| -> Result<Value> {
+            let json: String = ctx
+                .eval(format!("JSON.stringify(({}))", parts.meta))
+                .catch(&ctx)
+                .map_err(|e| anyhow!("Workflow meta is not a pure literal: {e}"))?;
+            Ok(serde_json::from_str(&json)?)
+        })
+        .map_err(|e| watchdog.explain_check(e))?;
     let meta: Meta = serde_json::from_value(meta).context("Workflow meta needs a string `name`")?;
     if meta.name.trim().is_empty() {
         bail!("Workflow meta needs a non-empty `name`.");
@@ -164,7 +243,8 @@ pub fn check(script: &str) -> Result<(Meta, String)> {
             .catch(&ctx)
             .map_err(|e| anyhow!("The workflow script does not compile: {e}"))?;
         Ok(())
-    })?;
+    })
+    .map_err(|e| watchdog.explain_check(e))?;
     Ok((meta, parts.body.to_string()))
 }
 
@@ -196,6 +276,7 @@ enum In {
 pub struct Sandbox {
     tx: std_mpsc::Sender<In>,
     pub rx: tokio::sync::mpsc::UnboundedReceiver<Out>,
+    watchdog: Watchdog,
 }
 
 impl Sandbox {
@@ -204,10 +285,13 @@ impl Sandbox {
     pub fn start(body: String, args: Value) -> Self {
         let (in_tx, in_rx) = std_mpsc::channel();
         let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel();
+        let watchdog = Watchdog::default();
+        let w = watchdog.clone();
         std::thread::Builder::new()
             .name("agentex-workflow".into())
             .spawn(move || {
-                let done = match run(&body, &args, &in_rx, &out_tx) {
+                let done = match run(&body, &args, &in_rx, &out_tx, &w) {
+                    _ if w.stopped() => return,
                     Ok(Some(v)) => Ok(v),
                     Ok(None) => return,
                     Err(e) => Err(format!("{e:#}")),
@@ -218,6 +302,7 @@ impl Sandbox {
         Self {
             tx: in_tx,
             rx: out_rx,
+            watchdog,
         }
     }
 
@@ -225,7 +310,9 @@ impl Sandbox {
         let _ = self.tx.send(In::Deliver { id, result });
     }
 
+    /// Stops the script, even one busy in a loop.
     pub fn stop(&self) {
+        self.watchdog.stop.store(true, Ordering::Relaxed);
         let _ = self.tx.send(In::Stop);
     }
 }
@@ -307,11 +394,25 @@ fn run(
     args: &Value,
     rx: &std_mpsc::Receiver<In>,
     tx: &tokio::sync::mpsc::UnboundedSender<Out>,
+    watchdog: &Watchdog,
 ) -> Result<Option<Value>> {
     let rt = Runtime::new()?;
     rt.set_memory_limit(512 << 20);
     rt.set_max_stack_size(4 << 20);
-    let ctx = Context::full(&rt)?;
+    watchdog.install(&rt);
+    watchdog.arm(SLICE_TIME);
+    run_loop(&rt, body, args, rx, tx, watchdog).map_err(|e| watchdog.explain(e, SLICE_TIME))
+}
+
+fn run_loop(
+    rt: &Runtime,
+    body: &str,
+    args: &Value,
+    rx: &std_mpsc::Receiver<In>,
+    tx: &tokio::sync::mpsc::UnboundedSender<Out>,
+    watchdog: &Watchdog,
+) -> Result<Option<Value>> {
+    let ctx = Context::full(rt)?;
     let sent: Rc<RefCell<Vec<Out>>> = Rc::default();
     let outcome: Rc<RefCell<Option<Result<Value, String>>>> = Rc::default();
     ctx.with(|ctx| -> Result<()> {
@@ -398,6 +499,7 @@ fn run(
         match rx.recv() {
             Ok(In::Deliver { id, result }) => {
                 waiting -= 1;
+                watchdog.arm(SLICE_TIME);
                 ctx.with(|ctx| -> Result<()> {
                     let deliver: Function = ctx.globals().get("__deliver")?;
                     let (ok, json) = match result {
@@ -511,5 +613,37 @@ return { found, out };
         assert_eq!(r.unwrap(), serde_json::json!(4));
         let (r, _) = drive("await new Promise(() => {});", |_| Ok(Value::Null)).await;
         assert!(r.unwrap_err().contains("stalled"));
+    }
+
+    #[test]
+    fn endless_meta_is_refused_quickly() {
+        let t = Instant::now();
+        let err = check("export const meta = { name: (() => { for (;;); })() };").unwrap_err();
+        assert!(err.to_string().contains("pure literal"), "{err}");
+        assert!(t.elapsed() < CHECK_TIME * 3);
+    }
+
+    #[tokio::test]
+    async fn endless_loops_are_interrupted() {
+        // Uncatchable, even by a try/catch around the loop.
+        let body = "try { while (true) {} } catch (e) { return 'caught'; }";
+        let (r, _) = drive(body, |_| Ok(Value::Null)).await;
+        assert!(r.unwrap_err().contains("endless loop"));
+        // After an agent() call, too: each slice gets its own deadline.
+        let (r, seen) = drive("await agent('a'); for (;;) {}", |_| Ok(Value::Null)).await;
+        assert!(r.unwrap_err().contains("endless loop"));
+        assert_eq!(seen, ["a@"]);
+    }
+
+    #[tokio::test]
+    async fn stop_ends_a_busy_script() {
+        let mut sb = Sandbox::start("for (;;) {}".into(), Value::Null);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let t = Instant::now();
+        sb.stop();
+        // The thread ends without a result and drops its sender.
+        let next = tokio::time::timeout(Duration::from_secs(5), sb.rx.recv()).await;
+        assert!(matches!(next, Ok(None)), "the thread kept running");
+        assert!(t.elapsed() < SLICE_TIME);
     }
 }
