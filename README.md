@@ -520,6 +520,47 @@ asks. Typing `/<name> [args]` in the CLI or the app loads it yourself.
 becomes the skill's directory. When two skills share a name, yours wins over
 the project's; a skill that fails to load is reported when the session starts.
 
+### Plugins
+
+As in ZCode, a plugin is a folder with a manifest in
+`.zcode-plugin/plugin.json` (or `.claude-plugin/plugin.json`, or
+`.codex-plugin/plugin.json`) bundling skills, commands, agents, hooks and MCP
+servers. Only local plugins, no marketplace: agentex loads every folder in
+`~/.config/agentex/plugins/` and the ones listed in the config:
+
+```toml
+[plugins]
+dirs = ["~/code/my-plugin"]
+# enabled = false            # turns every plugin off
+```
+
+```json
+{ "name": "my-plugin", "version": "1.0.0", "description": "Review helpers" }
+```
+
+What it brings, from the same places as in ZCode and Claude Code:
+
+- `skills/<name>/SKILL.md` (or the manifest's `skills` paths): skills named
+  `my-plugin:<name>`;
+- `commands/<name>.md` (and `commands` paths): `/my-plugin:<name> [args]`,
+  loaded like a skill;
+- `agents/<name>.md` (and `agents` paths): subagent types named
+  `my-plugin:<name>` (their `permissionMode` is ignored);
+- `hooks/hooks.json` (and the manifest's `hooks`): hooks in Claude Code's JSON
+  format (`{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type":
+  "command", "command": "${CLAUDE_PLUGIN_ROOT}/check.sh"}]}]}}`); they run
+  like your own, without asking for trust;
+- `.mcp.json` (and the manifest's `mcpServers`): stdio MCP servers named
+  `plugin:my-plugin:<server>`.
+
+Hooks and MCP servers get `CLAUDE_PLUGIN_ROOT`/`ZCODE_PLUGIN_ROOT` (the plugin
+folder) and `CLAUDE_PLUGIN_DATA`/`ZCODE_PLUGIN_DATA` (a data folder under
+`~/.local/share/agentex/plugins/`), and `${...}` of them is replaced in MCP
+commands, arguments and environment. `/plugins` lists the plugins with what
+each brings; `/plugins disable <id>` and `/plugins enable <id>` (ids are
+`<name>@inline`) save the switch in the config. Changes apply to new
+sessions; a plugin that fails to load is reported when the session starts.
+
 ### Memory
 
 As in ZCode, the agent keeps a persistent file-based memory per project in

@@ -83,11 +83,16 @@ impl Mcp {
         configs: &BTreeMap<String, ServerConfig>,
         cwd: &Path,
     ) -> Option<Arc<Self>> {
+        // The enabled plugins' servers too (named `plugin:<plugin>:<server>`).
+        let mut configs = configs.clone();
+        for (name, server) in crate::plugins::mcp_servers(cwd) {
+            configs.entry(name).or_insert(server);
+        }
         if configs.is_empty() {
             return None;
         }
         let mcp = Arc::new(Self {
-            configs: configs.clone(),
+            configs,
             cwd: cwd.to_path_buf(),
             ready: OnceCell::new(),
             reported: AtomicBool::new(false),

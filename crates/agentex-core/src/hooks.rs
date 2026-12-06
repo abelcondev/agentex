@@ -162,6 +162,8 @@ pub struct Hook {
     pub deny_on_error: bool,
     /// Declared in the project's config file.
     pub project: bool,
+    /// Extra environment, like a plugin's `CLAUDE_PLUGIN_ROOT`.
+    pub env: Vec<(String, String)>,
 }
 
 impl Hook {
@@ -276,11 +278,74 @@ fn parse(text: &str, project: bool) -> Result<Vec<Hook>> {
                     timeout,
                     deny_on_error: on_error,
                     project,
+                    env: Vec::new(),
                 });
             }
         }
     }
     Ok(hooks)
+}
+
+/// The hooks of a plugin's `{ "<Event>": [{ matcher, hooks: [...] }] }`
+/// (Claude Code's JSON format), run with `env`. Events and hook types
+/// agentex lacks are reported in `warnings` and skipped.
+pub(crate) fn from_plugin(
+    events: &Value,
+    plugin: &str,
+    env: Vec<(String, String)>,
+    warnings: &mut Vec<String>,
+) -> Vec<Hook> {
+    let mut hooks = Vec::new();
+    for (name, groups) in events.as_object().into_iter().flatten() {
+        let Some(event) = parse_event(name) else {
+            warnings.push(format!(
+                "plugin {plugin}: hook event `{name}` is not supported and is ignored"
+            ));
+            continue;
+        };
+        let Some(groups) = groups.as_array() else {
+            warnings.push(format!("plugin {plugin}: hook event {name} must be a list"));
+            continue;
+        };
+        for group in groups {
+            let matcher = group["matcher"].as_str().map(str::to_string);
+            let Some(list) = group["hooks"].as_array() else {
+                warnings.push(format!(
+                    "plugin {plugin}: a {name} entry needs a `hooks` list"
+                ));
+                continue;
+            };
+            for h in list {
+                let kind = h["type"].as_str().unwrap_or("command");
+                let command = h["command"].as_str().unwrap_or("").trim();
+                if kind != "command" {
+                    warnings.push(format!(
+                        "plugin {plugin}: {name} hook type `{kind}` is not supported; use `command`"
+                    ));
+                    continue;
+                }
+                if command.is_empty() {
+                    warnings.push(format!("plugin {plugin}: a {name} hook has no command"));
+                    continue;
+                }
+                let timeout = match (h["timeoutMs"].as_u64(), h["timeout"].as_f64()) {
+                    (Some(ms), _) => Duration::from_millis(ms.max(1)),
+                    (None, Some(s)) if s > 0.0 => Duration::from_secs_f64(s),
+                    _ => DEFAULT_TIMEOUT,
+                };
+                hooks.push(Hook {
+                    event,
+                    matcher: matcher.clone(),
+                    command: command.to_string(),
+                    timeout,
+                    deny_on_error: false,
+                    project: false,
+                    env: env.clone(),
+                });
+            }
+        }
+    }
+    hooks
 }
 
 // ---- trust -----------------------------------------------------------------
@@ -327,14 +392,17 @@ pub struct Hooks {
 }
 
 impl Hooks {
-    /// Hooks from the user's config file and from the project's.
+    /// Hooks from the user's config file, the enabled plugins (trusted like
+    /// the user's own, as the user installed them) and the project's.
     pub fn load(cwd: &Path) -> Result<Self> {
-        Self::load_from(
+        let mut hooks = Self::load_from(
             &crate::config::config_dir().join("config.toml"),
             &crate::permissions::project_file(cwd),
             &trust_path(),
             cwd,
-        )
+        )?;
+        hooks.hooks.extend(crate::plugins::hooks());
+        Ok(hooks)
     }
 
     pub fn load_from(user: &Path, project: &Path, trust: &Path, cwd: &Path) -> Result<Self> {
@@ -511,6 +579,7 @@ async fn run_one(
         // Scripts written for Claude Code or ZCode read these.
         .env("CLAUDE_PROJECT_DIR", &dir)
         .env("CLAUDE_SESSION_ID", ctx.session_id)
+        .envs(hook.env.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -875,6 +944,7 @@ mod tests {
             timeout: Duration::from_secs(10),
             deny_on_error: false,
             project: false,
+            env: Vec::new(),
         }
     }
 
@@ -931,6 +1001,36 @@ hooks = [{ command = "c", enabled = false }, { command = "d", timeout_ms = 300 }
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn plugin_hooks_run_with_the_plugin_environment() {
+        let dir = tmp("plugin-env");
+        let events = json!({
+            "PreToolUse": [{ "matcher": "Bash", "hooks": [{
+                "type": "command",
+                "command": "echo \"$CLAUDE_PLUGIN_ROOT\" >&2; exit 2"
+            }]}]
+        });
+        let mut warnings = Vec::new();
+        let hooks = from_plugin(
+            &events,
+            "kit@inline",
+            vec![("CLAUDE_PLUGIN_ROOT".into(), "/plugins/kit".into())],
+            &mut warnings,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let out = Hooks::from_hooks(hooks)
+            .run(
+                Event::PreToolUse,
+                Some("bash"),
+                &ctx(&dir),
+                json!({}),
+                &CancellationToken::new(),
+            )
+            .await;
+        assert!(out.denies());
+        assert!(out.block_reason("").ends_with(": /plugins/kit"));
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub mod memory;
 pub mod message;
 pub mod permissions;
 pub mod plan;
+pub mod plugins;
 pub mod prompt;
 pub mod provider;
 pub mod script;

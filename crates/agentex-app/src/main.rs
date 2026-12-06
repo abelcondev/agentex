@@ -520,11 +520,16 @@ impl AgentexApp {
             return;
         }
         // /mode, /model and /effort only change settings, so they run mid-turn too;
-        // /help and /skill (without a name) only show text.
+        // /help, /plugins and /skill (without a name) only show or save text.
         let command = text.split_whitespace().next().unwrap_or("");
-        if self.attachments.is_empty() && (command == "/help" || slash::is_skill_list(&text)) {
+        let plugins = slash::plugins_args(&text).map(str::to_string);
+        if self.attachments.is_empty()
+            && (command == "/help" || slash::is_skill_list(&text) || plugins.is_some())
+        {
             let reply = if command == "/help" {
                 slash::help(slash::Client::App, &text["/help".len()..], &self.cwd)
+            } else if let Some(args) = &plugins {
+                agentex_core::plugins::command(args)
             } else {
                 slash::skills(&self.cwd)
             };

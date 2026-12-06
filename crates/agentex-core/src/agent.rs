@@ -634,6 +634,9 @@ impl Agent {
             for w in subagents::discover(&self.cwd).warnings {
                 let _ = tx.send(AgentEvent::Notice(format!("Agent not loaded: {w}")));
             }
+            for w in crate::plugins::warnings(&self.cwd) {
+                let _ = tx.send(AgentEvent::Notice(format!("Plugin: {w}")));
+            }
             self.review_hooks(tx).await;
             let model = format!("{}/{}", self.provider.name, self.provider.model);
             let out = self

@@ -1848,6 +1848,7 @@ fn hook(event: HookEvent, matcher: Option<&str>, command: &str) -> Hook {
         timeout: Duration::from_secs(10),
         deny_on_error: false,
         project: false,
+        env: Vec::new(),
     }
 }
 
