@@ -149,14 +149,34 @@ pub fn ensure(root: &Path) {
 }
 
 /// Whether `path` is a Markdown file inside `root`: writes and edits there
-/// need no permission.
+/// need no permission. A symlink anywhere from the memory folders down to
+/// the file (which a project can commit) makes it `false`, so the write
+/// can't land outside without asking.
 pub fn contains(root: &Path, path: &Path) -> bool {
     let path = absolute(path);
-    path.starts_with(normalize(root))
-        && path != normalize(root)
-        && path
+    let root = normalize(root);
+    let Ok(rel) = path.strip_prefix(&root) else {
+        return false;
+    };
+    if rel.as_os_str().is_empty()
+        || !path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+    {
+        return false;
+    }
+    // `.agentex/agent-memory/<agent>` (or `agent-memory/<agent>` in the data
+    // folder): the folders above the root that a project controls.
+    let above = root.ancestors().take(3).map(Path::to_path_buf);
+    let below = rel.components().scan(root.clone(), |p, c| {
+        p.push(c);
+        Some(p.clone())
+    });
+    !above.chain(below).any(|p| is_link(&p))
+}
+
+fn is_link(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// The index as loaded: `None` when it is missing or empty. `.1` is false
@@ -483,6 +503,31 @@ mod tests {
             Path::new("/repo/.agentex/agent-memory-local/a")
         );
         assert!(agent_root(Scope::User, "a", cwd).ends_with("agent-memory/a"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_not_inside_the_root() {
+        let dir = std::env::temp_dir().join(format!("agentex-mem-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let outside = dir.join("outside");
+        let root = dir.join("proj/.agentex/agent-memory/a");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(outside.join("rc.md"), "").unwrap();
+        assert!(contains(&root, &root.join("notes.md")));
+        assert!(contains(&root, &root.join("new/sub.md")));
+        // A link to a file outside.
+        std::os::unix::fs::symlink(outside.join("rc.md"), root.join("notes.md")).unwrap();
+        assert!(!contains(&root, &root.join("notes.md")));
+        // A linked folder inside the root.
+        std::os::unix::fs::symlink(&outside, root.join("sub")).unwrap();
+        assert!(!contains(&root, &root.join("sub/x.md")));
+        // The agent's folder itself a link.
+        let linked = dir.join("proj/.agentex/agent-memory/b");
+        std::os::unix::fs::symlink(&outside, &linked).unwrap();
+        assert!(!contains(&linked, &linked.join("x.md")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
