@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use agentex_core::{
     Agent, AgentEvent, Command, Config, Decision, Mode, ProviderConfig, Session, SessionHandle,
+    ask::{Answers, Question},
     compact, diff,
     mcp::Mcp,
     message::{Block, Message, Role, Usage},
@@ -22,7 +23,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     diff::{Diff, DiffFile, DiffState},
     h_flex,
-    input::{InputEvent, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     scroll::ScrollableElement,
     text::{TextView, TextViewState},
     theme::Theme,
@@ -44,7 +45,8 @@ actions!(
         Allow,
         AllowAlways,
         AllowProject,
-        Deny
+        Deny,
+        SkipQuestions
     ]
 );
 
@@ -56,6 +58,9 @@ const FOLLOW_SLACK: f32 = 48.;
 const APP_CONTEXT: &str = "Agentex";
 const COMPOSER_CONTEXT: &str = "Composer";
 const PERMISSION_CONTEXT: &str = "Permission";
+/// The question card's. Not the permission card's: its letter keys would
+/// swallow what is typed in an "Other" answer.
+const QUESTION_CONTEXT: &str = "Question";
 
 /// The permission rules for `cwd`. A broken config file is reported and,
 /// since its deny rules can't be honored, every tool call asks until it is
@@ -84,6 +89,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("a", AllowAlways, Some(PERMISSION_CONTEXT)),
         KeyBinding::new("p", AllowProject, Some(PERMISSION_CONTEXT)),
         KeyBinding::new("escape", Deny, Some(PERMISSION_CONTEXT)),
+        KeyBinding::new("escape", SkipQuestions, Some(QUESTION_CONTEXT)),
     ]);
 }
 
@@ -114,6 +120,37 @@ struct PendingPermission {
     /// Rules "always allow in this project" saves; empty when not offered.
     project_rules: Vec<String>,
     reply: oneshot::Sender<Decision>,
+}
+
+/// Questions from ask_user_question waiting for answers.
+struct PendingQuestions {
+    questions: Vec<Question>,
+    /// Indexes of the picked options, per question.
+    picked: Vec<Vec<usize>>,
+    /// The typed "Other" answer, per question (empty until first rendered).
+    other: Vec<Entity<InputState>>,
+    reply: oneshot::Sender<Answers>,
+}
+
+impl PendingQuestions {
+    /// One answer per question: the picked labels and the typed answer,
+    /// joined with ", "; `None` when there is neither.
+    fn answers(&self, cx: &App) -> Answers {
+        self.questions
+            .iter()
+            .zip(&self.picked)
+            .zip(&self.other)
+            .map(|((q, picked), other)| {
+                let mut parts: Vec<String> =
+                    picked.iter().map(|&i| q.options[i].label.clone()).collect();
+                let typed = other.read(cx).value().trim().to_string();
+                if !typed.is_empty() {
+                    parts.push(typed);
+                }
+                (!parts.is_empty()).then(|| parts.join(", "))
+            })
+            .collect()
+    }
 }
 
 /// A parsed unified diff, ready to render.
@@ -197,7 +234,9 @@ struct AgentexApp {
     usage: Usage,
     running: bool,
     pending: Option<PendingPermission>,
-    /// Holds focus while a permission card waits, so its keys answer it.
+    questions: Option<PendingQuestions>,
+    /// Holds focus while a permission or question card waits, so its keys
+    /// answer it.
     permission_focus: FocusHandle,
     /// Set when a permission card arrives; render moves focus to it.
     focus_permission: bool,
@@ -259,6 +298,7 @@ impl AgentexApp {
             usage: Usage::default(),
             running: false,
             pending: None,
+            questions: None,
             permission_focus: cx.focus_handle(),
             focus_permission: false,
             input,
@@ -324,6 +364,7 @@ impl AgentexApp {
         self._events = events;
         self.running = false;
         self.pending = None;
+        self.questions = None;
         self.past = None;
         self.settings = None;
         self.scroll.scroll_to_bottom();
@@ -488,6 +529,18 @@ impl AgentexApp {
                 });
                 self.focus_permission = true;
             }
+            AgentEvent::Question {
+                questions, reply, ..
+            } => {
+                self.questions = Some(PendingQuestions {
+                    picked: vec![Vec::new(); questions.len()],
+                    questions,
+                    // Made in render, which has the window.
+                    other: Vec::new(),
+                    reply,
+                });
+                self.focus_permission = true;
+            }
             AgentEvent::Todos(t) => self.todos = t,
             AgentEvent::Usage(u) => self.usage = u,
             AgentEvent::Retrying {
@@ -522,6 +575,7 @@ impl AgentexApp {
             AgentEvent::TurnEnded => {
                 self.running = false;
                 self.pending = None;
+                self.questions = None;
             }
         }
         if follow {
@@ -537,6 +591,39 @@ impl AgentexApp {
         if self.permission_focus.is_focused(window) {
             self.input.update(cx, |s, cx| s.focus(window, cx));
         }
+        cx.notify();
+    }
+
+    /// Picks (or, for a multi-select question, toggles) an option. A lone
+    /// single-select question is answered by the click.
+    fn pick(&mut self, q: usize, option: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = self.questions.as_mut() else {
+            return;
+        };
+        let picked = &mut p.picked[q];
+        if p.questions[q].multi_select {
+            match picked.iter().position(|&i| i == option) {
+                Some(at) => {
+                    picked.remove(at);
+                }
+                None => picked.push(option),
+            }
+        } else {
+            *picked = vec![option];
+            if p.questions.len() == 1 {
+                return self.answer_questions(true, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Sends the answers, or none when `submit` is false (skipped).
+    fn answer_questions(&mut self, submit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.questions.take() {
+            let answers = if submit { p.answers(cx) } else { Vec::new() };
+            let _ = p.reply.send(answers);
+        }
+        self.input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
@@ -926,6 +1013,96 @@ impl AgentexApp {
         )
     }
 
+    fn render_questions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let p = self.questions.as_ref()?;
+        let lone_single = p.questions.len() == 1 && !p.questions[0].multi_select;
+        Some(
+            v_flex()
+                .key_context(QUESTION_CONTEXT)
+                .track_focus(&self.permission_focus)
+                .w_full()
+                .gap_3()
+                .p_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(cx.theme().info)
+                .children(p.questions.iter().enumerate().map(|(qi, q)| {
+                    v_flex()
+                        .gap_1p5()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .bg(cx.theme().secondary)
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(q.header.clone()),
+                                )
+                                .child(div().text_sm().child(q.question.clone()))
+                                .when(q.multi_select, |row| {
+                                    row.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child("(pick any)"),
+                                    )
+                                }),
+                        )
+                        .child(h_flex().gap_2().flex_wrap().children(
+                            q.options.iter().enumerate().map(|(oi, o)| {
+                                let button = Button::new(("option", qi * 8 + oi))
+                                    .small()
+                                    .label(o.label.clone())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.pick(qi, oi, window, cx)
+                                    }));
+                                let button = if p.picked[qi].contains(&oi) {
+                                    button.primary()
+                                } else {
+                                    button.outline()
+                                };
+                                if o.description.is_empty() {
+                                    button
+                                } else {
+                                    button.tooltip(o.description.clone())
+                                }
+                            }),
+                        ))
+                        .child(Input::new(&p.other[qi]).small())
+                }))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("submit-answers")
+                                .primary()
+                                .small()
+                                .label(if lone_single {
+                                    "Send answer"
+                                } else {
+                                    "Send answers"
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.answer_questions(true, window, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("skip-questions")
+                                .ghost()
+                                .small()
+                                .label("Skip")
+                                .tooltip("Esc")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.answer_questions(false, window, cx)
+                                })),
+                        ),
+                ),
+        )
+    }
+
     fn render_todos(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.todos.is_empty() || self.todos.iter().all(|t| t.status == "completed") {
             return None;
@@ -953,7 +1130,22 @@ impl AgentexApp {
 
 impl Render for AgentexApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if std::mem::take(&mut self.focus_permission) && self.pending.is_some() {
+        if let Some(p) = self.questions.as_mut()
+            && p.other.is_empty()
+        {
+            p.other = p
+                .questions
+                .iter()
+                .map(|_| {
+                    cx.new(|cx| {
+                        InputState::new(window, cx).placeholder("Other: type your own answer")
+                    })
+                })
+                .collect();
+        }
+        if std::mem::take(&mut self.focus_permission)
+            && (self.pending.is_some() || self.questions.is_some())
+        {
             window.focus(&self.permission_focus, cx);
         }
         let history = match &self.settings {
@@ -1004,6 +1196,9 @@ impl Render for AgentexApp {
             .on_action(
                 cx.listener(|this, _: &Deny, window, cx| this.respond(Decision::Deny, window, cx)),
             )
+            .on_action(cx.listener(|this, _: &SkipQuestions, window, cx| {
+                this.answer_questions(false, window, cx)
+            }))
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
@@ -1050,6 +1245,7 @@ impl Render for AgentexApp {
                     .gap_2()
                     .children(self.render_todos(cx))
                     .children(self.render_permission(cx))
+                    .children(self.render_questions(cx))
                     .child(
                         div()
                             .key_context(COMPOSER_CONTEXT)

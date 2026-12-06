@@ -9,6 +9,7 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use crate::ask::{Answers, Question};
 use crate::config::ProviderConfig;
 use crate::mcp::Mcp;
 use crate::message::{Block, Message, Role, StopReason, Usage};
@@ -93,6 +94,13 @@ pub enum AgentEvent {
         /// `bash(git status:*)`; empty when that choice is not offered.
         project_rules: Vec<String>,
         reply: oneshot::Sender<Decision>,
+    },
+    /// The model asks the user these questions (ask_user_question). Reply
+    /// with one answer per question; dropping `reply` answers none.
+    Question {
+        id: String,
+        questions: Vec<Question>,
+        reply: oneshot::Sender<Answers>,
     },
     Todos(Vec<Todo>),
     /// Older history was replaced by a summary.
@@ -393,6 +401,9 @@ impl Agent {
                 None => None,
             };
             let o = match mcp_call {
+                None if name == crate::ask::TOOL => {
+                    tools::finish(ask_user(&id, &input, tx, cancel).await)
+                }
                 None if name == "web_fetch" => {
                     let result =
                         crate::web::web_fetch(&input, &self.http, &self.provider, cancel).await;
@@ -695,6 +706,28 @@ impl Agent {
             Decision::Deny => Some("The user denied this tool call.".into()),
         }
     }
+}
+
+/// Runs ask_user_question: sends the questions to the UI and waits for the
+/// answers. Errors on invalid input and when the turn is cancelled.
+async fn ask_user(
+    id: &str,
+    input: &Value,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<String> {
+    let questions = crate::ask::parse(input)?;
+    let (reply, rx) = oneshot::channel();
+    let _ = tx.send(AgentEvent::Question {
+        id: id.into(),
+        questions: questions.clone(),
+        reply,
+    });
+    let answers = tokio::select! {
+        _ = cancel.cancelled() => anyhow::bail!("Cancelled by user."),
+        a = rx => a.unwrap_or_default(),
+    };
+    Ok(crate::ask::format_answers(&questions, &answers))
 }
 
 /// Reports a finished call and builds its history block.

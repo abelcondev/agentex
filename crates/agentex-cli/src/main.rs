@@ -371,6 +371,35 @@ async fn run_turn(
                     _ => Decision::Deny,
                 });
             }
+            AgentEvent::Question {
+                questions, reply, ..
+            } => {
+                let mut answers = Vec::with_capacity(questions.len());
+                for q in &questions {
+                    println!("{CYAN}? [{}] {}{RESET}", q.header, q.question);
+                    for (i, o) in q.options.iter().enumerate() {
+                        if o.description.is_empty() {
+                            println!("  {}. {}", i + 1, o.label);
+                        } else {
+                            println!("  {}. {} {DIM}— {}{RESET}", i + 1, o.label, o.description);
+                        }
+                    }
+                    let pick = if q.multi_select {
+                        "numbers, comma-separated"
+                    } else {
+                        "a number"
+                    };
+                    print!("{CYAN}answer ({pick}, or type your own; empty skips):{RESET} ");
+                    std::io::stdout().flush()?;
+                    // End of input: nobody can answer the rest.
+                    let Some(line) = stdin.next_line().await? else {
+                        println!("{RED}no answer (no input){RESET}");
+                        break;
+                    };
+                    answers.push(agentex_core::ask::parse_typed(q, &line));
+                }
+                let _ = reply.send(answers);
+            }
             AgentEvent::Todos(todos) => {
                 for t in todos {
                     let mark = match t.status.as_str() {

@@ -283,6 +283,17 @@ fn describe(ev: &AgentEvent) -> Option<String> {
                 format!(" [project: {}]", project_rules.join(", "))
             }
         ),
+        AgentEvent::Question { questions, .. } => format!(
+            "question:{}",
+            questions
+                .iter()
+                .map(|q| {
+                    let labels: Vec<&str> = q.options.iter().map(|o| o.label.as_str()).collect();
+                    format!("{} [{}]", q.question, labels.join("|"))
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
         AgentEvent::Todos(t) => format!("todos:{}", t.len()),
         AgentEvent::Compacted { .. } => "compacted".into(),
         AgentEvent::Retrying { .. } => "retrying".into(),
@@ -295,6 +306,8 @@ fn describe(ev: &AgentEvent) -> Option<String> {
 /// Runs one turn the way a UI would: events are read as they come and
 /// `react` sees each one (described) with the turn's cancel token. For a
 /// permission request it returns the decision; `None` leaves it unanswered.
+/// For a question, `Allow` picks every question's first option and `Deny`
+/// answers none.
 async fn run_turn(
     agent: Agent,
     prompt: &str,
@@ -311,16 +324,31 @@ async fn run_turn(
     });
 
     let mut events: Vec<String> = Vec::new();
-    let mut unanswered = Vec::new();
+    let mut unanswered: Vec<Box<dyn std::any::Any>> = Vec::new();
     let read = async {
         while let Some(ev) = rx.recv().await {
             let Some(desc) = describe(&ev) else { continue };
             let decision = react(&desc, &cancel);
-            if let AgentEvent::PermissionRequest { reply, .. } = ev {
-                match decision {
+            match ev {
+                AgentEvent::PermissionRequest { reply, .. } => match decision {
                     Some(d) => reply.send(d).unwrap(),
-                    None => unanswered.push(reply),
-                }
+                    None => unanswered.push(Box::new(reply) as Box<dyn std::any::Any>),
+                },
+                AgentEvent::Question {
+                    questions, reply, ..
+                } => match decision {
+                    Some(Decision::Deny) => reply.send(Vec::new()).unwrap(),
+                    Some(_) => reply
+                        .send(
+                            questions
+                                .iter()
+                                .map(|q| Some(q.options[0].label.clone()))
+                                .collect(),
+                        )
+                        .unwrap(),
+                    None => unanswered.push(Box::new(reply)),
+                },
+                _ => {}
             }
             // Consecutive text deltas read as one entry.
             match (events.last_mut(), desc.strip_prefix("text:")) {
@@ -398,7 +426,7 @@ async fn anthropic_parallel_tools_round_trip() {
     assert_eq!(first.headers["anthropic-version"], "2023-06-01");
     assert_eq!(first.body["model"], "mock-model");
     assert_eq!(first.body["stream"], true);
-    assert_eq!(first.body["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(first.body["tools"].as_array().unwrap().len(), 11);
     assert_eq!(
         first.body["messages"],
         json!([{ "role": "user", "content": [{ "type": "text", "text": "read the files" }] }])
@@ -483,7 +511,7 @@ async fn openai_parallel_tools_round_trip() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].path, "/chat/completions");
     assert_eq!(reqs[0].headers["authorization"], "Bearer test-key");
-    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 11);
     assert_eq!(reqs[0].body["messages"][0]["role"], "system");
 
     let msgs = reqs[1].body["messages"].as_array().unwrap();
@@ -1536,4 +1564,83 @@ async fn web_fetch_permissions_by_domain() {
         events[8]
     );
     assert!(events[9].starts_with("error:"), "{}", events[9]);
+}
+
+fn question_args(multi: bool) -> String {
+    json!({ "questions": [{
+        "question": "Which DB?",
+        "header": "DB",
+        "options": [
+            { "label": "Postgres", "description": "server" },
+            { "label": "SQLite", "description": "file" }
+        ],
+        "multiSelect": multi
+    }] })
+    .to_string()
+}
+
+#[tokio::test]
+async fn ask_user_question_returns_the_answers() {
+    let dir = TempDir::new();
+    let args = question_args(false);
+    let mock = mock_calls(&[("ask_user_question", &args)]).await;
+    // Asked even in plan mode, and never as a permission.
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan);
+    let (_, events) = run_turn(agent, "go", |ev, _| {
+        ev.starts_with("question:").then_some(Decision::Allow)
+    })
+    .await;
+    assert_eq!(
+        events[1..4],
+        [
+            "call:ask_user_question:Which DB?",
+            "question:Which DB? [Postgres|SQLite]",
+            "ok:User has answered your questions: \"Which DB?\"=\"Postgres\". You can now continue with the user's answers in mind.",
+        ]
+    );
+    let sent = &mock.requests()[1].body["messages"];
+    assert!(sent.to_string().contains("=\\\"Postgres\\\""), "{sent}");
+}
+
+#[tokio::test]
+async fn ask_user_question_skipped_invalid_and_cancelled() {
+    let dir = TempDir::new();
+    let args = question_args(true);
+    let mock = mock_calls(&[
+        ("ask_user_question", &args),
+        // An "Other" option is refused before asking.
+        (
+            "ask_user_question",
+            r#"{"questions": [{"question": "Q?", "header": "H", "multiSelect": false,
+                "options": [{"label": "A", "description": ""}, {"label": "Other", "description": ""}]}]}"#,
+        ),
+    ])
+    .await;
+    let first = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(first, "go", |ev, _| {
+        ev.starts_with("question:").then_some(Decision::Deny)
+    })
+    .await;
+    assert!(
+        events[3].starts_with("ok:The user did not provide answers"),
+        "{}",
+        events[3]
+    );
+    assert!(
+        events[5].starts_with("error:Error: do not include an Other option"),
+        "{}",
+        events[5]
+    );
+
+    let mock = mock_calls(&[("ask_user_question", &args)]).await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(agent, "go", |ev, cancel| {
+        if ev.starts_with("question:") {
+            cancel.cancel();
+        }
+        None
+    })
+    .await;
+    assert_eq!(events[3], "error:Error: Cancelled by user.");
+    assert_eq!(mock.requests().len(), 1);
 }
