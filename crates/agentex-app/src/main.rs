@@ -3,8 +3,10 @@
 use std::path::PathBuf;
 
 use agentex_core::{
-    Agent, AgentEvent, Command, Config, Decision, Mode, ProviderConfig, SessionHandle,
-    message::Usage, tools::Todo,
+    Agent, AgentEvent, Command, Config, Decision, Mode, ProviderConfig, Session, SessionHandle,
+    message::{Block, Message, Role, Usage},
+    session::{self, SessionMeta},
+    tools::{self, Todo},
 };
 use gpui_kit::assets::Assets;
 use gpui_kit::component::{
@@ -46,6 +48,9 @@ struct AgentexApp {
     cwd: PathBuf,
     mode: Mode,
     session: SessionHandle,
+    session_id: String,
+    /// Past sessions for this folder, shown instead of the transcript when `Some`.
+    past: Option<Vec<SessionMeta>>,
     items: Vec<Item>,
     todos: Vec<Todo>,
     usage: Usage,
@@ -83,7 +88,9 @@ impl AgentexApp {
         });
         input.update(cx, |s, cx| s.focus(window, cx));
 
-        let (session, events) = Self::start_session(&rt, &provider, &cwd, Mode::Default, cx);
+        let agent = Agent::new(provider.clone(), cwd.clone());
+        let session_id = agent.session_id.clone();
+        let (session, events) = Self::start_session(&rt, agent, cx);
         let mut this = Self {
             rt,
             config,
@@ -91,6 +98,8 @@ impl AgentexApp {
             cwd,
             mode: Mode::Default,
             session,
+            session_id,
+            past: None,
             items: Vec::new(),
             todos: Vec::new(),
             usage: Usage::default(),
@@ -110,13 +119,9 @@ impl AgentexApp {
 
     fn start_session(
         rt: &tokio::runtime::Handle,
-        provider: &ProviderConfig,
-        cwd: &std::path::Path,
-        mode: Mode,
+        agent: Agent,
         cx: &mut Context<Self>,
     ) -> (SessionHandle, Task<()>) {
-        let mut agent = Agent::new(provider.clone(), cwd.to_path_buf());
-        agent.mode = mode;
         let (session, mut rx) = SessionHandle::spawn(rt, agent);
         let task = cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.recv().await {
@@ -130,16 +135,61 @@ impl AgentexApp {
 
     /// Starts a fresh conversation (new folder or "New" button).
     fn reset(&mut self, cx: &mut Context<Self>) {
+        let mut agent = Agent::new(self.provider.clone(), self.cwd.clone());
+        agent.mode = self.mode;
+        self.install(agent, cx);
+    }
+
+    /// Replaces the running agent (the old one is cancelled and dropped).
+    fn install(&mut self, agent: Agent, cx: &mut Context<Self>) {
         self.session.cancel();
-        let (session, events) = Self::start_session(&self.rt, &self.provider, &self.cwd, self.mode, cx);
+        self.session_id = agent.session_id.clone();
+        self.mode = agent.mode;
+        self.usage = agent.usage;
+        self.todos = agent.todos().to_vec();
+        self.items = items_from_history(&agent.history, cx);
+        let (session, events) = Self::start_session(&self.rt, agent, cx);
         self.session = session;
         self._events = events;
-        self.items.clear();
-        self.todos.clear();
-        self.usage = Usage::default();
         self.running = false;
         self.pending = None;
+        self.past = None;
+        self.scroll.scroll_to_bottom();
         cx.notify();
+    }
+
+    fn toggle_history(&mut self, cx: &mut Context<Self>) {
+        self.past = match self.past {
+            Some(_) => None,
+            None => Some(session::list(Some(&self.cwd))),
+        };
+        cx.notify();
+    }
+
+    fn open_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        let saved = match Session::load(id) {
+            Ok(s) => s,
+            Err(e) => {
+                self.past = None;
+                self.items.push(Item::Error(format!("{e:#}")));
+                cx.notify();
+                return;
+            }
+        };
+        // Keep the session's provider and model if that provider still exists.
+        let provider = match self.config.provider(Some(&saved.provider)) {
+            Ok(mut p) => {
+                p.model = saved.model.clone();
+                p
+            }
+            Err(_) => self.provider.clone(),
+        };
+        self.provider = provider.clone();
+        self.cwd = saved.cwd.clone();
+        self.install(Agent::resume(saved, provider), cx);
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -286,6 +336,13 @@ impl AgentexApp {
                     .on_click(cx.listener(|this, _, _, cx| this.cycle_mode(cx))),
             )
             .child(
+                Button::new("history")
+                    .ghost()
+                    .small()
+                    .label(if self.past.is_some() { "Close history" } else { "History" })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
+            )
+            .child(
                 Button::new("new")
                     .ghost()
                     .small()
@@ -374,6 +431,45 @@ impl AgentexApp {
         }
     }
 
+    fn render_history(&self, past: &[SessionMeta], cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        if past.is_empty() {
+            return div()
+                .pt_24()
+                .text_center()
+                .text_color(theme.muted_foreground)
+                .child(format!("No saved sessions for {}", self.cwd.display()))
+                .into_any_element();
+        }
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(div().text_sm().text_color(theme.muted_foreground).pb_2().child("Sessions in this folder"))
+            .children(past.iter().enumerate().map(|(ix, m)| {
+                let id = m.id.clone();
+                let current = m.id == self.session_id;
+                let title = if m.title.is_empty() { "(untitled)".to_string() } else { m.title.clone() };
+                v_flex()
+                    .id(("session", ix))
+                    .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(current, |d| d.bg(theme.secondary))
+                    .hover(|d| d.bg(theme.muted))
+                    .child(div().overflow_hidden().text_ellipsis().whitespace_nowrap().child(title))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("{} · {} · {}", session::ago(m.updated_at), m.model, m.id)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_session(&id, cx)))
+            }))
+            .into_any_element()
+    }
+
     fn render_permission(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let p = self.pending.as_ref()?;
         Some(
@@ -441,13 +537,17 @@ impl AgentexApp {
 
 impl Render for AgentexApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let items: Vec<AnyElement> = self
-            .items
-            .iter()
-            .enumerate()
-            .map(|(ix, item)| self.render_item(ix, item, cx))
-            .collect();
-        let empty = items.is_empty();
+        let history = self.past.as_ref().map(|p| self.render_history(p, cx));
+        let items: Vec<AnyElement> = if history.is_some() {
+            Vec::new()
+        } else {
+            self.items
+                .iter()
+                .enumerate()
+                .map(|(ix, item)| self.render_item(ix, item, cx))
+                .collect()
+        };
+        let empty = items.is_empty() && history.is_none();
         let status = if self.running { "Working…" } else { "" };
         let usage = format!(
             "{} in · {} cached · {} out",
@@ -483,6 +583,7 @@ impl Render for AgentexApp {
                                         .child(format!("What should we build in {}?", self.cwd.display())),
                                 )
                             })
+                            .children(history)
                             .children(items),
                     ),
             )
@@ -524,6 +625,44 @@ impl Render for AgentexApp {
                     ),
             )
     }
+}
+
+/// Rebuilds transcript items from a saved history.
+fn items_from_history(history: &[Message], cx: &mut Context<AgentexApp>) -> Vec<Item> {
+    let mut items = Vec::new();
+    for m in history {
+        for b in &m.content {
+            match (m.role, b) {
+                (Role::User, Block::Text { text }) => items.push(Item::User(text.clone().into())),
+                (Role::Assistant, Block::Text { text }) => {
+                    let state = cx.new(|cx| TextViewState::markdown(text, cx));
+                    items.push(Item::Assistant(state));
+                }
+                (Role::Assistant, Block::Thinking { thinking, .. }) if !thinking.trim().is_empty() => {
+                    items.push(Item::Thinking(thinking.clone()))
+                }
+                (_, Block::ToolUse { id, name, input }) => items.push(Item::Tool {
+                    id: id.clone(),
+                    name: name.clone(),
+                    summary: tools::summarize(name, input),
+                    output: None,
+                    expanded: false,
+                }),
+                (_, Block::ToolResult { tool_use_id, content, is_error }) => {
+                    for item in items.iter_mut().rev() {
+                        if let Item::Tool { id, output, .. } = item
+                            && id == tool_use_id
+                        {
+                            *output = Some((content.clone(), *is_error));
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    items
 }
 
 fn first_lines(s: &str, n: usize) -> String {
