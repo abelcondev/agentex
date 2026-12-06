@@ -36,6 +36,8 @@ pub fn kind(name: &str) -> ToolKind {
         "write" | "edit" => ToolKind::Edit,
         "bash" => ToolKind::Exec,
         "web_fetch" => ToolKind::Network,
+        // Starts or changes other sessions: asks, like ZCode.
+        n if crate::control::is_tool(n) && !crate::control::read_only(n) => ToolKind::Exec,
         _ => ToolKind::ReadOnly,
     }
 }
@@ -105,6 +107,7 @@ pub const AGENT_TOOL: &str = "agent";
 
 pub fn specs() -> Vec<ToolSpec> {
     let mut specs = base_specs();
+    specs.extend(crate::control::specs());
     let agent = crate::subagents::Catalog::built_in().agent_spec(&specs);
     specs.insert(0, agent);
     specs
@@ -307,6 +310,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
             }
             text
         }
+        n if crate::control::is_tool(n) => crate::control::summarize(n, input),
         crate::subagents::SEND_TOOL => {
             let what = match input["summary"].as_str().filter(|t| !t.trim().is_empty()) {
                 Some(t) => t.to_string(),

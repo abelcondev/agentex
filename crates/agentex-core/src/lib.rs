@@ -3,6 +3,7 @@ pub mod ask;
 pub mod checkpoint;
 pub mod compact;
 pub mod config;
+pub mod control;
 pub mod diff;
 pub mod followup;
 pub mod hooks;

@@ -516,7 +516,7 @@ async fn anthropic_parallel_tools_round_trip() {
     assert_eq!(first.headers["anthropic-version"], "2023-06-01");
     assert_eq!(first.body["model"], "mock-model");
     assert_eq!(first.body["stream"], true);
-    assert_eq!(first.body["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(first.body["tools"].as_array().unwrap().len(), 24);
     assert_eq!(
         first.body["messages"],
         json!([{ "role": "user", "content": [{ "type": "text", "text": "read the files" }] }])
@@ -601,7 +601,7 @@ async fn openai_parallel_tools_round_trip() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].path, "/chat/completions");
     assert_eq!(reqs[0].headers["authorization"], "Bearer test-key");
-    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 16);
+    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 24);
     assert_eq!(reqs[0].body["messages"][0]["role"], "system");
 
     let msgs = reqs[1].body["messages"].as_array().unwrap();
@@ -3837,4 +3837,229 @@ async fn custom_agent_memory_gets_its_own_directory_and_tools() {
     assert!(system.contains("Your MEMORY.md is currently empty."));
     // Subagents don't get the project's memory.
     assert!(!system.contains("# Memory\n"));
+}
+
+/// The JSON of the last tool result in an OpenAI request body.
+fn last_tool_result(body: &str) -> Value {
+    let body: Value = serde_json::from_str(body).unwrap();
+    let last = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "tool")
+        .unwrap();
+    serde_json::from_str(last["content"].as_str().unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn session_tools_create_wait_and_read_a_session() {
+    let dir = TempDir::new();
+    let mock = MockProvider::routed(vec![
+        (
+            "orchestrate",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "c1",
+                    "create_session",
+                    r#"{"prompt": "child task: say hi"}"#,
+                )])),
+                Routed::Build(Box::new(|body| {
+                    let created = last_tool_result(body);
+                    assert_eq!(created["creation"], "created", "{created}");
+                    assert_eq!(created["delivery"], "start_now");
+                    let args = json!({
+                        "operations": [created["operation"]],
+                        "mode": "all",
+                        "timeoutMs": 20000
+                    });
+                    o_calls_sse(&[("c2", "wait_sessions", &args.to_string())])
+                })),
+                Routed::Build(Box::new(|body| {
+                    let waited = last_tool_result(body);
+                    assert_eq!(waited["status"], "completed", "{waited}");
+                    assert_eq!(waited["operations"][0]["status"], "completed");
+                    let id = waited["operations"][0]["operation"]["sessionId"].clone();
+                    let args = json!({ "sessionId": id, "view": "messages" });
+                    o_calls_sse(&[("c3", "read_session", &args.to_string())])
+                })),
+                Routed::Build(Box::new(|body| {
+                    let read = last_tool_result(body);
+                    let texts: Vec<&str> = read["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|m| m["text"].as_str().unwrap())
+                        .collect();
+                    assert_eq!(
+                        texts,
+                        [
+                            "child task: say hi",
+                            "[tool call] bash echo hi",
+                            "[tool result] hi",
+                            "child done"
+                        ]
+                    );
+                    o_text_sse("all done")
+                })),
+            ],
+        ),
+        (
+            "child task",
+            vec![
+                Routed::Sse(o_calls_sse(&[("k1", "bash", r#"{"command": "echo hi"}"#)])),
+                Routed::Sse(o_text_sse("child done")),
+            ],
+        ),
+    ])
+    .await;
+
+    let parent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let mut parent = parent;
+        let ok = parent
+            .run_turn("orchestrate", &tx, &CancellationToken::new())
+            .await;
+        (parent, ok)
+    });
+    let mut events = Vec::new();
+    let read = async {
+        while let Some(ev) = rx.recv().await {
+            let desc = describe(&ev);
+            if let AgentEvent::PermissionRequest { reply, .. } = ev {
+                reply.send(Decision::Allow).unwrap();
+            }
+            if let Some(d) = desc {
+                let end = d == "turn_ended";
+                events.push(d);
+                if end {
+                    break;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), read)
+        .await
+        .expect("turn did not finish within 20s");
+    let (parent, ok) = task.await.unwrap();
+    assert!(ok, "{events:#?}");
+    assert!(
+        events.contains(
+            &"ask:create_session:child task: say hi [project: create_session]".to_string()
+        ),
+        "{events:#?}"
+    );
+    let child = session::list(Some(dir.path()))
+        .into_iter()
+        .find(|m| m.id != parent.session_id)
+        .expect("the child session is saved");
+    assert!(
+        events.contains(&format!(
+            "ask:bash:echo hi [subagent: session {} \u{201c}child task: say hi\u{201d}] [project: bash(echo hi)]",
+            child.id
+        )),
+        "{events:#?}"
+    );
+    assert_eq!(child.title, "child task: say hi");
+    assert!(events.contains(&"text:all done".to_string()));
+
+    // The parent offers the tools; the child doesn't get them.
+    let reqs = mock.requests();
+    let (tools, _) = request_with(&reqs, "orchestrate");
+    assert!(tools.contains(&"create_session".to_string()));
+    let child_req = reqs
+        .iter()
+        .find(|r| {
+            let b = r.body.to_string();
+            b.contains("child task") && !b.contains("orchestrate")
+        })
+        .unwrap();
+    let tools: Vec<&str> = child_req.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(tools.contains(&"bash"));
+    assert!(!tools.iter().any(|t| t.contains("session")), "{tools:?}");
+}
+
+#[tokio::test]
+async fn session_tools_fork_rename_and_refuse_own_session() {
+    let dir = TempDir::new();
+    isolate_sessions();
+    // A saved session of this workspace.
+    let mut old = Agent::new(
+        ProviderConfig::new("mock", ApiKind::Openai, "http://unused", "mock-model"),
+        dir.path().to_path_buf(),
+    );
+    old.history = vec![
+        Message::user_text("old question"),
+        Message {
+            role: Role::Assistant,
+            content: vec![Block::Text {
+                text: "old answer".into(),
+            }],
+        },
+    ];
+    old.save().unwrap();
+    let old_id = old.session_id.clone();
+    let fork_args = json!({ "sessionId": old_id, "atMessage": "m1" }).to_string();
+    let mock = MockProvider::routed(vec![(
+        "",
+        vec![
+            Routed::Sse(o_calls_sse(&[("c1", "fork_session", &fork_args)])),
+            Routed::Build(Box::new(|body| {
+                let forked = last_tool_result(body);
+                assert_eq!(forked["status"], "created", "{forked}");
+                let args = json!({ "sessionId": forked["sessionId"], "title": "Forked try" });
+                o_calls_sse(&[("c2", "rename_session", &args.to_string())])
+            })),
+            Routed::Sse(o_calls_sse(&[(
+                "c3",
+                "list_sessions",
+                r#"{"query": "FORKED"}"#,
+            )])),
+            Routed::Build(Box::new(|body| {
+                let listed = last_tool_result(body);
+                assert_eq!(listed["sessions"].as_array().unwrap().len(), 1, "{listed}");
+                assert_eq!(listed["sessions"][0]["title"], "Forked try");
+                assert_eq!(listed["sessions"][0]["status"], "idle");
+                o_calls_sse(&[("c4", "list_sessions", "{}")])
+            })),
+            Routed::Build(Box::new(|body| {
+                let listed = last_tool_result(body);
+                let own = listed["sessions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["current"] == true)
+                    .expect("the calling session is listed")["sessionId"]
+                    .clone();
+                let args = json!({ "sessionId": own, "prompt": "loop" });
+                o_calls_sse(&[("c5", "send_to_session", &args.to_string())])
+            })),
+            Routed::Sse(o_text_sse("ok")),
+        ],
+    )])
+    .await;
+
+    // Not saved yet, the calling session is listed all the same.
+    let parent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (_, events) = run_turn(parent, "go", no_permissions).await;
+    assert!(
+        events.contains(&"error:Error: You cannot send to your own session.".to_string()),
+        "{events:#?}"
+    );
+    let fork = session::list(Some(dir.path()))
+        .into_iter()
+        .find(|m| m.title == "Forked try")
+        .unwrap();
+    let fork = Session::load(&fork.id).unwrap();
+    assert_eq!(fork.history.len(), 2);
+    assert_eq!(fork.custom_title.as_deref(), Some("Forked try"));
+    assert!(fork.rewind_notices[0].contains(&format!("parentSessionId: {old_id}")));
+    // The original is untouched.
+    assert_eq!(Session::load(&old_id).unwrap().title, "old question");
 }

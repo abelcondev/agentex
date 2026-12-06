@@ -18,9 +18,12 @@ use crate::message::{Block, Message, Role, Usage};
 pub struct Session {
     pub id: String,
     pub cwd: PathBuf,
-    /// Short label: the first user prompt.
+    /// Short label: the custom title if set, else the first user prompt.
     #[serde(default)]
     pub title: String,
+    /// The title rename_session set, kept over the derived one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<String>,
     pub provider: String,
     pub model: String,
     pub mode: Mode,
@@ -199,6 +202,19 @@ pub fn fork_notice(parent: &str, prompt: Option<&str>) -> String {
     .join("\n")
 }
 
+/// What the model is told in a session fork_session made at message `at`
+/// (an id from read_session).
+pub fn fork_notice_at(parent: &str, at: &str) -> String {
+    [
+        FORK_PREFIX,
+        &format!("parentSessionId: {parent}"),
+        &format!("The fork point is just after message {at} of that session."),
+        "No workspace checkpoint was restored for this fork.",
+        "Continue from this fork. Do not assume messages after the fork point happened in this session.",
+    ]
+    .join("\n")
+}
+
 /// Whether a user text block is for the model only: hook context, a rewind
 /// or fork notice, what a /command or skill added to the prompt, or a
 /// background agent's notification.
@@ -256,6 +272,7 @@ mod tests {
             },
         ];
         let s = Session {
+            custom_title: None,
             id: new_id(),
             cwd: PathBuf::from("/tmp/proj"),
             title: title_from(&history),

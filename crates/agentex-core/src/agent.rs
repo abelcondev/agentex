@@ -17,6 +17,7 @@ use crate::ask::{Answers, Question};
 use crate::checkpoint::{self, Action, Checkpoint, Scope};
 use crate::compact::Trigger;
 use crate::config::{ProviderConfig, SearchApi};
+use crate::control::{self, Control};
 use crate::followup::{Followup, Inbox, Pending};
 use crate::hooks::{self, Event as HookEvent, Hooks, Permission, RequestDecision};
 use crate::image::ImageSource;
@@ -254,6 +255,8 @@ pub enum AgentEvent {
 pub struct Agent {
     /// Id of the saved session file; changes on [`Agent::clear`].
     pub session_id: String,
+    /// The title rename_session set; `None` derives it from the first prompt.
+    title: Option<String>,
     created_at: u64,
     pub provider: ProviderConfig,
     pub cwd: PathBuf,
@@ -307,6 +310,11 @@ pub struct Agent {
     /// own for a custom agent with `memory`. Markdown writes there need no
     /// permission.
     memory: Option<PathBuf>,
+    /// The sessions the session control tools started or messaged.
+    control: Control,
+    /// Whether it has the session control tools (not a session another one
+    /// controls).
+    session_tools: bool,
 }
 
 /// What the permission rules and the mode say about a call.
@@ -328,6 +336,7 @@ impl Agent {
     pub fn new(provider: ProviderConfig, cwd: PathBuf) -> Self {
         Self {
             session_id: session::new_id(),
+            title: None,
             created_at: session::now_ms(),
             provider,
             cwd,
@@ -364,6 +373,8 @@ impl Agent {
             subagents: Registry::default(),
             memory_enabled: false,
             memory: None,
+            control: Control::default(),
+            session_tools: true,
         }
     }
 
@@ -404,6 +415,7 @@ impl Agent {
     pub fn resume(session: Session, provider: ProviderConfig) -> Self {
         let mut agent = Self::new(provider, session.cwd);
         agent.session_id = session.id;
+        agent.title = session.custom_title;
         agent.session_start = Some("resume");
         agent.created_at = session.created_at;
         agent.mode = session.mode;
@@ -432,6 +444,7 @@ impl Agent {
         self.usage = Usage::default();
         self.context_tokens = 0;
         self.session_id = session::new_id();
+        self.title = None;
         self.created_at = session::now_ms();
         self.session_start = Some("clear");
         self.pending_context.clear();
@@ -444,7 +457,11 @@ impl Agent {
         Session {
             id: self.session_id.clone(),
             cwd: self.cwd.clone(),
-            title: session::title_from(&self.history),
+            title: self
+                .title
+                .clone()
+                .unwrap_or_else(|| session::title_from(&self.history)),
+            custom_title: self.title.clone(),
             provider: self.provider.name.clone(),
             model: self.provider.model.clone(),
             mode: self.mode,
@@ -735,6 +752,9 @@ impl Agent {
             }
             self.specs = tools::specs();
             self.specs.extend(mcp.specs());
+        }
+        if !self.session_tools {
+            self.specs.retain(|s| !control::is_tool(&s.name));
         }
         self.refresh_agent_spec();
         let ok = self.run_loop(&system, tx, cancel).await;
@@ -1151,6 +1171,143 @@ impl Agent {
         }
     }
 
+    /// Runs a session control tool (see [`crate::control`]).
+    async fn session_tool(
+        &mut self,
+        name: &str,
+        input: &Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<String> {
+        if self.subagent.is_some() || !self.session_tools {
+            anyhow::bail!("Session control is unavailable in this execution context.");
+        }
+        let own = self.session_id.clone();
+        let target = || control::str_arg(input, "sessionId");
+        let not_own = |id: &str, what: &str| {
+            if id == own {
+                anyhow::bail!("You cannot {what} your own session.");
+            }
+            Ok(())
+        };
+        match name {
+            control::LIST => {
+                let title = self
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| session::title_from(&self.history));
+                control::list(&self.control, &self.cwd, (&own, &title), input)
+            }
+            control::READ => control::read(&self.control, &self.cwd, &own, input),
+            control::WAIT => Ok(serde_json::to_string_pretty(
+                &self.control.wait(input, cancel).await?,
+            )?),
+            control::CREATE => {
+                let prompt = control::str_arg(input, "prompt")?.to_string();
+                let mut provider = self.provider.clone();
+                if let Some(m) = input["model"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                {
+                    let config = crate::config::Config::load()?;
+                    provider = crate::slash::resolve(&config, &self.provider, m);
+                }
+                let mut agent = self.sibling(Agent::new(provider, self.cwd.clone()));
+                agent.mode = match self.mode {
+                    Mode::Plan => self.pre_plan_mode,
+                    m => m,
+                };
+                let id = agent.session_id.clone();
+                let title = session::title_from(&[Message::user_text(prompt.clone())]);
+                let (command, delivery) = self.control.launch(agent, title, prompt, tx.clone())?;
+                Ok(control::admitted(&id, &command, delivery, true))
+            }
+            control::SEND => {
+                let id = target()?;
+                not_own(id, "send to")?;
+                let prompt = control::str_arg(input, "prompt")?.to_string();
+                if let Some((command, delivery)) = self.control.submit(id, prompt.clone()) {
+                    return Ok(control::admitted(id, &command, delivery, false));
+                }
+                let saved = control::load(id, &self.cwd)?;
+                let provider = match crate::config::Config::load()
+                    .ok()
+                    .and_then(|c| c.providers.get(&saved.provider).cloned())
+                {
+                    Some(p) => ProviderConfig {
+                        model: saved.model.clone(),
+                        ..p
+                    },
+                    None => anyhow::bail!(
+                        "session {id} uses provider '{}', which is not configured",
+                        saved.provider
+                    ),
+                };
+                let title = saved.title.clone();
+                let agent = self.sibling(Agent::resume(saved, provider));
+                let (command, delivery) = self.control.launch(agent, title, prompt, tx.clone())?;
+                Ok(control::admitted(id, &command, delivery, false))
+            }
+            control::FORK => {
+                let id = target()?;
+                let at = control::str_arg(input, "atMessage")?;
+                let parent = if id == own {
+                    self.to_session()
+                } else {
+                    control::load(id, &self.cwd)?
+                };
+                let fork = control::fork(&parent, at)?;
+                fork.save()?;
+                Ok(serde_json::to_string_pretty(&json!({
+                    "status": "created",
+                    "sessionId": fork.id,
+                    "title": fork.title,
+                }))?)
+            }
+            control::INTERRUPT => {
+                let id = target()?;
+                not_own(id, "interrupt")?;
+                self.control
+                    .interrupt(id, control::str_arg(input, "expectedExecutionId")?)?;
+                Ok(json!({ "status": "applied" }).to_string())
+            }
+            control::RENAME => {
+                let id = target()?;
+                let title = control::str_arg(input, "title")?;
+                if title.chars().count() > 1024 {
+                    anyhow::bail!("the title is longer than 1024 characters");
+                }
+                if id == own {
+                    self.title = Some(title.to_string());
+                    self.save()?;
+                } else if !self.control.rename(id, title) {
+                    let mut s = control::load(id, &self.cwd)?;
+                    s.title = title.to_string();
+                    s.custom_title = Some(title.to_string());
+                    s.save()?;
+                }
+                Ok(json!({ "status": "applied" }).to_string())
+            }
+            _ => anyhow::bail!("unknown tool '{name}'"),
+        }
+    }
+
+    /// `agent` set up as a session this one controls: this session's
+    /// permission rules, hooks, MCP servers, search and memory settings, but
+    /// not what the user allowed for this session, nor the session tools.
+    fn sibling(&self, mut agent: Agent) -> Agent {
+        agent.permissions = self.permissions.clone();
+        agent.hooks = self.hooks.clone();
+        agent.mcp = self.mcp.clone();
+        agent.search_api = self.search_api.clone();
+        agent.http = self.http.clone();
+        agent.ask_lock = self.ask_lock.clone();
+        agent.session_tools = false;
+        agent.specs.retain(|s| !control::is_tool(&s.name));
+        agent.with_memory(self.memory_enabled)
+    }
+
     /// Runs the skill tool for a subagent that may load only some skills.
     fn filtered_skill(&self, input: &Value) -> anyhow::Result<String> {
         let allowed = self.skill_filter.as_deref().unwrap_or_default();
@@ -1426,6 +1583,9 @@ impl Agent {
                 tools::finish(self.filtered_skill(input))
             }
             None if name == subagents::SEND_TOOL => tools::finish(self.send_message(id, input, tx)),
+            None if control::is_tool(name) => {
+                tools::finish(self.session_tool(name, input, tx, cancel).await)
+            }
             None if name == crate::plan::ENTER_TOOL => {
                 if self.mode != Mode::Plan {
                     self.set_mode(Mode::Plan);
@@ -2404,6 +2564,8 @@ pub enum Command {
     Current(oneshot::Sender<(Mode, ProviderConfig)>),
     /// The id of the session's file right now (it changes on clear and fork).
     Id(oneshot::Sender<String>),
+    /// Sets the session's title (rename_session).
+    Rename(String),
     /// Sends the waiting follow-ups, and the notifications of background
     /// agents that stopped, if no turn is running (sent by
     /// [`SessionHandle::follow_up`] and when a background agent stops).
@@ -2524,6 +2686,13 @@ impl SessionHandle {
                     }
                     Command::Id(reply) => {
                         let _ = reply.send(agent.session_id.clone());
+                    }
+                    Command::Rename(title) => {
+                        agent.title = Some(title);
+                        if let Err(e) = agent.save() {
+                            let _ = ev_tx
+                                .send(AgentEvent::Error(format!("could not save session: {e:#}")));
+                        }
                     }
                 }
             }
