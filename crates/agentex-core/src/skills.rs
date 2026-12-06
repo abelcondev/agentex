@@ -199,7 +199,7 @@ fn strip_bom(text: &str) -> &str {
 }
 
 /// The lines between the opening and closing `---`, if any.
-fn frontmatter(text: &str) -> Option<String> {
+pub(crate) fn frontmatter(text: &str) -> Option<String> {
     let mut lines = strip_bom(text).lines();
     if lines.next()?.trim() != "---" {
         return None;
@@ -215,7 +215,7 @@ fn frontmatter(text: &str) -> Option<String> {
 }
 
 /// The text after the frontmatter (all of it when there is none).
-fn body(text: &str) -> &str {
+pub(crate) fn body(text: &str) -> &str {
     let t = strip_bom(text);
     if !t.starts_with("---") || frontmatter(t).is_none() {
         return text;
@@ -235,7 +235,7 @@ fn body(text: &str) -> &str {
 }
 
 /// Flat `key: value` pairs, with `|` and `>` block scalars.
-fn fields(front: &str) -> Vec<(String, String)> {
+pub(crate) fn fields(front: &str) -> Vec<(String, String)> {
     let lines: Vec<&str> = front.lines().collect();
     let mut out = Vec::new();
     let mut i = 0;
@@ -300,7 +300,7 @@ fn fields(front: &str) -> Vec<(String, String)> {
 }
 
 /// A trimmed value without surrounding quotes; `None` when empty.
-fn scalar(v: &str) -> Option<String> {
+pub(crate) fn scalar(v: &str) -> Option<String> {
     let t = v.trim();
     let t = if t.len() >= 2
         && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))

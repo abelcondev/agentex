@@ -18,6 +18,7 @@ pub mod session;
 pub mod shell;
 pub mod skills;
 pub mod slash;
+pub mod subagents;
 pub mod tools;
 pub mod web;
 

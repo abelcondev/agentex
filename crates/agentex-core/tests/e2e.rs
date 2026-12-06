@@ -39,6 +39,15 @@ enum Reply {
     Hang(String),
 }
 
+/// A reply of [`MockProvider::routed`].
+enum Routed {
+    Sse(String),
+    /// Sent after a delay.
+    After(Duration, String),
+    /// Built from the request body.
+    Build(Box<dyn FnOnce(&str) -> String + Send>),
+}
+
 #[derive(Debug)]
 struct Recorded {
     path: String,
@@ -76,6 +85,47 @@ impl MockProvider {
                     if hang {
                         tokio::time::sleep(Duration::from_secs(120)).await;
                     }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        Self { url, requests }
+    }
+
+    /// Serves each request the next reply of the first route whose needle
+    /// is in its body, so concurrent agents get their own scripts in any
+    /// order. A reply can be built from the request body.
+    async fn routed(routes: Vec<(&'static str, Vec<Routed>)>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        let mut routes: Vec<(&str, std::collections::VecDeque<Routed>)> = routes
+            .into_iter()
+            .map(|(n, r)| (n, r.into_iter().collect()))
+            .collect();
+        tokio::spawn(async move {
+            while routes.iter().any(|(_, r)| !r.is_empty()) {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_request(&mut sock).await;
+                let body = req.body.to_string();
+                let reply = routes
+                    .iter_mut()
+                    .find(|(needle, r)| body.contains(needle) && !r.is_empty())
+                    .and_then(|(_, r)| r.pop_front())
+                    .unwrap_or_else(|| panic!("no reply left for {body}"));
+                let (delay, sse) = match reply {
+                    Routed::Sse(s) => (Duration::ZERO, s),
+                    Routed::After(d, s) => (d, s),
+                    Routed::Build(f) => (Duration::ZERO, f(&body)),
+                };
+                log.lock().unwrap().push(req);
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                    sock.write_all(head.as_bytes()).await.unwrap();
+                    sock.write_all(sse.as_bytes()).await.unwrap();
+                    sock.flush().await.unwrap();
                     let _ = sock.shutdown().await;
                 });
             }
@@ -466,7 +516,7 @@ async fn anthropic_parallel_tools_round_trip() {
     assert_eq!(first.headers["anthropic-version"], "2023-06-01");
     assert_eq!(first.body["model"], "mock-model");
     assert_eq!(first.body["stream"], true);
-    assert_eq!(first.body["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(first.body["tools"].as_array().unwrap().len(), 16);
     assert_eq!(
         first.body["messages"],
         json!([{ "role": "user", "content": [{ "type": "text", "text": "read the files" }] }])
@@ -551,7 +601,7 @@ async fn openai_parallel_tools_round_trip() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].path, "/chat/completions");
     assert_eq!(reqs[0].headers["authorization"], "Bearer test-key");
-    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 16);
     assert_eq!(reqs[0].body["messages"][0]["role"], "system");
 
     let msgs = reqs[1].body["messages"].as_array().unwrap();
@@ -2376,17 +2426,25 @@ async fn slash_command_loads_a_skill_into_the_prompt() {
 // Subagents
 // ---------------------------------------------------------------------------
 
-fn o_reply_text(t: &str) -> Reply {
-    Reply::Sse(openai([vec![o_text(t)], o_finish("stop", 10, 1)].concat()))
+fn o_text_sse(t: &str) -> String {
+    openai([vec![o_text(t)], o_finish("stop", 10, 1)].concat())
 }
 
-fn o_reply_calls(calls: &[(&str, &str, &str)]) -> Reply {
+fn o_calls_sse(calls: &[(&str, &str, &str)]) -> String {
     let chunks: Vec<Value> = calls
         .iter()
         .enumerate()
         .map(|(i, (id, name, args))| o_call(i, Some((id, name)), args))
         .collect();
-    Reply::Sse(openai([chunks, o_finish("tool_calls", 10, 10)].concat()))
+    openai([chunks, o_finish("tool_calls", 10, 10)].concat())
+}
+
+fn o_reply_text(t: &str) -> Reply {
+    Reply::Sse(o_text_sse(t))
+}
+
+fn o_reply_calls(calls: &[(&str, &str, &str)]) -> Reply {
+    Reply::Sse(o_calls_sse(calls))
 }
 
 /// The subagent's report as the `agent` result carries it, without the
@@ -2398,6 +2456,8 @@ fn report_of(event: &str) -> String {
     let mut lines: Vec<&str> = body.lines().skip(1).collect();
     let stats = lines.pop().unwrap();
     assert!(stats.starts_with("[subagent: "), "{stats}");
+    let next = lines.pop().unwrap();
+    assert!(next.starts_with("agentId: agent_"), "{next}");
     lines
         .iter()
         .map(|l| l.trim_start())
@@ -2626,6 +2686,312 @@ async fn parallel_subagents_and_cancellation() {
     );
     assert_eq!(agent.history.len(), 3);
     assert_eq!(mock.requests().len(), 3);
+}
+
+/// The tool names and system prompt of the request whose body contains
+/// `needle`.
+fn request_with(reqs: &[Recorded], needle: &str) -> (Vec<String>, String) {
+    let r = reqs
+        .iter()
+        .find(|r| r.body.to_string().contains(needle))
+        .unwrap_or_else(|| panic!("no request with {needle}"));
+    let tools = r.body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+        .collect();
+    let system = r.body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (tools, system)
+}
+
+#[tokio::test]
+async fn subagent_types_built_in_and_custom() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("AGENTS.md"), "PROJECT RULES\n").unwrap();
+    std::fs::create_dir_all(dir.path().join(".agentex/agents")).unwrap();
+    std::fs::write(
+        dir.path().join(".agentex/agents/reviewer.md"),
+        "---\nname: reviewer\ndescription: Reviews code\ntools: Read, Grep\n---\nYou review code.\n",
+    )
+    .unwrap();
+    let mock = MockProvider::routed(vec![
+        ("agentex Explore", vec![Routed::Sse(o_text_sse("explored"))]),
+        ("You review code.", vec![Routed::Sse(o_text_sse("reviewed"))]),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[
+                    (
+                        "p1",
+                        "agent",
+                        r#"{"description": "look", "prompt": "Find x.", "subagent_type": "Explore"}"#,
+                    ),
+                    (
+                        "p2",
+                        "agent",
+                        r#"{"description": "review", "prompt": "Review y.", "subagent_type": "reviewer"}"#,
+                    ),
+                    (
+                        "p3",
+                        "agent",
+                        r#"{"description": "bad", "prompt": "z", "subagent_type": "nope"}"#,
+                    ),
+                ])),
+                Routed::Sse(o_text_sse("ok")),
+            ],
+        ),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(agent, "go", no_permissions).await;
+    assert!(
+        events.contains(&"call:agent:look (Explore)".to_string()),
+        "{events:#?}"
+    );
+    assert!(events.contains(&"call:agent:review (reviewer)".to_string()));
+    let reports: Vec<String> = events
+        .iter()
+        .filter(|e| e.starts_with("ok:[Subagent"))
+        .map(|e| report_of(e))
+        .collect();
+    assert_eq!(reports, ["explored", "reviewed"]);
+    assert!(events.contains(
+        &"error:Error: Unknown agent type: nope. Available agent types: general-purpose, Explore, reviewer"
+            .to_string()
+    ));
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 4);
+    // The parent's agent tool lists the types.
+    let (_, _) = request_with(&reqs, "\"go\"");
+    let agent_tool = reqs[0].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["function"]["name"] == "agent")
+        .unwrap()
+        .to_string();
+    assert!(agent_tool.contains("- reviewer: Reviews code (Tools: read, grep)"));
+    assert!(agent_tool.contains("- Explore: Read-only search agent"));
+
+    let (tools, system) = request_with(&reqs, "Find x.");
+    assert_eq!(
+        tools,
+        ["bash", "read", "glob", "grep", "web_fetch", "todo_write"]
+    );
+    assert!(system.starts_with("You are agentex Explore"));
+    assert!(system.contains("You are running as a subagent"));
+    assert!(!system.contains("PROJECT RULES"));
+
+    let (tools, system) = request_with(&reqs, "Review y.");
+    assert_eq!(tools, ["read", "grep"]);
+    assert!(system.starts_with("You review code."));
+    assert!(system.contains("PROJECT RULES"));
+    assert!(system.contains("You are running as a subagent"));
+}
+
+/// Reads session events until `turns` turns have ended.
+async fn session_events(rx: &mut mpsc::UnboundedReceiver<AgentEvent>, turns: usize) -> Vec<String> {
+    let mut events = Vec::new();
+    let mut ended = 0;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(ev) = rx.recv().await {
+            if let Some(d) = describe(&ev) {
+                if d == "turn_ended" {
+                    ended += 1;
+                }
+                events.push(d);
+                if ended == turns {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{turns} turns did not end: {events:#?}"));
+    events
+}
+
+/// The agent id a request was told about.
+fn agent_id_in(body: &str) -> String {
+    let at = body.find("agentId: agent_").expect("an agent id") + "agentId: ".len();
+    body[at..]
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect()
+}
+
+#[tokio::test]
+async fn background_subagent_notifies_and_resumes() {
+    let dir = TempDir::new();
+    let child = "You are running as a subagent";
+    let mock = MockProvider::routed(vec![
+        (
+            child,
+            vec![
+                // Slow enough that the parent's turn ends first.
+                Routed::After(Duration::from_millis(300), o_text_sse("bg report")),
+                Routed::Sse(o_text_sse("second report")),
+            ],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "p1",
+                    "agent",
+                    r#"{"description": "bg task", "prompt": "Do the thing.", "run_in_background": true}"#,
+                )])),
+                Routed::Sse(o_text_sse("Started it.")),
+                // The notification turn: continue the agent.
+                Routed::Build(Box::new(|body| {
+                    let id = agent_id_in(body);
+                    o_calls_sse(&[(
+                        "p2",
+                        "send_message",
+                        &format!(r#"{{"to": "{id}", "message": "Now do more."}}"#),
+                    )])
+                })),
+                Routed::Sse(o_text_sse("Waiting.")),
+                Routed::Sse(o_text_sse("All done.")),
+            ],
+        ),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("go".into()));
+    let events = session_events(&mut rx, 3).await;
+    let launched = events
+        .iter()
+        .find(|e| e.starts_with("ok:Async agent launched"))
+        .expect("launched");
+    let id = agent_id_in(launched);
+    let resumed = format!(
+        "ok:Message sent: agent {id} resumed in the background with its context. You will be notified when it finishes; do not report, assume, or predict its results until then."
+    );
+    let expected: Vec<String> = [
+        "turn_started",
+        "call:agent:bg task (background)",
+        launched,
+        "text:Started it.",
+        "turn_ended",
+        "notice:Background agent \u{201c}bg task\u{201d} finished",
+        "turn_started",
+        &format!("call:send_message:to {id}: Now do more."),
+        &resumed,
+        "text:Waiting.",
+        "turn_ended",
+        "notice:Background agent \u{201c}bg task\u{201d} finished",
+        "turn_started",
+        "text:All done.",
+        "turn_ended",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(events, expected);
+    assert!(!session.background_busy());
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 7);
+    let bodies: Vec<String> = reqs.iter().map(|r| r.body.to_string()).collect();
+    // The notification turns tell the model the report.
+    let first = bodies
+        .iter()
+        .find(|b| !b.contains(child) && b.contains("bg report"))
+        .expect("first notification");
+    assert!(first.contains("<task-notification>"));
+    assert!(first.contains(&format!("<task-id>{id}</task-id>")));
+    assert!(first.contains("<tool-use-id>p1</tool-use-id>"));
+    assert!(first.contains("<status>completed</status>"));
+    assert!(!first.contains("second report"));
+    let last = bodies
+        .iter()
+        .find(|b| !b.contains(child) && b.contains("second report"))
+        .expect("second notification");
+    assert!(last.contains("<tool-use-id>p2</tool-use-id>"));
+    // The agent resumed with its context.
+    let resumed = bodies
+        .iter()
+        .find(|b| b.contains(child) && b.contains("Now do more."))
+        .expect("resumed request");
+    assert!(resumed.contains("Do the thing.") && resumed.contains("bg report"));
+}
+
+#[tokio::test]
+async fn message_to_a_running_background_agent_guides_it() {
+    let dir = TempDir::new();
+    let child = "You are running as a subagent";
+    let mock = MockProvider::routed(vec![
+        (
+            child,
+            vec![
+                // Still running when the parent sends its message.
+                Routed::After(
+                    Duration::from_millis(400),
+                    o_calls_sse(&[("s1", "glob", r#"{"pattern": "*.rs"}"#)]),
+                ),
+                Routed::Sse(o_text_sse("did both")),
+            ],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "p1",
+                    "agent",
+                    r#"{"description": "bg", "prompt": "Task one.", "run_in_background": true}"#,
+                )])),
+                Routed::Build(Box::new(|body| {
+                    let id = agent_id_in(body);
+                    o_calls_sse(&[(
+                        "p2",
+                        "send_message",
+                        &format!(r#"{{"to": "{id}", "message": "Also task two."}}"#),
+                    )])
+                })),
+                Routed::Sse(o_text_sse("Sent.")),
+                Routed::Sse(o_text_sse("Noted.")),
+            ],
+        ),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("go".into()));
+    let events = session_events(&mut rx, 2).await;
+    let queued = events
+        .iter()
+        .find(|e| e.starts_with("ok:Message queued for agent "))
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(queued.ends_with(
+        ": it joins the agent's work at its next step. You will be notified when it finishes."
+    ));
+    assert_eq!(events.last().unwrap(), "turn_ended");
+    assert!(events.contains(&"text:Noted.".to_string()));
+
+    let reqs = mock.requests();
+    let bodies: Vec<String> = reqs.iter().map(|r| r.body.to_string()).collect();
+    let guided = bodies
+        .iter()
+        .find(|b| b.contains(child) && b.contains("Also task two."))
+        .expect("the message reached the agent");
+    assert!(
+        guided.contains("The coordinator sent a message while you were working: Also task two.")
+    );
+    let notified = bodies
+        .iter()
+        .find(|b| !b.contains(child) && b.contains("did both"))
+        .expect("notification");
+    assert!(notified.contains("<task-notification>"));
 }
 
 #[tokio::test]

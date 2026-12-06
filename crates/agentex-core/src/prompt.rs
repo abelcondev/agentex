@@ -25,30 +25,44 @@ const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 
 pub fn system_prompt(cwd: &Path, mode: Mode) -> String {
     let mut s = String::from(BASE);
-    s.push_str(&format!(
-        "\n\nEnvironment:\n- Working directory: {}\n- Platform: {} {}\n- Date: {}\n- Git repository: {}",
-        cwd.display(),
-        std::env::consts::OS,
-        std::env::consts::ARCH,
-        chrono::Local::now().format("%Y-%m-%d"),
-        if cwd.join(".git").exists() { "yes" } else { "no" },
-    ));
+    s.push_str(&environment(cwd));
     if mode == Mode::Plan {
         s.push_str(
             "\n\nPlan mode is on: you may only read and search. Investigate, then call exit_plan_mode with a concrete step-by-step plan for the user to approve. Once they approve it, you can make changes.",
         );
     }
-    for name in PROJECT_FILES {
-        if let Ok(text) = std::fs::read_to_string(cwd.join(name)) {
-            s.push_str(&format!("\n\nProject instructions from {name}:\n{text}"));
-            break;
-        }
+    if let Some(text) = project_instructions(cwd) {
+        s.push_str(&text);
     }
     if let Some(list) = crate::skills::listing(&crate::skills::discover(cwd)) {
         s.push_str("\n\n");
         s.push_str(&list);
     }
     s
+}
+
+/// The environment section of a system prompt.
+pub(crate) fn environment(cwd: &Path) -> String {
+    format!(
+        "\n\nEnvironment:\n- Working directory: {}\n- Platform: {} {}\n- Date: {}\n- Git repository: {}",
+        cwd.display(),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        chrono::Local::now().format("%Y-%m-%d"),
+        if cwd.join(".git").exists() {
+            "yes"
+        } else {
+            "no"
+        },
+    )
+}
+
+/// The project's AGENTS.md (or CLAUDE.md), as a system prompt section.
+pub(crate) fn project_instructions(cwd: &Path) -> Option<String> {
+    PROJECT_FILES.iter().find_map(|name| {
+        let text = std::fs::read_to_string(cwd.join(name)).ok()?;
+        Some(format!("\n\nProject instructions from {name}:\n{text}"))
+    })
 }
 
 /// Starts the text `/init` adds to its prompt, and the text skills add.

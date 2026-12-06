@@ -15,7 +15,8 @@ agent, without the browser, emulator, document or presentation plugins.
 
 `bash` (with `bash_output`/`kill_shell` for background commands), `read`,
 `write`, `edit`, `glob`, `grep`, `todo_write`, `web_fetch`,
-[`web_search`](#web-search), `ask_user_question`, [`skill`](#skills), `agent` (subagents), plus the tools of any configured
+[`web_search`](#web-search), `ask_user_question`, [`skill`](#skills), `agent` and
+`send_message` ([subagents](#subagents)), plus the tools of any configured
 [MCP servers](#mcp-servers-optional). `glob` and
 `grep` respect `.gitignore`. `edit` and `write` require the file to have been
 read first.
@@ -30,12 +31,56 @@ question) or your own answer; an empty line skips the question and end of
 input skips the rest. Skipped questions are reported to the model as
 unanswered, not as a refusal.
 
+### Subagents
+
 `agent` runs a subagent: a nested agent loop with its own context, the same
-provider, mode and tools (minus `agent`), which returns only its final report
-to the parent. Several `agent` calls in one response run at the same time.
-Launching one never asks; the subagent's own calls follow the usual
-permission rules, and their prompts say which subagent is asking. Cancelling
-the turn cancels its subagents.
+mode and permissions, which returns only its final report to the parent.
+Several `agent` calls in one response run at the same time. Launching one
+never asks; the subagent's own calls follow the usual permission rules, and
+their prompts say which subagent is asking. Cancelling the turn cancels its
+foreground subagents.
+
+As in ZCode, `subagent_type` picks the kind of agent:
+
+- `general-purpose` (the default): every tool but `agent`, `send_message`,
+  `ask_user_question` and the plan mode tools, and the main system prompt;
+- `Explore`: a read-only search agent (`bash`, `read`, `glob`, `grep`,
+  `web_fetch`, `web_search`, `todo_write`) with a prompt of its own and no
+  AGENTS.md;
+- custom agents: Markdown files in `~/.config/agentex/agents/` (yours) or
+  `.agentex/agents/` in the working directory (the project's, which win over
+  yours; both win over a built-in of the same name). The body is the system
+  prompt, followed by the environment and the project's AGENTS.md:
+
+  ```markdown
+  ---
+  name: reviewer
+  description: Reviews a diff for bugs. Use after making changes.
+  model: deepseek/deepseek-chat   # or a model of the current provider; default: inherit
+  effort: low                     # Anthropic only
+  tools: Read, Grep, Bash         # default: all; also a YAML list
+  disallowedTools: WebFetch
+  ---
+  You review code changes...
+  ```
+
+  Tool names match agentex's or ZCode's (`Read` = `read`, `WebFetch` =
+  `web_fetch`); `Bash(git diff:*)` names `bash`. A file that can't be loaded
+  is reported when the session starts.
+
+The `agent` tool's description lists the types with their tools, so the model
+picks one. With `run_in_background: true` the call returns at once with the
+agent's id, and the agent works on while the conversation goes on; when it
+stops, a `<task-notification>` with its report reaches the model: with the
+next tool results if a turn is running, otherwise in a turn of its own (the
+CLI shows it at its prompt; `-p` waits for background agents before
+exiting). Its permission prompts still reach you. `/new` and closing the
+session stop background agents.
+
+Every `agent` result carries the agent's id. `send_message` (`to`,
+`message`) continues an agent that stopped, with its context, in the
+background (a notification follows), or adds a message to a running
+background agent's work at its next step.
 
 ### Web search
 
