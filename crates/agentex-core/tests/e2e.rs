@@ -269,10 +269,12 @@ fn describe(ev: &AgentEvent) -> Option<String> {
             tool,
             summary,
             diff,
+            allow_always,
             ..
         } => format!(
-            "ask:{tool}:{summary}{}",
-            if diff.is_some() { " [diff]" } else { "" }
+            "ask:{tool}:{summary}{}{}",
+            if diff.is_some() { " [diff]" } else { "" },
+            if *allow_always { "" } else { " [once]" }
         ),
         AgentEvent::Todos(t) => format!("todos:{}", t.len()),
         AgentEvent::Compacted { .. } => "compacted".into(),
@@ -1054,21 +1056,21 @@ fn mock_mcp_server() -> ServerConfig {
     ServerConfig {
         command: "python3".into(),
         args: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mock_mcp.py").into()],
-        read_only_tools: vec!["lookup".into()],
         ..ServerConfig::default()
     }
 }
 
 #[tokio::test]
-async fn mcp_tools_run_behind_permissions() {
+async fn mcp_tools_always_ask_like_zcode() {
     let dir = TempDir::new();
     let mock = MockProvider::start(vec![
         Reply::Sse(anthropic(
             [
                 a_start(10),
                 a_tool(0, "t1", "mcp__mock__lookup", &[r#"{"key": "k1"}"#]),
-                a_tool(1, "t2", "mcp__mock__echo", &[r#"{"text": "hello"}"#]),
-                a_tool(2, "t3", "mcp__mock__fail", &["{}"]),
+                a_tool(1, "t2", "mcp__mock__lookup", &[r#"{"key": "k2"}"#]),
+                a_tool(2, "t3", "mcp__mock__echo", &[r#"{"text": "hello"}"#]),
+                a_tool(3, "t4", "mcp__mock__fail", &["{}"]),
                 a_stop("tool_use", 5),
             ]
             .concat(),
@@ -1084,9 +1086,14 @@ async fn mcp_tools_run_behind_permissions() {
         &mcp_servers(&[("mock", mock_mcp_server())]),
         dir.path(),
     );
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default).with_mcp(mcp);
+    // Accept edits mode: MCP tools still ask.
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::AcceptEdits).with_mcp(mcp);
     let (_, events) = run_turn(agent, "go", |ev, _| {
-        ev.starts_with("ask:").then_some(Decision::Allow)
+        if ev.starts_with("ask:mcp__mock__lookup") {
+            Some(Decision::AllowAlways)
+        } else {
+            ev.starts_with("ask:").then_some(Decision::Allow)
+        }
     })
     .await;
 
@@ -1094,9 +1101,13 @@ async fn mcp_tools_run_behind_permissions() {
         events,
         [
             "turn_started",
-            // Listed as read-only: no prompt.
+            // A read-only hint doesn't skip the prompt.
             r#"call:mcp__mock__lookup:{"key":"k1"}"#,
+            r#"ask:mcp__mock__lookup:{"key":"k1"}"#,
             "ok:found k1",
+            // Always allowed for the session.
+            r#"call:mcp__mock__lookup:{"key":"k2"}"#,
+            "ok:found k2",
             r#"call:mcp__mock__echo:{"text":"hello"}"#,
             r#"ask:mcp__mock__echo:{"text":"hello"}"#,
             "ok:hello",
@@ -1107,7 +1118,7 @@ async fn mcp_tools_run_behind_permissions() {
             "turn_ended",
         ]
     );
-    // All three tools, from both pages of tools/list, next to the built-ins.
+    // All tools, from both pages of tools/list, next to the built-ins.
     let names: Vec<String> = mock.requests()[0].body["tools"]
         .as_array()
         .unwrap()
@@ -1119,6 +1130,7 @@ async fn mcp_tools_run_behind_permissions() {
         "mcp__mock__lookup",
         "mcp__mock__echo",
         "mcp__mock__fail",
+        "mcp__mock__wipe",
     ] {
         assert!(names.iter().any(|x| x == n), "{n} missing from {names:?}");
     }
@@ -1132,7 +1144,8 @@ async fn mcp_plan_mode_and_broken_server() {
             [
                 vec![
                     o_call(0, Some(("c1", "mcp__mock__echo")), r#"{"text": "x"}"#),
-                    o_call(1, Some(("c2", "mcp__mock__lookup")), r#"{"key": "y"}"#),
+                    o_call(1, Some(("c2", "mcp__mock__wipe")), "{}"),
+                    o_call(2, Some(("c3", "mcp__mock__lookup")), r#"{"key": "y"}"#),
                 ],
                 o_finish("tool_calls", 10, 10),
             ]
@@ -1154,7 +1167,15 @@ async fn mcp_plan_mode_and_broken_server() {
         dir.path(),
     );
     let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan).with_mcp(mcp);
-    let (_, events) = run_turn(agent, "look", no_permissions).await;
+    let (_, events) = run_turn(agent, "look", |ev, _| {
+        if ev.starts_with("ask:mcp__mock__echo") {
+            // Not offered in plan mode: taken as a plain allow.
+            Some(Decision::AllowAlways)
+        } else {
+            ev.starts_with("ask:").then_some(Decision::Deny)
+        }
+    })
+    .await;
 
     assert!(
         events[1].starts_with("failed:MCP server 'broken': starting `agentex-no-such-command`"),
@@ -1164,10 +1185,51 @@ async fn mcp_plan_mode_and_broken_server() {
         events[2..],
         [
             r#"call:mcp__mock__echo:{"text":"x"}"#,
-            "error:Refused: plan mode is read-only. Describe the change instead of making it.",
+            r#"ask:mcp__mock__echo:{"text":"x"} [once]"#,
+            "ok:x",
+            "call:mcp__mock__wipe:{}",
+            "error:Refused: plan mode does not allow MCP tools the server marks destructive.",
             r#"call:mcp__mock__lookup:{"key":"y"}"#,
-            "ok:found y",
+            r#"ask:mcp__mock__lookup:{"key":"y"} [once]"#,
+            "error:The user denied this tool call.",
             "text:ok",
+            "turn_ended",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mcp_bypass_mode_never_asks() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_tool(0, "t1", "mcp__mock__wipe", &["{}"]),
+                a_stop("tool_use", 5),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(anthropic(
+            [a_start(10), a_text(0, &["gone"]), a_stop("end_turn", 1)].concat(),
+        )),
+    ])
+    .await;
+
+    let mcp = Mcp::start(
+        &tokio::runtime::Handle::current(),
+        &mcp_servers(&[("mock", mock_mcp_server())]),
+        dir.path(),
+    );
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Bypass).with_mcp(mcp);
+    let (_, events) = run_turn(agent, "wipe", no_permissions).await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:mcp__mock__wipe:{}",
+            "ok:wiped",
+            "text:gone",
             "turn_ended",
         ]
     );

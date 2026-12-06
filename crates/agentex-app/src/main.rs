@@ -92,6 +92,7 @@ struct PendingPermission {
     tool: String,
     summary: String,
     diff: Option<DiffView>,
+    allow_always: bool,
     reply: oneshot::Sender<Decision>,
 }
 
@@ -445,6 +446,7 @@ impl AgentexApp {
                 tool,
                 summary,
                 diff,
+                allow_always,
                 reply,
             } => {
                 let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
@@ -452,6 +454,7 @@ impl AgentexApp {
                     tool,
                     summary,
                     diff,
+                    allow_always,
                     reply,
                 });
                 self.focus_permission = true;
@@ -845,16 +848,18 @@ impl AgentexApp {
                                     this.respond(Decision::Allow, window, cx)
                                 })),
                         )
-                        .child(
-                            Button::new("always")
-                                .outline()
-                                .small()
-                                .label(format!("Always allow {}", p.tool))
-                                .tooltip("A")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.respond(Decision::AllowAlways, window, cx)
-                                })),
-                        )
+                        .when(p.allow_always, |row| {
+                            row.child(
+                                Button::new("always")
+                                    .outline()
+                                    .small()
+                                    .label(format!("Always allow {}", p.tool))
+                                    .tooltip("A")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.respond(Decision::AllowAlways, window, cx)
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("deny")
                                 .ghost()
@@ -931,7 +936,9 @@ impl Render for AgentexApp {
                 }),
             )
             .on_action(cx.listener(|this, _: &AllowAlways, window, cx| {
-                this.respond(Decision::AllowAlways, window, cx)
+                if this.pending.as_ref().is_some_and(|p| p.allow_always) {
+                    this.respond(Decision::AllowAlways, window, cx)
+                }
             }))
             .on_action(
                 cx.listener(|this, _: &Deny, window, cx| this.respond(Decision::Deny, window, cx)),

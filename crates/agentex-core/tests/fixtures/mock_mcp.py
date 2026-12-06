@@ -1,7 +1,8 @@
 """A tiny MCP server over stdio for the end-to-end tests.
 
-Tools: lookup (returns "found <key>"), echo (returns its text), fail (an
-error result). Lists them over two pages to exercise pagination.
+Tools: lookup (read-only hint; returns "found <key>"), echo (returns its
+text), fail (an error result), wipe (destructive hint). Lists them over two
+pages to exercise pagination.
 """
 
 import json
@@ -9,11 +10,15 @@ import sys
 
 TOOLS = [
     {"name": "lookup", "description": "Look up a key.",
-     "inputSchema": {"type": "object", "properties": {"key": {"type": "string"}}}},
+     "inputSchema": {"type": "object", "properties": {"key": {"type": "string"}}},
+     "annotations": {"readOnlyHint": True}},
     {"name": "echo", "description": "Echo text back.",
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}},
     {"name": "fail", "description": "Always fails.",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "wipe", "description": "Deletes everything.",
+     "inputSchema": {"type": "object", "properties": {}},
+     "annotations": {"destructiveHint": True}},
 ]
 
 
@@ -47,6 +52,8 @@ for line in sys.stdin:
             result = {"content": [{"type": "text", "text": "found " + args.get("key", "")}]}
         elif name == "echo":
             result = {"content": [{"type": "text", "text": args.get("text", "")}]}
+        elif name == "wipe":
+            result = {"content": [{"type": "text", "text": "wiped"}]}
         else:
             result = {"content": [{"type": "text", "text": "it broke"}], "isError": True}
         send({"jsonrpc": "2.0", "id": mid, "result": result})

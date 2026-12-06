@@ -144,16 +144,23 @@ added in the same file:
 [mcp_servers.fs]
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/project"]
-env = { SOME_VAR = "value" }                         # optional
-read_only_tools = ["read_text_file", "list_directory"]  # optional
+env = { SOME_VAR = "value" }   # optional
 ```
 
 Servers start in the background in the project folder when the CLI or app
 opens it (and again when the app opens another folder); the first turn waits
 for them, up to 60 s. The model sees each tool as `mcp__<server>__<tool>`.
-MCP tools go through the same permission check as `bash`: they ask in Ask and
-Accept edits modes and are refused in Plan mode, except those listed in
-`read_only_tools`, which run without asking. A server that fails to start is
+
+Permissions work as in ZCode: an MCP server runs outside agentex, so every MCP
+call asks, whatever the server's annotations say:
+
+| Mode | MCP tools |
+|---|---|
+| Ask, Accept edits | ask ("always allow" lasts for the session) |
+| Plan | ask, without "always allow"; tools the server marks `destructiveHint` are refused |
+| Bypass | run without asking |
+
+A server that fails to start is
 reported in the transcript and the session goes on without it. In the CLI,
 `/mcp` lists the servers and their tools. Config changes apply on restart.
 

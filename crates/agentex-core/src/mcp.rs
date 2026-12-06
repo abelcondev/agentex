@@ -3,9 +3,12 @@
 //!
 //! Servers start in the background when [`Mcp::start`] is called; the first
 //! turn waits for them. A server that fails to start (or exits later) is
-//! reported and its tools fail; the others keep working. Calls to MCP tools
-//! go through the same permission check as `bash`, unless the server's
-//! `read_only_tools` lists them.
+//! reported and its tools fail; the others keep working.
+//!
+//! Permissions follow ZCode: every MCP call needs approval (whatever the
+//! server's annotations say) except in bypass mode; in plan mode a tool the
+//! server marks `destructiveHint` is refused and the others ask, without
+//! "always allow".
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -23,7 +26,6 @@ use tokio::sync::{OnceCell, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::provider::ToolSpec;
-use crate::tools::ToolKind;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 /// Time a server has to start and list its tools (`npx` may download first).
@@ -43,10 +45,6 @@ pub struct ServerConfig {
     /// Extra environment variables for the server.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
-    /// Tools (by their name on the server) that only read, so they run
-    /// without asking and in plan mode.
-    #[serde(default)]
-    pub read_only_tools: Vec<String>,
 }
 
 /// A tool offered by a server.
@@ -58,7 +56,8 @@ struct Tool {
     remote: String,
     description: String,
     schema: Value,
-    read_only: bool,
+    /// The server's `destructiveHint`.
+    destructive: bool,
 }
 
 struct Ready {
@@ -149,15 +148,10 @@ impl Mcp {
         self.ready.get()?.tools.iter().find(|t| t.name == name)
     }
 
-    /// The permission class of an MCP tool; `None` if `name` isn't one.
-    pub fn kind(&self, name: &str) -> Option<ToolKind> {
-        self.tool(name).map(|t| {
-            if t.read_only {
-                ToolKind::ReadOnly
-            } else {
-                ToolKind::Exec
-            }
-        })
+    /// Whether the server marks the tool destructive; `None` if `name` isn't
+    /// an MCP tool.
+    pub fn destructive(&self, name: &str) -> Option<bool> {
+        self.tool(name).map(|t| t.destructive)
     }
 
     /// Calls an MCP tool. `None` if `name` isn't one.
@@ -220,13 +214,13 @@ async fn connect_all(configs: &BTreeMap<String, ServerConfig>, cwd: &Path) -> Re
                 STARTUP_TIMEOUT.as_secs()
             )),
         };
-        (name.clone(), cfg, result)
+        (name.clone(), result)
     }))
     .await;
 
     let mut servers = Vec::new();
     let mut tools: Vec<Tool> = Vec::new();
-    for (name, cfg, result) in started {
+    for (name, result) in started {
         match result {
             Ok((client, list)) => {
                 let index = servers.len();
@@ -249,7 +243,7 @@ async fn connect_all(configs: &BTreeMap<String, ServerConfig>, cwd: &Path) -> Re
                         remote: remote.to_string(),
                         description: t["description"].as_str().unwrap_or("").to_string(),
                         schema,
-                        read_only: cfg.read_only_tools.iter().any(|r| r == remote),
+                        destructive: t["annotations"]["destructiveHint"].as_bool() == Some(true),
                     });
                 }
                 servers.push((name, Ok(client)));

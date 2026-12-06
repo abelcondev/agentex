@@ -338,15 +338,17 @@ async fn run_turn(
             AgentEvent::PermissionRequest {
                 tool,
                 summary,
+                allow_always,
                 reply,
                 ..
             } => {
-                print!("{CYAN}? allow {tool}: {summary}{RESET}  [y]es / [a]lways / [n]o: ");
+                let always = if allow_always { "[a]lways / " } else { "" };
+                print!("{CYAN}? allow {tool}: {summary}{RESET}  [y]es / {always}[n]o: ");
                 std::io::stdout().flush()?;
                 let answer = stdin.next_line().await?.unwrap_or_default();
                 let _ = reply.send(match answer.trim() {
                     "y" | "yes" | "" => Decision::Allow,
-                    "a" | "always" => Decision::AllowAlways,
+                    "a" | "always" if allow_always => Decision::AllowAlways,
                     _ => Decision::Deny,
                 });
             }

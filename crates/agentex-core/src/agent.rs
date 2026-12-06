@@ -83,6 +83,8 @@ pub enum AgentEvent {
         summary: String,
         /// For write/edit: the unified diff the call would apply.
         diff: Option<String>,
+        /// Whether "always allow" is offered (not for MCP tools in plan mode).
+        allow_always: bool,
         reply: oneshot::Sender<Decision>,
     },
     Todos(Vec<Todo>),
@@ -489,11 +491,21 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        let kind = self
-            .mcp
-            .as_ref()
-            .and_then(|m| m.kind(name))
-            .unwrap_or_else(|| tools::kind(name));
+        if let Some(destructive) = self.mcp.as_ref().and_then(|m| m.destructive(name)) {
+            // As in ZCode: always ask, except in bypass mode. Plan mode refuses
+            // destructive tools and asks for the rest, even if always allowed.
+            return match self.mode {
+                Mode::Bypass => None,
+                Mode::Plan if destructive => Some(
+                    "Refused: plan mode does not allow MCP tools the server marks destructive."
+                        .into(),
+                ),
+                Mode::Plan => self.ask(name, summary, diff, false, tx, cancel).await,
+                _ if self.always_allow.contains(name) => None,
+                _ => self.ask(name, summary, diff, true, tx, cancel).await,
+            };
+        }
+        let kind = tools::kind(name);
         let ask = match (self.mode, kind) {
             (_, ToolKind::ReadOnly) | (Mode::Bypass, _) => false,
             (Mode::Plan, _) => {
@@ -508,11 +520,25 @@ impl Agent {
         if !ask {
             return None;
         }
+        self.ask(name, summary, diff, true, tx, cancel).await
+    }
+
+    /// Asks the user about a call; `Some(reason)` when denied.
+    async fn ask(
+        &mut self,
+        name: &str,
+        summary: &str,
+        diff: Option<String>,
+        allow_always: bool,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
         let (reply, rx) = oneshot::channel();
         let _ = tx.send(AgentEvent::PermissionRequest {
             tool: name.into(),
             summary: summary.into(),
             diff,
+            allow_always,
             reply,
         });
         let decision = tokio::select! {
@@ -521,6 +547,7 @@ impl Agent {
         };
         match decision {
             Decision::Allow => None,
+            Decision::AllowAlways if !allow_always => None,
             Decision::AllowAlways => {
                 self.always_allow.insert(name.into());
                 None
