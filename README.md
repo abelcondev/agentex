@@ -109,6 +109,24 @@ other entries are kept), makes it the default and switches the session to it.
 A key typed there goes to the macOS Keychain (service `agentex`, account = the
 provider name), never to the config file.
 
+### /model and /mode
+
+Like ZCode, both the CLI and the app switch model and permission mode
+mid-session:
+
+- `/model` (or `/model list`) shows the current model and every configured
+  provider with its model, marking those with no API key.
+- `/model PROVIDER` switches to that provider's configured model,
+  `/model PROVIDER/MODEL` to that provider with another model, and a bare
+  `/model MODEL` keeps the provider. The choice is also saved as the default
+  for new sessions (`default`, and the provider's `model` when it changed).
+- `/mode` shows the mode; `/mode ask|edits|plan|bypass` switches it.
+  ZCode's names work too: `build` and `guarded` are ask, `edit` is edits,
+  `yolo` is bypass (`--mode` takes the same names).
+
+In the app they also work while a turn runs and take effect once it ends
+(like the mode button); in the CLI they wait for the turn to end.
+
 ### Images
 
 Like ZCode, prompts can carry images for models with vision. In the app,
