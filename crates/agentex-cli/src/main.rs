@@ -2,11 +2,15 @@
 //!
 //! agentex [--provider NAME] [--model ID] [--mode ask|edits|plan|bypass]
 //!         [--continue | --resume [ID]] [-p PROMPT]
+//!
+//! `@path/to.png` in a prompt attaches that image.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
+use agentex_core::agent::Prompt;
 use agentex_core::checkpoint::Scope;
+use agentex_core::image::{self, ImageSource};
 use agentex_core::mcp::Mcp;
 use agentex_core::message::{Block, Role};
 use agentex_core::permissions::Permissions;
@@ -56,7 +60,8 @@ async fn main() -> Result<()> {
                     "agentex [--provider NAME] [--model ID] [--mode ask|edits|plan|bypass]\n        \
                      [-c|--continue] [-r|--resume [ID]] [-p PROMPT]\n\n\
                      --continue      resume the latest session in this folder\n\
-                     --resume [ID]   resume a session (without ID: pick one for this folder)"
+                     --resume [ID]   resume a session (without ID: pick one for this folder)\n\n\
+                     @path/to.png in a prompt attaches that image (PNG, JPEG, GIF, WebP)"
                 );
                 return Ok(());
             }
@@ -128,6 +133,8 @@ async fn main() -> Result<()> {
         agent.mode.label(),
         agent.session_id
     );
+    let cwd = agent.cwd.clone();
+    let one_shot_mode = one_shot.is_some();
     let (session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
 
     loop {
@@ -170,13 +177,45 @@ async fn main() -> Result<()> {
                 }
             }
         };
-        session.send(Command::Prompt(prompt));
+        let Some(images) = attach_images(&prompt, &cwd) else {
+            if one_shot_mode {
+                break;
+            }
+            continue;
+        };
+        session.send(Command::Prompt(Prompt {
+            text: prompt,
+            images,
+        }));
         run_turn(&session, &mut events, &mut stdin).await?;
-        if std::env::args().any(|a| a == "-p") {
+        if one_shot_mode {
             break;
         }
     }
     Ok(())
+}
+
+/// Loads the images a prompt mentions as `@path`; `None`, after saying why,
+/// when one can't be read.
+fn attach_images(prompt: &str, cwd: &std::path::Path) -> Option<Vec<ImageSource>> {
+    let mut images = Vec::new();
+    for path in image::mentions(prompt, cwd) {
+        match image::load(&path) {
+            Ok(img) => {
+                println!(
+                    "{DIM}[image {} · {}]{RESET}",
+                    path.strip_prefix(cwd).unwrap_or(&path).display(),
+                    img.size_label()
+                );
+                images.push(img);
+            }
+            Err(e) => {
+                println!("{RED}error: {e:#}{RESET}");
+                return None;
+            }
+        }
+    }
+    Some(images)
 }
 
 /// `/rewind [ID|latest] [both|conversation|code]`: goes back to before a

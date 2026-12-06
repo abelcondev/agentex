@@ -17,6 +17,7 @@ use crate::ask::{Answers, Question};
 use crate::checkpoint::{self, Action, Checkpoint, Scope};
 use crate::config::ProviderConfig;
 use crate::hooks::{self, Event as HookEvent, Hooks, Permission, RequestDecision};
+use crate::image::ImageSource;
 use crate::mcp::Mcp;
 use crate::message::{Block, Message, Role, StopReason, Usage};
 use crate::permissions::{self, Behavior, Permissions, Rule};
@@ -63,6 +64,28 @@ pub enum Decision {
     /// Save the request's `project_rules` to the project's config file.
     AllowProject,
     Deny,
+}
+
+/// What the user sends: text, and images for a vision model.
+#[derive(Clone, Debug, Default)]
+pub struct Prompt {
+    pub text: String,
+    pub images: Vec<ImageSource>,
+}
+
+impl From<String> for Prompt {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            images: Vec::new(),
+        }
+    }
+}
+
+impl From<&str> for Prompt {
+    fn from(text: &str) -> Self {
+        text.to_string().into()
+    }
 }
 
 pub enum AgentEvent {
@@ -390,11 +413,25 @@ impl Agent {
 
     pub async fn run_turn(
         &mut self,
-        prompt: String,
+        prompt: impl Into<Prompt>,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) {
+        let Prompt {
+            text: prompt,
+            images,
+        } = prompt.into();
         let _ = tx.send(AgentEvent::TurnStarted);
+        if !images.is_empty() && !self.provider.supports_images() {
+            let _ = tx.send(AgentEvent::Error(format!(
+                "{} ({}/{}). Remove the image, or switch to a model with vision; set `images = true` in the provider's config if this one has it.",
+                crate::image::UNSUPPORTED,
+                self.provider.name,
+                self.provider.model
+            )));
+            let _ = tx.send(AgentEvent::TurnEnded);
+            return;
+        }
         if let Some(source) = self.session_start.take() {
             for w in crate::skills::discover(&self.cwd).warnings {
                 let _ = tx.send(AgentEvent::Notice(format!("Skill not loaded: {w}")));
@@ -430,9 +467,15 @@ impl Agent {
             let _ = tx.send(AgentEvent::TurnEnded);
             return;
         }
-        let mut content = vec![Block::Text {
-            text: prompt.clone(),
-        }];
+        // The APIs refuse an empty text block; an image alone is a prompt.
+        let mut content = if prompt.is_empty() && !images.is_empty() {
+            Vec::new()
+        } else {
+            vec![Block::Text {
+                text: prompt.clone(),
+            }]
+        };
+        content.extend(images.into_iter().map(|source| Block::Image { source }));
         // `/<name> [args]` loads a skill into the turn.
         match crate::skills::command(&prompt, &self.cwd) {
             Some((name, Ok(text))) => {
@@ -646,10 +689,7 @@ impl Agent {
             } else {
                 self.check_permission(name, &mut input.clone(), &summary, None, None, tx, cancel)
                     .await
-                    .map(|reason| tools::ToolOutput {
-                        content: reason,
-                        is_error: true,
-                    })
+                    .map(tools::ToolOutput::error)
             };
             match (refused, task) {
                 (Some(o), _) => outcomes.push(Some((o.content, o.is_error))),
@@ -680,7 +720,7 @@ impl Agent {
                     (content, is_error)
                 }
             };
-            results.push(tool_result(id, content, is_error, tx));
+            results.push(tool_result(id, content, is_error, Vec::new(), tx));
         }
         results
     }
@@ -770,17 +810,22 @@ impl Agent {
             diff: diff.clone(),
         });
         let mut contexts = hooks::tool_context_lines(HookEvent::PreToolUse, &name, &pre.contexts);
-        let (content, is_error) = if cancel.is_cancelled() {
-            ("Cancelled by user.".to_string(), true)
+        let (content, is_error, images) = if cancel.is_cancelled() {
+            ("Cancelled by user.".to_string(), true, Vec::new())
         } else if truncated {
             (
                 "Not run: the response was cut off by max_tokens. Retry with a smaller call."
                     .into(),
                 true,
+                Vec::new(),
             )
         } else if pre.denies() {
             let fallback = format!("Hook PreToolUse:{name} denied this tool");
-            (format!("Refused: {}", pre.block_reason(&fallback)), true)
+            (
+                format!("Refused: {}", pre.block_reason(&fallback)),
+                true,
+                Vec::new(),
+            )
         } else if let Some(reason) = self
             .check_permission(
                 &name,
@@ -793,9 +838,13 @@ impl Agent {
             )
             .await
         {
-            (reason, true)
+            (reason, true, Vec::new())
         } else {
-            let (content, is_error) = self.execute(&id, &name, &input, tx, cancel).await;
+            let tools::ToolOutput {
+                content,
+                is_error,
+                images,
+            } = self.execute(&id, &name, &input, tx, cancel).await;
             if !cancel.is_cancelled() {
                 let mut payload = hooks::tool_payload(&name, &id, &input);
                 let event = if is_error {
@@ -811,14 +860,14 @@ impl Agent {
                     .await;
                 contexts.extend(hooks::tool_context_lines(event, &name, &post.contexts));
             }
-            (content, is_error)
+            (content, is_error, images)
         };
         let content = if contexts.is_empty() {
             content
         } else {
             format!("{}\n\n{}", content.trim_end(), contexts.join("\n\n"))
         };
-        tool_result(id, content, is_error, tx)
+        tool_result(id, content, is_error, images, tx)
     }
 
     /// Runs an allowed tool call.
@@ -829,7 +878,7 @@ impl Agent {
         input: &Value,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
-    ) -> (String, bool) {
+    ) -> tools::ToolOutput {
         let mut on_output = |text: &str| {
             let _ = tx.send(AgentEvent::ToolOutput {
                 id: id.to_string(),
@@ -900,7 +949,18 @@ impl Agent {
         if name == "todo_write" && !o.is_error {
             let _ = tx.send(AgentEvent::Todos(self.state.todos.clone()));
         }
-        (o.content, o.is_error)
+        self.vision_check(o)
+    }
+
+    /// A tool's images, or an error saying the model can't take them.
+    fn vision_check(&self, o: tools::ToolOutput) -> tools::ToolOutput {
+        if o.images.is_empty() || self.provider.supports_images() {
+            return o;
+        }
+        tools::finish(Err(anyhow::anyhow!(
+            "{}; the image was not read",
+            crate::image::UNSUPPORTED
+        )))
     }
 
     /// Runs the hooks of `event` matching `value`, reporting the ones that
@@ -1087,19 +1147,20 @@ impl Agent {
             o = futures::future::join_all(tasks) => Some(o),
         };
         let mut results = Vec::with_capacity(group.len());
-        for (i, (id, _, _)) in group.into_iter().enumerate() {
-            let (content, is_error) = match outputs.as_ref().map(|o| &o[i]) {
-                None => ("Cancelled by user.".to_string(), true),
-                Some(Err(e)) => (format!("Error: tool panicked: {e}"), true),
+        let mut outputs = outputs.map(|o| o.into_iter());
+        for (id, _, _) in group {
+            let o = match outputs.as_mut().and_then(|o| o.next()) {
+                None => tools::ToolOutput::error("Cancelled by user.".into()),
+                Some(Err(e)) => tools::finish(Err(anyhow::anyhow!("tool panicked: {e}"))),
                 Some(Ok((out, read_path, usage))) => {
                     if let Some(p) = read_path {
-                        self.state.mark_read(p.clone());
+                        self.state.mark_read(p);
                     }
-                    self.add_usage(*usage, tx);
-                    (out.content.clone(), out.is_error)
+                    self.add_usage(usage, tx);
+                    self.vision_check(out)
                 }
             };
-            results.push(tool_result(id, content, is_error, tx));
+            results.push(tool_result(id, o.content, o.is_error, o.images, tx));
         }
         results
     }
@@ -1495,6 +1556,7 @@ fn tool_result(
     id: String,
     content: String,
     is_error: bool,
+    images: Vec<ImageSource>,
     tx: &mpsc::UnboundedSender<AgentEvent>,
 ) -> Block {
     let _ = tx.send(AgentEvent::ToolResult {
@@ -1506,6 +1568,7 @@ fn tool_result(
         tool_use_id: id,
         content,
         is_error,
+        images,
     }
 }
 
@@ -1539,7 +1602,7 @@ fn last_todos(history: &[Message]) -> Vec<Todo> {
 }
 
 pub enum Command {
-    Prompt(String),
+    Prompt(Prompt),
     SetMode(Mode),
     SetProvider(ProviderConfig),
     /// Summarize older history now.

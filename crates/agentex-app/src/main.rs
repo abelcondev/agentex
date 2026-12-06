@@ -8,11 +8,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agentex_core::{
-    Agent, AgentEvent, Command, Config, Decision, Mode, ProviderConfig, Session, SessionHandle,
+    Agent, AgentEvent, Command, Config, Decision, Mode, Prompt, ProviderConfig, Session,
+    SessionHandle,
     ask::{Answers, Question},
     checkpoint::{self, Scope},
     compact, diff, hooks,
     hooks::Hooks,
+    image::{self as images, ImageSource},
     mcp::Mcp,
     message::{Block, Message, Role, Usage},
     permissions::Permissions,
@@ -22,6 +24,7 @@ use agentex_core::{
 use gpui_kit::assets::Assets;
 use gpui_kit::component::{
     ActiveTheme, Sizable,
+    attachment::{Attachment, AttachmentGroup, AttachmentMedia},
     button::{Button, ButtonVariants},
     diff::{Diff, DiffFile, DiffState},
     h_flex,
@@ -106,6 +109,7 @@ fn bind_keys(cx: &mut App) {
 enum Item {
     User {
         text: SharedString,
+        images: Vec<Arc<Image>>,
         /// The checkpoint this prompt started, if it can be rewound to.
         checkpoint: Option<u32>,
     },
@@ -124,6 +128,20 @@ enum Item {
     },
     Error(String),
     Notice(String),
+}
+
+/// An image waiting in the composer to go with the next prompt.
+struct Attached {
+    source: ImageSource,
+    preview: Arc<Image>,
+    /// File name, or "Pasted image".
+    name: SharedString,
+}
+
+/// How an image shows in the app.
+fn preview(source: &ImageSource) -> Option<Arc<Image>> {
+    let format = ImageFormat::from_mime_type(source.media_type())?;
+    Some(Arc::new(Image::from_bytes(format, source.bytes().ok()?)))
 }
 
 struct PendingPermission {
@@ -261,6 +279,8 @@ struct AgentexApp {
     rewind_menu: Option<u32>,
     /// A rewound prompt to put back in the composer at the next render.
     restore_input: Option<String>,
+    /// Images pasted or dropped into the composer.
+    attachments: Vec<Attached>,
     questions: Option<PendingQuestions>,
     /// Holds focus while a permission or question card waits, so its keys
     /// answer it.
@@ -333,6 +353,7 @@ impl AgentexApp {
             pending: None,
             rewind_menu: None,
             restore_input: None,
+            attachments: Vec::new(),
             questions: None,
             permission_focus: cx.focus_handle(),
             focus_permission: false,
@@ -450,25 +471,135 @@ impl AgentexApp {
             return;
         }
         let text = self.input.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        if text.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        // Said here, so the prompt and its images stay in the composer.
+        if !self.attachments.is_empty() && !self.provider.supports_images() {
+            self.items.push(Item::Error(format!(
+                "{} ({}/{}). Remove the images, or pick a model with vision; set `images = true` in the provider's config if this one has it.",
+                images::UNSUPPORTED,
+                self.provider.name,
+                self.provider.model
+            )));
+            self.scroll.scroll_to_bottom();
+            cx.notify();
             return;
         }
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
-        if text == "/compact" {
+        if text == "/compact" && self.attachments.is_empty() {
             self.running = true;
             self.session.send(Command::Compact);
             cx.notify();
             return;
         }
+        let attached = std::mem::take(&mut self.attachments);
         self.items.push(Item::User {
             text: text.clone().into(),
+            images: attached.iter().map(|a| a.preview.clone()).collect(),
             checkpoint: None,
         });
         self.rewind_menu = None;
         self.running = true;
-        self.session.send(Command::Prompt(text));
+        self.session.send(Command::Prompt(Prompt {
+            text,
+            images: attached.into_iter().map(|a| a.source).collect(),
+        }));
         self.scroll.scroll_to_bottom();
         cx.notify();
+    }
+
+    /// Adds an image to the composer, or says why it can't be.
+    fn attach(&mut self, image: anyhow::Result<ImageSource>, name: String, cx: &mut Context<Self>) {
+        match image.and_then(|source| {
+            let preview = preview(&source).ok_or_else(|| anyhow::anyhow!("cannot show it"))?;
+            Ok(Attached {
+                source,
+                preview,
+                name: name.clone().into(),
+            })
+        }) {
+            Ok(a) => self.attachments.push(a),
+            Err(e) => self
+                .items
+                .push(Item::Error(format!("Could not attach {name}: {e:#}"))),
+        }
+        cx.notify();
+    }
+
+    /// Takes a paste holding images or image files; `false` leaves the rest
+    /// (text, other files) to the composer.
+    fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let mut took = false;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    let source = images::from_bytes(image.bytes.clone());
+                    self.attach(source, "Pasted image".into(), cx);
+                    took = true;
+                }
+                ClipboardEntry::ExternalPaths(paths) => {
+                    for path in paths.paths() {
+                        if images::is_image_path(path) {
+                            self.attach_file(path, cx);
+                            took = true;
+                        }
+                    }
+                }
+                ClipboardEntry::String(_) => {}
+            }
+        }
+        took
+    }
+
+    fn attach_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into(),
+        );
+        self.attach(images::load(path), name, cx);
+    }
+
+    /// Files dropped on the composer: images are attached, other paths are
+    /// typed in.
+    fn drop_paths(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        let mut typed = Vec::new();
+        for path in paths.paths() {
+            if images::is_image_path(path) {
+                self.attach_file(path, cx);
+            } else {
+                typed.push(path.display().to_string());
+            }
+        }
+        if !typed.is_empty() {
+            self.input.update(cx, |s, cx| {
+                s.insert(format!("{} ", typed.join(" ")), window, cx)
+            });
+        }
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    fn render_attachments(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.attachments.is_empty() {
+            return None;
+        }
+        Some(
+            AttachmentGroup::new("attachments").children(self.attachments.iter().enumerate().map(
+                |(i, a)| {
+                    Attachment::new()
+                        .id(("attachment", i))
+                        .small()
+                        .tooltip(a.name.clone())
+                        .media(AttachmentMedia::new().src(a.preview.clone()))
+                        .on_remove(cx.listener(move |this, _, _, cx| {
+                            if i < this.attachments.len() {
+                                this.attachments.remove(i);
+                            }
+                            cx.notify();
+                        }))
+                },
+            )),
+        )
     }
 
     /// Whether the transcript is scrolled to (or near) its end.
@@ -838,7 +969,11 @@ impl AgentexApp {
     fn render_item(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         match item {
-            Item::User { text, checkpoint } => {
+            Item::User {
+                text,
+                images,
+                checkpoint,
+            } => {
                 let group = SharedString::from(format!("user-{ix}"));
                 let id = checkpoint.filter(|_| !self.running);
                 let menu = id.filter(|id| self.rewind_menu == Some(*id));
@@ -847,15 +982,28 @@ impl AgentexApp {
                     .items_end()
                     .gap_1()
                     .group(group.clone())
-                    .child(
-                        div()
-                            .max_w(relative(0.8))
-                            .px_3()
-                            .py_2()
-                            .rounded_lg()
-                            .bg(theme.secondary)
-                            .child(text.clone()),
-                    )
+                    .when(!images.is_empty(), |col| {
+                        col.child(h_flex().gap_2().flex_wrap().justify_end().children(
+                            images.iter().map(|image| {
+                                img(image.clone())
+                                    .max_w(px(240.))
+                                    .max_h(px(180.))
+                                    .rounded_lg()
+                                    .object_fit(ObjectFit::Contain)
+                            }),
+                        ))
+                    })
+                    .when(!text.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .max_w(relative(0.8))
+                                .px_3()
+                                .py_2()
+                                .rounded_lg()
+                                .bg(theme.secondary)
+                                .child(text.clone()),
+                        )
+                    })
                     .when_some(id.filter(|_| menu.is_none()), |col, id| {
                         col.child(
                             div()
@@ -1423,11 +1571,24 @@ impl Render for AgentexApp {
                     .children(self.render_todos(cx))
                     .children(self.render_permission(cx))
                     .children(self.render_questions(cx))
-                    .child(
-                        div()
+                    .child({
+                        let this = cx.entity().downgrade();
+                        v_flex()
                             .key_context(COMPOSER_CONTEXT)
-                            .child(Textarea::new(&self.input)),
-                    )
+                            .gap_2()
+                            .rounded_lg()
+                            .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                                style.bg(cx.theme().drop_target)
+                            })
+                            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                                this.drop_paths(paths, window, cx)
+                            }))
+                            .children(self.render_attachments(cx))
+                            .child(Textarea::new(&self.input).on_paste(move |item, _, cx| {
+                                this.update(cx, |this, cx| this.paste(item, cx))
+                                    .unwrap_or(false)
+                            }))
+                    })
                     .child(
                         h_flex()
                             .gap_2()
@@ -1467,6 +1628,9 @@ fn items_from_history(
 ) -> Vec<Item> {
     let mut items = Vec::new();
     for (i, m) in history.iter().enumerate() {
+        let checkpoint = marks.iter().find(|(m, _)| *m == i).map(|(_, id)| *id);
+        // Where this message's prompt went, for the images that follow it.
+        let mut user_item: Option<usize> = None;
         for b in &m.content {
             match (m.role, b) {
                 (Role::User, Block::Text { text }) if text.starts_with(compact::SUMMARY_MARKER) => {
@@ -1474,10 +1638,29 @@ fn items_from_history(
                 }
                 (Role::User, Block::Text { text })
                     if hooks::is_context(text) || checkpoint::is_notice(text) => {}
-                (Role::User, Block::Text { text }) => items.push(Item::User {
-                    text: text.clone().into(),
-                    checkpoint: marks.iter().find(|(m, _)| *m == i).map(|(_, id)| *id),
-                }),
+                (Role::User, Block::Text { text }) => {
+                    user_item = Some(items.len());
+                    items.push(Item::User {
+                        text: text.clone().into(),
+                        images: Vec::new(),
+                        checkpoint,
+                    })
+                }
+                (Role::User, Block::Image { source }) => {
+                    let ix = *user_item.get_or_insert_with(|| {
+                        items.push(Item::User {
+                            text: SharedString::default(),
+                            images: Vec::new(),
+                            checkpoint,
+                        });
+                        items.len() - 1
+                    });
+                    if let (Some(Item::User { images, .. }), Some(p)) =
+                        (items.get_mut(ix), preview(source))
+                    {
+                        images.push(p);
+                    }
+                }
                 (Role::Assistant, Block::Text { text }) => {
                     let state = cx.new(|cx| TextViewState::markdown(text, cx));
                     items.push(Item::Assistant(state));
@@ -1503,6 +1686,7 @@ fn items_from_history(
                         tool_use_id,
                         content,
                         is_error,
+                        ..
                     },
                 ) => {
                     for item in items.iter_mut().rev() {

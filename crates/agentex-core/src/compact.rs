@@ -36,6 +36,10 @@ pub fn needed(cfg: &ProviderConfig, context_tokens: u64) -> bool {
     context_tokens > 0 && context_tokens + u64::from(cfg.max_tokens) > cfg.context_window / 10 * 9
 }
 
+/// What an image counts as, in chars: about 1600 tokens, the most a
+/// scaled-down image costs.
+const IMAGE_CHARS: usize = 6400;
+
 /// Rough token estimate for a message (about 4 chars per token).
 fn estimate(m: &Message) -> u64 {
     let chars: usize = m
@@ -43,10 +47,13 @@ fn estimate(m: &Message) -> u64 {
         .iter()
         .map(|b| match b {
             Block::Text { text } => text.len(),
+            Block::Image { .. } => IMAGE_CHARS,
             Block::Thinking { thinking, .. } => thinking.len(),
             Block::RedactedThinking { data } => data.len(),
             Block::ToolUse { input, .. } => input.to_string().len(),
-            Block::ToolResult { content, .. } => content.len(),
+            Block::ToolResult {
+                content, images, ..
+            } => content.len() + images.len() * IMAGE_CHARS,
         })
         .sum();
     chars as u64 / 4 + 1
@@ -80,6 +87,7 @@ fn transcript(messages: &[Message], max_chars: usize) -> String {
         for b in &m.content {
             match (m.role, b) {
                 (Role::User, Block::Text { text }) => out.push_str(&format!("\n## User\n{text}\n")),
+                (_, Block::Image { .. }) => out.push_str("\n[image]\n"),
                 (Role::Assistant, Block::Text { text }) => {
                     out.push_str(&format!("\n## Assistant\n{text}\n"))
                 }
@@ -249,6 +257,7 @@ mod tests {
                 tool_use_id: id.into(),
                 content: "x".repeat(size),
                 is_error: false,
+                images: Vec::new(),
             }],
         }
     }

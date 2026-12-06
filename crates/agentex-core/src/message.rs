@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::image::ImageSource;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -16,6 +18,9 @@ pub enum Role {
 pub enum Block {
     Text {
         text: String,
+    },
+    Image {
+        source: ImageSource,
     },
     Thinking {
         thinking: String,
@@ -35,6 +40,10 @@ pub enum Block {
         content: String,
         #[serde(default)]
         is_error: bool,
+        /// Images the tool returned (read of an image file). Sent as part of
+        /// the result to Anthropic, as a following user message to OpenAI.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageSource>,
     },
 }
 

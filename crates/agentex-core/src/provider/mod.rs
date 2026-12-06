@@ -64,6 +64,18 @@ pub async fn complete(
     on_event: &mut (dyn FnMut(StreamEvent) + Send),
     cancel: &CancellationToken,
 ) -> Result<TurnOutput> {
+    // History may hold images from before a switch to a text-only model.
+    let stripped;
+    let req = if !cfg.supports_images() && has_images(req.messages) {
+        stripped = without_images(req.messages);
+        &Request {
+            system: req.system,
+            messages: &stripped,
+            tools: req.tools,
+        }
+    } else {
+        req
+    };
     let mut attempt = 0;
     loop {
         let result = match cfg.api {
@@ -98,6 +110,48 @@ pub async fn complete(
             _ = tokio::time::sleep(delay) => {}
         }
     }
+}
+
+fn has_images(messages: &[Message]) -> bool {
+    messages.iter().flat_map(|m| &m.content).any(|b| match b {
+        Block::Image { .. } => true,
+        Block::ToolResult { images, .. } => !images.is_empty(),
+        _ => false,
+    })
+}
+
+/// What stands for an image a text-only model can't take, in ZCode's words.
+const OMITTED: &str = "[Media omitted from provider request because the selected model does not support image input.]";
+
+/// `messages` with every image replaced by a note saying it was left out.
+fn without_images(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|m| Message {
+            role: m.role,
+            content: m
+                .content
+                .iter()
+                .map(|b| match b {
+                    Block::Image { .. } => Block::Text {
+                        text: OMITTED.into(),
+                    },
+                    Block::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                        images,
+                    } if !images.is_empty() => Block::ToolResult {
+                        tool_use_id: tool_use_id.clone(),
+                        content: format!("{content}\n{OMITTED}"),
+                        is_error: *is_error,
+                        images: Vec::new(),
+                    },
+                    b => b.clone(),
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 /// Sends the request and checks the status. Errors worth retrying come back

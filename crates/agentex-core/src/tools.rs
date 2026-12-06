@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::image::ImageSource;
 use crate::provider::{ToolSpec, truncate};
 use crate::shell::Shells;
 
@@ -66,6 +67,19 @@ pub struct ToolState {
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+    /// Images to show the model with the result (read of an image file).
+    pub images: Vec<ImageSource>,
+}
+
+impl ToolOutput {
+    /// A failed call reported with exactly `content`.
+    pub fn error(content: String) -> Self {
+        Self {
+            content,
+            is_error: true,
+            images: Vec::new(),
+        }
+    }
 }
 
 impl ToolState {
@@ -149,7 +163,7 @@ When to use: when you have independent work to run in parallel (call agent sever
         },
         ToolSpec {
             name: "read".into(),
-            description: "Read a text file. Returns lines prefixed with line numbers (cat -n style). Reads up to 2000 lines by default; use offset/limit for large files.".into(),
+            description: "Read a text file. Returns lines prefixed with line numbers (cat -n style). Reads up to 2000 lines by default; use offset/limit for large files. Image files (PNG, JPEG, GIF, WebP) come back as images, when the model takes images.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -322,7 +336,7 @@ pub async fn execute(
             "bash" => bash(input, cwd, state, cancel, on_output).await,
             "bash_output" => str_arg(input, "shell_id").and_then(|id| state.shells.read(id)),
             "kill_shell" => str_arg(input, "shell_id").and_then(|id| state.shells.kill(id)),
-            "read" => read(input, cwd, state),
+            "read" => return read(input, cwd, state),
             "write" => write(input, cwd, state),
             "edit" => edit(input, cwd, state),
             "glob" => glob(input, cwd),
@@ -339,22 +353,18 @@ pub async fn execute(
 /// on any thread alongside others. For a successful read, also returns the
 /// path to pass to [`ToolState::mark_read`].
 pub fn execute_parallel(name: &str, input: &Value, cwd: &Path) -> (ToolOutput, Option<PathBuf>) {
-    let mut read_path = None;
     let result = if input.get("__invalid_json").is_some() {
         Err(invalid_json())
     } else {
         match name {
-            "read" => read_file(input, cwd).map(|(text, path)| {
-                read_path = Some(path);
-                text
-            }),
+            "read" => return read_file(input, cwd),
             "glob" => glob(input, cwd),
             "grep" => grep(input, cwd),
             crate::skills::TOOL => crate::skills::run(input, cwd),
             _ => Err(anyhow!("'{name}' cannot run in parallel")),
         }
     };
-    (finish(result), read_path)
+    (finish(result), None)
 }
 
 fn invalid_json() -> anyhow::Error {
@@ -366,10 +376,12 @@ pub(crate) fn finish(result: Result<String>) -> ToolOutput {
         Ok(content) => ToolOutput {
             content: cap(content),
             is_error: false,
+            images: Vec::new(),
         },
         Err(e) => ToolOutput {
             content: format!("Error: {e:#}"),
             is_error: true,
+            images: Vec::new(),
         },
     }
 }
@@ -399,15 +411,45 @@ async fn bash(
     .await
 }
 
-fn read(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
-    let (out, path) = read_file(input, cwd)?;
-    state.read_files.insert(path);
-    Ok(out)
+fn read(input: &Value, cwd: &Path, state: &mut ToolState) -> ToolOutput {
+    let (out, path) = read_file(input, cwd);
+    if let Some(path) = path {
+        state.read_files.insert(path);
+    }
+    out
 }
 
-fn read_file(input: &Value, cwd: &Path) -> Result<(String, PathBuf)> {
-    let path = resolve(cwd, str_arg(input, "path")?);
-    let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+/// A read's output, and the path read when it worked. An image file comes
+/// back as an image for the model (see [`crate::image`]).
+fn read_file(input: &Value, cwd: &Path) -> (ToolOutput, Option<PathBuf>) {
+    let path = match str_arg(input, "path") {
+        Ok(p) => resolve(cwd, p),
+        Err(e) => return (finish(Err(e)), None),
+    };
+    if crate::image::is_image_path(&path) {
+        return match crate::image::load(&path) {
+            Ok(image) => {
+                let content = format!(
+                    "Image {} ({}, {}), attached below.",
+                    path.display(),
+                    image.media_type(),
+                    image.size_label()
+                );
+                let mut out = finish(Ok(content));
+                out.images.push(image);
+                (out, Some(path))
+            }
+            Err(e) => (finish(Err(e)), None),
+        };
+    }
+    match read_text(input, &path) {
+        Ok(text) => (finish(Ok(text)), Some(path)),
+        Err(e) => (finish(Err(e)), None),
+    }
+}
+
+fn read_text(input: &Value, path: &Path) -> Result<String> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     if bytes.iter().take(8000).any(|&b| b == 0) {
         bail!("{} looks like a binary file", path.display());
     }
@@ -430,7 +472,7 @@ fn read_file(input: &Value, cwd: &Path) -> Result<(String, PathBuf)> {
     } else if offset - 1 + limit < total {
         out.push_str(&format!("… [{total} lines total; use offset to read more]"));
     }
-    Ok((out, path))
+    Ok(out)
 }
 
 fn write(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {

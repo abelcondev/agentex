@@ -15,27 +15,44 @@ fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
         match m.role {
             Role::User => {
                 let mut text = String::new();
+                // Tool messages take text only, so a tool's images follow
+                // in a user message, with the prompt's own.
+                let mut images = Vec::new();
                 for b in &m.content {
                     match b {
                         Block::ToolResult {
                             tool_use_id,
                             content,
+                            images: shown,
                             ..
-                        } => messages.push(json!({
-                            "role": "tool",
-                            "tool_call_id": tool_use_id,
-                            "content": content,
-                        })),
+                        } => {
+                            messages.push(json!({
+                                "role": "tool",
+                                "tool_call_id": tool_use_id,
+                                "content": content,
+                            }));
+                            images.extend(shown);
+                        }
                         Block::Text { text: t } => {
                             if !text.is_empty() {
                                 text.push('\n');
                             }
                             text.push_str(t);
                         }
+                        Block::Image { source } => images.push(source),
                         _ => {}
                     }
                 }
-                if !text.is_empty() {
+                if !images.is_empty() {
+                    let mut parts = Vec::new();
+                    if !text.is_empty() {
+                        parts.push(json!({ "type": "text", "text": text }));
+                    }
+                    parts.extend(images.iter().map(
+                        |i| json!({ "type": "image_url", "image_url": { "url": i.data_url() } }),
+                    ));
+                    messages.push(json!({ "role": "user", "content": parts }));
+                } else if !text.is_empty() {
                     messages.push(json!({ "role": "user", "content": text }));
                 }
             }
