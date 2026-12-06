@@ -10,7 +10,8 @@ use std::sync::Arc;
 use agentex_core::{
     Agent, AgentEvent, Command, Config, Decision, Mode, ProviderConfig, Session, SessionHandle,
     ask::{Answers, Question},
-    compact, diff,
+    compact, diff, hooks,
+    hooks::Hooks,
     mcp::Mcp,
     message::{Block, Message, Role, Usage},
     permissions::Permissions,
@@ -77,6 +78,14 @@ fn load_permissions(cwd: &std::path::Path) -> (Permissions, Option<String>) {
     }
 }
 
+/// The hooks for `cwd`; a broken config file is reported and runs none.
+fn load_hooks(cwd: &std::path::Path) -> (Hooks, Option<String>) {
+    match Hooks::load(cwd) {
+        Ok(h) => (h, None),
+        Err(e) => (Hooks::default(), Some(format!("hooks not loaded: {e:#}"))),
+    }
+}
+
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Stop, Some(APP_CONTEXT)),
@@ -119,7 +128,14 @@ struct PendingPermission {
     allow_always: bool,
     /// Rules "always allow in this project" saves; empty when not offered.
     project_rules: Vec<String>,
-    reply: oneshot::Sender<Decision>,
+    reply: PermissionReply,
+}
+
+/// The permission card asks about a tool call, or whether to trust the
+/// project's hooks (Allow trusts them, Deny leaves them off).
+enum PermissionReply {
+    Tool(oneshot::Sender<Decision>),
+    HookTrust(oneshot::Sender<bool>),
 }
 
 /// Questions from ask_user_question waiting for answers.
@@ -277,9 +293,11 @@ impl AgentexApp {
 
         let mcp = Mcp::start(&rt, &config.mcp_servers, &cwd);
         let (permissions, rules_error) = load_permissions(&cwd);
+        let (hooks, hooks_error) = load_hooks(&cwd);
         let agent = Agent::new(provider.clone(), cwd.clone())
             .with_mcp(mcp.clone())
-            .with_permissions(permissions);
+            .with_permissions(permissions)
+            .with_hooks(hooks);
         let session_id = agent.session_id.clone();
         let (session, events) = Self::start_session(&rt, agent, cx);
         let mut this = Self {
@@ -293,7 +311,11 @@ impl AgentexApp {
             session_id,
             past: None,
             settings: None,
-            items: rules_error.into_iter().map(Item::Error).collect(),
+            items: rules_error
+                .into_iter()
+                .chain(hooks_error)
+                .map(Item::Error)
+                .collect(),
             todos: Vec::new(),
             usage: Usage::default(),
             running: false,
@@ -348,17 +370,19 @@ impl AgentexApp {
     }
 
     /// Replaces the running agent (the old one is cancelled and dropped),
-    /// giving it the permission rules of its folder.
+    /// giving it the permission rules and hooks of its folder.
     fn install(&mut self, agent: Agent, cx: &mut Context<Self>) {
         let (permissions, rules_error) = load_permissions(&agent.cwd);
-        let agent = agent.with_permissions(permissions);
+        let (hooks, hooks_error) = load_hooks(&agent.cwd);
+        let agent = agent.with_permissions(permissions).with_hooks(hooks);
         self.session.cancel();
         self.session_id = agent.session_id.clone();
         self.mode = agent.mode;
         self.usage = agent.usage;
         self.todos = agent.todos().to_vec();
         self.items = items_from_history(&agent.history, cx);
-        self.items.extend(rules_error.map(Item::Error));
+        self.items
+            .extend(rules_error.into_iter().chain(hooks_error).map(Item::Error));
         let (session, events) = Self::start_session(&self.rt, agent, cx);
         self.session = session;
         self._events = events;
@@ -525,10 +549,22 @@ impl AgentexApp {
                     diff,
                     allow_always,
                     project_rules,
-                    reply,
+                    reply: PermissionReply::Tool(reply),
                 });
                 self.focus_permission = true;
             }
+            AgentEvent::HookReview { hooks, reply } => {
+                self.pending = Some(PendingPermission {
+                    tool: String::new(),
+                    summary: hooks.join("\n"),
+                    diff: None,
+                    allow_always: false,
+                    project_rules: Vec::new(),
+                    reply: PermissionReply::HookTrust(reply),
+                });
+                self.focus_permission = true;
+            }
+            AgentEvent::Notice(n) => self.items.push(Item::Notice(n)),
             AgentEvent::Question {
                 questions, reply, ..
             } => {
@@ -586,7 +622,14 @@ impl AgentexApp {
 
     fn respond(&mut self, decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.pending.take() {
-            let _ = p.reply.send(decision);
+            match p.reply {
+                PermissionReply::Tool(reply) => {
+                    let _ = reply.send(decision);
+                }
+                PermissionReply::HookTrust(reply) => {
+                    let _ = reply.send(decision == Decision::Allow);
+                }
+            }
         }
         if self.permission_focus.is_focused(window) {
             self.input.update(cx, |s, cx| s.focus(window, cx));
@@ -930,6 +973,14 @@ impl AgentexApp {
 
     fn render_permission(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let p = self.pending.as_ref()?;
+        let (title, allow, deny) = match p.reply {
+            PermissionReply::HookTrust(_) => (
+                "This project's .agentex/config.toml runs these hooks. Trust them?".to_string(),
+                "Trust",
+                "Don’t trust",
+            ),
+            PermissionReply::Tool(_) => (format!("Allow {}?", p.tool), "Allow", "Deny"),
+        };
         Some(
             v_flex()
                 .key_context(PERMISSION_CONTEXT)
@@ -940,7 +991,7 @@ impl AgentexApp {
                 .rounded_lg()
                 .border_1()
                 .border_color(cx.theme().warning)
-                .child(div().text_sm().child(format!("Allow {}?", p.tool)))
+                .child(div().text_sm().child(title))
                 .map(|card| match &p.diff {
                     Some(d) => card.child(d.render(cx)),
                     None => card.child(
@@ -958,7 +1009,7 @@ impl AgentexApp {
                             Button::new("allow")
                                 .primary()
                                 .small()
-                                .label("Allow")
+                                .label(allow)
                                 .tooltip("Enter")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.respond(Decision::Allow, window, cx)
@@ -992,7 +1043,7 @@ impl AgentexApp {
                             Button::new("deny")
                                 .ghost()
                                 .small()
-                                .label("Deny")
+                                .label(deny)
                                 .tooltip("Esc")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.respond(Decision::Deny, window, cx)
@@ -1289,6 +1340,7 @@ fn items_from_history(history: &[Message], cx: &mut Context<AgentexApp>) -> Vec<
                 (Role::User, Block::Text { text }) if text.starts_with(compact::SUMMARY_MARKER) => {
                     items.push(Item::Notice("Earlier conversation was summarized".into()))
                 }
+                (Role::User, Block::Text { text }) if hooks::is_context(text) => {}
                 (Role::User, Block::Text { text }) => items.push(Item::User(text.clone().into())),
                 (Role::Assistant, Block::Text { text }) => {
                     let state = cx.new(|cx| TextViewState::markdown(text, cx));

@@ -220,6 +220,52 @@ command; for other tools the exact path or argument. Rules are read when a
 session starts; a broken file is reported (the CLI stops, the app asks before
 every call until it is fixed).
 
+### Hooks
+
+As in ZCode, hooks run shell commands on agent events. Declare them in the
+user's config file or in the project's `.agentex/config.toml`:
+
+```toml
+[hooks]
+timeout_ms = 60000   # default timeout for this file's hooks
+
+[[hooks.PreToolUse]]
+matcher = "bash"     # tool names (`bash|edit`), `*`, or a regex
+hooks = [{ command = "./scripts/check-command.sh", timeout = 10, on_error = "deny" }]
+
+[[hooks.UserPromptSubmit]]
+hooks = [{ command = "echo '{\"additionalContext\": \"Branch: '$(git branch --show-current)'\"}'" }]
+```
+
+Events: `SessionStart` (matched against `startup`, `resume` or `clear`),
+`UserPromptSubmit`, `PreToolUse`, `PermissionRequest`, `PostToolUse`,
+`PostToolUseFailure` (matched against the tool name) and `Stop`.
+
+A hook gets the event as JSON on stdin (`hook_event_name`, `session_id`,
+`cwd`, `permission_mode`, plus `tool_name`, `tool_input`, `tool_response`,
+`prompt`, `source` or `last_assistant_message` depending on the event), with
+`AGENTEX_PROJECT_DIR` and `AGENTEX_SESSION_ID` (and the `CLAUDE_` names) set.
+It answers with its exit code and stdout, in the format ZCode and Claude Code
+use:
+
+- exit 2 blocks: the tool call is refused (PreToolUse, PermissionRequest), the
+  prompt is dropped (UserPromptSubmit), or the model goes on with stderr as
+  its instructions (Stop, at most 3 times a turn);
+- exit 0 with a JSON object on stdout can block (`"continue": false`,
+  `"decision": "block"`, with a `reason`), add context for the model
+  (`additionalContext`), or, in `hookSpecificOutput`, decide a PreToolUse call
+  (`permissionDecision`: allow, ask or deny; `updatedInput`) or answer a
+  PermissionRequest for the user (`decision: {"behavior": "allow"}`);
+- any other failure, a timeout included, is shown and ignored, unless a
+  PreToolUse hook has `on_error = "deny"`.
+
+A hook's `allow` skips the permission prompt but never overrides a deny rule
+or plan mode; its `ask` makes an allowed call ask.
+
+Project hooks run only after a one-time trust prompt; the trust is kept in
+`~/.config/agentex/trusted_hooks.json` per project and per exact hook, so
+changing a hook asks again.
+
 ## Development
 
 ```sh

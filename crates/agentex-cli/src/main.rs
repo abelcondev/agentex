@@ -10,7 +10,7 @@ use agentex_core::mcp::Mcp;
 use agentex_core::message::{Block, Role};
 use agentex_core::permissions::Permissions;
 use agentex_core::{
-    Agent, AgentEvent, Command, Config, Decision, Mode, Session, SessionHandle, session,
+    Agent, AgentEvent, Command, Config, Decision, Hooks, Mode, Session, SessionHandle, session,
 };
 use anyhow::{Result, bail};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
@@ -112,7 +112,11 @@ async fn main() -> Result<()> {
         &agent.cwd,
     );
     let permissions = Permissions::load(&agent.cwd)?;
-    let mut agent = agent.with_mcp(mcp.clone()).with_permissions(permissions);
+    let hooks = Hooks::load(&agent.cwd)?;
+    let mut agent = agent
+        .with_mcp(mcp.clone())
+        .with_permissions(permissions)
+        .with_hooks(hooks);
     if let Some(m) = mode {
         agent.mode = m;
     }
@@ -228,7 +232,9 @@ fn print_recap(s: &Session) {
         .iter()
         .flat_map(|m| m.content.iter().map(move |b| (m.role, b)))
         .filter_map(|(role, b)| match b {
-            Block::Text { text } => Some((role, text.as_str())),
+            Block::Text { text } if !agentex_core::hooks::is_context(text) => {
+                Some((role, text.as_str()))
+            }
             _ => None,
         })
         .collect();
@@ -400,6 +406,18 @@ async fn run_turn(
                 }
                 let _ = reply.send(answers);
             }
+            AgentEvent::HookReview { hooks, reply } => {
+                println!("{CYAN}? this project's .agentex/config.toml runs these hooks:{RESET}");
+                for h in &hooks {
+                    println!("  {h}");
+                }
+                print!("{CYAN}trust them? [y]es / [n]o:{RESET} ");
+                std::io::stdout().flush()?;
+                // No input, or anything but yes: leave them off.
+                let answer = stdin.next_line().await?.unwrap_or_default();
+                let _ = reply.send(matches!(answer.trim(), "y" | "yes"));
+            }
+            AgentEvent::Notice(n) => println!("\n{DIM}[{n}]{RESET}"),
             AgentEvent::Todos(todos) => {
                 for t in todos {
                     let mark = match t.status.as_str() {
