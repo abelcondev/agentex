@@ -365,7 +365,7 @@ fn glob(input: &Value, cwd: &Path) -> Result<String> {
     if hits.is_empty() {
         return Ok("No files found".into());
     }
-    hits.sort_by(|a, b| b.0.cmp(&a.0));
+    hits.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
     let total = hits.len();
     let mut out: Vec<String> = hits.into_iter().take(200).map(|(_, p)| p.display().to_string()).collect();
     if total > 200 {

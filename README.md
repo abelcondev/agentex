@@ -127,3 +127,14 @@ summarized), `effort`, `prompt_cache`, `eager_tools`, `fallbacks`. The
 `anthropic` preset enables them all with `claude-opus-5-5` and effort `high`.
 
 `AGENTS.md` (or `CLAUDE.md`) in the project root is added to the system prompt.
+
+## Development
+
+```sh
+cargo build --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+CI (`.github/workflows/ci.yml`) runs exactly these on macOS for every push to
+`main` and every pull request; a clippy warning fails the build.

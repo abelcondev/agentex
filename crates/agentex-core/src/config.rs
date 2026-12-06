@@ -206,10 +206,10 @@ impl Config {
             let known: Vec<&str> = self.providers.keys().map(String::as_str).collect();
             anyhow!("unknown provider '{name}' (known: {})", known.join(", "))
         })?;
-        if let Ok(model) = std::env::var("AGENTEX_MODEL") {
-            if !model.is_empty() {
-                p.model = model;
-            }
+        if let Ok(model) = std::env::var("AGENTEX_MODEL")
+            && !model.is_empty()
+        {
+            p.model = model;
         }
         Ok(p)
     }
