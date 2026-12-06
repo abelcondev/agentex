@@ -17,6 +17,7 @@ pub use models::list_models;
 pub use retry::MAX_RETRIES;
 pub(crate) use retry::{retryable_stream_error, transient};
 
+#[derive(Clone)]
 pub struct ToolSpec {
     pub name: String,
     pub description: String,

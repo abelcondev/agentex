@@ -3,7 +3,7 @@
 //! agentex [--provider NAME] [--model ID] [--mode ask|edits|plan|bypass]
 //!         [--continue | --resume [ID]] [-p PROMPT]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 
 use agentex_core::checkpoint::Scope;
@@ -374,8 +374,8 @@ async fn run_turn(
     let mut thinking = false;
     // Whether the current response has printed text that a retry would discard.
     let mut streamed = false;
-    // The running tool call printed its output live.
-    let mut live = false;
+    // Calls that printed their output live.
+    let mut live: HashSet<String> = HashSet::new();
     // Headers of calls not finished yet. Read-only calls run in parallel, so
     // their headers all come first and each result names its call again.
     let mut open_calls: HashMap<String, String> = HashMap::new();
@@ -420,7 +420,6 @@ async fn run_turn(
                 ..
             } => {
                 streamed = false;
-                live = false;
                 let header = format!("{CYAN}● {name}{RESET} {summary}");
                 println!("\n{header}");
                 open_calls.insert(id.clone(), header);
@@ -429,8 +428,8 @@ async fn run_turn(
                     print_diff(&d);
                 }
             }
-            AgentEvent::ToolOutput { text, .. } => {
-                live = true;
+            AgentEvent::ToolOutput { id, text } => {
+                live.insert(id);
                 for l in text.lines() {
                     println!("{DIM}  │ {l}{RESET}");
                 }
@@ -447,8 +446,9 @@ async fn run_turn(
                     println!("{h}");
                 }
                 let color = if is_error { RED } else { DIM };
+                let content = agentex_core::agent::unframe_handback(&content);
                 let lines: Vec<&str> = content.lines().collect();
-                if std::mem::take(&mut live) {
+                if live.remove(&id) {
                     // Already shown as it came; only say how it ended
                     // ("[exit code 1]", "[timed out …]") or why it failed.
                     let last = lines.last().copied().unwrap_or("");
@@ -469,6 +469,7 @@ async fn run_turn(
                 summary,
                 allow_always,
                 project_rules,
+                subagent,
                 reply,
                 ..
             } => {
@@ -482,7 +483,13 @@ async fn run_turn(
                 } else {
                     format!("[p]roject: always allow {} / ", project_rules.join(", "))
                 };
-                print!("{CYAN}? allow {tool}: {summary}{RESET}  [y]es / {always}{project}[n]o: ");
+                let from = match subagent {
+                    Some(a) => format!(" (subagent: {a})"),
+                    None => String::new(),
+                };
+                print!(
+                    "{CYAN}? allow {tool}{from}: {summary}{RESET}  [y]es / {always}{project}[n]o: "
+                );
                 std::io::stdout().flush()?;
                 // End of input (closed or redirected stdin, Ctrl+D) means
                 // nobody can answer: deny. Only an empty line allows.

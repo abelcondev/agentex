@@ -15,7 +15,7 @@ agent, without the browser, emulator, document or presentation plugins.
 
 `bash` (with `bash_output`/`kill_shell` for background commands), `read`,
 `write`, `edit`, `glob`, `grep`, `todo_write`, `web_fetch`,
-`ask_user_question`, [`skill`](#skills), plus the tools of any configured
+`ask_user_question`, [`skill`](#skills), `agent` (subagents), plus the tools of any configured
 [MCP servers](#mcp-servers-optional). `glob` and
 `grep` respect `.gitignore`. `edit` and `write` require the file to have been
 read first.
@@ -29,6 +29,13 @@ CLI lists numbered options: type a number (comma-separated for a multi-choice
 question) or your own answer; an empty line skips the question and end of
 input skips the rest. Skipped questions are reported to the model as
 unanswered, not as a refusal.
+
+`agent` runs a subagent: a nested agent loop with its own context, the same
+provider, mode and tools (minus `agent`), which returns only its final report
+to the parent. Several `agent` calls in one response run at the same time.
+Launching one never asks; the subagent's own calls follow the usual
+permission rules, and their prompts say which subagent is asking. Cancelling
+the turn cancels its subagents.
 
 ### Permission modes
 
