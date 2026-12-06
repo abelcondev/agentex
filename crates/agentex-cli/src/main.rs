@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 
+use agentex_core::mcp::Mcp;
 use agentex_core::message::{Block, Role};
 use agentex_core::{
     Agent, AgentEvent, Command, Config, Decision, Mode, Session, SessionHandle, session,
@@ -97,13 +98,19 @@ async fn main() -> Result<()> {
     if let Some(m) = model {
         cfg.model = m;
     }
-    let mut agent = match saved {
+    let agent = match saved {
         Some(s) => {
             print_recap(&s);
             Agent::resume(s, cfg)
         }
         None => Agent::new(cfg, cwd),
     };
+    let mcp = Mcp::start(
+        &tokio::runtime::Handle::current(),
+        &config.mcp_servers,
+        &agent.cwd,
+    );
+    let mut agent = agent.with_mcp(mcp.clone());
     if let Some(m) = mode {
         agent.mode = m;
     }
@@ -129,6 +136,17 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     Some(l) if l.trim() == "/exit" => break,
+                    Some(l) if l.trim() == "/mcp" => {
+                        match &mcp {
+                            None => println!("{DIM}no MCP servers configured{RESET}"),
+                            Some(m) => {
+                                for line in m.status().await {
+                                    println!("{DIM}{line}{RESET}");
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     Some(l) if l.trim() == "/compact" => {
                         session.send(Command::Compact);
                         run_turn(&session, &mut events, &mut stdin).await?;

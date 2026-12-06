@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ProviderConfig;
+use crate::mcp::Mcp;
 use crate::message::{Block, Message, Role, StopReason, Usage};
 use crate::provider::{self, Request, StreamEvent, ToolSpec};
 use crate::session::{self, Session};
@@ -118,6 +119,7 @@ pub struct Agent {
     state: ToolState,
     always_allow: HashSet<String>,
     specs: Vec<ToolSpec>,
+    mcp: Option<Arc<Mcp>>,
     http: reqwest::Client,
 }
 
@@ -135,6 +137,7 @@ impl Agent {
             state: ToolState::default(),
             always_allow: HashSet::new(),
             specs: tools::specs(),
+            mcp: None,
             // No overall timeout: a long response may stream for minutes. A
             // stalled connection fails the read and the request is retried.
             http: reqwest::Client::builder()
@@ -143,6 +146,12 @@ impl Agent {
                 .build()
                 .unwrap_or_default(),
         }
+    }
+
+    /// Gives the agent the tools of these MCP servers (from the next turn on).
+    pub fn with_mcp(mut self, mcp: Option<Arc<Mcp>>) -> Self {
+        self.mcp = mcp;
+        self
     }
 
     /// Continues a saved session. `provider` is the one to use from now on
@@ -204,6 +213,17 @@ impl Agent {
         let _ = tx.send(AgentEvent::TurnStarted);
         self.history.push(Message::user_text(prompt));
         let system = crate::prompt::system_prompt(&self.cwd, self.mode);
+        if let Some(mcp) = self.mcp.clone() {
+            let errors = tokio::select! {
+                _ = cancel.cancelled() => Vec::new(),
+                e = mcp.wait() => e,
+            };
+            for e in errors {
+                let _ = tx.send(AgentEvent::Error(e));
+            }
+            self.specs = tools::specs();
+            self.specs.extend(mcp.specs());
+        }
 
         loop {
             if crate::compact::needed(&self.provider, self.context_tokens) {
@@ -350,15 +370,30 @@ impl Agent {
                     text: text.to_string(),
                 });
             };
-            let o = tools::execute(
-                &name,
-                &input,
-                &self.cwd,
-                &mut self.state,
-                cancel,
-                &mut on_output,
-            )
-            .await;
+            let mcp_call = match &self.mcp {
+                Some(mcp) => mcp.call(&name, &input, cancel).await,
+                None => None,
+            };
+            let o = match mcp_call {
+                Some(result) => tools::finish(result.and_then(|(text, is_error)| {
+                    if is_error {
+                        Err(anyhow::anyhow!(text))
+                    } else {
+                        Ok(text)
+                    }
+                })),
+                None => {
+                    tools::execute(
+                        &name,
+                        &input,
+                        &self.cwd,
+                        &mut self.state,
+                        cancel,
+                        &mut on_output,
+                    )
+                    .await
+                }
+            };
             if name == "todo_write" && !o.is_error {
                 let _ = tx.send(AgentEvent::Todos(self.state.todos.clone()));
             }
@@ -454,7 +489,11 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        let kind = tools::kind(name);
+        let kind = self
+            .mcp
+            .as_ref()
+            .and_then(|m| m.kind(name))
+            .unwrap_or_else(|| tools::kind(name));
         let ask = match (self.mode, kind) {
             (_, ToolKind::ReadOnly) | (Mode::Bypass, _) => false,
             (Mode::Plan, _) => {

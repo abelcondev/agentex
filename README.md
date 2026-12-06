@@ -13,7 +13,9 @@ agent, without the browser, emulator, document or presentation plugins.
 
 ### Tools
 
-`bash`, `read`, `write`, `edit`, `glob`, `grep`, `todo_write`. `glob` and
+`bash` (with `bash_output`/`kill_shell` for background commands), `read`,
+`write`, `edit`, `glob`, `grep`, `todo_write`, plus the tools of any configured
+[MCP servers](#mcp-servers-optional). `glob` and
 `grep` respect `.gitignore`. `edit` and `write` require the file to have been
 read first.
 
@@ -132,6 +134,28 @@ summarized), `effort`, `prompt_cache`, `eager_tools`, `fallbacks`. The
 `anthropic` preset enables them all with `claude-opus-5-5` and effort `high`.
 
 `AGENTS.md` (or `CLAUDE.md`) in the project root is added to the system prompt.
+
+### MCP servers (optional)
+
+Tools from [MCP](https://modelcontextprotocol.io) servers (stdio only) can be
+added in the same file:
+
+```toml
+[mcp_servers.fs]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/project"]
+env = { SOME_VAR = "value" }                         # optional
+read_only_tools = ["read_text_file", "list_directory"]  # optional
+```
+
+Servers start in the background in the project folder when the CLI or app
+opens it (and again when the app opens another folder); the first turn waits
+for them, up to 60 s. The model sees each tool as `mcp__<server>__<tool>`.
+MCP tools go through the same permission check as `bash`: they ask in Ask and
+Accept edits modes and are refused in Plan mode, except those listed in
+`read_only_tools`, which run without asking. A server that fails to start is
+reported in the transcript and the session goes on without it. In the CLI,
+`/mcp` lists the servers and their tools. Config changes apply on restart.
 
 ## Development
 

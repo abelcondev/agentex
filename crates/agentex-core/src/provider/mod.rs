@@ -18,8 +18,8 @@ pub use retry::MAX_RETRIES;
 pub(crate) use retry::{retryable_stream_error, transient};
 
 pub struct ToolSpec {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: String,
+    pub description: String,
     pub schema: Value,
 }
 

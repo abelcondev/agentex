@@ -5,10 +5,12 @@ mod settings;
 mod snapshot;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use agentex_core::{
     Agent, AgentEvent, Command, Config, Decision, Mode, ProviderConfig, Session, SessionHandle,
     compact, diff,
+    mcp::Mcp,
     message::{Block, Message, Role, Usage},
     session::{self, SessionMeta},
     tools::{self, Todo},
@@ -160,6 +162,8 @@ struct AgentexApp {
     config: Config,
     provider: ProviderConfig,
     cwd: PathBuf,
+    /// MCP servers, running in `cwd`; restarted when the folder changes.
+    mcp: Option<Arc<Mcp>>,
     mode: Mode,
     session: SessionHandle,
     session_id: String,
@@ -211,7 +215,8 @@ impl AgentexApp {
             });
         input.update(cx, |s, cx| s.focus(window, cx));
 
-        let agent = Agent::new(provider.clone(), cwd.clone());
+        let mcp = Mcp::start(&rt, &config.mcp_servers, &cwd);
+        let agent = Agent::new(provider.clone(), cwd.clone()).with_mcp(mcp.clone());
         let session_id = agent.session_id.clone();
         let (session, events) = Self::start_session(&rt, agent, cx);
         let mut this = Self {
@@ -219,6 +224,7 @@ impl AgentexApp {
             config,
             provider,
             cwd,
+            mcp,
             mode: Mode::Default,
             session,
             session_id,
@@ -262,9 +268,19 @@ impl AgentexApp {
 
     /// Starts a fresh conversation (new folder or "New" button).
     fn reset(&mut self, cx: &mut Context<Self>) {
-        let mut agent = Agent::new(self.provider.clone(), self.cwd.clone());
+        let mut agent =
+            Agent::new(self.provider.clone(), self.cwd.clone()).with_mcp(self.mcp_for_cwd());
         agent.mode = self.mode;
         self.install(agent, cx);
+    }
+
+    /// The MCP servers for the current folder, restarting them in it when the
+    /// folder changed.
+    fn mcp_for_cwd(&mut self) -> Option<Arc<Mcp>> {
+        if self.mcp.as_ref().is_some_and(|m| m.cwd() != self.cwd) {
+            self.mcp = Mcp::start(&self.rt, &self.config.mcp_servers, &self.cwd);
+        }
+        self.mcp.clone()
     }
 
     /// Replaces the running agent (the old one is cancelled and dropped).
@@ -318,7 +334,8 @@ impl AgentexApp {
         };
         self.provider = provider.clone();
         self.cwd = saved.cwd.clone();
-        self.install(Agent::resume(saved, provider), cx);
+        let mcp = self.mcp_for_cwd();
+        self.install(Agent::resume(saved, provider).with_mcp(mcp), cx);
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
