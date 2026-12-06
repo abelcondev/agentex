@@ -4,6 +4,7 @@ pub mod checkpoint;
 pub mod compact;
 pub mod config;
 pub mod diff;
+pub mod followup;
 pub mod hooks;
 pub mod image;
 pub mod mcp;
@@ -21,6 +22,7 @@ pub mod web;
 
 pub use agent::{Agent, AgentEvent, Command, Decision, Mode, Prompt, SessionHandle};
 pub use config::{Config, ProviderConfig};
+pub use followup::Followup;
 pub use hooks::Hooks;
 pub use permissions::Permissions;
 pub use session::Session;

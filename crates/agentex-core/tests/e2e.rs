@@ -16,7 +16,10 @@ use agentex_core::mcp::{Mcp, ServerConfig};
 use agentex_core::message::{Block, Role};
 use agentex_core::permissions::{self, Permissions};
 use agentex_core::plan::PlanReply;
-use agentex_core::{Agent, AgentEvent, Decision, Mode, Prompt, ProviderConfig, Session, session};
+use agentex_core::{
+    Agent, AgentEvent, Command, Decision, Followup, Mode, Prompt, ProviderConfig, Session,
+    SessionHandle, session,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -313,6 +316,16 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         AgentEvent::Forked { report, .. } => format!("forked:{report}"),
         AgentEvent::Retrying { .. } => "retrying".into(),
         AgentEvent::Usage(_) => return None,
+        AgentEvent::FollowupSent { text, guided, .. } => {
+            format!("{}:{text}", if *guided { "guided" } else { "dequeued" })
+        }
+        AgentEvent::FollowupsDropped(d) => format!(
+            "dropped:{}",
+            d.iter()
+                .map(|p| p.prompt.text.as_str())
+                .collect::<Vec<_>>()
+                .join("|")
+        ),
         AgentEvent::Error(e) => format!("failed:{e}"),
         AgentEvent::TurnEnded => "turn_ended".into(),
     })
@@ -2959,4 +2972,199 @@ async fn subagents_do_not_get_the_plan_mode_tools() {
         "{:?}",
         names(1)
     );
+}
+
+// ---------------------------------------------------------------------------
+// Follow-ups: messages sent while a turn runs
+// ---------------------------------------------------------------------------
+
+/// A bash call that needs permission: the test sends its follow-up while the
+/// permission prompt is open, so the turn is surely still running.
+fn bash_call_then(text: &str) -> Vec<Reply> {
+    vec![
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_tool(0, "toolu_1", "bash", &[r#"{"command": "echo hi"}"#]),
+                a_stop("tool_use", 5),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(anthropic(
+            [a_start(10), a_text(0, &[text]), a_stop("end_turn", 5)].concat(),
+        )),
+    ]
+}
+
+/// Runs `prompt` through a [`SessionHandle`]; at the permission prompt,
+/// `at_ask` sends follow-ups (and may cancel), then the call is allowed.
+/// Reads events until `ends` turns have ended and `settle` more events (or
+/// none) came.
+async fn run_session(
+    agent: Agent,
+    prompt: &str,
+    ends: usize,
+    at_ask: impl FnOnce(&SessionHandle),
+) -> Vec<String> {
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt(prompt.into()));
+    let mut at_ask = Some(at_ask);
+    let mut events: Vec<String> = Vec::new();
+    let mut ended = 0;
+    let read = async {
+        loop {
+            let wait = if ended >= ends {
+                Duration::from_millis(300)
+            } else {
+                Duration::from_secs(20)
+            };
+            let Ok(Some(ev)) = tokio::time::timeout(wait, rx.recv()).await else {
+                break;
+            };
+            let Some(desc) = describe(&ev) else { continue };
+            if let AgentEvent::PermissionRequest { reply, .. } = ev {
+                if let Some(f) = at_ask.take() {
+                    f(&session);
+                }
+                let _ = reply.send(Decision::Allow);
+            }
+            if desc == "turn_ended" {
+                ended += 1;
+            }
+            match (events.last_mut(), desc.strip_prefix("text:")) {
+                (Some(last), Some(t)) if last.starts_with("text:") => last.push_str(t),
+                _ => events.push(desc),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), read)
+        .await
+        .expect("session did not settle within 30s");
+    events
+}
+
+#[tokio::test]
+async fn guide_joins_the_running_turn() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(bash_call_then("Using tabs.")).await;
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let events = run_session(agent, "format it", 1, |s| {
+        s.follow_up("use tabs".into(), Followup::Guide);
+    })
+    .await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:bash:echo hi",
+            "ask:bash:echo hi [project: bash(echo hi)]",
+            "output:hi\n",
+            "ok:hi\n",
+            "guided:use tabs",
+            "text:Using tabs.",
+            "turn_ended",
+        ]
+    );
+    // The guide went with the tool result, in the same user message.
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2);
+    let last = reqs[1].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(last["role"], "user");
+    let content = last["content"].as_array().unwrap();
+    assert_eq!(content[0]["type"], "tool_result");
+    let guide = content[1]["text"].as_str().unwrap();
+    assert!(
+        guide.starts_with("The user sent a new message while you were working: use tabs"),
+        "{guide}"
+    );
+    assert_eq!(
+        agentex_core::followup::unwrap_guide(guide),
+        Some("use tabs")
+    );
+}
+
+#[tokio::test]
+async fn queued_message_starts_the_next_turn() {
+    let dir = TempDir::new();
+    let mut replies = bash_call_then("Done.");
+    replies.push(Reply::Sse(anthropic(
+        [
+            a_start(10),
+            a_text(0, &["Next done."]),
+            a_stop("end_turn", 5),
+        ]
+        .concat(),
+    )));
+    let mock = MockProvider::start(replies).await;
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let events = run_session(agent, "first", 2, |s| {
+        s.follow_up("then this".into(), Followup::Queue);
+        assert_eq!(s.pending().len(), 1);
+    })
+    .await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:bash:echo hi",
+            "ask:bash:echo hi [project: bash(echo hi)]",
+            "output:hi\n",
+            "ok:hi\n",
+            "text:Done.",
+            "turn_ended",
+            "dequeued:then this",
+            "turn_started",
+            "text:Next done.",
+            "turn_ended",
+        ]
+    );
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 3);
+    // The queued message is a prompt of its own, after the first turn.
+    let msgs = reqs[2].body["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.last().unwrap(),
+        &json!({ "role": "user", "content": [{ "type": "text", "text": "then this" }] })
+    );
+}
+
+#[tokio::test]
+async fn removed_follow_up_is_not_sent() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(bash_call_then("Done.")).await;
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let events = run_session(agent, "first", 1, |s| {
+        let p = s.follow_up("never mind".into(), Followup::Guide);
+        assert!(s.remove_pending(p.id).is_some());
+    })
+    .await;
+    assert!(
+        !events.iter().any(|e| e.contains("never mind")),
+        "{events:?}"
+    );
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[tokio::test]
+async fn cancel_gives_back_waiting_messages() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(bash_call_then("Done.")).await;
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let events = run_session(agent, "first", 1, |s| {
+        s.follow_up("later".into(), Followup::Queue);
+        s.follow_up("steer".into(), Followup::Guide);
+        s.cancel();
+    })
+    .await;
+    assert_eq!(events.last().unwrap(), "dropped:later|steer", "{events:?}");
+    assert!(
+        !events.iter().any(|e| e.starts_with("guided")),
+        "{events:?}"
+    );
+    assert_eq!(mock.requests().len(), 1);
 }

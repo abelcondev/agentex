@@ -16,7 +16,8 @@ use agentex_core::message::{Block, Role};
 use agentex_core::permissions::Permissions;
 use agentex_core::plan::PlanReply;
 use agentex_core::{
-    Agent, AgentEvent, Command, Config, Decision, Hooks, Mode, Session, SessionHandle, session,
+    Agent, AgentEvent, Command, Config, Decision, Followup, Hooks, Mode, Session, SessionHandle,
+    session,
 };
 use anyhow::{Result, bail};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
@@ -63,6 +64,8 @@ async fn main() -> Result<()> {
                      --continue      resume the latest session in this folder\n\
                      --resume [ID]   resume a session (without ID: pick one for this folder)\n\n\
                      @path/to.png in a prompt attaches that image (PNG, JPEG, GIF, WebP)\n\n\
+                     lines typed while the agent works are sent as followup = \"queue\" (the\n\
+                     default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
                      commands: /init [notes]  /new  /fork [ID|latest]  /rewind  /compact  /mcp  /exit"
                 );
                 return Ok(());
@@ -138,6 +141,8 @@ async fn main() -> Result<()> {
     );
     let cwd = agent.cwd.clone();
     let one_shot_mode = one_shot.is_some();
+    // Lines typed during a turn are sent as follow-ups, except in -p mode.
+    let followup = (!one_shot_mode).then_some((config.followup, cwd.as_path()));
     let (session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
 
     loop {
@@ -170,7 +175,7 @@ async fn main() -> Result<()> {
                     }
                     Some(l) if l.trim() == "/compact" => {
                         session.send(Command::Compact);
-                        run_turn(&session, &mut events, &mut stdin).await?;
+                        run_turn(&session, &mut events, &mut stdin, followup).await?;
                         continue;
                     }
                     Some(l) if l.trim() == "/rewind" || l.trim().starts_with("/rewind ") => {
@@ -194,7 +199,7 @@ async fn main() -> Result<()> {
             text: prompt,
             images,
         }));
-        run_turn(&session, &mut events, &mut stdin).await?;
+        run_turn(&session, &mut events, &mut stdin, followup).await?;
         if one_shot_mode {
             break;
         }
@@ -430,7 +435,10 @@ fn print_recap(s: &Session) {
         .iter()
         .flat_map(|m| m.content.iter().map(move |b| (m.role, b)))
         .filter_map(|(role, b)| match b {
-            Block::Text { text } if !session::is_hidden(text) => Some((role, text.as_str())),
+            Block::Text { text } if !session::is_hidden(text) => Some((
+                role,
+                agentex_core::followup::unwrap_guide(text).unwrap_or(text),
+            )),
             _ => None,
         })
         .collect();
@@ -443,11 +451,19 @@ fn print_recap(s: &Session) {
     }
 }
 
+/// Shows a turn, and the turns of the follow-ups queued during it, until
+/// the agent is idle. With `followup` (how to send them, and the folder for
+/// `@path` images), lines typed meanwhile are sent as follow-ups.
 async fn run_turn(
     session: &SessionHandle,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
     stdin: &mut Lines<BufReader<Stdin>>,
+    followup: Option<(Followup, &std::path::Path)>,
 ) -> Result<()> {
+    let mut reading = followup.is_some();
+    let mut running = true;
+    // Follow-ups typed here and not sent or dropped yet.
+    let mut waiting: HashSet<u64> = HashSet::new();
     let mut thinking = false;
     // Whether the current response has printed text that a retry would discard.
     let mut streamed = false;
@@ -466,6 +482,20 @@ async fn run_turn(
                 println!("\n{RED}[cancelled]{RESET}");
                 continue;
             }
+            line = stdin.next_line(), if reading => {
+                match line? {
+                    None => reading = false,
+                    Some(line) => {
+                        if let Some((mode, cwd)) = followup
+                            && let Some(id) = send_followup(session, line.trim(), mode, cwd)
+                        {
+                            waiting.insert(id);
+                        }
+                    }
+                }
+                std::io::stdout().flush()?;
+                continue;
+            }
             ev = events.recv() => ev,
         };
         let Some(ev) = ev else { return Ok(()) };
@@ -474,8 +504,22 @@ async fn run_turn(
             thinking = false;
         }
         match ev {
-            AgentEvent::TurnStarted
-            | AgentEvent::Checkpoint { .. }
+            AgentEvent::TurnStarted => running = true,
+            AgentEvent::FollowupSent { id, text, guided } => {
+                waiting.remove(&id);
+                let how = if guided { " [guide]" } else { "" };
+                println!("\n{CYAN}›{RESET} {text}{DIM}{how}{RESET}");
+            }
+            AgentEvent::FollowupsDropped(dropped) => {
+                for p in dropped {
+                    waiting.remove(&p.id);
+                    println!("{RED}[not sent: {}]{RESET}", p.prompt.text);
+                }
+                if !running && waiting.is_empty() {
+                    return Ok(());
+                }
+            }
+            AgentEvent::Checkpoint { .. }
             | AgentEvent::Rewound { .. }
             | AgentEvent::Forked { .. } => {}
             AgentEvent::TextDelta(t) => {
@@ -692,11 +736,54 @@ async fn run_turn(
                         u.input_tokens, u.cache_read_tokens, u.output_tokens
                     );
                 }
-                return Ok(());
+                running = false;
+                // A follow-up still waiting starts the next turn or is
+                // dropped; either way an event for it follows.
+                if waiting.is_empty() {
+                    return Ok(());
+                }
             }
         }
         std::io::stdout().flush()?;
     }
+}
+
+/// Sends a line typed during a turn; its id, or `None` when nothing was
+/// sent (empty, a command that can't run now, an image that can't be read).
+fn send_followup(
+    session: &SessionHandle,
+    line: &str,
+    mode: Followup,
+    cwd: &std::path::Path,
+) -> Option<u64> {
+    if line.is_empty() {
+        return None;
+    }
+    let command = line.split_whitespace().next().unwrap_or("");
+    if [
+        "/new", "/clear", "/fork", "/exit", "/mcp", "/compact", "/rewind",
+    ]
+    .contains(&command)
+    {
+        println!(
+            "\n{DIM}[{command} can't run while the agent works; wait for the turn to end, or Ctrl+C]{RESET}"
+        );
+        return None;
+    }
+    let images = attach_images(line, cwd)?;
+    let p = session.follow_up(
+        Prompt {
+            text: line.to_string(),
+            images,
+        },
+        mode,
+    );
+    let how = match p.mode {
+        Followup::Queue => "queued for the next turn",
+        Followup::Guide => "will join this turn",
+    };
+    println!("\n{DIM}[{how}]{RESET}");
+    Some(p.id)
 }
 
 const MAX_DIFF_LINES: usize = 80;

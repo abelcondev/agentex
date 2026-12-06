@@ -8,11 +8,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agentex_core::{
-    Agent, AgentEvent, Command, Config, Decision, Mode, Prompt, ProviderConfig, Session,
+    Agent, AgentEvent, Command, Config, Decision, Followup, Mode, Prompt, ProviderConfig, Session,
     SessionHandle,
     ask::{Answers, Question},
     checkpoint::Scope,
-    compact, diff,
+    compact, diff, followup,
     hooks::Hooks,
     image::{self as images, ImageSource},
     mcp::Mcp,
@@ -141,6 +141,15 @@ struct Attached {
     preview: Arc<Image>,
     /// File name, or "Pasted image".
     name: SharedString,
+}
+
+/// A message sent while a turn runs, waiting to go to the model.
+struct Queued {
+    id: u64,
+    text: String,
+    /// Kept to show it once sent, or to give it back if it is dropped.
+    attachments: Vec<Attached>,
+    mode: Followup,
 }
 
 /// How an image shows in the app.
@@ -295,6 +304,10 @@ struct AgentexApp {
     restore_input: Option<String>,
     /// Images pasted or dropped into the composer.
     attachments: Vec<Attached>,
+    /// How messages sent while a turn runs are delivered.
+    followup: Followup,
+    /// Those messages, oldest first, until they are sent.
+    queued: Vec<Queued>,
     questions: Option<PendingQuestions>,
     plan: Option<PendingPlan>,
     /// Holds focus while a permission or question card waits, so its keys
@@ -347,6 +360,7 @@ impl AgentexApp {
             .with_hooks(hooks);
         let session_id = agent.session_id.clone();
         let (session, events) = Self::start_session(&rt, agent, cx);
+        let followup = config.followup;
         let mut this = Self {
             rt,
             config,
@@ -370,6 +384,8 @@ impl AgentexApp {
             rewind_menu: None,
             restore_input: None,
             attachments: Vec::new(),
+            followup,
+            queued: Vec::new(),
             questions: None,
             plan: None,
             permission_focus: cx.focus_handle(),
@@ -442,6 +458,7 @@ impl AgentexApp {
         self.session = session;
         self._events = events;
         self.running = false;
+        self.queued.clear();
         self.pending = None;
         self.questions = None;
         self.past = None;
@@ -487,9 +504,6 @@ impl AgentexApp {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running {
-            return;
-        }
         let text = self.input.read(cx).value().trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
             return;
@@ -503,6 +517,36 @@ impl AgentexApp {
                 self.provider.model
             )));
             self.scroll.scroll_to_bottom();
+            cx.notify();
+            return;
+        }
+        if self.running {
+            let command = text.split_whitespace().next().unwrap_or("");
+            if self.attachments.is_empty()
+                && ["/new", "/clear", "/fork", "/compact"].contains(&command)
+            {
+                self.items.push(Item::Error(format!(
+                    "{command} can't run while the agent works; wait for the turn to end, or Stop it"
+                )));
+                self.scroll.scroll_to_bottom();
+                cx.notify();
+                return;
+            }
+            self.input.update(cx, |s, cx| s.set_value("", window, cx));
+            let attachments = std::mem::take(&mut self.attachments);
+            let pending = self.session.follow_up(
+                Prompt {
+                    text: text.clone(),
+                    images: attachments.iter().map(|a| a.source.clone()).collect(),
+                },
+                self.followup,
+            );
+            self.queued.push(Queued {
+                id: pending.id,
+                text,
+                attachments,
+                mode: pending.mode,
+            });
             cx.notify();
             return;
         }
@@ -659,6 +703,42 @@ impl AgentexApp {
         let follow = self.at_bottom();
         match ev {
             AgentEvent::TurnStarted => self.running = true,
+            AgentEvent::FollowupSent { id, text, .. } => {
+                let images = match self.queued.iter().position(|q| q.id == id) {
+                    Some(at) => self
+                        .queued
+                        .remove(at)
+                        .attachments
+                        .into_iter()
+                        .map(|a| a.preview)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                self.items.push(Item::User {
+                    text: text.into(),
+                    images,
+                    checkpoint: None,
+                });
+                self.rewind_menu = None;
+            }
+            AgentEvent::FollowupsDropped(dropped) => {
+                // Back into the composer, before whatever is typed there.
+                let mut texts = Vec::new();
+                for p in dropped {
+                    if let Some(at) = self.queued.iter().position(|q| q.id == p.id) {
+                        let q = self.queued.remove(at);
+                        self.attachments.extend(q.attachments);
+                    }
+                    if !p.prompt.text.is_empty() {
+                        texts.push(p.prompt.text);
+                    }
+                }
+                let typed = self.input.read(cx).value().trim().to_string();
+                if !typed.is_empty() {
+                    texts.push(typed);
+                }
+                self.restore_input = Some(texts.join("\n\n"));
+            }
             AgentEvent::TextDelta(t) => match self.items.last() {
                 Some(Item::Assistant(state)) => {
                     state.update(cx, |s, cx| s.push_str(&t, cx));
@@ -947,6 +1027,83 @@ impl AgentexApp {
             self.session.cancel();
             cx.notify();
         }
+    }
+
+    /// Takes back a message that is waiting, into the composer.
+    fn unqueue(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.session.remove_pending(id).is_none() {
+            return; // Already sent.
+        }
+        if let Some(at) = self.queued.iter().position(|q| q.id == id) {
+            let q = self.queued.remove(at);
+            self.attachments.extend(q.attachments);
+            let typed = self.input.read(cx).value().trim().to_string();
+            self.restore_input = Some(if typed.is_empty() {
+                q.text
+            } else {
+                format!("{}\n\n{typed}", q.text)
+            });
+        }
+        cx.notify();
+    }
+
+    fn toggle_followup(&mut self, cx: &mut Context<Self>) {
+        self.followup = self.followup.toggle();
+        self.config.followup = self.followup;
+        if let Err(e) = Config::save_followup(self.followup) {
+            self.items
+                .push(Item::Error(format!("could not save the setting: {e:#}")));
+        }
+        cx.notify();
+    }
+
+    /// The messages waiting while the agent works.
+    fn render_queued(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        if self.queued.is_empty() {
+            return None;
+        }
+        Some(
+            v_flex()
+                .w_full()
+                .gap_1()
+                .text_sm()
+                .children(self.queued.iter().map(|q| {
+                    let id = q.id;
+                    let label = match q.mode {
+                        Followup::Queue => "Queued · next turn",
+                        Followup::Guide => "Guide · this turn",
+                    };
+                    let mut text = q.text.lines().next().unwrap_or("").to_string();
+                    if !q.attachments.is_empty() {
+                        text.push_str(&format!(" (+{} image)", q.attachments.len()));
+                    }
+                    h_flex()
+                        .id(("queued", id as usize))
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().muted)
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(label),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(text))
+                        .child(
+                            Button::new(("unqueue", id as usize))
+                                .ghost()
+                                .xsmall()
+                                .label("Edit")
+                                .tooltip("Take it back into the composer")
+                                .on_click(cx.listener(move |this, _, _, cx| this.unqueue(id, cx))),
+                        )
+                })),
+        )
     }
 
     fn cycle_mode(&mut self, cx: &mut Context<Self>) {
@@ -1746,6 +1903,7 @@ impl Render for AgentexApp {
                     .children(self.render_permission(cx))
                     .children(self.render_questions(cx))
                     .children(self.render_plan(cx))
+                    .children(self.render_queued(cx))
                     .child({
                         let this = cx.entity().downgrade();
                         v_flex()
@@ -1771,6 +1929,24 @@ impl Render for AgentexApp {
                             .text_color(cx.theme().muted_foreground)
                             .child(status)
                             .child(div().flex_1())
+                            .child(
+                                Button::new("followup")
+                                    .ghost()
+                                    .xsmall()
+                                    .label(match self.followup {
+                                        Followup::Queue => "While working: queue",
+                                        Followup::Guide => "While working: guide",
+                                    })
+                                    .tooltip(match self.followup {
+                                        Followup::Queue => {
+                                            "Messages sent while the agent works wait for the next turn. Click to guide the running turn instead."
+                                        }
+                                        Followup::Guide => {
+                                            "Messages sent while the agent works join the running turn. Click to queue them instead."
+                                        }
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_followup(cx))),
+                            )
                             .child(usage)
                             .child(if self.running {
                                 Button::new("stop")
@@ -1814,8 +1990,9 @@ fn items_from_history(
                 (Role::User, Block::Text { text }) if session::is_hidden(text) => {}
                 (Role::User, Block::Text { text }) => {
                     user_item = Some(items.len());
+                    let text = followup::unwrap_guide(text).unwrap_or(text);
                     items.push(Item::User {
-                        text: text.clone().into(),
+                        text: text.to_string().into(),
                         images: Vec::new(),
                         checkpoint,
                     })
