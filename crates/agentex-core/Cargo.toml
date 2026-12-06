@@ -21,6 +21,8 @@ globset = "0.4"
 regex = "1"
 similar = "2.7"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+htmd = "0.7.0"
+url = "2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

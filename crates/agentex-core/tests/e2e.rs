@@ -398,7 +398,7 @@ async fn anthropic_parallel_tools_round_trip() {
     assert_eq!(first.headers["anthropic-version"], "2023-06-01");
     assert_eq!(first.body["model"], "mock-model");
     assert_eq!(first.body["stream"], true);
-    assert_eq!(first.body["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(first.body["tools"].as_array().unwrap().len(), 10);
     assert_eq!(
         first.body["messages"],
         json!([{ "role": "user", "content": [{ "type": "text", "text": "read the files" }] }])
@@ -483,7 +483,7 @@ async fn openai_parallel_tools_round_trip() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].path, "/chat/completions");
     assert_eq!(reqs[0].headers["authorization"], "Bearer test-key");
-    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 10);
     assert_eq!(reqs[0].body["messages"][0]["role"], "system");
 
     let msgs = reqs[1].body["messages"].as_array().unwrap();
@@ -1481,4 +1481,59 @@ async fn mcp_tools_follow_permission_rules() {
             "turn_ended",
         ]
     );
+}
+
+// web_fetch asks per domain, like ZCode's WebFetch. No call here reaches the
+// network: each is denied, or refused before connecting.
+
+#[tokio::test]
+async fn web_fetch_permissions_by_domain() {
+    let dir = TempDir::new();
+    let mock = mock_calls(&[
+        ("web_fetch", r#"{"url": "https://example.com/a"}"#),
+        ("web_fetch", r#"{"url": "https://blocked.example.org/"}"#),
+        // Allowed by a rule, so it runs (in the parallel group) and is
+        // refused for its host.
+        ("web_fetch", r#"{"url": "http://localhost:1/"}"#),
+        ("read", r#"{"path": "missing.txt"}"#),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan).with_permissions(rules(
+        &["web_fetch(domain:localhost)"],
+        &["web_fetch(domain:blocked.example.org)"],
+        &[],
+    ));
+    let (_, events) = run_turn(agent, "go", |ev, _| {
+        ev.starts_with("ask:").then_some(Decision::Deny)
+    })
+    .await;
+    assert_eq!(
+        events[1..4],
+        [
+            "call:web_fetch:https://example.com/a",
+            // Read-only, so plan mode asks instead of refusing.
+            "ask:web_fetch:https://example.com/a [project: web_fetch(domain:example.com)]",
+            "error:The user denied this tool call.",
+        ]
+    );
+    assert_eq!(
+        events[4..6],
+        [
+            "call:web_fetch:https://blocked.example.org/",
+            DENIED_BY_RULE,
+        ]
+    );
+    assert_eq!(
+        events[6..8],
+        [
+            "call:web_fetch:http://localhost:1/",
+            "call:read:missing.txt"
+        ]
+    );
+    assert!(
+        events[8].starts_with("error:Error: web_fetch requires a public hostname"),
+        "{}",
+        events[8]
+    );
+    assert!(events[9].starts_with("error:"), "{}", events[9]);
 }

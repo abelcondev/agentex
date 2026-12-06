@@ -1,5 +1,6 @@
 //! The built-in tool set: bash (with bash_output/kill_shell for background
-//! shells), read, write, edit, glob, grep, todo_write.
+//! shells), read, write, edit, glob, grep, todo_write, and web_fetch (run
+//! by the agent, see [`crate::web`]).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -22,20 +23,23 @@ pub enum ToolKind {
     ReadOnly,
     Edit,
     Exec,
+    /// Reads from the network: asks unless allowed, also in plan mode.
+    Network,
 }
 
 pub fn kind(name: &str) -> ToolKind {
     match name {
         "write" | "edit" => ToolKind::Edit,
         "bash" => ToolKind::Exec,
+        "web_fetch" => ToolKind::Network,
         _ => ToolKind::ReadOnly,
     }
 }
 
-/// Tools that touch nothing but the filesystem, read-only, so consecutive calls
-/// can run at the same time (see [`execute_parallel`]).
+/// Read-only tools whose consecutive calls can run at the same time (see
+/// [`execute_parallel`]; web_fetch runs in the agent).
 pub fn parallel_safe(name: &str) -> bool {
-    matches!(name, "read" | "glob" | "grep")
+    matches!(name, "read" | "glob" | "grep" | "web_fetch")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +182,19 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
+            name: "web_fetch".into(),
+            description: "Fetch a URL and convert the page to markdown. With prompt, the prompt is answered from the page by a model and only the answer is returned; without it, the page text is returned (truncated to 30000 chars).\n\n- Fails on authenticated/private URLs: use gh or an MCP tool for those.\n- Fails on localhost and other hostnames without a dot; for a local server, use curl via bash.\n- HTTP is upgraded to HTTPS. Redirects to another host are returned to you rather than followed; call again with the redirect URL.\n- Responses are cached for 15 minutes per URL.".into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "The http(s) URL to fetch." },
+                    "prompt": { "type": "string", "description": "What to extract or answer from the page." }
+                },
+                "required": ["url"],
+                "additionalProperties": false
+            }),
+        },
+        ToolSpec {
             name: "todo_write".into(),
             description: "Replace the task list for the current work. Use it for multi-step tasks: keep exactly one item in_progress and mark items completed as soon as they are done.".into(),
             schema: json!({
@@ -214,6 +231,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "bash_output" | "kill_shell" => s("shell_id"),
         "read" | "write" | "edit" => s("path"),
         "glob" => s("pattern"),
+        "web_fetch" => s("url"),
         "grep" => match input["path"].as_str() {
             Some(p) => format!("{} in {p}", s("pattern")),
             None => s("pattern"),

@@ -10,6 +10,7 @@ pub mod provider;
 pub mod session;
 pub mod shell;
 pub mod tools;
+pub mod web;
 
 pub use agent::{Agent, AgentEvent, Command, Decision, Mode, SessionHandle};
 pub use config::{Config, ProviderConfig};

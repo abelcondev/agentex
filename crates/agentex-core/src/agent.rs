@@ -393,6 +393,14 @@ impl Agent {
                 None => None,
             };
             let o = match mcp_call {
+                None if name == "web_fetch" => {
+                    let result =
+                        crate::web::web_fetch(&input, &self.http, &self.provider, cancel).await;
+                    tools::finish(result.map(|(text, usage)| {
+                        self.add_usage(usage, tx);
+                        text
+                    }))
+                }
                 Some(result) => tools::finish(result.and_then(|(text, is_error)| {
                     if is_error {
                         Err(anyhow::anyhow!(text))
@@ -420,14 +428,44 @@ impl Agent {
         tool_result(id, content, is_error, tx)
     }
 
+    fn add_usage(&mut self, usage: Usage, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        if usage != Usage::default() {
+            self.usage.add(usage);
+            let _ = tx.send(AgentEvent::Usage(self.usage));
+        }
+    }
+
     /// Whether a call can join a group of parallel calls: it is
-    /// [`tools::parallel_safe`] and no deny or ask rule applies to it.
+    /// [`tools::parallel_safe`], no deny or ask rule applies to it, and, for
+    /// a network call, it is allowed without asking.
     fn parallel_ok(&self, (_, name, input): &(String, String, Value)) -> bool {
-        tools::parallel_safe(name)
-            && (self.mode == Mode::Bypass
-                || ![Behavior::Deny, Behavior::Ask]
-                    .into_iter()
-                    .any(|b| self.permissions.matches(b, name, input, &self.cwd)))
+        if !tools::parallel_safe(name) {
+            return false;
+        }
+        if self.mode == Mode::Bypass {
+            return true;
+        }
+        let rules = &self.permissions;
+        if [Behavior::Deny, Behavior::Ask]
+            .into_iter()
+            .any(|b| rules.matches(b, name, input, &self.cwd))
+        {
+            return false;
+        }
+        tools::kind(name) != ToolKind::Network || self.network_allowed(name, input)
+    }
+
+    /// A network call allowed by a rule, for the session, or because its URL
+    /// is a preapproved documentation page.
+    fn network_allowed(&self, name: &str, input: &Value) -> bool {
+        self.always_allow.contains(name)
+            || self
+                .permissions
+                .matches(Behavior::Allow, name, input, &self.cwd)
+            || input
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(crate::web::preapproved)
     }
 
     /// Runs [`parallel_ok`](Self::parallel_ok) calls at the same time. They
@@ -448,9 +486,20 @@ impl Agent {
                 diff: None,
             });
             let (name, input, cwd) = (name.clone(), input.clone(), self.cwd.clone());
-            tasks.push(tokio::task::spawn_blocking(move || {
-                tools::execute_parallel(&name, &input, &cwd)
-            }));
+            tasks.push(if name == "web_fetch" {
+                let (http, provider, cancel) =
+                    (self.http.clone(), self.provider.clone(), cancel.clone());
+                tokio::spawn(async move {
+                    let result = crate::web::web_fetch(&input, &http, &provider, &cancel).await;
+                    let usage = result.as_ref().map(|(_, u)| *u).unwrap_or_default();
+                    (tools::finish(result.map(|(text, _)| text)), None, usage)
+                })
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    let (out, read_path) = tools::execute_parallel(&name, &input, &cwd);
+                    (out, read_path, Usage::default())
+                })
+            });
         }
         let outputs = tokio::select! {
             _ = cancel.cancelled() => None,
@@ -461,10 +510,11 @@ impl Agent {
             let (content, is_error) = match outputs.as_ref().map(|o| &o[i]) {
                 None => ("Cancelled by user.".to_string(), true),
                 Some(Err(e)) => (format!("Error: tool panicked: {e}"), true),
-                Some(Ok((out, read_path))) => {
+                Some(Ok((out, read_path, usage))) => {
                     if let Some(p) = read_path {
                         self.state.mark_read(p.clone());
                     }
+                    self.add_usage(*usage, tx);
                     (out.content.clone(), out.is_error)
                 }
             };
@@ -549,11 +599,18 @@ impl Agent {
                         .await
                 }
                 (None, ToolKind::ReadOnly) => None,
+                // Read-only too, but asked about as outside plan mode.
+                (None, ToolKind::Network) => {
+                    self.check_network(name, input, summary, tx, cancel).await
+                }
                 (None, _) => Some(
                     "Refused: plan mode is read-only. Describe the change instead of making it."
                         .into(),
                 ),
             };
+        }
+        if kind == ToolKind::Network && mcp_destructive.is_none() {
+            return self.check_network(name, input, summary, tx, cancel).await;
         }
         if self.always_allow.contains(name)
             || rules.matches(Behavior::Allow, name, input, &self.cwd)
@@ -570,6 +627,23 @@ impl Agent {
         }
         let suggested = permissions::suggest(name, input, &self.cwd);
         self.ask(name, summary, diff, true, suggested, tx, cancel)
+            .await
+    }
+
+    /// A network call runs if [allowed](Self::network_allowed), else asks.
+    async fn check_network(
+        &mut self,
+        name: &str,
+        input: &Value,
+        summary: &str,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        if self.network_allowed(name, input) {
+            return None;
+        }
+        let suggested = permissions::suggest(name, input, &self.cwd);
+        self.ask(name, summary, None, true, suggested, tx, cancel)
             .await
     }
 
