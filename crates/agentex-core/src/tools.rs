@@ -1,6 +1,6 @@
 //! The built-in tool set: bash (with bash_output/kill_shell for background
-//! shells), read, write, edit, glob, grep, todo_write, and web_fetch (run
-//! by the agent, see [`crate::web`]).
+//! shells), read, write, edit, glob, grep, todo_write, and web_fetch and
+//! ask_user_question (run by the agent, see [`crate::web`] and [`crate::ask`]).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -217,6 +217,7 @@ pub fn specs() -> Vec<ToolSpec> {
                 "additionalProperties": false
             }),
         },
+        crate::ask::spec(),
     ]
 }
 
@@ -232,6 +233,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "read" | "write" | "edit" => s("path"),
         "glob" => s("pattern"),
         "web_fetch" => s("url"),
+        crate::ask::TOOL => crate::ask::summarize(input),
         "grep" => match input["path"].as_str() {
             Some(p) => format!("{} in {p}", s("pattern")),
             None => s("pattern"),

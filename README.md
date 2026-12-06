@@ -14,10 +14,21 @@ agent, without the browser, emulator, document or presentation plugins.
 ### Tools
 
 `bash` (with `bash_output`/`kill_shell` for background commands), `read`,
-`write`, `edit`, `glob`, `grep`, `todo_write`, plus the tools of any configured
+`write`, `edit`, `glob`, `grep`, `todo_write`, `web_fetch`,
+`ask_user_question`, plus the tools of any configured
 [MCP servers](#mcp-servers-optional). `glob` and
 `grep` respect `.gitignore`. `edit` and `write` require the file to have been
 read first.
+
+`ask_user_question` (ZCode's AskUserQuestion) lets the model ask 1-4
+multiple-choice questions; the answers go back as the tool result. It never
+needs permission and works in every mode, plan mode included. The app shows a
+card with the options (click to pick; a lone single-choice question is
+answered by the click) and an "Other" box for your own answer; Esc skips. The
+CLI lists numbered options: type a number (comma-separated for a multi-choice
+question) or your own answer; an empty line skips the question and end of
+input skips the rest. Skipped questions are reported to the model as
+unanswered, not as a refusal.
 
 ### Permission modes
 
@@ -77,6 +88,7 @@ provider name), never to the config file.
 | ⌘N | New session |
 | ⌘O | Open a folder |
 | Enter / A / P / Esc | On a permission card: allow / allow this session / always allow in this project / deny |
+| Esc | On a question card: skip the questions |
 
 A permission card takes focus when it appears, so its keys answer it; focus
 goes back to the message box afterwards.
