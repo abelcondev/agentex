@@ -1,10 +1,12 @@
 //! Minimal terminal front end for agentex-core.
 //!
-//! agentex [--provider NAME] [--mode ask|edits|plan|bypass] [-p PROMPT]
+//! agentex [--provider NAME] [--model ID] [--mode ask|edits|plan|bypass]
+//!         [--continue | --resume [ID]] [-p PROMPT]
 
 use std::io::Write;
 
-use agentex_core::{Agent, AgentEvent, Command, Config, Decision, Mode, SessionHandle};
+use agentex_core::message::{Block, Role};
+use agentex_core::{Agent, AgentEvent, Command, Config, Decision, Mode, Session, SessionHandle, session};
 use anyhow::{Result, bail};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 
@@ -17,25 +19,38 @@ const RESET: &str = "\x1b[0m";
 async fn main() -> Result<()> {
     let mut provider = None;
     let mut model = None;
-    let mut mode = Mode::Default;
+    let mut mode = None;
     let mut one_shot = None;
-    let mut args = std::env::args().skip(1);
+    let mut resume: Option<Resume> = None;
+    let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
+            "-c" | "--continue" => resume = Some(Resume::Latest),
+            "-r" | "--resume" => {
+                resume = Some(match args.next_if(|n| !n.starts_with('-')) {
+                    Some(id) => Resume::Id(id),
+                    None => Resume::Pick,
+                })
+            }
             "--provider" => provider = args.next(),
             "--model" => model = args.next(),
             "--mode" => {
-                mode = match args.next().as_deref() {
+                mode = Some(match args.next().as_deref() {
                     Some("ask") => Mode::Default,
                     Some("edits") => Mode::AcceptEdits,
                     Some("plan") => Mode::Plan,
                     Some("bypass") => Mode::Bypass,
                     other => bail!("unknown mode {other:?}"),
-                }
+                })
             }
             "-p" => one_shot = args.next(),
             "-h" | "--help" => {
-                println!("agentex [--provider NAME] [--model ID] [--mode ask|edits|plan|bypass] [-p PROMPT]");
+                println!(
+                    "agentex [--provider NAME] [--model ID] [--mode ask|edits|plan|bypass]\n        \
+                     [-c|--continue] [-r|--resume [ID]] [-p PROMPT]\n\n\
+                     --continue      resume the latest session in this folder\n\
+                     --resume [ID]   resume a session (without ID: pick one for this folder)"
+                );
                 return Ok(());
             }
             other => bail!("unknown argument {other}"),
@@ -43,15 +58,57 @@ async fn main() -> Result<()> {
     }
 
     let config = Config::load()?;
-    let mut provider = config.provider(provider.as_deref())?;
-    if let Some(m) = model {
-        provider.model = m;
-    }
-    println!("{DIM}agentex · {} · {} · mode {}{RESET}", provider.name, provider.model, mode.label());
-    let mut agent = Agent::new(provider, std::env::current_dir()?);
-    agent.mode = mode;
-    let (session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    let cwd = std::env::current_dir()?;
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    let saved = match resume {
+        None => None,
+        Some(Resume::Id(id)) => Some(Session::load(&id)?),
+        Some(Resume::Latest) => match session::latest(&cwd) {
+            Some(m) => Some(Session::load(&m.id)?),
+            None => bail!("no saved sessions for {}", cwd.display()),
+        },
+        Some(Resume::Pick) => match pick_session(&cwd, &mut stdin).await? {
+            Some(id) => Some(Session::load(&id)?),
+            None => return Ok(()),
+        },
+    };
+
+    // An explicit --provider wins; otherwise a resumed session keeps its own
+    // provider and model when that provider still exists.
+    let keep_saved = provider.is_none()
+        && saved.as_ref().is_some_and(|s| config.providers.contains_key(&s.provider));
+    let mut cfg = match (&saved, keep_saved) {
+        (Some(s), true) => {
+            let mut p = config.provider(Some(&s.provider))?;
+            if std::env::var("AGENTEX_MODEL").is_err() {
+                p.model = s.model.clone();
+            }
+            p
+        }
+        _ => config.provider(provider.as_deref())?,
+    };
+    if let Some(m) = model {
+        cfg.model = m;
+    }
+    let mut agent = match saved {
+        Some(s) => {
+            print_recap(&s);
+            Agent::resume(s, cfg)
+        }
+        None => Agent::new(cfg, cwd),
+    };
+    if let Some(m) = mode {
+        agent.mode = m;
+    }
+    println!(
+        "{DIM}agentex · {} · {} · mode {} · session {}{RESET}",
+        agent.provider.name,
+        agent.provider.model,
+        agent.mode.label(),
+        agent.session_id
+    );
+    let (session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
 
     loop {
         let prompt = match one_shot.take() {
@@ -62,6 +119,7 @@ async fn main() -> Result<()> {
                 match stdin.next_line().await? {
                     Some(l) if l.trim() == "/clear" => {
                         session.send(Command::Clear);
+                        println!("{DIM}[new session]{RESET}");
                         continue;
                     }
                     Some(l) if l.trim() == "/exit" => break,
@@ -78,6 +136,59 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+enum Resume {
+    Latest,
+    Pick,
+    Id(String),
+}
+
+/// Lists this folder's sessions and reads a choice. `None` if there are none
+/// or the user picks nothing.
+async fn pick_session(cwd: &std::path::Path, stdin: &mut Lines<BufReader<Stdin>>) -> Result<Option<String>> {
+    let sessions = session::list(Some(cwd));
+    if sessions.is_empty() {
+        println!("no saved sessions for {}", cwd.display());
+        return Ok(None);
+    }
+    for (i, s) in sessions.iter().take(20).enumerate() {
+        println!(
+            "{CYAN}{:>2}{RESET}  {}  {DIM}{} · {} · {}{RESET}",
+            i + 1,
+            if s.title.is_empty() { "(untitled)" } else { &s.title },
+            session::ago(s.updated_at),
+            s.model,
+            s.id
+        );
+    }
+    print!("resume which? [1] ");
+    std::io::stdout().flush()?;
+    let answer = stdin.next_line().await?.unwrap_or_default();
+    let answer = answer.trim();
+    let n: usize = if answer.is_empty() { 1 } else { answer.parse().unwrap_or(0) };
+    Ok(sessions.get(n.wrapping_sub(1)).filter(|_| n <= 20).map(|s| s.id.clone()))
+}
+
+/// Shows the tail of a resumed conversation.
+fn print_recap(s: &Session) {
+    println!("{DIM}resumed {} · {} · {} messages{RESET}", s.id, s.cwd.display(), s.history.len());
+    let texts: Vec<(Role, &str)> = s
+        .history
+        .iter()
+        .flat_map(|m| m.content.iter().map(move |b| (m.role, b)))
+        .filter_map(|(role, b)| match b {
+            Block::Text { text } => Some((role, text.as_str())),
+            _ => None,
+        })
+        .collect();
+    for (role, text) in &texts[texts.len().saturating_sub(4)..] {
+        let text: String = text.lines().take(8).collect::<Vec<_>>().join("\n");
+        match role {
+            Role::User => println!("\n{CYAN}›{RESET} {text}"),
+            Role::Assistant => println!("{text}"),
+        }
+    }
 }
 
 async fn run_turn(

@@ -12,9 +12,11 @@ use tokio_util::sync::CancellationToken;
 use crate::config::ProviderConfig;
 use crate::message::{Block, Message, Role, StopReason, Usage};
 use crate::provider::{self, Request, StreamEvent, ToolSpec};
+use crate::session::{self, Session};
 use crate::tools::{self, Todo, ToolKind, ToolState};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Ask before edits and shell commands.
     Default,
@@ -80,6 +82,9 @@ pub enum AgentEvent {
 }
 
 pub struct Agent {
+    /// Id of the saved session file; changes on [`Agent::clear`].
+    pub session_id: String,
+    created_at: u64,
     pub provider: ProviderConfig,
     pub cwd: PathBuf,
     pub mode: Mode,
@@ -94,6 +99,8 @@ pub struct Agent {
 impl Agent {
     pub fn new(provider: ProviderConfig, cwd: PathBuf) -> Self {
         Self {
+            session_id: session::new_id(),
+            created_at: session::now_ms(),
             provider,
             cwd,
             mode: Mode::Default,
@@ -106,10 +113,53 @@ impl Agent {
         }
     }
 
+    /// Continues a saved session. `provider` is the one to use from now on
+    /// (usually the saved one, unless the caller overrides it).
+    pub fn resume(session: Session, provider: ProviderConfig) -> Self {
+        let mut agent = Self::new(provider, session.cwd);
+        agent.session_id = session.id;
+        agent.created_at = session.created_at;
+        agent.mode = session.mode;
+        agent.usage = session.usage;
+        agent.state.todos = last_todos(&session.history);
+        agent.history = session.history;
+        agent
+    }
+
+    /// Starts a new conversation (and a new session file).
     pub fn clear(&mut self) {
         self.history.clear();
         self.state = ToolState::default();
         self.usage = Usage::default();
+        self.session_id = session::new_id();
+        self.created_at = session::now_ms();
+    }
+
+    pub fn to_session(&self) -> Session {
+        Session {
+            id: self.session_id.clone(),
+            cwd: self.cwd.clone(),
+            title: session::title_from(&self.history),
+            provider: self.provider.name.clone(),
+            model: self.provider.model.clone(),
+            mode: self.mode,
+            created_at: self.created_at,
+            updated_at: session::now_ms(),
+            usage: self.usage,
+            history: self.history.clone(),
+        }
+    }
+
+    /// Saves the session; empty conversations are not written.
+    pub fn save(&self) -> anyhow::Result<()> {
+        if self.history.is_empty() {
+            return Ok(());
+        }
+        self.to_session().save()
+    }
+
+    pub fn todos(&self) -> &[Todo] {
+        &self.state.todos
     }
 
     pub async fn run_turn(
@@ -218,6 +268,9 @@ impl Agent {
                 break;
             }
         }
+        if let Err(e) = self.save() {
+            let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
+        }
         let _ = tx.send(AgentEvent::TurnEnded);
     }
 
@@ -260,6 +313,29 @@ impl Agent {
             Decision::Deny => Some("The user denied this tool call.".into()),
         }
     }
+}
+
+/// Todos from the last successful `todo_write` call in `history`.
+fn last_todos(history: &[Message]) -> Vec<Todo> {
+    let failed: HashSet<&str> = history
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::ToolResult { tool_use_id, is_error: true, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    history
+        .iter()
+        .rev()
+        .flat_map(|m| m.content.iter().rev())
+        .find_map(|b| match b {
+            Block::ToolUse { id, name, input } if name == "todo_write" && !failed.contains(id.as_str()) => {
+                serde_json::from_value(input["todos"].clone()).ok()
+            }
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 pub enum Command {

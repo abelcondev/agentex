@@ -1,0 +1,207 @@
+//! Session persistence: one JSON file per conversation under
+//! `~/.local/share/agentex/sessions/` (or `$AGENTEX_DATA_DIR/sessions/`).
+//!
+//! History is stored exactly as it was sent, including thinking blocks and
+//! their signatures, so a resumed conversation replays byte-for-byte.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
+
+use crate::agent::Mode;
+use crate::message::{Block, Message, Role, Usage};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Session {
+    pub id: String,
+    pub cwd: PathBuf,
+    /// Short label: the first user prompt.
+    #[serde(default)]
+    pub title: String,
+    pub provider: String,
+    pub model: String,
+    pub mode: Mode,
+    /// Unix milliseconds.
+    pub created_at: u64,
+    pub updated_at: u64,
+    #[serde(default)]
+    pub usage: Usage,
+    #[serde(default)]
+    pub history: Vec<Message>,
+}
+
+/// A session without its history, for listings.
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionMeta {
+    pub id: String,
+    pub cwd: PathBuf,
+    #[serde(default)]
+    pub title: String,
+    pub provider: String,
+    pub model: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+pub fn sessions_dir() -> PathBuf {
+    let base = std::env::var_os("AGENTEX_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".local")
+                .join("share")
+                .join("agentex")
+        });
+    base.join("sessions")
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A sortable, filename-safe id such as `20261205-143012-3f9a`.
+pub fn new_id() -> String {
+    let now = chrono::Local::now();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    format!("{}-{:04x}", now.format("%Y%m%d-%H%M%S"), (nanos ^ std::process::id()) & 0xffff)
+}
+
+fn path_for(id: &str) -> Result<PathBuf> {
+    if id.is_empty() || id.contains(['/', '\\']) || id.starts_with('.') {
+        return Err(anyhow!("invalid session id '{id}'"));
+    }
+    Ok(sessions_dir().join(format!("{id}.json")))
+}
+
+/// First user text in the history, on one line, at most 80 chars.
+pub fn title_from(history: &[Message]) -> String {
+    let text = history
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .flat_map(|m| &m.content)
+        .find_map(|b| match b {
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(80) {
+        Some((i, _)) => format!("{}…", &line[..i]),
+        None => line,
+    }
+}
+
+impl Session {
+    /// Writes the session atomically (temp file + rename).
+    pub fn save(&self) -> Result<()> {
+        let path = path_for(&self.id)?;
+        let dir = path.parent().expect("sessions dir");
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(self)?)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn load(id: &str) -> Result<Self> {
+        let path = path_for(id)?;
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("no session '{id}' ({})", path.display()))?;
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+}
+
+/// Saved sessions, most recently updated first; only those for `cwd` if given.
+/// Unreadable files are skipped.
+pub fn list(cwd: Option<&Path>) -> Vec<SessionMeta> {
+    let Ok(entries) = std::fs::read_dir(sessions_dir()) else {
+        return Vec::new();
+    };
+    let mut out: Vec<SessionMeta> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .filter(|m: &SessionMeta| cwd.is_none_or(|c| m.cwd == c))
+        .collect();
+    out.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+    out
+}
+
+/// The most recently updated session for `cwd`.
+pub fn latest(cwd: &Path) -> Option<SessionMeta> {
+    list(Some(cwd)).into_iter().next()
+}
+
+/// "just now", "5m ago", "3h ago", "2d ago", or a date.
+pub fn ago(ms: u64) -> String {
+    let secs = now_ms().saturating_sub(ms) / 1000;
+    match secs {
+        0..60 => "just now".into(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86_400 => format!("{}h ago", secs / 3600),
+        86_400..604_800 => format!("{}d ago", secs / 86_400),
+        _ => chrono::DateTime::from_timestamp_millis(ms as i64)
+            .map(|d| d.with_timezone(&chrono::Local).format("%Y-%m-%d").to_string())
+            .unwrap_or_default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::message::Block;
+
+    #[test]
+    fn round_trip_keeps_thinking_and_lists_by_cwd() {
+        let dir = std::env::temp_dir().join(format!("agentex-test-{}", new_id()));
+        // SAFETY: only this test touches AGENTEX_DATA_DIR.
+        unsafe { std::env::set_var("AGENTEX_DATA_DIR", &dir) };
+
+        let history = vec![
+            Message::user_text("  fix the\nbug  "),
+            Message {
+                role: Role::Assistant,
+                content: vec![
+                    Block::Thinking { thinking: "hmm".into(), signature: Some("sig==".into()) },
+                    Block::RedactedThinking { data: "xyz".into() },
+                    Block::Text { text: "done".into() },
+                ],
+            },
+        ];
+        let s = Session {
+            id: new_id(),
+            cwd: PathBuf::from("/tmp/proj"),
+            title: title_from(&history),
+            provider: "anthropic".into(),
+            model: "m".into(),
+            mode: Mode::Plan,
+            created_at: 1,
+            updated_at: now_ms(),
+            usage: Usage { input_tokens: 5, output_tokens: 7, cache_read_tokens: 0 },
+            history,
+        };
+        assert_eq!(s.title, "fix the bug");
+        s.save().unwrap();
+
+        let back = Session::load(&s.id).unwrap();
+        assert_eq!(serde_json::to_value(&back.history).unwrap(), serde_json::to_value(&s.history).unwrap());
+        assert_eq!(back.mode, Mode::Plan);
+        assert_eq!(back.usage.output_tokens, 7);
+
+        assert_eq!(list(Some(Path::new("/tmp/proj"))).len(), 1);
+        assert!(list(Some(Path::new("/elsewhere"))).is_empty());
+        assert_eq!(latest(Path::new("/tmp/proj")).unwrap().id, s.id);
+        assert!(Session::load("../etc").is_err());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
