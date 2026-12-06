@@ -126,6 +126,24 @@ a `v` (like `glm-4.6v`). A prompt with images to a text-only model is refused
 with an error, `read` of an image fails, and images already in the
 conversation (after a model switch) are left out of the request with a note.
 
+### Messages while the agent works
+
+Like ZCode, you can keep typing while a turn runs. `followup` in the config
+file says what happens to a message sent then:
+
+- `followup = "queue"` (default): it waits and starts the next turn when the
+  running one ends.
+- `followup = "guide"`: it joins the running turn, sent to the model with the
+  next tool results. If the turn ends first, it is queued instead. Messages
+  with images and slash commands are always queued.
+
+In the app, waiting messages show above the message box (**Edit** takes one
+back into it), and **While working: queue/guide** under the box switches the
+setting. In the CLI, a line typed during a turn is sent the same way;
+`/new`, `/compact` and the like wait for the turn to end. Stopping a turn (Esc,
+Ctrl+C), or a failed request, sends nothing more: the app puts the waiting
+messages back into the message box, the CLI prints them.
+
 ### Rewind
 
 Like ZCode, every prompt starts a checkpoint: the first time `write` or `edit`

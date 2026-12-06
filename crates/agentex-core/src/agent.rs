@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::ask::{Answers, Question};
 use crate::checkpoint::{self, Action, Checkpoint, Scope};
 use crate::config::{ProviderConfig, SearchApi};
+use crate::followup::{Followup, Inbox, Pending};
 use crate::hooks::{self, Event as HookEvent, Hooks, Permission, RequestDecision};
 use crate::image::ImageSource;
 use crate::mcp::Mcp;
@@ -205,6 +206,17 @@ pub enum AgentEvent {
         marks: Vec<(usize, u32)>,
         todos: Vec<Todo>,
     },
+    /// A message sent during a turn ([`SessionHandle::follow_up`]) went to
+    /// the model: into the running turn when `guided`, else as the prompt of
+    /// the turn that starts next.
+    FollowupSent {
+        id: u64,
+        text: String,
+        guided: bool,
+    },
+    /// The turn was cancelled or failed, so these messages were not sent;
+    /// UIs give them back to the user.
+    FollowupsDropped(Vec<Pending>),
     /// Cumulative usage for the session.
     Usage(Usage),
     Error(String),
@@ -248,6 +260,8 @@ pub struct Agent {
     ask_lock: Arc<tokio::sync::Mutex<()>>,
     /// Set for a subagent: the description its parent gave it.
     subagent: Option<String>,
+    /// Messages sent during the turn; guides join it (main agent only).
+    inbox: Option<Inbox>,
 }
 
 /// What the permission rules and the mode say about a call.
@@ -297,6 +311,7 @@ impl Agent {
                 .unwrap_or_default(),
             ask_lock: Arc::default(),
             subagent: None,
+            inbox: None,
         }
     }
 
@@ -510,12 +525,14 @@ impl Agent {
         })
     }
 
+    /// Runs one prompt to the end of its turn. Returns false when the turn
+    /// failed or was cancelled.
     pub async fn run_turn(
         &mut self,
         prompt: impl Into<Prompt>,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
-    ) {
+    ) -> bool {
         let Prompt {
             text: prompt,
             images,
@@ -529,7 +546,7 @@ impl Agent {
                 self.provider.model
             )));
             let _ = tx.send(AgentEvent::TurnEnded);
-            return;
+            return false;
         }
         if let Some(source) = self.session_start.take() {
             for w in crate::skills::discover(&self.cwd).warnings {
@@ -564,7 +581,7 @@ impl Agent {
                 "Prompt blocked by a UserPromptSubmit hook: {reason}"
             )));
             let _ = tx.send(AgentEvent::TurnEnded);
-            return;
+            return !cancel.is_cancelled();
         }
         // The APIs refuse an empty text block; an image alone is a prompt.
         let mut content = if prompt.is_empty() && !images.is_empty() {
@@ -618,21 +635,23 @@ impl Agent {
             self.specs = tools::specs();
             self.specs.extend(mcp.specs());
         }
-        self.run_loop(&system, tx, cancel).await;
+        let ok = self.run_loop(&system, tx, cancel).await;
         if let Err(e) = self.save() {
             let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
         }
         let _ = tx.send(AgentEvent::TurnEnded);
+        ok && !cancel.is_cancelled()
     }
 
     /// Requests and tool calls until the model stops asking for tools, the
-    /// turn is cancelled or a request fails.
+    /// turn is cancelled or a request fails. Returns false when a request
+    /// failed.
     async fn run_loop(
         &mut self,
         system: &str,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
-    ) {
+    ) -> bool {
         let mut stop_continuations = 0;
         // The mode can change mid-turn (enter_plan_mode, an approved plan),
         // and the system prompt says what it allows.
@@ -694,7 +713,7 @@ impl Agent {
                         if !cancel.is_cancelled() {
                             let _ = tx.send(AgentEvent::Error(format!("{e:#}")));
                         }
-                        break;
+                        return false;
                     }
                 };
             self.usage.add(out.usage);
@@ -767,6 +786,11 @@ impl Agent {
                 }
                 results.extend(self.run_parallel(group, tx, cancel).await);
             }
+            if !cancel.is_cancelled() {
+                // Messages the user sent to guide the turn go with the
+                // results, as ZCode sends them.
+                results.extend(self.take_guides(tx, cancel).await);
+            }
             self.history.push(Message {
                 role: Role::User,
                 content: results,
@@ -775,6 +799,53 @@ impl Agent {
                 break;
             }
         }
+        true
+    }
+
+    /// The guides sent during the turn, as text for the model, after their
+    /// UserPromptSubmit hooks.
+    async fn take_guides(
+        &mut self,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Vec<Block> {
+        let Some(inbox) = self.inbox.clone() else {
+            return Vec::new();
+        };
+        let mut blocks = Vec::new();
+        for g in inbox.take_guides() {
+            let text = g.prompt.text.clone();
+            let out = self
+                .run_hooks(
+                    HookEvent::UserPromptSubmit,
+                    None,
+                    json!({ "prompt": text }),
+                    tx,
+                    cancel,
+                )
+                .await;
+            if out.blocked {
+                let reason = out.block_reason("no reason given");
+                let _ = tx.send(AgentEvent::Notice(format!(
+                    "Message blocked by a UserPromptSubmit hook: {reason}"
+                )));
+                let _ = tx.send(AgentEvent::FollowupsDropped(vec![g]));
+                continue;
+            }
+            blocks.push(Block::Text {
+                text: crate::followup::wrap_guide(&text),
+            });
+            blocks.extend(
+                hooks::context_text(HookEvent::UserPromptSubmit, &out.contexts)
+                    .map(|text| Block::Text { text }),
+            );
+            let _ = tx.send(AgentEvent::FollowupSent {
+                id: g.id,
+                text,
+                guided: true,
+            });
+        }
+        blocks
     }
 
     /// Whether a call launches a subagent. A subagent's own `agent` calls
@@ -1837,6 +1908,9 @@ pub enum Command {
     },
     /// Lists the checkpoints, oldest first.
     Checkpoints(oneshot::Sender<Vec<checkpoint::Summary>>),
+    /// Sends the waiting follow-ups if no turn is running (sent by
+    /// [`SessionHandle::follow_up`]).
+    RunPending,
 }
 
 /// Runs an [`Agent`] on a tokio runtime and talks to it over channels, so a UI
@@ -1845,6 +1919,7 @@ pub enum Command {
 pub struct SessionHandle {
     cmd: mpsc::UnboundedSender<Command>,
     cancel: Arc<Mutex<CancellationToken>>,
+    inbox: Inbox,
 }
 
 impl SessionHandle {
@@ -1856,14 +1931,51 @@ impl SessionHandle {
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let cancel = Arc::new(Mutex::new(CancellationToken::new()));
         let slot = cancel.clone();
+        let inbox = Inbox::default();
+        agent.inbox = Some(inbox.clone());
+        let queue = inbox.clone();
         rt.spawn(async move {
+            // Runs `first` (if any), then the waiting follow-ups one turn
+            // each, until one fails or is cancelled: then the rest are
+            // dropped and given back.
+            async fn run(
+                agent: &mut Agent,
+                first: Option<Prompt>,
+                queue: &Inbox,
+                slot: &Mutex<CancellationToken>,
+                ev_tx: &mpsc::UnboundedSender<AgentEvent>,
+            ) {
+                let mut next = first;
+                loop {
+                    let prompt = match next.take() {
+                        Some(p) => p,
+                        None => match queue.pop() {
+                            Some(p) => {
+                                let _ = ev_tx.send(AgentEvent::FollowupSent {
+                                    id: p.id,
+                                    text: p.prompt.text.clone(),
+                                    guided: false,
+                                });
+                                p.prompt
+                            }
+                            None => return,
+                        },
+                    };
+                    let token = CancellationToken::new();
+                    *slot.lock().unwrap() = token.clone();
+                    if !agent.run_turn(prompt, ev_tx, &token).await {
+                        let dropped = queue.take_all();
+                        if !dropped.is_empty() {
+                            let _ = ev_tx.send(AgentEvent::FollowupsDropped(dropped));
+                        }
+                        return;
+                    }
+                }
+            }
             while let Some(cmd) = cmd_rx.recv().await {
                 match cmd {
-                    Command::Prompt(p) => {
-                        let token = CancellationToken::new();
-                        *slot.lock().unwrap() = token.clone();
-                        agent.run_turn(p, &ev_tx, &token).await;
-                    }
+                    Command::Prompt(p) => run(&mut agent, Some(p), &queue, &slot, &ev_tx).await,
+                    Command::RunPending => run(&mut agent, None, &queue, &slot, &ev_tx).await,
                     Command::SetMode(m) => agent.set_mode(m),
                     Command::SetProvider(p) => agent.provider = p,
                     Command::Compact => {
@@ -1903,6 +2015,7 @@ impl SessionHandle {
             Self {
                 cmd: cmd_tx,
                 cancel,
+                inbox,
             },
             ev_rx,
         )
@@ -1910,6 +2023,28 @@ impl SessionHandle {
 
     pub fn send(&self, cmd: Command) {
         let _ = self.cmd.send(cmd);
+    }
+
+    /// Sends a message while a turn may be running: `Guide` joins the
+    /// running turn at its next step, `Queue` (and a guide the turn ends
+    /// without taking) starts a turn of its own afterwards. With no turn
+    /// running it is sent right away. Answered with
+    /// [`AgentEvent::FollowupSent`], or [`AgentEvent::FollowupsDropped`] if
+    /// the turn is cancelled or fails first.
+    pub fn follow_up(&self, prompt: Prompt, mode: Followup) -> Pending {
+        let pending = self.inbox.push(prompt, mode);
+        let _ = self.cmd.send(Command::RunPending);
+        pending
+    }
+
+    /// Takes back a message [`Self::follow_up`] has not sent yet.
+    pub fn remove_pending(&self, id: u64) -> Option<Pending> {
+        self.inbox.remove(id)
+    }
+
+    /// The messages waiting to be sent, oldest first.
+    pub fn pending(&self) -> Vec<Pending> {
+        self.inbox.list()
     }
 
     pub fn cancel(&self) {

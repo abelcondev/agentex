@@ -1,0 +1,169 @@
+//! Messages the user sends while a turn runs, like ZCode: each is either
+//! queued (it starts the next turn) or guides the running turn (it is sent
+//! to the model with the next tool results). A guide the turn ends without
+//! taking falls back to the queue.
+
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+
+use crate::agent::Prompt;
+
+/// How a message sent during a turn is delivered (`followup` in the config).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Followup {
+    /// Starts a new turn once the running one ends.
+    #[default]
+    Queue,
+    /// Joins the running turn at its next step.
+    Guide,
+}
+
+impl Followup {
+    pub fn label(self) -> &'static str {
+        match self {
+            Followup::Queue => "queue",
+            Followup::Guide => "guide",
+        }
+    }
+
+    pub fn toggle(self) -> Followup {
+        match self {
+            Followup::Queue => Followup::Guide,
+            Followup::Guide => Followup::Queue,
+        }
+    }
+}
+
+/// A message waiting to be sent.
+#[derive(Clone, Debug)]
+pub struct Pending {
+    pub id: u64,
+    pub prompt: Prompt,
+    /// As admitted: a guide with images or a slash command is queued.
+    pub mode: Followup,
+}
+
+/// The messages waiting for the session, shared by its
+/// [`crate::SessionHandle`] and the agent's loop.
+#[derive(Clone, Default)]
+pub struct Inbox(Arc<Mutex<State>>);
+
+#[derive(Default)]
+struct State {
+    next_id: u64,
+    items: Vec<Pending>,
+}
+
+impl Inbox {
+    /// Adds a message and returns its id. Images and slash commands can't
+    /// join a running turn, so those are queued whatever `mode` says.
+    pub fn push(&self, prompt: Prompt, mode: Followup) -> Pending {
+        let mode = if !prompt.images.is_empty() || prompt.text.trim_start().starts_with('/') {
+            Followup::Queue
+        } else {
+            mode
+        };
+        let mut s = self.0.lock().unwrap();
+        s.next_id += 1;
+        let pending = Pending {
+            id: s.next_id,
+            prompt,
+            mode,
+        };
+        s.items.push(pending.clone());
+        pending
+    }
+
+    /// Takes a message back before it is sent.
+    pub fn remove(&self, id: u64) -> Option<Pending> {
+        let mut s = self.0.lock().unwrap();
+        let at = s.items.iter().position(|p| p.id == id)?;
+        Some(s.items.remove(at))
+    }
+
+    /// The messages waiting, oldest first.
+    pub fn list(&self) -> Vec<Pending> {
+        self.0.lock().unwrap().items.clone()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().items.is_empty()
+    }
+
+    /// Takes the guides, oldest first; queued messages stay.
+    pub(crate) fn take_guides(&self) -> Vec<Pending> {
+        let mut s = self.0.lock().unwrap();
+        let (guides, rest) = std::mem::take(&mut s.items)
+            .into_iter()
+            .partition(|p| p.mode == Followup::Guide);
+        s.items = rest;
+        guides
+    }
+
+    /// Takes the oldest message, guide or not: a guide left when its turn
+    /// ended is sent as a prompt of its own.
+    pub(crate) fn pop(&self) -> Option<Pending> {
+        let mut s = self.0.lock().unwrap();
+        (!s.items.is_empty()).then(|| s.items.remove(0))
+    }
+
+    pub(crate) fn take_all(&self) -> Vec<Pending> {
+        std::mem::take(&mut self.0.lock().unwrap().items)
+    }
+}
+
+const GUIDE_PREFIX: &str = "The user sent a new message while you were working: ";
+const GUIDE_SUFFIX: &str = "\n\nThis is how agentex surfaces messages the user sends mid-turn — within the running turn, alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.";
+
+/// A guide as the model sees it (ZCode's wording).
+pub fn wrap_guide(text: &str) -> String {
+    format!("{GUIDE_PREFIX}{text}{GUIDE_SUFFIX}")
+}
+
+/// The user's words in a guide's text; `None` for other text.
+pub fn unwrap_guide(text: &str) -> Option<&str> {
+    text.strip_prefix(GUIDE_PREFIX)?.strip_suffix(GUIDE_SUFFIX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guides_wrap_and_unwrap() {
+        let w = wrap_guide("use tabs");
+        assert!(w.contains("use tabs"));
+        assert_eq!(unwrap_guide(&w), Some("use tabs"));
+        assert_eq!(unwrap_guide("use tabs"), None);
+    }
+
+    #[test]
+    fn inbox_keeps_order_and_splits_guides() {
+        let inbox = Inbox::default();
+        let a = inbox.push("first".into(), Followup::Queue);
+        let b = inbox.push("steer".into(), Followup::Guide);
+        let c = inbox.push("/compact".into(), Followup::Guide);
+        assert_eq!(c.mode, Followup::Queue, "slash commands are queued");
+        let guides = inbox.take_guides();
+        assert_eq!(guides.iter().map(|p| p.id).collect::<Vec<_>>(), [b.id]);
+        assert_eq!(inbox.pop().map(|p| p.id), Some(a.id));
+        assert!(inbox.remove(c.id).is_some());
+        assert!(inbox.is_empty());
+        assert!(inbox.pop().is_none());
+    }
+
+    #[test]
+    fn images_are_queued() {
+        let inbox = Inbox::default();
+        let p = Prompt {
+            text: "look".into(),
+            images: vec![crate::image::ImageSource::Base64 {
+                media_type: "image/png".into(),
+                data: String::new(),
+            }],
+        };
+        assert_eq!(inbox.push(p, Followup::Guide).mode, Followup::Queue);
+    }
+}

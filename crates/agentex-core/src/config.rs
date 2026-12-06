@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::followup::Followup;
 use crate::mcp::ServerConfig;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +91,8 @@ struct FileConfig {
     #[serde(default)]
     mcp_servers: BTreeMap<String, ServerConfig>,
     web_search: Option<SearchApi>,
+    #[serde(default)]
+    followup: Followup,
 }
 
 #[derive(Clone, Debug)]
@@ -103,6 +106,8 @@ pub struct Config {
     /// The search API for web_search when the provider has no native search:
     /// `[web_search]`, else one whose key is in the environment.
     pub web_search: Option<SearchApi>,
+    /// How messages sent while a turn runs are delivered (`followup`).
+    pub followup: Followup,
 }
 
 /// A plain provider: no Anthropic-only extras.
@@ -340,7 +345,16 @@ impl Config {
             in_file,
             mcp_servers: file.mcp_servers,
             web_search: file.web_search.or_else(SearchApi::detect),
+            followup: file.followup,
         })
+    }
+
+    /// Writes `followup = "<mode>"` to the config file, keeping the rest.
+    pub fn save_followup(mode: Followup) -> Result<()> {
+        let path = config_path();
+        let mut doc = read_doc(&path)?;
+        doc["followup"] = toml_edit::value(mode.label());
+        write_doc(&path, &doc)
     }
 
     /// Writes `p` to the config file as `[providers.<name>]`, replacing any
