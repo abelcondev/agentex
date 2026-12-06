@@ -43,6 +43,7 @@ pub(crate) const NEVER: &[&str] = &[
     crate::ask::TOOL,
     crate::plan::ENTER_TOOL,
     crate::plan::EXIT_TOOL,
+    crate::workflow::TOOL,
     crate::control::LIST,
     crate::control::READ,
     crate::control::CREATE,
@@ -570,6 +571,8 @@ struct State {
     wake: Option<mpsc::WeakUnboundedSender<Command>>,
     /// Stops the background runs (on /new, or when the session ends).
     cancel: CancellationToken,
+    /// The workflow runs going on in the background, by run id.
+    workflows: HashMap<String, CancellationToken>,
 }
 
 impl Registry {
@@ -596,6 +599,49 @@ impl Registry {
         s.cancel = CancellationToken::new();
         s.slots.clear();
         s.done.clear();
+        s.workflows.clear();
+    }
+
+    /// Records workflow run `id` as running; the token stops it.
+    pub fn start_workflow(&self, id: &str) -> CancellationToken {
+        let mut s = self.0.lock().unwrap();
+        let token = s.cancel.child_token();
+        s.workflows.insert(id.to_string(), token.clone());
+        token
+    }
+
+    /// Records that workflow run `id` ended, with the notification for the
+    /// main agent, and wakes the session. Nothing if a reset forgot it.
+    pub fn end_workflow(&self, id: &str, finished: Finished) {
+        let wake = {
+            let mut s = self.0.lock().unwrap();
+            if s.workflows.remove(id).is_none() {
+                return;
+            }
+            s.done.push(finished);
+            s.wake.as_ref().and_then(|w| w.upgrade())
+        };
+        if let Some(w) = wake {
+            let _ = w.send(Command::RunPending);
+        }
+    }
+
+    /// Stops workflow run `id`; false if it isn't running.
+    pub fn cancel_workflow(&self, id: &str) -> bool {
+        match self.0.lock().unwrap().workflows.get(id) {
+            Some(t) => {
+                t.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The workflow runs going on, by id.
+    pub fn running_workflows(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.0.lock().unwrap().workflows.keys().cloned().collect();
+        ids.sort();
+        ids
     }
 
     pub fn park(&self, id: &str, agent: crate::Agent) {
@@ -617,7 +663,9 @@ impl Registry {
     /// Whether any subagent runs in the background.
     pub fn busy(&self) -> bool {
         let s = self.0.lock().unwrap();
-        s.slots.values().any(|s| matches!(s, Slot::Running(_))) || !s.done.is_empty()
+        s.slots.values().any(|s| matches!(s, Slot::Running(_)))
+            || !s.done.is_empty()
+            || !s.workflows.is_empty()
     }
 
     /// Records a background run that stopped: parks its agent, keeps its
@@ -849,7 +897,7 @@ pub fn is_notification(text: &str) -> bool {
     text.starts_with(NOTIFICATION)
 }
 
-fn escape(s: &str) -> String {
+pub(crate) fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

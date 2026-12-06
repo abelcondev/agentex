@@ -994,12 +994,16 @@ impl AgentexApp {
                 self.focus_permission = true;
             }
             AgentEvent::ModeChanged(m) => {
-                self.mode = m;
+                let was = std::mem::replace(&mut self.mode, m);
                 self.items.push(Item::Notice(match m {
                     Mode::Plan => {
                         "Plan mode on: the model will plan before changing anything".into()
                     }
-                    m => format!("Plan approved; mode is back to {}", m.label()),
+                    m if was == Mode::Plan => {
+                        format!("Plan approved; mode is back to {}", m.label())
+                    }
+                    // /expert runs in bypass mode.
+                    m => format!("Mode is now {}", m.label()),
                 }));
             }
             AgentEvent::Todos(t) => self.todos = t,

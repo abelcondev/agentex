@@ -82,7 +82,8 @@ async fn main() -> Result<()> {
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
                      commands: /help [command]  /init [notes]  /new  /resume [ID|latest]  /continue\n          \
                      /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
-                     /skill [NAME [TASK]]\n          \
+                     /skill [NAME [TASK]]  /expert [status|resume|stop|TASK]\n          \
+                     /workflow [TASK]  /dwf [list|cancel [ID]|resume ID]\n          \
                      /model [list|provider|provider/model|model]  /effort [list|LEVEL]\n          \
                      /mode [ask|edits|plan|bypass]"
                 );

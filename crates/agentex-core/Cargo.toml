@@ -26,6 +26,7 @@ url = "2"
 base64 = "0.22"
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+rquickjs = "0.15.0"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

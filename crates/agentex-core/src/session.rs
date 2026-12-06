@@ -72,6 +72,20 @@ pub fn data_dir() -> PathBuf {
         })
 }
 
+/// One data directory for every test of this crate: tests run in
+/// parallel, so they must not each set `AGENTEX_DATA_DIR`.
+#[cfg(test)]
+pub(crate) fn test_data_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("agentex-test-{}", new_id()));
+        // SAFETY: set once, before any test reads it.
+        unsafe { std::env::set_var("AGENTEX_DATA_DIR", &dir) };
+        dir
+    })
+    .clone()
+}
+
 pub fn sessions_dir() -> PathBuf {
     data_dir().join("sessions")
 }
@@ -251,9 +265,7 @@ mod tests {
 
     #[test]
     fn round_trip_keeps_thinking_and_lists_by_cwd() {
-        let dir = std::env::temp_dir().join(format!("agentex-test-{}", new_id()));
-        // SAFETY: only this test touches AGENTEX_DATA_DIR.
-        unsafe { std::env::set_var("AGENTEX_DATA_DIR", &dir) };
+        let dir = test_data_dir();
 
         let history = vec![
             Message::user_text("  fix the\nbug  "),
@@ -308,7 +320,6 @@ mod tests {
         assert!(list(Some(Path::new("/elsewhere"))).is_empty());
         assert_eq!(latest(Path::new("/tmp/proj")).unwrap().id, s.id);
         assert!(Session::load("../etc").is_err());
-
-        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(dir.join("sessions").is_dir());
     }
 }
