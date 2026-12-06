@@ -15,7 +15,7 @@ use agentex_core::hooks::{Event as HookEvent, Hook, Hooks};
 use agentex_core::mcp::{Mcp, ServerConfig};
 use agentex_core::message::{Block, Role};
 use agentex_core::permissions::{self, Permissions};
-use agentex_core::{Agent, AgentEvent, Decision, Mode, Prompt, ProviderConfig, Session};
+use agentex_core::{Agent, AgentEvent, Decision, Mode, Prompt, ProviderConfig, Session, session};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -307,6 +307,7 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         AgentEvent::Compacted { .. } => "compacted".into(),
         AgentEvent::Checkpoint { .. } => return None,
         AgentEvent::Rewound { report, .. } => format!("rewound:{report}"),
+        AgentEvent::Forked { report, .. } => format!("forked:{report}"),
         AgentEvent::Retrying { .. } => "retrying".into(),
         AgentEvent::Usage(_) => return None,
         AgentEvent::Error(e) => format!("failed:{e}"),
@@ -2080,6 +2081,93 @@ async fn rewind_conversation_only_keeps_files_and_forgets_reads() {
         "{events:?}"
     );
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1");
+}
+
+// /fork and /init, as in ZCode.
+
+fn texts_of(m: &agentex_core::message::Message) -> Vec<String> {
+    m.content
+        .iter()
+        .filter_map(|b| match b {
+            Block::Text { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn text_reply(text: &str) -> Reply {
+    Reply::Sse(openai(
+        [vec![o_text(text)], o_finish("stop", 10, 1)].concat(),
+    ))
+}
+
+#[tokio::test]
+async fn fork_copies_the_session_and_keeps_the_old_one() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        text_reply("one"),
+        text_reply("two"),
+        text_reply("three"),
+    ])
+    .await;
+    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    assert!(agent.fork(None).is_err(), "nothing to fork yet");
+    let (agent, _) = run_turn(agent, "first", no_permissions).await;
+    let (mut agent, _) = run_turn(agent, "second", no_permissions).await;
+    let parent = agent.session_id.clone();
+
+    // A bad checkpoint changes nothing.
+    assert!(agent.fork(Some(9)).is_err());
+    assert_eq!(agent.session_id, parent);
+
+    let AgentEvent::Forked {
+        parent: from,
+        session_id,
+        prompt,
+        history,
+        marks,
+        ..
+    } = agent.fork(Some(2)).unwrap()
+    else {
+        panic!("expected Forked")
+    };
+    assert_eq!(from, parent);
+    assert_ne!(session_id, parent);
+    assert_eq!(agent.session_id, session_id);
+    assert_eq!(prompt.as_deref(), Some("second"));
+    assert_eq!(history.len(), 2, "first prompt and its answer");
+    assert_eq!(marks, vec![(0, 1)]);
+    // The parent is saved whole; the fork is saved too.
+    assert_eq!(Session::load(&parent).unwrap().history.len(), 4);
+    assert_eq!(Session::load(&session_id).unwrap().history.len(), 2);
+
+    // The model is told about the fork with the next prompt, hidden in UIs.
+    let (agent, _) = run_turn(agent, "other second", no_permissions).await;
+    let sent = user_texts(&mock, 2).join("\n");
+    assert!(sent.contains("This session was forked") && sent.contains(&parent));
+    assert!(sent.contains("\u{201c}second\u{201d}"));
+    let notice = texts_of(&agent.history[2]);
+    assert_eq!(notice[0], "other second");
+    assert!(notice[1].starts_with("This session was forked"));
+    assert!(session::is_hidden(&notice[1]) && !session::is_hidden(&notice[0]));
+    assert_eq!(agent.history.len(), 4);
+    assert_eq!(Session::load(&parent).unwrap().history.len(), 4);
+}
+
+#[tokio::test]
+async fn init_runs_a_turn_with_the_agents_md_instructions() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![text_reply("done")]).await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (agent, _) = run_turn(agent, "/init mention the e2e tests", no_permissions).await;
+    assert!(user_texts(&mock, 0)[0].contains("built-in /init command"));
+    let texts = texts_of(&agent.history[0]);
+    assert_eq!(texts[0], "/init mention the e2e tests");
+    assert!(texts[1].contains("built-in /init command"));
+    assert!(texts[1].contains(&dir.path().join("AGENTS.md").display().to_string()));
+    assert!(texts[1].contains("mention the e2e tests"));
+    assert!(session::is_hidden(&texts[1]));
+    assert_eq!(agent.history.len(), 2);
 }
 
 // Skills (SKILL.md), as in ZCode.
