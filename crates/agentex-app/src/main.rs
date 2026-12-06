@@ -133,6 +133,8 @@ struct PendingPermission {
     allow_always: bool,
     /// Rules "always allow in this project" saves; empty when not offered.
     project_rules: Vec<String>,
+    /// Description of the subagent asking; `None` for the main agent.
+    subagent: Option<String>,
     reply: PermissionReply,
 }
 
@@ -543,6 +545,7 @@ impl AgentexApp {
                     } = item
                         && *tid == id
                     {
+                        let content = agentex_core::agent::unframe_handback(&content);
                         *output = Some((content, is_error));
                         *live = String::new();
                         *expanded = is_error;
@@ -556,6 +559,7 @@ impl AgentexApp {
                 diff,
                 allow_always,
                 project_rules,
+                subagent,
                 reply,
             } => {
                 let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
@@ -565,6 +569,7 @@ impl AgentexApp {
                     diff,
                     allow_always,
                     project_rules,
+                    subagent,
                     reply: PermissionReply::Tool(reply),
                 });
                 self.focus_permission = true;
@@ -576,6 +581,7 @@ impl AgentexApp {
                     diff: None,
                     allow_always: false,
                     project_rules: Vec::new(),
+                    subagent: None,
                     reply: PermissionReply::HookTrust(reply),
                 });
                 self.focus_permission = true;
@@ -1086,7 +1092,14 @@ impl AgentexApp {
                 "Trust",
                 "Don’t trust",
             ),
-            PermissionReply::Tool(_) => (format!("Allow {}?", p.tool), "Allow", "Deny"),
+            PermissionReply::Tool(_) => (
+                match &p.subagent {
+                    Some(a) => format!("Allow {}? (subagent: {a})", p.tool),
+                    None => format!("Allow {}?", p.tool),
+                },
+                "Allow",
+                "Deny",
+            ),
         };
         Some(
             v_flex()
@@ -1496,7 +1509,8 @@ fn items_from_history(
                         if let Item::Tool { id, output, .. } = item
                             && id == tool_use_id
                         {
-                            *output = Some((content.clone(), *is_error));
+                            let content = agentex_core::agent::unframe_handback(content);
+                            *output = Some((content, *is_error));
                             break;
                         }
                     }

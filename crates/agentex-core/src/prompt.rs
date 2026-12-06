@@ -14,6 +14,13 @@ How to work:
 - Never run destructive commands (rm -rf, git reset --hard, force pushes) unless the user asked for them.
 - Be concise. When you finish, say briefly what you changed and how you verified it, or what is still unverified.";
 
+/// Appended to a subagent's system prompt.
+pub const SUBAGENT: &str = "\n\n\
+You are running as a subagent: another agent delegated the task in the first message to you. \
+Work on your own: the user is not watching this conversation and cannot answer questions. \
+Only your final message goes back to that agent, so end with a concise report of what you found \
+or changed, with file paths and the details it needs to act on it.";
+
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 
 pub fn system_prompt(cwd: &Path, mode: Mode) -> String {

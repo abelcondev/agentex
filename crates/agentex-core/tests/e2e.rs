@@ -274,9 +274,14 @@ fn describe(ev: &AgentEvent) -> Option<String> {
             diff,
             allow_always,
             project_rules,
+            subagent,
             ..
         } => format!(
-            "ask:{tool}:{summary}{}{}{}",
+            "ask:{tool}:{summary}{}{}{}{}",
+            match subagent {
+                Some(a) => format!(" [subagent: {a}]"),
+                None => String::new(),
+            },
             if diff.is_some() { " [diff]" } else { "" },
             if *allow_always { "" } else { " [once]" },
             if project_rules.is_empty() {
@@ -435,7 +440,7 @@ async fn anthropic_parallel_tools_round_trip() {
     assert_eq!(first.headers["anthropic-version"], "2023-06-01");
     assert_eq!(first.body["model"], "mock-model");
     assert_eq!(first.body["stream"], true);
-    assert_eq!(first.body["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(first.body["tools"].as_array().unwrap().len(), 13);
     assert_eq!(
         first.body["messages"],
         json!([{ "role": "user", "content": [{ "type": "text", "text": "read the files" }] }])
@@ -520,7 +525,7 @@ async fn openai_parallel_tools_round_trip() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].path, "/chat/completions");
     assert_eq!(reqs[0].headers["authorization"], "Bearer test-key");
-    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 13);
     assert_eq!(reqs[0].body["messages"][0]["role"], "system");
 
     let msgs = reqs[1].body["messages"].as_array().unwrap();
@@ -2151,4 +2156,286 @@ async fn slash_command_loads_a_skill_into_the_prompt() {
     );
     let user = mock.requests()[1].body["messages"][3]["content"].to_string();
     assert_eq!(user, "\"/nope\"");
+}
+
+// ---------------------------------------------------------------------------
+// Subagents
+// ---------------------------------------------------------------------------
+
+fn o_reply_text(t: &str) -> Reply {
+    Reply::Sse(openai([vec![o_text(t)], o_finish("stop", 10, 1)].concat()))
+}
+
+fn o_reply_calls(calls: &[(&str, &str, &str)]) -> Reply {
+    let chunks: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (id, name, args))| o_call(i, Some((id, name)), args))
+        .collect();
+    Reply::Sse(openai([chunks, o_finish("tool_calls", 10, 10)].concat()))
+}
+
+/// The subagent's report as the `agent` result carries it, without the
+/// frame and the stats line.
+fn report_of(event: &str) -> String {
+    let body = event
+        .strip_prefix("ok:[Subagent hand-back]")
+        .unwrap_or_else(|| panic!("not a hand-back: {event}"));
+    let mut lines: Vec<&str> = body.lines().skip(1).collect();
+    let stats = lines.pop().unwrap();
+    assert!(stats.starts_with("[subagent: "), "{stats}");
+    lines
+        .iter()
+        .map(|l| l.trim_start())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn subagent_runs_with_its_own_context() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.txt"), "secret contents\n").unwrap();
+    let mock = MockProvider::start(vec![
+        // Parent delegates.
+        o_reply_calls(&[(
+            "p1",
+            "agent",
+            r#"{"description": "find foo", "prompt": "Where is foo?"}"#,
+        )]),
+        // Subagent reads a file, then reports.
+        o_reply_calls(&[("s1", "read", r#"{"path": "a.txt"}"#)]),
+        o_reply_text("foo is in a.txt\nline two"),
+        // Parent answers.
+        o_reply_text("It's in a.txt."),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (agent, events) = run_turn(agent, "find foo", no_permissions).await;
+
+    assert_eq!(events.len(), 6, "{events:#?}");
+    assert_eq!(events[0], "turn_started");
+    assert_eq!(events[1], "call:agent:find foo");
+    // The subagent's calls show as progress lines of the agent call.
+    assert_eq!(events[2], "output:read a.txt\n");
+    assert_eq!(report_of(&events[3]), "foo is in a.txt\nline two");
+    assert!(
+        events[3].contains("\n[subagent: 1 tool use, "),
+        "{}",
+        events[3]
+    );
+    assert_eq!(events[4], "text:It's in a.txt.");
+    assert_eq!(events[5], "turn_ended");
+    // Usage of all four requests.
+    assert_eq!(agent.usage.input_tokens, 40);
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 4);
+    // The subagent starts fresh: its prompt only, a subagent system prompt
+    // and no agent tool.
+    let child = &reqs[1].body;
+    assert_eq!(child["messages"][0]["role"], "system");
+    assert!(
+        child["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("You are running as a subagent")
+    );
+    assert_eq!(child["messages"][1]["content"], "Where is foo?");
+    assert_eq!(child["messages"].as_array().unwrap().len(), 2);
+    let tool_names: Vec<&str> = child["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tool_names.len(), 11);
+    assert!(!tool_names.contains(&"agent"));
+    // Nobody watches a subagent, so it can't ask the user questions.
+    assert!(!tool_names.contains(&"ask_user_question"));
+    assert!(
+        !reqs[0].body["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("You are running as a subagent")
+    );
+
+    // Only the report reaches the parent: not the file the subagent read.
+    let parent = reqs[3].body.to_string();
+    assert!(parent.contains("foo is in a.txt"));
+    assert!(!parent.contains("secret contents"));
+    let history = serde_json::to_string(&agent.history).unwrap();
+    assert!(!history.contains("secret contents"));
+    assert_eq!(agent.history.len(), 4);
+}
+
+#[tokio::test]
+async fn subagent_permission_prompts_are_labelled_and_shared() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[(
+            "p1",
+            "agent",
+            r#"{"description": "run it", "prompt": "Run echo."}"#,
+        )]),
+        o_reply_calls(&[
+            ("s1", "bash", r#"{"command": "echo hi"}"#),
+            ("s2", "write", r#"{"path": "x.txt", "content": "x"}"#),
+            // Not offered to subagents: fails like any unknown tool.
+            ("s3", "agent", r#"{"description": "d", "prompt": "p"}"#),
+        ]),
+        o_reply_text("done"),
+        // The parent runs bash itself: allowed for the session by the
+        // answer given to the subagent.
+        o_reply_calls(&[("p2", "bash", r#"{"command": "echo again"}"#)]),
+        o_reply_text("ok"),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(agent, "go", |ev, _| {
+        if ev.starts_with("ask:bash") {
+            Some(Decision::AllowAlways)
+        } else if ev.starts_with("ask:write") {
+            Some(Decision::Deny)
+        } else {
+            None
+        }
+    })
+    .await;
+
+    let report = events
+        .iter()
+        .find(|e| e.starts_with("ok:[Subagent"))
+        .unwrap();
+    assert_eq!(report_of(report), "done");
+    let rest: Vec<&str> = events
+        .iter()
+        .filter(|e| !e.starts_with("ok:[Subagent"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        rest,
+        [
+            "turn_started",
+            "call:agent:run it",
+            "output:bash echo hi\n",
+            "ask:bash:echo hi [subagent: run it] [project: bash(echo hi)]",
+            "output:write x.txt\n",
+            "ask:write:x.txt [subagent: run it] [diff] [project: write(x.txt)]",
+            "output:agent d\n",
+            "call:bash:echo again",
+            "output:again\n",
+            "ok:again\n",
+            "text:ok",
+            "turn_ended",
+        ]
+    );
+    assert!(!dir.path().join("x.txt").exists());
+    // The subagent saw the results of its calls.
+    let reqs = mock.requests();
+    let results = reqs[2].body["messages"].to_string();
+    assert!(results.contains("hi\\n"));
+    assert!(results.contains("The user denied this tool call."));
+    assert!(results.contains("unknown tool 'agent'"));
+}
+
+#[tokio::test]
+async fn parallel_subagents_and_cancellation() {
+    let dir = TempDir::new();
+    // Two subagents in one response run at the same time: both send their
+    // request before either gets a reply. Each request gets a reply that
+    // never ends; cancelling the turn must stop both.
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[
+            (
+                "p1",
+                "agent",
+                r#"{"description": "one", "prompt": "First."}"#,
+            ),
+            (
+                "p2",
+                "agent",
+                r#"{"description": "two", "prompt": "Second."}"#,
+            ),
+        ]),
+        Reply::Hang(openai(vec![o_text("partial")]).replace("data: [DONE]\n\n", "")),
+        Reply::Hang(openai(vec![o_text("partial")]).replace("data: [DONE]\n\n", "")),
+    ])
+    .await;
+
+    let requests = mock.requests.clone();
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let cancel_when_both_started = tokio::spawn(async move {
+        loop {
+            if requests.lock().unwrap().len() == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let task = tokio::spawn(async move {
+        let mut agent = agent;
+        agent.run_turn("go".into(), &tx, &token).await;
+        agent
+    });
+    tokio::time::timeout(Duration::from_secs(10), cancel_when_both_started)
+        .await
+        .expect("both subagents should be running at once")
+        .unwrap();
+    cancel.cancel();
+    let mut events = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = rx.recv().await {
+            if let Some(d) = describe(&ev) {
+                events.push(d);
+            }
+        }
+    })
+    .await
+    .expect("cancelling the parent should stop its subagents");
+    let agent = task.await.unwrap();
+
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:agent:one",
+            "call:agent:two",
+            "error:Error: Cancelled by user.",
+            "error:Error: Cancelled by user.",
+            "turn_ended",
+        ]
+    );
+    assert_eq!(agent.history.len(), 3);
+    assert_eq!(mock.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn rewind_undoes_a_subagents_edits() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[(
+            "p1",
+            "agent",
+            r#"{"description": "make b", "prompt": "Create b.txt"}"#,
+        )]),
+        o_reply_calls(&[("s1", "write", r#"{"path": "b.txt", "content": "new\n"}"#)]),
+        o_reply_text("created b.txt"),
+        o_reply_text("Done."),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (mut agent, events) = run_turn(agent, "make b", no_permissions).await;
+    assert_eq!(events[2], "output:write b.txt\n", "{events:#?}");
+    let b = dir.path().join("b.txt");
+    assert!(b.exists());
+    agent.rewind(1, Scope::Both).unwrap();
+    assert!(
+        !b.exists(),
+        "rewind should remove the file the subagent created"
+    );
 }
