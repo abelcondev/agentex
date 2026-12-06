@@ -37,5 +37,9 @@ pub fn system_prompt(cwd: &Path, mode: Mode) -> String {
             break;
         }
     }
+    if let Some(list) = crate::skills::listing(&crate::skills::discover(cwd)) {
+        s.push_str("\n\n");
+        s.push_str(&list);
+    }
     s
 }
