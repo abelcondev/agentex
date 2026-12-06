@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{Request, StreamEvent, TurnOutput, parse_tool_input, read_sse};
+use super::{Request, StreamEvent, TurnOutput, parse_tool_input, read_sse, retryable_stream_error, send, transient};
 use crate::config::{Credential, ProviderConfig};
 use crate::message::{Block, StopReason};
 
@@ -89,12 +89,10 @@ pub async fn complete(
     if cfg.fallbacks {
         rb = rb.header("anthropic-beta", "server-side-fallback-2026-07-01");
     }
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => bail!("cancelled"),
-        r = rb.send() => r?,
-    };
+    let resp = send(rb, cancel).await?;
 
     let mut out = TurnOutput::default();
+    let mut finished = false;
     let mut parts: Vec<Option<Partial>> = Vec::new();
 
     read_sse(resp, cancel, |data| {
@@ -168,13 +166,22 @@ pub async fn complete(
                     out.usage.output_tokens = n;
                 }
             }
-            "message_stop" => return Ok(false),
+            "message_stop" => {
+                finished = true;
+                return Ok(false);
+            }
+            "error" if retryable_stream_error(&ev["error"]) => {
+                return Err(transient(format!("API error: {}", ev["error"])));
+            }
             "error" => bail!("API error: {}", ev["error"]),
             _ => {}
         }
         Ok(true)
     })
     .await?;
+    if !finished {
+        return Err(transient("the response stream ended early"));
+    }
 
     out.blocks = parts
         .into_iter()

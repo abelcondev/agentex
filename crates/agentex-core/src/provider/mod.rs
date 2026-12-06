@@ -1,5 +1,8 @@
 mod anthropic;
 mod openai;
+mod retry;
+
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use futures::StreamExt;
@@ -8,6 +11,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{ApiKind, ProviderConfig};
 use crate::message::{Block, Message, StopReason, Usage};
+
+pub use retry::MAX_RETRIES;
+pub(crate) use retry::{retryable_stream_error, transient};
 
 pub struct ToolSpec {
     pub name: &'static str,
@@ -26,6 +32,14 @@ pub struct Request<'a> {
 pub enum StreamEvent {
     TextDelta(String),
     ThinkingDelta(String),
+    /// The request failed with a transient error and is sent again after
+    /// `delay`. Anything streamed for it so far is discarded.
+    Retrying {
+        attempt: u32,
+        max: u32,
+        delay: Duration,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -37,6 +51,9 @@ pub struct TurnOutput {
     pub context_tokens: u64,
 }
 
+/// Sends one request, retrying transient failures (rate limits, overload,
+/// 5xx, network errors, a stream cut short) with backoff. A retry starts the
+/// response over, so a partial response is never mixed into the next one.
 pub async fn complete(
     http: &reqwest::Client,
     cfg: &ProviderConfig,
@@ -44,10 +61,60 @@ pub async fn complete(
     on_event: &mut (dyn FnMut(StreamEvent) + Send),
     cancel: &CancellationToken,
 ) -> Result<TurnOutput> {
-    match cfg.api {
-        ApiKind::Anthropic => anthropic::complete(http, cfg, req, on_event, cancel).await,
-        ApiKind::Openai => openai::complete(http, cfg, req, on_event, cancel).await,
+    let mut attempt = 0;
+    loop {
+        let result = match cfg.api {
+            ApiKind::Anthropic => anthropic::complete(http, cfg, req, on_event, cancel).await,
+            ApiKind::Openai => openai::complete(http, cfg, req, on_event, cancel).await,
+        };
+        let err = match result {
+            Ok(out) => return Ok(out),
+            Err(e) => e,
+        };
+        let Some(t) = err.downcast_ref::<retry::Transient>() else {
+            return Err(err);
+        };
+        if cancel.is_cancelled() {
+            return Err(err);
+        }
+        if attempt == MAX_RETRIES {
+            return Err(err.context(format!("gave up after {MAX_RETRIES} retries")));
+        }
+        let Some(delay) = retry::delay(attempt + 1, t.retry_after) else {
+            return Err(err);
+        };
+        attempt += 1;
+        on_event(StreamEvent::Retrying {
+            attempt,
+            max: MAX_RETRIES,
+            delay,
+            reason: t.message.clone(),
+        });
+        tokio::select! {
+            _ = cancel.cancelled() => bail!("cancelled"),
+            _ = tokio::time::sleep(delay) => {}
+        }
     }
+}
+
+/// Sends the request and checks the status. Errors worth retrying come back
+/// as [`retry::Transient`].
+pub(crate) async fn send(rb: reqwest::RequestBuilder, cancel: &CancellationToken) -> Result<reqwest::Response> {
+    let resp = tokio::select! {
+        _ = cancel.cancelled() => bail!("cancelled"),
+        r = rb.send() => r.map_err(retry::network_error)?,
+    };
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(resp);
+    }
+    let retry_after = retry::retry_after(resp.headers());
+    let body = resp.text().await.unwrap_or_default();
+    let message = format!("HTTP {status}: {}", truncate(&body, 2000));
+    if retry::retryable_status(status.as_u16(), &body) {
+        return Err(retry::Transient { message, retry_after }.into());
+    }
+    bail!(message)
 }
 
 /// Reads a server-sent-events response and calls `on_data` with each `data:`
@@ -57,11 +124,6 @@ pub(crate) async fn read_sse(
     cancel: &CancellationToken,
     mut on_data: impl FnMut(&str) -> Result<bool>,
 ) -> Result<()> {
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        bail!("HTTP {status}: {}", truncate(&body, 2000));
-    }
     let mut stream = resp.bytes_stream();
     let mut buf = String::new();
     loop {
@@ -70,7 +132,7 @@ pub(crate) async fn read_sse(
             c = stream.next() => c,
         };
         let Some(chunk) = chunk else { break };
-        buf.push_str(&String::from_utf8_lossy(&chunk?).replace("\r\n", "\n"));
+        buf.push_str(&String::from_utf8_lossy(&chunk.map_err(retry::network_error)?).replace("\r\n", "\n"));
         while let Some(pos) = buf.find("\n\n") {
             let event: String = buf.drain(..pos + 2).collect();
             let data: Vec<&str> = event
@@ -105,5 +167,118 @@ pub(crate) fn parse_tool_input(raw: &str) -> Value {
     match serde_json::from_str::<Value>(raw) {
         Ok(v @ Value::Object(_)) => v,
         _ => serde_json::json!({ "__invalid_json": raw }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serves `responses` in order, one per connection.
+    async fn mock_server(responses: Vec<String>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for r in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0; 64 * 1024];
+                let _ = sock.read(&mut buf).await;
+                sock.write_all(r.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn http(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn sse(events: &[&str]) -> String {
+        let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        http("200 OK", "content-type: text/event-stream\r\n", &body)
+    }
+
+    fn config(base_url: &str) -> ProviderConfig {
+        let mut cfg: ProviderConfig = toml::from_str(
+            "api = \"openai\"\nbase_url = \"\"\nmodel = \"m\"\napi_key_cmd = \"echo test\"",
+        )
+        .unwrap();
+        cfg.base_url = base_url.to_string();
+        cfg
+    }
+
+    async fn run(responses: Vec<String>) -> (Result<TurnOutput>, Vec<String>) {
+        let cfg = config(&mock_server(responses).await);
+        let req = Request { system: "s", messages: &[Message::user_text("hi".to_string())], tools: &[] };
+        let mut events = Vec::new();
+        let out = complete(
+            &reqwest::Client::new(),
+            &cfg,
+            &req,
+            &mut |ev| {
+                events.push(match ev {
+                    StreamEvent::TextDelta(t) => format!("text:{t}"),
+                    StreamEvent::ThinkingDelta(t) => format!("thinking:{t}"),
+                    StreamEvent::Retrying { attempt, reason, .. } => format!("retry {attempt}: {reason}"),
+                })
+            },
+            &CancellationToken::new(),
+        )
+        .await;
+        (out, events)
+    }
+
+    const PARTIAL: &str = r#"{"choices":[{"delta":{"content":"Hel"}}]}"#;
+    const DONE: &str = r#"{"choices":[{"delta":{"content":"Hello"},"finish_reason":"stop"}]}"#;
+
+    #[tokio::test]
+    async fn retries_overload_and_cut_stream_then_succeeds() {
+        let (out, events) = run(vec![
+            http("529 Overloaded", "retry-after-ms: 10\r\n", "busy"),
+            sse(&[PARTIAL]),
+            sse(&[DONE, "[DONE]"]),
+        ])
+        .await;
+        let out = out.unwrap();
+        assert!(matches!(&out.blocks[..], [Block::Text { text }] if text == "Hello"));
+        assert_eq!(
+            events,
+            [
+                "retry 1: HTTP 529 <unknown status code>: busy",
+                "text:Hel",
+                "retry 2: the response stream ended early",
+                "text:Hello",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn client_errors_are_not_retried() {
+        let (out, events) = run(vec![http("400 Bad Request", "", "nope")]).await;
+        assert_eq!(format!("{:#}", out.unwrap_err()), "HTTP 400 Bad Request: nope");
+        assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn gives_up_after_max_retries() {
+        let busy = || http("503 Service Unavailable", "retry-after: 0\r\n", "");
+        let (out, events) = run(vec![busy(), busy(), busy(), busy()]).await;
+        assert_eq!(
+            format!("{:#}", out.unwrap_err()),
+            "gave up after 3 retries: HTTP 503 Service Unavailable: "
+        );
+        assert_eq!(events.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn long_retry_after_is_not_waited_for() {
+        let (out, events) = run(vec![http("429 Too Many Requests", "retry-after: 3600\r\n", "slow down")]).await;
+        assert!(out.is_err());
+        assert!(events.is_empty());
     }
 }

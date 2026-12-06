@@ -202,6 +202,8 @@ async fn run_turn(
     stdin: &mut Lines<BufReader<Stdin>>,
 ) -> Result<()> {
     let mut thinking = false;
+    // Whether the current response has printed text that a retry would discard.
+    let mut streamed = false;
     let mut usage = None;
     loop {
         let ev = tokio::select! {
@@ -219,8 +221,12 @@ async fn run_turn(
         }
         match ev {
             AgentEvent::TurnStarted => {}
-            AgentEvent::TextDelta(t) => print!("{t}"),
+            AgentEvent::TextDelta(t) => {
+                streamed = true;
+                print!("{t}");
+            }
             AgentEvent::ThinkingDelta(t) => {
+                streamed = true;
                 if !thinking {
                     print!("{DIM}");
                     thinking = true;
@@ -228,6 +234,7 @@ async fn run_turn(
                 print!("{t}");
             }
             AgentEvent::ToolCall { name, summary, .. } => {
+                streamed = false;
                 println!("\n{CYAN}● {name}{RESET} {summary}");
             }
             AgentEvent::ToolResult { content, is_error, .. } => {
@@ -259,6 +266,15 @@ async fn run_turn(
                     };
                     println!("{DIM}  {mark} {}{RESET}", t.content);
                 }
+            }
+            AgentEvent::Retrying { attempt, max, delay, reason } => {
+                let discarded = if streamed { "; partial response discarded" } else { "" };
+                println!(
+                    "\n{DIM}[retrying ({attempt}/{max}) in {:.1}s{discarded}: {}]{RESET}",
+                    delay.as_secs_f32(),
+                    reason.lines().next().unwrap_or("").chars().take(200).collect::<String>()
+                );
+                streamed = false;
             }
             AgentEvent::Usage(u) => usage = Some(u),
             AgentEvent::Compacted { summarized, kept } => {

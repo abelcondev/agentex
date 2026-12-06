@@ -253,6 +253,17 @@ impl AgentexApp {
             }
             AgentEvent::Todos(t) => self.todos = t,
             AgentEvent::Usage(u) => self.usage = u,
+            AgentEvent::Retrying { attempt, max, delay, reason } => {
+                // The request starts over; drop what it had streamed.
+                while matches!(self.items.last(), Some(Item::Assistant(_) | Item::Thinking(_))) {
+                    self.items.pop();
+                }
+                self.items.push(Item::Notice(format!(
+                    "Retrying ({attempt}/{max}) in {:.1}s — {}",
+                    delay.as_secs_f32(),
+                    reason.lines().next().unwrap_or("").chars().take(200).collect::<String>()
+                )));
+            }
             AgentEvent::Error(e) => self.items.push(Item::Error(e)),
             AgentEvent::Compacted { summarized, kept } => self.items.push(Item::Notice(format!(
                 "Context compacted: {summarized} earlier messages summarized, {kept} kept"
