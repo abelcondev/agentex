@@ -12,7 +12,8 @@
 //! A rule is a tool name, optionally followed by `(content)`. The tool name
 //! may use `*` as a wildcard, and `edit` also covers `write`. The content is
 //! matched against the call's main argument (the first of `command`, `url`,
-//! `file_path`, `path`, `pattern`): `prefix:*` matches the prefix as whole
+//! `file_path`, `path`, `pattern`; for `web_fetch`, `domain:<host>` of the
+//! URL, as in `web_fetch(domain:docs.rs)`): `prefix:*` matches the prefix as whole
 //! words, `*` is a wildcard, anything else must match exactly. A rule without
 //! content matches every call of the tool.
 //!
@@ -181,7 +182,7 @@ impl Permissions {
         {
             return bash_matches(behavior, &contents, cmd);
         }
-        subjects(input, cwd)
+        subjects(name, input, cwd)
             .iter()
             .any(|s| contents.iter().any(|c| matches_content(s, c)))
     }
@@ -217,7 +218,7 @@ pub fn suggest(name: &str, input: &Value, cwd: &Path) -> Vec<Rule> {
         return vec![rule(Some(cmd.to_string()))];
     }
     // The relative form of a path inside the project reads better in its file.
-    vec![rule(subjects(input, cwd).pop())]
+    vec![rule(subjects(name, input, cwd).pop())]
 }
 
 /// Adds `rules` to `allow` in the project's config file, keeping the rest of
@@ -249,9 +250,17 @@ fn save_rules_to(path: &Path, rules: &[Rule]) -> Result<()> {
 
 /// The call's main argument, plus its project-relative form when it is a
 /// path inside `cwd`.
-fn subjects(input: &Value, cwd: &Path) -> Vec<String> {
+fn subjects(name: &str, input: &Value, cwd: &Path) -> Vec<String> {
     if let Some(s) = input.as_str() {
         return vec![s.to_string()];
+    }
+    if name == "web_fetch" {
+        return input
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(crate::web::rule_subject)
+            .into_iter()
+            .collect();
     }
     let Some((key, value)) = SUBJECT_KEYS
         .iter()
@@ -634,6 +643,32 @@ mod tests {
         assert_eq!(edit[0].to_string(), "edit(src/a.rs)");
         let mcp = suggest("mcp__fs__wipe", &json!({}), Path::new("/proj"));
         assert_eq!(mcp[0].to_string(), "mcp__fs__wipe");
+        let web = suggest(
+            "web_fetch",
+            &json!({"url": "https://docs.rs/serde/latest"}),
+            Path::new("/proj"),
+        );
+        assert_eq!(web[0].to_string(), "web_fetch(domain:docs.rs)");
+        let rules = p(
+            &["web_fetch(domain:docs.rs)", "web_fetch(domain:*.github.io)"],
+            &[],
+            &[],
+        );
+        assert!(allows(
+            &rules,
+            "web_fetch",
+            json!({"url": "https://docs.rs/x"})
+        ));
+        assert!(allows(
+            &rules,
+            "web_fetch",
+            json!({"url": "https://foo.github.io/"})
+        ));
+        assert!(!allows(
+            &rules,
+            "web_fetch",
+            json!({"url": "https://docs.rs.evil.com/"})
+        ));
     }
 
     #[test]
