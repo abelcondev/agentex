@@ -1,5 +1,7 @@
 //! agentex desktop app: a minimal GPUI front end for agentex-core.
 
+mod settings;
+
 use std::path::PathBuf;
 
 use agentex_core::{
@@ -20,6 +22,8 @@ use gpui_kit::component::{
 use gpui_kit::*;
 use gpui_kit::prelude::FluentBuilder;
 use tokio::sync::oneshot;
+
+use settings::{SettingsEvent, SettingsPanel};
 
 enum Item {
     User(SharedString),
@@ -52,6 +56,8 @@ struct AgentexApp {
     session_id: String,
     /// Past sessions for this folder, shown instead of the transcript when `Some`.
     past: Option<Vec<SessionMeta>>,
+    /// Provider settings, shown instead of the transcript when `Some`.
+    settings: Option<Entity<SettingsPanel>>,
     items: Vec<Item>,
     todos: Vec<Todo>,
     usage: Usage,
@@ -101,6 +107,7 @@ impl AgentexApp {
             session,
             session_id,
             past: None,
+            settings: None,
             items: Vec::new(),
             todos: Vec::new(),
             usage: Usage::default(),
@@ -155,11 +162,13 @@ impl AgentexApp {
         self.running = false;
         self.pending = None;
         self.past = None;
+        self.settings = None;
         self.scroll.scroll_to_bottom();
         cx.notify();
     }
 
     fn toggle_history(&mut self, cx: &mut Context<Self>) {
+        self.settings = None;
         self.past = match self.past {
             Some(_) => None,
             None => Some(session::list(Some(&self.cwd))),
@@ -290,13 +299,25 @@ impl AgentexApp {
         cx.notify();
     }
 
-    fn cycle_provider(&mut self, cx: &mut Context<Self>) {
-        let names: Vec<&String> = self.config.providers.keys().collect();
-        let i = names.iter().position(|n| **n == self.provider.name).unwrap_or(0);
-        let next = names[(i + 1) % names.len()].clone();
-        if let Ok(p) = self.config.provider(Some(&next)) {
-            self.provider = p.clone();
-            self.session.send(Command::SetProvider(p));
+    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.past = None;
+        if self.settings.take().is_none() {
+            let config = Config::load().unwrap_or_else(|_| self.config.clone());
+            let current = self.provider.name.clone();
+            let rt = self.rt.clone();
+            let panel = cx.new(|cx| SettingsPanel::new(rt, config, current, window, cx));
+            let sub = cx.subscribe(&panel, |this, _, ev: &SettingsEvent, cx| match ev {
+                SettingsEvent::Use(p) => {
+                    if let Ok(c) = Config::load() {
+                        this.config = c;
+                    }
+                    this.provider = p.clone();
+                    this.session.send(Command::SetProvider(p.clone()));
+                    cx.notify();
+                }
+            });
+            self._subscriptions.push(sub);
+            self.settings = Some(panel);
         }
         cx.notify();
     }
@@ -346,8 +367,13 @@ impl AgentexApp {
                 Button::new("provider")
                     .ghost()
                     .small()
-                    .label(format!("{} · {}", self.provider.name, self.provider.model))
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_provider(cx))),
+                    .label(if self.settings.is_some() {
+                        "Close settings".to_string()
+                    } else {
+                        format!("{} · {}", self.provider.name, self.provider.model)
+                    })
+                    .tooltip("Provider and model settings")
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx))),
             )
             .child(
                 Button::new("mode")
@@ -565,7 +591,10 @@ impl AgentexApp {
 
 impl Render for AgentexApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let history = self.past.as_ref().map(|p| self.render_history(p, cx));
+        let history = match &self.settings {
+            Some(panel) => Some(panel.clone().into_any_element()),
+            None => self.past.as_ref().map(|p| self.render_history(p, cx)),
+        };
         let items: Vec<AnyElement> = if history.is_some() {
             Vec::new()
         } else {
