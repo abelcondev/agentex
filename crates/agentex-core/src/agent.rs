@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::ask::{Answers, Question};
+use crate::checkpoint::{self, Action, Checkpoint, Scope};
 use crate::config::ProviderConfig;
 use crate::hooks::{self, Event as HookEvent, Hooks, Permission, RequestDecision};
 use crate::mcp::Mcp;
@@ -128,6 +129,25 @@ pub enum AgentEvent {
         delay: std::time::Duration,
         reason: String,
     },
+    /// The prompt just sent started checkpoint `id` (see [`Command::Rewind`]).
+    Checkpoint {
+        id: u32,
+    },
+    /// A [`Command::Rewind`] was applied.
+    Rewound {
+        /// What was done, for the user.
+        report: String,
+        /// The rewound prompt, when the conversation went back to before it,
+        /// so the UI can offer it for editing.
+        prompt: Option<String>,
+        /// The history from now on.
+        history: Vec<Message>,
+        /// Which history messages start a checkpoint, as
+        /// [`Agent::checkpoint_marks`].
+        marks: Vec<(usize, u32)>,
+        /// The todo list as of that history.
+        todos: Vec<Todo>,
+    },
     /// Cumulative usage for the session.
     Usage(Usage),
     Error(String),
@@ -157,6 +177,10 @@ pub struct Agent {
     session_start: Option<&'static str>,
     /// Hook context for the next prompt (from SessionStart hooks).
     pending_context: Vec<String>,
+    /// One per prompt, for rewind.
+    checkpoints: Vec<Checkpoint>,
+    /// Rewind notices for the model, sent with the next prompt.
+    rewind_notices: Vec<String>,
     http: reqwest::Client,
 }
 
@@ -194,6 +218,8 @@ impl Agent {
             hooks: Hooks::default(),
             session_start: Some("startup"),
             pending_context: Vec::new(),
+            checkpoints: Vec::new(),
+            rewind_notices: Vec::new(),
             // No overall timeout: a long response may stream for minutes. A
             // stalled connection fails the read and the request is retried.
             http: reqwest::Client::builder()
@@ -233,6 +259,8 @@ impl Agent {
         agent.usage = session.usage;
         agent.state.todos = last_todos(&session.history);
         agent.history = session.history;
+        agent.checkpoints = session.checkpoints;
+        agent.rewind_notices = session.rewind_notices;
         agent
     }
 
@@ -246,6 +274,8 @@ impl Agent {
         self.created_at = session::now_ms();
         self.session_start = Some("clear");
         self.pending_context.clear();
+        self.checkpoints.clear();
+        self.rewind_notices.clear();
     }
 
     pub fn to_session(&self) -> Session {
@@ -260,6 +290,8 @@ impl Agent {
             updated_at: session::now_ms(),
             usage: self.usage,
             history: self.history.clone(),
+            checkpoints: self.checkpoints.clone(),
+            rewind_notices: self.rewind_notices.clone(),
         }
     }
 
@@ -273,6 +305,73 @@ impl Agent {
 
     pub fn todos(&self) -> &[Todo] {
         &self.state.todos
+    }
+
+    /// `(history index, checkpoint id)` of every prompt the conversation can
+    /// be rewound to.
+    pub fn checkpoint_marks(&self) -> Vec<(usize, u32)> {
+        self.checkpoints
+            .iter()
+            .filter_map(|c| Some((c.message_index?, c.id)))
+            .collect()
+    }
+
+    /// The checkpoints, oldest first, without file contents.
+    pub fn checkpoints(&self) -> Vec<checkpoint::Summary> {
+        checkpoint::summaries(&self.checkpoints)
+    }
+
+    /// Goes back to before checkpoint `id`'s prompt: truncates the
+    /// conversation there, restores the files write/edit changed since, or
+    /// both. Shell commands and MCP calls are not undone. Saves the session.
+    pub fn rewind(&mut self, id: u32, scope: Scope) -> anyhow::Result<AgentEvent> {
+        let pos = checkpoint::find(&self.checkpoints, id, scope)?;
+        let later = &self.checkpoints[pos..];
+        let prompt = later[0].prompt.clone();
+        let untracked: Vec<String> = later.iter().flat_map(|c| c.untracked.clone()).collect();
+        let restored = if scope.code() {
+            checkpoint::restore(later)
+        } else {
+            Vec::new()
+        };
+        let changed = restored.iter().any(|r| r.action != Action::Unchanged);
+        if scope.conversation() {
+            let index = self.checkpoints[pos]
+                .message_index
+                .expect("checked by find");
+            self.history.truncate(index);
+            self.checkpoints.truncate(pos);
+            self.state.todos = last_todos(&self.history);
+            self.state
+                .set_read(checkpoint::files_seen(&self.history, &self.cwd));
+            // Unknown until the next request reports it.
+            self.context_tokens = 0;
+        } else {
+            for r in &restored {
+                if r.action != Action::Unchanged {
+                    self.state.forget_read(&r.path);
+                }
+            }
+            if changed {
+                self.rewind_notices.push(checkpoint::notice(
+                    &prompt, &restored, &untracked, &self.cwd,
+                ));
+            }
+        }
+        let report = checkpoint::report(&prompt, scope, &restored, &untracked, &self.cwd);
+        if self.history.is_empty() {
+            // Nothing left to resume: drop the file rather than keep a stale one.
+            let _ = session::remove(&self.session_id);
+        } else {
+            self.save()?;
+        }
+        Ok(AgentEvent::Rewound {
+            report,
+            prompt: scope.conversation().then_some(prompt),
+            history: self.history.clone(),
+            marks: self.checkpoint_marks(),
+            todos: self.state.todos.clone(),
+        })
     }
 
     pub async fn run_turn(
@@ -314,19 +413,25 @@ impl Agent {
             let _ = tx.send(AgentEvent::TurnEnded);
             return;
         }
-        let mut content = vec![Block::Text { text: prompt }];
-        let contexts =
-            std::mem::take(&mut self.pending_context)
-                .into_iter()
-                .chain(hooks::context_text(
-                    HookEvent::UserPromptSubmit,
-                    &out.contexts,
-                ));
+        let mut content = vec![Block::Text {
+            text: prompt.clone(),
+        }];
+        let contexts = std::mem::take(&mut self.rewind_notices)
+            .into_iter()
+            .chain(std::mem::take(&mut self.pending_context))
+            .chain(hooks::context_text(
+                HookEvent::UserPromptSubmit,
+                &out.contexts,
+            ));
         content.extend(contexts.map(|text| Block::Text { text }));
         self.history.push(Message {
             role: Role::User,
             content,
         });
+        let id = self.checkpoints.last().map_or(1, |c| c.id + 1);
+        self.checkpoints
+            .push(Checkpoint::new(id, &prompt, self.history.len() - 1));
+        let _ = tx.send(AgentEvent::Checkpoint { id });
         let mut stop_continuations = 0;
         let system = crate::prompt::system_prompt(&self.cwd, self.mode);
         if let Some(mcp) = self.mcp.clone() {
@@ -562,6 +667,27 @@ impl Agent {
             Some(mcp) => mcp.call(name, input, cancel).await,
             None => None,
         };
+        // What rewind needs: write/edit's files as they were, and which
+        // calls it cannot undo.
+        let mut snapshot = None;
+        if let Some(cp) = self.checkpoints.last_mut() {
+            match (&mcp_call, name) {
+                (Some(_), _) => cp.untracked.push(name.to_string()),
+                (None, "bash") => cp.untracked.push(format!(
+                    "bash: {}",
+                    input["command"].as_str().unwrap_or_default()
+                )),
+                (None, "write" | "edit") => {
+                    if let Some(p) = input["path"].as_str() {
+                        let path = tools::resolve(&self.cwd, p);
+                        if cp.snapshot(&path) {
+                            snapshot = Some(path);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let o = match mcp_call {
             None if name == crate::ask::TOOL => {
                 tools::finish(ask_user(id, input, tx, cancel).await)
@@ -592,6 +718,12 @@ impl Agent {
                 .await
             }
         };
+        if let (Some(path), true) = (&snapshot, o.is_error)
+            && let Some(cp) = self.checkpoints.last_mut()
+        {
+            // Failed before changing anything.
+            cp.forget(path);
+        }
         if name == "todo_write" && !o.is_error {
             let _ = tx.send(AgentEvent::Todos(self.state.todos.clone()));
         }
@@ -818,6 +950,7 @@ impl Agent {
             Ok(Some(c)) => {
                 self.usage.add(c.usage);
                 self.history = c.history;
+                checkpoint::remap(&mut self.checkpoints, &c.new_index);
                 // Unknown until the next request reports it.
                 self.context_tokens = 0;
                 let _ = tx.send(AgentEvent::Usage(self.usage));
@@ -1109,6 +1242,14 @@ pub enum Command {
     /// Summarize older history now.
     Compact,
     Clear,
+    /// Rewind to before checkpoint `id`'s prompt; answered with
+    /// [`AgentEvent::Rewound`] or [`AgentEvent::Error`].
+    Rewind {
+        id: u32,
+        scope: Scope,
+    },
+    /// Lists the checkpoints, oldest first.
+    Checkpoints(oneshot::Sender<Vec<checkpoint::Summary>>),
 }
 
 /// Runs an [`Agent`] on a tokio runtime and talks to it over channels, so a UI
@@ -1152,6 +1293,15 @@ impl SessionHandle {
                     Command::Clear => {
                         agent.clear();
                         let _ = ev_tx.send(AgentEvent::Usage(agent.usage));
+                    }
+                    Command::Rewind { id, scope } => {
+                        let _ = ev_tx.send(match agent.rewind(id, scope) {
+                            Ok(ev) => ev,
+                            Err(e) => AgentEvent::Error(format!("rewind failed: {e:#}")),
+                        });
+                    }
+                    Command::Checkpoints(reply) => {
+                        let _ = reply.send(agent.checkpoints());
                     }
                 }
             }

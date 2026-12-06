@@ -68,6 +68,16 @@ impl ToolState {
     pub fn mark_read(&mut self, path: PathBuf) {
         self.read_files.insert(path);
     }
+
+    /// Replaces the set of files read (after a rewind).
+    pub(crate) fn set_read(&mut self, paths: HashSet<PathBuf>) {
+        self.read_files = paths;
+    }
+
+    /// Requires a new read before `path` is written or edited.
+    pub(crate) fn forget_read(&mut self, path: &Path) {
+        self.read_files.remove(path);
+    }
 }
 
 pub fn specs() -> Vec<ToolSpec> {
