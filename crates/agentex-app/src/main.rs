@@ -4,6 +4,7 @@ mod launch;
 mod settings;
 mod snapshot;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -180,6 +181,16 @@ enum PermissionReply {
     HookTrust(oneshot::Sender<bool>),
 }
 
+impl PermissionReply {
+    /// Whether whoever asked stopped waiting (its turn was cancelled).
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Tool(r) => r.is_closed(),
+            Self::HookTrust(r) => r.is_closed(),
+        }
+    }
+}
+
 /// Questions from ask_user_question waiting for answers.
 struct PendingQuestions {
     questions: Vec<Question>,
@@ -300,7 +311,9 @@ struct AgentexApp {
     todos: Vec<Todo>,
     usage: Usage,
     running: bool,
-    pending: Option<PendingPermission>,
+    /// Permission requests in arrival order; the first is shown. Background
+    /// agents can ask while the main turn does, or after it ended.
+    pending: VecDeque<PendingPermission>,
     /// The checkpoint whose rewind choices are showing.
     rewind_menu: Option<u32>,
     /// A rewound prompt to put back in the composer at the next render.
@@ -384,7 +397,7 @@ impl AgentexApp {
             todos: Vec::new(),
             usage: Usage::default(),
             running: false,
-            pending: None,
+            pending: VecDeque::new(),
             rewind_menu: None,
             restore_input: None,
             attachments: Vec::new(),
@@ -464,7 +477,7 @@ impl AgentexApp {
         self._events = events;
         self.running = false;
         self.queued.clear();
-        self.pending = None;
+        self.pending.clear();
         self.questions = None;
         self.past = None;
         self.settings = None;
@@ -914,7 +927,7 @@ impl AgentexApp {
                 reply,
             } => {
                 let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
-                self.pending = Some(PendingPermission {
+                self.pending.push_back(PendingPermission {
                     tool,
                     summary,
                     diff,
@@ -926,7 +939,7 @@ impl AgentexApp {
                 self.focus_permission = true;
             }
             AgentEvent::HookReview { hooks, reply } => {
-                self.pending = Some(PendingPermission {
+                self.pending.push_back(PendingPermission {
                     tool: String::new(),
                     summary: hooks.join("\n"),
                     diff: None,
@@ -1044,9 +1057,16 @@ impl AgentexApp {
             ))),
             AgentEvent::TurnEnded => {
                 self.running = false;
-                self.pending = None;
-                self.questions = None;
-                self.plan = None;
+                // Drop only the prompts nobody waits for any more (a cancelled
+                // turn's): a background agent may still be waiting on one, and
+                // dropping its reply would deny it unanswered.
+                self.pending.retain(|p| !p.reply.is_closed());
+                if self.questions.as_ref().is_some_and(|q| q.reply.is_closed()) {
+                    self.questions = None;
+                }
+                if self.plan.as_ref().is_some_and(|p| p.reply.is_closed()) {
+                    self.plan = None;
+                }
             }
         }
         if follow {
@@ -1056,7 +1076,8 @@ impl AgentexApp {
     }
 
     fn respond(&mut self, decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = self.pending.take() {
+        if let Some(p) = self.pending.pop_front() {
+            self.focus_permission = !self.pending.is_empty();
             match p.reply {
                 PermissionReply::Tool(reply) => {
                     let _ = reply.send(decision);
@@ -1611,7 +1632,7 @@ impl AgentexApp {
     }
 
     fn render_permission(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let p = self.pending.as_ref()?;
+        let p = self.pending.front()?;
         let (title, allow, deny) = match p.reply {
             PermissionReply::HookTrust(_) => (
                 "This project's .agentex/config.toml runs these hooks. Trust them?".to_string(),
@@ -1908,7 +1929,7 @@ impl Render for AgentexApp {
             });
         }
         if std::mem::take(&mut self.focus_permission)
-            && (self.pending.is_some() || self.questions.is_some() || self.plan.is_some())
+            && (!self.pending.is_empty() || self.questions.is_some() || self.plan.is_some())
         {
             window.focus(&self.permission_focus, cx);
         }
@@ -1944,14 +1965,14 @@ impl Render for AgentexApp {
                 }),
             )
             .on_action(cx.listener(|this, _: &AllowAlways, window, cx| {
-                if this.pending.as_ref().is_some_and(|p| p.allow_always) {
+                if this.pending.front().is_some_and(|p| p.allow_always) {
                     this.respond(Decision::AllowAlways, window, cx)
                 }
             }))
             .on_action(cx.listener(|this, _: &AllowProject, window, cx| {
                 if this
                     .pending
-                    .as_ref()
+                    .front()
                     .is_some_and(|p| !p.project_rules.is_empty())
                 {
                     this.respond(Decision::AllowProject, window, cx)
