@@ -105,6 +105,17 @@ pub const COMMANDS: &[Entry] = &[
         only: None,
     },
     Entry {
+        name: "skill",
+        aliases: &[],
+        usage: "/skill [<skill-name> [task]]",
+        summary: "List skills, or force the next prompt to load one.",
+        details: &[
+            "Without a name, lists discoverable skills for the current working directory.",
+            "With a name, rewrites the next prompt so the Skill tool must load that skill first.",
+        ],
+        only: None,
+    },
+    Entry {
         name: "mode",
         aliases: &[],
         usage: MODE_USAGE,
@@ -214,6 +225,32 @@ pub fn help(client: Client, args: &str, cwd: &Path) -> String {
     lines.push(String::new());
     lines.push("Use /help <command> for details.".into());
     lines.join("\n")
+}
+
+/// `/skill` without a name: the skills of `cwd`, like ZCode's
+/// `formatCommandCenterSkillList`.
+pub fn skills(cwd: &Path) -> String {
+    let catalog = crate::skills::discover(cwd);
+    if catalog.skills.is_empty() {
+        return "No skills found.".into();
+    }
+    let mut lines = vec![format!("Available skills ({})", catalog.skills.len())];
+    for s in &catalog.skills {
+        lines.push(format!("- {}", s.name));
+        lines.push(match &s.when_to_use {
+            Some(w) => format!("  {} {w}", s.description),
+            None => format!("  {}", s.description),
+        });
+        lines.push(format!("  {}", s.path.display()));
+    }
+    lines.push(String::new());
+    lines.push("Use /skill <name> [task] to load one.".into());
+    lines.join("\n")
+}
+
+/// Whether `line` is `/skill` without a skill name: it lists the skills.
+pub fn is_skill_list(line: &str) -> bool {
+    line.trim() == "/skill"
 }
 
 /// What `/resume` or `/continue` asks for.
@@ -519,6 +556,36 @@ mod tests {
         let bad = help(Client::App, "exit", &dir);
         assert!(bad.starts_with("Unknown slash command: /exit."), "{bad}");
         assert!(bad.contains("/help, /init"));
+    }
+
+    #[test]
+    fn skill_list_and_help() {
+        let dir = std::env::temp_dir().join(format!("agentex-skill-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        assert!(is_skill_list(" /skill "));
+        assert!(!is_skill_list("/skill deploy") && !is_skill_list("/skills"));
+        let skill = dir.join(".agentex/skills/deploy/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(
+            &skill,
+            "---\nname: deploy\ndescription: Ship it.\nwhen_to_use: After tests pass.\n---\nGo",
+        )
+        .unwrap();
+        let list = skills(&dir);
+        assert!(
+            list.starts_with("Available skills (")
+                && list.contains("- deploy\n  Ship it. After tests pass.\n  ")
+                && list.contains(&skill.display().to_string())
+                && list.ends_with("\n\nUse /skill <name> [task] to load one."),
+            "{list}"
+        );
+        let one = help(Client::App, "skill", &dir);
+        assert!(
+            one.starts_with("/skill [<skill-name> [task]]\nList skills"),
+            "{one}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

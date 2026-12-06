@@ -655,8 +655,11 @@ impl Agent {
             }]
         };
         content.extend(images.into_iter().map(|source| Block::Image { source }));
-        // `/init [notes]` asks for AGENTS.md; `/<name> [args]` loads a skill.
-        if let Some(text) = crate::prompt::init_command(&prompt, &self.cwd) {
+        // `/init [notes]` asks for AGENTS.md; `/skill <name> [task]` has the
+        // model load a skill, `/<name> [args]` loads it here.
+        if let Some(text) = crate::prompt::init_command(&prompt, &self.cwd)
+            .or_else(|| crate::skills::manual(&prompt))
+        {
             content.push(Block::Text { text });
         } else {
             match crate::skills::command(&prompt, &self.cwd) {
