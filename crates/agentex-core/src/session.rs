@@ -79,16 +79,23 @@ pub fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// A sortable, filename-safe id such as `20261205-143012-3f9a`.
+/// A sortable, filename-safe id such as `20261205-143012-3f9a`. The suffix
+/// starts at a random value per process and counts up, so ids made by one
+/// process in the same second never collide.
 pub fn new_id() -> String {
-    let now = chrono::Local::now();
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: OnceLock<AtomicU32> = OnceLock::new();
+    let next = NEXT.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos());
+        AtomicU32::new(nanos ^ std::process::id())
+    });
+    let suffix = next.fetch_add(1, Ordering::Relaxed) & 0xffff;
     format!(
-        "{}-{:04x}",
-        now.format("%Y%m%d-%H%M%S"),
-        (nanos ^ std::process::id()) & 0xffff
+        "{}-{suffix:04x}",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
     )
 }
 
