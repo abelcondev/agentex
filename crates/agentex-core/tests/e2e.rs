@@ -1,0 +1,845 @@
+//! End-to-end tests of the agent loop against a local mock provider that
+//! speaks both the Anthropic Messages and OpenAI Chat Completions streaming
+//! formats. Each test scripts the provider's replies, drives a whole turn
+//! (tools, permissions, cancellation) and checks the events the UI would see
+//! and the requests the provider received.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
+
+use agentex_core::config::ApiKind;
+use agentex_core::message::{Block, Role};
+use agentex_core::{Agent, AgentEvent, Decision, Mode, ProviderConfig, Session};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+// ---------------------------------------------------------------------------
+// Mock provider
+// ---------------------------------------------------------------------------
+
+/// What the mock sends back on one connection.
+enum Reply {
+    /// A complete event stream; the connection is closed after it.
+    Sse(String),
+    /// Part of an event stream, then the connection stays open and silent.
+    Hang(String),
+}
+
+#[derive(Debug)]
+struct Recorded {
+    path: String,
+    headers: HashMap<String, String>,
+    body: Value,
+}
+
+struct MockProvider {
+    url: String,
+    requests: Arc<Mutex<Vec<Recorded>>>,
+}
+
+impl MockProvider {
+    /// Serves `replies` in order, one per connection.
+    async fn start(replies: Vec<Reply>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        tokio::spawn(async move {
+            for reply in replies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let req = read_request(&mut sock).await;
+                log.lock().unwrap().push(req);
+                // Its own task, so a hanging reply doesn't block the next one.
+                tokio::spawn(async move {
+                    let (body, hang) = match reply {
+                        Reply::Sse(b) => (b, false),
+                        Reply::Hang(b) => (b, true),
+                    };
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                    sock.write_all(head.as_bytes()).await.unwrap();
+                    sock.write_all(body.as_bytes()).await.unwrap();
+                    sock.flush().await.unwrap();
+                    if hang {
+                        tokio::time::sleep(Duration::from_secs(120)).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        Self { url, requests }
+    }
+
+    fn requests(&self) -> std::sync::MutexGuard<'_, Vec<Recorded>> {
+        self.requests.lock().unwrap()
+    }
+}
+
+async fn read_request(sock: &mut TcpStream) -> Recorded {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let head_end = loop {
+        let n = sock.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "connection closed before the request was read");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.lines();
+    let path = lines
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .unwrap_or_default()
+        .to_string();
+    let headers: HashMap<String, String> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    let len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    while buf.len() < head_end + len {
+        let n = sock.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "connection closed before the body was read");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
+    Recorded {
+        path,
+        headers,
+        body,
+    }
+}
+
+// --- Anthropic Messages stream ----------------------------------------------
+
+fn anthropic(events: Vec<Value>) -> String {
+    events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect()
+}
+
+fn a_start(input_tokens: u64) -> Vec<Value> {
+    vec![json!({
+        "type": "message_start",
+        "message": { "id": "msg_1", "role": "assistant", "content": [],
+                     "usage": { "input_tokens": input_tokens, "output_tokens": 1 } }
+    })]
+}
+
+fn a_text(index: usize, chunks: &[&str]) -> Vec<Value> {
+    let mut v = vec![json!({
+        "type": "content_block_start", "index": index,
+        "content_block": { "type": "text", "text": "" }
+    })];
+    v.extend(chunks.iter().map(|c| {
+        json!({ "type": "content_block_delta", "index": index,
+                "delta": { "type": "text_delta", "text": c } })
+    }));
+    v.push(json!({ "type": "content_block_stop", "index": index }));
+    v
+}
+
+fn a_tool(index: usize, id: &str, name: &str, json_chunks: &[&str]) -> Vec<Value> {
+    let mut v = vec![json!({
+        "type": "content_block_start", "index": index,
+        "content_block": { "type": "tool_use", "id": id, "name": name, "input": {} }
+    })];
+    v.extend(json_chunks.iter().map(|c| {
+        json!({ "type": "content_block_delta", "index": index,
+                "delta": { "type": "input_json_delta", "partial_json": c } })
+    }));
+    v.push(json!({ "type": "content_block_stop", "index": index }));
+    v
+}
+
+fn a_stop(reason: &str, output_tokens: u64) -> Vec<Value> {
+    vec![
+        json!({ "type": "message_delta", "delta": { "stop_reason": reason },
+                "usage": { "output_tokens": output_tokens } }),
+        json!({ "type": "message_stop" }),
+    ]
+}
+
+// --- OpenAI Chat Completions stream -------------------------------------------
+
+fn openai(chunks: Vec<Value>) -> String {
+    let mut s: String = chunks.iter().map(|c| format!("data: {c}\n\n")).collect();
+    s.push_str("data: [DONE]\n\n");
+    s
+}
+
+fn o_delta(delta: Value) -> Value {
+    json!({ "choices": [{ "index": 0, "delta": delta, "finish_reason": null }] })
+}
+
+fn o_text(t: &str) -> Value {
+    o_delta(json!({ "content": t }))
+}
+
+/// One streamed piece of tool call `index`; the first piece carries id and name.
+fn o_call(index: usize, first: Option<(&str, &str)>, args: &str) -> Value {
+    let mut tc = json!({ "index": index, "function": { "arguments": args } });
+    if let Some((id, name)) = first {
+        tc["id"] = json!(id);
+        tc["type"] = json!("function");
+        tc["function"]["name"] = json!(name);
+    }
+    o_delta(json!({ "tool_calls": [tc] }))
+}
+
+fn o_finish(reason: &str, prompt_tokens: u64, completion_tokens: u64) -> Vec<Value> {
+    vec![
+        json!({ "choices": [{ "index": 0, "delta": {}, "finish_reason": reason }] }),
+        json!({ "choices": [], "usage": { "prompt_tokens": prompt_tokens,
+                                           "completion_tokens": completion_tokens } }),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+/// A temporary working directory, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("agentex-e2e-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Canonical, so paths in tool output match on macOS (/var → /private/var).
+        Self(dir.canonicalize().unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Saved sessions go to a scratch directory instead of the user's.
+fn isolate_sessions() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("agentex-e2e-data-{}", std::process::id()));
+        // SAFETY: runs once, first thing in every test, before any test reads
+        // the environment.
+        unsafe { std::env::set_var("AGENTEX_DATA_DIR", dir) };
+    });
+}
+
+fn agent(api: ApiKind, url: &str, cwd: &Path, mode: Mode) -> Agent {
+    isolate_sessions();
+    let mut cfg = ProviderConfig::new("mock", api, url, "mock-model");
+    cfg.api_key = Some("test-key".into());
+    let mut agent = Agent::new(cfg, cwd.to_path_buf());
+    agent.mode = mode;
+    agent
+}
+
+/// One event as a short string, for assertions.
+fn describe(ev: &AgentEvent) -> Option<String> {
+    Some(match ev {
+        AgentEvent::TurnStarted => "turn_started".into(),
+        AgentEvent::TextDelta(t) => format!("text:{t}"),
+        AgentEvent::ThinkingDelta(t) => format!("thinking:{t}"),
+        AgentEvent::ToolCall { name, summary, .. } => format!("call:{name}:{summary}"),
+        AgentEvent::ToolResult {
+            content, is_error, ..
+        } => format!("{}:{content}", if *is_error { "error" } else { "ok" }),
+        AgentEvent::PermissionRequest {
+            tool,
+            summary,
+            diff,
+            ..
+        } => format!(
+            "ask:{tool}:{summary}{}",
+            if diff.is_some() { " [diff]" } else { "" }
+        ),
+        AgentEvent::Todos(t) => format!("todos:{}", t.len()),
+        AgentEvent::Compacted { .. } => "compacted".into(),
+        AgentEvent::Retrying { .. } => "retrying".into(),
+        AgentEvent::Usage(_) => return None,
+        AgentEvent::Error(e) => format!("failed:{e}"),
+        AgentEvent::TurnEnded => "turn_ended".into(),
+    })
+}
+
+/// Runs one turn the way a UI would: events are read as they come and
+/// `react` sees each one (described) with the turn's cancel token. For a
+/// permission request it returns the decision; `None` leaves it unanswered.
+async fn run_turn(
+    agent: Agent,
+    prompt: &str,
+    mut react: impl FnMut(&str, &CancellationToken) -> Option<Decision>,
+) -> (Agent, Vec<String>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
+    let prompt = prompt.to_string();
+    let task = tokio::spawn(async move {
+        let mut agent = agent;
+        agent.run_turn(prompt, &tx, &token).await;
+        agent
+    });
+
+    let mut events: Vec<String> = Vec::new();
+    let mut unanswered = Vec::new();
+    let read = async {
+        while let Some(ev) = rx.recv().await {
+            let Some(desc) = describe(&ev) else { continue };
+            let decision = react(&desc, &cancel);
+            if let AgentEvent::PermissionRequest { reply, .. } = ev {
+                match decision {
+                    Some(d) => reply.send(d).unwrap(),
+                    None => unanswered.push(reply),
+                }
+            }
+            // Consecutive text deltas read as one entry.
+            match (events.last_mut(), desc.strip_prefix("text:")) {
+                (Some(last), Some(t)) if last.starts_with("text:") => last.push_str(t),
+                _ => events.push(desc),
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), read)
+        .await
+        .expect("turn did not finish within 20s");
+    (task.await.unwrap(), events)
+}
+
+fn no_permissions(_: &str, _: &CancellationToken) -> Option<Decision> {
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn anthropic_parallel_tools_round_trip() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "beta\n").unwrap();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(anthropic(
+            [
+                a_start(100),
+                a_text(0, &["Let me ", "look."]),
+                a_tool(1, "toolu_1", "read", &[r#"{"pa"#, r#"th": "a.txt"}"#]),
+                a_tool(2, "toolu_2", "read", &[r#"{"path": "b.txt"}"#]),
+                a_stop("tool_use", 20),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(anthropic(
+            [
+                a_start(150),
+                a_text(0, &["Both read."]),
+                a_stop("end_turn", 5),
+            ]
+            .concat(),
+        )),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let (agent, events) = run_turn(agent, "read the files", no_permissions).await;
+
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "text:Let me look.",
+            "call:read:a.txt",
+            "ok:     1\talpha\n",
+            "call:read:b.txt",
+            "ok:     1\tbeta\n",
+            "text:Both read.",
+            "turn_ended",
+        ]
+    );
+    assert_eq!(agent.usage.input_tokens, 250);
+    assert_eq!(agent.usage.output_tokens, 25);
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2);
+    let first = &reqs[0];
+    assert_eq!(first.path, "/v1/messages");
+    assert_eq!(first.headers["x-api-key"], "test-key");
+    assert_eq!(first.headers["anthropic-version"], "2023-06-01");
+    assert_eq!(first.body["model"], "mock-model");
+    assert_eq!(first.body["stream"], true);
+    assert_eq!(first.body["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(
+        first.body["messages"],
+        json!([{ "role": "user", "content": [{ "type": "text", "text": "read the files" }] }])
+    );
+
+    // The second request replays the tool calls and carries both results in
+    // one user message.
+    let msgs = &reqs[1].body["messages"];
+    assert_eq!(msgs.as_array().unwrap().len(), 3);
+    assert_eq!(
+        msgs[1],
+        json!({ "role": "assistant", "content": [
+            { "type": "text", "text": "Let me look." },
+            { "type": "tool_use", "id": "toolu_1", "name": "read", "input": { "path": "a.txt" } },
+            { "type": "tool_use", "id": "toolu_2", "name": "read", "input": { "path": "b.txt" } },
+        ]})
+    );
+    assert_eq!(
+        msgs[2],
+        json!({ "role": "user", "content": [
+            { "type": "tool_result", "tool_use_id": "toolu_1", "content": "     1\talpha\n", "is_error": false },
+            { "type": "tool_result", "tool_use_id": "toolu_2", "content": "     1\tbeta\n", "is_error": false },
+        ]})
+    );
+
+    // The whole conversation was saved.
+    let saved = Session::load(&agent.session_id).unwrap();
+    assert_eq!(saved.history.len(), 4);
+    assert_eq!(saved.title, "read the files");
+}
+
+#[tokio::test]
+async fn openai_parallel_tools_round_trip() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "beta\n").unwrap();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(openai(
+            [
+                vec![
+                    o_delta(json!({ "role": "assistant", "reasoning_content": "Two files." })),
+                    // The two calls' arguments arrive interleaved.
+                    o_call(0, Some(("call_a", "read")), r#"{"path""#),
+                    o_call(1, Some(("call_b", "read")), r#"{"path": "b.txt"}"#),
+                    o_call(0, None, r#": "a.txt"}"#),
+                ],
+                o_finish("tool_calls", 80, 12),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(openai(
+            [
+                vec![o_text("Both "), o_text("read.")],
+                o_finish("stop", 120, 4),
+            ]
+            .concat(),
+        )),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (agent, events) = run_turn(agent, "read the files", no_permissions).await;
+
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "thinking:Two files.",
+            "call:read:a.txt",
+            "ok:     1\talpha\n",
+            "call:read:b.txt",
+            "ok:     1\tbeta\n",
+            "text:Both read.",
+            "turn_ended",
+        ]
+    );
+    assert_eq!(agent.usage.input_tokens, 200);
+    assert_eq!(agent.usage.output_tokens, 16);
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].path, "/chat/completions");
+    assert_eq!(reqs[0].headers["authorization"], "Bearer test-key");
+    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(reqs[0].body["messages"][0]["role"], "system");
+
+    let msgs = reqs[1].body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 5);
+    assert_eq!(
+        msgs[2],
+        json!({
+            "role": "assistant",
+            "content": "",
+            "reasoning_content": "Two files.",
+            "tool_calls": [
+                { "id": "call_a", "type": "function",
+                  "function": { "name": "read", "arguments": r#"{"path":"a.txt"}"# } },
+                { "id": "call_b", "type": "function",
+                  "function": { "name": "read", "arguments": r#"{"path":"b.txt"}"# } },
+            ],
+        })
+    );
+    assert_eq!(
+        msgs[3],
+        json!({ "role": "tool", "tool_call_id": "call_a", "content": "     1\talpha\n" })
+    );
+    assert_eq!(
+        msgs[4],
+        json!({ "role": "tool", "tool_call_id": "call_b", "content": "     1\tbeta\n" })
+    );
+}
+
+#[tokio::test]
+async fn permission_flow_allow_always_and_deny() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(openai(
+            [
+                vec![
+                    o_call(0, Some(("c1", "bash")), r#"{"command": "echo one"}"#),
+                    o_call(1, Some(("c2", "bash")), r#"{"command": "echo two"}"#),
+                    o_call(
+                        2,
+                        Some(("c3", "write")),
+                        r#"{"path": "new.txt", "content": "hi\n"}"#,
+                    ),
+                ],
+                o_finish("tool_calls", 10, 10),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(openai(
+            [vec![o_text("ok")], o_finish("stop", 10, 1)].concat(),
+        )),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (agent, events) = run_turn(agent, "go", |ev, _| {
+        if ev.starts_with("ask:bash") {
+            Some(Decision::AllowAlways)
+        } else if ev.starts_with("ask:write") {
+            Some(Decision::Deny)
+        } else {
+            None
+        }
+    })
+    .await;
+
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:bash:echo one",
+            "ask:bash:echo one",
+            "ok:one\n",
+            // Allowed for the rest of the session: no second prompt.
+            "call:bash:echo two",
+            "ok:two\n",
+            "call:write:new.txt",
+            "ask:write:new.txt [diff]",
+            "error:The user denied this tool call.",
+            "text:ok",
+            "turn_ended",
+        ]
+    );
+    assert!(!dir.path().join("new.txt").exists());
+    let last = &agent.history[2];
+    assert_eq!(last.role, Role::User);
+    assert_eq!(last.content.len(), 3);
+}
+
+#[tokio::test]
+async fn plan_mode_refuses_edits_without_asking() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_tool(0, "t1", "write", &[r#"{"path": "x.txt", "content": "x"}"#]),
+                a_stop("tool_use", 5),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_text(0, &["Plan only."]),
+                a_stop("end_turn", 2),
+            ]
+            .concat(),
+        )),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Plan);
+    let (_, events) = run_turn(agent, "change it", no_permissions).await;
+
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:write:x.txt",
+            "error:Refused: plan mode is read-only. Describe the change instead of making it.",
+            "text:Plan only.",
+            "turn_ended",
+        ]
+    );
+    assert!(!dir.path().join("x.txt").exists());
+    assert!(
+        mock.requests()[0].body["system"]
+            .as_str()
+            .unwrap()
+            .contains("Plan mode is on")
+    );
+}
+
+#[tokio::test]
+async fn max_tokens_cuts_off_text() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![Reply::Sse(anthropic(
+        [
+            a_start(10),
+            a_text(0, &["A long answer that"]),
+            a_stop("max_tokens", 32_000),
+        ]
+        .concat(),
+    ))])
+    .await;
+
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let (agent, events) = run_turn(agent, "explain", no_permissions).await;
+
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "text:A long answer that",
+            "failed:Response hit the max_tokens limit and was cut off.",
+            "turn_ended",
+        ]
+    );
+    // The partial answer stays in the history.
+    assert_eq!(agent.history.len(), 2);
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn max_tokens_truncated_tool_call_is_not_run() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(openai(
+            [
+                vec![o_call(
+                    0,
+                    Some(("c1", "write")),
+                    r#"{"path": "big.txt", "content": "hel"#,
+                )],
+                o_finish("length", 10, 32_000),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(openai(
+            [vec![o_text("I'll split it.")], o_finish("stop", 10, 3)].concat(),
+        )),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (agent, events) = run_turn(agent, "write a big file", no_permissions).await;
+
+    let not_run = "Not run: the response was cut off by max_tokens. Retry with a smaller call.";
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:write:",
+            &format!("error:{not_run}"),
+            "text:I'll split it.",
+            "turn_ended",
+        ]
+    );
+    assert!(!dir.path().join("big.txt").exists());
+    let Block::ToolUse { input, .. } = &agent.history[1].content[0] else {
+        panic!("expected a tool_use block");
+    };
+    assert_eq!(
+        input["__invalid_json"],
+        r#"{"path": "big.txt", "content": "hel"#
+    );
+    let reqs = mock.requests();
+    let msgs = reqs[1].body["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.last().unwrap(),
+        &json!({ "role": "tool", "tool_call_id": "c1", "content": not_run })
+    );
+}
+
+#[tokio::test]
+async fn invalid_tool_json_is_reported_to_the_model() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_tool(0, "t1", "read", &[r#"{"path": a.txt}"#]),
+                a_stop("tool_use", 5),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_text(0, &["Retrying."]),
+                a_stop("end_turn", 2),
+            ]
+            .concat(),
+        )),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(agent, "read a.txt", no_permissions).await;
+
+    let msg = "Error: tool input was not valid JSON (possibly truncated); retry the call";
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:read:",
+            &format!("error:{msg}"),
+            "text:Retrying.",
+            "turn_ended",
+        ]
+    );
+    let reqs = mock.requests();
+    assert_eq!(
+        reqs[1].body["messages"][2]["content"][0],
+        json!({ "type": "tool_result", "tool_use_id": "t1", "content": msg, "is_error": true })
+    );
+}
+
+#[tokio::test]
+async fn cancel_while_streaming() {
+    let dir = TempDir::new();
+    let partial = anthropic(
+        [
+            a_start(10),
+            vec![
+                json!({ "type": "content_block_start", "index": 0,
+                        "content_block": { "type": "text", "text": "" } }),
+                json!({ "type": "content_block_delta", "index": 0,
+                        "delta": { "type": "text_delta", "text": "Hel" } }),
+            ],
+        ]
+        .concat(),
+    );
+    let mock = MockProvider::start(vec![Reply::Hang(partial)]).await;
+
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let (agent, events) = run_turn(agent, "hi", |ev, cancel| {
+        if ev.starts_with("text:") {
+            cancel.cancel();
+        }
+        None
+    })
+    .await;
+
+    // No error is shown for a cancellation, and the partial reply is dropped.
+    assert_eq!(events, ["turn_started", "text:Hel", "turn_ended"]);
+    assert_eq!(agent.history.len(), 1);
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_while_waiting_for_permission() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![Reply::Sse(openai(
+        [
+            vec![o_call(
+                0,
+                Some(("c1", "bash")),
+                r#"{"command": "touch ran"}"#,
+            )],
+            o_finish("tool_calls", 10, 5),
+        ]
+        .concat(),
+    ))])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (agent, events) = run_turn(agent, "go", |ev, cancel| {
+        if ev.starts_with("ask:") {
+            cancel.cancel();
+        }
+        None
+    })
+    .await;
+
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:bash:touch ran",
+            "ask:bash:touch ran",
+            "error:The user denied this tool call.",
+            "turn_ended",
+        ]
+    );
+    assert!(!dir.path().join("ran").exists());
+    // The tool_use still gets its tool_result, and nothing more is sent.
+    assert_eq!(agent.history.len(), 3);
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_running_command() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![Reply::Sse(anthropic(
+        [
+            a_start(10),
+            a_tool(0, "t1", "bash", &[r#"{"command": "sleep 30"}"#]),
+            a_stop("tool_use", 5),
+        ]
+        .concat(),
+    ))])
+    .await;
+
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Bypass);
+    let started = std::time::Instant::now();
+    let (agent, events) = run_turn(agent, "wait", |ev, cancel| {
+        if ev.starts_with("call:bash") {
+            // Give the command time to start.
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                cancel.cancel();
+            });
+        }
+        None
+    })
+    .await;
+
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:bash:sleep 30",
+            "error:Error: cancelled by user",
+            "turn_ended",
+        ]
+    );
+    assert_eq!(agent.history.len(), 3);
+    assert_eq!(mock.requests().len(), 1);
+}
