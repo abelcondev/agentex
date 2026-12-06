@@ -77,8 +77,9 @@ As in ZCode, `subagent_type` picks the kind of agent:
     `agent` call in the app and the CLI (general-purpose is blue, Explore
     cyan).
   - `permissionMode`: `acceptEdits`, `plan`, or `bypassPermissions`
-    (`dontAsk` is the same). Bypass doesn't apply while you are in Ask mode,
-    and a parent in plan mode keeps its subagents in plan mode. Only your own
+    (`dontAsk` is the same). Bypass doesn't apply while you are in Ask mode.
+    As in ZCode, a declared mode applies even in plan mode; agents that
+    declare none inherit the session's mode, plan included. Only your own
     agents can set it: a project's agent can't give itself permissions.
   - `maxTurns`: the most model requests a run makes; an agent stopped by it
     returns what it has, marked as partial.
