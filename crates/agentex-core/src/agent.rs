@@ -178,6 +178,22 @@ pub enum AgentEvent {
         /// The todo list as of that history.
         todos: Vec<Todo>,
     },
+    /// A [`Command::Fork`] was applied: the conversation goes on in a new
+    /// session, and the old one stays saved as it was.
+    Forked {
+        /// The session forked from.
+        parent: String,
+        /// The new session's id.
+        session_id: String,
+        /// What was done, for the user.
+        report: String,
+        /// The prompt the fork went back to before, if it did, so the UI can
+        /// offer it for editing.
+        prompt: Option<String>,
+        history: Vec<Message>,
+        marks: Vec<(usize, u32)>,
+        todos: Vec<Todo>,
+    },
     /// Cumulative usage for the session.
     Usage(Usage),
     Error(String),
@@ -411,6 +427,54 @@ impl Agent {
         })
     }
 
+    /// Copies the conversation into a new session and goes on there; the
+    /// current session is saved and left as it is. With `id`, the copy stops
+    /// before checkpoint `id`'s prompt. Files are not touched.
+    pub fn fork(&mut self, id: Option<u32>) -> anyhow::Result<AgentEvent> {
+        if self.history.is_empty() {
+            anyhow::bail!("nothing to fork yet");
+        }
+        let pos = id
+            .map(|id| checkpoint::find(&self.checkpoints, id, Scope::Conversation))
+            .transpose()?;
+        self.save()?;
+        let parent = std::mem::replace(&mut self.session_id, session::new_id());
+        self.created_at = session::now_ms();
+        let prompt = pos.map(|pos| {
+            let index = self.checkpoints[pos]
+                .message_index
+                .expect("checked by find");
+            let prompt = self.checkpoints[pos].prompt.clone();
+            self.history.truncate(index);
+            self.checkpoints.truncate(pos);
+            self.state.todos = last_todos(&self.history);
+            self.state
+                .set_read(checkpoint::files_seen(&self.history, &self.cwd));
+            self.context_tokens = 0;
+            prompt
+        });
+        self.rewind_notices
+            .push(session::fork_notice(&parent, prompt.as_deref()));
+        let report = match &prompt {
+            Some(p) => format!(
+                "Forked session {parent} from before \u{201c}{}\u{201d} into {}",
+                checkpoint::short_prompt(p),
+                self.session_id
+            ),
+            None => format!("Forked session {parent} into {}", self.session_id),
+        };
+        self.save()?;
+        Ok(AgentEvent::Forked {
+            parent,
+            session_id: self.session_id.clone(),
+            report,
+            prompt,
+            history: self.history.clone(),
+            marks: self.checkpoint_marks(),
+            todos: self.state.todos.clone(),
+        })
+    }
+
     pub async fn run_turn(
         &mut self,
         prompt: impl Into<Prompt>,
@@ -476,16 +540,20 @@ impl Agent {
             }]
         };
         content.extend(images.into_iter().map(|source| Block::Image { source }));
-        // `/<name> [args]` loads a skill into the turn.
-        match crate::skills::command(&prompt, &self.cwd) {
-            Some((name, Ok(text))) => {
-                let _ = tx.send(AgentEvent::Notice(format!("Loaded skill {name}")));
-                content.push(Block::Text { text });
+        // `/init [notes]` asks for AGENTS.md; `/<name> [args]` loads a skill.
+        if let Some(text) = crate::prompt::init_command(&prompt, &self.cwd) {
+            content.push(Block::Text { text });
+        } else {
+            match crate::skills::command(&prompt, &self.cwd) {
+                Some((name, Ok(text))) => {
+                    let _ = tx.send(AgentEvent::Notice(format!("Loaded skill {name}")));
+                    content.push(Block::Text { text });
+                }
+                Some((name, Err(e))) => {
+                    let _ = tx.send(AgentEvent::Error(format!("skill {name}: {e:#}")));
+                }
+                None => {}
             }
-            Some((name, Err(e))) => {
-                let _ = tx.send(AgentEvent::Error(format!("skill {name}: {e:#}")));
-            }
-            None => {}
         }
         let contexts = std::mem::take(&mut self.rewind_notices)
             .into_iter()
@@ -1608,6 +1676,9 @@ pub enum Command {
     /// Summarize older history now.
     Compact,
     Clear,
+    /// Go on in a copy of the session (up to before checkpoint `id`'s prompt
+    /// if given); answered with [`AgentEvent::Forked`] or [`AgentEvent::Error`].
+    Fork(Option<u32>),
     /// Rewind to before checkpoint `id`'s prompt; answered with
     /// [`AgentEvent::Rewound`] or [`AgentEvent::Error`].
     Rewind {
@@ -1659,6 +1730,12 @@ impl SessionHandle {
                     Command::Clear => {
                         agent.clear();
                         let _ = ev_tx.send(AgentEvent::Usage(agent.usage));
+                    }
+                    Command::Fork(id) => {
+                        let _ = ev_tx.send(match agent.fork(id) {
+                            Ok(ev) => ev,
+                            Err(e) => AgentEvent::Error(format!("fork failed: {e:#}")),
+                        });
                     }
                     Command::Rewind { id, scope } => {
                         let _ = ev_tx.send(match agent.rewind(id, scope) {

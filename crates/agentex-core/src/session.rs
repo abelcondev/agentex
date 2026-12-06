@@ -167,6 +167,37 @@ pub fn latest(cwd: &Path) -> Option<SessionMeta> {
     list(Some(cwd)).into_iter().next()
 }
 
+const FORK_PREFIX: &str = "This session was forked from a previous session.";
+
+/// What the model is told in a forked session, as ZCode words it. `prompt`
+/// is the prompt the fork went back to before, if it did.
+pub fn fork_notice(parent: &str, prompt: Option<&str>) -> String {
+    let point = match prompt {
+        Some(p) => format!(
+            "The fork point is just before the prompt \u{201c}{}\u{201d}.",
+            crate::checkpoint::short_prompt(p)
+        ),
+        None => "The fork point is the end of that conversation.".into(),
+    };
+    [
+        FORK_PREFIX,
+        &format!("parentSessionId: {parent}"),
+        &point,
+        "No workspace checkpoint was restored for this fork.",
+        "Continue from this fork. Do not assume messages after the fork point happened in this session.",
+    ]
+    .join("\n")
+}
+
+/// Whether a user text block is for the model only: hook context, a rewind
+/// or fork notice, or what a /command or skill added to the prompt.
+pub fn is_hidden(text: &str) -> bool {
+    crate::hooks::is_context(text)
+        || crate::checkpoint::is_notice(text)
+        || text.starts_with(FORK_PREFIX)
+        || text.starts_with(crate::prompt::COMMAND_TAG)
+}
+
 /// "just now", "5m ago", "3h ago", "2d ago", or a date.
 pub fn ago(ms: u64) -> String {
     let secs = now_ms().saturating_sub(ms) / 1000;

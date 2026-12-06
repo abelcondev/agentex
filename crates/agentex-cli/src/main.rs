@@ -61,7 +61,8 @@ async fn main() -> Result<()> {
                      [-c|--continue] [-r|--resume [ID]] [-p PROMPT]\n\n\
                      --continue      resume the latest session in this folder\n\
                      --resume [ID]   resume a session (without ID: pick one for this folder)\n\n\
-                     @path/to.png in a prompt attaches that image (PNG, JPEG, GIF, WebP)"
+                     @path/to.png in a prompt attaches that image (PNG, JPEG, GIF, WebP)\n\n\
+                     commands: /init [notes]  /new  /fork [ID|latest]  /rewind  /compact  /mcp  /exit"
                 );
                 return Ok(());
             }
@@ -144,9 +145,13 @@ async fn main() -> Result<()> {
                 print!("\n{CYAN}›{RESET} ");
                 std::io::stdout().flush()?;
                 match stdin.next_line().await? {
-                    Some(l) if l.trim() == "/clear" => {
+                    Some(l) if matches!(l.trim(), "/new" | "/clear") => {
                         session.send(Command::Clear);
                         println!("{DIM}[new session]{RESET}");
+                        continue;
+                    }
+                    Some(l) if l.trim() == "/fork" || l.trim().starts_with("/fork ") => {
+                        fork(l.trim()["/fork".len()..].trim(), &session, &mut events).await;
                         continue;
                     }
                     Some(l) if l.trim() == "/exit" => break,
@@ -328,6 +333,42 @@ async fn rewind(
     Ok(())
 }
 
+/// `/fork [ID|latest]`: goes on in a copy of the session, of all of it or
+/// of what came before prompt ID.
+async fn fork(
+    args: &str,
+    session: &SessionHandle,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+) {
+    let id = match args {
+        "" | "latest" => None,
+        a => match a.parse::<u32>() {
+            Ok(id) => Some(id),
+            Err(_) => {
+                println!("{RED}usage: /fork [ID|latest] (IDs as /rewind lists them){RESET}");
+                return;
+            }
+        },
+    };
+    session.send(Command::Fork(id));
+    while let Some(ev) = events.recv().await {
+        match ev {
+            AgentEvent::Forked { report, prompt, .. } => {
+                println!("{DIM}{report}{RESET}");
+                if let Some(p) = prompt {
+                    println!("{DIM}the prompt was:{RESET}\n{p}");
+                }
+                break;
+            }
+            AgentEvent::Error(e) => {
+                println!("{RED}error: {e}{RESET}");
+                break;
+            }
+            _ => {}
+        }
+    }
+}
+
 enum Resume {
     Latest,
     Pick,
@@ -387,12 +428,7 @@ fn print_recap(s: &Session) {
         .iter()
         .flat_map(|m| m.content.iter().map(move |b| (m.role, b)))
         .filter_map(|(role, b)| match b {
-            Block::Text { text }
-                if !agentex_core::hooks::is_context(text)
-                    && !agentex_core::checkpoint::is_notice(text) =>
-            {
-                Some((role, text.as_str()))
-            }
+            Block::Text { text } if !session::is_hidden(text) => Some((role, text.as_str())),
             _ => None,
         })
         .collect();
@@ -438,7 +474,8 @@ async fn run_turn(
         match ev {
             AgentEvent::TurnStarted
             | AgentEvent::Checkpoint { .. }
-            | AgentEvent::Rewound { .. } => {}
+            | AgentEvent::Rewound { .. }
+            | AgentEvent::Forked { .. } => {}
             AgentEvent::TextDelta(t) => {
                 streamed = true;
                 print!("{t}");

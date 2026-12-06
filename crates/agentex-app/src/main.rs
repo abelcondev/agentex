@@ -11,8 +11,8 @@ use agentex_core::{
     Agent, AgentEvent, Command, Config, Decision, Mode, Prompt, ProviderConfig, Session,
     SessionHandle,
     ask::{Answers, Question},
-    checkpoint::{self, Scope},
-    compact, diff, hooks,
+    checkpoint::Scope,
+    compact, diff,
     hooks::Hooks,
     image::{self as images, ImageSource},
     mcp::Mcp,
@@ -486,6 +486,32 @@ impl AgentexApp {
             cx.notify();
             return;
         }
+        if self.attachments.is_empty() {
+            if matches!(text.as_str(), "/new" | "/clear") {
+                self.input.update(cx, |s, cx| s.set_value("", window, cx));
+                self.reset(cx);
+                return;
+            }
+            if text == "/fork" || text.starts_with("/fork ") {
+                let id = match text["/fork".len()..].trim() {
+                    "" | "latest" => Ok(None),
+                    a => a.parse::<u32>().map(Some),
+                };
+                match id {
+                    Ok(id) => {
+                        self.input.update(cx, |s, cx| s.set_value("", window, cx));
+                        self.session.send(Command::Fork(id));
+                    }
+                    Err(_) => self.items.push(Item::Error(
+                        "usage: /fork [latest|ID]; or open a prompt's rewind menu and pick Fork from here"
+                            .into(),
+                    )),
+                }
+                self.scroll.scroll_to_bottom();
+                cx.notify();
+                return;
+            }
+        }
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
         if text == "/compact" && self.attachments.is_empty() {
             self.running = true;
@@ -740,6 +766,23 @@ impl AgentexApp {
                 self.todos = todos;
                 self.rewind_menu = None;
                 self.restore_input = prompt;
+            }
+            AgentEvent::Forked {
+                session_id,
+                report,
+                prompt,
+                history,
+                marks,
+                todos,
+                ..
+            } => {
+                self.session_id = session_id;
+                self.items = items_from_history(&history, &marks, cx);
+                self.items.push(Item::Notice(report));
+                self.todos = todos;
+                self.rewind_menu = None;
+                self.restore_input = prompt;
+                self.scroll.scroll_to_bottom();
             }
             AgentEvent::Question {
                 questions, reply, ..
@@ -1153,6 +1196,18 @@ impl AgentexApp {
                     .child(choice("Restore code and conversation", Scope::Both, true))
                     .child(choice("Conversation only", Scope::Conversation, false))
                     .child(choice("Code only", Scope::Code, false))
+                    .child(
+                        Button::new("rewind-fork")
+                            .outline()
+                            .small()
+                            .label("Fork from here")
+                            .tooltip("Go on in a new session from before this prompt; this one is kept as it is")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.rewind_menu = None;
+                                this.session.send(Command::Fork(Some(id)));
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         Button::new("rewind-cancel")
                             .ghost()
@@ -1636,8 +1691,7 @@ fn items_from_history(
                 (Role::User, Block::Text { text }) if text.starts_with(compact::SUMMARY_MARKER) => {
                     items.push(Item::Notice("Earlier conversation was summarized".into()))
                 }
-                (Role::User, Block::Text { text })
-                    if hooks::is_context(text) || checkpoint::is_notice(text) => {}
+                (Role::User, Block::Text { text }) if session::is_hidden(text) => {}
                 (Role::User, Block::Text { text }) => {
                     user_item = Some(items.len());
                     items.push(Item::User {
