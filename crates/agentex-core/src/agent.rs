@@ -382,6 +382,9 @@ impl Agent {
     ) {
         let _ = tx.send(AgentEvent::TurnStarted);
         if let Some(source) = self.session_start.take() {
+            for w in crate::skills::discover(&self.cwd).warnings {
+                let _ = tx.send(AgentEvent::Notice(format!("Skill not loaded: {w}")));
+            }
             self.review_hooks(tx).await;
             let model = format!("{}/{}", self.provider.name, self.provider.model);
             let out = self
@@ -416,6 +419,17 @@ impl Agent {
         let mut content = vec![Block::Text {
             text: prompt.clone(),
         }];
+        // `/<name> [args]` loads a skill into the turn.
+        match crate::skills::command(&prompt, &self.cwd) {
+            Some((name, Ok(text))) => {
+                let _ = tx.send(AgentEvent::Notice(format!("Loaded skill {name}")));
+                content.push(Block::Text { text });
+            }
+            Some((name, Err(e))) => {
+                let _ = tx.send(AgentEvent::Error(format!("skill {name}: {e:#}")));
+            }
+            None => {}
+        }
         let contexts = std::mem::take(&mut self.rewind_notices)
             .into_iter()
             .chain(std::mem::take(&mut self.pending_context))

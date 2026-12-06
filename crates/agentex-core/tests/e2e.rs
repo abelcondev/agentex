@@ -435,7 +435,7 @@ async fn anthropic_parallel_tools_round_trip() {
     assert_eq!(first.headers["anthropic-version"], "2023-06-01");
     assert_eq!(first.body["model"], "mock-model");
     assert_eq!(first.body["stream"], true);
-    assert_eq!(first.body["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(first.body["tools"].as_array().unwrap().len(), 12);
     assert_eq!(
         first.body["messages"],
         json!([{ "role": "user", "content": [{ "type": "text", "text": "read the files" }] }])
@@ -520,7 +520,7 @@ async fn openai_parallel_tools_round_trip() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].path, "/chat/completions");
     assert_eq!(reqs[0].headers["authorization"], "Bearer test-key");
-    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 12);
     assert_eq!(reqs[0].body["messages"][0]["role"], "system");
 
     let msgs = reqs[1].body["messages"].as_array().unwrap();
@@ -2075,4 +2075,80 @@ async fn rewind_conversation_only_keeps_files_and_forgets_reads() {
         "{events:?}"
     );
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1");
+}
+
+// Skills (SKILL.md), as in ZCode.
+
+fn write_skill(cwd: &Path) {
+    let dir = cwd.join(".agents/skills/deploy");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        "---\nname: deploy\ndescription: Deploy the app to staging\n---\nRun ./deploy.sh from ${AGENTEX_SKILL_DIR}.\n",
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn skill_tool_loads_listed_skills() {
+    let dir = TempDir::new();
+    write_skill(dir.path());
+    let mock = mock_calls(&[
+        ("skill", r#"{"skill":"deploy","args":"prod"}"#),
+        ("skill", r#"{"skill":"deplyo"}"#),
+    ])
+    .await;
+    // Read-only: runs in plan mode without asking.
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan);
+    let (_, events) = run_turn(agent, "ship it", no_permissions).await;
+    let skill_dir = dir.path().join(".agents/skills/deploy");
+    assert_eq!(events[1..3], ["call:skill:deploy", "call:skill:deplyo"]);
+    assert_eq!(
+        events[3],
+        format!(
+            "ok:<skill_content name=\"deploy\">\n# Skill: deploy\n\nRun ./deploy.sh from {d}.\n\nBase directory for this skill: {d}\nRelative paths in this skill are relative to this base directory.\n</skill_content>\n\nARGUMENTS: prod",
+            d = skill_dir.display()
+        )
+    );
+    assert_eq!(
+        events[4],
+        "error:Error: Unknown skill: deplyo. Did you mean deploy?"
+    );
+    let first = mock.requests()[0].body["messages"][0]["content"].to_string();
+    assert!(
+        first.contains("The following skills are available for use with the skill tool:")
+            && first.contains("- deploy: Deploy the app to staging (file: "),
+        "{first}"
+    );
+}
+
+#[tokio::test]
+async fn slash_command_loads_a_skill_into_the_prompt() {
+    let dir = TempDir::new();
+    write_skill(dir.path());
+    let reply = || {
+        Reply::Sse(openai(
+            [vec![o_text("done")], o_finish("stop", 10, 1)].concat(),
+        ))
+    };
+    let mock = MockProvider::start(vec![reply(), reply()]).await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (agent, events) = run_turn(agent, "/deploy now please", no_permissions).await;
+    assert_eq!(events[1], "notice:Loaded skill deploy");
+    let user = mock.requests()[0].body["messages"][1]["content"].to_string();
+    assert!(
+        user.contains("/deploy now please")
+            && user.contains("<command-name>/deploy</command-name>")
+            && user.contains("<command-args>now please</command-args>")
+            && user.contains("<skill_content name=\\\"deploy\\\">"),
+        "{user}"
+    );
+    // Not a skill: sent as typed.
+    let (_, events) = run_turn(agent, "/nope", no_permissions).await;
+    assert!(
+        !events.iter().any(|e| e.starts_with("notice:")),
+        "{events:?}"
+    );
+    let user = mock.requests()[1].body["messages"][3]["content"].to_string();
+    assert_eq!(user, "\"/nope\"");
 }

@@ -1,6 +1,7 @@
 //! The built-in tool set: bash (with bash_output/kill_shell for background
-//! shells), read, write, edit, glob, grep, todo_write, and web_fetch and
-//! ask_user_question (run by the agent, see [`crate::web`] and [`crate::ask`]).
+//! shells), read, write, edit, glob, grep, todo_write, skill (see
+//! [`crate::skills`]), and web_fetch and ask_user_question (run by the agent,
+//! see [`crate::web`] and [`crate::ask`]).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -39,7 +40,10 @@ pub fn kind(name: &str) -> ToolKind {
 /// Read-only tools whose consecutive calls can run at the same time (see
 /// [`execute_parallel`]; web_fetch runs in the agent).
 pub fn parallel_safe(name: &str) -> bool {
-    matches!(name, "read" | "glob" | "grep" | "web_fetch")
+    matches!(
+        name,
+        "read" | "glob" | "grep" | "web_fetch" | crate::skills::TOOL
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,6 +232,7 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         crate::ask::spec(),
+        crate::skills::spec(),
     ]
 }
 
@@ -244,6 +249,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "glob" => s("pattern"),
         "web_fetch" => s("url"),
         crate::ask::TOOL => crate::ask::summarize(input),
+        crate::skills::TOOL => s("skill"),
         "grep" => match input["path"].as_str() {
             Some(p) => format!("{} in {p}", s("pattern")),
             None => s("pattern"),
@@ -298,6 +304,7 @@ pub async fn execute(
             "glob" => glob(input, cwd),
             "grep" => grep(input, cwd),
             "todo_write" => todo_write(input, state),
+            crate::skills::TOOL => crate::skills::run(input, cwd),
             _ => Err(anyhow!("unknown tool '{name}'")),
         }
     };
@@ -319,6 +326,7 @@ pub fn execute_parallel(name: &str, input: &Value, cwd: &Path) -> (ToolOutput, O
             }),
             "glob" => glob(input, cwd),
             "grep" => grep(input, cwd),
+            crate::skills::TOOL => crate::skills::run(input, cwd),
             _ => Err(anyhow!("'{name}' cannot run in parallel")),
         }
     };

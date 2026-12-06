@@ -15,7 +15,7 @@ agent, without the browser, emulator, document or presentation plugins.
 
 `bash` (with `bash_output`/`kill_shell` for background commands), `read`,
 `write`, `edit`, `glob`, `grep`, `todo_write`, `web_fetch`,
-`ask_user_question`, plus the tools of any configured
+`ask_user_question`, [`skill`](#skills), plus the tools of any configured
 [MCP servers](#mcp-servers-optional). `glob` and
 `grep` respect `.gitignore`. `edit` and `write` require the file to have been
 read first.
@@ -286,6 +286,33 @@ or plan mode; its `ask` makes an allowed call ask.
 Project hooks run only after a one-time trust prompt; the trust is kept in
 `~/.config/agentex/trusted_hooks.json` per project and per exact hook, so
 changing a hook asks again.
+
+### Skills
+
+Skills are packaged instructions in `SKILL.md` files, found as in ZCode:
+
+- `~/.config/agentex/skills/` and `~/.agents/skills/` (yours),
+- `.agentex/skills/` and `.agents/skills/` in the working directory and each
+  parent up to the git root (the project's).
+
+Each skill is a directory with a `SKILL.md` (or a `SKILL.md` right in the
+skills directory). Its frontmatter names and describes it:
+
+```markdown
+---
+name: deploy
+description: Deploy the app to staging
+when_to_use: the user asks to deploy or ship   # optional
+---
+Run `${AGENTEX_SKILL_DIR}/deploy.sh` and check the health endpoint.
+```
+
+The system prompt lists every skill (name and description) and the model
+loads one with the `skill` tool when the task fits; it is read-only and never
+asks. Typing `/<name> [args]` in the CLI or the app loads it yourself.
+`${AGENTEX_SKILL_DIR}` (also `${ZCODE_SKILL_DIR}`, `${CLAUDE_SKILL_DIR}`)
+becomes the skill's directory. When two skills share a name, yours wins over
+the project's; a skill that fails to load is reported when the session starts.
 
 ## Development
 
