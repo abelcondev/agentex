@@ -190,32 +190,57 @@ pub(crate) async fn read_sse(
     mut on_data: impl FnMut(&str) -> Result<bool>,
 ) -> Result<()> {
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
+    let mut decoder = SseDecoder::default();
     loop {
         let chunk = tokio::select! {
             _ = cancel.cancelled() => bail!("cancelled"),
             c = stream.next() => c,
         };
         let Some(chunk) = chunk else { break };
-        buf.push_str(
-            &String::from_utf8_lossy(&chunk.map_err(retry::network_error)?).replace("\r\n", "\n"),
-        );
-        while let Some(pos) = buf.find("\n\n") {
-            let event: String = buf.drain(..pos + 2).collect();
-            let data: Vec<&str> = event
-                .lines()
-                .filter_map(|l| l.strip_prefix("data:"))
-                .map(|d| d.strip_prefix(' ').unwrap_or(d))
-                .collect();
-            if data.is_empty() {
-                continue;
-            }
-            if !on_data(&data.join("\n"))? {
+        for data in decoder.push(&chunk.map_err(retry::network_error)?) {
+            if !on_data(&data)? {
                 return Ok(());
             }
         }
     }
     Ok(())
+}
+
+/// Splits a byte stream into the `data:` payloads of its events. Works on
+/// bytes and whole lines, so a character or a `\r\n` split across network
+/// chunks arrives intact.
+#[derive(Default)]
+struct SseDecoder {
+    pending: Vec<u8>,
+    data: Vec<String>,
+}
+
+impl SseDecoder {
+    /// Feeds a chunk; returns the payloads of the events it completed.
+    fn push(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.pending.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        let mut start = 0;
+        while let Some(i) = self.pending[start..].iter().position(|&b| b == b'\n') {
+            let mut line = &self.pending[start..start + i];
+            start += i + 1;
+            if let [rest @ .., b'\r'] = line {
+                line = rest;
+            }
+            if line.is_empty() {
+                if !self.data.is_empty() {
+                    out.push(std::mem::take(&mut self.data).join("\n"));
+                }
+                continue;
+            }
+            if let Some(d) = line.strip_prefix(b"data:") {
+                let d = d.strip_prefix(b" ").unwrap_or(d);
+                self.data.push(String::from_utf8_lossy(d).into_owned());
+            }
+        }
+        self.pending.drain(..start);
+        out
+    }
 }
 
 pub(crate) fn truncate(s: &str, max: usize) -> &str {
@@ -241,6 +266,24 @@ pub(crate) fn parse_tool_input(raw: &str) -> Value {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn sse_survives_any_chunk_split() {
+        let stream = "data: {\"t\":\"日本語 é 🎉\"}\r\n\r\n: comment\r\nevent: x\r\ndata: a\r\ndata: b\r\n\r\ndata: [DONE]\n\n";
+        let bytes = stream.as_bytes();
+        let expected = ["{\"t\":\"日本語 é 🎉\"}", "a\nb", "[DONE]"];
+        // Every split point, including inside a character and inside `\r\n`.
+        for cut in 0..=bytes.len() {
+            let mut d = SseDecoder::default();
+            let mut got = d.push(&bytes[..cut]);
+            got.extend(d.push(&bytes[cut..]));
+            assert_eq!(got, expected, "split at byte {cut}");
+        }
+        // One byte at a time.
+        let mut d = SseDecoder::default();
+        let got: Vec<String> = bytes.iter().flat_map(|b| d.push(&[*b])).collect();
+        assert_eq!(got, expected);
+    }
 
     /// Serves `responses` in order, one per connection.
     async fn mock_server(responses: Vec<String>) -> String {
