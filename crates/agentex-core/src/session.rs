@@ -45,8 +45,9 @@ pub struct SessionMeta {
     pub updated_at: u64,
 }
 
-pub fn sessions_dir() -> PathBuf {
-    let base = std::env::var_os("AGENTEX_DATA_DIR")
+/// `$AGENTEX_DATA_DIR`, or `~/.local/share/agentex`.
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("AGENTEX_DATA_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -55,8 +56,11 @@ pub fn sessions_dir() -> PathBuf {
                 .join(".local")
                 .join("share")
                 .join("agentex")
-        });
-    base.join("sessions")
+        })
+}
+
+pub fn sessions_dir() -> PathBuf {
+    data_dir().join("sessions")
 }
 
 pub fn now_ms() -> u64 {

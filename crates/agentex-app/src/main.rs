@@ -1,5 +1,6 @@
 //! agentex desktop app: a minimal GPUI front end for agentex-core.
 
+mod launch;
 mod settings;
 
 use std::path::PathBuf;
@@ -430,6 +431,7 @@ impl AgentexApp {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = paths.await
                 && let Some(dir) = paths.pop() {
+                    launch::remember_folder(&dir);
                     let _ = this.update(cx, |this, cx| {
                         this.cwd = dir;
                         this.reset(cx);
@@ -873,17 +875,21 @@ fn last_lines(s: &str, n: usize) -> String {
 }
 
 fn main() {
+    // Before the runtime starts: this sets environment variables.
+    if launch::is_bundled() {
+        launch::import_login_env();
+    }
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     let handle = rt.handle().clone();
-    // agentex-app [FOLDER] [PROMPT]. A bundled .app starts in "/", so fall back to $HOME.
+    // agentex-app [FOLDER] [PROMPT].
     let initial_prompt = std::env::args().nth(2);
-    let cwd = std::env::args()
-        .nth(1)
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok().filter(|d| d != &PathBuf::from("/")))
-        .or_else(dirs_home)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let cwd = launch::initial_folder(
+        std::env::args().nth(1).map(PathBuf::from),
+        std::env::current_dir().ok(),
+        std::env::var_os("HOME").map(PathBuf::from),
+    );
     let cwd = cwd.canonicalize().unwrap_or(cwd);
+    launch::remember_folder(&cwd);
 
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
@@ -899,8 +905,4 @@ fn main() {
         cx.activate(true);
     });
     drop(rt);
-}
-
-fn dirs_home() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from)
 }

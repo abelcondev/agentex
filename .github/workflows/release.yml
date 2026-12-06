@@ -1,0 +1,29 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos-app:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Build agentex.app
+        run: scripts/bundle-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agentex-macos-arm64
+          path: target/release/bundle/agentex.zip
+      - name: Attach to the GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp target/release/bundle/agentex.zip "agentex-${GITHUB_REF_NAME}-macos-arm64.zip"
+          gh release create "$GITHUB_REF_NAME" "agentex-${GITHUB_REF_NAME}-macos-arm64.zip" --generate-notes
