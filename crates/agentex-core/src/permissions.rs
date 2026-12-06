@@ -15,7 +15,8 @@
 //! `file_path`, `path`, `pattern`, `query`; for `web_fetch`, `domain:<host>` of the
 //! URL, as in `web_fetch(domain:docs.rs)`): `prefix:*` matches the prefix as whole
 //! words, `*` is a wildcard, anything else must match exactly. A rule without
-//! content matches every call of the tool.
+//! content matches every call of the tool. Paths are normalized (`.`, `..`
+//! and symlinks resolved) and matched both absolute and project-relative.
 //!
 //! Shell commands are split at `;`, `&&`, `||`, `|`, `&` and newlines. An
 //! allow rule must match every part; a deny or ask rule matches if any part
@@ -182,7 +183,7 @@ impl Permissions {
         {
             return bash_matches(behavior, &contents, cmd);
         }
-        subjects(name, input, cwd)
+        subjects(behavior, name, input, cwd)
             .iter()
             .any(|s| contents.iter().any(|c| matches_content(s, c)))
     }
@@ -218,7 +219,7 @@ pub fn suggest(name: &str, input: &Value, cwd: &Path) -> Vec<Rule> {
         return vec![rule(Some(cmd.to_string()))];
     }
     // The relative form of a path inside the project reads better in its file.
-    vec![rule(subjects(name, input, cwd).pop())]
+    vec![rule(subjects(Behavior::Allow, name, input, cwd).pop())]
 }
 
 /// Adds `rules` to `allow` in the project's config file, keeping the rest of
@@ -248,9 +249,15 @@ fn save_rules_to(path: &Path, rules: &[Rule]) -> Result<()> {
     crate::config::write_doc(path, &doc)
 }
 
-/// The call's main argument, plus its project-relative form when it is a
-/// path inside `cwd`.
-fn subjects(name: &str, input: &Value, cwd: &Path) -> Vec<String> {
+/// What a rule's content is matched against: the call's main argument, or
+/// for a path its absolute form and, inside `cwd`, its project-relative form.
+///
+/// Paths are normalized first (`.` and `..` collapsed, symlinks of the parts
+/// that exist resolved), so `src/../../etc/x` can't pass for `src/*`. Allow
+/// rules see only forms that name the file really touched; deny and ask
+/// rules also see the path as written, since more subjects only ever make
+/// them stricter.
+fn subjects(behavior: Behavior, name: &str, input: &Value, cwd: &Path) -> Vec<String> {
     if let Some(s) = input.as_str() {
         return vec![s.to_string()];
     }
@@ -268,25 +275,91 @@ fn subjects(name: &str, input: &Value, cwd: &Path) -> Vec<String> {
     else {
         return Vec::new();
     };
-    let mut out = vec![value.to_string()];
-    if key == "path" || key == "file_path" {
-        let p = Path::new(value);
-        let rel = if p.is_absolute() {
-            p.strip_prefix(cwd).ok().map(Path::to_path_buf)
-        } else {
-            p.strip_prefix(".").ok().map(Path::to_path_buf)
-        };
-        if let Some(rel) = rel.and_then(|r| r.to_str().map(str::to_string))
-            && !rel.is_empty()
-            && rel != value
+    if key != "path" && key != "file_path" {
+        return vec![value.to_string()];
+    }
+    path_subjects(behavior, value, cwd)
+}
+
+fn path_subjects(behavior: Behavior, value: &str, cwd: &Path) -> Vec<String> {
+    let cwd = normalize(cwd);
+    let lexical = normalize(&crate::tools::resolve(&cwd, value));
+    let real_cwd = real_path(&cwd);
+    let real = real_path(&lexical);
+    let lexical_rel = relative(&lexical, &cwd);
+    // The written path names the real file unless a symlink inside the
+    // project (or the path itself) leads elsewhere.
+    let trusted = real == lexical
+        || lexical_rel
+            .as_ref()
+            .is_some_and(|rel| real == real_cwd.join(rel));
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |p: Option<PathBuf>| {
+        if let Some(s) = p.and_then(|p| p.to_str().map(str::to_string))
+            && !s.is_empty()
+            && !out.contains(&s)
         {
-            out.push(rel);
+            out.push(s);
+        }
+    };
+    if behavior != Behavior::Allow {
+        push(Some(PathBuf::from(value)));
+    }
+    if trusted || behavior != Behavior::Allow {
+        push(Some(lexical.clone()));
+    }
+    push(Some(real.clone()));
+    if trusted || behavior != Behavior::Allow {
+        push(lexical_rel);
+    }
+    // Last, so "always allow" saves the project-relative form.
+    push(relative(&real, &real_cwd));
+    out
+}
+
+/// `path` with `.` and `..` collapsed, without touching the file system.
+fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !path.is_absolute() {
+                    out.push("..");
+                }
+            }
+            c => out.push(c),
         }
     }
     out
 }
 
+/// `path` (absolute and normalized) with the symlinks of its longest
+/// existing ancestor resolved; the missing rest is appended as is.
+fn real_path(path: &Path) -> PathBuf {
+    let mut base = path;
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(base) {
+            return rest.iter().rev().fold(real, |p, c| p.join(c));
+        }
+        match (base.parent(), base.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                base = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+fn relative(path: &Path, root: &Path) -> Option<PathBuf> {
+    path.strip_prefix(root).ok().map(Path::to_path_buf)
+}
+
 fn matches_content(subject: &str, content: &str) -> bool {
+    let content = content.strip_prefix("./").unwrap_or(content);
     if let Some(prefix) = content.strip_suffix(":*") {
         return subject == prefix
             || subject
@@ -612,6 +685,55 @@ mod tests {
         // An exact rule matches the whole command, however complex.
         let exact = p(&["bash(make > log.txt)"], &[], &[]);
         assert!(allows(&exact, "bash", json!({"command": "make > log.txt"})));
+    }
+
+    #[test]
+    fn paths_are_normalized_before_matching() {
+        let rules = p(&["edit(src/*)"], &["read(.env)", "read(/proj/secret)"], &[]);
+        let edit = |path: &str| allows(&rules, "edit", json!({ "path": path }));
+        assert!(edit("src/a.rs"));
+        assert!(edit("src/../src/a.rs"));
+        assert!(!edit("src/../../home/u/.bashrc"));
+        assert!(!edit("/proj/src/../../etc/x"));
+        assert!(!edit("src/../.env"));
+        let denies = |path: &str| {
+            rules.matches(
+                Behavior::Deny,
+                "read",
+                &json!({ "path": path }),
+                Path::new("/proj"),
+            )
+        };
+        assert!(denies(".env"));
+        assert!(denies("sub/../.env"));
+        assert!(denies("/proj/./.env"));
+        assert!(denies("secret"));
+        assert!(denies("./x/../secret"));
+        assert!(!denies("sub/.env"));
+        // A rule written with a leading `./` still matches.
+        let dot = p(&["read(./docs/*)"], &[], &[]);
+        assert!(allows(&dot, "read", json!({"path": "docs/a.md"})));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn allow_rules_follow_symlinks() {
+        let dir = std::env::temp_dir().join(format!("agentex-perm-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cwd = dir.join("proj");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, cwd.join("src/out")).unwrap();
+        let rules = p(&["edit(src/*)"], &[], &[]);
+        let edit =
+            |path: &str| rules.matches(Behavior::Allow, "edit", &json!({ "path": path }), &cwd);
+        assert!(edit("src/a.rs"));
+        assert!(!edit("src/out/x"));
+        // A deny rule sees both the written and the real path.
+        let deny = p(&[], &["edit(src/out/*)"], &[]);
+        assert!(deny.matches(Behavior::Deny, "edit", &json!({"path": "src/out/x"}), &cwd));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
