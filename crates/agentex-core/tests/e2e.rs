@@ -2995,6 +2995,121 @@ async fn message_to_a_running_background_agent_guides_it() {
 }
 
 #[tokio::test]
+async fn subagent_frontmatter_limits() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("AGENTS.md"), "PROJECT RULES\n").unwrap();
+    for skill in ["alpha", "beta"] {
+        let d = dir.path().join(".agentex/skills").join(skill);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(
+            d.join("SKILL.md"),
+            format!("---\nname: {skill}\ndescription: The {skill} skill\n---\nDo {skill}.\n"),
+        )
+        .unwrap();
+    }
+    let agents = dir.path().join(".agentex/agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("limited.md"),
+        "---\nname: limited\ndescription: d\nmaxTurns: 2\ninjectAgentsMd: false\nskills: alpha\npermissionMode: bypassPermissions\n---\nYou are limited.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        agents.join("bg.md"),
+        "---\nname: bg\ndescription: d\nbackground: true\n---\nYou run behind.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        agents.join("needsmcp.md"),
+        "---\nname: needsmcp\ndescription: d\nmcpServers: [github]\n---\nYou use GitHub.\n",
+    )
+    .unwrap();
+    let mock = MockProvider::routed(vec![
+        (
+            "You are limited.",
+            vec![
+                Routed::Sse(o_calls_sse(&[("s1", "skill", r#"{"skill": "beta"}"#)])),
+                // Still asking for tools at its last allowed request.
+                Routed::Sse(o_calls_sse(&[("s2", "bash", r#"{"command": "echo hi"}"#)])),
+            ],
+        ),
+        ("You run behind.", vec![Routed::Sse(o_text_sse("bg done"))]),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[
+                    (
+                        "p1",
+                        "agent",
+                        r#"{"description": "lim", "prompt": "Go.", "subagent_type": "limited"}"#,
+                    ),
+                    (
+                        "p2",
+                        "agent",
+                        r#"{"description": "behind", "prompt": "Go.", "subagent_type": "bg"}"#,
+                    ),
+                    (
+                        "p3",
+                        "agent",
+                        r#"{"description": "gh", "prompt": "Go.", "subagent_type": "needsmcp"}"#,
+                    ),
+                ])),
+                Routed::Sse(o_text_sse("ok")),
+            ],
+        ),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(agent, "go", |ev, _| {
+        ev.starts_with("ask:bash").then_some(Decision::Allow)
+    })
+    .await;
+
+    // bypassPermissions from a project agent is ignored: bash still asks.
+    assert!(
+        events
+            .iter()
+            .any(|e| e == "ask:bash:echo hi [subagent: lim] [project: bash(echo hi)]"),
+        "{events:#?}"
+    );
+    // background: true runs it in the background without being asked to.
+    assert!(events.contains(&"call:agent:behind (bg)".to_string()));
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("ok:Async agent launched"))
+    );
+    assert!(
+        events.contains(
+            &"error:Error: agent type needsmcp needs it: MCP server 'github' is not configured"
+                .to_string()
+        )
+    );
+    // maxTurns: 2 stops it after two requests, with a partial report.
+    let lim = events
+        .iter()
+        .find(|e| e.starts_with("ok:[Subagent"))
+        .expect("limited's result");
+    assert!(lim.contains("PARTIAL output"), "{lim}");
+    assert!(lim.contains("limit of 2 model requests"), "{lim}");
+
+    let reqs = mock.requests();
+    let limited: Vec<&Recorded> = reqs
+        .iter()
+        .filter(|r| r.body.to_string().contains("You are limited."))
+        .collect();
+    assert_eq!(limited.len(), 2);
+    let system = limited[0].body["messages"][0]["content"].as_str().unwrap();
+    // injectAgentsMd: false, and only the skills it may load are listed.
+    assert!(!system.contains("PROJECT RULES"));
+    assert!(system.contains("- alpha: The alpha skill"));
+    assert!(!system.contains("beta"));
+    let second = limited[1].body.to_string();
+    assert!(second.contains("Unknown skill: beta. This agent may load only: alpha"));
+}
+
+#[tokio::test]
 async fn rewind_undoes_a_subagents_edits() {
     let dir = TempDir::new();
     let mock = MockProvider::start(vec![

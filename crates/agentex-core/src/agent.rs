@@ -125,6 +125,10 @@ pub enum AgentEvent {
         input: Value,
         /// For write/edit: the unified diff the call would apply.
         diff: Option<String>,
+        /// For an agent call: its agent type's color (`color` in the
+        /// frontmatter: red, blue, green, yellow, purple, orange, pink or
+        /// cyan).
+        color: Option<String>,
     },
     /// Output of a running tool call, as it is produced (whole lines for
     /// bash). The `ToolResult` that follows still carries all of it.
@@ -286,6 +290,12 @@ pub struct Agent {
     subagent: Option<String>,
     /// A subagent's system prompt, from its profile.
     subagent_system: String,
+    /// A subagent's limit of model requests per run (`maxTurns`), and
+    /// whether the last run stopped at it.
+    max_turns: Option<usize>,
+    hit_max_turns: bool,
+    /// The only skills a subagent may load; `None` for all.
+    skill_filter: Option<Vec<String>>,
     /// Messages sent during the turn; guides join it (the main agent's, from
     /// the user, and a background subagent's, from send_message).
     pub(crate) inbox: Option<Inbox>,
@@ -341,6 +351,9 @@ impl Agent {
             ask_lock: Arc::default(),
             subagent: None,
             subagent_system: String::new(),
+            max_turns: None,
+            hit_max_turns: false,
+            skill_filter: None,
             inbox: None,
             subagents: Registry::default(),
         }
@@ -767,7 +780,14 @@ impl Agent {
         // and the system prompt says what it allows.
         let mut system = system.to_string();
         let mut system_mode = self.mode;
+        let mut requests = 0;
+        self.hit_max_turns = false;
         loop {
+            if self.max_turns.is_some_and(|max| requests >= max) {
+                self.hit_max_turns = true;
+                break;
+            }
+            requests += 1;
             if self.mode != system_mode && self.subagent.is_none() {
                 system = crate::prompt::system_prompt(&self.cwd, self.mode);
                 system_mode = self.mode;
@@ -996,6 +1016,7 @@ impl Agent {
                 summary: summary.clone(),
                 input: input.clone(),
                 diff: None,
+                color: subagents::color(&self.cwd, input),
             });
             let launch = if input.get("__invalid_json").is_some() {
                 Err(anyhow::anyhow!(
@@ -1004,6 +1025,10 @@ impl Agent {
             } else {
                 parse_launch(input, &catalog)
             };
+            let launch = launch.and_then(|l| {
+                self.check_mcp_servers(&l.profile)?;
+                Ok(l)
+            });
             let launch = match launch {
                 Ok(l) => l,
                 Err(e) => {
@@ -1095,8 +1120,36 @@ impl Agent {
         }
     }
 
-    /// A fresh agent for a subagent of type `profile`: its model, tools and
-    /// system prompt, and this agent's mode, permissions, hooks and MCP
+    /// Runs the skill tool for a subagent that may load only some skills.
+    fn filtered_skill(&self, input: &Value) -> anyhow::Result<String> {
+        let allowed = self.skill_filter.as_deref().unwrap_or_default();
+        let wanted = input["skill"].as_str().unwrap_or_default().trim();
+        let wanted = wanted.strip_prefix('/').unwrap_or(wanted);
+        if !allowed.iter().any(|s| s == wanted) {
+            anyhow::bail!(
+                "Unknown skill: {wanted}. This agent may load only: {}",
+                allowed.join(", ")
+            );
+        }
+        crate::skills::run(input, &self.cwd)
+    }
+
+    /// Fails when `profile` names an MCP server that can't be used.
+    fn check_mcp_servers(&self, profile: &Profile) -> anyhow::Result<()> {
+        for name in profile.mcp_servers.iter().flatten() {
+            let problem = match &self.mcp {
+                None => Some(format!("MCP server '{name}' is not configured")),
+                Some(mcp) => mcp.unavailable(name),
+            };
+            if let Some(p) = problem {
+                anyhow::bail!("agent type {} needs it: {p}", profile.name);
+            }
+        }
+        Ok(())
+    }
+
+    /// A fresh agent for a subagent of type `profile`: its model, mode,
+    /// tools and system prompt, and this agent's permissions, hooks and MCP
     /// servers; empty history and tool state.
     fn subagent_for(&self, description: String, profile: Profile) -> Agent {
         let mut child = Agent::new(self.subagent_provider(&profile), self.cwd.clone());
@@ -1105,22 +1158,30 @@ impl Agent {
         child.hooks = self.hooks.clone();
         // Collects what its write/edit calls change, for the parent's rewind.
         child.checkpoints = vec![Checkpoint::new(0, "", 0)];
-        child.mode = self.mode;
+        child.mode = subagents::child_mode(self.mode, profile.permission_mode);
         child.always_allow = self.always_allow.clone();
         child.permissions = self.permissions.clone();
+        let server_ok = |name: &str| match (&profile.mcp_servers, &self.mcp) {
+            (Some(servers), Some(mcp)) => mcp
+                .server_of(name)
+                .is_none_or(|s| servers.iter().any(|x| x == s)),
+            _ => true,
+        };
         child.specs = self
             .specs
             .iter()
-            .filter(|s| profile.allows(&s.name))
+            .filter(|s| profile.allows(&s.name) && server_ok(&s.name))
             .cloned()
             .collect();
+        child.max_turns = profile.max_turns;
+        child.skill_filter = profile.skills.clone();
         child.search_api = self.search_api.clone();
         child.mcp = self.mcp.clone();
         child.http = self.http.clone();
         child.ask_lock = self.ask_lock.clone();
         child.subagent_system = profile.system_prompt(
             &self.cwd,
-            &crate::prompt::system_prompt(&self.cwd, self.mode),
+            &crate::prompt::system_prompt(&self.cwd, child.mode),
         );
         child.subagent = Some(description);
         child
@@ -1203,6 +1264,7 @@ impl Agent {
             summary: summary.clone(),
             input: input.clone(),
             diff: diff.clone(),
+            color: None,
         });
         let mut contexts = hooks::tool_context_lines(HookEvent::PreToolUse, &name, &pre.contexts);
         let (content, is_error, images) = if cancel.is_cancelled() {
@@ -1308,6 +1370,9 @@ impl Agent {
         let o = match mcp_call {
             None if name == crate::ask::TOOL => {
                 tools::finish(ask_user(id, input, tx, cancel).await)
+            }
+            None if name == crate::skills::TOOL && self.skill_filter.is_some() => {
+                tools::finish(self.filtered_skill(input))
             }
             None if name == subagents::SEND_TOOL => tools::finish(self.send_message(id, input, tx)),
             None if name == crate::plan::ENTER_TOOL => {
@@ -1533,6 +1598,10 @@ impl Agent {
         if !tools::parallel_safe(name) {
             return false;
         }
+        // The skill filter is checked in execute.
+        if name == crate::skills::TOOL && self.skill_filter.is_some() {
+            return false;
+        }
         // Tool hooks run one call at a time, in order.
         if [
             HookEvent::PreToolUse,
@@ -1586,6 +1655,7 @@ impl Agent {
                 summary: tools::summarize(name, input),
                 input: input.clone(),
                 diff: None,
+                color: None,
             });
             let (name, input, cwd) = (name.clone(), input.clone(), self.cwd.clone());
             tasks.push(if name == "web_fetch" {
@@ -1989,6 +2059,15 @@ fn run_subagent(
             started.elapsed().as_secs_f32()
         );
         let next = subagents::continuation(&id);
+        let report = match (child.hit_max_turns, report) {
+            (true, r) => Some(format!(
+                "{}\n\n{}",
+                subagents::partial(child.max_turns.unwrap_or_default()),
+                r.as_deref()
+                    .unwrap_or("(The agent wrote no text before it was stopped.)")
+            )),
+            (false, r) => r,
+        };
         let (result, status) = if cancelled {
             (Err(anyhow::anyhow!("Cancelled by user.")), Status::Killed)
         } else if let Some(report) = &report {
@@ -2133,8 +2212,8 @@ fn parse_launch(input: &Value, catalog: &subagents::Catalog) -> anyhow::Result<L
             .unwrap_or("subagent")
             .to_string(),
         prompt: prompt.to_string(),
+        background: input["run_in_background"].as_bool() == Some(true) || profile.background,
         profile,
-        background: input["run_in_background"].as_bool() == Some(true),
     })
 }
 

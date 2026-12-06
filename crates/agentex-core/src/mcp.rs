@@ -148,6 +148,30 @@ impl Mcp {
         self.ready.get()?.tools.iter().find(|t| t.name == name)
     }
 
+    /// The server of MCP tool `name`.
+    pub fn server_of(&self, name: &str) -> Option<&str> {
+        let ready = self.ready.get()?;
+        let tool = ready.tools.iter().find(|t| t.name == name)?;
+        Some(ready.servers.get(tool.server)?.0.as_str())
+    }
+
+    /// Why server `name` can't be used (not configured, or it failed to
+    /// start); `None` when it is running.
+    pub fn unavailable(&self, name: &str) -> Option<String> {
+        if !self.configs.contains_key(name) {
+            return Some(format!("MCP server '{name}' is not configured"));
+        }
+        let Some(ready) = self.ready.get() else {
+            return Some(format!("MCP server '{name}' has not started yet"));
+        };
+        ready
+            .servers
+            .iter()
+            .find(|(n, _)| n == name)
+            .and_then(|(_, s)| s.as_ref().err())
+            .map(|e| format!("MCP server '{name}' is not connected: {e}"))
+    }
+
     /// Whether the server marks the tool destructive; `None` if `name` isn't
     /// an MCP tool.
     pub fn destructive(&self, name: &str) -> Option<bool> {
