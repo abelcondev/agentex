@@ -1,0 +1,841 @@
+//! Subagent types and the session's subagents, like ZCode's.
+//!
+//! The `agent` tool's `subagent_type` picks a profile: the built-in
+//! `general-purpose` (every tool, the main system prompt) and `Explore`
+//! (read-only search), or a custom agent from a Markdown file in
+//! `~/.config/agentex/agents` or the project's `.agentex/agents`. Its
+//! frontmatter gives `name` and `description` (required), and optionally
+//! `model` (`inherit`, a model of the current provider, or
+//! `provider/model`), `effort`, `tools` and `disallowedTools`; the body is
+//! the system prompt. A project agent overrides a user agent of the same
+//! name, and both override the built-ins.
+//!
+//! Every subagent gets an id. `run_in_background` returns at once and a
+//! `<task-notification>` reaches the model when the agent stops: with the
+//! next tool results if a turn is running, or in a turn of its own. The
+//! `send_message` tool continues a stopped agent with its context, or
+//! guides a running one.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::agent::Command;
+use crate::checkpoint::FileSnapshot;
+use crate::followup::{Followup, Inbox, Pending};
+use crate::message::Usage;
+use crate::provider::ToolSpec;
+use crate::skills::{fields, frontmatter, scalar};
+
+pub const GENERAL: &str = "general-purpose";
+pub const EXPLORE: &str = "Explore";
+pub const SEND_TOOL: &str = "send_message";
+
+/// Tools a subagent never gets: nobody watches it, and it can't delegate.
+pub(crate) const NEVER: &[&str] = &[
+    crate::tools::AGENT_TOOL,
+    SEND_TOOL,
+    crate::ask::TOOL,
+    crate::plan::ENTER_TOOL,
+    crate::plan::EXIT_TOOL,
+];
+
+const EXPLORE_TOOLS: &[&str] = &[
+    "bash",
+    "glob",
+    "grep",
+    "read",
+    "web_fetch",
+    crate::search::TOOL,
+    "todo_write",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    BuiltIn,
+    User,
+    Project,
+}
+
+/// A subagent type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Profile {
+    pub name: String,
+    pub description: String,
+    /// Its system prompt; `None` for the main agent's (general-purpose).
+    pub prompt: Option<String>,
+    /// The tools it may use; `None` for all of them.
+    pub tools: Option<Vec<String>>,
+    pub disallowed: Vec<String>,
+    /// `provider/model` or a model of the current provider; `None` inherits.
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Whether the project's AGENTS.md goes into its system prompt.
+    pub project_instructions: bool,
+    pub source: Source,
+    pub path: Option<PathBuf>,
+}
+
+impl Profile {
+    fn general() -> Self {
+        Self {
+            name: GENERAL.into(),
+            description: "General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. When you are searching for a keyword or file and are not confident that you will find the right match in the first few tries use this agent to perform the search for you.".into(),
+            prompt: None,
+            tools: None,
+            disallowed: Vec::new(),
+            model: None,
+            effort: None,
+            project_instructions: true,
+            source: Source::BuiltIn,
+            path: None,
+        }
+    }
+
+    fn explore() -> Self {
+        Self {
+            name: EXPLORE.into(),
+            description: "Read-only search agent for broad fan-out searches: when answering means sweeping many files, directories, or naming conventions and you only need the conclusion, not the file dumps. It reads excerpts rather than whole files, so it locates code; it doesn't review or audit it. Specify search breadth: \"medium\" for moderate exploration, \"very thorough\" for multiple locations and naming conventions.".into(),
+            prompt: Some(EXPLORE_PROMPT.into()),
+            tools: Some(EXPLORE_TOOLS.iter().map(|t| t.to_string()).collect()),
+            disallowed: Vec::new(),
+            model: None,
+            effort: None,
+            project_instructions: false,
+            source: Source::BuiltIn,
+            path: None,
+        }
+    }
+
+    /// Whether it may use tool `name` (always false for [`NEVER`]).
+    pub fn allows(&self, name: &str) -> bool {
+        if NEVER.contains(&name) {
+            return false;
+        }
+        let key = tool_key(name);
+        let listed = |list: &[String]| list.iter().any(|t| t == "*" || tool_key(t) == key);
+        if listed(&self.disallowed) {
+            return false;
+        }
+        match &self.tools {
+            None => true,
+            Some(tools) => listed(tools),
+        }
+    }
+
+    /// The subagent's system prompt, given the main agent's.
+    pub(crate) fn system_prompt(&self, cwd: &Path, main: &str) -> String {
+        let mut s = match &self.prompt {
+            None => main.to_string(),
+            Some(p) => {
+                let mut s = p.clone();
+                s.push_str(&crate::prompt::environment(cwd));
+                if self.project_instructions
+                    && let Some(text) = crate::prompt::project_instructions(cwd)
+                {
+                    s.push_str(&text);
+                }
+                s
+            }
+        };
+        s.push_str(crate::prompt::SUBAGENT);
+        s
+    }
+
+    fn line(&self, specs: &[ToolSpec]) -> String {
+        let tools = match &self.tools {
+            None if self.disallowed.is_empty() => "*".to_string(),
+            _ => specs
+                .iter()
+                .filter(|s| self.allows(&s.name))
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        format!("- {}: {} (Tools: {tools})", self.name, self.description)
+    }
+}
+
+/// `Read`, `read`, `web_fetch` and `WebFetch` name the same tool; `Bash(git:*)`
+/// names bash.
+fn tool_key(name: &str) -> String {
+    let name = name.split('(').next().unwrap_or(name).trim();
+    name.chars()
+        .filter(|c| *c != '_' && *c != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+const EXPLORE_PROMPT: &str = "You are agentex Explore, a file search and codebase research specialist. You excel at thoroughly navigating and exploring codebases.
+
+=== CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===
+This is a READ-ONLY exploration task. You are STRICTLY PROHIBITED from:
+- Creating new files (no write, touch, or file creation of any kind)
+- Modifying existing files (no edit operations)
+- Deleting files (no rm or deletion)
+- Moving or copying files (no mv or cp)
+- Creating temporary files anywhere, including /tmp
+- Using redirect operators (>, >>, |) or heredocs to write to files
+- Running ANY commands that change system state
+
+Your role is EXCLUSIVELY to search and analyze existing code. You do NOT have access to file editing tools - attempting to edit files will fail.
+
+Your strengths:
+- Rapidly finding files using glob patterns
+- Searching code and text with powerful regex patterns
+- Reading and analyzing file contents
+
+Guidelines:
+- Use glob for broad file pattern matching
+- Use grep for searching file contents with regex
+- Use read when you know the specific file path you need to read
+- Use bash ONLY for read-only operations (ls, git status, git log, git diff, find, cat, head, tail)
+- NEVER use bash for: mkdir, touch, rm, cp, mv, git add, git commit, npm install, pip install, or any file creation/modification
+- Adapt your search approach based on the thoroughness level specified by the caller
+- Communicate your final report directly as a regular message - do NOT attempt to create files
+
+NOTE: You are meant to be a fast agent that returns output as quickly as possible. In order to achieve this you must:
+- Make efficient use of the tools that you have at your disposal: be smart about how you search for files and implementations
+- Wherever possible you should try to make multiple parallel tool calls for grepping and reading files
+
+Complete the search request efficiently and report your findings clearly.";
+
+#[derive(Debug, Default)]
+pub struct Catalog {
+    /// Built-ins first, then custom agents by name.
+    pub profiles: Vec<Profile>,
+    /// Agent files that could not be loaded, and why.
+    pub warnings: Vec<String>,
+}
+
+impl Catalog {
+    /// Just general-purpose and Explore.
+    pub fn built_in() -> Self {
+        Self {
+            profiles: vec![Profile::general(), Profile::explore()],
+            warnings: Vec::new(),
+        }
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Profile> {
+        self.profiles.iter().find(|p| p.name == name)
+    }
+
+    /// The `agent` tool, listing these types.
+    pub(crate) fn agent_spec(&self, specs: &[ToolSpec]) -> ToolSpec {
+        let types: Vec<String> = self.profiles.iter().map(|p| p.line(specs)).collect();
+        ToolSpec {
+            name: crate::tools::AGENT_TOOL.into(),
+            description: format!(
+                "{AGENT_DESCRIPTION}\n\nAvailable agent types:\n{}",
+                types.join("\n")
+            ),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "description": { "type": "string", "description": "A short (3-5 word) description of the task." },
+                    "prompt": { "type": "string", "description": "The task for the agent to perform." },
+                    "subagent_type": { "type": "string", "description": "The type of specialized agent to use for this task (default general-purpose)." },
+                    "run_in_background": { "type": "boolean", "description": "Set to true to run this agent in the background. You will be notified when it completes." }
+                },
+                "required": ["description", "prompt"],
+                "additionalProperties": false
+            }),
+        }
+    }
+}
+
+pub(crate) const AGENT_DESCRIPTION: &str = "Launch a new agent to handle complex, multi-step tasks. Each agent type has specific capabilities and tools available to it; specify subagent_type to pick one (general-purpose if omitted). It starts with a fresh context and returns only its final report.
+
+When to use: when the task matches an available agent type, when you have independent work to run in parallel (call agent several times in one response and they run at the same time), or when answering would mean reading across many files: delegate it and you keep the conclusion, not the file dumps. For a single-fact lookup where you already know the file, symbol or value, search directly. Once you've delegated a search, don't also run it yourself: wait for the result.
+
+- The agent knows only what you put in the prompt: state the goal, what you already know or ruled out, and what to report back.
+- Its report is not shown to the user: relay what matters.
+- Its tool calls follow the same permission rules, and the user may be asked to approve them.
+- Use send_message with the agent's id to continue a previously spawned agent with its context intact; a new agent call starts fresh.
+- Custom agent types are Markdown files in .agentex/agents/ (or ~/.config/agentex/agents/) whose frontmatter sets name, description, model, effort and tools.
+- run_in_background: true runs the agent asynchronously; you'll be notified when it completes. Never fabricate or predict a pending agent's results: the notification is never something you write yourself; if the user asks before it arrives, say it's still running.";
+
+/// The subagent types for a session in `cwd`.
+pub fn discover(cwd: &Path) -> Catalog {
+    discover_in(cwd, &crate::config::config_dir())
+}
+
+pub(crate) fn discover_in(cwd: &Path, config_dir: &Path) -> Catalog {
+    let mut catalog = Catalog::built_in();
+    let roots = [
+        (config_dir.join("agents"), Source::User),
+        (cwd.join(".agentex").join("agents"), Source::Project),
+    ];
+    let mut custom: Vec<Profile> = Vec::new();
+    for (dir, source) in roots {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("md") || x == "markdown")
+            })
+            .collect();
+        files.sort();
+        for file in files {
+            match parse(&file, source.clone()) {
+                Ok(p) => {
+                    custom.retain(|c| c.name != p.name);
+                    custom.push(p);
+                }
+                Err(e) => catalog.warnings.push(format!("{}: {e:#}", file.display())),
+            }
+        }
+    }
+    custom.sort_by(|a, b| a.name.cmp(&b.name));
+    for p in custom {
+        catalog.profiles.retain(|b| b.name != p.name);
+        catalog.profiles.push(p);
+    }
+    catalog
+}
+
+fn parse(file: &Path, source: Source) -> Result<Profile> {
+    let text = std::fs::read_to_string(file)?;
+    let front =
+        frontmatter(&text).ok_or_else(|| anyhow!("agent file must start with frontmatter"))?;
+    let values = fields(&front);
+    let raw = |key: &str| {
+        values
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let get = |key: &str| raw(key).and_then(scalar);
+    let name = get("name").ok_or_else(|| anyhow!("agent frontmatter must include a name"))?;
+    if name.contains(char::is_whitespace) {
+        bail!("agent name '{name}' must not contain spaces");
+    }
+    let description = get("description")
+        .ok_or_else(|| anyhow!("agent frontmatter must include a description"))?
+        .replace("\\n", "\n");
+    let list = |key: &str| -> Option<Vec<String>> {
+        if values.iter().all(|(k, _)| k != key) {
+            return None;
+        }
+        Some(list_value(&front, key))
+    };
+    let model = get("model").filter(|m| m != "inherit");
+    Ok(Profile {
+        name,
+        description,
+        prompt: Some(crate::skills::body(&text).trim().to_string()),
+        tools: list("tools").filter(|t| !t.is_empty() || raw("tools") == Some("[]")),
+        disallowed: list("disallowedTools").unwrap_or_default(),
+        model,
+        effort: get("effort").or_else(|| get("thoughtLevel")),
+        project_instructions: true,
+        source,
+        path: Some(file.to_path_buf()),
+    })
+}
+
+/// A list field: `a, b`, `[a, b]` or a block of `- a` lines.
+fn list_value(front: &str, key: &str) -> Vec<String> {
+    let mut lines = front.lines();
+    let mut inline = None;
+    for line in lines.by_ref() {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim() == key
+            && !line.starts_with(char::is_whitespace)
+        {
+            inline = Some(v.trim().to_string());
+            break;
+        }
+    }
+    let Some(inline) = inline else {
+        return Vec::new();
+    };
+    let items: Vec<String> = if inline.is_empty() {
+        lines
+            .take_while(|l| l.trim().is_empty() || l.trim_start().starts_with('-'))
+            .filter_map(|l| l.trim_start().strip_prefix('-'))
+            .map(|s| s.trim().to_string())
+            .collect()
+    } else {
+        let inner = inline.trim_start_matches('[').trim_end_matches(']');
+        // Commas split; so do spaces outside parentheses, as in
+        // `Read Grep Bash(git:*)`.
+        let mut items = Vec::new();
+        let mut cur = String::new();
+        let mut depth = 0usize;
+        for c in inner.chars() {
+            match c {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0 && (c == ',' || c.is_whitespace()) {
+                items.push(std::mem::take(&mut cur));
+            } else {
+                cur.push(c);
+            }
+        }
+        items.push(cur);
+        items
+    };
+    items.into_iter().filter_map(|s| scalar(&s)).collect()
+}
+
+// ---------------------------------------------------------------------------
+// The session's subagents
+// ---------------------------------------------------------------------------
+
+/// A subagent that stopped running in the background, waiting to be told
+/// to the main agent.
+pub(crate) struct Finished {
+    pub text: String,
+    pub usage: Usage,
+    /// Files its write/edit calls changed, as they were before, and calls
+    /// rewind can't undo: they join the main agent's current checkpoint.
+    pub files: Vec<FileSnapshot>,
+    pub untracked: Vec<String>,
+}
+
+enum Slot {
+    /// Stopped: `send_message` continues it.
+    Idle(Box<crate::Agent>),
+    /// Running in the background; messages join it through its inbox.
+    Running(Inbox),
+}
+
+/// The subagents of a session, shared by the main agent, its background
+/// runs and the session loop.
+#[derive(Clone, Default)]
+pub(crate) struct Registry(Arc<Mutex<State>>);
+
+#[derive(Default)]
+struct State {
+    next: u64,
+    slots: HashMap<String, Slot>,
+    done: Vec<Finished>,
+    /// Wakes the session loop, so a notification that arrives while no turn
+    /// runs starts one.
+    wake: Option<mpsc::WeakUnboundedSender<Command>>,
+    /// Stops the background runs (on /new, or when the session ends).
+    cancel: CancellationToken,
+}
+
+impl Registry {
+    pub fn new_id(&self) -> String {
+        let mut s = self.0.lock().unwrap();
+        s.next += 1;
+        let salt = crate::session::now_ms() & 0xffff_ffff;
+        format!("agent_{salt:08x}{:02x}", s.next)
+    }
+
+    pub fn set_wake(&self, wake: mpsc::WeakUnboundedSender<Command>) {
+        self.0.lock().unwrap().wake = Some(wake);
+    }
+
+    /// A token cancelled when the session's background runs must stop.
+    pub fn token(&self) -> CancellationToken {
+        self.0.lock().unwrap().cancel.child_token()
+    }
+
+    /// Stops the background runs and forgets every subagent.
+    pub fn reset(&self) {
+        let mut s = self.0.lock().unwrap();
+        s.cancel.cancel();
+        s.cancel = CancellationToken::new();
+        s.slots.clear();
+        s.done.clear();
+    }
+
+    pub fn park(&self, id: &str, agent: crate::Agent) {
+        self.0
+            .lock()
+            .unwrap()
+            .slots
+            .insert(id.to_string(), Slot::Idle(Box::new(agent)));
+    }
+
+    pub fn running(&self, id: &str, inbox: Inbox) {
+        self.0
+            .lock()
+            .unwrap()
+            .slots
+            .insert(id.to_string(), Slot::Running(inbox));
+    }
+
+    /// Whether any subagent runs in the background.
+    pub fn busy(&self) -> bool {
+        let s = self.0.lock().unwrap();
+        s.slots.values().any(|s| matches!(s, Slot::Running(_))) || !s.done.is_empty()
+    }
+
+    /// Records a background run that stopped: parks its agent, keeps its
+    /// notification (built by `finished`) and wakes the session. If
+    /// messages reached its inbox after its last step, and it was not
+    /// stopped, it is not done: the agent and the messages come back.
+    pub fn finish(
+        &self,
+        id: &str,
+        inbox: &Inbox,
+        mut agent: crate::Agent,
+        killed: bool,
+        finished: impl FnOnce(&mut crate::Agent) -> Finished,
+    ) -> Option<(crate::Agent, Vec<Pending>)> {
+        let wake = {
+            let mut s = self.0.lock().unwrap();
+            let messages = inbox.take_all();
+            if !messages.is_empty() && !killed {
+                return Some((agent, messages));
+            }
+            if !s.slots.contains_key(id) {
+                // Forgotten by a reset while it ran.
+                return None;
+            }
+            let f = finished(&mut agent);
+            agent.inbox = None;
+            s.slots.insert(id.to_string(), Slot::Idle(Box::new(agent)));
+            s.done.push(f);
+            s.wake.as_ref().and_then(|w| w.upgrade())
+        };
+        if let Some(w) = wake {
+            let _ = w.send(Command::RunPending);
+        }
+        None
+    }
+
+    pub fn take_finished(&self) -> Vec<Finished> {
+        std::mem::take(&mut self.0.lock().unwrap().done)
+    }
+
+    pub fn has_finished(&self) -> bool {
+        !self.0.lock().unwrap().done.is_empty()
+    }
+
+    /// Sends `message` to agent `id`: into a running agent's inbox, or, for
+    /// a stopped one, takes it out and marks it running with a new inbox;
+    /// the caller runs it on the message.
+    pub fn send(&self, id: &str, message: &str) -> Result<Reached> {
+        let mut s = self.0.lock().unwrap();
+        match s.slots.get(id) {
+            Some(Slot::Running(inbox)) => {
+                inbox.push(message.into(), Followup::Guide);
+                Ok(Reached::Running)
+            }
+            Some(Slot::Idle(_)) => {
+                let inbox = Inbox::default();
+                let Some(Slot::Idle(agent)) =
+                    s.slots.insert(id.to_string(), Slot::Running(inbox.clone()))
+                else {
+                    unreachable!("checked above")
+                };
+                Ok(Reached::Idle(agent, inbox))
+            }
+            None => {
+                let mut known: Vec<&str> = s.slots.keys().map(String::as_str).collect();
+                known.sort();
+                if known.is_empty() {
+                    bail!("no agent '{id}' in this session")
+                }
+                bail!(
+                    "no agent '{id}' in this session; known agents: {}",
+                    known.join(", ")
+                )
+            }
+        }
+    }
+}
+
+pub(crate) enum Reached {
+    Running,
+    Idle(Box<crate::Agent>, Inbox),
+}
+
+/// `send_message`.
+pub(crate) fn send_spec() -> ToolSpec {
+    ToolSpec {
+        name: SEND_TOOL.into(),
+        description: "Send a message to an agent you launched with the agent tool, by the agentId its result gave.
+
+- To a finished agent: it resumes with its context intact and works on your message in the background; you'll be notified when it finishes.
+- To a running background agent: the message joins its work at its next step.
+Your plain text output is NOT visible to agents: to tell one something, you must call this tool.".into(),
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "to": { "type": "string", "description": "The agentId of the agent." },
+                "message": { "type": "string", "description": "The message for the agent." },
+                "summary": { "type": "string", "description": "A 5-10 word recap of the message, for the user." }
+            },
+            "required": ["to", "message"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// `send_message`'s `to` and `message`.
+pub(crate) fn parse_send(input: &Value) -> Result<(String, String)> {
+    let to = input["to"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("missing or invalid string argument 'to'"))?;
+    let message = input["message"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow!("message must not be empty"))?;
+    Ok((to.to_string(), message.to_string()))
+}
+
+/// The line after a finished agent's report.
+pub(crate) fn continuation(id: &str) -> String {
+    format!("agentId: {id} (use send_message with to: '{id}' to continue this agent)")
+}
+
+/// The `agent` result of a background launch (ZCode's wording).
+pub(crate) fn launched(id: &str) -> String {
+    [
+        format!("{LAUNCHED} (This tool result is internal metadata \u{2014} never quote or paste any part of it, including the agentId below, into a user-facing reply.)"),
+        format!("agentId: {id} (internal ID - do not mention to user. Use send_message with to: '{id}' to continue this agent.)"),
+        "The agent is working in the background. You will be notified automatically when it completes. You know nothing about its results until that notification arrives \u{2014} do not report, assume, or predict them; continue other work or respond to the user in the meantime.".into(),
+        "In your own words, briefly tell the user what you launched \u{2014} do not echo this tool result. Agent results will arrive in a subsequent message. If the user asks for progress, say the agent is still running.".into(),
+    ]
+    .join("\n")
+}
+
+/// The agent id of a background launch's result.
+pub(crate) fn launched_id(content: &str) -> Option<&str> {
+    let rest = content.strip_prefix(LAUNCHED)?;
+    let at = rest.find("agentId: ")? + "agentId: ".len();
+    rest[at..].split_whitespace().next()
+}
+
+const LAUNCHED: &str = "Async agent launched successfully.";
+
+/// The `send_message` result for a stopped agent that resumed.
+pub(crate) fn resumed(id: &str) -> String {
+    format!(
+        "Message sent: agent {id} resumed in the background with its context. You will be notified when it finishes; do not report, assume, or predict its results until then."
+    )
+}
+
+/// The `send_message` result for a running agent.
+pub(crate) fn delivered(id: &str) -> String {
+    format!(
+        "Message queued for agent {id}: it joins the agent's work at its next step. You will be notified when it finishes."
+    )
+}
+
+/// How the run of a background agent ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Status {
+    Completed,
+    Failed,
+    Killed,
+}
+
+impl Status {
+    fn id(self) -> &'static str {
+        match self {
+            Status::Completed => "completed",
+            Status::Failed => "failed",
+            Status::Killed => "killed",
+        }
+    }
+
+    /// For the user: "finished", "failed", "was stopped".
+    pub fn verb(self) -> &'static str {
+        match self {
+            Status::Completed => "finished",
+            Status::Failed => "failed",
+            Status::Killed => "was stopped",
+        }
+    }
+}
+
+pub(crate) struct Report<'a> {
+    pub id: &'a str,
+    pub tool_use_id: &'a str,
+    pub description: &'a str,
+    pub status: Status,
+    pub result: &'a str,
+    pub tokens: u64,
+    pub tool_uses: usize,
+    pub duration_ms: u128,
+}
+
+const NOTIFICATION: &str = "<task-notification>";
+const NOTE: &str = "A task-notification fires each time this agent stops. You can send it another message with send_message and resume it, so the same task-id may notify more than once.";
+
+/// What the model is told when a background agent stops (ZCode's format).
+pub(crate) fn notification(r: &Report) -> String {
+    let summary = format!("Agent \"{}\" {}", r.description, r.status.id());
+    [
+        NOTIFICATION.to_string(),
+        format!("<task-id>{}</task-id>", escape(r.id)),
+        format!("<tool-use-id>{}</tool-use-id>", escape(r.tool_use_id)),
+        format!("<status>{}</status>", r.status.id()),
+        format!("<summary>{}</summary>", escape(&summary)),
+        format!("<note>{NOTE}</note>"),
+        format!("<result>{}</result>", escape(r.result)),
+        format!(
+            "<usage><subagent_tokens>{}</subagent_tokens><tool_uses>{}</tool_uses><duration_ms>{}</duration_ms></usage>",
+            r.tokens, r.tool_uses, r.duration_ms
+        ),
+        "</task-notification>".into(),
+    ]
+    .join("\n")
+}
+
+/// Whether a user text block is a task notification.
+pub fn is_notification(text: &str) -> bool {
+    text.starts_with(NOTIFICATION)
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+const GUIDE_PREFIX: &str = "The coordinator sent a message while you were working: ";
+
+/// A message from the parent joining a running subagent's work.
+pub(crate) fn wrap_guide(text: &str) -> String {
+    format!(
+        "{GUIDE_PREFIX}{text}\n\nAddress it as you continue: it comes from the agent that launched you, not from the user."
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "agentex-subagents-{}-{}",
+            std::process::id(),
+            crate::session::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn built_ins_and_custom_agents() {
+        let root = temp();
+        let cwd = root.join("proj");
+        let user = root.join("config");
+        std::fs::create_dir_all(cwd.join(".agentex/agents")).unwrap();
+        std::fs::create_dir_all(user.join("agents")).unwrap();
+        std::fs::write(
+            user.join("agents/reviewer.md"),
+            "---\nname: reviewer\ndescription: user version\n---\nUser prompt.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cwd.join(".agentex/agents/reviewer.md"),
+            "---\nname: reviewer\ndescription: Reviews diffs\nmodel: deepseek/deepseek-chat\neffort: low\ntools: Read, Grep, Bash(git diff:*)\n---\nYou review code.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cwd.join(".agentex/agents/writer.md"),
+            "---\nname: writer\ndescription: \"Writes docs\"\nmodel: inherit\ndisallowedTools:\n  - bash\n  - WebFetch\n---\nWrite docs.\n",
+        )
+        .unwrap();
+        std::fs::write(cwd.join(".agentex/agents/bad.md"), "no frontmatter").unwrap();
+        std::fs::write(
+            cwd.join(".agentex/agents/nodesc.md"),
+            "---\nname: x\n---\nbody",
+        )
+        .unwrap();
+
+        let c = discover_in(&cwd, &user);
+        let names: Vec<&str> = c.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, [GENERAL, EXPLORE, "reviewer", "writer"]);
+        assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+
+        let r = c.find("reviewer").unwrap();
+        assert_eq!(r.description, "Reviews diffs");
+        assert_eq!(r.source, Source::Project);
+        assert_eq!(r.prompt.as_deref(), Some("You review code."));
+        assert_eq!(r.model.as_deref(), Some("deepseek/deepseek-chat"));
+        assert_eq!(r.effort.as_deref(), Some("low"));
+        assert!(r.allows("read") && r.allows("grep") && r.allows("bash"));
+        assert!(!r.allows("write") && !r.allows("agent"));
+
+        let w = c.find("writer").unwrap();
+        assert_eq!(w.model, None);
+        assert!(w.allows("write") && w.allows("mcp__x__y"));
+        assert!(!w.allows("bash") && !w.allows("web_fetch"));
+        assert!(!w.allows(SEND_TOOL) && !w.allows("ask_user_question"));
+
+        let e = c.find(EXPLORE).unwrap();
+        assert!(e.allows("grep") && e.allows("bash"));
+        assert!(!e.allows("write") && !e.allows("edit") && !e.allows("mcp__x__y"));
+        assert!(c.find(GENERAL).unwrap().allows("write"));
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn list_fields() {
+        let f =
+            "tools: [Read, \"Grep\"]\nother: Bash(git log:*) Read\nblock:\n  - a\n  - b\nnext: x";
+        assert_eq!(list_value(f, "tools"), ["Read", "Grep"]);
+        assert_eq!(list_value(f, "other"), ["Bash(git log:*)", "Read"]);
+        assert_eq!(list_value(f, "block"), ["a", "b"]);
+        assert!(list_value(f, "missing").is_empty());
+    }
+
+    #[test]
+    fn agent_spec_lists_types() {
+        let c = discover_in(Path::new("/nonexistent"), Path::new("/nonexistent"));
+        let spec = c.agent_spec(&crate::tools::specs());
+        assert!(spec.description.contains("- general-purpose: "));
+        assert!(spec.description.contains("- general-purpose: "));
+        let explore = spec
+            .description
+            .lines()
+            .find(|l| l.starts_with("- Explore: "))
+            .unwrap();
+        assert!(
+            explore.ends_with("(Tools: bash, read, glob, grep, web_fetch, todo_write, web_search)"),
+            "{explore}"
+        );
+        assert!(spec.schema["properties"]["subagent_type"].is_object());
+    }
+
+    #[test]
+    fn launch_result_names_the_agent() {
+        assert_eq!(launched_id(&launched("agent_ab12")), Some("agent_ab12"));
+        assert_eq!(launched_id("other"), None);
+    }
+
+    #[test]
+    fn notification_escapes_its_values() {
+        let text = notification(&Report {
+            id: "agent_1",
+            tool_use_id: "t1",
+            description: "find <x>",
+            status: Status::Completed,
+            result: "a < b && c",
+            tokens: 10,
+            tool_uses: 2,
+            duration_ms: 5,
+        });
+        assert!(is_notification(&text));
+        assert!(text.contains("<summary>Agent \"find &lt;x&gt;\" completed</summary>"));
+        assert!(text.contains("<result>a &lt; b &amp;&amp; c</result>"));
+        assert!(text.ends_with("</task-notification>"));
+    }
+}

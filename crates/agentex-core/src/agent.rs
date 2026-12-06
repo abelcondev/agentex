@@ -26,6 +26,7 @@ use crate::permissions::{self, Behavior, Permissions, Rule};
 use crate::plan::PlanReply;
 use crate::provider::{self, Request, StreamEvent, ToolSpec};
 use crate::session::{self, Session};
+use crate::subagents::{self, Finished, Profile, Reached, Registry, Status};
 use crate::tools::{self, AGENT_TOOL, Todo, ToolKind, ToolState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -283,8 +284,13 @@ pub struct Agent {
     ask_lock: Arc<tokio::sync::Mutex<()>>,
     /// Set for a subagent: the description its parent gave it.
     subagent: Option<String>,
-    /// Messages sent during the turn; guides join it (main agent only).
-    inbox: Option<Inbox>,
+    /// A subagent's system prompt, from its profile.
+    subagent_system: String,
+    /// Messages sent during the turn; guides join it (the main agent's, from
+    /// the user, and a background subagent's, from send_message).
+    pub(crate) inbox: Option<Inbox>,
+    /// The session's subagents (main agent only).
+    subagents: Registry,
 }
 
 /// What the permission rules and the mode say about a call.
@@ -334,7 +340,9 @@ impl Agent {
                 .unwrap_or_default(),
             ask_lock: Arc::default(),
             subagent: None,
+            subagent_system: String::new(),
             inbox: None,
+            subagents: Registry::default(),
         }
     }
 
@@ -401,6 +409,7 @@ impl Agent {
         self.pending_context.clear();
         self.checkpoints.clear();
         self.rewind_notices.clear();
+        self.subagents.reset();
     }
 
     pub fn to_session(&self) -> Session {
@@ -575,6 +584,9 @@ impl Agent {
             for w in crate::skills::discover(&self.cwd).warnings {
                 let _ = tx.send(AgentEvent::Notice(format!("Skill not loaded: {w}")));
             }
+            for w in subagents::discover(&self.cwd).warnings {
+                let _ = tx.send(AgentEvent::Notice(format!("Agent not loaded: {w}")));
+            }
             self.review_hooks(tx).await;
             let model = format!("{}/{}", self.provider.name, self.provider.model);
             let out = self
@@ -638,6 +650,8 @@ impl Agent {
                 &out.contexts,
             ));
         content.extend(contexts.map(|text| Block::Text { text }));
+        // Background agents that stopped since the last turn.
+        let notifications = self.take_notifications(tx);
         self.history.push(Message {
             role: Role::User,
             content,
@@ -646,6 +660,39 @@ impl Agent {
         self.checkpoints
             .push(Checkpoint::new(id, &prompt, self.history.len() - 1));
         let _ = tx.send(AgentEvent::Checkpoint { id });
+        if let Some(last) = self.history.last_mut() {
+            last.content.extend(notifications);
+        }
+        self.finish_turn(tx, cancel).await
+    }
+
+    /// Runs a turn that tells the model about the background agents that
+    /// stopped. Returns false when it failed or was cancelled.
+    pub async fn run_notifications(
+        &mut self,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let _ = tx.send(AgentEvent::TurnStarted);
+        let content = self.take_notifications(tx);
+        if content.is_empty() {
+            let _ = tx.send(AgentEvent::TurnEnded);
+            return true;
+        }
+        self.history.push(Message {
+            role: Role::User,
+            content,
+        });
+        self.finish_turn(tx, cancel).await
+    }
+
+    /// Runs the turn whose user message is the last of the history, saves
+    /// the session and ends the turn.
+    async fn finish_turn(
+        &mut self,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
         let system = crate::prompt::system_prompt(&self.cwd, self.mode);
         if let Some(mcp) = self.mcp.clone() {
             let errors = tokio::select! {
@@ -658,12 +705,52 @@ impl Agent {
             self.specs = tools::specs();
             self.specs.extend(mcp.specs());
         }
+        self.refresh_agent_spec();
         let ok = self.run_loop(&system, tx, cancel).await;
         if let Err(e) = self.save() {
             let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
         }
         let _ = tx.send(AgentEvent::TurnEnded);
         ok && !cancel.is_cancelled()
+    }
+
+    /// Lists the project's agent types in the `agent` tool.
+    fn refresh_agent_spec(&mut self) {
+        if let Some(i) = self.specs.iter().position(|s| s.name == AGENT_TOOL) {
+            self.specs[i] = subagents::discover(&self.cwd).agent_spec(&self.specs);
+        }
+    }
+
+    /// The notifications of the background agents that stopped, as text for
+    /// the model; their usage and file changes join this agent's.
+    fn take_notifications(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) -> Vec<Block> {
+        if self.subagent.is_some() {
+            return Vec::new();
+        }
+        let done = self.subagents.take_finished();
+        if done.is_empty() {
+            return Vec::new();
+        }
+        let mut blocks = Vec::new();
+        for f in done {
+            self.usage.add(f.usage);
+            if let Some(cp) = self.checkpoints.last_mut() {
+                for file in f.files {
+                    if !cp.files.iter().any(|g| g.path == file.path) {
+                        cp.files.push(file);
+                    }
+                }
+                cp.untracked.extend(f.untracked);
+            }
+            blocks.push(Block::Text { text: f.text });
+        }
+        let _ = tx.send(AgentEvent::Usage(self.usage));
+        blocks
+    }
+
+    /// Whether a background agent is running or has a notification waiting.
+    pub fn background_busy(&self) -> bool {
+        self.subagents.busy()
     }
 
     /// Requests and tool calls until the model stops asking for tools, the
@@ -684,6 +771,7 @@ impl Agent {
             if self.mode != system_mode && self.subagent.is_none() {
                 system = crate::prompt::system_prompt(&self.cwd, self.mode);
                 system_mode = self.mode;
+                self.refresh_agent_spec();
             }
             if crate::compact::needed(&self.provider, self.context_tokens) {
                 let _ = self.compact(tx, cancel, Trigger::Auto).await;
@@ -813,6 +901,7 @@ impl Agent {
                 // Messages the user sent to guide the turn go with the
                 // results, as ZCode sends them.
                 results.extend(self.take_guides(tx, cancel).await);
+                results.extend(self.take_notifications(tx));
             }
             self.history.push(Message {
                 role: Role::User,
@@ -835,6 +924,16 @@ impl Agent {
         let Some(inbox) = self.inbox.clone() else {
             return Vec::new();
         };
+        if self.subagent.is_some() {
+            // From the agent that launched it (send_message), not the user.
+            return inbox
+                .take_guides()
+                .into_iter()
+                .map(|g| Block::Text {
+                    text: subagents::wrap_guide(&g.prompt.text),
+                })
+                .collect();
+        }
         let mut blocks = Vec::new();
         for g in inbox.take_guides() {
             let text = g.prompt.text.clone();
@@ -878,13 +977,15 @@ impl Agent {
     }
 
     /// Runs `agent` calls: each passes the permission check, then all the
-    /// allowed ones run at the same time. Results come back in call order.
+    /// allowed foreground ones run at the same time, and background ones
+    /// start. Results come back in call order.
     async fn run_subagents(
         &mut self,
         group: Vec<(String, String, Value)>,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Vec<Block> {
+        let catalog = subagents::discover(&self.cwd);
         let mut outcomes: Vec<Option<(String, bool)>> = Vec::with_capacity(group.len());
         let mut runs = Vec::new();
         for (id, name, input) in &group {
@@ -896,36 +997,55 @@ impl Agent {
                 input: input.clone(),
                 diff: None,
             });
-            let task = (input["description"].as_str(), input["prompt"].as_str());
-            let refused = if input.get("__invalid_json").is_some() {
-                Some(tools::finish(Err(anyhow::anyhow!(
+            let launch = if input.get("__invalid_json").is_some() {
+                Err(anyhow::anyhow!(
                     "tool input was not valid JSON (possibly truncated); retry the call"
-                ))))
-            } else if let (_, None) = task {
-                Some(tools::finish(Err(anyhow::anyhow!(
-                    "missing or invalid string argument 'prompt'"
-                ))))
+                ))
             } else {
-                self.check_permission(name, &mut input.clone(), &summary, None, None, tx, cancel)
-                    .await
-                    .map(tools::ToolOutput::error)
+                parse_launch(input, &catalog)
             };
-            match (refused, task) {
-                (Some(o), _) => outcomes.push(Some((o.content, o.is_error))),
-                (None, (description, Some(prompt))) => {
-                    let description = description.unwrap_or("subagent").to_string();
-                    let child = self.subagent_for(description);
-                    runs.push(run_subagent(
-                        child,
-                        prompt.to_string(),
-                        id.clone(),
-                        tx.clone(),
-                        cancel.clone(),
-                    ));
-                    outcomes.push(None);
+            let launch = match launch {
+                Ok(l) => l,
+                Err(e) => {
+                    let o = tools::finish(Err(e));
+                    outcomes.push(Some((o.content, o.is_error)));
+                    continue;
                 }
-                (None, (_, None)) => unreachable!("checked above"),
+            };
+            if let Some(reason) = self
+                .check_permission(name, &mut input.clone(), &summary, None, None, tx, cancel)
+                .await
+            {
+                let o = tools::ToolOutput::error(reason);
+                outcomes.push(Some((o.content, o.is_error)));
+                continue;
             }
+            let agent_id = self.subagents.new_id();
+            let child = self.subagent_for(launch.description, launch.profile);
+            if launch.background {
+                let inbox = Inbox::default();
+                self.subagents.running(&agent_id, inbox.clone());
+                spawn_background(
+                    self.subagents.clone(),
+                    child,
+                    launch.prompt,
+                    agent_id.clone(),
+                    id.clone(),
+                    inbox,
+                    tx.clone(),
+                );
+                outcomes.push(Some((subagents::launched(&agent_id), false)));
+                continue;
+            }
+            runs.push(run_subagent(
+                child,
+                launch.prompt,
+                agent_id,
+                Some(id.clone()),
+                tx.clone(),
+                cancel.clone(),
+            ));
+            outcomes.push(None);
         }
         let mut finished = futures::future::join_all(runs).await.into_iter();
         let mut results = Vec::with_capacity(group.len());
@@ -933,10 +1053,12 @@ impl Agent {
             let (content, is_error) = match outcome {
                 Some(o) => o,
                 None => {
-                    let (child, content, is_error) = finished.next().expect("one run per launch");
-                    self.adopt(child);
+                    let mut done = finished.next().expect("one run per launch");
+                    self.adopt(&mut done.agent);
+                    // send_message can continue it.
+                    self.subagents.park(&done.id, done.agent);
                     let _ = tx.send(AgentEvent::Usage(self.usage));
-                    (content, is_error)
+                    (done.content, done.is_error)
                 }
             };
             results.push(tool_result(id, content, is_error, Vec::new(), tx));
@@ -944,12 +1066,40 @@ impl Agent {
         results
     }
 
-    /// A fresh agent for a subagent: same provider, mode, permissions, hooks
-    /// and tools (minus `agent`, ask_user_question and the plan mode tools:
-    /// nobody watches it),
-    /// empty history and tool state.
-    fn subagent_for(&self, description: String) -> Agent {
-        let mut child = Agent::new(self.provider.clone(), self.cwd.clone());
+    /// Runs send_message: guides a running background agent, or resumes a
+    /// stopped one in the background.
+    fn send_message(
+        &mut self,
+        call_id: &str,
+        input: &Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> anyhow::Result<String> {
+        if self.subagent.is_some() {
+            anyhow::bail!("unknown tool '{}'", subagents::SEND_TOOL);
+        }
+        let (to, message) = subagents::parse_send(input)?;
+        match self.subagents.send(&to, &message)? {
+            Reached::Running => Ok(subagents::delivered(&to)),
+            Reached::Idle(agent, inbox) => {
+                spawn_background(
+                    self.subagents.clone(),
+                    *agent,
+                    message,
+                    to.clone(),
+                    call_id.to_string(),
+                    inbox,
+                    tx.clone(),
+                );
+                Ok(subagents::resumed(&to))
+            }
+        }
+    }
+
+    /// A fresh agent for a subagent of type `profile`: its model, tools and
+    /// system prompt, and this agent's mode, permissions, hooks and MCP
+    /// servers; empty history and tool state.
+    fn subagent_for(&self, description: String, profile: Profile) -> Agent {
+        let mut child = Agent::new(self.subagent_provider(&profile), self.cwd.clone());
         child.session_id = self.session_id.clone();
         child.session_start = None;
         child.hooks = self.hooks.clone();
@@ -961,43 +1111,59 @@ impl Agent {
         child.specs = self
             .specs
             .iter()
-            .filter(|s| {
-                ![
-                    AGENT_TOOL,
-                    crate::ask::TOOL,
-                    crate::plan::ENTER_TOOL,
-                    crate::plan::EXIT_TOOL,
-                ]
-                .contains(&s.name.as_str())
-            })
+            .filter(|s| profile.allows(&s.name))
             .cloned()
             .collect();
         child.search_api = self.search_api.clone();
         child.mcp = self.mcp.clone();
         child.http = self.http.clone();
         child.ask_lock = self.ask_lock.clone();
+        child.subagent_system = profile.system_prompt(
+            &self.cwd,
+            &crate::prompt::system_prompt(&self.cwd, self.mode),
+        );
         child.subagent = Some(description);
         child
     }
 
-    /// Takes over what a finished subagent added: its usage, and the tools
-    /// and rules the user allowed for the session or project while it ran.
-    fn adopt(&mut self, child: Agent) {
-        self.usage.add(child.usage);
+    /// The provider and model a subagent of type `profile` uses.
+    fn subagent_provider(&self, profile: &Profile) -> ProviderConfig {
+        let mut p = match &profile.model {
+            None => self.provider.clone(),
+            Some(m) => match crate::config::Config::load() {
+                Ok(config) => crate::slash::resolve(&config, &self.provider, m),
+                Err(_) => ProviderConfig {
+                    model: m.clone(),
+                    ..self.provider.clone()
+                },
+            },
+        };
+        if let Some(e) = &profile.effort {
+            p.effort = Some(e.clone());
+        }
+        p
+    }
+
+    /// Takes over what a finished subagent added: its usage, its file
+    /// changes, and the tools and rules the user allowed for the session or
+    /// project while it ran. The subagent keeps the rest, so it can go on.
+    fn adopt(&mut self, child: &mut Agent) {
+        self.usage.add(std::mem::take(&mut child.usage));
+        let (files, untracked) = take_changes(child);
         // Its file changes and untracked calls belong to the parent's turn,
         // so rewinding the turn undoes them too.
-        if let (Some(cp), Some(done)) = (self.checkpoints.last_mut(), child.checkpoints.last()) {
-            for f in &done.files {
+        if let Some(cp) = self.checkpoints.last_mut() {
+            for f in files {
                 if !cp.files.iter().any(|g| g.path == f.path) {
-                    cp.files.push(f.clone());
+                    cp.files.push(f);
                 }
             }
-            cp.untracked.extend(done.untracked.iter().cloned());
+            cp.untracked.extend(untracked);
         }
-        self.always_allow.extend(child.always_allow);
-        for rule in child.permissions.allow {
-            if !self.permissions.allow.contains(&rule) {
-                self.permissions.allow.push(rule);
+        self.always_allow.extend(child.always_allow.iter().cloned());
+        for rule in &child.permissions.allow {
+            if !self.permissions.allow.contains(rule) {
+                self.permissions.allow.push(rule.clone());
             }
         }
     }
@@ -1143,6 +1309,7 @@ impl Agent {
             None if name == crate::ask::TOOL => {
                 tools::finish(ask_user(id, input, tx, cancel).await)
             }
+            None if name == subagents::SEND_TOOL => tools::finish(self.send_message(id, input, tx)),
             None if name == crate::plan::ENTER_TOOL => {
                 if self.mode != Mode::Plan {
                     self.set_mode(Mode::Plan);
@@ -1744,18 +1911,34 @@ async fn ask_user(
     Ok(crate::ask::format_answers(&questions, &answers))
 }
 
-/// What a subagent run gives back: the agent (for its usage and the
-/// permissions granted while it ran) and the `agent` call's result.
-type SubagentRun = Pin<Box<dyn Future<Output = (Agent, String, bool)> + Send>>;
+/// What a subagent run gives back.
+struct SubagentDone {
+    /// Its agent: for its usage and the permissions granted while it ran,
+    /// and to continue it.
+    agent: Agent,
+    id: String,
+    /// The `agent` call's result: the framed report, how to continue the
+    /// agent, and stats.
+    content: String,
+    is_error: bool,
+    /// The report alone, if it gave one.
+    report: Option<String>,
+    status: Status,
+    tool_uses: usize,
+}
 
-/// Runs `child` on `prompt` with its own history. Its tool calls show up as
-/// output lines of the parent's `call_id` call and its permission prompts
-/// are passed on; the rest of its transcript stays out of the parent. Boxed:
-/// it runs an agent loop inside an agent loop.
+type SubagentRun = Pin<Box<dyn Future<Output = SubagentDone> + Send>>;
+
+/// Runs `child` on `prompt`, after the history it has. With `progress` (the
+/// parent's `agent` call id), its tool calls show up as output lines of that
+/// call. Its permission prompts are passed on; the rest of its transcript
+/// stays out of the parent. Boxed: it runs an agent loop inside an agent
+/// loop.
 fn run_subagent(
     mut child: Agent,
     prompt: String,
-    call_id: String,
+    id: String,
+    progress: Option<String>,
     tx: mpsc::UnboundedSender<AgentEvent>,
     cancel: CancellationToken,
 ) -> SubagentRun {
@@ -1763,11 +1946,7 @@ fn run_subagent(
         let started = Instant::now();
         let (child_tx, mut child_rx) = mpsc::unbounded_channel();
         let run = async move {
-            let system = format!(
-                "{}{}",
-                crate::prompt::system_prompt(&child.cwd, child.mode),
-                crate::prompt::SUBAGENT
-            );
+            let system = child.subagent_system.clone();
             child.history.push(Message::user_text(prompt));
             child.run_loop(&system, &child_tx, &cancel).await;
             (child, cancel.is_cancelled())
@@ -1793,10 +1972,12 @@ fn run_subagent(
                     AgentEvent::Notice(n) => format!("{n}\n"),
                     _ => continue,
                 };
-                let _ = tx.send(AgentEvent::ToolOutput {
-                    id: call_id.clone(),
-                    text,
-                });
+                if let Some(call_id) = &progress {
+                    let _ = tx.send(AgentEvent::ToolOutput {
+                        id: call_id.clone(),
+                        text,
+                    });
+                }
             }
             (tool_uses, last_error)
         };
@@ -1807,19 +1988,153 @@ fn run_subagent(
             if tool_uses == 1 { "" } else { "s" },
             started.elapsed().as_secs_f32()
         );
-        let result = if cancelled {
-            Err(anyhow::anyhow!("Cancelled by user."))
-        } else if let Some(report) = report {
-            Ok(format!("{}\n{stats}", handback(&report)))
+        let next = subagents::continuation(&id);
+        let (result, status) = if cancelled {
+            (Err(anyhow::anyhow!("Cancelled by user.")), Status::Killed)
+        } else if let Some(report) = &report {
+            (
+                Ok(format!("{}\n{next}\n{stats}", handback(report))),
+                Status::Completed,
+            )
         } else if let Some(e) = last_error {
-            Err(anyhow::anyhow!("the subagent failed: {e}\n{stats}"))
+            (
+                Err(anyhow::anyhow!("the subagent failed: {e}\n{next}\n{stats}")),
+                Status::Failed,
+            )
         } else {
             let empty = handback("(Subagent completed but returned no output.)");
-            Ok(format!("{empty}\n{stats}"))
+            (Ok(format!("{empty}\n{next}\n{stats}")), Status::Completed)
         };
         // Capped like any tool output.
         let o = tools::finish(result);
-        (child, o.content, o.is_error)
+        SubagentDone {
+            agent: child,
+            id,
+            content: o.content,
+            is_error: o.is_error,
+            report,
+            status,
+            tool_uses,
+        }
+    })
+}
+
+/// Runs `child` on `prompt` in the background as agent `id`: messages sent
+/// to it meanwhile arrive through `inbox`, and when it stops the registry
+/// gets its notification for the main agent. `call_id` is the call that
+/// started this run (agent or send_message).
+fn spawn_background(
+    registry: Registry,
+    child: Agent,
+    prompt: String,
+    id: String,
+    call_id: String,
+    inbox: Inbox,
+    tx: mpsc::UnboundedSender<AgentEvent>,
+) {
+    let cancel = registry.token();
+    tokio::spawn(async move {
+        let started = Instant::now();
+        let description = child.subagent.clone().unwrap_or_else(|| "subagent".into());
+        let mut child = child;
+        child.inbox = Some(inbox.clone());
+        let mut prompt = prompt;
+        let mut tool_uses = 0;
+        loop {
+            let done =
+                run_subagent(child, prompt, id.clone(), None, tx.clone(), cancel.clone()).await;
+            tool_uses += done.tool_uses;
+            let status = done.status;
+            let result = match &done.report {
+                Some(r) if status != Status::Killed => r.clone(),
+                _ => done.content.clone(),
+            };
+            let finished = |agent: &mut Agent| {
+                let usage = std::mem::take(&mut agent.usage);
+                let (files, untracked) = take_changes(agent);
+                let text = subagents::notification(&subagents::Report {
+                    id: &id,
+                    tool_use_id: &call_id,
+                    description: &description,
+                    status,
+                    result: &result,
+                    tokens: usage.input_tokens + usage.output_tokens,
+                    tool_uses,
+                    duration_ms: started.elapsed().as_millis(),
+                });
+                Finished {
+                    text,
+                    usage,
+                    files,
+                    untracked,
+                }
+            };
+            match registry.finish(&id, &inbox, done.agent, status == Status::Killed, finished) {
+                None => {
+                    let _ = tx.send(AgentEvent::Notice(format!(
+                        "Background agent \u{201c}{description}\u{201d} {}",
+                        status.verb()
+                    )));
+                    return;
+                }
+                // Messages that came after its last step: it goes on.
+                Some((agent, messages)) => {
+                    child = agent;
+                    prompt = messages
+                        .iter()
+                        .map(|m| m.prompt.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                }
+            }
+        }
+    });
+}
+
+/// Takes the file changes and untracked calls a subagent's checkpoint
+/// collected, leaving it an empty one.
+fn take_changes(agent: &mut Agent) -> (Vec<checkpoint::FileSnapshot>, Vec<String>) {
+    match agent.checkpoints.last_mut() {
+        Some(cp) => (
+            std::mem::take(&mut cp.files),
+            std::mem::take(&mut cp.untracked),
+        ),
+        None => (Vec::new(), Vec::new()),
+    }
+}
+
+/// An `agent` call's arguments.
+struct Launch {
+    description: String,
+    prompt: String,
+    profile: Profile,
+    background: bool,
+}
+
+fn parse_launch(input: &Value, catalog: &subagents::Catalog) -> anyhow::Result<Launch> {
+    let prompt = input["prompt"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing or invalid string argument 'prompt'"))?;
+    let kind = input["subagent_type"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(subagents::GENERAL);
+    let profile = catalog.find(kind).cloned().ok_or_else(|| {
+        let names: Vec<&str> = catalog.profiles.iter().map(|p| p.name.as_str()).collect();
+        anyhow::anyhow!(
+            "Unknown agent type: {kind}. Available agent types: {}",
+            names.join(", ")
+        )
+    })?;
+    Ok(Launch {
+        description: input["description"]
+            .as_str()
+            .unwrap_or("subagent")
+            .to_string(),
+        prompt: prompt.to_string(),
+        profile,
+        background: input["run_in_background"].as_bool() == Some(true),
     })
 }
 
@@ -1852,8 +2167,12 @@ fn handback(report: &str) -> String {
 }
 
 /// An `agent` result for display: the report without the hand-back frame
-/// and its indentation. Other results come back unchanged.
+/// and its indentation, or a line for a background launch (the rest of its
+/// text is for the model). Other results come back unchanged.
 pub fn unframe_handback(content: &str) -> String {
+    if let Some(id) = subagents::launched_id(content) {
+        return format!("Running in the background as {id}; a notification follows when it stops.");
+    }
     let Some(rest) = content.strip_prefix(HANDBACK) else {
         return content.to_string();
     };
@@ -1940,8 +2259,9 @@ pub enum Command {
     Current(oneshot::Sender<(Mode, ProviderConfig)>),
     /// The id of the session's file right now (it changes on clear and fork).
     Id(oneshot::Sender<String>),
-    /// Sends the waiting follow-ups if no turn is running (sent by
-    /// [`SessionHandle::follow_up`]).
+    /// Sends the waiting follow-ups, and the notifications of background
+    /// agents that stopped, if no turn is running (sent by
+    /// [`SessionHandle::follow_up`] and when a background agent stops).
     RunPending,
 }
 
@@ -1952,6 +2272,7 @@ pub struct SessionHandle {
     cmd: mpsc::UnboundedSender<Command>,
     cancel: Arc<Mutex<CancellationToken>>,
     inbox: Inbox,
+    subagents: Registry,
 }
 
 impl SessionHandle {
@@ -1966,9 +2287,12 @@ impl SessionHandle {
         let inbox = Inbox::default();
         agent.inbox = Some(inbox.clone());
         let queue = inbox.clone();
+        let subagents = agent.subagents.clone();
+        subagents.set_wake(cmd_tx.downgrade());
         rt.spawn(async move {
             // Runs `first` (if any), then the waiting follow-ups one turn
-            // each, until one fails or is cancelled: then the rest are
+            // each, and a turn for the background agents that stopped,
+            // until one fails or is cancelled: then the follow-ups left are
             // dropped and given back.
             async fn run(
                 agent: &mut Agent,
@@ -1980,7 +2304,7 @@ impl SessionHandle {
                 let mut next = first;
                 loop {
                     let prompt = match next.take() {
-                        Some(p) => p,
+                        Some(p) => Some(p),
                         None => match queue.pop() {
                             Some(p) => {
                                 let _ = ev_tx.send(AgentEvent::FollowupSent {
@@ -1988,14 +2312,19 @@ impl SessionHandle {
                                     text: p.prompt.text.clone(),
                                     guided: false,
                                 });
-                                p.prompt
+                                Some(p.prompt)
                             }
+                            None if agent.subagents.has_finished() => None,
                             None => return,
                         },
                     };
                     let token = CancellationToken::new();
                     *slot.lock().unwrap() = token.clone();
-                    if !agent.run_turn(prompt, ev_tx, &token).await {
+                    let ok = match prompt {
+                        Some(p) => agent.run_turn(p, ev_tx, &token).await,
+                        None => agent.run_notifications(ev_tx, &token).await,
+                    };
+                    if !ok {
                         let dropped = queue.take_all();
                         if !dropped.is_empty() {
                             let _ = ev_tx.send(AgentEvent::FollowupsDropped(dropped));
@@ -2053,12 +2382,15 @@ impl SessionHandle {
                     }
                 }
             }
+            // The session is over: so are its background agents.
+            agent.subagents.reset();
         });
         (
             Self {
                 cmd: cmd_tx,
                 cancel,
                 inbox,
+                subagents,
             },
             ev_rx,
         )
@@ -2092,6 +2424,12 @@ impl SessionHandle {
 
     pub fn cancel(&self) {
         self.cancel.lock().unwrap().cancel();
+    }
+
+    /// Whether a background agent is running, or stopped and not yet told
+    /// to the model: a turn about it is still to come.
+    pub fn background_busy(&self) -> bool {
+        self.subagents.busy()
     }
 }
 

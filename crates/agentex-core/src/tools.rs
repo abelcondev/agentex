@@ -104,26 +104,16 @@ impl ToolState {
 pub const AGENT_TOOL: &str = "agent";
 
 pub fn specs() -> Vec<ToolSpec> {
+    let mut specs = base_specs();
+    let agent = crate::subagents::Catalog::built_in().agent_spec(&specs);
+    specs.insert(0, agent);
+    specs
+}
+
+/// Every tool but `agent`, whose description lists what the others are.
+fn base_specs() -> Vec<ToolSpec> {
     vec![
-        ToolSpec {
-            name: AGENT_TOOL.into(),
-            description: "Launch a subagent to handle a complex, multi-step task on its own. It starts with a fresh context, has the same tools as you (except agent) and returns only its final report.
-
-When to use: when you have independent work to run in parallel (call agent several times in one response and they run at the same time), or when answering would mean reading across many files: delegate it and you keep the conclusion, not the file dumps. For a single-fact lookup where you already know the file, symbol or value, search directly. Once you've delegated a search, don't also run it yourself: wait for the result.
-
-- The subagent knows only what you put in the prompt: state the goal, what you already know or ruled out, and what to report back.
-- Its report is not shown to the user: relay what matters.
-- Its tool calls follow the same permission rules, and the user may be asked to approve them.".into(),
-            schema: json!({
-                "type": "object",
-                "properties": {
-                    "description": { "type": "string", "description": "A short (3-5 word) description of the task." },
-                    "prompt": { "type": "string", "description": "The task for the subagent to perform." }
-                },
-                "required": ["description", "prompt"],
-                "additionalProperties": false
-            }),
-        },
+        crate::subagents::send_spec(),
         ToolSpec {
             name: "bash".into(),
             description: "Run a shell command with bash in the working directory. Use for builds, tests, git and other CLI tools. Output (stdout+stderr) is truncated to 30000 chars. Prefer the read/glob/grep tools over cat/find/grep. For commands that keep running (dev servers, watchers) set run_in_background: it returns a shell id at once; read the output later with bash_output and stop it with kill_shell.".into(),
@@ -304,7 +294,26 @@ pub fn summarize(name: &str, input: &Value) -> String {
             None => s("pattern"),
         },
         "todo_write" => format!("{} items", input["todos"].as_array().map_or(0, |a| a.len())),
-        AGENT_TOOL => s("description"),
+        AGENT_TOOL => {
+            let mut text = s("description");
+            if let Some(t) = input["subagent_type"].as_str()
+                && !t.is_empty()
+                && t != crate::subagents::GENERAL
+            {
+                text = format!("{text} ({t})");
+            }
+            if input["run_in_background"].as_bool() == Some(true) {
+                text.push_str(" (background)");
+            }
+            text
+        }
+        crate::subagents::SEND_TOOL => {
+            let what = match input["summary"].as_str().filter(|t| !t.trim().is_empty()) {
+                Some(t) => t.to_string(),
+                None => truncate(&s("message"), 120).to_string(),
+            };
+            format!("to {}: {what}", s("to"))
+        }
         _ => truncate(&input.to_string(), 200).to_string(),
     }
 }

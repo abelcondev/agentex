@@ -327,7 +327,7 @@ pub fn model(config: &Config, current: &ProviderConfig, args: &str) -> Reply<Pro
 }
 
 /// The provider and model `arg` names; see [`model`].
-fn resolve(config: &Config, current: &ProviderConfig, arg: &str) -> ProviderConfig {
+pub(crate) fn resolve(config: &Config, current: &ProviderConfig, arg: &str) -> ProviderConfig {
     if let Some(p) = config.providers.get(arg) {
         return p.clone();
     }

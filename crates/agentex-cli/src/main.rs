@@ -138,7 +138,24 @@ async fn main() -> Result<()> {
             None => {
                 print!("\n{CYAN}›{RESET} ");
                 std::io::stdout().flush()?;
-                match stdin.next_line().await? {
+                // A background agent can start a turn while this waits.
+                let line = tokio::select! {
+                    line = stdin.next_line() => line?,
+                    ev = events.recv() => {
+                        let Some(ev) = ev else { break };
+                        println!();
+                        show_events(
+                            Some(ev),
+                            &session,
+                            &mut events,
+                            &mut stdin,
+                            followup_mode.map(|f| (f, cwd.as_path())),
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+                match line {
                     Some(l) if is_command(&l, "/help") => {
                         let text =
                             slash::help(slash::Client::Cli, &l.trim()["/help".len()..], &cwd);
@@ -252,6 +269,10 @@ async fn main() -> Result<()> {
         )
         .await?;
         if one_shot_mode {
+            // Background agents report in turns of their own: wait for them.
+            while session.background_busy() {
+                run_turn(&session, &mut events, &mut stdin, None).await?;
+            }
             break;
         }
     }
@@ -605,6 +626,19 @@ async fn run_turn(
     stdin: &mut Lines<BufReader<Stdin>>,
     followup: Option<(Followup, &std::path::Path)>,
 ) -> Result<()> {
+    show_events(None, session, events, stdin, followup).await
+}
+
+/// [`run_turn`], starting with an event that arrived while the agent was
+/// idle: a background agent that stopped (its turn follows) or asks for a
+/// permission.
+async fn show_events(
+    mut first: Option<AgentEvent>,
+    session: &SessionHandle,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    stdin: &mut Lines<BufReader<Stdin>>,
+    followup: Option<(Followup, &std::path::Path)>,
+) -> Result<()> {
     let mut reading = followup.is_some();
     let mut running = true;
     // Follow-ups typed here and not sent or dropped yet.
@@ -621,7 +655,10 @@ async fn run_turn(
     let mut last_header: Option<String> = None;
     let mut usage = None;
     loop {
-        let ev = tokio::select! {
+        let ev = if let Some(ev) = first.take() {
+            Some(ev)
+        } else {
+            tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 session.cancel();
                 println!("\n{RED}[cancelled]{RESET}");
@@ -642,6 +679,7 @@ async fn run_turn(
                 continue;
             }
             ev = events.recv() => ev,
+            }
         };
         let Some(ev) = ev else { return Ok(()) };
         if thinking && !matches!(ev, AgentEvent::ThinkingDelta(_)) {
