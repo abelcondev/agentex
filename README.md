@@ -79,6 +79,27 @@ other entries are kept), makes it the default and switches the session to it.
 A key typed there goes to the macOS Keychain (service `agentex`, account = the
 provider name), never to the config file.
 
+### Rewind
+
+Like ZCode, every prompt starts a checkpoint: the first time `write` or `edit`
+changes a file during that turn, its previous content is kept (files over
+2 MiB or not UTF-8 are noted but not kept). Rewinding to a prompt goes back to
+just before it, with one of three scopes:
+
+- **both**: truncate the conversation there and restore the files;
+- **conversation**: truncate the conversation, leave the files as they are;
+- **code**: restore the files, keep the conversation. The model is told which
+  files were restored with the next prompt.
+
+Changes made by `bash` or MCP tools are **not** undone; the rewind lists the
+commands it could not undo. Checkpoints are saved with the session. A prompt
+covered by a compaction summary can only have its code restored.
+
+In the app, hover a message of yours and click **Rewind**; after a
+conversation rewind the prompt goes back into the message box. In the CLI,
+`/rewind` lists the checkpoints and asks, or use
+`/rewind ID|latest [both|conversation|code]` directly.
+
 ### Keyboard shortcuts (app)
 
 | Keys | Action |

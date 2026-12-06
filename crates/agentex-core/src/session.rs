@@ -11,6 +11,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::Mode;
+use crate::checkpoint::Checkpoint;
 use crate::message::{Block, Message, Role, Usage};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -30,6 +31,12 @@ pub struct Session {
     pub usage: Usage,
     #[serde(default)]
     pub history: Vec<Message>,
+    /// One per prompt, for rewind.
+    #[serde(default)]
+    pub checkpoints: Vec<Checkpoint>,
+    /// Code-only rewinds the model has not been told about yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rewind_notices: Vec<String>,
 }
 
 /// A session without its history, for listings.
@@ -128,6 +135,14 @@ impl Session {
     }
 }
 
+/// Deletes a saved session; a missing one is not an error.
+pub fn remove(id: &str) -> Result<()> {
+    match std::fs::remove_file(path_for(id)?) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
 /// Saved sessions, most recently updated first; only those for `cwd` if given.
 /// Unreadable files are skipped.
 pub fn list(cwd: Option<&Path>) -> Vec<SessionMeta> {
@@ -209,6 +224,8 @@ mod tests {
                 cache_read_tokens: 0,
             },
             history,
+            checkpoints: vec![Checkpoint::new(1, "fix the bug", 0)],
+            rewind_notices: Vec::new(),
         };
         assert_eq!(s.title, "fix the bug");
         s.save().unwrap();
@@ -220,6 +237,7 @@ mod tests {
         );
         assert_eq!(back.mode, Mode::Plan);
         assert_eq!(back.usage.output_tokens, 7);
+        assert_eq!(back.checkpoints[0].message_index, Some(0));
 
         assert_eq!(list(Some(Path::new("/tmp/proj"))).len(), 1);
         assert!(list(Some(Path::new("/elsewhere"))).is_empty());

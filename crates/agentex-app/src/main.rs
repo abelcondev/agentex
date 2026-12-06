@@ -10,6 +10,7 @@ use std::sync::Arc;
 use agentex_core::{
     Agent, AgentEvent, Command, Config, Decision, Mode, ProviderConfig, Session, SessionHandle,
     ask::{Answers, Question},
+    checkpoint::{self, Scope},
     compact, diff, hooks,
     hooks::Hooks,
     mcp::Mcp,
@@ -103,7 +104,11 @@ fn bind_keys(cx: &mut App) {
 }
 
 enum Item {
-    User(SharedString),
+    User {
+        text: SharedString,
+        /// The checkpoint this prompt started, if it can be rewound to.
+        checkpoint: Option<u32>,
+    },
     Assistant(Entity<TextViewState>),
     Thinking(String),
     Tool {
@@ -250,6 +255,10 @@ struct AgentexApp {
     usage: Usage,
     running: bool,
     pending: Option<PendingPermission>,
+    /// The checkpoint whose rewind choices are showing.
+    rewind_menu: Option<u32>,
+    /// A rewound prompt to put back in the composer at the next render.
+    restore_input: Option<String>,
     questions: Option<PendingQuestions>,
     /// Holds focus while a permission or question card waits, so its keys
     /// answer it.
@@ -320,6 +329,8 @@ impl AgentexApp {
             usage: Usage::default(),
             running: false,
             pending: None,
+            rewind_menu: None,
+            restore_input: None,
             questions: None,
             permission_focus: cx.focus_handle(),
             focus_permission: false,
@@ -380,7 +391,8 @@ impl AgentexApp {
         self.mode = agent.mode;
         self.usage = agent.usage;
         self.todos = agent.todos().to_vec();
-        self.items = items_from_history(&agent.history, cx);
+        self.items = items_from_history(&agent.history, &agent.checkpoint_marks(), cx);
+        self.rewind_menu = None;
         self.items
             .extend(rules_error.into_iter().chain(hooks_error).map(Item::Error));
         let (session, events) = Self::start_session(&self.rt, agent, cx);
@@ -446,7 +458,11 @@ impl AgentexApp {
             cx.notify();
             return;
         }
-        self.items.push(Item::User(text.clone().into()));
+        self.items.push(Item::User {
+            text: text.clone().into(),
+            checkpoint: None,
+        });
+        self.rewind_menu = None;
         self.running = true;
         self.session.send(Command::Prompt(text));
         self.scroll.scroll_to_bottom();
@@ -565,6 +581,29 @@ impl AgentexApp {
                 self.focus_permission = true;
             }
             AgentEvent::Notice(n) => self.items.push(Item::Notice(n)),
+            AgentEvent::Checkpoint { id } => {
+                if let Some(Item::User { checkpoint, .. }) = self
+                    .items
+                    .iter_mut()
+                    .rev()
+                    .find(|i| matches!(i, Item::User { .. }))
+                {
+                    *checkpoint = Some(id);
+                }
+            }
+            AgentEvent::Rewound {
+                report,
+                prompt,
+                history,
+                marks,
+                todos,
+            } => {
+                self.items = items_from_history(&history, &marks, cx);
+                self.items.push(Item::Notice(report));
+                self.todos = todos;
+                self.rewind_menu = None;
+                self.restore_input = prompt;
+            }
             AgentEvent::Question {
                 questions, reply, ..
             } => {
@@ -793,19 +832,45 @@ impl AgentexApp {
     fn render_item(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         match item {
-            Item::User(text) => h_flex()
-                .w_full()
-                .justify_end()
-                .child(
-                    div()
-                        .max_w(relative(0.8))
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .bg(theme.secondary)
-                        .child(text.clone()),
-                )
-                .into_any_element(),
+            Item::User { text, checkpoint } => {
+                let group = SharedString::from(format!("user-{ix}"));
+                let id = checkpoint.filter(|_| !self.running);
+                let menu = id.filter(|id| self.rewind_menu == Some(*id));
+                v_flex()
+                    .w_full()
+                    .items_end()
+                    .gap_1()
+                    .group(group.clone())
+                    .child(
+                        div()
+                            .max_w(relative(0.8))
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(theme.secondary)
+                            .child(text.clone()),
+                    )
+                    .when_some(id.filter(|_| menu.is_none()), |col, id| {
+                        col.child(
+                            div()
+                                .invisible()
+                                .group_hover(group.clone(), |s| s.visible())
+                                .child(
+                                    Button::new(("rewind", ix))
+                                        .ghost()
+                                        .xsmall()
+                                        .label("Rewind")
+                                        .tooltip("Go back to before this message")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.rewind_menu = Some(id);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when_some(menu, |col, id| col.child(self.render_rewind_menu(id, cx)))
+                    .into_any_element()
+            }
             Item::Assistant(state) => TextView::new(state).selectable(true).into_any_element(),
             Item::Thinking(text) => div()
                 .text_sm()
@@ -909,6 +974,48 @@ impl AgentexApp {
                 .child(n.clone())
                 .into_any_element(),
         }
+    }
+
+    /// The rewind choices under a prompt.
+    fn render_rewind_menu(&self, id: u32, cx: &mut Context<Self>) -> impl IntoElement {
+        let choice = |label: &'static str, scope: Scope, primary: bool| {
+            Button::new(label)
+                .when(primary, |b| b.primary())
+                .when(!primary, |b| b.outline())
+                .small()
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.rewind_menu = None;
+                    this.session.send(Command::Rewind { id, scope });
+                    cx.notify();
+                }))
+        };
+        v_flex()
+            .items_end()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(choice("Restore code and conversation", Scope::Both, true))
+                    .child(choice("Conversation only", Scope::Conversation, false))
+                    .child(choice("Code only", Scope::Code, false))
+                    .child(
+                        Button::new("rewind-cancel")
+                            .ghost()
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rewind_menu = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Files changed by shell commands and MCP tools are not restored."),
+            )
     }
 
     fn render_history(&self, past: &[SessionMeta], cx: &mut Context<Self>) -> AnyElement {
@@ -1194,6 +1301,12 @@ impl Render for AgentexApp {
                 })
                 .collect();
         }
+        if let Some(prompt) = self.restore_input.take() {
+            self.input.update(cx, |s, cx| {
+                s.set_value(prompt, window, cx);
+                s.focus(window, cx);
+            });
+        }
         if std::mem::take(&mut self.focus_permission)
             && (self.pending.is_some() || self.questions.is_some())
         {
@@ -1332,16 +1445,26 @@ impl Render for AgentexApp {
 }
 
 /// Rebuilds transcript items from a saved history.
-fn items_from_history(history: &[Message], cx: &mut Context<AgentexApp>) -> Vec<Item> {
+/// The transcript of `history`; `marks` are the `(message index, checkpoint
+/// id)` of the prompts it can be rewound to.
+fn items_from_history(
+    history: &[Message],
+    marks: &[(usize, u32)],
+    cx: &mut Context<AgentexApp>,
+) -> Vec<Item> {
     let mut items = Vec::new();
-    for m in history {
+    for (i, m) in history.iter().enumerate() {
         for b in &m.content {
             match (m.role, b) {
                 (Role::User, Block::Text { text }) if text.starts_with(compact::SUMMARY_MARKER) => {
                     items.push(Item::Notice("Earlier conversation was summarized".into()))
                 }
-                (Role::User, Block::Text { text }) if hooks::is_context(text) => {}
-                (Role::User, Block::Text { text }) => items.push(Item::User(text.clone().into())),
+                (Role::User, Block::Text { text })
+                    if hooks::is_context(text) || checkpoint::is_notice(text) => {}
+                (Role::User, Block::Text { text }) => items.push(Item::User {
+                    text: text.clone().into(),
+                    checkpoint: marks.iter().find(|(m, _)| *m == i).map(|(_, id)| *id),
+                }),
                 (Role::Assistant, Block::Text { text }) => {
                     let state = cx.new(|cx| TextViewState::markdown(text, cx));
                     items.push(Item::Assistant(state));

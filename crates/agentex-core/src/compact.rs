@@ -146,6 +146,9 @@ pub struct Compacted {
     pub usage: Usage,
     /// Messages replaced by the summary.
     pub summarized: usize,
+    /// For each old message index, its index in the new history; `None` if
+    /// it was summarized or left empty.
+    pub new_index: Vec<Option<usize>>,
 }
 
 /// Summarizes everything before the split point. Thinking blocks in the kept
@@ -193,26 +196,27 @@ pub async fn compact(
         text.push_str(&format!("\n\nCurrent todo list:\n{}", todo_list(todos)));
     }
     let mut new = vec![Message::user_text(text)];
-    new.extend(
-        history[cut..]
+    let mut new_index = vec![None; history.len()];
+    for (i, m) in history.iter().enumerate().skip(cut) {
+        let content: Vec<Block> = m
+            .content
             .iter()
-            .map(|m| Message {
+            .filter(|b| !matches!(b, Block::Thinking { .. } | Block::RedactedThinking { .. }))
+            .cloned()
+            .collect();
+        if !content.is_empty() {
+            new_index[i] = Some(new.len());
+            new.push(Message {
                 role: m.role,
-                content: m
-                    .content
-                    .iter()
-                    .filter(|b| {
-                        !matches!(b, Block::Thinking { .. } | Block::RedactedThinking { .. })
-                    })
-                    .cloned()
-                    .collect(),
-            })
-            .filter(|m| !m.content.is_empty()),
-    );
+                content,
+            });
+        }
+    }
     Ok(Some(Compacted {
         history: new,
         usage: out.usage,
         summarized: cut,
+        new_index,
     }))
 }
 

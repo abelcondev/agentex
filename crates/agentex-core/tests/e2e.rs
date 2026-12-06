@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
+use agentex_core::checkpoint::Scope;
 use agentex_core::config::ApiKind;
 use agentex_core::hooks::{Event as HookEvent, Hook, Hooks};
 use agentex_core::mcp::{Mcp, ServerConfig};
@@ -299,6 +300,8 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         AgentEvent::Notice(n) => format!("notice:{n}"),
         AgentEvent::Todos(t) => format!("todos:{}", t.len()),
         AgentEvent::Compacted { .. } => "compacted".into(),
+        AgentEvent::Checkpoint { .. } => return None,
+        AgentEvent::Rewound { report, .. } => format!("rewound:{report}"),
         AgentEvent::Retrying { .. } => "retrying".into(),
         AgentEvent::Usage(_) => return None,
         AgentEvent::Error(e) => format!("failed:{e}"),
@@ -1918,4 +1921,158 @@ async fn project_hooks_run_only_once_trusted() {
     assert!(dir.path().join("ran").exists());
     let hooks = Hooks::load_from(&user, &project, &trust, dir.path()).unwrap();
     assert!(hooks.untrusted().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Rewind
+// ---------------------------------------------------------------------------
+
+/// One tool-call reply with `calls`, then a text reply, per turn.
+fn turn_replies(calls: &[(&str, &str)], text: &str) -> Vec<Reply> {
+    let chunks: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, args))| o_call(i, Some((&format!("c{i}"), name)), args))
+        .collect();
+    vec![
+        Reply::Sse(openai([chunks, o_finish("tool_calls", 10, 10)].concat())),
+        Reply::Sse(openai(
+            [vec![o_text(text)], o_finish("stop", 10, 1)].concat(),
+        )),
+    ]
+}
+
+#[tokio::test]
+async fn rewind_restores_code_and_conversation() {
+    let dir = TempDir::new();
+    let a = dir.path().join("a.txt");
+    let c = dir.path().join("c.txt");
+    std::fs::write(&a, "v0").unwrap();
+    let mut replies = turn_replies(
+        &[
+            ("read", r#"{"path":"a.txt"}"#),
+            ("write", r#"{"path":"a.txt","content":"v1"}"#),
+        ],
+        "one",
+    );
+    replies.extend(turn_replies(
+        &[
+            ("write", r#"{"path":"a.txt","content":"v2"}"#),
+            ("write", r#"{"path":"c.txt","content":"new"}"#),
+            (
+                "edit",
+                r#"{"path":"a.txt","old_string":"nope","new_string":"x"}"#,
+            ),
+            ("bash", r#"{"command":"echo hi > shell.txt"}"#),
+        ],
+        "two",
+    ));
+    replies.push(Reply::Sse(openai(
+        [vec![o_text("three")], o_finish("stop", 10, 1)].concat(),
+    )));
+    let mock = MockProvider::start(replies).await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+
+    let (agent, _) = run_turn(agent, "first prompt", no_permissions).await;
+    let (mut agent, _) = run_turn(agent, "second prompt", no_permissions).await;
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "v2");
+    assert!(c.exists() && dir.path().join("shell.txt").exists());
+
+    let cps = agent.checkpoints();
+    assert_eq!((cps[0].id, cps[0].files, cps[0].untracked), (1, 2, 1));
+    assert_eq!((cps[1].id, cps[1].files, cps[1].untracked), (2, 2, 1));
+    assert_eq!(agent.checkpoint_marks(), vec![(0, 1), (4, 2)]);
+
+    // Code only: files go back to before the second prompt; the shell's
+    // file stays; the conversation is untouched and the model is told.
+    let history_len = agent.history.len();
+    let AgentEvent::Rewound { report, prompt, .. } = agent.rewind(2, Scope::Code).unwrap() else {
+        panic!("expected Rewound")
+    };
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1");
+    assert!(!c.exists());
+    assert!(dir.path().join("shell.txt").exists());
+    assert_eq!(agent.history.len(), history_len);
+    assert_eq!(prompt, None);
+    assert!(report.contains("restored a.txt"), "{report}");
+    assert!(report.contains("deleted c.txt"), "{report}");
+    assert!(report.contains("bash: echo hi > shell.txt"), "{report}");
+
+    // The notice is saved with the session, and reaches the model.
+    let saved = Session::load(&agent.session_id).unwrap();
+    assert_eq!(saved.checkpoints.len(), 2);
+    assert_eq!(saved.rewind_notices.len(), 1);
+    let (mut agent, _) = run_turn(agent, "third prompt", no_permissions).await;
+    let texts = user_texts(&mock, 4);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Workspace rewind applied.") && t.contains("restored a.txt")),
+        "{texts:?}"
+    );
+
+    // Both, to before the first prompt: original file and empty history.
+    let AgentEvent::Rewound {
+        report,
+        prompt,
+        history,
+        marks,
+        ..
+    } = agent.rewind(1, Scope::Both).unwrap()
+    else {
+        panic!("expected Rewound")
+    };
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "v0");
+    assert!(history.is_empty() && marks.is_empty() && agent.history.is_empty());
+    assert_eq!(prompt.as_deref(), Some("first prompt"));
+    assert!(
+        report.starts_with("Rewound the conversation and code"),
+        "{report}"
+    );
+    assert!(agent.checkpoints().is_empty());
+    assert!(agent.rewind(1, Scope::Code).is_err());
+}
+
+#[tokio::test]
+async fn rewind_conversation_only_keeps_files_and_forgets_reads() {
+    let dir = TempDir::new();
+    let a = dir.path().join("a.txt");
+    std::fs::write(&a, "v0").unwrap();
+    let mut replies = turn_replies(&[("read", r#"{"path":"a.txt"}"#)], "one");
+    replies.extend(turn_replies(
+        &[("write", r#"{"path":"a.txt","content":"v1"}"#)],
+        "two",
+    ));
+    // After rewinding to before the read, writing a.txt needs a new read.
+    replies.extend(turn_replies(
+        &[("write", r#"{"path":"a.txt","content":"v2"}"#)],
+        "three",
+    ));
+    let mock = MockProvider::start(replies).await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (agent, _) = run_turn(agent, "read it", no_permissions).await;
+    let (mut agent, _) = run_turn(agent, "write it", no_permissions).await;
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1");
+
+    let AgentEvent::Rewound { prompt, marks, .. } = agent.rewind(1, Scope::Conversation).unwrap()
+    else {
+        panic!("expected Rewound")
+    };
+    assert_eq!(prompt.as_deref(), Some("read it"));
+    assert!(marks.is_empty());
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "v1",
+        "files untouched"
+    );
+    assert!(agent.history.is_empty());
+
+    let (_, events) = run_turn(agent, "write again", no_permissions).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.contains("read it before overwriting")),
+        "{events:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1");
 }

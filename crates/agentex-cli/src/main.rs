@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 
+use agentex_core::checkpoint::Scope;
 use agentex_core::mcp::Mcp;
 use agentex_core::message::{Block, Role};
 use agentex_core::permissions::Permissions;
@@ -158,6 +159,11 @@ async fn main() -> Result<()> {
                         run_turn(&session, &mut events, &mut stdin).await?;
                         continue;
                     }
+                    Some(l) if l.trim() == "/rewind" || l.trim().starts_with("/rewind ") => {
+                        let args = l.trim()["/rewind".len()..].trim().to_string();
+                        rewind(&args, &session, &mut events, &mut stdin).await?;
+                        continue;
+                    }
                     Some(l) if l.trim().is_empty() => continue,
                     Some(l) => l,
                     None => break,
@@ -168,6 +174,116 @@ async fn main() -> Result<()> {
         run_turn(&session, &mut events, &mut stdin).await?;
         if std::env::args().any(|a| a == "-p") {
             break;
+        }
+    }
+    Ok(())
+}
+
+/// `/rewind [ID|latest] [both|conversation|code]`: goes back to before a
+/// prompt. Without arguments, lists the checkpoints and asks.
+async fn rewind(
+    args: &str,
+    session: &SessionHandle,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    stdin: &mut Lines<BufReader<Stdin>>,
+) -> Result<()> {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    session.send(Command::Checkpoints(reply));
+    let checkpoints = rx.await.unwrap_or_default();
+    if checkpoints.is_empty() {
+        println!("{DIM}nothing to rewind yet{RESET}");
+        return Ok(());
+    }
+    let mut words = args.split_whitespace();
+    let target = match words.next() {
+        Some("latest") => checkpoints.last(),
+        Some(id) => match id.parse::<u32>() {
+            Ok(id) => checkpoints.iter().find(|c| c.id == id),
+            Err(_) => {
+                println!("{RED}usage: /rewind [ID|latest] [both|conversation|code]{RESET}");
+                return Ok(());
+            }
+        },
+        None => {
+            for c in &checkpoints {
+                let mut info = vec![session::ago(c.created_at)];
+                if c.files > 0 {
+                    info.push(format!(
+                        "{} file{}",
+                        c.files,
+                        if c.files == 1 { "" } else { "s" }
+                    ));
+                }
+                if c.untracked > 0 {
+                    info.push(format!("{} not undoable", c.untracked));
+                }
+                if !c.conversation {
+                    info.push("summarized: code only".into());
+                }
+                println!(
+                    "{CYAN}{:>3}{RESET}  {}  {DIM}{}{RESET}",
+                    c.id,
+                    agentex_core::checkpoint::short_prompt(&c.prompt),
+                    info.join(" · ")
+                );
+            }
+            print!("rewind to before which prompt? (empty cancels) ");
+            std::io::stdout().flush()?;
+            let answer = stdin.next_line().await?.unwrap_or_default();
+            let Ok(id) = answer.trim().parse::<u32>() else {
+                return Ok(());
+            };
+            checkpoints.iter().find(|c| c.id == id)
+        }
+    };
+    let Some(target) = target else {
+        println!("{RED}no such checkpoint{RESET}");
+        return Ok(());
+    };
+    let scope = match words.next() {
+        Some(w) => match Scope::parse(w) {
+            Some(s) => s,
+            None => {
+                println!("{RED}scope must be both, conversation or code{RESET}");
+                return Ok(());
+            }
+        },
+        None if !target.conversation => Scope::Code,
+        None if !args.is_empty() => Scope::Both,
+        None => {
+            print!(
+                "restore [b]oth conversation and code / [c]onversation only / co[d]e only? [b] "
+            );
+            std::io::stdout().flush()?;
+            match stdin.next_line().await?.unwrap_or_default().trim() {
+                "" | "b" | "both" => Scope::Both,
+                "c" | "conversation" => Scope::Conversation,
+                "d" | "code" => Scope::Code,
+                _ => return Ok(()),
+            }
+        }
+    };
+    session.send(Command::Rewind {
+        id: target.id,
+        scope,
+    });
+    while let Some(ev) = events.recv().await {
+        match ev {
+            AgentEvent::Rewound { report, prompt, .. } => {
+                println!("{DIM}{report}{RESET}");
+                if let Some(p) = prompt {
+                    println!(
+                        "{DIM}the prompt was:{RESET}
+{p}"
+                    );
+                }
+                break;
+            }
+            AgentEvent::Error(e) => {
+                println!("{RED}error: {e}{RESET}");
+                break;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -232,7 +348,10 @@ fn print_recap(s: &Session) {
         .iter()
         .flat_map(|m| m.content.iter().map(move |b| (m.role, b)))
         .filter_map(|(role, b)| match b {
-            Block::Text { text } if !agentex_core::hooks::is_context(text) => {
+            Block::Text { text }
+                if !agentex_core::hooks::is_context(text)
+                    && !agentex_core::checkpoint::is_notice(text) =>
+            {
                 Some((role, text.as_str()))
             }
             _ => None,
@@ -278,7 +397,9 @@ async fn run_turn(
             thinking = false;
         }
         match ev {
-            AgentEvent::TurnStarted => {}
+            AgentEvent::TurnStarted
+            | AgentEvent::Checkpoint { .. }
+            | AgentEvent::Rewound { .. } => {}
             AgentEvent::TextDelta(t) => {
                 streamed = true;
                 print!("{t}");
