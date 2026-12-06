@@ -60,13 +60,36 @@ As in ZCode, `subagent_type` picks the kind of agent:
   effort: low                     # Anthropic only
   tools: Read, Grep, Bash         # default: all; also a YAML list
   disallowedTools: WebFetch
+  color: purple
+  maxTurns: 20
   ---
   You review code changes...
   ```
 
   Tool names match agentex's or ZCode's (`Read` = `read`, `WebFetch` =
-  `web_fetch`); `Bash(git diff:*)` names `bash`. A file that can't be loaded
-  is reported when the session starts.
+  `web_fetch`); `Bash(git diff:*)` names `bash`, `mcp__github__*` the tools
+  of one MCP server and `mcp` all of them. A file that can't be loaded is
+  reported when the session starts; values a field doesn't take are ignored.
+
+  The other fields, as in ZCode:
+
+  - `color`: red, blue, green, yellow, purple, orange, pink or cyan, for the
+    `agent` call in the app and the CLI (general-purpose is blue, Explore
+    cyan).
+  - `permissionMode`: `acceptEdits`, `plan`, or `bypassPermissions`
+    (`dontAsk` is the same). Bypass doesn't apply while you are in Ask mode,
+    and a parent in plan mode keeps its subagents in plan mode. Only your own
+    agents can set it: a project's agent can't give itself permissions.
+  - `maxTurns`: the most model requests a run makes; an agent stopped by it
+    returns what it has, marked as partial.
+  - `skills`: the only skills it may load (the others aren't listed to it).
+  - `mcpServers`: the only MCP servers whose tools it gets; launching it
+    fails while one of them isn't running.
+  - `background: true`: it always runs in the background.
+  - `injectAgentsMd: false`: leave the project's AGENTS.md out of its
+    prompt.
+
+  `memory` is not supported yet.
 
 The `agent` tool's description lists the types with their tools, so the model
 picks one. With `run_in_background: true` the call returns at once with the

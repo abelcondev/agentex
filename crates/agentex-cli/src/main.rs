@@ -30,6 +30,20 @@ const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
 const RESET: &str = "\x1b[0m";
 
+/// The terminal color for an agent type's `color`.
+fn ansi_color(name: &str) -> &'static str {
+    match name {
+        "red" => RED,
+        "green" => GREEN,
+        "yellow" => "\x1b[33m",
+        "blue" => "\x1b[34m",
+        "purple" => "\x1b[35m",
+        "orange" => "\x1b[38;5;208m",
+        "pink" => "\x1b[38;5;213m",
+        _ => CYAN,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut provider = None;
@@ -722,10 +736,12 @@ async fn show_events(
                 name,
                 summary,
                 diff,
+                color,
                 ..
             } => {
                 streamed = false;
-                let header = format!("{CYAN}● {name}{RESET} {summary}");
+                let ansi = color.as_deref().map_or(CYAN, ansi_color);
+                let header = format!("{ansi}● {name}{RESET} {summary}");
                 println!("\n{header}");
                 open_calls.insert(id.clone(), header);
                 last_header = Some(id);

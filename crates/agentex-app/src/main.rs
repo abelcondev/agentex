@@ -127,6 +127,8 @@ enum Item {
         summary: String,
         /// For write/edit: what the call changes.
         diff: Option<DiffView>,
+        /// For an agent call: its agent type's color.
+        color: Option<String>,
         output: Option<(String, bool)>,
         /// Output streamed while the call runs; cleared when it ends.
         live: String,
@@ -451,7 +453,7 @@ impl AgentexApp {
         self.mode = agent.mode;
         self.usage = agent.usage;
         self.todos = agent.todos().to_vec();
-        self.items = items_from_history(&agent.history, &agent.checkpoint_marks(), cx);
+        self.items = items_from_history(&agent.history, &agent.checkpoint_marks(), &agent.cwd, cx);
         self.rewind_menu = None;
         self.items
             .extend(rules_error.into_iter().chain(hooks_error).map(Item::Error));
@@ -824,6 +826,7 @@ impl AgentexApp {
                 name,
                 summary,
                 diff,
+                color,
                 ..
             } => {
                 let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
@@ -832,6 +835,7 @@ impl AgentexApp {
                     name,
                     summary,
                     diff,
+                    color,
                     output: None,
                     live: String::new(),
                     expanded: false,
@@ -928,7 +932,7 @@ impl AgentexApp {
                 marks,
                 todos,
             } => {
-                self.items = items_from_history(&history, &marks, cx);
+                self.items = items_from_history(&history, &marks, &self.cwd, cx);
                 self.items.push(Item::Notice(report));
                 self.todos = todos;
                 self.rewind_menu = None;
@@ -944,7 +948,7 @@ impl AgentexApp {
                 ..
             } => {
                 self.session_id = session_id;
-                self.items = items_from_history(&history, &marks, cx);
+                self.items = items_from_history(&history, &marks, &self.cwd, cx);
                 self.items.push(Item::Notice(report));
                 self.todos = todos;
                 self.rewind_menu = None;
@@ -1359,6 +1363,7 @@ impl AgentexApp {
                 name,
                 summary,
                 diff,
+                color: agent_color,
                 output,
                 live,
                 expanded,
@@ -1376,7 +1381,14 @@ impl AgentexApp {
                         .cursor_pointer()
                         .text_sm()
                         .child(div().text_color(color).child(dot))
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone()))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when_some(agent_color.as_deref().and_then(type_color), |d, c| {
+                                    d.text_color(c)
+                                })
+                                .child(name.clone()),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -2038,12 +2050,29 @@ impl Render for AgentexApp {
     }
 }
 
+/// The color of an agent type's `color` name.
+fn type_color(name: &str) -> Option<gpui::Hsla> {
+    let hex = match name {
+        "red" => 0xef4444,
+        "blue" => 0x3b82f6,
+        "green" => 0x22c55e,
+        "yellow" => 0xeab308,
+        "purple" => 0xa855f7,
+        "orange" => 0xf97316,
+        "pink" => 0xec4899,
+        "cyan" => 0x06b6d4,
+        _ => return None,
+    };
+    Some(gpui::rgb(hex).into())
+}
+
 /// Rebuilds transcript items from a saved history.
 /// The transcript of `history`; `marks` are the `(message index, checkpoint
 /// id)` of the prompts it can be rewound to.
 fn items_from_history(
     history: &[Message],
     marks: &[(usize, u32)],
+    cwd: &std::path::Path,
     cx: &mut Context<AgentexApp>,
 ) -> Vec<Item> {
     let mut items = Vec::new();
@@ -2094,6 +2123,9 @@ fn items_from_history(
                     id: id.clone(),
                     name: name.clone(),
                     summary: tools::summarize(name, input),
+                    color: (name == tools::AGENT_TOOL)
+                        .then(|| agentex_core::subagents::color(cwd, input))
+                        .flatten(),
                     // The file has changed since; rebuild from the call's arguments.
                     diff: diff::from_input(name, input).and_then(|d| DiffView::new(&d, false, cx)),
                     output: None,

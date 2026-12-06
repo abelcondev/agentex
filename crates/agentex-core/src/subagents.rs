@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::Command;
+use crate::agent::{Command, Mode};
 use crate::checkpoint::FileSnapshot;
 use crate::followup::{Followup, Inbox, Pending};
 use crate::message::Usage;
@@ -75,8 +75,21 @@ pub struct Profile {
     /// `provider/model` or a model of the current provider; `None` inherits.
     pub model: Option<String>,
     pub effort: Option<String>,
-    /// Whether the project's AGENTS.md goes into its system prompt.
+    /// Whether the project's AGENTS.md goes into its system prompt
+    /// (`injectAgentsMd`).
     pub project_instructions: bool,
+    /// For the UI: red, blue, green, yellow, purple, orange, pink or cyan.
+    pub color: Option<String>,
+    /// The mode it runs in (see [`child_mode`]); only a user agent may set it.
+    pub permission_mode: Option<Mode>,
+    /// The most model requests a run makes before it stops.
+    pub max_turns: Option<usize>,
+    /// The only skills it may load; `None` for all.
+    pub skills: Option<Vec<String>>,
+    /// The only MCP servers whose tools it gets; `None` for all.
+    pub mcp_servers: Option<Vec<String>>,
+    /// It always runs in the background.
+    pub background: bool,
     pub source: Source,
     pub path: Option<PathBuf>,
 }
@@ -86,12 +99,28 @@ impl Profile {
         Self {
             name: GENERAL.into(),
             description: "General-purpose agent for researching complex questions, searching for code, and executing multi-step tasks. When you are searching for a keyword or file and are not confident that you will find the right match in the first few tries use this agent to perform the search for you.".into(),
+            color: Some("blue".into()),
+            ..Self::base()
+        }
+    }
+
+    /// The fields a built-in leaves at their defaults.
+    fn base() -> Self {
+        Self {
+            name: String::new(),
+            description: String::new(),
             prompt: None,
             tools: None,
             disallowed: Vec::new(),
             model: None,
             effort: None,
             project_instructions: true,
+            color: None,
+            permission_mode: None,
+            max_turns: None,
+            skills: None,
+            mcp_servers: None,
+            background: false,
             source: Source::BuiltIn,
             path: None,
         }
@@ -103,12 +132,9 @@ impl Profile {
             description: "Read-only search agent for broad fan-out searches: when answering means sweeping many files, directories, or naming conventions and you only need the conclusion, not the file dumps. It reads excerpts rather than whole files, so it locates code; it doesn't review or audit it. Specify search breadth: \"medium\" for moderate exploration, \"very thorough\" for multiple locations and naming conventions.".into(),
             prompt: Some(EXPLORE_PROMPT.into()),
             tools: Some(EXPLORE_TOOLS.iter().map(|t| t.to_string()).collect()),
-            disallowed: Vec::new(),
-            model: None,
-            effort: None,
             project_instructions: false,
-            source: Source::BuiltIn,
-            path: None,
+            color: Some("cyan".into()),
+            ..Self::base()
         }
     }
 
@@ -118,7 +144,22 @@ impl Profile {
             return false;
         }
         let key = tool_key(name);
-        let listed = |list: &[String]| list.iter().any(|t| t == "*" || tool_key(t) == key);
+        let lower = name.to_ascii_lowercase();
+        let listed = |list: &[String]| {
+            list.iter().any(|t| {
+                let t = t.trim();
+                match t {
+                    "*" => true,
+                    // Every MCP tool.
+                    "mcp" => lower.starts_with("mcp__"),
+                    // `mcp__github__*`: the tools of a server.
+                    _ if t.len() > 1 && t.ends_with('*') => {
+                        lower.starts_with(&t[..t.len() - 1].to_ascii_lowercase())
+                    }
+                    _ => tool_key(t) == key,
+                }
+            })
+        };
         if listed(&self.disallowed) {
             return false;
         }
@@ -140,11 +181,26 @@ impl Profile {
                 {
                     s.push_str(&text);
                 }
+                if self.allows(crate::skills::TOOL) {
+                    let mut catalog = crate::skills::discover(cwd);
+                    catalog.skills.retain(|k| self.may_load(&k.name));
+                    if let Some(list) = crate::skills::listing(&catalog) {
+                        s.push_str("\n\n");
+                        s.push_str(&list);
+                    }
+                }
                 s
             }
         };
         s.push_str(crate::prompt::SUBAGENT);
         s
+    }
+
+    /// Whether it may load skill `name`.
+    pub fn may_load(&self, name: &str) -> bool {
+        self.skills
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|s| s == name))
     }
 
     fn line(&self, specs: &[ToolSpec]) -> String {
@@ -157,7 +213,28 @@ impl Profile {
                 .collect::<Vec<_>>()
                 .join(", "),
         };
-        format!("- {}: {} (Tools: {tools})", self.name, self.description)
+        let background = if self.background {
+            " (always runs in the background)"
+        } else {
+            ""
+        };
+        format!(
+            "- {}: {} (Tools: {tools}){background}",
+            self.name, self.description
+        )
+    }
+}
+
+/// The mode a subagent runs in, given its parent's and the one its profile
+/// declares, as ZCode combines them: acceptEdits and plan apply as
+/// declared, and bypassPermissions (or dontAsk) applies unless the parent
+/// asks before edits. Unlike ZCode, a parent in plan mode keeps its
+/// subagents in plan mode: plan mode means nothing changes.
+pub fn child_mode(parent: Mode, declared: Option<Mode>) -> Mode {
+    match (parent, declared) {
+        (Mode::Plan, _) | (_, None) => parent,
+        (Mode::Default, Some(Mode::Bypass)) => Mode::Default,
+        (_, Some(m)) => m,
     }
 }
 
@@ -331,6 +408,24 @@ fn parse(file: &Path, source: Source) -> Result<Profile> {
         Some(list_value(&front, key))
     };
     let model = get("model").filter(|m| m != "inherit");
+    let flag = |key: &str| match get(key)?.to_ascii_lowercase().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    };
+    // As in ZCode, values it doesn't know are ignored, and a project's agent
+    // can't set its own permission mode.
+    let permission_mode = match get("permissionMode").as_deref() {
+        _ if source == Source::Project => None,
+        Some("acceptEdits") => Some(Mode::AcceptEdits),
+        Some("plan") => Some(Mode::Plan),
+        Some("bypassPermissions" | "dontAsk") => Some(Mode::Bypass),
+        _ => None,
+    };
+    let color = get("color").filter(|c| COLORS.contains(&c.as_str()));
+    let max_turns = get("maxTurns")
+        .and_then(|n| n.parse::<usize>().ok())
+        .filter(|n| *n > 0);
     Ok(Profile {
         name,
         description,
@@ -339,10 +434,29 @@ fn parse(file: &Path, source: Source) -> Result<Profile> {
         disallowed: list("disallowedTools").unwrap_or_default(),
         model,
         effort: get("effort").or_else(|| get("thoughtLevel")),
-        project_instructions: true,
+        project_instructions: flag("injectAgentsMd").unwrap_or(true),
+        color,
+        permission_mode,
+        max_turns,
+        skills: list("skills").filter(|l| !l.is_empty()),
+        mcp_servers: list("mcpServers").filter(|l| !l.is_empty()),
+        background: flag("background").unwrap_or(false),
         source,
         path: Some(file.to_path_buf()),
     })
+}
+
+pub const COLORS: &[&str] = &[
+    "red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan",
+];
+
+/// The color of the agent type an `agent` call launches, if it has one.
+pub fn color(cwd: &Path, input: &Value) -> Option<String> {
+    let kind = input["subagent_type"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(GENERAL);
+    discover(cwd).find(kind.trim())?.color.clone()
 }
 
 /// A list field: `a, b`, `[a, b]` or a block of `- a` lines.
@@ -596,6 +710,13 @@ pub(crate) fn parse_send(input: &Value) -> Result<(String, String)> {
     Ok((to.to_string(), message.to_string()))
 }
 
+/// Heads the report of an agent that hit its `maxTurns` (ZCode's wording).
+pub(crate) fn partial(max_turns: usize) -> String {
+    format!(
+        "Everything below is PARTIAL output recovered from the agent before it was cut off at its limit of {max_turns} model requests (maxTurns). The agent did NOT finish its task \u{2014} treat these results as incomplete."
+    )
+}
+
 /// The line after a finished agent's report.
 pub(crate) fn continuation(id: &str) -> String {
     format!("agentId: {id} (use send_message with to: '{id}' to continue this agent)")
@@ -785,6 +906,81 @@ mod tests {
         assert!(c.find(GENERAL).unwrap().allows("write"));
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn secondary_fields() {
+        let root = temp();
+        let cwd = root.join("proj");
+        let user = root.join("config");
+        std::fs::create_dir_all(cwd.join(".agentex/agents")).unwrap();
+        std::fs::create_dir_all(user.join("agents")).unwrap();
+        let full = "---\nname: NAME\ndescription: d\ncolor: purple\npermissionMode: acceptEdits\nmaxTurns: 5\nskills: alpha, beta\nmcpServers:\n  - github\nbackground: true\ninjectAgentsMd: false\n---\nPrompt.\n";
+        std::fs::write(user.join("agents/mine.md"), full.replace("NAME", "mine")).unwrap();
+        std::fs::write(
+            cwd.join(".agentex/agents/theirs.md"),
+            full.replace("NAME", "theirs")
+                .replace("purple", "beige")
+                .replace("maxTurns: 5", "maxTurns: 0"),
+        )
+        .unwrap();
+        let c = discover_in(&cwd, &user);
+
+        let mine = c.find("mine").unwrap();
+        assert_eq!(mine.color.as_deref(), Some("purple"));
+        assert_eq!(mine.permission_mode, Some(Mode::AcceptEdits));
+        assert_eq!(mine.max_turns, Some(5));
+        assert_eq!(
+            mine.skills.as_deref(),
+            Some(&["alpha".to_string(), "beta".to_string()][..])
+        );
+        assert_eq!(
+            mine.mcp_servers.as_deref(),
+            Some(&["github".to_string()][..])
+        );
+        assert!(mine.background && !mine.project_instructions);
+        assert!(mine.may_load("alpha") && !mine.may_load("gamma"));
+
+        // A project's agent can't set its permission mode; unknown values
+        // are ignored.
+        let theirs = c.find("theirs").unwrap();
+        assert_eq!(theirs.permission_mode, None);
+        assert_eq!(theirs.color, None);
+        assert_eq!(theirs.max_turns, None);
+
+        assert_eq!(c.find(GENERAL).unwrap().color.as_deref(), Some("blue"));
+        assert_eq!(
+            color(&cwd, &json!({ "subagent_type": "Explore" })).as_deref(),
+            Some("cyan")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn modes_combine_like_zcode() {
+        use Mode::*;
+        assert_eq!(child_mode(Default, None), Default);
+        assert_eq!(child_mode(Default, Some(AcceptEdits)), AcceptEdits);
+        assert_eq!(child_mode(Default, Some(Bypass)), Default);
+        assert_eq!(child_mode(AcceptEdits, Some(Bypass)), Bypass);
+        assert_eq!(child_mode(Bypass, Some(AcceptEdits)), AcceptEdits);
+        assert_eq!(child_mode(Bypass, Some(Plan)), Plan);
+        assert_eq!(child_mode(Plan, Some(Bypass)), Plan);
+    }
+
+    #[test]
+    fn mcp_tool_patterns() {
+        let p = Profile {
+            tools: Some(vec!["read".into(), "mcp__github__*".into()]),
+            ..Profile::base()
+        };
+        assert!(p.allows("read") && p.allows("mcp__github__search"));
+        assert!(!p.allows("mcp__gitlab__search") && !p.allows("bash"));
+        let all = Profile {
+            tools: Some(vec!["mcp".into()]),
+            ..Profile::base()
+        };
+        assert!(all.allows("mcp__x__y") && !all.allows("read"));
     }
 
     #[test]
