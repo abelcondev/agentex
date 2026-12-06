@@ -95,6 +95,9 @@ pub async fn run(
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
     let mut chunk = [0u8; 8192];
+    // Once the output closes, the process may still run (`exec >/dev/null`):
+    // keep waiting for it, still under the timeout.
+    let mut open = true;
     let ending = loop {
         tokio::select! {
             _ = cancel.cancelled() => {
@@ -105,21 +108,18 @@ pub async fn run(
                 kill(&mut child).await;
                 break format!("[timed out after {}s]", timeout.as_secs());
             }
-            n = stdout.read(&mut chunk) => {
+            n = stdout.read(&mut chunk), if open => {
                 let n = n?;
                 if n == 0 {
-                    // Output closed; the process is exiting (or detached it).
-                    let status = tokio::select! {
-                        _ = cancel.cancelled() => {
-                            kill(&mut child).await;
-                            bail!("cancelled by user");
-                        }
-                        s = child.wait() => s?,
-                    };
-                    break if status.success() { String::new() } else { format!("[{}]", describe_exit(status)) };
+                    open = false;
+                    continue;
                 }
                 buf.extend_from_slice(&chunk[..n]);
                 lines.push(&chunk[..n], on_output);
+            }
+            status = child.wait(), if !open => {
+                let status = status?;
+                break if status.success() { String::new() } else { format!("[{}]", describe_exit(status)) };
             }
         }
     };
@@ -348,6 +348,36 @@ mod tests {
         assert_eq!(out, "one\ntwo\n");
         assert_eq!(chunks, ["one\n", "two\n"]);
         assert!(first_at.unwrap() < Duration::from_millis(800));
+    }
+
+    #[tokio::test]
+    async fn timeout_fires_after_the_output_closes() {
+        let t = std::time::Instant::now();
+        let out = run(
+            "echo hi; exec >/dev/null 2>&1; sleep 30",
+            &std::env::temp_dir(),
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.contains("hi") && out.contains("timed out after 1s"),
+            "{out}"
+        );
+        assert!(t.elapsed() < Duration::from_secs(5));
+        // And a normal exit after closing the output still reports its status.
+        let out = run(
+            "exec >/dev/null 2>&1; exit 3",
+            &std::env::temp_dir(),
+            Duration::from_secs(5),
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("exit") && out.contains('3'), "{out}");
     }
 
     #[tokio::test]
