@@ -13,6 +13,7 @@ use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
 const DIM: &str = "\x1b[2m";
 const CYAN: &str = "\x1b[36m";
 const RED: &str = "\x1b[31m";
+const GREEN: &str = "\x1b[32m";
 const RESET: &str = "\x1b[0m";
 
 #[tokio::main]
@@ -233,9 +234,12 @@ async fn run_turn(
                 }
                 print!("{t}");
             }
-            AgentEvent::ToolCall { name, summary, .. } => {
+            AgentEvent::ToolCall { name, summary, diff, .. } => {
                 streamed = false;
                 println!("\n{CYAN}● {name}{RESET} {summary}");
+                if let Some(d) = diff {
+                    print_diff(&d);
+                }
             }
             AgentEvent::ToolResult { content, is_error, .. } => {
                 let color = if is_error { RED } else { DIM };
@@ -247,7 +251,7 @@ async fn run_turn(
                     println!("{DIM}  │ … {} more lines{RESET}", lines.len() - 6);
                 }
             }
-            AgentEvent::PermissionRequest { tool, summary, reply } => {
+            AgentEvent::PermissionRequest { tool, summary, reply, .. } => {
                 print!("{CYAN}? allow {tool}: {summary}{RESET}  [y]es / [a]lways / [n]o: ");
                 std::io::stdout().flush()?;
                 let answer = stdin.next_line().await?.unwrap_or_default();
@@ -293,5 +297,31 @@ async fn run_turn(
             }
         }
         std::io::stdout().flush()?;
+    }
+}
+
+const MAX_DIFF_LINES: usize = 80;
+
+/// Prints a unified diff with +/- lines colored, skipping the file headers.
+fn print_diff(diff: &str) {
+    let lines: Vec<&str> = diff
+        .lines()
+        .filter(|l| !l.starts_with("--- ") && !l.starts_with("+++ "))
+        .collect();
+    if lines.is_empty() {
+        println!("{DIM}  │ (no changes){RESET}");
+        return;
+    }
+    for l in lines.iter().take(MAX_DIFF_LINES) {
+        let color = match l.as_bytes().first() {
+            Some(b'+') => GREEN,
+            Some(b'-') => RED,
+            Some(b'@') => CYAN,
+            _ => DIM,
+        };
+        println!("{color}  │ {l}{RESET}");
+    }
+    if lines.len() > MAX_DIFF_LINES {
+        println!("{DIM}  │ … {} more lines{RESET}", lines.len() - MAX_DIFF_LINES);
     }
 }

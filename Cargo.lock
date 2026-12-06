@@ -223,6 +223,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "similar",
  "tokio",
  "tokio-util",
  "toml 0.8.23",

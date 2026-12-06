@@ -63,6 +63,8 @@ pub enum AgentEvent {
         name: String,
         summary: String,
         input: Value,
+        /// For write/edit: the unified diff the call would apply.
+        diff: Option<String>,
     },
     ToolResult {
         id: String,
@@ -72,6 +74,8 @@ pub enum AgentEvent {
     PermissionRequest {
         tool: String,
         summary: String,
+        /// For write/edit: the unified diff the call would apply.
+        diff: Option<String>,
         reply: oneshot::Sender<Decision>,
     },
     Todos(Vec<Todo>),
@@ -260,17 +264,20 @@ impl Agent {
             let mut results = Vec::with_capacity(calls.len());
             for (id, name, input) in calls {
                 let summary = tools::summarize(&name, &input);
+                // Computed before the call runs, so it shows what is about to change.
+                let diff = crate::diff::for_call(&name, &input, &self.cwd);
                 let _ = tx.send(AgentEvent::ToolCall {
                     id: id.clone(),
                     name: name.clone(),
                     summary: summary.clone(),
                     input: input.clone(),
+                    diff: diff.clone(),
                 });
                 let (content, is_error) = if cancel.is_cancelled() {
                     ("Cancelled by user.".to_string(), true)
                 } else if truncated {
                     ("Not run: the response was cut off by max_tokens. Retry with a smaller call.".into(), true)
-                } else if let Some(reason) = self.check_permission(&name, &summary, tx, cancel).await {
+                } else if let Some(reason) = self.check_permission(&name, &summary, diff, tx, cancel).await {
                     (reason, true)
                 } else {
                     let o = tools::execute(&name, &input, &self.cwd, &mut self.state, cancel).await;
@@ -329,6 +336,7 @@ impl Agent {
         &mut self,
         name: &str,
         summary: &str,
+        diff: Option<String>,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Option<String> {
@@ -348,6 +356,7 @@ impl Agent {
         let _ = tx.send(AgentEvent::PermissionRequest {
             tool: name.into(),
             summary: summary.into(),
+            diff,
             reply,
         });
         let decision = tokio::select! {

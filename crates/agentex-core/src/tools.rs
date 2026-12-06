@@ -184,7 +184,7 @@ fn str_arg<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
         .ok_or_else(|| anyhow!("missing or invalid string argument '{key}'"))
 }
 
-fn resolve(cwd: &Path, p: &str) -> PathBuf {
+pub(crate) fn resolve(cwd: &Path, p: &str) -> PathBuf {
     let path = Path::new(p);
     if path.is_absolute() {
         path.to_path_buf()
