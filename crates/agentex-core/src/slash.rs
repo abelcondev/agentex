@@ -1,6 +1,6 @@
 //! Slash commands shared by the CLI and the app: `/help` (ZCode's
-//! `formatSlashCommandHelp`), `/model` and `/mode` (`handleModelCommand` /
-//! `handleModeCommand`) and what `/resume` picks: the text to show, and what
+//! `formatSlashCommandHelp`), `/model`, `/effort` and `/mode`
+//! (`handleModelCommand` / `handleEffortCommand` / `handleModeCommand`) and what `/resume` picks: the text to show, and what
 //! to switch to.
 
 use std::path::Path;
@@ -125,6 +125,18 @@ pub const COMMANDS: &[Entry] = &[
             "Without arguments (or list), shows the current model and the configured providers.",
             "A provider takes its configured model; provider/model another model; a bare model id keeps the provider.",
             "The switch is also saved as the default for new sessions.",
+        ],
+        only: None,
+    },
+    Entry {
+        name: "effort",
+        aliases: &["variant"],
+        usage: EFFORT_USAGE,
+        summary: "Show or switch the current session reasoning effort.",
+        details: &[
+            "Without arguments (or list), shows the current and selectable efforts.",
+            "Use a listed level to switch the session's reasoning effort; it is also saved for the provider.",
+            "Anthropic takes low, medium, high, xhigh and max; OpenAI-compatible APIs none, minimal, low, medium, high and xhigh.",
         ],
         only: None,
     },
@@ -270,6 +282,7 @@ impl<T> Reply<T> {
 
 pub const MODE_USAGE: &str = "/mode [ask|edits|plan|bypass]";
 pub const MODEL_USAGE: &str = "/model [list|provider|provider/model|model]";
+pub const EFFORT_USAGE: &str = "/effort [list|<level>]";
 
 /// `/mode [MODE]`: without arguments shows the current mode; with one,
 /// switches to it. ZCode's names (build, guarded, edit, yolo) work too.
@@ -324,6 +337,58 @@ pub fn model(config: &Config, current: &ProviderConfig, args: &str) -> Reply<Pro
         text,
         switch: Some(next),
     }
+}
+
+/// `/effort [list|LEVEL]` (alias `/variant`): without arguments (or
+/// `list`) shows the current effort and the ones the provider's API takes;
+/// with a level, switches to it. Like ZCode's `setThoughtLevel`, the
+/// switch also becomes the provider's effort for new sessions.
+pub fn effort(current: &ProviderConfig, args: &str) -> Reply<ProviderConfig> {
+    let levels = current.efforts();
+    let arg = args.trim();
+    if arg.is_empty() || arg.eq_ignore_ascii_case("list") {
+        return Reply::show(effort_list(current.effort.as_deref(), levels));
+    }
+    let Some(level) = levels.iter().find(|l| l.eq_ignore_ascii_case(arg)) else {
+        return Reply::show(format!(
+            "Unable to switch reasoning effort: Unsupported reasoning effort: {arg}. Available efforts: {}.",
+            levels.join(", ")
+        ));
+    };
+    let next = ProviderConfig {
+        effort: Some(level.to_string()),
+        ..current.clone()
+    };
+    let mut text = format!("Reasoning effort switched to {level}.");
+    if let Err(e) = Config::save_effort(&next.name, next.effort.as_deref()) {
+        text.push_str(&format!(
+            "\nWarning: the effort is active, but could not be saved for new sessions: {e:#}"
+        ));
+    }
+    Reply {
+        text,
+        switch: Some(next),
+    }
+}
+
+fn effort_list(current: Option<&str>, levels: &[&str]) -> String {
+    let mut lines = vec![
+        format!(
+            "Current reasoning effort: {}.",
+            current.unwrap_or("not selected")
+        ),
+        "Available reasoning efforts:".into(),
+    ];
+    lines.extend(levels.iter().map(|l| {
+        let mark = if Some(*l) == current {
+            " (current)"
+        } else {
+            ""
+        };
+        format!("- {l}{mark}")
+    }));
+    lines.push("Use /effort <level>, /variant <level>, or /effort list.".into());
+    lines.join("\n")
 }
 
 /// The provider and model `arg` names; see [`model`].
@@ -478,6 +543,40 @@ mod tests {
                 .starts_with("No other saved")
         );
         assert!(resume("resume", "latest", &dir, "a").is_err());
+    }
+
+    #[test]
+    fn effort_lists_levels_per_api_and_rejects_unknown_ones() {
+        let c = config();
+        let mut cur = c.providers["deepseek"].clone();
+        cur.effort = Some("high".into());
+        for args in ["", " list ", "LIST"] {
+            let r = effort(&cur, args);
+            assert!(r.switch.is_none());
+            assert!(r.text.starts_with("Current reasoning effort: high.\nAvailable reasoning efforts:\n- none\n- minimal"), "{}", r.text);
+            assert!(r.text.contains("- high (current)\n- xhigh\n"));
+        }
+        cur.effort = None;
+        assert!(
+            effort(&cur, "")
+                .text
+                .starts_with("Current reasoning effort: not selected.")
+        );
+        let bad = effort(&cur, "max");
+        assert!(bad.switch.is_none());
+        assert!(
+            bad.text
+                .ends_with("Available efforts: none, minimal, low, medium, high, xhigh."),
+            "{}",
+            bad.text
+        );
+        cur.api = ApiKind::Anthropic;
+        assert!(
+            effort(&cur, "")
+                .text
+                .contains("- low\n- medium\n- high\n- xhigh\n- max\n")
+        );
+        assert!(effort(&cur, "minimal").switch.is_none());
     }
 
     #[test]

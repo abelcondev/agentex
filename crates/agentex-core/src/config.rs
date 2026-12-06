@@ -48,7 +48,10 @@ pub struct ProviderConfig {
     /// Anthropic only: send `thinking: {type: "adaptive", display: "summarized"}`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub thinking: bool,
-    /// Anthropic only: `output_config.effort` (low | medium | high | xhigh | max).
+    /// Reasoning effort: `output_config.effort` on the Anthropic API (low |
+    /// medium | high | xhigh | max), `reasoning_effort` on OpenAI-compatible
+    /// ones (none | minimal | low | medium | high | xhigh). Unset, none is
+    /// sent and the model uses its default. `/effort` switches it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// Anthropic only: top-level automatic prompt caching.
@@ -165,6 +168,15 @@ impl ProviderConfig {
 
 impl ProviderConfig {
     /// Whether web_search uses the provider's own search: `web_search` when
+    /// The reasoning efforts this provider's API takes, lowest first, as
+    /// `/effort` lists them.
+    pub fn efforts(&self) -> &'static [&'static str] {
+        match self.api {
+            ApiKind::Anthropic => &["low", "medium", "high", "xhigh", "max"],
+            ApiKind::Openai => &["none", "minimal", "low", "medium", "high", "xhigh"],
+        }
+    }
+
     /// set, else yes for the Anthropic API itself (compatible endpoints of
     /// other vendors don't run Anthropic's server tools).
     pub fn native_web_search(&self) -> bool {
@@ -362,6 +374,18 @@ impl Config {
     /// The rest of the file, comments included, is kept.
     pub fn save_provider(p: &ProviderConfig, make_default: bool) -> Result<()> {
         save_provider_to(&config_path(), p, make_default)
+    }
+
+    /// Saves `effort` as provider `name`'s reasoning effort, keeping its
+    /// configured model and everything else of the entry.
+    pub fn save_effort(name: &str, effort: Option<&str>) -> Result<()> {
+        let mut p = Config::load()?
+            .providers
+            .get(name)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown provider '{name}'"))?;
+        p.effort = effort.map(str::to_string);
+        save_provider_to(&config_path(), &p, false)
     }
 
     /// Makes `p` (with its model) the default for new sessions: writes

@@ -105,6 +105,9 @@ fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
     if !tools.is_empty() {
         body["tools"] = json!(tools);
     }
+    if let Some(effort) = &cfg.effort {
+        body["reasoning_effort"] = json!(effort);
+    }
     body
 }
 
@@ -236,4 +239,23 @@ pub async fn complete(
         out.stop_reason = StopReason::ToolUse;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ApiKind;
+
+    #[test]
+    fn reasoning_effort_is_sent_only_when_set() {
+        let mut cfg = ProviderConfig::new("p", ApiKind::Openai, "http://h", "m");
+        let req = Request {
+            system: "s",
+            messages: &[],
+            tools: &[],
+        };
+        assert!(build_body(&cfg, &req).get("reasoning_effort").is_none());
+        cfg.effort = Some("minimal".into());
+        assert_eq!(build_body(&cfg, &req)["reasoning_effort"], "minimal");
+    }
 }

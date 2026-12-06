@@ -57,7 +57,7 @@ As in ZCode, `subagent_type` picks the kind of agent:
   name: reviewer
   description: Reviews a diff for bugs. Use after making changes.
   model: deepseek/deepseek-chat   # or a model of the current provider; default: inherit
-  effort: low                     # Anthropic only
+  effort: low                     # reasoning effort, see /effort
   tools: Read, Grep, Bash         # default: all; also a YAML list
   disallowedTools: WebFetch
   color: purple
@@ -178,10 +178,10 @@ other entries are kept), makes it the default and switches the session to it.
 A key typed there goes to the macOS Keychain (service `agentex`, account = the
 provider name), never to the config file.
 
-### /model and /mode
+### /model, /effort and /mode
 
-Like ZCode, both the CLI and the app switch model and permission mode
-mid-session:
+Like ZCode, both the CLI and the app switch model, reasoning effort and
+permission mode mid-session:
 
 - `/model` (or `/model list`) shows the current model and every configured
   provider with its model, marking those with no API key.
@@ -189,6 +189,11 @@ mid-session:
   `/model PROVIDER/MODEL` to that provider with another model, and a bare
   `/model MODEL` keeps the provider. The choice is also saved as the default
   for new sessions (`default`, and the provider's `model` when it changed).
+- `/effort` (alias `/variant`, or `/effort list`) shows the current reasoning
+  effort and the levels the provider's API takes: `low|medium|high|xhigh|max`
+  on Anthropic (`output_config.effort`), `none|minimal|low|medium|high|xhigh`
+  on OpenAI-compatible APIs (`reasoning_effort`). `/effort LEVEL` switches it
+  and saves it as the provider's `effort` for new sessions.
 - `/mode` shows the mode; `/mode ask|edits|plan|bypass` switches it.
   ZCode's names work too: `build` and `guarded` are ask, `edit` is edits,
   `yolo` is bypass (`--mode` takes the same names).
@@ -335,8 +340,11 @@ when `keychain = true`, then the output of `api_key_cmd`.
 `images = false` marks a model without vision, `images = true` one with it
 (see [Images](#images)).
 
+`effort` sets the reasoning effort on both APIs (see `/effort`); unset, none
+is sent.
+
 Fields that only apply to the native Anthropic API: `thinking` (adaptive,
-summarized), `effort`, `prompt_cache`, `eager_tools`, `fallbacks`. The
+summarized), `prompt_cache`, `eager_tools`, `fallbacks`. The
 `anthropic` preset enables them all with `claude-opus-5-5` and effort `high`.
 
 `AGENTS.md` (or `CLAUDE.md`) in the project root is added to the system prompt.
