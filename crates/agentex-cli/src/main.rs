@@ -15,6 +15,7 @@ use agentex_core::mcp::Mcp;
 use agentex_core::message::{Block, Role};
 use agentex_core::permissions::Permissions;
 use agentex_core::plan::PlanReply;
+use agentex_core::slash;
 use agentex_core::{
     Agent, AgentEvent, Command, Config, Decision, Followup, Hooks, Mode, Session, SessionHandle,
     session,
@@ -48,12 +49,10 @@ async fn main() -> Result<()> {
             "--provider" => provider = args.next(),
             "--model" => model = args.next(),
             "--mode" => {
-                mode = Some(match args.next().as_deref() {
-                    Some("ask") => Mode::Default,
-                    Some("edits") => Mode::AcceptEdits,
-                    Some("plan") => Mode::Plan,
-                    Some("bypass") => Mode::Bypass,
-                    other => bail!("unknown mode {other:?}"),
+                let name = args.next();
+                mode = Some(match name.as_deref().and_then(Mode::parse) {
+                    Some(m) => m,
+                    None => bail!("unknown mode {name:?}"),
                 })
             }
             "-p" => one_shot = args.next(),
@@ -66,7 +65,8 @@ async fn main() -> Result<()> {
                      @path/to.png in a prompt attaches that image (PNG, JPEG, GIF, WebP)\n\n\
                      lines typed while the agent works are sent as followup = \"queue\" (the\n\
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
-                     commands: /init [notes]  /new  /fork [ID|latest]  /rewind  /compact  /mcp  /exit"
+                     commands: /init [notes]  /new  /fork [ID|latest]  /rewind  /compact  /mcp  /exit\n          \
+                     /model [list|provider|provider/model|model]  /mode [ask|edits|plan|bypass]"
                 );
                 return Ok(());
             }
@@ -162,6 +162,10 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     Some(l) if l.trim() == "/exit" => break,
+                    Some(l) if is_command(&l, "/mode") || is_command(&l, "/model") => {
+                        switch(l.trim(), &session).await;
+                        continue;
+                    }
                     Some(l) if l.trim() == "/mcp" => {
                         match &mcp {
                             None => println!("{DIM}no MCP servers configured{RESET}"),
@@ -205,6 +209,42 @@ async fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `line` is `name`, alone or followed by arguments.
+fn is_command(line: &str, name: &str) -> bool {
+    let line = line.trim();
+    line == name || line.strip_prefix(name).is_some_and(|r| r.starts_with(' '))
+}
+
+/// `/mode [MODE]` and `/model [ARG]`: shows or switches.
+async fn switch(line: &str, session: &SessionHandle) {
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    session.send(Command::Current(reply));
+    let Ok((mode, provider)) = rx.await else {
+        return;
+    };
+    let text = if let Some(args) = line.strip_prefix("/model") {
+        let config = match Config::load() {
+            Ok(c) => c,
+            Err(e) => {
+                println!("{RED}error: {e:#}{RESET}");
+                return;
+            }
+        };
+        let r = slash::model(&config, &provider, args);
+        if let Some(p) = r.switch {
+            session.send(Command::SetProvider(p));
+        }
+        r.text
+    } else {
+        let r = slash::mode(mode, line.strip_prefix("/mode").unwrap_or(""));
+        if let Some(m) = r.switch {
+            session.send(Command::SetMode(m));
+        }
+        r.text
+    };
+    println!("{DIM}{text}{RESET}");
 }
 
 /// Loads the images a prompt mentions as `@path`; `None`, after saying why,
@@ -761,7 +801,7 @@ fn send_followup(
     }
     let command = line.split_whitespace().next().unwrap_or("");
     if [
-        "/new", "/clear", "/fork", "/exit", "/mcp", "/compact", "/rewind",
+        "/new", "/clear", "/fork", "/exit", "/mcp", "/compact", "/rewind", "/mode", "/model",
     ]
     .contains(&command)
     {

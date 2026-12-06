@@ -364,6 +364,23 @@ impl Config {
         save_provider_to(&config_path(), p, make_default)
     }
 
+    /// Makes `p` (with its model) the default for new sessions: writes
+    /// `default`, and the provider's entry only when its model changed.
+    pub fn save_selection(p: &ProviderConfig) -> Result<()> {
+        let path = config_path();
+        let configured = Config::load()?
+            .providers
+            .get(&p.name)
+            .map(|c| c.model.clone());
+        if configured.as_deref() == Some(p.model.as_str()) {
+            let mut doc = read_doc(&path)?;
+            doc["default"] = toml_edit::value(p.name.as_str());
+            write_doc(&path, &doc)
+        } else {
+            save_provider_to(&path, p, true)
+        }
+    }
+
     /// Removes `[providers.<name>]` from the config file and its Keychain
     /// key. A preset goes back to its built-in settings.
     pub fn remove_provider(name: &str) -> Result<()> {
@@ -394,6 +411,18 @@ pub enum Credential {
 }
 
 impl ProviderConfig {
+    /// Whether a key could come from somewhere, without running a command
+    /// or reading the Keychain.
+    pub fn has_key_source(&self) -> bool {
+        self.api_key.as_ref().is_some_and(|k| !k.trim().is_empty())
+            || self.keychain
+            || self.api_key_cmd.is_some()
+            || self
+                .api_key_env
+                .iter()
+                .any(|v| std::env::var(v).is_ok_and(|k| !k.trim().is_empty()))
+    }
+
     pub fn credential(&self) -> Result<Credential> {
         if let Some(k) = self.api_key.as_ref().filter(|k| !k.trim().is_empty()) {
             return Ok(Credential::ApiKey(k.trim().to_string()));

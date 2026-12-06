@@ -17,6 +17,7 @@ pub mod search;
 pub mod session;
 pub mod shell;
 pub mod skills;
+pub mod slash;
 pub mod tools;
 pub mod web;
 

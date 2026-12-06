@@ -52,6 +52,28 @@ impl Mode {
         }
     }
 
+    /// The name `--mode` and `/mode` take.
+    pub fn id(self) -> &'static str {
+        match self {
+            Mode::Default => "ask",
+            Mode::AcceptEdits => "edits",
+            Mode::Plan => "plan",
+            Mode::Bypass => "bypass",
+        }
+    }
+
+    /// Reads a mode name: agentex's ([`Mode::id`]) or ZCode's (build and
+    /// guarded ask, edit accepts edits, yolo bypasses), any case.
+    pub fn parse(name: &str) -> Option<Mode> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "ask" | "default" | "build" | "guarded" => Some(Mode::Default),
+            "edits" | "edit" | "accept-edits" => Some(Mode::AcceptEdits),
+            "plan" => Some(Mode::Plan),
+            "bypass" | "yolo" => Some(Mode::Bypass),
+            _ => None,
+        }
+    }
+
     pub fn next(self) -> Mode {
         let i = Mode::ALL.iter().position(|m| *m == self).unwrap_or(0);
         Mode::ALL[(i + 1) % Mode::ALL.len()]
@@ -1908,6 +1930,8 @@ pub enum Command {
     },
     /// Lists the checkpoints, oldest first.
     Checkpoints(oneshot::Sender<Vec<checkpoint::Summary>>),
+    /// The session's mode and provider (with its model) right now.
+    Current(oneshot::Sender<(Mode, ProviderConfig)>),
     /// Sends the waiting follow-ups if no turn is running (sent by
     /// [`SessionHandle::follow_up`]).
     RunPending,
@@ -2007,6 +2031,9 @@ impl SessionHandle {
                     }
                     Command::Checkpoints(reply) => {
                         let _ = reply.send(agent.checkpoints());
+                    }
+                    Command::Current(reply) => {
+                        let _ = reply.send((agent.mode, agent.provider.clone()));
                     }
                 }
             }

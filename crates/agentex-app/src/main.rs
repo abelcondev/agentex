@@ -20,6 +20,7 @@ use agentex_core::{
     permissions::Permissions,
     plan::PlanReply,
     session::{self, SessionMeta},
+    slash,
     tools::{self, Todo},
 };
 use gpui_kit::assets::Assets;
@@ -520,8 +521,38 @@ impl AgentexApp {
             cx.notify();
             return;
         }
+        // /mode and /model only change settings, so they run mid-turn too.
+        let command = text.split_whitespace().next().unwrap_or("");
+        if self.attachments.is_empty() && matches!(command, "/mode" | "/model") {
+            let args = &text[command.len()..];
+            let reply = if command == "/mode" {
+                let r = slash::mode(self.mode, args);
+                if let Some(m) = r.switch {
+                    self.mode = m;
+                    self.session.send(Command::SetMode(m));
+                }
+                r.text
+            } else {
+                if let Ok(c) = Config::load() {
+                    self.config = c;
+                }
+                let r = slash::model(&self.config, &self.provider, args);
+                if let Some(p) = r.switch {
+                    if let Ok(c) = Config::load() {
+                        self.config = c;
+                    }
+                    self.provider = p.clone();
+                    self.session.send(Command::SetProvider(p));
+                }
+                r.text
+            };
+            self.input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.items.push(Item::Notice(reply));
+            self.scroll.scroll_to_bottom();
+            cx.notify();
+            return;
+        }
         if self.running {
-            let command = text.split_whitespace().next().unwrap_or("");
             if self.attachments.is_empty()
                 && ["/new", "/clear", "/fork", "/compact"].contains(&command)
             {
