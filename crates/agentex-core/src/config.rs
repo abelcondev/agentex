@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::mcp::ServerConfig;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ApiKind {
@@ -76,6 +78,8 @@ struct FileConfig {
     default: Option<String>,
     #[serde(default)]
     providers: BTreeMap<String, ProviderConfig>,
+    #[serde(default)]
+    mcp_servers: BTreeMap<String, ServerConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -84,6 +88,8 @@ pub struct Config {
     pub providers: BTreeMap<String, ProviderConfig>,
     /// Providers defined in the config file (overridden presets included).
     pub in_file: BTreeSet<String>,
+    /// MCP servers, from `[mcp_servers.<name>]`.
+    pub mcp_servers: BTreeMap<String, ServerConfig>,
 }
 
 /// A plain provider: no Anthropic-only extras.
@@ -216,6 +222,7 @@ impl Config {
             default,
             providers,
             in_file,
+            mcp_servers: file.mcp_servers,
         })
     }
 

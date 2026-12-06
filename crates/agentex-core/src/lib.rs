@@ -2,6 +2,7 @@ pub mod agent;
 pub mod compact;
 pub mod config;
 pub mod diff;
+pub mod mcp;
 pub mod message;
 pub mod prompt;
 pub mod provider;

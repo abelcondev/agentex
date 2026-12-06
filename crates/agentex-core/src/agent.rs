@@ -10,6 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ProviderConfig;
+use crate::mcp::Mcp;
 use crate::message::{Block, Message, Role, StopReason, Usage};
 use crate::provider::{self, Request, StreamEvent, ToolSpec};
 use crate::session::{self, Session};
@@ -82,6 +83,8 @@ pub enum AgentEvent {
         summary: String,
         /// For write/edit: the unified diff the call would apply.
         diff: Option<String>,
+        /// Whether "always allow" is offered (not for MCP tools in plan mode).
+        allow_always: bool,
         reply: oneshot::Sender<Decision>,
     },
     Todos(Vec<Todo>),
@@ -118,6 +121,7 @@ pub struct Agent {
     state: ToolState,
     always_allow: HashSet<String>,
     specs: Vec<ToolSpec>,
+    mcp: Option<Arc<Mcp>>,
     http: reqwest::Client,
 }
 
@@ -135,6 +139,7 @@ impl Agent {
             state: ToolState::default(),
             always_allow: HashSet::new(),
             specs: tools::specs(),
+            mcp: None,
             // No overall timeout: a long response may stream for minutes. A
             // stalled connection fails the read and the request is retried.
             http: reqwest::Client::builder()
@@ -143,6 +148,12 @@ impl Agent {
                 .build()
                 .unwrap_or_default(),
         }
+    }
+
+    /// Gives the agent the tools of these MCP servers (from the next turn on).
+    pub fn with_mcp(mut self, mcp: Option<Arc<Mcp>>) -> Self {
+        self.mcp = mcp;
+        self
     }
 
     /// Continues a saved session. `provider` is the one to use from now on
@@ -204,6 +215,17 @@ impl Agent {
         let _ = tx.send(AgentEvent::TurnStarted);
         self.history.push(Message::user_text(prompt));
         let system = crate::prompt::system_prompt(&self.cwd, self.mode);
+        if let Some(mcp) = self.mcp.clone() {
+            let errors = tokio::select! {
+                _ = cancel.cancelled() => Vec::new(),
+                e = mcp.wait() => e,
+            };
+            for e in errors {
+                let _ = tx.send(AgentEvent::Error(e));
+            }
+            self.specs = tools::specs();
+            self.specs.extend(mcp.specs());
+        }
 
         loop {
             if crate::compact::needed(&self.provider, self.context_tokens) {
@@ -350,15 +372,30 @@ impl Agent {
                     text: text.to_string(),
                 });
             };
-            let o = tools::execute(
-                &name,
-                &input,
-                &self.cwd,
-                &mut self.state,
-                cancel,
-                &mut on_output,
-            )
-            .await;
+            let mcp_call = match &self.mcp {
+                Some(mcp) => mcp.call(&name, &input, cancel).await,
+                None => None,
+            };
+            let o = match mcp_call {
+                Some(result) => tools::finish(result.and_then(|(text, is_error)| {
+                    if is_error {
+                        Err(anyhow::anyhow!(text))
+                    } else {
+                        Ok(text)
+                    }
+                })),
+                None => {
+                    tools::execute(
+                        &name,
+                        &input,
+                        &self.cwd,
+                        &mut self.state,
+                        cancel,
+                        &mut on_output,
+                    )
+                    .await
+                }
+            };
             if name == "todo_write" && !o.is_error {
                 let _ = tx.send(AgentEvent::Todos(self.state.todos.clone()));
             }
@@ -454,6 +491,20 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Option<String> {
+        if let Some(destructive) = self.mcp.as_ref().and_then(|m| m.destructive(name)) {
+            // As in ZCode: always ask, except in bypass mode. Plan mode refuses
+            // destructive tools and asks for the rest, even if always allowed.
+            return match self.mode {
+                Mode::Bypass => None,
+                Mode::Plan if destructive => Some(
+                    "Refused: plan mode does not allow MCP tools the server marks destructive."
+                        .into(),
+                ),
+                Mode::Plan => self.ask(name, summary, diff, false, tx, cancel).await,
+                _ if self.always_allow.contains(name) => None,
+                _ => self.ask(name, summary, diff, true, tx, cancel).await,
+            };
+        }
         let kind = tools::kind(name);
         let ask = match (self.mode, kind) {
             (_, ToolKind::ReadOnly) | (Mode::Bypass, _) => false,
@@ -469,11 +520,25 @@ impl Agent {
         if !ask {
             return None;
         }
+        self.ask(name, summary, diff, true, tx, cancel).await
+    }
+
+    /// Asks the user about a call; `Some(reason)` when denied.
+    async fn ask(
+        &mut self,
+        name: &str,
+        summary: &str,
+        diff: Option<String>,
+        allow_always: bool,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
         let (reply, rx) = oneshot::channel();
         let _ = tx.send(AgentEvent::PermissionRequest {
             tool: name.into(),
             summary: summary.into(),
             diff,
+            allow_always,
             reply,
         });
         let decision = tokio::select! {
@@ -482,6 +547,7 @@ impl Agent {
         };
         match decision {
             Decision::Allow => None,
+            Decision::AllowAlways if !allow_always => None,
             Decision::AllowAlways => {
                 self.always_allow.insert(name.into());
                 None

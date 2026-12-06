@@ -4,12 +4,13 @@
 //! (tools, permissions, cancellation) and checks the events the UI would see
 //! and the requests the provider received.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use agentex_core::config::ApiKind;
+use agentex_core::mcp::{Mcp, ServerConfig};
 use agentex_core::message::{Block, Role};
 use agentex_core::{Agent, AgentEvent, Decision, Mode, ProviderConfig, Session};
 use serde_json::{Value, json};
@@ -268,10 +269,12 @@ fn describe(ev: &AgentEvent) -> Option<String> {
             tool,
             summary,
             diff,
+            allow_always,
             ..
         } => format!(
-            "ask:{tool}:{summary}{}",
-            if diff.is_some() { " [diff]" } else { "" }
+            "ask:{tool}:{summary}{}{}",
+            if diff.is_some() { " [diff]" } else { "" },
+            if *allow_always { "" } else { " [once]" }
         ),
         AgentEvent::Todos(t) => format!("todos:{}", t.len()),
         AgentEvent::Compacted { .. } => "compacted".into(),
@@ -1033,6 +1036,200 @@ async fn background_shell_across_tool_calls() {
             "call:kill_shell:shell_1",
             "ok:Killed shell_1: echo listening; sleep 30",
             "text:Stopped.",
+            "turn_ended",
+        ]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// MCP
+// ---------------------------------------------------------------------------
+
+fn mcp_servers(entries: &[(&str, ServerConfig)]) -> BTreeMap<String, ServerConfig> {
+    entries
+        .iter()
+        .map(|(n, c)| (n.to_string(), c.clone()))
+        .collect()
+}
+
+fn mock_mcp_server() -> ServerConfig {
+    ServerConfig {
+        command: "python3".into(),
+        args: vec![concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mock_mcp.py").into()],
+        ..ServerConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn mcp_tools_always_ask_like_zcode() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_tool(0, "t1", "mcp__mock__lookup", &[r#"{"key": "k1"}"#]),
+                a_tool(1, "t2", "mcp__mock__lookup", &[r#"{"key": "k2"}"#]),
+                a_tool(2, "t3", "mcp__mock__echo", &[r#"{"text": "hello"}"#]),
+                a_tool(3, "t4", "mcp__mock__fail", &["{}"]),
+                a_stop("tool_use", 5),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(anthropic(
+            [a_start(10), a_text(0, &["done"]), a_stop("end_turn", 1)].concat(),
+        )),
+    ])
+    .await;
+
+    let mcp = Mcp::start(
+        &tokio::runtime::Handle::current(),
+        &mcp_servers(&[("mock", mock_mcp_server())]),
+        dir.path(),
+    );
+    // Accept edits mode: MCP tools still ask.
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::AcceptEdits).with_mcp(mcp);
+    let (_, events) = run_turn(agent, "go", |ev, _| {
+        if ev.starts_with("ask:mcp__mock__lookup") {
+            Some(Decision::AllowAlways)
+        } else {
+            ev.starts_with("ask:").then_some(Decision::Allow)
+        }
+    })
+    .await;
+
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            // A read-only hint doesn't skip the prompt.
+            r#"call:mcp__mock__lookup:{"key":"k1"}"#,
+            r#"ask:mcp__mock__lookup:{"key":"k1"}"#,
+            "ok:found k1",
+            // Always allowed for the session.
+            r#"call:mcp__mock__lookup:{"key":"k2"}"#,
+            "ok:found k2",
+            r#"call:mcp__mock__echo:{"text":"hello"}"#,
+            r#"ask:mcp__mock__echo:{"text":"hello"}"#,
+            "ok:hello",
+            "call:mcp__mock__fail:{}",
+            "ask:mcp__mock__fail:{}",
+            "error:Error: it broke",
+            "text:done",
+            "turn_ended",
+        ]
+    );
+    // All tools, from both pages of tools/list, next to the built-ins.
+    let names: Vec<String> = mock.requests()[0].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_string())
+        .collect();
+    for n in [
+        "bash",
+        "mcp__mock__lookup",
+        "mcp__mock__echo",
+        "mcp__mock__fail",
+        "mcp__mock__wipe",
+    ] {
+        assert!(names.iter().any(|x| x == n), "{n} missing from {names:?}");
+    }
+}
+
+#[tokio::test]
+async fn mcp_plan_mode_and_broken_server() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(openai(
+            [
+                vec![
+                    o_call(0, Some(("c1", "mcp__mock__echo")), r#"{"text": "x"}"#),
+                    o_call(1, Some(("c2", "mcp__mock__wipe")), "{}"),
+                    o_call(2, Some(("c3", "mcp__mock__lookup")), r#"{"key": "y"}"#),
+                ],
+                o_finish("tool_calls", 10, 10),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(openai(
+            [vec![o_text("ok")], o_finish("stop", 10, 1)].concat(),
+        )),
+    ])
+    .await;
+
+    let broken = ServerConfig {
+        command: "agentex-no-such-command".into(),
+        ..ServerConfig::default()
+    };
+    let mcp = Mcp::start(
+        &tokio::runtime::Handle::current(),
+        &mcp_servers(&[("mock", mock_mcp_server()), ("broken", broken)]),
+        dir.path(),
+    );
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan).with_mcp(mcp);
+    let (_, events) = run_turn(agent, "look", |ev, _| {
+        if ev.starts_with("ask:mcp__mock__echo") {
+            // Not offered in plan mode: taken as a plain allow.
+            Some(Decision::AllowAlways)
+        } else {
+            ev.starts_with("ask:").then_some(Decision::Deny)
+        }
+    })
+    .await;
+
+    assert!(
+        events[1].starts_with("failed:MCP server 'broken': starting `agentex-no-such-command`"),
+        "{events:?}"
+    );
+    assert_eq!(
+        events[2..],
+        [
+            r#"call:mcp__mock__echo:{"text":"x"}"#,
+            r#"ask:mcp__mock__echo:{"text":"x"} [once]"#,
+            "ok:x",
+            "call:mcp__mock__wipe:{}",
+            "error:Refused: plan mode does not allow MCP tools the server marks destructive.",
+            r#"call:mcp__mock__lookup:{"key":"y"}"#,
+            r#"ask:mcp__mock__lookup:{"key":"y"} [once]"#,
+            "error:The user denied this tool call.",
+            "text:ok",
+            "turn_ended",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mcp_bypass_mode_never_asks() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_tool(0, "t1", "mcp__mock__wipe", &["{}"]),
+                a_stop("tool_use", 5),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(anthropic(
+            [a_start(10), a_text(0, &["gone"]), a_stop("end_turn", 1)].concat(),
+        )),
+    ])
+    .await;
+
+    let mcp = Mcp::start(
+        &tokio::runtime::Handle::current(),
+        &mcp_servers(&[("mock", mock_mcp_server())]),
+        dir.path(),
+    );
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Bypass).with_mcp(mcp);
+    let (_, events) = run_turn(agent, "wipe", no_permissions).await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:mcp__mock__wipe:{}",
+            "ok:wiped",
+            "text:gone",
             "turn_ended",
         ]
     );

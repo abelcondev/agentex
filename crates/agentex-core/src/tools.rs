@@ -69,8 +69,8 @@ impl ToolState {
 pub fn specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
-            name: "bash",
-            description: "Run a shell command with bash in the working directory. Use for builds, tests, git and other CLI tools. Output (stdout+stderr) is truncated to 30000 chars. Prefer the read/glob/grep tools over cat/find/grep. For commands that keep running (dev servers, watchers) set run_in_background: it returns a shell id at once; read the output later with bash_output and stop it with kill_shell.",
+            name: "bash".into(),
+            description: "Run a shell command with bash in the working directory. Use for builds, tests, git and other CLI tools. Output (stdout+stderr) is truncated to 30000 chars. Prefer the read/glob/grep tools over cat/find/grep. For commands that keep running (dev servers, watchers) set run_in_background: it returns a shell id at once; read the output later with bash_output and stop it with kill_shell.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -83,8 +83,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "bash_output",
-            description: "Read the output a background shell (started with bash run_in_background) produced since the last read, and whether it is still running.",
+            name: "bash_output".into(),
+            description: "Read the output a background shell (started with bash run_in_background) produced since the last read, and whether it is still running.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -95,8 +95,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "kill_shell",
-            description: "Stop a background shell started with bash run_in_background.",
+            name: "kill_shell".into(),
+            description: "Stop a background shell started with bash run_in_background.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -107,8 +107,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "read",
-            description: "Read a text file. Returns lines prefixed with line numbers (cat -n style). Reads up to 2000 lines by default; use offset/limit for large files.",
+            name: "read".into(),
+            description: "Read a text file. Returns lines prefixed with line numbers (cat -n style). Reads up to 2000 lines by default; use offset/limit for large files.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -121,8 +121,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "write",
-            description: "Create or overwrite a file with the given content. Overwriting an existing file requires reading it first. Prefer edit for changes to existing files.",
+            name: "write".into(),
+            description: "Create or overwrite a file with the given content. Overwriting an existing file requires reading it first. Prefer edit for changes to existing files.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -134,8 +134,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "edit",
-            description: "Replace an exact string in a file. old_string must match exactly (including whitespace) and be unique unless replace_all is true. The file must have been read first.",
+            name: "edit".into(),
+            description: "Replace an exact string in a file. old_string must match exactly (including whitespace) and be unique unless replace_all is true. The file must have been read first.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -149,8 +149,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "glob",
-            description: "Find files by glob pattern (e.g. \"src/**/*.rs\"), respecting .gitignore. Results are sorted by modification time, newest first.",
+            name: "glob".into(),
+            description: "Find files by glob pattern (e.g. \"src/**/*.rs\"), respecting .gitignore. Results are sorted by modification time, newest first.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -162,8 +162,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "grep",
-            description: "Search file contents with a regular expression, respecting .gitignore. output_mode \"files\" (default) lists matching files; \"content\" shows matching lines as path:line:text.",
+            name: "grep".into(),
+            description: "Search file contents with a regular expression, respecting .gitignore. output_mode \"files\" (default) lists matching files; \"content\" shows matching lines as path:line:text.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -178,8 +178,8 @@ pub fn specs() -> Vec<ToolSpec> {
             }),
         },
         ToolSpec {
-            name: "todo_write",
-            description: "Replace the task list for the current work. Use it for multi-step tasks: keep exactly one item in_progress and mark items completed as soon as they are done.",
+            name: "todo_write".into(),
+            description: "Replace the task list for the current work. Use it for multi-step tasks: keep exactly one item in_progress and mark items completed as soon as they are done.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -219,7 +219,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
             None => s("pattern"),
         },
         "todo_write" => format!("{} items", input["todos"].as_array().map_or(0, |a| a.len())),
-        _ => input.to_string(),
+        _ => truncate(&input.to_string(), 200).to_string(),
     }
 }
 
@@ -299,7 +299,7 @@ fn invalid_json() -> anyhow::Error {
     anyhow!("tool input was not valid JSON (possibly truncated); retry the call")
 }
 
-fn finish(result: Result<String>) -> ToolOutput {
+pub(crate) fn finish(result: Result<String>) -> ToolOutput {
     match result {
         Ok(content) => ToolOutput {
             content: cap(content),
