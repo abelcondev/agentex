@@ -72,6 +72,23 @@ provider name), never to the config file.
 A permission card takes focus when it appears, so its keys answer it; focus
 goes back to the message box afterwards.
 
+### macOS app bundle
+
+```sh
+scripts/bundle-macos.sh                      # target/release/bundle/agentex.app (+ agentex.zip)
+scripts/bundle-macos.sh --sign "Developer ID Application: …"   # signed, hardened runtime
+```
+
+Drag `agentex.app` to `/Applications`. Without `--sign` the bundle is ad-hoc
+signed: it opens on the Mac that built it, and on another Mac only after
+right-click > Open. Pushing a `v*` tag builds the zip on GitHub Actions and
+attaches it to a release.
+
+Launched from Finder or the Dock, the app opens the folder used last time (else
+your home folder; ⌘O picks another) and loads your login shell's environment
+(`$SHELL -l -i`), so `PATH` and API keys exported in `~/.zshrc` work just as in
+a terminal. The icon is drawn by `scripts/make-icon.py`.
+
 ## Configuration
 
 `~/.config/agentex/config.toml` (optional). Built-in presets:
