@@ -491,13 +491,7 @@ impl AgentexApp {
             }
         };
         // Keep the session's provider and model if that provider still exists.
-        let provider = match self.config.provider(Some(&saved.provider)) {
-            Ok(mut p) => {
-                p.model = saved.model.clone();
-                p
-            }
-            Err(_) => self.provider.clone(),
-        };
+        let provider = slash::resumed_provider(&self.config, &saved, &self.provider);
         self.provider = provider.clone();
         self.cwd = saved.cwd.clone();
         let mcp = self.mcp_for_cwd();
@@ -521,8 +515,17 @@ impl AgentexApp {
             cx.notify();
             return;
         }
-        // /mode and /model only change settings, so they run mid-turn too.
+        // /mode and /model only change settings, so they run mid-turn too;
+        // /help only shows text.
         let command = text.split_whitespace().next().unwrap_or("");
+        if self.attachments.is_empty() && command == "/help" {
+            let reply = slash::help(slash::Client::App, &text["/help".len()..], &self.cwd);
+            self.input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.items.push(Item::Notice(reply));
+            self.scroll.scroll_to_bottom();
+            cx.notify();
+            return;
+        }
         if self.attachments.is_empty() && matches!(command, "/mode" | "/model") {
             let args = &text[command.len()..];
             let reply = if command == "/mode" {
@@ -554,7 +557,15 @@ impl AgentexApp {
         }
         if self.running {
             if self.attachments.is_empty()
-                && ["/new", "/clear", "/fork", "/compact"].contains(&command)
+                && [
+                    "/new",
+                    "/clear",
+                    "/fork",
+                    "/compact",
+                    "/resume",
+                    "/continue",
+                ]
+                .contains(&command)
             {
                 self.items.push(Item::Error(format!(
                     "{command} can't run while the agent works; wait for the turn to end, or Stop it"
@@ -585,6 +596,28 @@ impl AgentexApp {
             if matches!(text.as_str(), "/new" | "/clear") {
                 self.input.update(cx, |s, cx| s.set_value("", window, cx));
                 self.reset(cx);
+                return;
+            }
+            if matches!(command, "/resume" | "/continue") {
+                let args = &text[command.len()..];
+                match slash::resume(&command[1..], args, &self.cwd, &self.session_id) {
+                    Ok(target) => {
+                        self.input.update(cx, |s, cx| s.set_value("", window, cx));
+                        match target {
+                            slash::ResumeTarget::Pick => {
+                                self.settings = None;
+                                self.past = Some(session::list(Some(&self.cwd)));
+                                cx.notify();
+                            }
+                            slash::ResumeTarget::Id(id) => self.open_session(&id, cx),
+                        }
+                    }
+                    Err(text) => {
+                        self.items.push(Item::Notice(text));
+                        self.scroll.scroll_to_bottom();
+                        cx.notify();
+                    }
+                }
                 return;
             }
             if text == "/fork" || text.starts_with("/fork ") {
@@ -1404,9 +1437,11 @@ impl AgentexApp {
                 .text_color(theme.danger)
                 .child(e.clone())
                 .into_any_element(),
+            // A one-line notice is centered; a listing (/help, /model
+            // list) reads better left-aligned.
             Item::Notice(n) => div()
                 .w_full()
-                .text_center()
+                .when(!n.contains('\n'), |d| d.text_center())
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child(n.clone())

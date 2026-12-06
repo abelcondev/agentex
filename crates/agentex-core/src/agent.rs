@@ -1932,6 +1932,8 @@ pub enum Command {
     Checkpoints(oneshot::Sender<Vec<checkpoint::Summary>>),
     /// The session's mode and provider (with its model) right now.
     Current(oneshot::Sender<(Mode, ProviderConfig)>),
+    /// The id of the session's file right now (it changes on clear and fork).
+    Id(oneshot::Sender<String>),
     /// Sends the waiting follow-ups if no turn is running (sent by
     /// [`SessionHandle::follow_up`]).
     RunPending,
@@ -2034,6 +2036,9 @@ impl SessionHandle {
                     }
                     Command::Current(reply) => {
                         let _ = reply.send((agent.mode, agent.provider.clone()));
+                    }
+                    Command::Id(reply) => {
+                        let _ = reply.send(agent.session_id.clone());
                     }
                 }
             }

@@ -1,9 +1,255 @@
-//! `/model` and `/mode`, shared by the CLI and the app (ZCode's
-//! `handleModelCommand` / `handleModeCommand`): the text to show, and what
+//! Slash commands shared by the CLI and the app: `/help` (ZCode's
+//! `formatSlashCommandHelp`), `/model` and `/mode` (`handleModelCommand` /
+//! `handleModeCommand`) and what `/resume` picks: the text to show, and what
 //! to switch to.
+
+use std::path::Path;
 
 use crate::agent::Mode;
 use crate::config::{Config, ProviderConfig};
+use crate::session::{self, Session};
+
+/// The front end a command list is for: not every command exists in both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Client {
+    Cli,
+    App,
+}
+
+/// A built-in slash command, as `/help` shows it.
+pub struct Entry {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub usage: &'static str,
+    pub summary: &'static str,
+    pub details: &'static [&'static str],
+    /// `None` when both front ends have it.
+    pub only: Option<Client>,
+}
+
+/// The built-in commands, in the order `/help` lists them.
+pub const COMMANDS: &[Entry] = &[
+    Entry {
+        name: "help",
+        aliases: &[],
+        usage: "/help [command]",
+        summary: "Show this slash command help.",
+        details: &[
+            "Shows the help locally, without sending a prompt to the model.",
+            "Pass a command name with or without the leading slash for command-specific help.",
+        ],
+        only: None,
+    },
+    Entry {
+        name: "init",
+        aliases: &[],
+        usage: "/init [notes]",
+        summary: "Create or update the workspace AGENTS.md.",
+        details: &[
+            "Runs a normal agent turn that inspects the workspace and creates or updates AGENTS.md.",
+            "An existing AGENTS.md is edited rather than overwritten.",
+        ],
+        only: None,
+    },
+    Entry {
+        name: "new",
+        aliases: &["clear"],
+        usage: "/new",
+        summary: "Start a fresh session.",
+        details: &["The current session stays saved; /resume opens it again."],
+        only: None,
+    },
+    Entry {
+        name: "resume",
+        aliases: &["continue"],
+        usage: "/resume [sessionId|latest]",
+        summary: "Resume a saved session.",
+        details: &[
+            "Without arguments, opens a picker of this folder's saved sessions.",
+            "Resumes a specific session id when provided.",
+            "/continue resumes the latest other session for the current folder.",
+        ],
+        only: None,
+    },
+    Entry {
+        name: "fork",
+        aliases: &[],
+        usage: "/fork [checkpointId|latest]",
+        summary: "Go on in a copy of this session.",
+        details: &[
+            "Without arguments (or latest), copies the whole conversation.",
+            "With a checkpoint id, as /rewind lists them, the copy ends before that prompt.",
+        ],
+        only: None,
+    },
+    Entry {
+        name: "rewind",
+        aliases: &[],
+        usage: "/rewind [checkpointId]",
+        summary: "Inspect or restore checkpoints.",
+        details: &[
+            "Without arguments, lists the checkpoints and asks which to go back to.",
+            "Restores the conversation, the files, or both, to before that prompt.",
+        ],
+        only: Some(Client::Cli),
+    },
+    Entry {
+        name: "compact",
+        aliases: &[],
+        usage: "/compact",
+        summary: "Compact the current conversation.",
+        details: &["Replaces the older history with a summary to free up context."],
+        only: None,
+    },
+    Entry {
+        name: "mode",
+        aliases: &[],
+        usage: MODE_USAGE,
+        summary: "Show or switch the permission mode.",
+        details: &[
+            "Without arguments, shows the current mode and the available ones.",
+            "ZCode's names (build, guarded, edit, yolo) work too.",
+            "Runs while the agent works, too.",
+        ],
+        only: None,
+    },
+    Entry {
+        name: "model",
+        aliases: &[],
+        usage: MODEL_USAGE,
+        summary: "Show or switch the current session model.",
+        details: &[
+            "Without arguments (or list), shows the current model and the configured providers.",
+            "A provider takes its configured model; provider/model another model; a bare model id keeps the provider.",
+            "The switch is also saved as the default for new sessions.",
+        ],
+        only: None,
+    },
+    Entry {
+        name: "mcp",
+        aliases: &[],
+        usage: "/mcp",
+        summary: "Show the MCP servers and their status.",
+        details: &[],
+        only: Some(Client::Cli),
+    },
+    Entry {
+        name: "exit",
+        aliases: &[],
+        usage: "/exit",
+        summary: "Quit agentex.",
+        details: &[],
+        only: Some(Client::Cli),
+    },
+];
+
+/// The commands `client` has.
+pub fn commands(client: Client) -> impl Iterator<Item = &'static Entry> {
+    COMMANDS
+        .iter()
+        .filter(move |e| e.only.is_none_or(|c| c == client))
+}
+
+/// The command `name` (or one of its aliases) names, leading slash optional.
+pub fn find(client: Client, name: &str) -> Option<&'static Entry> {
+    let name = name.trim().trim_start_matches('/').to_lowercase();
+    commands(client).find(|e| e.name == name || e.aliases.contains(&name.as_str()))
+}
+
+/// `/help [command]`: every command with its usage and summary, then the
+/// skills of `cwd` (run as `/<name>`); or one command's details.
+pub fn help(client: Client, args: &str, cwd: &Path) -> String {
+    let catalog = crate::skills::discover(cwd);
+    if let Some(target) = args.split_whitespace().next() {
+        if let Some(e) = find(client, target) {
+            let mut lines = vec![e.usage.to_string(), e.summary.to_string()];
+            if !e.aliases.is_empty() {
+                let aliases: Vec<String> = e.aliases.iter().map(|a| format!("/{a}")).collect();
+                lines.push(format!("Aliases: {}", aliases.join(", ")));
+            }
+            lines.extend(e.details.iter().map(|d| d.to_string()));
+            return lines.join("\n");
+        }
+        let name = target.trim_start_matches('/');
+        if let Some(s) = catalog.find(name) {
+            return format!(
+                "/{} [task]\n{}\nA skill: runs as a normal turn that loads it first.",
+                s.name, s.description
+            );
+        }
+        let mut names: Vec<String> = commands(client).map(|e| format!("/{}", e.name)).collect();
+        names.extend(catalog.skills.iter().map(|s| format!("/{}", s.name)));
+        return format!(
+            "Unknown slash command: /{name}. Available commands: {}.",
+            names.join(", ")
+        );
+    }
+    let mut lines = vec!["Slash commands:".to_string()];
+    lines.extend(commands(client).map(|e| format!("- {}: {}", e.usage, e.summary)));
+    if !catalog.skills.is_empty() {
+        lines.push(String::new());
+        lines.push("Skills:".into());
+        lines.extend(
+            catalog
+                .skills
+                .iter()
+                .map(|s| format!("- /{} [task]: {}", s.name, s.description)),
+        );
+    }
+    lines.push(String::new());
+    lines.push("Use /help <command> for details.".into());
+    lines.join("\n")
+}
+
+/// What `/resume` or `/continue` asks for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResumeTarget {
+    /// Choose among this folder's sessions.
+    Pick,
+    Id(String),
+}
+
+/// What `/<command> [args]` (`resume` or `continue`) resumes, or the text
+/// saying why nothing can be: `latest` and `/continue` take this folder's
+/// most recent session other than `current`.
+pub fn resume(
+    command: &str,
+    args: &str,
+    cwd: &Path,
+    current: &str,
+) -> Result<ResumeTarget, String> {
+    let arg = args.trim();
+    if arg.is_empty() && command == "resume" {
+        return Ok(ResumeTarget::Pick);
+    }
+    if arg.is_empty() || arg == "latest" {
+        return session::list(Some(cwd))
+            .into_iter()
+            .find(|m| m.id != current)
+            .map(|m| ResumeTarget::Id(m.id))
+            .ok_or_else(|| format!("No other saved sessions for {}.", cwd.display()));
+    }
+    if arg == current {
+        return Err(format!("Already in session {arg}."));
+    }
+    Ok(ResumeTarget::Id(arg.to_string()))
+}
+
+/// The provider a resumed session goes on with: its own, with its model,
+/// while that provider is still configured; otherwise `current`.
+pub fn resumed_provider(
+    config: &Config,
+    saved: &Session,
+    current: &ProviderConfig,
+) -> ProviderConfig {
+    match config.provider(Some(&saved.provider)) {
+        Ok(mut p) => {
+            p.model = saved.model.clone();
+            p
+        }
+        Err(_) => current.clone(),
+    }
+}
 
 /// What a `/model` or `/mode` command says, and the switch it asks for.
 #[derive(Debug)]
@@ -182,6 +428,53 @@ mod tests {
             (p.name.as_str(), p.model.as_str()),
             ("deepseek", "meta/llama")
         );
+    }
+
+    #[test]
+    fn help_lists_per_client_and_explains_one_command() {
+        let dir = std::env::temp_dir().join("agentex-help-test-empty");
+        let cli = help(Client::Cli, "", &dir);
+        assert!(cli.starts_with("Slash commands:"));
+        assert!(cli.contains("- /resume [sessionId|latest]: Resume a saved session."));
+        assert!(cli.contains("- /exit: Quit agentex."));
+        assert!(cli.ends_with("Use /help <command> for details."));
+        let app = help(Client::App, "", &dir);
+        assert!(!app.contains("/exit") && !app.contains("/mcp"));
+        let one = help(Client::Cli, "/continue", &dir);
+        assert!(one.starts_with("/resume [sessionId|latest]\nResume a saved session."));
+        assert!(one.contains("Aliases: /continue"));
+        assert_eq!(
+            help(Client::Cli, "CLEAR", &dir).lines().next(),
+            Some("/new")
+        );
+        let bad = help(Client::App, "exit", &dir);
+        assert!(bad.starts_with("Unknown slash command: /exit."), "{bad}");
+        assert!(bad.contains("/help, /init"));
+    }
+
+    #[test]
+    fn resume_targets() {
+        let dir = std::env::temp_dir().join("agentex-resume-test-nowhere");
+        assert_eq!(resume("resume", " ", &dir, "a"), Ok(ResumeTarget::Pick));
+        assert_eq!(
+            resume("resume", "b", &dir, "a"),
+            Ok(ResumeTarget::Id("b".into()))
+        );
+        assert_eq!(
+            resume("continue", "b", &dir, "a"),
+            Ok(ResumeTarget::Id("b".into()))
+        );
+        assert!(
+            resume("resume", "a", &dir, "a")
+                .unwrap_err()
+                .starts_with("Already in")
+        );
+        assert!(
+            resume("continue", "", &dir, "a")
+                .unwrap_err()
+                .starts_with("No other saved")
+        );
+        assert!(resume("resume", "latest", &dir, "a").is_err());
     }
 
     #[test]

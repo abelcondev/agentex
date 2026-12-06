@@ -127,6 +127,17 @@ mid-session:
 In the app they also work while a turn runs and take effect once it ends
 (like the mode button); in the CLI they wait for the turn to end.
 
+### /help and /resume
+
+- `/help` lists the slash commands with their usage, then the folder's
+  skills (run as `/<name>`); `/help COMMAND` (slash optional, aliases too)
+  shows one command's details. It shows text only, so it works mid-turn.
+- `/resume` picks one of this folder's saved sessions (in the app it opens
+  the History panel); `/resume ID` resumes that session, and `/continue` (or
+  `/resume latest`) the most recent one other than the current. The resumed
+  session keeps its own provider and model while that provider is
+  configured. `--continue` / `--resume [ID]` do the same at startup.
+
 ### Images
 
 Like ZCode, prompts can carry images for models with vision. In the app,
