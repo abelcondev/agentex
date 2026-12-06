@@ -50,9 +50,11 @@ fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
         "max_tokens": cfg.max_tokens,
         "system": req.system,
         "messages": messages,
-        "tools": tools,
         "stream": true,
     });
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
     if cfg.thinking {
         body["thinking"] = json!({ "type": "adaptive", "display": "summarized" });
     }
@@ -103,6 +105,7 @@ pub async fn complete(
                 out.usage.input_tokens = u["input_tokens"].as_u64().unwrap_or(0)
                     + u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
                 out.usage.cache_read_tokens = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+                out.context_tokens = out.usage.input_tokens + out.usage.cache_read_tokens;
             }
             "content_block_start" => {
                 let idx = ev["index"].as_u64().unwrap_or(0) as usize;

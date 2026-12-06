@@ -33,6 +33,8 @@ pub struct TurnOutput {
     pub blocks: Vec<Block>,
     pub stop_reason: StopReason,
     pub usage: Usage,
+    /// Size of the prompt that was sent, cached part included.
+    pub context_tokens: u64,
 }
 
 pub async fn complete(

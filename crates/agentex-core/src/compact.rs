@@ -1,0 +1,246 @@
+//! Context compaction: when a conversation nears the provider's context
+//! window, older messages are summarized into one user message and only the
+//! recent tail is kept verbatim. Works the same for every provider.
+
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::config::ProviderConfig;
+use crate::message::{Block, Message, Role, Usage};
+use crate::provider::{self, Request};
+use crate::tools::{self, Todo};
+
+/// Fraction of the window the recent tail may take (estimated).
+const KEEP_FRACTION: u64 = 5;
+/// Tool outputs longer than this are cut in the transcript sent for summary.
+const TOOL_OUTPUT_CHARS: usize = 1500;
+/// Leading marker of a summary message, so later compactions can spot it.
+pub const SUMMARY_MARKER: &str = "[Summary of the earlier conversation]";
+
+const SYSTEM: &str = "\
+You compress the history of a coding session between a user and a coding agent, \
+so the agent can continue the work with only your summary and the most recent messages.
+
+Write a dense summary with these sections:
+- Goal: what the user asked for, in their words where it matters, including constraints and preferences.
+- Done so far: changes made (files and what changed), commands run and their outcome, decisions taken and why.
+- Current state: what works, what fails (exact error messages), what was being attempted last.
+- Next steps: what remains, in order.
+- Key facts: file paths, function names, APIs, config values and other details the agent will need.
+
+Be specific; keep names and paths exact. Do not invent anything not in the transcript.";
+
+/// Should the history be compacted before the next request? `context_tokens`
+/// is the prompt size of the last request.
+pub fn needed(cfg: &ProviderConfig, context_tokens: u64) -> bool {
+    context_tokens > 0 && context_tokens + u64::from(cfg.max_tokens) > cfg.context_window / 10 * 9
+}
+
+/// Rough token estimate for a message (about 4 chars per token).
+fn estimate(m: &Message) -> u64 {
+    let chars: usize = m
+        .content
+        .iter()
+        .map(|b| match b {
+            Block::Text { text } => text.len(),
+            Block::Thinking { thinking, .. } => thinking.len(),
+            Block::RedactedThinking { data } => data.len(),
+            Block::ToolUse { input, .. } => input.to_string().len(),
+            Block::ToolResult { content, .. } => content.len(),
+        })
+        .sum();
+    chars as u64 / 4 + 1
+}
+
+/// Index of the first message to keep verbatim, or `None` if there is nothing
+/// worth summarizing. The tail always starts at an assistant message, so no
+/// tool result is separated from its call; the summary goes before it.
+pub fn split_point(history: &[Message], context_window: u64) -> Option<usize> {
+    let budget = context_window / KEEP_FRACTION;
+    let mut used = 0;
+    let mut cut = None;
+    for (i, m) in history.iter().enumerate().rev() {
+        used += estimate(m);
+        if used > budget && cut.is_some() {
+            break;
+        }
+        if m.role == Role::Assistant {
+            cut = Some(i);
+        }
+    }
+    // Need at least two messages before the tail to make a summary worthwhile.
+    cut.filter(|&i| i >= 2)
+}
+
+/// Plain-text rendering of messages for the summarizer, with long tool output
+/// cut. Keeps the end if the whole thing exceeds `max_chars`.
+fn transcript(messages: &[Message], max_chars: usize) -> String {
+    let mut out = String::new();
+    for m in messages {
+        for b in &m.content {
+            match (m.role, b) {
+                (Role::User, Block::Text { text }) => out.push_str(&format!("\n## User\n{text}\n")),
+                (Role::Assistant, Block::Text { text }) => out.push_str(&format!("\n## Assistant\n{text}\n")),
+                (_, Block::ToolUse { name, input, .. }) => {
+                    out.push_str(&format!("\n## Tool call: {name}\n{}\n", tool_input(name, input)))
+                }
+                (_, Block::ToolResult { content, is_error, .. }) => {
+                    let label = if *is_error { "Tool error" } else { "Tool result" };
+                    let cut = provider::truncate(content, TOOL_OUTPUT_CHARS);
+                    let more = if cut.len() < content.len() { "\n… [cut]" } else { "" };
+                    out.push_str(&format!("\n## {label}\n{cut}{more}\n"));
+                }
+                _ => {}
+            }
+        }
+    }
+    if out.len() > max_chars {
+        let mut start = out.len() - max_chars;
+        while !out.is_char_boundary(start) {
+            start += 1;
+        }
+        out = format!("[… earliest part omitted]\n{}", &out[start..]);
+    }
+    out
+}
+
+/// Summary plus the edit's full content for write/edit, so the summary can
+/// mention what changed.
+fn tool_input(name: &str, input: &Value) -> String {
+    let summary = tools::summarize(name, input);
+    match name {
+        "write" | "edit" => {
+            let s = input.to_string();
+            format!("{summary}\n{}", provider::truncate(&s, TOOL_OUTPUT_CHARS))
+        }
+        _ => summary,
+    }
+}
+
+fn todo_list(todos: &[Todo]) -> String {
+    todos
+        .iter()
+        .map(|t| format!("- [{}] {}", t.status, t.content))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub struct Compacted {
+    pub history: Vec<Message>,
+    pub usage: Usage,
+    /// Messages replaced by the summary.
+    pub summarized: usize,
+}
+
+/// Summarizes everything before the split point. Thinking blocks in the kept
+/// tail are dropped: their signatures are bound to the original history, which
+/// no longer exists after the rewrite.
+pub async fn compact(
+    http: &reqwest::Client,
+    cfg: &ProviderConfig,
+    history: &[Message],
+    todos: &[Todo],
+    cancel: &CancellationToken,
+) -> anyhow::Result<Option<Compacted>> {
+    let Some(cut) = split_point(history, cfg.context_window) else {
+        return Ok(None);
+    };
+    // About 3 chars per token, using at most half the window for the input.
+    let max_chars = (cfg.context_window / 2 * 3) as usize;
+    let prompt = format!(
+        "Summarize this coding session transcript.\n\n<transcript>{}\n</transcript>",
+        transcript(&history[..cut], max_chars)
+    );
+    let messages = [Message::user_text(prompt)];
+    let req = Request { system: SYSTEM, messages: &messages, tools: &[] };
+    let mut cfg = cfg.clone();
+    cfg.max_tokens = cfg.max_tokens.min(8192);
+    let out = provider::complete(http, &cfg, &req, &mut |_| {}, cancel).await?;
+    let summary: String = out
+        .blocks
+        .iter()
+        .filter_map(|b| match b {
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if summary.trim().is_empty() {
+        anyhow::bail!("the model returned an empty summary");
+    }
+
+    let mut text = format!("{SUMMARY_MARKER}\n\n{}", summary.trim());
+    if !todos.is_empty() {
+        text.push_str(&format!("\n\nCurrent todo list:\n{}", todo_list(todos)));
+    }
+    let mut new = vec![Message::user_text(text)];
+    new.extend(history[cut..].iter().map(|m| Message {
+        role: m.role,
+        content: m
+            .content
+            .iter()
+            .filter(|b| !matches!(b, Block::Thinking { .. } | Block::RedactedThinking { .. }))
+            .cloned()
+            .collect(),
+    }).filter(|m| !m.content.is_empty()));
+    Ok(Some(Compacted { history: new, usage: out.usage, summarized: cut }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn assistant_tool(id: &str) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: vec![
+                Block::Thinking { thinking: "t".into(), signature: Some("s".into()) },
+                Block::ToolUse { id: id.into(), name: "read".into(), input: json!({"path": "a"}) },
+            ],
+        }
+    }
+
+    fn result(id: &str, size: usize) -> Message {
+        Message {
+            role: Role::User,
+            content: vec![Block::ToolResult { tool_use_id: id.into(), content: "x".repeat(size), is_error: false }],
+        }
+    }
+
+    #[test]
+    fn split_starts_at_assistant_and_respects_budget() {
+        let mut h = vec![Message::user_text("do it")];
+        for i in 0..10 {
+            h.push(assistant_tool(&i.to_string()));
+            h.push(result(&i.to_string(), 4000)); // ~1000 tokens each
+        }
+        // Budget 2500 tokens (window/5): keeps the last two exchanges.
+        let cut = split_point(&h, 12_500).unwrap();
+        assert_eq!(h[cut].role, Role::Assistant);
+        assert_eq!(cut, h.len() - 4);
+        // Small histories are left alone.
+        assert_eq!(split_point(&h[..3], 12_500), None);
+    }
+
+    #[test]
+    fn transcript_cuts_tool_output_and_keeps_the_end() {
+        let h = vec![Message::user_text("start"), assistant_tool("1"), result("1", 5000)];
+        let t = transcript(&h, 100_000);
+        assert!(t.contains("## User\nstart") && t.contains("… [cut]"));
+        assert!(t.len() < 2000);
+        let short = transcript(&h, 300);
+        assert!(short.starts_with("[… earliest part omitted]"));
+    }
+
+    #[test]
+    fn threshold() {
+        let cfg: ProviderConfig = serde_json::from_value(json!({
+            "api": "openai", "base_url": "http://x", "model": "m",
+            "max_tokens": 10_000, "context_window": 100_000,
+        }))
+        .unwrap();
+        assert!(!needed(&cfg, 79_000));
+        assert!(needed(&cfg, 81_000));
+        assert!(!needed(&cfg, 0));
+    }
+}

@@ -75,6 +75,8 @@ pub enum AgentEvent {
         reply: oneshot::Sender<Decision>,
     },
     Todos(Vec<Todo>),
+    /// Older history was replaced by a summary.
+    Compacted { summarized: usize, kept: usize },
     /// Cumulative usage for the session.
     Usage(Usage),
     Error(String),
@@ -90,6 +92,8 @@ pub struct Agent {
     pub mode: Mode,
     pub history: Vec<Message>,
     pub usage: Usage,
+    /// Prompt size of the last request; drives compaction.
+    pub context_tokens: u64,
     state: ToolState,
     always_allow: HashSet<String>,
     specs: Vec<ToolSpec>,
@@ -106,6 +110,7 @@ impl Agent {
             mode: Mode::Default,
             history: Vec::new(),
             usage: Usage::default(),
+            context_tokens: 0,
             state: ToolState::default(),
             always_allow: HashSet::new(),
             specs: tools::specs(),
@@ -131,6 +136,7 @@ impl Agent {
         self.history.clear();
         self.state = ToolState::default();
         self.usage = Usage::default();
+        self.context_tokens = 0;
         self.session_id = session::new_id();
         self.created_at = session::now_ms();
     }
@@ -173,6 +179,12 @@ impl Agent {
         let system = crate::prompt::system_prompt(&self.cwd, self.mode);
 
         loop {
+            if crate::compact::needed(&self.provider, self.context_tokens) {
+                self.compact(tx, cancel).await;
+                if cancel.is_cancelled() {
+                    break;
+                }
+            }
             let req = Request {
                 system: &system,
                 messages: &self.history,
@@ -194,6 +206,7 @@ impl Agent {
                 }
             };
             self.usage.add(out.usage);
+            self.context_tokens = out.context_tokens;
             let _ = tx.send(AgentEvent::Usage(self.usage));
 
             let calls: Vec<(String, String, Value)> = out
@@ -274,6 +287,26 @@ impl Agent {
         let _ = tx.send(AgentEvent::TurnEnded);
     }
 
+    /// Replaces older history with a summary. Failures are reported and the
+    /// conversation continues uncompacted.
+    pub async fn compact(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>, cancel: &CancellationToken) {
+        match crate::compact::compact(&self.http, &self.provider, &self.history, &self.state.todos, cancel).await {
+            Ok(Some(c)) => {
+                self.usage.add(c.usage);
+                self.history = c.history;
+                // Unknown until the next request reports it.
+                self.context_tokens = 0;
+                let _ = tx.send(AgentEvent::Usage(self.usage));
+                let _ = tx.send(AgentEvent::Compacted { summarized: c.summarized, kept: self.history.len() - 1 });
+            }
+            Ok(None) => {}
+            Err(e) if !cancel.is_cancelled() => {
+                let _ = tx.send(AgentEvent::Error(format!("compaction failed: {e:#}")));
+            }
+            Err(_) => {}
+        }
+    }
+
     /// Returns `Some(reason)` when the call must not run.
     async fn check_permission(
         &mut self,
@@ -342,6 +375,8 @@ pub enum Command {
     Prompt(String),
     SetMode(Mode),
     SetProvider(ProviderConfig),
+    /// Summarize older history now.
+    Compact,
     Clear,
 }
 
@@ -372,6 +407,16 @@ impl SessionHandle {
                     }
                     Command::SetMode(m) => agent.mode = m,
                     Command::SetProvider(p) => agent.provider = p,
+                    Command::Compact => {
+                        let token = CancellationToken::new();
+                        *slot.lock().unwrap() = token.clone();
+                        let _ = ev_tx.send(AgentEvent::TurnStarted);
+                        agent.compact(&ev_tx, &token).await;
+                        if let Err(e) = agent.save() {
+                            let _ = ev_tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
+                        }
+                        let _ = ev_tx.send(AgentEvent::TurnEnded);
+                    }
                     Command::Clear => {
                         agent.clear();
                         let _ = ev_tx.send(AgentEvent::Usage(agent.usage));
