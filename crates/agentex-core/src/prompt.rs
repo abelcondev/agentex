@@ -23,13 +23,18 @@ or changed, with file paths and the details it needs to act on it.";
 
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 
-pub fn system_prompt(cwd: &Path, mode: Mode) -> String {
+/// The main agent's system prompt; `memory` is its memory directory, if any
+/// (see [`crate::memory`]).
+pub fn system_prompt(cwd: &Path, mode: Mode, memory: Option<&Path>) -> String {
     let mut s = String::from(BASE);
     s.push_str(&environment(cwd));
     if mode == Mode::Plan {
         s.push_str(
             "\n\nPlan mode is on: you may only read and search. Investigate, then call exit_plan_mode with a concrete step-by-step plan for the user to approve. Once they approve it, you can make changes.",
         );
+    }
+    if let Some(root) = memory {
+        s.push_str(&crate::memory::section(root));
     }
     if let Some(text) = project_instructions(cwd) {
         s.push_str(&text);

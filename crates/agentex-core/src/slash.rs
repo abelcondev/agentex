@@ -457,6 +457,7 @@ mod tests {
             mcp_servers: BTreeMap::new(),
             web_search: None,
             followup: Default::default(),
+            memory: true,
         }
     }
 

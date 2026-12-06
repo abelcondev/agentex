@@ -359,6 +359,7 @@ impl AgentexApp {
         let agent = Agent::new(provider.clone(), cwd.clone())
             .with_mcp(mcp.clone())
             .with_web_search(config.web_search.clone())
+            .with_memory(config.memory)
             .with_permissions(permissions)
             .with_hooks(hooks);
         let session_id = agent.session_id.clone();
@@ -446,6 +447,7 @@ impl AgentexApp {
         let (hooks, hooks_error) = load_hooks(&agent.cwd);
         let agent = agent
             .with_web_search(self.config.web_search.clone())
+            .with_memory(self.config.memory)
             .with_permissions(permissions)
             .with_hooks(hooks);
         self.session.cancel();
