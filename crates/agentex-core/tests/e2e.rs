@@ -260,6 +260,7 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         AgentEvent::TextDelta(t) => format!("text:{t}"),
         AgentEvent::ThinkingDelta(t) => format!("thinking:{t}"),
         AgentEvent::ToolCall { name, summary, .. } => format!("call:{name}:{summary}"),
+        AgentEvent::ToolOutput { text, .. } => format!("output:{text}"),
         AgentEvent::ToolResult {
             content, is_error, ..
         } => format!("{}:{content}", if *is_error { "error" } else { "ok" }),
@@ -386,7 +387,7 @@ async fn anthropic_parallel_tools_round_trip() {
     assert_eq!(first.headers["anthropic-version"], "2023-06-01");
     assert_eq!(first.body["model"], "mock-model");
     assert_eq!(first.body["stream"], true);
-    assert_eq!(first.body["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(first.body["tools"].as_array().unwrap().len(), 9);
     assert_eq!(
         first.body["messages"],
         json!([{ "role": "user", "content": [{ "type": "text", "text": "read the files" }] }])
@@ -470,7 +471,7 @@ async fn openai_parallel_tools_round_trip() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].path, "/chat/completions");
     assert_eq!(reqs[0].headers["authorization"], "Bearer test-key");
-    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 9);
     assert_eq!(reqs[0].body["messages"][0]["role"], "system");
 
     let msgs = reqs[1].body["messages"].as_array().unwrap();
@@ -542,9 +543,11 @@ async fn permission_flow_allow_always_and_deny() {
             "turn_started",
             "call:bash:echo one",
             "ask:bash:echo one",
+            "output:one\n",
             "ok:one\n",
             // Allowed for the rest of the session: no second prompt.
             "call:bash:echo two",
+            "output:two\n",
             "ok:two\n",
             "call:write:new.txt",
             "ask:write:new.txt [diff]",
@@ -842,4 +845,110 @@ async fn cancel_running_command() {
     );
     assert_eq!(agent.history.len(), 3);
     assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn bash_output_streams_before_the_result() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_tool(
+                    0,
+                    "t1",
+                    "bash",
+                    &[r#"{"command": "echo one; sleep 0.5; echo two"}"#],
+                ),
+                a_stop("tool_use", 5),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(anthropic(
+            [a_start(20), a_text(0, &["Done."]), a_stop("end_turn", 2)].concat(),
+        )),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Bypass);
+    let started = std::time::Instant::now();
+    let mut first_line_at = None;
+    let (_, events) = run_turn(agent, "run it", |ev, _| {
+        if ev == "output:one\n" {
+            first_line_at = Some(started.elapsed());
+        }
+        None
+    })
+    .await;
+
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:bash:echo one; sleep 0.5; echo two",
+            "output:one\n",
+            "output:two\n",
+            "ok:one\ntwo\n",
+            "text:Done.",
+            "turn_ended",
+        ]
+    );
+    // The first line arrived while the command was still sleeping.
+    assert!(started.elapsed() - first_line_at.unwrap() >= Duration::from_millis(400));
+}
+
+#[tokio::test]
+async fn background_shell_across_tool_calls() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_tool(
+                    0,
+                    "t1",
+                    "bash",
+                    &[r#"{"command": "echo listening; sleep 30", "run_in_background": true}"#],
+                ),
+                a_stop("tool_use", 5),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_tool(0, "t2", "bash", &[r#"{"command": "sleep 0.3"}"#]),
+                a_tool(1, "t3", "bash_output", &[r#"{"shell_id": "shell_1"}"#]),
+                a_tool(2, "t4", "kill_shell", &[r#"{"shell_id": "shell_1"}"#]),
+                a_stop("tool_use", 5),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(anthropic(
+            [a_start(20), a_text(0, &["Stopped."]), a_stop("end_turn", 2)].concat(),
+        )),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Bypass);
+    let started = std::time::Instant::now();
+    let (_, events) = run_turn(agent, "start the server", no_permissions).await;
+
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:bash:echo listening; sleep 30 (background)",
+            "ok:Started background shell shell_1. Read its output with bash_output, stop it with kill_shell.",
+            "call:bash:sleep 0.3",
+            "ok:(no output)",
+            "call:bash_output:shell_1",
+            "ok:listening\n[shell_1 still running]",
+            "call:kill_shell:shell_1",
+            "ok:Killed shell_1: echo listening; sleep 30",
+            "text:Stopped.",
+            "turn_ended",
+        ]
+    );
 }

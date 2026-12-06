@@ -6,6 +6,7 @@ pub mod message;
 pub mod prompt;
 pub mod provider;
 pub mod session;
+pub mod shell;
 pub mod tools;
 
 pub use agent::{Agent, AgentEvent, Command, Decision, Mode, SessionHandle};

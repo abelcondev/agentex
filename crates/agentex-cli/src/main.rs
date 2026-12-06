@@ -228,6 +228,8 @@ async fn run_turn(
     let mut thinking = false;
     // Whether the current response has printed text that a retry would discard.
     let mut streamed = false;
+    // The running tool call printed its output live.
+    let mut live = false;
     let mut usage = None;
     loop {
         let ev = tokio::select! {
@@ -264,9 +266,16 @@ async fn run_turn(
                 ..
             } => {
                 streamed = false;
+                live = false;
                 println!("\n{CYAN}● {name}{RESET} {summary}");
                 if let Some(d) = diff {
                     print_diff(&d);
+                }
+            }
+            AgentEvent::ToolOutput { text, .. } => {
+                live = true;
+                for l in text.lines() {
+                    println!("{DIM}  │ {l}{RESET}");
                 }
             }
             AgentEvent::ToolResult {
@@ -274,11 +283,20 @@ async fn run_turn(
             } => {
                 let color = if is_error { RED } else { DIM };
                 let lines: Vec<&str> = content.lines().collect();
-                for l in lines.iter().take(6) {
-                    println!("{color}  │ {l}{RESET}");
-                }
-                if lines.len() > 6 {
-                    println!("{DIM}  │ … {} more lines{RESET}", lines.len() - 6);
+                if std::mem::take(&mut live) {
+                    // Already shown as it came; only say how it ended
+                    // ("[exit code 1]", "[timed out …]") or why it failed.
+                    let last = lines.last().copied().unwrap_or("");
+                    if is_error || last.starts_with('[') {
+                        println!("{color}  │ {last}{RESET}");
+                    }
+                } else {
+                    for l in lines.iter().take(6) {
+                        println!("{color}  │ {l}{RESET}");
+                    }
+                    if lines.len() > 6 {
+                        println!("{DIM}  │ … {} more lines{RESET}", lines.len() - 6);
+                    }
                 }
             }
             AgentEvent::PermissionRequest {

@@ -1,0 +1,404 @@
+//! Running shell commands: in the foreground with output streamed line by
+//! line, or in the background, where output is buffered until the model reads
+//! it with `bash_output`.
+
+use std::collections::BTreeMap;
+use std::process::ExitStatus;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use tokio::io::AsyncReadExt;
+use tokio::process::{Child, ChildStdout};
+use tokio_util::sync::CancellationToken;
+
+/// Output kept per background shell; older output is dropped first.
+const MAX_BACKGROUND_BYTES: usize = 1 << 20;
+/// A partial line this long is streamed without waiting for its newline.
+const MAX_PENDING_BYTES: usize = 4096;
+
+fn spawn(command: &str, cwd: &std::path::Path) -> Result<(Child, ChildStdout)> {
+    let mut cmd = tokio::process::Command::new("bash");
+    cmd.arg("-c")
+        // Merge stderr into stdout so output keeps its order.
+        .arg(format!("exec 2>&1\n{command}"))
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // Its own process group, so killing it also stops what it started
+    // (a dev server's children, a pipeline).
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().context("failed to spawn bash")?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    Ok((child, stdout))
+}
+
+/// Kills the child and its process group.
+async fn kill(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // SAFETY: plain syscall; pid is our child's, which leads its own group.
+        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+    }
+    let _ = child.kill().await;
+}
+
+fn describe_exit(status: ExitStatus) -> String {
+    match status.code() {
+        Some(0) => "exited with code 0".into(),
+        Some(c) => format!("exit code {c}"),
+        None => "killed by a signal".into(),
+    }
+}
+
+/// Splits streamed bytes into whole lines for `on_output`.
+struct LineSplitter {
+    pending: Vec<u8>,
+}
+
+impl LineSplitter {
+    fn push(&mut self, bytes: &[u8], on_output: &mut (dyn FnMut(&str) + Send)) {
+        self.pending.extend_from_slice(bytes);
+        let cut = match self.pending.iter().rposition(|&b| b == b'\n') {
+            Some(nl) => nl + 1,
+            None if self.pending.len() >= MAX_PENDING_BYTES => self.pending.len(),
+            None => return,
+        };
+        let rest = self.pending.split_off(cut);
+        on_output(&String::from_utf8_lossy(&self.pending));
+        self.pending = rest;
+    }
+
+    fn finish(&mut self, on_output: &mut (dyn FnMut(&str) + Send)) {
+        if !self.pending.is_empty() {
+            on_output(&String::from_utf8_lossy(&self.pending));
+            self.pending.clear();
+        }
+    }
+}
+
+/// Runs `command` to completion (or timeout/cancel), streaming its output.
+pub async fn run(
+    command: &str,
+    cwd: &std::path::Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    on_output: &mut (dyn FnMut(&str) + Send),
+) -> Result<String> {
+    let (mut child, mut stdout) = spawn(command, cwd)?;
+    let mut buf = Vec::new();
+    let mut lines = LineSplitter {
+        pending: Vec::new(),
+    };
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    let mut chunk = [0u8; 8192];
+    let ending = loop {
+        tokio::select! {
+            _ = cancel.cancelled() => {
+                kill(&mut child).await;
+                bail!("cancelled by user");
+            }
+            _ = &mut deadline => {
+                kill(&mut child).await;
+                break format!("[timed out after {}s]", timeout.as_secs());
+            }
+            n = stdout.read(&mut chunk) => {
+                let n = n?;
+                if n == 0 {
+                    // Output closed; the process is exiting (or detached it).
+                    let status = tokio::select! {
+                        _ = cancel.cancelled() => {
+                            kill(&mut child).await;
+                            bail!("cancelled by user");
+                        }
+                        s = child.wait() => s?,
+                    };
+                    break if status.success() { String::new() } else { format!("[{}]", describe_exit(status)) };
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                lines.push(&chunk[..n], on_output);
+            }
+        }
+    };
+    lines.finish(on_output);
+    let mut out = String::from_utf8_lossy(&buf).into_owned();
+    if out.trim().is_empty() {
+        out = "(no output)".into();
+    }
+    if !ending.is_empty() {
+        out.push('\n');
+        out.push_str(&ending);
+    }
+    Ok(out)
+}
+
+/// Output of a background shell. Offsets are absolute, counted from its start.
+#[derive(Default)]
+struct OutputBuf {
+    text: String,
+    /// Absolute offset of `text[0]`; older output was dropped.
+    start: usize,
+    /// How far the model has read.
+    read: usize,
+    /// Set once the process has ended.
+    exit: Option<String>,
+}
+
+impl OutputBuf {
+    fn push(&mut self, s: &str) {
+        self.text.push_str(s);
+        if self.text.len() > MAX_BACKGROUND_BYTES {
+            let mut cut = self.text.len() - MAX_BACKGROUND_BYTES;
+            while !self.text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.text.drain(..cut);
+            self.start += cut;
+        }
+    }
+
+    /// Output not yet read, and marks it read.
+    fn take_new(&mut self) -> (String, usize) {
+        let dropped = self.start.saturating_sub(self.read);
+        let from = self.read.max(self.start) - self.start;
+        let new = self.text[from..].to_string();
+        self.read = self.start + self.text.len();
+        (new, dropped)
+    }
+}
+
+struct Background {
+    command: String,
+    output: Arc<Mutex<OutputBuf>>,
+    stop: CancellationToken,
+}
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+
+/// Background shells started this session. Dropping it kills them.
+#[derive(Default)]
+pub struct Shells {
+    next: u32,
+    running: BTreeMap<String, Background>,
+}
+
+impl Shells {
+    /// Starts `command` in the background and returns its id.
+    pub fn start(&mut self, command: &str, cwd: &std::path::Path) -> Result<String> {
+        let (mut child, mut stdout) = spawn(command, cwd)?;
+        self.next += 1;
+        let id = format!("shell_{}", self.next);
+        let output = Arc::new(Mutex::new(OutputBuf::default()));
+        let stop = CancellationToken::new();
+        let (out, token) = (output.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut lines = LineSplitter {
+                pending: Vec::new(),
+            };
+            let mut push = |s: &str| out.lock().unwrap().push(s);
+            let mut chunk = [0u8; 8192];
+            let exit = loop {
+                tokio::select! {
+                    _ = token.cancelled() => {
+                        kill(&mut child).await;
+                        break "killed".to_string();
+                    }
+                    n = stdout.read(&mut chunk) => match n {
+                        Ok(n) if n > 0 => lines.push(&chunk[..n], &mut push),
+                        _ => {
+                            let status = tokio::select! {
+                                _ = token.cancelled() => {
+                                    kill(&mut child).await;
+                                    break "killed".to_string();
+                                }
+                                s = child.wait() => s,
+                            };
+                            break match status {
+                                Ok(s) => describe_exit(s),
+                                Err(e) => format!("failed: {e}"),
+                            };
+                        }
+                    }
+                }
+            };
+            lines.finish(&mut push);
+            out.lock().unwrap().exit = Some(exit);
+        });
+        self.running.insert(
+            id.clone(),
+            Background {
+                command: command.to_string(),
+                output,
+                stop,
+            },
+        );
+        Ok(id)
+    }
+
+    /// New output of a background shell since the last read, with its status.
+    pub fn read(&mut self, id: &str) -> Result<String> {
+        let Some(shell) = self.running.get(id) else {
+            bail!("no background shell '{id}'{}", self.list_hint());
+        };
+        let (new, dropped, exit) = {
+            let mut buf = shell.output.lock().unwrap();
+            let (new, dropped) = buf.take_new();
+            (new, dropped, buf.exit.clone())
+        };
+        let mut out = String::new();
+        if dropped > 0 {
+            out.push_str(&format!("[{dropped} bytes of older output dropped]\n"));
+        }
+        out.push_str(if new.is_empty() {
+            "(no new output)"
+        } else {
+            &new
+        });
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        match exit {
+            Some(e) => {
+                out.push_str(&format!("[{id} {e}]"));
+                // Finished and fully read: forget it.
+                self.running.remove(id);
+            }
+            None => out.push_str(&format!("[{id} still running]")),
+        }
+        Ok(out)
+    }
+
+    pub fn kill(&mut self, id: &str) -> Result<String> {
+        let Some(shell) = self.running.remove(id) else {
+            bail!("no background shell '{id}'{}", self.list_hint());
+        };
+        let done = shell.output.lock().unwrap().exit.is_some();
+        Ok(if done {
+            format!("{id} had already finished: {}", shell.command)
+        } else {
+            format!("Killed {id}: {}", shell.command)
+        })
+    }
+
+    fn list_hint(&self) -> String {
+        if self.running.is_empty() {
+            return "; none are running".into();
+        }
+        let ids: Vec<&str> = self.running.keys().map(String::as_str).collect();
+        format!("; known: {}", ids.join(", "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splitter_emits_whole_lines() {
+        let mut got = Vec::new();
+        let mut f = |s: &str| got.push(s.to_string());
+        let mut l = LineSplitter {
+            pending: Vec::new(),
+        };
+        l.push(b"a\nb", &mut f);
+        l.push(b"c\nd\n", &mut f);
+        l.push(b"tail", &mut f);
+        l.finish(&mut f);
+        assert_eq!(got, ["a\n", "bc\nd\n", "tail"]);
+    }
+
+    #[test]
+    fn buffer_drops_oldest_and_reports_it() {
+        let mut b = OutputBuf::default();
+        b.push(&"x".repeat(MAX_BACKGROUND_BYTES));
+        b.push("yz");
+        let (new, dropped) = b.take_new();
+        assert_eq!(dropped, 2);
+        assert!(new.ends_with("yz") && new.len() == MAX_BACKGROUND_BYTES);
+        b.push("more");
+        assert_eq!(b.take_new(), ("more".to_string(), 0));
+    }
+
+    #[tokio::test]
+    async fn streams_lines_as_they_arrive() {
+        let dir = std::env::temp_dir();
+        let start = std::time::Instant::now();
+        let mut first_at = None;
+        let mut chunks = Vec::new();
+        let mut f = |s: &str| {
+            first_at.get_or_insert(start.elapsed());
+            chunks.push(s.to_string());
+        };
+        let out = run(
+            "echo one; sleep 1; echo two",
+            &dir,
+            Duration::from_secs(10),
+            &CancellationToken::new(),
+            &mut f,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out, "one\ntwo\n");
+        assert_eq!(chunks, ["one\n", "two\n"]);
+        assert!(first_at.unwrap() < Duration::from_millis(800));
+    }
+
+    #[tokio::test]
+    async fn timeout_keeps_output_and_kills_children() {
+        let dir = std::env::temp_dir();
+        let marker = dir.join(format!("agentex-shell-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let cmd = format!("echo started; (sleep 2; touch {}) & wait", marker.display());
+        let out = run(
+            &cmd,
+            &dir,
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.contains("started") && out.contains("timed out after 1s"),
+            "{out}"
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert!(!marker.exists(), "child of the killed command kept running");
+    }
+
+    #[tokio::test]
+    async fn background_shell_lifecycle() {
+        let dir = std::env::temp_dir();
+        let mut shells = Shells::default();
+        let id = shells
+            .start("echo ready; sleep 0.3; echo done", &dir)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let first = shells.read(&id).unwrap();
+        assert!(
+            first.contains("ready") && first.contains("still running"),
+            "{first}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let second = shells.read(&id).unwrap();
+        assert!(
+            !second.contains("ready")
+                && second.contains("done")
+                && second.contains("exited with code 0"),
+            "{second}"
+        );
+        // Finished and read: gone.
+        assert!(shells.read(&id).is_err());
+
+        let id = shells.start("sleep 30", &dir).unwrap();
+        assert!(shells.kill(&id).unwrap().starts_with("Killed"));
+        assert!(shells.kill(&id).is_err());
+    }
+}
