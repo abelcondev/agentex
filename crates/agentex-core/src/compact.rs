@@ -149,6 +149,18 @@ fn todo_list(todos: &[Todo]) -> String {
         .join("\n")
 }
 
+/// The request for the summary; the user's `/compact` instructions, if any,
+/// go after it as in ZCode ("Additional Instructions:").
+fn summary_prompt(transcript: &str, instructions: Option<&str>) -> String {
+    let mut prompt = format!(
+        "Summarize this coding session transcript.\n\n<transcript>{transcript}\n</transcript>"
+    );
+    if let Some(extra) = instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str(&format!("\n\nAdditional Instructions:\n{extra}"));
+    }
+    prompt
+}
+
 pub struct Compacted {
     pub history: Vec<Message>,
     pub usage: Usage,
@@ -159,25 +171,40 @@ pub struct Compacted {
     pub new_index: Vec<Option<usize>>,
 }
 
-/// Summarizes everything before the split point. Thinking blocks in the kept
-/// tail are dropped: their signatures are bound to the original history, which
-/// no longer exists after the rewrite.
+/// What started a compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger<'a> {
+    /// The context is nearly full: the recent tail is kept verbatim.
+    Auto,
+    /// `/compact [instructions]`: as in ZCode, the whole history is
+    /// summarized, following the instructions if given.
+    Manual(Option<&'a str>),
+}
+
+/// Summarizes everything before the split point ([`Trigger::Auto`]) or the
+/// whole history ([`Trigger::Manual`]). Thinking blocks in the kept tail are
+/// dropped: their signatures are bound to the original history, which no
+/// longer exists after the rewrite.
 pub async fn compact(
     http: &reqwest::Client,
     cfg: &ProviderConfig,
     history: &[Message],
     todos: &[Todo],
+    trigger: Trigger<'_>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<Option<Compacted>> {
-    let Some(cut) = split_point(history, cfg.context_window) else {
+    let (cut, instructions) = match trigger {
+        Trigger::Auto => (split_point(history, cfg.context_window), None),
+        Trigger::Manual(instructions) => {
+            ((!history.is_empty()).then_some(history.len()), instructions)
+        }
+    };
+    let Some(cut) = cut else {
         return Ok(None);
     };
     // About 3 chars per token, using at most half the window for the input.
     let max_chars = (cfg.context_window / 2 * 3) as usize;
-    let prompt = format!(
-        "Summarize this coding session transcript.\n\n<transcript>{}\n</transcript>",
-        transcript(&history[..cut], max_chars)
-    );
+    let prompt = summary_prompt(&transcript(&history[..cut], max_chars), instructions);
     let messages = [Message::user_text(prompt)];
     let req = Request {
         system: SYSTEM,
@@ -289,6 +316,15 @@ mod tests {
         assert!(t.len() < 2000);
         let short = transcript(&h, 300);
         assert!(short.starts_with("[… earliest part omitted]"));
+    }
+
+    #[test]
+    fn instructions_go_after_the_transcript() {
+        let plain = summary_prompt("T", None);
+        assert!(!plain.contains("Additional Instructions"));
+        assert_eq!(summary_prompt("T", Some("  ")), plain);
+        let p = summary_prompt("T", Some(" keep the API notes "));
+        assert!(p.ends_with("</transcript>\n\nAdditional Instructions:\nkeep the API notes"));
     }
 
     #[test]

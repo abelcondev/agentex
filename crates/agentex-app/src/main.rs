@@ -641,9 +641,12 @@ impl AgentexApp {
             }
         }
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
-        if text == "/compact" && self.attachments.is_empty() {
+        if command == "/compact" && self.attachments.is_empty() {
+            let args = text.trim()["/compact".len()..].trim();
             self.running = true;
-            self.session.send(Command::Compact);
+            self.session.send(Command::Compact(
+                (!args.is_empty()).then(|| args.to_string()),
+            ));
             cx.notify();
             return;
         }

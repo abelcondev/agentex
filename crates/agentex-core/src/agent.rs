@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ask::{Answers, Question};
 use crate::checkpoint::{self, Action, Checkpoint, Scope};
+use crate::compact::Trigger;
 use crate::config::{ProviderConfig, SearchApi};
 use crate::followup::{Followup, Inbox, Pending};
 use crate::hooks::{self, Event as HookEvent, Hooks, Permission, RequestDecision};
@@ -685,7 +686,7 @@ impl Agent {
                 system_mode = self.mode;
             }
             if crate::compact::needed(&self.provider, self.context_tokens) {
-                self.compact(tx, cancel).await;
+                let _ = self.compact(tx, cancel, Trigger::Auto).await;
                 if cancel.is_cancelled() {
                     break;
                 }
@@ -1472,18 +1473,21 @@ impl Agent {
         results
     }
 
-    /// Replaces older history with a summary. Failures are reported and the
-    /// conversation continues uncompacted.
+    /// Replaces older history (all of it for `/compact`) with a summary.
+    /// Failures are reported and the conversation continues uncompacted.
+    /// `false` when there was nothing to summarize.
     pub async fn compact(
         &mut self,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
-    ) {
+        trigger: Trigger<'_>,
+    ) -> bool {
         match crate::compact::compact(
             &self.http,
             &self.provider,
             &self.history,
             &self.state.todos,
+            trigger,
             cancel,
         )
         .await
@@ -1504,12 +1508,13 @@ impl Agent {
                     kept: self.history.len() - 1,
                 });
             }
-            Ok(None) => {}
+            Ok(None) => return false,
             Err(e) if !cancel.is_cancelled() => {
                 let _ = tx.send(AgentEvent::Error(format!("compaction failed: {e:#}")));
             }
             Err(_) => {}
         }
+        true
     }
 
     /// Returns `Some(reason)` when the call must not run: the [verdict](
@@ -1916,8 +1921,9 @@ pub enum Command {
     Prompt(Prompt),
     SetMode(Mode),
     SetProvider(ProviderConfig),
-    /// Summarize older history now.
-    Compact,
+    /// Summarize older history now, following the instructions if given
+    /// (`/compact [instructions]`).
+    Compact(Option<String>),
     Clear,
     /// Go on in a copy of the session (up to before checkpoint `id`'s prompt
     /// if given); answered with [`AgentEvent::Forked`] or [`AgentEvent::Error`].
@@ -2004,11 +2010,16 @@ impl SessionHandle {
                     Command::RunPending => run(&mut agent, None, &queue, &slot, &ev_tx).await,
                     Command::SetMode(m) => agent.set_mode(m),
                     Command::SetProvider(p) => agent.provider = p,
-                    Command::Compact => {
+                    Command::Compact(instructions) => {
                         let token = CancellationToken::new();
                         *slot.lock().unwrap() = token.clone();
                         let _ = ev_tx.send(AgentEvent::TurnStarted);
-                        agent.compact(&ev_tx, &token).await;
+                        let trigger = Trigger::Manual(instructions.as_deref());
+                        if !agent.compact(&ev_tx, &token, trigger).await {
+                            let _ = ev_tx.send(AgentEvent::Notice(
+                                "Nothing to compact: the conversation is empty.".into(),
+                            ));
+                        }
                         if let Err(e) = agent.save() {
                             let _ = ev_tx
                                 .send(AgentEvent::Error(format!("could not save session: {e:#}")));

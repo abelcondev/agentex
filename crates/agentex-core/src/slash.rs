@@ -96,9 +96,12 @@ pub const COMMANDS: &[Entry] = &[
     Entry {
         name: "compact",
         aliases: &[],
-        usage: "/compact",
-        summary: "Compact the current conversation.",
-        details: &["Replaces the older history with a summary to free up context."],
+        usage: "/compact [instructions]",
+        summary: "Compact the current conversation with optional instructions.",
+        details: &[
+            "Replaces the older history with a summary to free up context.",
+            "Instructions after the command are passed to the summary, e.g. /compact keep the API decisions.",
+        ],
         only: None,
     },
     Entry {

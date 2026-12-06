@@ -67,7 +67,7 @@ async fn main() -> Result<()> {
                      lines typed while the agent works are sent as followup = \"queue\" (the\n\
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
                      commands: /help [command]  /init [notes]  /new  /resume [ID|latest]  /continue\n          \
-                     /fork [ID|latest]  /rewind  /compact  /mcp  /exit\n          \
+                     /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
                      /model [list|provider|provider/model|model]  /mode [ask|edits|plan|bypass]"
                 );
                 return Ok(());
@@ -209,8 +209,11 @@ async fn main() -> Result<()> {
                         }
                         continue;
                     }
-                    Some(l) if l.trim() == "/compact" => {
-                        session.send(Command::Compact);
+                    Some(l) if is_command(&l, "/compact") => {
+                        let args = l.trim()["/compact".len()..].trim();
+                        session.send(Command::Compact(
+                            (!args.is_empty()).then(|| args.to_string()),
+                        ));
                         run_turn(
                             &session,
                             &mut events,
