@@ -43,6 +43,14 @@ pub(crate) const NEVER: &[&str] = &[
     crate::ask::TOOL,
     crate::plan::ENTER_TOOL,
     crate::plan::EXIT_TOOL,
+    crate::control::LIST,
+    crate::control::READ,
+    crate::control::CREATE,
+    crate::control::FORK,
+    crate::control::SEND,
+    crate::control::WAIT,
+    crate::control::INTERRUPT,
+    crate::control::RENAME,
 ];
 
 const EXPLORE_TOOLS: &[&str] = &[

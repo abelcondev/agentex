@@ -16,7 +16,8 @@ agent, without the browser, emulator, document or presentation plugins.
 `bash` (with `bash_output`/`kill_shell` for background commands), `read`,
 `write`, `edit`, `glob`, `grep`, `todo_write`, `web_fetch`,
 [`web_search`](#web-search), `ask_user_question`, [`skill`](#skills), `agent` and
-`send_message` ([subagents](#subagents)), plus the tools of any configured
+`send_message` ([subagents](#subagents)), the [session tools](#session-tools),
+plus the tools of any configured
 [MCP servers](#mcp-servers-optional). `glob` and
 `grep` respect `.gitignore`. `edit` and `write` require the file to have been
 read first.
@@ -43,7 +44,8 @@ foreground subagents.
 As in ZCode, `subagent_type` picks the kind of agent:
 
 - `general-purpose` (the default): every tool but `agent`, `send_message`,
-  `ask_user_question` and the plan mode tools, and the main system prompt;
+  `ask_user_question`, the plan mode tools and the session tools, and the
+  main system prompt;
 - `Explore`: a read-only search agent (`bash`, `read`, `glob`, `grep`,
   `web_fetch`, `web_search`, `todo_write`) with a prompt of its own and no
   AGENTS.md;
@@ -109,6 +111,32 @@ Every `agent` result carries the agent's id. `send_message` (`to`,
 `message`) continues an agent that stopped, with its context, in the
 background (a notification follows), or adds a message to a running
 background agent's work at its next step.
+
+### Session tools
+
+As in ZCode, the main agent can orchestrate the other sessions of its
+workspace (the folder it runs in):
+
+- `list_sessions` (`query` filters by title), `read_session` (`view`
+  `summary` or `messages`; each message has an id like `m3`);
+- `create_session` (`prompt`, optional `model`) and `send_to_session`
+  (`sessionId`, `prompt`) start work in another session, and return an
+  operation that `wait_sessions` (`operations`, `mode` `any` or `all`,
+  `timeoutMs`, 30s by default) waits for;
+- `fork_session` copies a session up to a message (an assistant reply that
+  calls no tool) into a new one, without sending anything;
+- `interrupt_session` stops the run `list_sessions` or `wait_sessions` reported
+  (`expectedExecutionId`); `rename_session` sets a title.
+
+Listing, reading and waiting never ask; the others follow the permission
+rules like `bash` (they ask by default, and plan mode refuses them). A session
+the agent creates or sends to runs in the background of the same process,
+with its own mode (a new one gets the caller's) and its own permissions: its
+permission prompts and questions come up in the calling session, saying
+which session asks, and `wait_sessions` reports `needs_attention` meanwhile.
+An agent can't send to or interrupt its own session. Subagents and the
+sessions being controlled don't get these tools; the controlled sessions stop
+with the session that started them.
 
 ### Web search
 
