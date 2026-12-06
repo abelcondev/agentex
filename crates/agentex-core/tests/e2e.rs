@@ -15,6 +15,7 @@ use agentex_core::hooks::{Event as HookEvent, Hook, Hooks};
 use agentex_core::mcp::{Mcp, ServerConfig};
 use agentex_core::message::{Block, Role};
 use agentex_core::permissions::{self, Permissions};
+use agentex_core::plan::PlanReply;
 use agentex_core::{Agent, AgentEvent, Decision, Mode, Prompt, ProviderConfig, Session, session};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -301,6 +302,8 @@ fn describe(ev: &AgentEvent) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(" ")
         ),
+        AgentEvent::PlanApproval { plan, .. } => format!("plan:{plan}"),
+        AgentEvent::ModeChanged(m) => format!("mode:{}", m.label()),
         AgentEvent::HookReview { hooks, .. } => format!("hook_review:{}", hooks.join(" ; ")),
         AgentEvent::Notice(n) => format!("notice:{n}"),
         AgentEvent::Todos(t) => format!("todos:{}", t.len()),
@@ -319,7 +322,8 @@ fn describe(ev: &AgentEvent) -> Option<String> {
 /// `react` sees each one (described) with the turn's cancel token. For a
 /// permission request it returns the decision; `None` leaves it unanswered.
 /// For a question, `Allow` picks every question's first option and `Deny`
-/// answers none.
+/// answers none. For a plan, `Allow` approves it and `Deny` keeps planning
+/// with the feedback "use sqlite".
 async fn run_turn(
     agent: Agent,
     prompt: impl Into<Prompt>,
@@ -358,6 +362,13 @@ async fn run_turn(
                                 .collect(),
                         )
                         .unwrap(),
+                    None => unanswered.push(Box::new(reply)),
+                },
+                AgentEvent::PlanApproval { reply, .. } => match decision {
+                    Some(Decision::Deny) => reply
+                        .send(PlanReply::KeepPlanning("use sqlite".into()))
+                        .unwrap(),
+                    Some(_) => reply.send(PlanReply::Approve).unwrap(),
                     None => unanswered.push(Box::new(reply)),
                 },
                 AgentEvent::HookReview { reply, .. } => {
@@ -441,7 +452,7 @@ async fn anthropic_parallel_tools_round_trip() {
     assert_eq!(first.headers["anthropic-version"], "2023-06-01");
     assert_eq!(first.body["model"], "mock-model");
     assert_eq!(first.body["stream"], true);
-    assert_eq!(first.body["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(first.body["tools"].as_array().unwrap().len(), 15);
     assert_eq!(
         first.body["messages"],
         json!([{ "role": "user", "content": [{ "type": "text", "text": "read the files" }] }])
@@ -526,7 +537,7 @@ async fn openai_parallel_tools_round_trip() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].path, "/chat/completions");
     assert_eq!(reqs[0].headers["authorization"], "Bearer test-key");
-    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 13);
+    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 15);
     assert_eq!(reqs[0].body["messages"][0]["role"], "system");
 
     let msgs = reqs[1].body["messages"].as_array().unwrap();
@@ -2799,5 +2810,153 @@ async fn switching_to_a_text_only_model_omits_earlier_images() {
     assert_eq!(
         reqs[1].body["messages"][1],
         json!({ "role": "user", "content": "what is it?\n[Media omitted from provider request because the selected model does not support image input.]" })
+    );
+}
+
+// Model-driven plan mode: enter_plan_mode / exit_plan_mode, as in ZCode.
+
+/// One OpenAI tool call per reply, in order, then "ok".
+async fn mock_steps(calls: &[(&str, &str)]) -> MockProvider {
+    let mut replies: Vec<Reply> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, args))| {
+            Reply::Sse(openai(
+                [
+                    vec![o_call(0, Some((&format!("c{i}"), name)), args)],
+                    o_finish("tool_calls", 10, 10),
+                ]
+                .concat(),
+            ))
+        })
+        .collect();
+    replies.push(Reply::Sse(openai(
+        [vec![o_text("ok")], o_finish("stop", 10, 1)].concat(),
+    )));
+    MockProvider::start(replies).await
+}
+
+fn system_of(mock: &MockProvider, i: usize) -> String {
+    mock.requests()[i].body["messages"][0]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[tokio::test]
+async fn model_enters_plan_mode_and_an_approved_plan_goes_back() {
+    let dir = TempDir::new();
+    let write = r#"{"path": "x.txt", "content": "x"}"#;
+    let mock = mock_steps(&[
+        ("enter_plan_mode", "{}"),
+        ("write", write),
+        ("exit_plan_mode", r#"{"plan": "1. Write x.txt"}"#),
+        ("write", write),
+    ])
+    .await;
+    // Entering needs no permission; accept-edits comes back after approval.
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::AcceptEdits);
+    let (agent, events) = run_turn(agent, "add x", |ev, _| {
+        ev.starts_with("plan:").then_some(Decision::Allow)
+    })
+    .await;
+    assert_eq!(events[1], "call:enter_plan_mode:");
+    assert_eq!(events[2], "mode:Plan");
+    assert!(
+        events[3].starts_with("ok:Entered plan mode."),
+        "{}",
+        events[3]
+    );
+    assert_eq!(
+        events[4..10],
+        [
+            "call:write:x.txt",
+            "error:Refused: plan mode is read-only. Describe the change instead of making it.",
+            "call:exit_plan_mode:1. Write x.txt",
+            "plan:1. Write x.txt",
+            "mode:Accept edits",
+            "ok:User has approved your plan. You can now start coding. Start with updating your todo list if applicable.\n\n## Approved Plan:\n1. Write x.txt",
+        ]
+    );
+    assert_eq!(events[10], "call:write:x.txt");
+    assert!(events[11].starts_with("ok:Wrote"), "{}", events[11]);
+    assert_eq!(agent.mode, Mode::AcceptEdits);
+    assert!(dir.path().join("x.txt").exists());
+    // The system prompt follows the mode within the turn.
+    assert!(!system_of(&mock, 0).contains("Plan mode is on"));
+    assert!(system_of(&mock, 1).contains("Plan mode is on"));
+    assert!(!system_of(&mock, 3).contains("Plan mode is on"));
+    // The approved plan is kept for after compaction.
+    let note = agentex_core::plan::reference(dir.path(), &agent.session_id).unwrap();
+    assert!(note.contains("1. Write x.txt"));
+}
+
+#[tokio::test]
+async fn exit_plan_mode_feedback_outside_plan_mode_and_resume() {
+    let dir = TempDir::new();
+    let exit = r#"{"plan": "1. Use postgres"}"#;
+    // Outside plan mode the call fails without asking.
+    let mock = mock_calls(&[("exit_plan_mode", exit)]).await;
+    let outside = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(outside, "go", no_permissions).await;
+    assert_eq!(
+        events[2],
+        format!("error:Error: {}", agentex_core::plan::NOT_IN_PLAN_MODE)
+    );
+
+    // Not approved: still in plan mode, and the model gets the feedback.
+    let mock = mock_calls(&[("exit_plan_mode", exit)]).await;
+    let mut planner = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    planner.set_mode(Mode::Plan);
+    let (planner, events) = run_turn(planner, "go", |ev, _| {
+        ev.starts_with("plan:").then_some(Decision::Deny)
+    })
+    .await;
+    assert!(
+        events[3].starts_with("error:Error: The user did not approve the plan")
+            && events[3].ends_with("User feedback:\nuse sqlite"),
+        "{}",
+        events[3]
+    );
+    assert_eq!(planner.mode, Mode::Plan);
+    assert!(agentex_core::plan::reference(dir.path(), &planner.session_id).is_none());
+
+    // A resumed session still knows the mode to go back to.
+    let session = planner.to_session();
+    let mock = mock_calls(&[("exit_plan_mode", exit)]).await;
+    let cfg = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).provider;
+    let resumed = Agent::resume(session, cfg);
+    let (resumed, events) = run_turn(resumed, "again", |ev, _| {
+        ev.starts_with("plan:").then_some(Decision::Allow)
+    })
+    .await;
+    assert!(events.contains(&"mode:Bypass".to_string()), "{events:?}");
+    assert_eq!(resumed.mode, Mode::Bypass);
+}
+
+#[tokio::test]
+async fn subagents_do_not_get_the_plan_mode_tools() {
+    let dir = TempDir::new();
+    let mock = mock_calls(&[(
+        "agent",
+        r#"{"description": "look", "prompt": "look around"}"#,
+    )])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let _ = run_turn(agent, "go", no_permissions).await;
+    let names = |i: usize| -> Vec<String> {
+        mock.requests()[i].body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert!(names(0).contains(&"exit_plan_mode".to_string()));
+    // The subagent's request comes second.
+    assert!(
+        !names(1).iter().any(|n| n.contains("plan_mode")),
+        "{:?}",
+        names(1)
     );
 }

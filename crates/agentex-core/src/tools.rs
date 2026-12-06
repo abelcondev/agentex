@@ -1,7 +1,8 @@
 //! The built-in tool set: bash (with bash_output/kill_shell for background
 //! shells), read, write, edit, glob, grep, todo_write, skill (see
-//! [`crate::skills`]), web_fetch, web_search and ask_user_question (run by the
-//! agent, see [`crate::web`], [`crate::search`] and [`crate::ask`]), and agent (run by [`crate::agent`]
+//! [`crate::skills`]), web_fetch, web_search, ask_user_question and the plan
+//! mode tools (run by the agent, see [`crate::web`], [`crate::search`],
+//! [`crate::ask`] and [`crate::plan`]), and agent (run by [`crate::agent`]
 //! itself, since it needs a whole agent loop).
 
 use std::collections::HashSet;
@@ -272,6 +273,9 @@ When to use: when you have independent work to run in parallel (call agent sever
         crate::ask::spec(),
         crate::skills::spec(),
     ]
+    .into_iter()
+    .chain(crate::plan::specs())
+    .collect()
 }
 
 /// One-line description of a call, for transcripts and permission prompts.
@@ -289,6 +293,12 @@ pub fn summarize(name: &str, input: &Value) -> String {
         crate::search::TOOL => s("query"),
         crate::ask::TOOL => crate::ask::summarize(input),
         crate::skills::TOOL => s("skill"),
+        crate::plan::ENTER_TOOL => String::new(),
+        crate::plan::EXIT_TOOL => input["plan"]
+            .as_str()
+            .and_then(|p| p.lines().find(|l| !l.trim().is_empty()))
+            .map(|l| truncate(l.trim(), 120).to_string())
+            .unwrap_or_default(),
         "grep" => match input["path"].as_str() {
             Some(p) => format!("{} in {p}", s("pattern")),
             None => s("pattern"),

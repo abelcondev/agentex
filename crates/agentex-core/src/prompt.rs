@@ -35,7 +35,7 @@ pub fn system_prompt(cwd: &Path, mode: Mode) -> String {
     ));
     if mode == Mode::Plan {
         s.push_str(
-            "\n\nPlan mode is on: you may only read and search. Investigate, then present a concrete step-by-step plan for the user to approve.",
+            "\n\nPlan mode is on: you may only read and search. Investigate, then call exit_plan_mode with a concrete step-by-step plan for the user to approve. Once they approve it, you can make changes.",
         );
     }
     for name in PROJECT_FILES {

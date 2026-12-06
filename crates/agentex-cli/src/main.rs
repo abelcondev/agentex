@@ -14,6 +14,7 @@ use agentex_core::image::{self, ImageSource};
 use agentex_core::mcp::Mcp;
 use agentex_core::message::{Block, Role};
 use agentex_core::permissions::Permissions;
+use agentex_core::plan::PlanReply;
 use agentex_core::{
     Agent, AgentEvent, Command, Config, Decision, Hooks, Mode, Session, SessionHandle, session,
 };
@@ -126,7 +127,7 @@ async fn main() -> Result<()> {
         .with_permissions(permissions)
         .with_hooks(hooks);
     if let Some(m) = mode {
-        agent.mode = m;
+        agent.set_mode(m);
     }
     println!(
         "{DIM}agentex · {} · {} · mode {} · session {}{RESET}",
@@ -611,6 +612,25 @@ async fn run_turn(
                 }
                 let _ = reply.send(answers);
             }
+            AgentEvent::PlanApproval { plan, reply, .. } => {
+                println!("{CYAN}? the model's plan:{RESET}");
+                for l in plan.lines() {
+                    println!("  {l}");
+                }
+                print!(
+                    "{CYAN}approve it and start? [y]es / [n]o, keep planning / or type what to change:{RESET} "
+                );
+                std::io::stdout().flush()?;
+                // End of input: nobody can approve, so it stays a plan.
+                let answer = stdin.next_line().await?.unwrap_or_else(|| "n".into());
+                let _ = reply.send(match answer.trim() {
+                    // Like a permission prompt, an empty line says yes.
+                    "y" | "yes" | "" => PlanReply::Approve,
+                    "n" | "no" => PlanReply::KeepPlanning(String::new()),
+                    feedback => PlanReply::KeepPlanning(feedback.into()),
+                });
+            }
+            AgentEvent::ModeChanged(m) => println!("\n{DIM}[mode: {}]{RESET}", m.label()),
             AgentEvent::HookReview { hooks, reply } => {
                 println!("{CYAN}? this project's .agentex/config.toml runs these hooks:{RESET}");
                 for h in &hooks {

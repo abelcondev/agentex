@@ -21,6 +21,7 @@ use crate::image::ImageSource;
 use crate::mcp::Mcp;
 use crate::message::{Block, Message, Role, StopReason, Usage};
 use crate::permissions::{self, Behavior, Permissions, Rule};
+use crate::plan::PlanReply;
 use crate::provider::{self, Request, StreamEvent, ToolSpec};
 use crate::session::{self, Session};
 use crate::tools::{self, AGENT_TOOL, Todo, ToolKind, ToolState};
@@ -134,6 +135,16 @@ pub enum AgentEvent {
         questions: Vec<Question>,
         reply: oneshot::Sender<Answers>,
     },
+    /// The model asks the user to approve its plan (exit_plan_mode). Dropping
+    /// `reply` keeps planning, without feedback.
+    PlanApproval {
+        id: String,
+        /// Markdown.
+        plan: String,
+        reply: oneshot::Sender<PlanReply>,
+    },
+    /// The agent changed its own mode (enter_plan_mode, or an approved plan).
+    ModeChanged(Mode),
     /// The project declares hooks the user has not trusted yet. Reply
     /// `true` to trust them (saved for later sessions); dropping `reply`
     /// leaves them off for this session.
@@ -207,6 +218,8 @@ pub struct Agent {
     pub provider: ProviderConfig,
     pub cwd: PathBuf,
     pub mode: Mode,
+    /// The mode an approved plan goes back to; set when plan mode starts.
+    pre_plan_mode: Mode,
     pub history: Vec<Message>,
     pub usage: Usage,
     /// Prompt size of the last request; drives compaction.
@@ -260,6 +273,7 @@ impl Agent {
             provider,
             cwd,
             mode: Mode::Default,
+            pre_plan_mode: Mode::Default,
             history: Vec::new(),
             usage: Usage::default(),
             context_tokens: 0,
@@ -319,12 +333,22 @@ impl Agent {
         agent.session_start = Some("resume");
         agent.created_at = session.created_at;
         agent.mode = session.mode;
+        agent.pre_plan_mode = session.pre_plan_mode.unwrap_or(Mode::Default);
         agent.usage = session.usage;
         agent.state.todos = last_todos(&session.history);
         agent.history = session.history;
         agent.checkpoints = session.checkpoints;
         agent.rewind_notices = session.rewind_notices;
         agent
+    }
+
+    /// Switches mode. Entering plan mode remembers the mode an approved plan
+    /// goes back to.
+    pub fn set_mode(&mut self, mode: Mode) {
+        if mode == Mode::Plan && self.mode != Mode::Plan {
+            self.pre_plan_mode = self.mode;
+        }
+        self.mode = mode;
     }
 
     /// Starts a new conversation (and a new session file).
@@ -349,6 +373,7 @@ impl Agent {
             provider: self.provider.name.clone(),
             model: self.provider.model.clone(),
             mode: self.mode,
+            pre_plan_mode: (self.mode == Mode::Plan).then_some(self.pre_plan_mode),
             created_at: self.created_at,
             updated_at: session::now_ms(),
             usage: self.usage,
@@ -609,7 +634,15 @@ impl Agent {
         cancel: &CancellationToken,
     ) {
         let mut stop_continuations = 0;
+        // The mode can change mid-turn (enter_plan_mode, an approved plan),
+        // and the system prompt says what it allows.
+        let mut system = system.to_string();
+        let mut system_mode = self.mode;
         loop {
+            if self.mode != system_mode && self.subagent.is_none() {
+                system = crate::prompt::system_prompt(&self.cwd, self.mode);
+                system_mode = self.mode;
+            }
             if crate::compact::needed(&self.provider, self.context_tokens) {
                 self.compact(tx, cancel).await;
                 if cancel.is_cancelled() {
@@ -631,7 +664,7 @@ impl Agent {
                 &specs
             };
             let req = Request {
-                system,
+                system: &system,
                 messages: &self.history,
                 tools,
             };
@@ -818,7 +851,8 @@ impl Agent {
     }
 
     /// A fresh agent for a subagent: same provider, mode, permissions, hooks
-    /// and tools (minus `agent` and ask_user_question: nobody watches it),
+    /// and tools (minus `agent`, ask_user_question and the plan mode tools:
+    /// nobody watches it),
     /// empty history and tool state.
     fn subagent_for(&self, description: String) -> Agent {
         let mut child = Agent::new(self.provider.clone(), self.cwd.clone());
@@ -833,7 +867,15 @@ impl Agent {
         child.specs = self
             .specs
             .iter()
-            .filter(|s| s.name != AGENT_TOOL && s.name != crate::ask::TOOL)
+            .filter(|s| {
+                ![
+                    AGENT_TOOL,
+                    crate::ask::TOOL,
+                    crate::plan::ENTER_TOOL,
+                    crate::plan::EXIT_TOOL,
+                ]
+                .contains(&s.name.as_str())
+            })
             .cloned()
             .collect();
         child.search_api = self.search_api.clone();
@@ -1007,6 +1049,16 @@ impl Agent {
             None if name == crate::ask::TOOL => {
                 tools::finish(ask_user(id, input, tx, cancel).await)
             }
+            None if name == crate::plan::ENTER_TOOL => {
+                if self.mode != Mode::Plan {
+                    self.set_mode(Mode::Plan);
+                    let _ = tx.send(AgentEvent::ModeChanged(self.mode));
+                }
+                tools::finish(Ok(crate::plan::ENTERED.into()))
+            }
+            None if name == crate::plan::EXIT_TOOL => {
+                tools::finish(self.exit_plan_mode(id, input, tx, cancel).await)
+            }
             None if name == "web_fetch" => {
                 let result = crate::web::web_fetch(input, &self.http, &self.provider, cancel).await;
                 tools::finish(result.map(|(text, usage)| {
@@ -1068,6 +1120,47 @@ impl Agent {
             "{}; the image was not read",
             crate::image::UNSUPPORTED
         )))
+    }
+
+    /// Runs exit_plan_mode: shows the plan to the user and, once approved,
+    /// saves it and goes back to the mode from before plan mode.
+    async fn exit_plan_mode(
+        &mut self,
+        id: &str,
+        input: &Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> anyhow::Result<String> {
+        if self.mode != Mode::Plan {
+            anyhow::bail!(crate::plan::NOT_IN_PLAN_MODE);
+        }
+        let plan = crate::plan::parse(input)?;
+        let (reply, rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::PlanApproval {
+            id: id.into(),
+            plan: plan.clone(),
+            reply,
+        });
+        let reply = tokio::select! {
+            _ = cancel.cancelled() => anyhow::bail!("Cancelled by user."),
+            r = rx => r.unwrap_or(PlanReply::KeepPlanning(String::new())),
+        };
+        match reply {
+            PlanReply::Approve => {
+                if let Err(e) = crate::plan::save(&self.cwd, &self.session_id, &plan) {
+                    let _ = tx.send(AgentEvent::Error(format!("could not save the plan: {e:#}")));
+                }
+                self.mode = match self.pre_plan_mode {
+                    Mode::Plan => Mode::Default,
+                    m => m,
+                };
+                let _ = tx.send(AgentEvent::ModeChanged(self.mode));
+                Ok(crate::plan::approved(&plan))
+            }
+            PlanReply::KeepPlanning(feedback) => {
+                anyhow::bail!(crate::plan::keep_planning(&feedback))
+            }
+        }
     }
 
     /// Runs the hooks of `event` matching `value`, reporting the ones that
@@ -1302,8 +1395,12 @@ impl Agent {
         )
         .await
         {
-            Ok(Some(c)) => {
+            Ok(Some(mut c)) => {
                 self.usage.add(c.usage);
+                // As in ZCode: an approved plan outlives compaction.
+                if let Some(text) = crate::plan::reference(&self.cwd, &self.session_id) {
+                    c.history[0].content.push(Block::Text { text });
+                }
                 self.history = c.history;
                 checkpoint::remap(&mut self.checkpoints, &c.new_index);
                 // Unknown until the next request reports it.
@@ -1767,7 +1864,7 @@ impl SessionHandle {
                         *slot.lock().unwrap() = token.clone();
                         agent.run_turn(p, &ev_tx, &token).await;
                     }
-                    Command::SetMode(m) => agent.mode = m,
+                    Command::SetMode(m) => agent.set_mode(m),
                     Command::SetProvider(p) => agent.provider = p,
                     Command::Compact => {
                         let token = CancellationToken::new();
