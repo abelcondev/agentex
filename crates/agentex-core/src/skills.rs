@@ -453,6 +453,40 @@ pub fn content(skill: &Skill) -> Result<String> {
     Ok(parts.join("\n"))
 }
 
+/// For a prompt `/skill <name> [task]`: the text that makes the model load
+/// that skill with the skill tool before the task, like ZCode's
+/// `buildManualSkillPrompt`. The name is not checked: the tool says when
+/// there is no such skill. Other prompts (and `/skill` alone) give `None`.
+pub fn manual(prompt: &str) -> Option<String> {
+    let rest = prompt.trim().strip_prefix("/skill")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim();
+    let (name, task) = match rest.split_once(char::is_whitespace) {
+        Some((n, t)) => (n, t.trim()),
+        None => (rest, ""),
+    };
+    if name.is_empty() {
+        return None;
+    }
+    let request = if task.is_empty() {
+        "No additional user request was provided. Load the skill and respond according to its instructions.".to_string()
+    } else {
+        format!("User request:\n{task}")
+    };
+    Some(
+        [
+            format!("Use the skill named `{name}` for this turn."),
+            format!("First call the `{TOOL}` tool with name `{name}` before doing the task."),
+            "After the skill content is loaded, follow its instructions and continue.".into(),
+            String::new(),
+            request,
+        ]
+        .join("\n"),
+    )
+}
+
 /// For a prompt `/<name> [args]` naming a skill: the skill's name and the
 /// text that loads it into the turn. Other prompts give `None`.
 pub fn command(prompt: &str, cwd: &Path) -> Option<(String, Result<String>)> {
@@ -561,6 +595,22 @@ mod tests {
         assert!(text.contains(&format!("Run {}/x.sh", t.join("s").display())));
         assert!(!text.contains("description: d"));
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn manual_prompt_forces_the_skill_tool() {
+        assert_eq!(manual("/skill"), None);
+        assert_eq!(manual("/skill   "), None);
+        assert_eq!(manual("/skills x"), None);
+        assert_eq!(manual("deploy"), None);
+        let text = manual("/skill deploy").unwrap();
+        assert!(text.starts_with("Use the skill named `deploy` for this turn.\nFirst call the `skill` tool with name `deploy`"));
+        assert!(text.ends_with("\n\nNo additional user request was provided. Load the skill and respond according to its instructions."));
+        let text = manual(" /skill  deploy   to staging now ").unwrap();
+        assert!(
+            text.ends_with("\n\nUser request:\nto staging now"),
+            "{text}"
+        );
     }
 
     #[test]

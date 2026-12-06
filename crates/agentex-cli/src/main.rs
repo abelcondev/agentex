@@ -82,6 +82,7 @@ async fn main() -> Result<()> {
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
                      commands: /help [command]  /init [notes]  /new  /resume [ID|latest]  /continue\n          \
                      /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
+                     /skill [NAME [TASK]]\n          \
                      /model [list|provider|provider/model|model]  /effort [list|LEVEL]\n          \
                      /mode [ask|edits|plan|bypass]"
                 );
@@ -270,6 +271,14 @@ async fn main() -> Result<()> {
                 }
             }
         };
+        // Also with -p, like ZCode.
+        if slash::is_skill_list(&prompt) {
+            println!("{DIM}{}{RESET}", slash::skills(&cwd));
+            if one_shot_mode {
+                break;
+            }
+            continue;
+        }
         let Some(images) = attach_images(&prompt, &cwd) else {
             if one_shot_mode {
                 break;
@@ -983,6 +992,10 @@ fn send_followup(
     if command == "/help" {
         let text = slash::help(slash::Client::Cli, &line["/help".len()..], cwd);
         println!("\n{DIM}{text}{RESET}");
+        return None;
+    }
+    if slash::is_skill_list(line) {
+        println!("\n{DIM}{}{RESET}", slash::skills(cwd));
         return None;
     }
     if [

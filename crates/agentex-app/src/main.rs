@@ -520,10 +520,14 @@ impl AgentexApp {
             return;
         }
         // /mode, /model and /effort only change settings, so they run mid-turn too;
-        // /help only shows text.
+        // /help and /skill (without a name) only show text.
         let command = text.split_whitespace().next().unwrap_or("");
-        if self.attachments.is_empty() && command == "/help" {
-            let reply = slash::help(slash::Client::App, &text["/help".len()..], &self.cwd);
+        if self.attachments.is_empty() && (command == "/help" || slash::is_skill_list(&text)) {
+            let reply = if command == "/help" {
+                slash::help(slash::Client::App, &text["/help".len()..], &self.cwd)
+            } else {
+                slash::skills(&self.cwd)
+            };
             self.input.update(cx, |s, cx| s.set_value("", window, cx));
             self.items.push(Item::Notice(reply));
             self.scroll.scroll_to_bottom();
