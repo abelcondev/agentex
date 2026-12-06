@@ -47,8 +47,17 @@ environment (anthropic, deepseek, zai). `--model` / `AGENTEX_MODEL` overrides
 the model.
 
 Any provider with an OpenAI-compatible (`api = "openai"`) or
-Anthropic-compatible (`api = "anthropic"`) API works: add it to the config file
-as shown below.
+Anthropic-compatible (`api = "anthropic"`) API works: add it in the app or in
+the config file as shown below.
+
+In the app, click the provider name in the header to open the settings: pick a
+provider or add one (API kind, base URL, model, key). **Fetch models** fills a
+model picker from the provider's `GET /models` (OpenAI-compatible) or
+`GET /v1/models` (Anthropic); when a provider has no such endpoint, type the
+model id. **Save and use** writes the entry to the config file (comments and
+other entries are kept), makes it the default and switches the session to it.
+A key typed there goes to the macOS Keychain (service `agentex`, account = the
+provider name), never to the config file.
 
 ## Configuration
 
@@ -79,6 +88,9 @@ base_url = "http://localhost:11434/v1"
 model = "qwen3-coder"
 api_key_env = ["LOCAL_KEY"]
 ```
+
+A key is looked up in this order: the variables in `api_key_env`, the Keychain
+when `keychain = true`, then the output of `api_key_cmd`.
 
 Fields that only apply to the native Anthropic API: `thinking` (adaptive,
 summarized), `effort`, `prompt_cache`, `eager_tools`, `fallbacks`. The

@@ -1,8 +1,8 @@
 //! Provider configuration. Built-in presets can be overridden or extended in
 //! `~/.config/agentex/config.toml`.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -24,31 +24,43 @@ pub struct ProviderConfig {
     pub base_url: String,
     pub model: String,
     /// Environment variables tried in order for the API key.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_key_env: Vec<String>,
+    /// Read the key from the macOS Keychain (service `agentex`, account =
+    /// provider name) when no environment variable has it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keychain: bool,
     /// Shell command whose stdout is used as a bearer token when no key is set.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_cmd: Option<String>,
+    /// A key held in memory only (e.g. typed in a form, not saved yet). Wins
+    /// over every other source.
+    #[serde(skip)]
+    pub api_key: Option<String>,
     #[serde(default = "default_max_tokens")]
     pub max_tokens: u32,
     /// Context window in tokens; history is compacted as it gets close.
     #[serde(default = "default_context_window")]
     pub context_window: u64,
     /// Anthropic only: send `thinking: {type: "adaptive", display: "summarized"}`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub thinking: bool,
     /// Anthropic only: `output_config.effort` (low | medium | high | xhigh | max).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// Anthropic only: top-level automatic prompt caching.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub prompt_cache: bool,
     /// Anthropic only: `eager_input_streaming` on tool definitions.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub eager_tools: bool,
     /// Anthropic only: server-side refusal fallbacks (`fallbacks: "default"`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub fallbacks: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn default_max_tokens() -> u32 {
@@ -70,24 +82,38 @@ struct FileConfig {
 pub struct Config {
     pub default: String,
     pub providers: BTreeMap<String, ProviderConfig>,
+    /// Providers defined in the config file (overridden presets included).
+    pub in_file: BTreeSet<String>,
 }
 
 /// A plain provider: no Anthropic-only extras.
 fn basic(name: &str, api: ApiKind, base_url: &str, model: &str, key_env: &str) -> ProviderConfig {
     ProviderConfig {
-        name: name.into(),
-        api,
-        base_url: base_url.into(),
-        model: model.into(),
         api_key_env: vec![key_env.into()],
-        api_key_cmd: None,
-        max_tokens: 32_000,
-        context_window: default_context_window(),
-        thinking: false,
-        effort: None,
-        prompt_cache: false,
-        eager_tools: false,
-        fallbacks: false,
+        ..ProviderConfig::new(name, api, base_url, model)
+    }
+}
+
+impl ProviderConfig {
+    /// A provider with default limits and no key source yet.
+    pub fn new(name: &str, api: ApiKind, base_url: &str, model: &str) -> Self {
+        Self {
+            name: name.into(),
+            api,
+            base_url: base_url.into(),
+            model: model.into(),
+            api_key_env: Vec::new(),
+            keychain: false,
+            api_key_cmd: None,
+            api_key: None,
+            max_tokens: 32_000,
+            context_window: default_context_window(),
+            thinking: false,
+            effort: None,
+            prompt_cache: false,
+            eager_tools: false,
+            fallbacks: false,
+        }
     }
 }
 
@@ -114,6 +140,11 @@ fn presets() -> Vec<ProviderConfig> {
     ]
 }
 
+/// Whether `name` is a built-in preset.
+pub fn is_preset(name: &str) -> bool {
+    presets().iter().any(|p| p.name == name)
+}
+
 pub fn config_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -131,13 +162,14 @@ impl Config {
             .map_or_else(|| "anthropic".to_string(), |p| p.name.clone());
         let mut providers: BTreeMap<String, ProviderConfig> =
             presets.into_iter().map(|p| (p.name.clone(), p)).collect();
-        let path = config_dir().join("config.toml");
+        let path = config_path();
         let file: FileConfig = if path.exists() {
             let text = std::fs::read_to_string(&path)?;
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
         } else {
             FileConfig::default()
         };
+        let in_file = file.providers.keys().cloned().collect();
         for (name, mut p) in file.providers {
             p.name = name.clone();
             providers.insert(name, p);
@@ -146,7 +178,25 @@ impl Config {
             .ok()
             .or(file.default)
             .unwrap_or(detected);
-        Ok(Self { default, providers })
+        Ok(Self {
+            default,
+            providers,
+            in_file,
+        })
+    }
+
+    /// Writes `p` to the config file as `[providers.<name>]`, replacing any
+    /// entry of that name, and makes it the default when `make_default`.
+    /// The rest of the file, comments included, is kept.
+    pub fn save_provider(p: &ProviderConfig, make_default: bool) -> Result<()> {
+        save_provider_to(&config_path(), p, make_default)
+    }
+
+    /// Removes `[providers.<name>]` from the config file and its Keychain
+    /// key. A preset goes back to its built-in settings.
+    pub fn remove_provider(name: &str) -> Result<()> {
+        remove_provider_from(&config_path(), name)?;
+        keychain::delete(name)
     }
 
     /// Looks up a provider; `AGENTEX_MODEL` overrides its model.
@@ -173,6 +223,9 @@ pub enum Credential {
 
 impl ProviderConfig {
     pub fn credential(&self) -> Result<Credential> {
+        if let Some(k) = self.api_key.as_ref().filter(|k| !k.trim().is_empty()) {
+            return Ok(Credential::ApiKey(k.trim().to_string()));
+        }
         for var in &self.api_key_env {
             if let Ok(v) = std::env::var(var)
                 && !v.trim().is_empty() {
@@ -184,6 +237,10 @@ impl ProviderConfig {
                     });
                 }
         }
+        if self.keychain
+            && let Some(k) = keychain::get(&self.name)? {
+                return Ok(Credential::ApiKey(k));
+            }
         if let Some(cmd) = &self.api_key_cmd
             && let Ok(out) = std::process::Command::new("sh").arg("-c").arg(cmd).output() {
                 let token = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -191,10 +248,199 @@ impl ProviderConfig {
                     return Ok(Credential::Bearer(token));
                 }
             }
-        bail!(
-            "no credentials for provider '{}': set {}",
-            self.name,
-            self.api_key_env.join(" or ")
+        let mut sources: Vec<String> = self.api_key_env.clone();
+        if self.keychain {
+            sources.push("a key in the Keychain".into());
+        }
+        if sources.is_empty() {
+            bail!("no credentials for provider '{}': add an API key in Settings", self.name)
+        }
+        bail!("no credentials for provider '{}': set {}", self.name, sources.join(" or "))
+    }
+}
+
+fn config_path() -> PathBuf {
+    config_dir().join("config.toml")
+}
+
+fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    text.parse()
+        .with_context(|| format!("parsing {}", path.display()))
+}
+
+/// Writes through a temporary file so a crash never leaves half a config.
+fn write_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, doc.to_string())?;
+    std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
+}
+
+fn save_provider_to(path: &Path, p: &ProviderConfig, make_default: bool) -> Result<()> {
+    if p.name.trim().is_empty() {
+        bail!("the provider needs a name");
+    }
+    if p.base_url.trim().is_empty() || p.model.trim().is_empty() {
+        bail!("the provider needs a base URL and a model");
+    }
+    let mut doc = read_doc(path)?;
+    let entry: toml_edit::DocumentMut = toml::to_string(p)?.parse()?;
+    let mut table = entry.as_table().clone();
+    table.set_implicit(false);
+    let providers = doc
+        .entry("providers")
+        .or_insert_with(|| {
+            let mut t = toml_edit::Table::new();
+            t.set_implicit(true);
+            toml_edit::Item::Table(t)
+        })
+        .as_table_mut()
+        .ok_or_else(|| anyhow!("`providers` in {} is not a table", path.display()))?;
+    match providers
+        .get_mut(&p.name)
+        .and_then(toml_edit::Item::as_table_mut)
+    {
+        // Keep the entry's place and comments; replace its values.
+        Some(existing) => {
+            existing.retain(|k, _| table.contains_key(k));
+            for (k, v) in table.iter() {
+                match existing.get_mut(k) {
+                    Some(old) => *old = v.clone(),
+                    None => {
+                        existing.insert(k, v.clone());
+                    }
+                }
+            }
+        }
+        None => {
+            providers.insert(&p.name, toml_edit::Item::Table(table));
+        }
+    }
+    if make_default {
+        doc["default"] = toml_edit::value(p.name.as_str());
+    }
+    write_doc(path, &doc)
+}
+
+fn remove_provider_from(path: &Path, name: &str) -> Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut doc = read_doc(path)?;
+    if let Some(providers) = doc
+        .get_mut("providers")
+        .and_then(toml_edit::Item::as_table_mut)
+    {
+        providers.remove(name);
+    }
+    if doc.get("default").and_then(toml_edit::Item::as_str) == Some(name) && !is_preset(name) {
+        doc.remove("default");
+    }
+    write_doc(path, &doc)
+}
+
+/// API keys in the macOS Keychain, service `agentex`, account = provider name.
+pub mod keychain {
+    use anyhow::{Context, Result};
+
+    const SERVICE: &str = "agentex";
+
+    pub fn get(provider: &str) -> Result<Option<String>> {
+        match keyring::Entry::new(SERVICE, provider)?.get_password() {
+            Ok(k) => Ok(Some(k)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading the Keychain key for '{provider}'")),
+        }
+    }
+
+    pub fn set(provider: &str, key: &str) -> Result<()> {
+        keyring::Entry::new(SERVICE, provider)?
+            .set_password(key)
+            .with_context(|| format!("saving the Keychain key for '{provider}'"))
+    }
+
+    pub fn delete(provider: &str) -> Result<()> {
+        match keyring::Entry::new(SERVICE, provider)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("deleting the Keychain key for '{provider}'")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("agentex-config-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("config.toml")
+    }
+
+    #[test]
+    fn save_keeps_comments_and_other_entries() {
+        let path = tmp("save");
+        std::fs::write(
+            &path,
+            "# my config\ndefault = \"zai\"\n\n[providers.zai]\n# keep me\napi = \"anthropic\"\nbase_url = \"u\"\nmodel = \"old\"\n",
         )
+        .unwrap();
+        let mut p = ProviderConfig::new("zai", ApiKind::Anthropic, "u", "new");
+        p.api_key_env = vec!["ZAI_API_KEY".into()];
+        save_provider_to(&path, &p, false).unwrap();
+        let mut local = ProviderConfig::new("local", ApiKind::Openai, "http://localhost:1/v1", "m");
+        local.keychain = true;
+        local.api_key = Some("secret".into());
+        save_provider_to(&path, &local, true).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.starts_with("# my config\ndefault = \"local\""),
+            "{text}"
+        );
+        assert!(text.contains("# keep me"), "{text}");
+        assert!(
+            !text.contains("secret"),
+            "the in-memory key must never be written: {text}"
+        );
+        let file: FileConfig = toml::from_str(&text).unwrap();
+        assert_eq!(file.default.as_deref(), Some("local"));
+        assert_eq!(file.providers["zai"].model, "new");
+        assert_eq!(file.providers["zai"].api_key_env, ["ZAI_API_KEY"]);
+        assert!(file.providers["local"].keychain);
+        assert_eq!(file.providers["local"].api, ApiKind::Openai);
+
+        remove_provider_from(&path, "local").unwrap();
+        let file: FileConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file.default, None);
+        assert!(!file.providers.contains_key("local"));
+        assert!(file.providers.contains_key("zai"));
+    }
+
+    #[test]
+    fn save_creates_the_file() {
+        let path = tmp("create");
+        let _ = std::fs::remove_file(&path);
+        let p = ProviderConfig::new("x", ApiKind::Openai, "http://h", "m");
+        save_provider_to(&path, &p, true).unwrap();
+        let file: FileConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file.default.as_deref(), Some("x"));
+        assert_eq!(file.providers["x"].base_url, "http://h");
+    }
+
+    #[test]
+    fn in_memory_key_wins() {
+        let mut p = ProviderConfig::new("x", ApiKind::Openai, "http://h", "m");
+        assert!(p.credential().is_err());
+        p.api_key = Some(" k ".into());
+        assert!(matches!(p.credential().unwrap(), Credential::ApiKey(k) if k == "k"));
     }
 }

@@ -1,4 +1,5 @@
 mod anthropic;
+mod models;
 mod openai;
 mod retry;
 
@@ -12,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{ApiKind, ProviderConfig};
 use crate::message::{Block, Message, StopReason, Usage};
 
+pub use models::list_models;
 pub use retry::MAX_RETRIES;
 pub(crate) use retry::{retryable_stream_error, transient};
 
