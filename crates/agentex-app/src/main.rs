@@ -5,7 +5,7 @@ mod settings;
 use std::path::PathBuf;
 
 use agentex_core::{
-    Agent, AgentEvent, Command, compact, Config, Decision, Mode, ProviderConfig, Session, SessionHandle,
+    Agent, AgentEvent, Command, compact, Config, diff, Decision, Mode, ProviderConfig, Session, SessionHandle,
     message::{Block, Message, Role, Usage},
     session::{self, SessionMeta},
     tools::{self, Todo},
@@ -14,6 +14,7 @@ use gpui_kit::assets::Assets;
 use gpui_kit::component::{
     ActiveTheme, Sizable,
     button::{Button, ButtonVariants},
+    diff::{Diff, DiffFile, DiffState},
     h_flex,
     input::{InputEvent, Textarea, TextareaState},
     text::{TextView, TextViewState},
@@ -33,6 +34,8 @@ enum Item {
         id: String,
         name: String,
         summary: String,
+        /// For write/edit: what the call changes.
+        diff: Option<DiffView>,
         output: Option<(String, bool)>,
         expanded: bool,
     },
@@ -43,7 +46,59 @@ enum Item {
 struct PendingPermission {
     tool: String,
     summary: String,
+    diff: Option<DiffView>,
     reply: oneshot::Sender<Decision>,
+}
+
+/// A parsed unified diff, ready to render.
+struct DiffView {
+    state: Entity<DiffState>,
+    /// Approximate rendered rows, to size the (self-scrolling) diff element.
+    rows: usize,
+    added: usize,
+    removed: usize,
+    /// Off for diffs rebuilt from saved calls, whose line numbers are relative.
+    line_numbers: bool,
+}
+
+/// Rows shown before a diff scrolls inside its own box.
+const MAX_DIFF_ROWS: usize = 24;
+
+impl DiffView {
+    /// `None` for an empty or unparsable patch.
+    fn new(patch: &str, line_numbers: bool, cx: &mut App) -> Option<Self> {
+        let files = DiffFile::parse(patch).ok()?;
+        let file = files.first()?;
+        if !file.has_changes() {
+            return None;
+        }
+        let (added, removed) = (file.additions(), file.deletions());
+        // The two ---/+++ lines stand in for the file header row.
+        let rows = patch.lines().count();
+        let state = cx.new(|cx| DiffState::new(files, cx));
+        Some(Self { state, rows, added, removed, line_numbers })
+    }
+
+    fn render(&self, cx: &App) -> impl IntoElement + use<> {
+        let row = cx.theme().mono_font_size * 1.6;
+        div()
+            .w_full()
+            .h(row * self.rows.min(MAX_DIFF_ROWS) as f32 + px(12.))
+            .rounded_md()
+            .overflow_hidden()
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                Diff::new(&self.state)
+                    .line_number(self.line_numbers)
+                    .sticky_header(false)
+                    .size_full(),
+            )
+    }
+
+    fn stats(&self) -> String {
+        format!("+{} −{}", self.added, self.removed)
+    }
 }
 
 struct AgentexApp {
@@ -240,13 +295,17 @@ impl AgentexApp {
                 Some(Item::Thinking(s)) => s.push_str(&t),
                 _ => self.items.push(Item::Thinking(t)),
             },
-            AgentEvent::ToolCall { id, name, summary, .. } => self.items.push(Item::Tool {
-                id,
-                name,
-                summary,
-                output: None,
-                expanded: false,
-            }),
+            AgentEvent::ToolCall { id, name, summary, diff, .. } => {
+                let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
+                self.items.push(Item::Tool {
+                    id,
+                    name,
+                    summary,
+                    diff,
+                    output: None,
+                    expanded: false,
+                })
+            }
             AgentEvent::ToolResult { id, content, is_error } => {
                 for item in self.items.iter_mut().rev() {
                     if let Item::Tool { id: tid, output, expanded, .. } = item
@@ -257,8 +316,9 @@ impl AgentexApp {
                         }
                 }
             }
-            AgentEvent::PermissionRequest { tool, summary, reply } => {
-                self.pending = Some(PendingPermission { tool, summary, reply });
+            AgentEvent::PermissionRequest { tool, summary, diff, reply } => {
+                let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
+                self.pending = Some(PendingPermission { tool, summary, diff, reply });
             }
             AgentEvent::Todos(t) => self.todos = t,
             AgentEvent::Usage(u) => self.usage = u,
@@ -424,7 +484,7 @@ impl AgentexApp {
                 .border_color(theme.border)
                 .child(last_lines(text, 3))
                 .into_any_element(),
-            Item::Tool { name, summary, output, expanded, .. } => {
+            Item::Tool { name, summary, diff, output, expanded, .. } => {
                 let (dot, color) = match output {
                     None => ("○", theme.muted_foreground),
                     Some((_, false)) => ("●", theme.success),
@@ -448,6 +508,13 @@ impl AgentexApp {
                                 .text_color(theme.muted_foreground)
                                 .child(summary.clone()),
                         )
+                        .children(diff.as_ref().map(|d| {
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(d.stats())
+                        }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if let Some(Item::Tool { expanded, .. }) = this.items.get_mut(ix) {
                                 *expanded = !*expanded;
@@ -455,7 +522,12 @@ impl AgentexApp {
                             }
                         })),
                 );
-                if let (Some((content, is_error)), true) = (output, *expanded) {
+                if let (Some(d), true) = (diff, *expanded) {
+                    col = col.child(div().ml_4().child(d.render(cx)));
+                }
+                // A successful write/edit's diff says more than its one-line result.
+                let show_output = diff.is_none() || output.as_ref().is_some_and(|(_, e)| *e);
+                if let (Some((content, is_error)), true, true) = (output, *expanded, show_output) {
                     col = col.child(
                         div()
                             .ml_4()
@@ -535,13 +607,16 @@ impl AgentexApp {
                 .border_1()
                 .border_color(cx.theme().warning)
                 .child(div().text_sm().child(format!("Allow {}?", p.tool)))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_color(cx.theme().muted_foreground)
-                        .child(first_lines(&p.summary, 12)),
-                )
+                .map(|card| match &p.diff {
+                    Some(d) => card.child(d.render(cx)),
+                    None => card.child(
+                        div()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(cx.theme().muted_foreground)
+                            .child(first_lines(&p.summary, 12)),
+                    ),
+                })
                 .child(
                     h_flex()
                         .gap_2()
@@ -705,6 +780,8 @@ fn items_from_history(history: &[Message], cx: &mut Context<AgentexApp>) -> Vec<
                     id: id.clone(),
                     name: name.clone(),
                     summary: tools::summarize(name, input),
+                    // The file has changed since; rebuild from the call's arguments.
+                    diff: diff::from_input(name, input).and_then(|d| DiffView::new(&d, false, cx)),
                     output: None,
                     expanded: false,
                 }),
