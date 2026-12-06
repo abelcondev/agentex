@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use agentex_core::checkpoint::Scope;
+use agentex_core::compact::Trigger;
 use agentex_core::config::ApiKind;
 use agentex_core::hooks::{Event as HookEvent, Hook, Hooks};
 use agentex_core::mcp::{Mcp, ServerConfig};
-use agentex_core::message::{Block, Role};
+use agentex_core::message::{Block, Message, Role};
 use agentex_core::permissions::{self, Permissions};
 use agentex_core::plan::PlanReply;
 use agentex_core::{
@@ -3167,4 +3168,64 @@ async fn cancel_gives_back_waiting_messages() {
         "{events:?}"
     );
     assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn manual_compact_passes_instructions_to_the_summary() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![Reply::Sse(openai(
+        [vec![o_text("Goal: ship it")], o_finish("stop", 10, 3)].concat(),
+    ))])
+    .await;
+    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+
+    // An empty conversation: nothing is sent.
+    assert!(
+        !agent
+            .compact(&tx, &cancel, Trigger::Manual(Some("keep it")))
+            .await
+    );
+    assert!(mock.requests().is_empty());
+
+    for i in 0..3 {
+        agent.history.push(Message::user_text(format!("q{i}")));
+        agent.history.push(Message {
+            role: Role::Assistant,
+            content: vec![Block::Text {
+                text: format!("a{i}"),
+            }],
+        });
+    }
+    assert!(
+        agent
+            .compact(
+                &tx,
+                &cancel,
+                Trigger::Manual(Some("keep the API decisions"))
+            )
+            .await
+    );
+    let prompt = mock.requests()[0].body["messages"][1]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        prompt.ends_with("</transcript>\n\nAdditional Instructions:\nkeep the API decisions"),
+        "{prompt}"
+    );
+    // As in ZCode, /compact summarizes everything, short or not.
+    assert!(prompt.contains("## User\nq0") && prompt.contains("## Assistant\na2"));
+    assert_eq!(agent.history.len(), 1);
+    let first = &agent.history[0].content[0];
+    assert!(
+        matches!(first, Block::Text { text }
+            if text.starts_with(agentex_core::compact::SUMMARY_MARKER) && text.contains("Goal: ship it")),
+        "{first:?}"
+    );
+    let events: Vec<String> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|e| describe(&e))
+        .collect();
+    assert!(events.contains(&"compacted".to_string()), "{events:?}");
 }
