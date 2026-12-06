@@ -77,6 +77,14 @@ pub enum AgentEvent {
     Todos(Vec<Todo>),
     /// Older history was replaced by a summary.
     Compacted { summarized: usize, kept: usize },
+    /// A request failed with a transient error and will be sent again after
+    /// `delay`. UIs drop what was streamed for it so far.
+    Retrying {
+        attempt: u32,
+        max: u32,
+        delay: std::time::Duration,
+        reason: String,
+    },
     /// Cumulative usage for the session.
     Usage(Usage),
     Error(String),
@@ -114,7 +122,13 @@ impl Agent {
             state: ToolState::default(),
             always_allow: HashSet::new(),
             specs: tools::specs(),
-            http: reqwest::Client::new(),
+            // No overall timeout: a long response may stream for minutes. A
+            // stalled connection fails the read and the request is retried.
+            http: reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(30))
+                .read_timeout(std::time::Duration::from_secs(300))
+                .build()
+                .unwrap_or_default(),
         }
     }
 
@@ -194,6 +208,9 @@ impl Agent {
                 let _ = tx.send(match ev {
                     StreamEvent::TextDelta(t) => AgentEvent::TextDelta(t),
                     StreamEvent::ThinkingDelta(t) => AgentEvent::ThinkingDelta(t),
+                    StreamEvent::Retrying { attempt, max, delay, reason } => {
+                        AgentEvent::Retrying { attempt, max, delay, reason }
+                    }
                 });
             };
             let out = match provider::complete(&self.http, &self.provider, &req, &mut on_event, cancel).await {

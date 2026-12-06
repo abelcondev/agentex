@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use super::{Request, StreamEvent, TurnOutput, parse_tool_input, read_sse};
+use super::{Request, StreamEvent, TurnOutput, parse_tool_input, read_sse, retryable_stream_error, send, transient};
 use crate::config::{Credential, ProviderConfig};
 use crate::message::{Block, Role, StopReason};
 
@@ -107,22 +107,25 @@ pub async fn complete(
         Credential::ApiKey(k) | Credential::Bearer(k) => k,
     };
     let rb = http.post(url).bearer_auth(token).json(&build_body(cfg, req));
-    let resp = tokio::select! {
-        _ = cancel.cancelled() => bail!("cancelled"),
-        r = rb.send() => r?,
-    };
+    let resp = send(rb, cancel).await?;
 
     let mut out = TurnOutput::default();
+    // A finish_reason or [DONE] means the stream ended on purpose.
+    let mut finished = false;
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut calls: Vec<Call> = Vec::new();
 
     read_sse(resp, cancel, |data| {
         if data.trim() == "[DONE]" {
+            finished = true;
             return Ok(false);
         }
         let ev: Value = serde_json::from_str(data)?;
         if let Some(err) = ev.get("error") {
+            if retryable_stream_error(err) {
+                return Err(transient(format!("API error: {err}")));
+            }
             bail!("API error: {err}");
         }
         if let Some(u) = ev.get("usage").filter(|u| u.is_object()) {
@@ -164,6 +167,7 @@ pub async fn complete(
             }
         }
         if let Some(fr) = choice["finish_reason"].as_str() {
+            finished = true;
             out.stop_reason = match fr {
                 "stop" => StopReason::EndTurn,
                 "tool_calls" => StopReason::ToolUse,
@@ -175,6 +179,9 @@ pub async fn complete(
         Ok(true)
     })
     .await?;
+    if !finished {
+        return Err(transient("the response stream ended early"));
+    }
 
     if !reasoning.is_empty() {
         out.blocks.push(Block::Thinking {
