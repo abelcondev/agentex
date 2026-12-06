@@ -3,6 +3,7 @@
 //! agentex [--provider NAME] [--model ID] [--mode ask|edits|plan|bypass]
 //!         [--continue | --resume [ID]] [-p PROMPT]
 
+use std::collections::HashMap;
 use std::io::Write;
 
 use agentex_core::message::{Block, Role};
@@ -230,6 +231,11 @@ async fn run_turn(
     let mut streamed = false;
     // The running tool call printed its output live.
     let mut live = false;
+    // Headers of calls not finished yet. Read-only calls run in parallel, so
+    // their headers all come first and each result names its call again.
+    let mut open_calls: HashMap<String, String> = HashMap::new();
+    // Id of the call whose header is the last thing printed.
+    let mut last_header: Option<String> = None;
     let mut usage = None;
     loop {
         let ev = tokio::select! {
@@ -260,6 +266,7 @@ async fn run_turn(
                 print!("{t}");
             }
             AgentEvent::ToolCall {
+                id,
                 name,
                 summary,
                 diff,
@@ -267,7 +274,10 @@ async fn run_turn(
             } => {
                 streamed = false;
                 live = false;
-                println!("\n{CYAN}● {name}{RESET} {summary}");
+                let header = format!("{CYAN}● {name}{RESET} {summary}");
+                println!("\n{header}");
+                open_calls.insert(id.clone(), header);
+                last_header = Some(id);
                 if let Some(d) = diff {
                     print_diff(&d);
                 }
@@ -279,8 +289,16 @@ async fn run_turn(
                 }
             }
             AgentEvent::ToolResult {
-                content, is_error, ..
+                id,
+                content,
+                is_error,
             } => {
+                let header = open_calls.remove(&id);
+                if last_header.take().as_ref() != Some(&id)
+                    && let Some(h) = header
+                {
+                    println!("{h}");
+                }
                 let color = if is_error { RED } else { DIM };
                 let lines: Vec<&str> = content.lines().collect();
                 if std::mem::take(&mut live) {

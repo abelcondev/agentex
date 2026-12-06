@@ -284,57 +284,19 @@ impl Agent {
             // Every tool_use needs a matching tool_result in one user message.
             let truncated = out.stop_reason == StopReason::MaxTokens;
             let mut results = Vec::with_capacity(calls.len());
-            for (id, name, input) in calls {
-                let summary = tools::summarize(&name, &input);
-                // Computed before the call runs, so it shows what is about to change.
-                let diff = crate::diff::for_call(&name, &input, &self.cwd);
-                let _ = tx.send(AgentEvent::ToolCall {
-                    id: id.clone(),
-                    name: name.clone(),
-                    summary: summary.clone(),
-                    input: input.clone(),
-                    diff: diff.clone(),
-                });
-                let (content, is_error) = if cancel.is_cancelled() {
-                    ("Cancelled by user.".to_string(), true)
-                } else if truncated {
-                    ("Not run: the response was cut off by max_tokens. Retry with a smaller call.".into(), true)
-                } else if let Some(reason) = self
-                    .check_permission(&name, &summary, diff, tx, cancel)
-                    .await
-                {
-                    (reason, true)
-                } else {
-                    let mut on_output = |text: &str| {
-                        let _ = tx.send(AgentEvent::ToolOutput {
-                            id: id.clone(),
-                            text: text.to_string(),
-                        });
-                    };
-                    let o = tools::execute(
-                        &name,
-                        &input,
-                        &self.cwd,
-                        &mut self.state,
-                        cancel,
-                        &mut on_output,
-                    )
-                    .await;
-                    if name == "todo_write" && !o.is_error {
-                        let _ = tx.send(AgentEvent::Todos(self.state.todos.clone()));
-                    }
-                    (o.content, o.is_error)
-                };
-                let _ = tx.send(AgentEvent::ToolResult {
-                    id: id.clone(),
-                    content: content.clone(),
-                    is_error,
-                });
-                results.push(Block::ToolResult {
-                    tool_use_id: id,
-                    content,
-                    is_error,
-                });
+            let mut calls = calls.into_iter().peekable();
+            while let Some(call) = calls.next() {
+                if !tools::parallel_safe(&call.1) || truncated || cancel.is_cancelled() {
+                    results.push(self.run_call(call, truncated, tx, cancel).await);
+                    continue;
+                }
+                // Consecutive read-only calls run together; anything else
+                // ends the group, so a read never races an edit before it.
+                let mut group = vec![call];
+                while let Some(next) = calls.next_if(|c| tools::parallel_safe(&c.1)) {
+                    group.push(next);
+                }
+                results.extend(self.run_parallel(group, tx, cancel).await);
             }
             self.history.push(Message {
                 role: Role::User,
@@ -348,6 +310,104 @@ impl Agent {
             let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
         }
         let _ = tx.send(AgentEvent::TurnEnded);
+    }
+
+    /// Runs one tool call behind the permission check.
+    async fn run_call(
+        &mut self,
+        (id, name, input): (String, String, Value),
+        truncated: bool,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Block {
+        let summary = tools::summarize(&name, &input);
+        // Computed before the call runs, so it shows what is about to change.
+        let diff = crate::diff::for_call(&name, &input, &self.cwd);
+        let _ = tx.send(AgentEvent::ToolCall {
+            id: id.clone(),
+            name: name.clone(),
+            summary: summary.clone(),
+            input: input.clone(),
+            diff: diff.clone(),
+        });
+        let (content, is_error) = if cancel.is_cancelled() {
+            ("Cancelled by user.".to_string(), true)
+        } else if truncated {
+            (
+                "Not run: the response was cut off by max_tokens. Retry with a smaller call."
+                    .into(),
+                true,
+            )
+        } else if let Some(reason) = self
+            .check_permission(&name, &summary, diff, tx, cancel)
+            .await
+        {
+            (reason, true)
+        } else {
+            let mut on_output = |text: &str| {
+                let _ = tx.send(AgentEvent::ToolOutput {
+                    id: id.clone(),
+                    text: text.to_string(),
+                });
+            };
+            let o = tools::execute(
+                &name,
+                &input,
+                &self.cwd,
+                &mut self.state,
+                cancel,
+                &mut on_output,
+            )
+            .await;
+            if name == "todo_write" && !o.is_error {
+                let _ = tx.send(AgentEvent::Todos(self.state.todos.clone()));
+            }
+            (o.content, o.is_error)
+        };
+        tool_result(id, content, is_error, tx)
+    }
+
+    /// Runs [`tools::parallel_safe`] calls at the same time. They never need
+    /// permission. Results come back in call order.
+    async fn run_parallel(
+        &mut self,
+        group: Vec<(String, String, Value)>,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Vec<Block> {
+        let mut tasks = Vec::with_capacity(group.len());
+        for (id, name, input) in &group {
+            let _ = tx.send(AgentEvent::ToolCall {
+                id: id.clone(),
+                name: name.clone(),
+                summary: tools::summarize(name, input),
+                input: input.clone(),
+                diff: None,
+            });
+            let (name, input, cwd) = (name.clone(), input.clone(), self.cwd.clone());
+            tasks.push(tokio::task::spawn_blocking(move || {
+                tools::execute_parallel(&name, &input, &cwd)
+            }));
+        }
+        let outputs = tokio::select! {
+            _ = cancel.cancelled() => None,
+            o = futures::future::join_all(tasks) => Some(o),
+        };
+        let mut results = Vec::with_capacity(group.len());
+        for (i, (id, _, _)) in group.into_iter().enumerate() {
+            let (content, is_error) = match outputs.as_ref().map(|o| &o[i]) {
+                None => ("Cancelled by user.".to_string(), true),
+                Some(Err(e)) => (format!("Error: tool panicked: {e}"), true),
+                Some(Ok((out, read_path))) => {
+                    if let Some(p) = read_path {
+                        self.state.mark_read(p.clone());
+                    }
+                    (out.content.clone(), out.is_error)
+                }
+            };
+            results.push(tool_result(id, content, is_error, tx));
+        }
+        results
     }
 
     /// Replaces older history with a summary. Failures are reported and the
@@ -428,6 +488,25 @@ impl Agent {
             }
             Decision::Deny => Some("The user denied this tool call.".into()),
         }
+    }
+}
+
+/// Reports a finished call and builds its history block.
+fn tool_result(
+    id: String,
+    content: String,
+    is_error: bool,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+) -> Block {
+    let _ = tx.send(AgentEvent::ToolResult {
+        id: id.clone(),
+        content: content.clone(),
+        is_error,
+    });
+    Block::ToolResult {
+        tool_use_id: id,
+        content,
+        is_error,
     }
 }
 

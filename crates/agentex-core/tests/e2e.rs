@@ -368,9 +368,10 @@ async fn anthropic_parallel_tools_round_trip() {
         [
             "turn_started",
             "text:Let me look.",
+            // Read-only calls run together: both start before either ends.
             "call:read:a.txt",
-            "ok:     1\talpha\n",
             "call:read:b.txt",
+            "ok:     1\talpha\n",
             "ok:     1\tbeta\n",
             "text:Both read.",
             "turn_ended",
@@ -456,9 +457,10 @@ async fn openai_parallel_tools_round_trip() {
         [
             "turn_started",
             "thinking:Two files.",
+            // Read-only calls run together: both start before either ends.
             "call:read:a.txt",
-            "ok:     1\talpha\n",
             "call:read:b.txt",
+            "ok:     1\talpha\n",
             "ok:     1\tbeta\n",
             "text:Both read.",
             "turn_ended",
@@ -498,6 +500,89 @@ async fn openai_parallel_tools_round_trip() {
         msgs[4],
         json!({ "role": "tool", "tool_call_id": "call_b", "content": "     1\tbeta\n" })
     );
+}
+
+/// Read-only calls run in parallel only with their neighbours: an edit (or
+/// bash) between them runs on its own, in order, so a later read sees it.
+#[tokio::test]
+async fn read_only_groups_keep_order_around_edits() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(dir.path().join("b.txt"), "beta\n").unwrap();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_tool(0, "t1", "read", &[r#"{"path": "a.txt"}"#]),
+                a_tool(1, "t2", "grep", &[r#"{"pattern": "beta"}"#]),
+                a_tool(2, "t3", "glob", &[r#"{"pattern": "*.txt"}"#]),
+                a_tool(
+                    3,
+                    "t4",
+                    "edit",
+                    &[r#"{"path": "a.txt", "old_string": "alpha", "new_string": "gamma"}"#],
+                ),
+                a_tool(4, "t5", "read", &[r#"{"path": "a.txt"}"#]),
+                a_tool(5, "t6", "read", &[r#"{"path": "missing.txt"}"#]),
+                a_stop("tool_use", 5),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(anthropic(
+            [a_start(10), a_text(0, &["Done."]), a_stop("end_turn", 1)].concat(),
+        )),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Bypass);
+    let (_, events) = run_turn(agent, "go", no_permissions).await;
+
+    let a = dir.path().join("a.txt");
+    let b = dir.path().join("b.txt");
+    let missing = dir.path().join("missing.txt");
+    let mut glob_hits = [a.display().to_string(), b.display().to_string()];
+    // glob sorts by mtime; both files were written within the same instant.
+    let glob_ok = events
+        .iter()
+        .find(|e| e.starts_with("ok:") && e.contains(".txt\n"))
+        .cloned()
+        .unwrap();
+    if !glob_ok.ends_with(&glob_hits[1]) {
+        glob_hits.reverse();
+    }
+    assert_eq!(
+        events,
+        [
+            "turn_started".to_string(),
+            "call:read:a.txt".into(),
+            "call:grep:beta".into(),
+            "call:glob:*.txt".into(),
+            "ok:     1\talpha\n".into(),
+            format!("ok:{}", b.display()),
+            format!("ok:{}", glob_hits.join("\n")),
+            // The edit is allowed because the parallel read was recorded.
+            "call:edit:a.txt".into(),
+            format!("ok:Edited {} (1 replacement)", a.display()),
+            "call:read:a.txt".into(),
+            "call:read:missing.txt".into(),
+            "ok:     1\tgamma\n".into(),
+            format!(
+                "error:Error: reading {}: No such file or directory (os error 2)",
+                missing.display()
+            ),
+            "text:Done.".into(),
+            "turn_ended".into(),
+        ]
+    );
+
+    // All six results go back in one user message, in call order.
+    let reqs = mock.requests();
+    let results = reqs[1].body["messages"][2]["content"].as_array().unwrap();
+    let ids: Vec<&str> = results
+        .iter()
+        .map(|r| r["tool_use_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["t1", "t2", "t3", "t4", "t5", "t6"]);
 }
 
 #[tokio::test]

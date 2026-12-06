@@ -32,6 +32,12 @@ pub fn kind(name: &str) -> ToolKind {
     }
 }
 
+/// Tools that touch nothing but the filesystem, read-only, so consecutive calls
+/// can run at the same time (see [`execute_parallel`]).
+pub fn parallel_safe(name: &str) -> bool {
+    matches!(name, "read" | "glob" | "grep")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Todo {
     pub content: String,
@@ -51,6 +57,13 @@ pub struct ToolState {
 pub struct ToolOutput {
     pub content: String,
     pub is_error: bool,
+}
+
+impl ToolState {
+    /// Records a file as read, which allows write/edit of it.
+    pub fn mark_read(&mut self, path: PathBuf) {
+        self.read_files.insert(path);
+    }
 }
 
 pub fn specs() -> Vec<ToolSpec> {
@@ -243,9 +256,7 @@ pub async fn execute(
     on_output: &mut (dyn FnMut(&str) + Send),
 ) -> ToolOutput {
     let result = if input.get("__invalid_json").is_some() {
-        Err(anyhow!(
-            "tool input was not valid JSON (possibly truncated); retry the call"
-        ))
+        Err(invalid_json())
     } else {
         match name {
             "bash" => bash(input, cwd, state, cancel, on_output).await,
@@ -260,6 +271,35 @@ pub async fn execute(
             _ => Err(anyhow!("unknown tool '{name}'")),
         }
     };
+    finish(result)
+}
+
+/// Runs a [`parallel_safe`] tool without touching [`ToolState`], so it can run
+/// on any thread alongside others. For a successful read, also returns the
+/// path to pass to [`ToolState::mark_read`].
+pub fn execute_parallel(name: &str, input: &Value, cwd: &Path) -> (ToolOutput, Option<PathBuf>) {
+    let mut read_path = None;
+    let result = if input.get("__invalid_json").is_some() {
+        Err(invalid_json())
+    } else {
+        match name {
+            "read" => read_file(input, cwd).map(|(text, path)| {
+                read_path = Some(path);
+                text
+            }),
+            "glob" => glob(input, cwd),
+            "grep" => grep(input, cwd),
+            _ => Err(anyhow!("'{name}' cannot run in parallel")),
+        }
+    };
+    (finish(result), read_path)
+}
+
+fn invalid_json() -> anyhow::Error {
+    anyhow!("tool input was not valid JSON (possibly truncated); retry the call")
+}
+
+fn finish(result: Result<String>) -> ToolOutput {
     match result {
         Ok(content) => ToolOutput {
             content: cap(content),
@@ -298,6 +338,12 @@ async fn bash(
 }
 
 fn read(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
+    let (out, path) = read_file(input, cwd)?;
+    state.read_files.insert(path);
+    Ok(out)
+}
+
+fn read_file(input: &Value, cwd: &Path) -> Result<(String, PathBuf)> {
     let path = resolve(cwd, str_arg(input, "path")?);
     let bytes = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     if bytes.iter().take(8000).any(|&b| b == 0) {
@@ -322,8 +368,7 @@ fn read(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
     } else if offset - 1 + limit < total {
         out.push_str(&format!("… [{total} lines total; use offset to read more]"));
     }
-    state.read_files.insert(path);
-    Ok(out)
+    Ok((out, path))
 }
 
 fn write(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
