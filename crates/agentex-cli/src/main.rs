@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
                      /skill [NAME [TASK]]  /expert [status|resume|stop|TASK]\n          \
                      /workflow [TASK]  /dwf [list|cancel [ID]|resume ID]\n          \
                      /model [list|provider|provider/model|model]  /effort [list|LEVEL]\n          \
-                     /mode [ask|edits|plan|bypass]"
+                     /mode [ask|edits|plan|bypass]  /plugins [list|enable|disable ID]"
                 );
                 return Ok(());
             }
@@ -273,6 +273,13 @@ async fn main() -> Result<()> {
             }
         };
         // Also with -p, like ZCode.
+        if let Some(args) = slash::plugins_args(&prompt) {
+            println!("{DIM}{}{RESET}", agentex_core::plugins::command(args));
+            if one_shot_mode {
+                break;
+            }
+            continue;
+        }
         if slash::is_skill_list(&prompt) {
             println!("{DIM}{}{RESET}", slash::skills(&cwd));
             if one_shot_mode {
@@ -997,6 +1004,10 @@ fn send_followup(
     }
     if slash::is_skill_list(line) {
         println!("\n{DIM}{}{RESET}", slash::skills(cwd));
+        return None;
+    }
+    if let Some(args) = slash::plugins_args(line) {
+        println!("\n{DIM}{}{RESET}", agentex_core::plugins::command(args));
         return None;
     }
     if [

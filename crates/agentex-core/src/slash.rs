@@ -151,6 +151,18 @@ pub const COMMANDS: &[Entry] = &[
         only: None,
     },
     Entry {
+        name: "plugins",
+        aliases: &["plugin"],
+        usage: "/plugins [list|enable <plugin>|disable <plugin>]",
+        summary: "List local plugins, or enable or disable one.",
+        details: &[
+            "Lists the plugins of ~/.config/agentex/plugins/ and of `[plugins] dirs` in the config file, with what each brings.",
+            "Use enable or disable with a plugin id (or name) to persist the switch in the user config.",
+            "Plugin changes apply to new sessions.",
+        ],
+        only: None,
+    },
+    Entry {
         name: "mode",
         aliases: &[],
         usage: MODE_USAGE,
@@ -281,6 +293,15 @@ pub fn skills(cwd: &Path) -> String {
     lines.push(String::new());
     lines.push("Use /skill <name> [task] to load one.".into());
     lines.join("\n")
+}
+
+/// For `/plugins [args]` (or `/plugin`): the arguments.
+pub fn plugins_args(line: &str) -> Option<&str> {
+    let line = line.trim();
+    let rest = line
+        .strip_prefix("/plugins")
+        .or_else(|| line.strip_prefix("/plugin"))?;
+    (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest.trim())
 }
 
 /// Whether `line` is `/skill` without a skill name: it lists the skills.
@@ -621,6 +642,15 @@ mod tests {
             "{one}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugins_args_take_both_spellings() {
+        assert_eq!(plugins_args("/plugins"), Some(""));
+        assert_eq!(plugins_args(" /plugin disable kit "), Some("disable kit"));
+        assert_eq!(plugins_args("/pluginsx"), None);
+        assert_eq!(plugins_args("/skill"), None);
+        assert!(find(Client::App, "plugin").is_some_and(|e| e.name == "plugins"));
     }
 
     #[test]

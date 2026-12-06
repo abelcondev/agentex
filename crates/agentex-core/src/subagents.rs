@@ -69,6 +69,8 @@ pub enum Source {
     BuiltIn,
     User,
     Project,
+    /// From an enabled plugin (its id).
+    Plugin(String),
 }
 
 /// A subagent type.
@@ -360,7 +362,7 @@ When to use: when the task matches an available agent type, when you have indepe
 - Its report is not shown to the user: relay what matters.
 - Its tool calls follow the same permission rules, and the user may be asked to approve them.
 - Use send_message with the agent's id to continue a previously spawned agent with its context intact; a new agent call starts fresh.
-- Custom agent types are Markdown files in .agentex/agents/ (or ~/.config/agentex/agents/) whose frontmatter sets name, description, model, effort and tools.
+- Custom agent types are Markdown files in .agentex/agents/ (or ~/.config/agentex/agents/, or a plugin's agents/) whose frontmatter sets name, description, model, effort and tools.
 - run_in_background: true runs the agent asynchronously; you'll be notified when it completes. Never fabricate or predict a pending agent's results: the notification is never something you write yourself; if the user asks before it arrives, say it's still running.";
 
 /// The subagent types for a session in `cwd`.
@@ -396,6 +398,20 @@ pub(crate) fn discover_in(cwd: &Path, config_dir: &Path) -> Catalog {
                     custom.push(p);
                 }
                 Err(e) => catalog.warnings.push(format!("{}: {e:#}", file.display())),
+            }
+        }
+    }
+    for plugin in crate::plugins::discover_in(config_dir).enabled() {
+        for dir in plugin.agent_roots() {
+            for file in crate::plugins::md_files(&dir) {
+                match parse(&file, Source::Plugin(plugin.id.clone())) {
+                    Ok(mut p) => {
+                        p.name = format!("{}:{}", plugin.name, p.name);
+                        custom.retain(|c| c.name != p.name);
+                        custom.push(p);
+                    }
+                    Err(e) => catalog.warnings.push(format!("{}: {e:#}", file.display())),
+                }
             }
         }
     }
@@ -439,9 +455,10 @@ fn parse(file: &Path, source: Source) -> Result<Profile> {
         _ => None,
     };
     // As in ZCode, values it doesn't know are ignored, and a project's agent
-    // can't set its own permission mode.
+    // can't set its own permission mode; nor can a plugin's (as in Claude
+    // Code).
     let permission_mode = match get("permissionMode").as_deref() {
-        _ if source == Source::Project => None,
+        _ if matches!(source, Source::Project | Source::Plugin(_)) => None,
         Some("acceptEdits") => Some(Mode::AcceptEdits),
         Some("plan") => Some(Mode::Plan),
         Some("bypassPermissions" | "dontAsk") => Some(Mode::Bypass),

@@ -7,6 +7,9 @@
 //! - `.agentex/skills` and `.agents/skills` in the working directory and each
 //!   parent up to the git root.
 //!
+//! - then the enabled plugins' skills and commands, named
+//!   `<plugin>:<name>` (see [`crate::plugins`]).
+//!
 //! A root holds a skill itself (`<root>/SKILL.md`) or one per subdirectory
 //! (`<root>/<dir>/SKILL.md`). The frontmatter gives `name` and `description`
 //! (and optionally `when_to_use`); a file without frontmatter is named after
@@ -124,6 +127,33 @@ pub(crate) fn discover_in(cwd: &Path, home: &Path, config_dir: &Path) -> Catalog
             }
         }
     }
+    for plugin in crate::plugins::discover_in(config_dir).enabled() {
+        for root in plugin.skill_roots() {
+            for file in skill_files(&root) {
+                if !seen.insert(file.clone()) {
+                    continue;
+                }
+                match parse(&file) {
+                    Ok(mut skill) => {
+                        skill.name = format!("{}:{}", plugin.name, skill.name);
+                        catalog.skills.push(skill);
+                    }
+                    Err(e) => catalog.warnings.push(format!("{}: {e:#}", file.display())),
+                }
+            }
+        }
+        for root in plugin.command_roots() {
+            for file in crate::plugins::md_files(&root) {
+                if !seen.insert(file.clone()) {
+                    continue;
+                }
+                match parse_command(&file, &plugin.name) {
+                    Ok(skill) => catalog.skills.push(skill),
+                    Err(e) => catalog.warnings.push(format!("{}: {e:#}", file.display())),
+                }
+            }
+        }
+    }
     // Stable: among skills of the same name, the higher-priority root stays first.
     catalog.skills.sort_by(|a, b| a.name.cmp(&b.name));
     catalog
@@ -137,7 +167,7 @@ fn walk(name: &str) -> bool {
 }
 
 /// `<root>/SKILL.md` and `<root>/<dir>/SKILL.md` (symlinks followed).
-fn skill_files(root: &Path) -> Vec<PathBuf> {
+pub(crate) fn skill_files(root: &Path) -> Vec<PathBuf> {
     if !root.is_dir() {
         return Vec::new();
     }
@@ -190,6 +220,44 @@ fn parse(file: &Path) -> Result<Skill> {
         name,
         description,
         when_to_use: get("when_to_use"),
+        path: file.to_path_buf(),
+    })
+}
+
+/// A plugin's slash command (`commands/<name>.md`), loaded like a skill:
+/// its description comes from the frontmatter or the first line of text,
+/// as in ZCode's custom commands.
+fn parse_command(file: &Path, plugin: &str) -> Result<Skill> {
+    let text = std::fs::read_to_string(file)?;
+    let stem = file
+        .file_stem()
+        .map(|n| n.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if stem.is_empty() || stem.contains(char::is_whitespace) {
+        bail!("invalid command name `{stem}`");
+    }
+    let front = frontmatter(&text);
+    let values = front.as_deref().map(fields).unwrap_or_default();
+    let description = values
+        .iter()
+        .find(|(k, _)| k == "description")
+        .and_then(|(_, v)| scalar(v))
+        .or_else(|| {
+            body(&text)
+                .lines()
+                .map(|l| {
+                    l.trim_start_matches('#')
+                        .trim_start_matches(['-', '*'])
+                        .trim()
+                })
+                .find(|l| !l.is_empty())
+                .map(str::to_string)
+        })
+        .ok_or_else(|| anyhow!("a command needs a description or some text"))?;
+    Ok(Skill {
+        name: format!("{plugin}:{stem}"),
+        description: description.chars().take(MAX_DESCRIPTION).collect(),
+        when_to_use: None,
         path: file.to_path_buf(),
     })
 }
