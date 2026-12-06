@@ -82,7 +82,8 @@ async fn main() -> Result<()> {
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
                      commands: /help [command]  /init [notes]  /new  /resume [ID|latest]  /continue\n          \
                      /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
-                     /model [list|provider|provider/model|model]  /mode [ask|edits|plan|bypass]"
+                     /model [list|provider|provider/model|model]  /effort [list|LEVEL]\n          \
+                     /mode [ask|edits|plan|bypass]"
                 );
                 return Ok(());
             }
@@ -225,7 +226,11 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     Some(l) if l.trim() == "/exit" => break,
-                    Some(l) if is_command(&l, "/mode") || is_command(&l, "/model") => {
+                    Some(l)
+                        if ["/mode", "/model", "/effort", "/variant"]
+                            .iter()
+                            .any(|c| is_command(&l, c)) =>
+                    {
                         switch(l.trim(), &session).await;
                         continue;
                     }
@@ -314,9 +319,15 @@ fn equip(agent: Agent, config: &Config, mcp: &mut Option<Arc<Mcp>>) -> Result<Ag
 
 fn print_banner(agent: &Agent) {
     println!(
-        "{DIM}agentex · {} · {} · mode {} · session {}{RESET}",
+        "{DIM}agentex · {} · {}{} · mode {} · session {}{RESET}",
         agent.provider.name,
         agent.provider.model,
+        agent
+            .provider
+            .effort
+            .as_deref()
+            .map(|e| format!(" · effort {e}"))
+            .unwrap_or_default(),
         agent.mode.label(),
         agent.session_id
     );
@@ -348,14 +359,23 @@ fn is_command(line: &str, name: &str) -> bool {
     line == name || line.strip_prefix(name).is_some_and(|r| r.starts_with(' '))
 }
 
-/// `/mode [MODE]` and `/model [ARG]`: shows or switches.
+/// `/mode [MODE]`, `/model [ARG]` and `/effort [LEVEL]`: shows or switches.
 async fn switch(line: &str, session: &SessionHandle) {
     let (reply, rx) = tokio::sync::oneshot::channel();
     session.send(Command::Current(reply));
     let Ok((mode, provider)) = rx.await else {
         return;
     };
-    let text = if let Some(args) = line.strip_prefix("/model") {
+    let effort = line
+        .strip_prefix("/effort")
+        .or_else(|| line.strip_prefix("/variant"));
+    let text = if let Some(args) = effort {
+        let r = slash::effort(&provider, args);
+        if let Some(p) = r.switch {
+            session.send(Command::SetProvider(p));
+        }
+        r.text
+    } else if let Some(args) = line.strip_prefix("/model") {
         let config = match Config::load() {
             Ok(c) => c,
             Err(e) => {
@@ -974,6 +994,8 @@ fn send_followup(
         "/rewind",
         "/mode",
         "/model",
+        "/effort",
+        "/variant",
         "/resume",
         "/continue",
     ]

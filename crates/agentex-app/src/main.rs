@@ -517,7 +517,7 @@ impl AgentexApp {
             cx.notify();
             return;
         }
-        // /mode and /model only change settings, so they run mid-turn too;
+        // /mode, /model and /effort only change settings, so they run mid-turn too;
         // /help only shows text.
         let command = text.split_whitespace().next().unwrap_or("");
         if self.attachments.is_empty() && command == "/help" {
@@ -528,13 +528,25 @@ impl AgentexApp {
             cx.notify();
             return;
         }
-        if self.attachments.is_empty() && matches!(command, "/mode" | "/model") {
+        if self.attachments.is_empty()
+            && matches!(command, "/mode" | "/model" | "/effort" | "/variant")
+        {
             let args = &text[command.len()..];
             let reply = if command == "/mode" {
                 let r = slash::mode(self.mode, args);
                 if let Some(m) = r.switch {
                     self.mode = m;
                     self.session.send(Command::SetMode(m));
+                }
+                r.text
+            } else if command != "/model" {
+                let r = slash::effort(&self.provider, args);
+                if let Some(p) = r.switch {
+                    if let Ok(c) = Config::load() {
+                        self.config = c;
+                    }
+                    self.provider = p.clone();
+                    self.session.send(Command::SetProvider(p));
                 }
                 r.text
             } else {
@@ -1256,7 +1268,12 @@ impl AgentexApp {
                     .label(if self.settings.is_some() {
                         "Close settings".to_string()
                     } else {
-                        format!("{} · {}", self.provider.name, self.provider.model)
+                        match &self.provider.effort {
+                            Some(e) => {
+                                format!("{} · {} · {e}", self.provider.name, self.provider.model)
+                            }
+                            None => format!("{} · {}", self.provider.name, self.provider.model),
+                        }
                     })
                     .tooltip("Provider and model settings")
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx))),
