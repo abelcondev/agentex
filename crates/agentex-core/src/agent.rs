@@ -15,7 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ask::{Answers, Question};
 use crate::checkpoint::{self, Action, Checkpoint, Scope};
-use crate::config::ProviderConfig;
+use crate::config::{ProviderConfig, SearchApi};
 use crate::hooks::{self, Event as HookEvent, Hooks, Permission, RequestDecision};
 use crate::image::ImageSource;
 use crate::mcp::Mcp;
@@ -216,6 +216,8 @@ pub struct Agent {
     /// Allow, deny and ask rules from the config files.
     permissions: Permissions,
     specs: Vec<ToolSpec>,
+    /// web_search's API when the provider has no native search.
+    search_api: Option<SearchApi>,
     mcp: Option<Arc<Mcp>>,
     hooks: Hooks,
     /// SessionStart's source for the next turn (startup, resume, clear);
@@ -265,6 +267,7 @@ impl Agent {
             always_allow: HashSet::new(),
             permissions: Permissions::default(),
             specs: tools::specs(),
+            search_api: None,
             mcp: None,
             hooks: Hooks::default(),
             session_start: Some("startup"),
@@ -286,6 +289,13 @@ impl Agent {
     /// Gives the agent the tools of these MCP servers (from the next turn on).
     pub fn with_mcp(mut self, mcp: Option<Arc<Mcp>>) -> Self {
         self.mcp = mcp;
+        self
+    }
+
+    /// Sets the search API web_search uses when the provider has no native
+    /// search (see [`crate::search`]).
+    pub fn with_web_search(mut self, api: Option<SearchApi>) -> Self {
+        self.search_api = api;
         self
     }
 
@@ -606,10 +616,24 @@ impl Agent {
                     break;
                 }
             }
+            // web_search is offered only with a way to search, which
+            // depends on the provider (it can change between turns).
+            let specs: Vec<ToolSpec>;
+            let tools = if crate::search::available(&self.provider, self.search_api.as_ref()) {
+                &self.specs
+            } else {
+                specs = self
+                    .specs
+                    .iter()
+                    .filter(|s| s.name != crate::search::TOOL)
+                    .cloned()
+                    .collect();
+                &specs
+            };
             let req = Request {
                 system,
                 messages: &self.history,
-                tools: &self.specs,
+                tools,
             };
             let mut on_event = |ev: StreamEvent| {
                 let _ = tx.send(match ev {
@@ -812,6 +836,7 @@ impl Agent {
             .filter(|s| s.name != AGENT_TOOL && s.name != crate::ask::TOOL)
             .cloned()
             .collect();
+        child.search_api = self.search_api.clone();
         child.mcp = self.mcp.clone();
         child.http = self.http.clone();
         child.ask_lock = self.ask_lock.clone();
@@ -984,6 +1009,20 @@ impl Agent {
             }
             None if name == "web_fetch" => {
                 let result = crate::web::web_fetch(input, &self.http, &self.provider, cancel).await;
+                tools::finish(result.map(|(text, usage)| {
+                    self.add_usage(usage, tx);
+                    text
+                }))
+            }
+            None if name == crate::search::TOOL => {
+                let result = crate::search::web_search(
+                    input,
+                    &self.http,
+                    &self.provider,
+                    self.search_api.as_ref(),
+                    cancel,
+                )
+                .await;
                 tools::finish(result.map(|(text, usage)| {
                     self.add_usage(usage, tx);
                     text
@@ -1200,6 +1239,20 @@ impl Agent {
                     (self.http.clone(), self.provider.clone(), cancel.clone());
                 tokio::spawn(async move {
                     let result = crate::web::web_fetch(&input, &http, &provider, &cancel).await;
+                    let usage = result.as_ref().map(|(_, u)| *u).unwrap_or_default();
+                    (tools::finish(result.map(|(text, _)| text)), None, usage)
+                })
+            } else if name == crate::search::TOOL {
+                let (http, provider, api, cancel) = (
+                    self.http.clone(),
+                    self.provider.clone(),
+                    self.search_api.clone(),
+                    cancel.clone(),
+                );
+                tokio::spawn(async move {
+                    let result =
+                        crate::search::web_search(&input, &http, &provider, api.as_ref(), &cancel)
+                            .await;
                     let usage = result.as_ref().map(|(_, u)| *u).unwrap_or_default();
                     (tools::finish(result.map(|(text, _)| text)), None, usage)
                 })

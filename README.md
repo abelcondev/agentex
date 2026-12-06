@@ -15,7 +15,7 @@ agent, without the browser, emulator, document or presentation plugins.
 
 `bash` (with `bash_output`/`kill_shell` for background commands), `read`,
 `write`, `edit`, `glob`, `grep`, `todo_write`, `web_fetch`,
-`ask_user_question`, [`skill`](#skills), `agent` (subagents), plus the tools of any configured
+[`web_search`](#web-search), `ask_user_question`, [`skill`](#skills), `agent` (subagents), plus the tools of any configured
 [MCP servers](#mcp-servers-optional). `glob` and
 `grep` respect `.gitignore`. `edit` and `write` require the file to have been
 read first.
@@ -36,6 +36,29 @@ to the parent. Several `agent` calls in one response run at the same time.
 Launching one never asks; the subagent's own calls follow the usual
 permission rules, and their prompts say which subagent is asking. Cancelling
 the turn cancels its subagents.
+
+### Web search
+
+`web_search` (ZCode's WebSearch) takes a query and optional
+`allowed_domains` or `blocked_domains`, and returns result links (with a
+summary or snippets) for the model to cite. It is read-only: it never asks
+and runs in plan mode, but deny and ask rules match its query, as in
+`web_search(secret*)`. It needs a backend, else the tool is not offered:
+
+- **Native**, as ZCode does: one internal request to the Anthropic API with
+  its server-side `web_search` tool, run by the session's model (up to 8
+  searches per call; the tokens count towards the session). On by default for
+  `api.anthropic.com`; set `web_search = true` on a provider whose
+  Anthropic-compatible endpoint supports it, or `false` to turn it off.
+- **A search API** otherwise: Brave or Tavily, picked automatically when
+  `BRAVE_API_KEY` or `TAVILY_API_KEY` is set, or configured:
+
+  ```toml
+  [web_search]
+  backend = "searxng"                 # brave | tavily | searxng
+  base_url = "http://localhost:8888"  # required for searxng (JSON format on)
+  # api_key_env = ["MY_BRAVE_KEY"]    # default: BRAVE_API_KEY / TAVILY_API_KEY
+  ```
 
 ### Permission modes
 
@@ -246,7 +269,7 @@ ask = ["mcp__github__*"]
 
 A rule is a tool name (`*` is a wildcard; `edit` also covers `write`),
 optionally with content matched against the call's main argument: the
-command, URL, path or pattern. `git status:*` matches `git status` and
+command, URL, path, pattern or search query. `git status:*` matches `git status` and
 `git status --short` but not `git statusx`; a `*` elsewhere matches anything;
 otherwise the match is exact. Paths match as written or relative to the
 project. A rule without content matches every call of the tool.

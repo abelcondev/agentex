@@ -63,6 +63,11 @@ pub struct ProviderConfig {
     /// is guessed from the model name; see [`ProviderConfig::supports_images`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<bool>,
+    /// Anthropic only: run web_search calls through the API's server-side
+    /// web search tool. Unset, it is on for api.anthropic.com; see
+    /// [`ProviderConfig::native_web_search`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_search: Option<bool>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -84,6 +89,7 @@ struct FileConfig {
     providers: BTreeMap<String, ProviderConfig>,
     #[serde(default)]
     mcp_servers: BTreeMap<String, ServerConfig>,
+    web_search: Option<SearchApi>,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +100,9 @@ pub struct Config {
     pub in_file: BTreeSet<String>,
     /// MCP servers, from `[mcp_servers.<name>]`.
     pub mcp_servers: BTreeMap<String, ServerConfig>,
+    /// The search API for web_search when the provider has no native search:
+    /// `[web_search]`, else one whose key is in the environment.
+    pub web_search: Option<SearchApi>,
 }
 
 /// A plain provider: no Anthropic-only extras.
@@ -124,6 +133,7 @@ impl ProviderConfig {
             eager_tools: false,
             fallbacks: false,
             images: None,
+            web_search: None,
         }
     }
 
@@ -145,6 +155,87 @@ impl ProviderConfig {
             return version.ends_with('v');
         }
         true
+    }
+}
+
+impl ProviderConfig {
+    /// Whether web_search uses the provider's own search: `web_search` when
+    /// set, else yes for the Anthropic API itself (compatible endpoints of
+    /// other vendors don't run Anthropic's server tools).
+    pub fn native_web_search(&self) -> bool {
+        self.api == ApiKind::Anthropic
+            && self.web_search.unwrap_or_else(|| {
+                url::Url::parse(&self.base_url)
+                    .is_ok_and(|u| u.host_str() == Some("api.anthropic.com"))
+            })
+    }
+}
+
+/// A web search API, from `[web_search]` in the config file.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SearchApi {
+    pub backend: SearchBackend,
+    /// Overrides the backend's endpoint; required for SearXNG.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Environment variables tried in order for the key (default: the
+    /// backend's usual one, e.g. `BRAVE_API_KEY`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub api_key_env: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SearchBackend {
+    /// Brave Search API (`X-Subscription-Token`).
+    Brave,
+    /// Tavily (`POST /search`, bearer key).
+    Tavily,
+    /// A SearXNG instance with the JSON format enabled; no key.
+    Searxng,
+}
+
+impl SearchBackend {
+    /// The variable its key is read from unless `api_key_env` says otherwise.
+    pub fn default_key_env(self) -> Option<&'static str> {
+        match self {
+            Self::Brave => Some("BRAVE_API_KEY"),
+            Self::Tavily => Some("TAVILY_API_KEY"),
+            Self::Searxng => None,
+        }
+    }
+}
+
+impl SearchApi {
+    /// The first backend whose default key variable is set.
+    fn detect() -> Option<Self> {
+        [SearchBackend::Brave, SearchBackend::Tavily]
+            .into_iter()
+            .find(|b| {
+                b.default_key_env()
+                    .is_some_and(|v| std::env::var(v).is_ok_and(|k| !k.trim().is_empty()))
+            })
+            .map(|backend| Self {
+                backend,
+                base_url: None,
+                api_key_env: Vec::new(),
+            })
+    }
+
+    /// The key from the first set variable, if the backend takes one.
+    pub fn key(&self) -> Result<Option<String>> {
+        let vars: Vec<&str> = if self.api_key_env.is_empty() {
+            self.backend.default_key_env().into_iter().collect()
+        } else {
+            self.api_key_env.iter().map(String::as_str).collect()
+        };
+        if vars.is_empty() {
+            return Ok(None);
+        }
+        vars.iter()
+            .find_map(|v| std::env::var(v).ok().filter(|k| !k.trim().is_empty()))
+            .map(|k| Some(k.trim().to_string()))
+            .ok_or_else(|| anyhow!("web search: no API key in {}", vars.join(", ")))
     }
 }
 
@@ -248,6 +339,7 @@ impl Config {
             providers,
             in_file,
             mcp_servers: file.mcp_servers,
+            web_search: file.web_search.or_else(SearchApi::detect),
         })
     }
 
@@ -479,6 +571,34 @@ mod tests {
             toml::from_str("api = \"openai\"\nbase_url = \"u\"\nmodel = \"m\"\nimages = false\n")
                 .unwrap();
         assert!(!p.supports_images());
+    }
+
+    #[test]
+    fn web_search_settings() {
+        let native = |api, url: &str| ProviderConfig::new("p", api, url, "m").native_web_search();
+        assert!(native(ApiKind::Anthropic, "https://api.anthropic.com"));
+        assert!(!native(
+            ApiKind::Anthropic,
+            "https://api.deepseek.com/anthropic"
+        ));
+        assert!(!native(ApiKind::Openai, "https://api.anthropic.com"));
+        let mut p = ProviderConfig::new("p", ApiKind::Anthropic, "http://proxy", "m");
+        p.web_search = Some(true);
+        assert!(p.native_web_search());
+
+        let file: FileConfig = toml::from_str(
+            "[web_search]\nbackend = \"searxng\"\nbase_url = \"http://localhost:8888\"\n",
+        )
+        .unwrap();
+        let api = file.web_search.unwrap();
+        assert_eq!(api.backend, SearchBackend::Searxng);
+        assert_eq!(api.key().unwrap(), None);
+        let brave = SearchApi {
+            backend: SearchBackend::Brave,
+            base_url: None,
+            api_key_env: vec!["AGENTEX_TEST_UNSET_KEY".into()],
+        };
+        assert!(brave.key().is_err());
     }
 
     #[test]

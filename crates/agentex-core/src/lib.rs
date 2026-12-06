@@ -11,6 +11,7 @@ pub mod message;
 pub mod permissions;
 pub mod prompt;
 pub mod provider;
+pub mod search;
 pub mod session;
 pub mod shell;
 pub mod skills;

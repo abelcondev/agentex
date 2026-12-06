@@ -122,6 +122,7 @@ async fn main() -> Result<()> {
     let hooks = Hooks::load(&agent.cwd)?;
     let mut agent = agent
         .with_mcp(mcp.clone())
+        .with_web_search(config.web_search.clone())
         .with_permissions(permissions)
         .with_hooks(hooks);
     if let Some(m) = mode {

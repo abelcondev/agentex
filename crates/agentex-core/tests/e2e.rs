@@ -1581,6 +1581,107 @@ async fn web_fetch_permissions_by_domain() {
     assert!(events[9].starts_with("error:"), "{}", events[9]);
 }
 
+// web_search goes through the provider's native search: one internal
+// request with Anthropic's web_search server tool. It never asks, but deny
+// rules match its query.
+
+#[tokio::test]
+async fn web_search_native_and_rules() {
+    let dir = TempDir::new();
+    let search = json!({
+        "content": [
+            { "type": "server_tool_use", "id": "srv_1", "name": "web_search", "input": { "query": "rust 2026" } },
+            { "type": "web_search_tool_result", "tool_use_id": "srv_1", "content": [
+                { "type": "web_search_result", "url": "https://blog.rust-lang.org/", "title": "Rust Blog", "encrypted_content": "e" }
+            ]},
+            { "type": "text", "text": "Rust 1.100 is out." }
+        ],
+        "stop_reason": "end_turn",
+        "usage": { "input_tokens": 1000, "output_tokens": 50 }
+    });
+    let mock = MockProvider::start(vec![
+        Reply::Sse(anthropic(
+            [
+                a_start(100),
+                a_tool(
+                    0,
+                    "toolu_1",
+                    "web_search",
+                    &[r#"{"query": "rust 2026", "allowed_domains": ["rust-lang.org"]}"#],
+                ),
+                a_tool(
+                    1,
+                    "toolu_2",
+                    "web_search",
+                    &[r#"{"query": "secret plans"}"#],
+                ),
+                a_stop("tool_use", 20),
+            ]
+            .concat(),
+        )),
+        Reply::Sse(search.to_string()),
+        Reply::Sse(anthropic(
+            [a_start(150), a_text(0, &["done"]), a_stop("end_turn", 5)].concat(),
+        )),
+    ])
+    .await;
+    let mut agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Plan)
+        .with_permissions(rules(&[], &["web_search(secret*)"], &[]));
+    agent.provider.web_search = Some(true);
+    let (agent, events) = run_turn(agent, "news?", no_permissions).await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:web_search:rust 2026",
+            "ok:Web search results for query: \"rust 2026\"\n\nSummary:\nRust 1.100 is out.\n\nLinks:\n- [Rust Blog](https://blog.rust-lang.org/)\n\nREMINDER: You MUST include the sources above in your response to the user using markdown hyperlinks.",
+            "call:web_search:secret plans",
+            DENIED_BY_RULE,
+            "text:done",
+            "turn_ended",
+        ]
+    );
+    assert_eq!(agent.usage.input_tokens, 1250);
+
+    let reqs = mock.requests();
+    assert!(
+        reqs[0].body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "web_search")
+    );
+    let internal = &reqs[1].body;
+    assert_eq!(internal["stream"], Value::Null);
+    assert_eq!(
+        internal["tools"],
+        json!([{ "type": "web_search_20250305", "name": "web_search", "max_uses": 8, "allowed_domains": ["rust-lang.org"] }])
+    );
+    assert_eq!(
+        internal["messages"][0]["content"],
+        "Perform a web search for the query: rust 2026"
+    );
+}
+
+#[tokio::test]
+async fn web_search_is_not_offered_without_a_backend() {
+    let dir = TempDir::new();
+    let mock = mock_calls(&[]).await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let _ = run_turn(agent, "hi", no_permissions).await;
+    let reqs = mock.requests();
+    let names: Vec<&str> = reqs[0].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"web_fetch") && !names.contains(&"web_search"),
+        "{names:?}"
+    );
+}
+
 fn question_args(multi: bool) -> String {
     json!({ "questions": [{
         "question": "Which DB?",
