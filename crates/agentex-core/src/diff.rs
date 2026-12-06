@@ -46,6 +46,10 @@ pub fn unified(path: &str, old: &str, new: &str) -> String {
 /// before it runs. Falls back to [`from_input`] when the edit can't be located
 /// in the file (the tool will then fail and report why).
 pub fn for_call(name: &str, input: &Value, cwd: &Path) -> Option<String> {
+    if name == crate::workflow::TOOL {
+        // The script the user confirms, as a new file.
+        return crate::workflow::script_of(input, cwd).map(|s| unified("workflow.js", "", &s));
+    }
     let raw = input["path"].as_str()?;
     let path = crate::tools::resolve(cwd, raw);
     let shown = display_path(&path, cwd);

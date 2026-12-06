@@ -105,6 +105,41 @@ pub const COMMANDS: &[Entry] = &[
         only: None,
     },
     Entry {
+        name: "expert",
+        aliases: &[],
+        usage: crate::expert::USAGE,
+        summary: "Run or manage the expert workflow.",
+        details: &[
+            "With a task, runs the durable expert workflow in bypass mode: clarify, analyze, decompose into a task graph, set up, write node prompts, execute the graph, review with a final critic, report.",
+            "Each phase runs in a subagent and writes an artifact; the run is saved after every step.",
+            "Use status, resume, or stop to manage the latest or a named run; an interrupted run pauses and resumes where it stopped.",
+        ],
+        only: None,
+    },
+    Entry {
+        name: "workflow",
+        aliases: &[],
+        usage: "/workflow [what the workflow should accomplish]",
+        summary: "Design and launch a dynamic workflow for a task.",
+        details: &[
+            "Runs as a normal agent turn: the model writes a workflow script and submits it with create_workflow.",
+            "The workflow starts only after you confirm the script, then runs in the background; the model is told when it ends.",
+        ],
+        only: None,
+    },
+    Entry {
+        name: "dwf",
+        aliases: &[],
+        usage: crate::workflow::DWF_USAGE,
+        summary: "List, cancel, or resume dynamic workflow runs.",
+        details: &[
+            "Lists this session's dynamic workflow runs with their status and whether they can be resumed.",
+            "cancel without a run id cancels the only in-flight run, or lists candidates when there are several.",
+            "resume runs a stopped run again in the background; agent calls that already finished come from its cache.",
+        ],
+        only: None,
+    },
+    Entry {
         name: "skill",
         aliases: &[],
         usage: "/skill [<skill-name> [task]]",

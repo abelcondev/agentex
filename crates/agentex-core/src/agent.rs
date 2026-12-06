@@ -18,6 +18,7 @@ use crate::checkpoint::{self, Action, Checkpoint, Scope};
 use crate::compact::Trigger;
 use crate::config::{ProviderConfig, SearchApi};
 use crate::control::{self, Control};
+use crate::expert::{self, Expert};
 use crate::followup::{Followup, Inbox, Pending};
 use crate::hooks::{self, Event as HookEvent, Hooks, Permission, RequestDecision};
 use crate::image::ImageSource;
@@ -29,6 +30,7 @@ use crate::provider::{self, Request, StreamEvent, ToolSpec};
 use crate::session::{self, Session};
 use crate::subagents::{self, Finished, Profile, Reached, Registry, Status};
 use crate::tools::{self, AGENT_TOOL, Todo, ToolKind, ToolState};
+use crate::workflow::{self, Dwf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -646,6 +648,19 @@ impl Agent {
             self.pending_context
                 .extend(hooks::context_text(HookEvent::SessionStart, &out.contexts));
         }
+        // /expert and /dwf run here, without the model.
+        if let Some(command) = crate::expert::parse(&prompt) {
+            return self.expert_command(command, &prompt, tx, cancel).await;
+        }
+        if let Some(command) = crate::workflow::parse_dwf(&prompt) {
+            let text = match command {
+                Ok(c) => self.dwf_command(c, tx),
+                Err(usage) => usage,
+            };
+            let _ = tx.send(AgentEvent::Notice(text));
+            let _ = tx.send(AgentEvent::TurnEnded);
+            return true;
+        }
         let out = self
             .run_hooks(
                 HookEvent::UserPromptSubmit,
@@ -676,6 +691,7 @@ impl Agent {
         // model load a skill, `/<name> [args]` loads it here.
         if let Some(text) = crate::prompt::init_command(&prompt, &self.cwd)
             .or_else(|| crate::skills::manual(&prompt))
+            .or_else(|| crate::workflow::workflow_command(&prompt))
         {
             content.push(Block::Text { text });
         } else {
@@ -1142,6 +1158,275 @@ impl Agent {
         results
     }
 
+    /// Runs the subagents of workflows: see [`ChildTemplate::workflow_child`].
+    fn workflow_spawner(&self, tx: &mpsc::UnboundedSender<AgentEvent>) -> workflow::Spawner {
+        let template = self.child_template();
+        let tx = tx.clone();
+        let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        Arc::new(
+            move |req: workflow::ChildRequest, cancel: CancellationToken| {
+                let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let child = template.workflow_child(&req);
+                let tx = tx.clone();
+                Box::pin(async move {
+                    let id = format!("workflow_agent_{n}");
+                    let mut done =
+                        run_subagent(child, req.prompt, id, req.progress, tx, cancel).await;
+                    let (files, untracked) = take_changes(&mut done.agent);
+                    let text = match (done.status, done.report) {
+                        (Status::Completed, Some(r)) => Ok(r),
+                        (Status::Killed, _) => Err("Cancelled.".to_string()),
+                        (Status::Completed, None) => Ok(String::new()),
+                        (_, _) => Err(done.content),
+                    };
+                    workflow::ChildOutcome {
+                        text,
+                        tool_uses: done.tool_uses,
+                        usage: std::mem::take(&mut done.agent.usage),
+                        files,
+                        untracked,
+                    }
+                })
+            },
+        )
+    }
+
+    /// create_workflow: checks the script and starts it in the background.
+    fn create_workflow(
+        &mut self,
+        call_id: &str,
+        input: &Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> anyhow::Result<String> {
+        if self.subagent.is_some() {
+            anyhow::bail!("unknown tool '{}'", workflow::TOOL);
+        }
+        let launch = workflow::parse_launch(input, &self.cwd)?;
+        let (run, body) = workflow::prepare(launch, &self.cwd, &self.session_id)?;
+        let text = workflow::launched(&run);
+        self.launch_workflow(run, body, Vec::new(), call_id.to_string(), tx);
+        Ok(text)
+    }
+
+    /// Runs workflow `run` in the background; when it ends the model gets
+    /// a notification.
+    fn launch_workflow(
+        &self,
+        run: workflow::Run,
+        body: String,
+        cache: Vec<(String, Value, u64)>,
+        call_id: String,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        let registry = self.subagents.clone();
+        let token = registry.start_workflow(&run.id);
+        let spawn = self.workflow_spawner(tx);
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let id = run.id.clone();
+            let ended = workflow::execute(run, body, cache, spawn, token).await;
+            let _ = tx.send(AgentEvent::Notice(format!(
+                "Workflow \u{201c}{}\u{201d} {}",
+                ended.run.name,
+                ended.run.status.id()
+            )));
+            let text = workflow::notification(&ended.run, &call_id, started.elapsed().as_millis());
+            registry.end_workflow(
+                &id,
+                Finished {
+                    text,
+                    usage: ended.usage,
+                    files: ended.files,
+                    untracked: ended.untracked,
+                },
+            );
+        });
+    }
+
+    /// `/dwf [list|cancel [runId]|resume <runId>]`: the text for the user.
+    fn dwf_command(&mut self, command: Dwf, tx: &mpsc::UnboundedSender<AgentEvent>) -> String {
+        let running = self.subagents.running_workflows();
+        match command {
+            Dwf::List => {
+                let runs: Vec<_> = workflow::list()
+                    .into_iter()
+                    .filter(|r| r.session_id == self.session_id || running.contains(&r.id))
+                    .collect();
+                workflow::format_list(&runs, &running)
+            }
+            Dwf::Cancel(None) => match running.as_slice() {
+                [] => "No workflow run is in flight.".into(),
+                [id] => {
+                    self.subagents.cancel_workflow(id);
+                    format!("Cancelling workflow run {id}.")
+                }
+                ids => format!(
+                    "Several workflow runs are in flight; name one with /dwf cancel <runId>:\n{}",
+                    ids.iter()
+                        .map(|id| match workflow::load(id) {
+                            Ok(r) => format!("- {id} · {}", r.name),
+                            Err(_) => format!("- {id}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                ),
+            },
+            Dwf::Cancel(Some(id)) => {
+                if self.subagents.cancel_workflow(&id) {
+                    format!("Cancelling workflow run {id}.")
+                } else {
+                    match workflow::load(&id) {
+                        Ok(r) => format!("Workflow run {id} is not running ({}).", r.status.id()),
+                        Err(e) => format!("{e:#}"),
+                    }
+                }
+            }
+            Dwf::Resume(id) => {
+                let old = match workflow::load(&id) {
+                    Ok(r) => r,
+                    Err(e) => return format!("{e:#}"),
+                };
+                if let Some(why) = workflow::refuse_resume(&old, &self.cwd, &running) {
+                    return why;
+                }
+                match workflow::prepare_resume(&old, &self.session_id) {
+                    Ok((run, body)) => {
+                        let text = format!(
+                            "Resumed workflow run {id} as {} in the background; finished agent calls come from its cache.",
+                            run.id
+                        );
+                        self.launch_workflow(
+                            run,
+                            body,
+                            workflow::cache_of(&old),
+                            format!("dwf_resume_{id}"),
+                            tx,
+                        );
+                        text
+                    }
+                    Err(e) => format!("Cannot resume {id}: {e:#}"),
+                }
+            }
+        }
+    }
+
+    /// `/expert [status|resume|stop|<task>]`. Returns false when a run was
+    /// interrupted.
+    async fn expert_command(
+        &mut self,
+        command: Expert,
+        prompt: &str,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let show = |text: String| {
+            let _ = tx.send(AgentEvent::Notice(text));
+            let _ = tx.send(AgentEvent::TurnEnded);
+            true
+        };
+        let run = match command {
+            Expert::Status(id) => {
+                return show(match expert::resolve(id.as_deref(), &self.cwd) {
+                    Ok(r) => expert::format_status(&r),
+                    Err(e) => format!("{e:#}"),
+                });
+            }
+            Expert::Stop(id) => {
+                return show(match expert::resolve(id.as_deref(), &self.cwd) {
+                    Ok(mut r) => match expert::stop(&mut r) {
+                        Ok(()) => expert::format_status(&r),
+                        Err(e) => format!("could not stop {}: {e:#}", r.id),
+                    },
+                    Err(e) => format!("{e:#}"),
+                });
+            }
+            Expert::Resume(id) => match expert::resolve(id.as_deref(), &self.cwd) {
+                Ok(r) => match expert::refuse_resume(&r) {
+                    Some(why) => return show(why),
+                    None => {
+                        let mut r = r;
+                        r.reset_active();
+                        r
+                    }
+                },
+                Err(e) => return show(format!("{e:#}")),
+            },
+            Expert::Start(task) => expert::Run::new(&task, &self.cwd, &self.session_id),
+        };
+        self.run_expert(run, prompt, tx, cancel).await
+    }
+
+    /// Runs an expert workflow as this turn: its phases show as `expert`
+    /// tool calls, and its last word ends the turn.
+    async fn run_expert(
+        &mut self,
+        mut run: expert::Run,
+        prompt: &str,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        // Like ZCode, the session goes on in yolo (bypass) mode.
+        if self.mode != Mode::Bypass {
+            self.set_mode(Mode::Bypass);
+            let _ = tx.send(AgentEvent::ModeChanged(self.mode));
+        }
+        self.history.push(Message::user_text(prompt.to_string()));
+        let id = self.checkpoints.last().map_or(1, |c| c.id + 1);
+        self.checkpoints
+            .push(Checkpoint::new(id, prompt, self.history.len() - 1));
+        let _ = tx.send(AgentEvent::Checkpoint { id });
+        let _ = tx.send(AgentEvent::Notice(format!(
+            "Expert workflow {} running in {}",
+            run.id,
+            run.dir().display()
+        )));
+        let spawn = self.workflow_spawner(tx);
+        let events = tx.clone();
+        let progress = move |p: expert::Progress| {
+            let _ = events.send(match p {
+                expert::Progress::Started { id, title } => AgentEvent::ToolCall {
+                    id,
+                    name: "expert".into(),
+                    summary: title,
+                    input: json!({}),
+                    diff: None,
+                    color: None,
+                },
+                expert::Progress::Finished { id, text, ok } => AgentEvent::ToolResult {
+                    id,
+                    content: provider::truncate(&text, 4000).to_string(),
+                    is_error: !ok,
+                },
+                expert::Progress::Note(text) => AgentEvent::Notice(text),
+            });
+        };
+        let outcomes = expert::drive(&mut run, &spawn, cancel, &progress).await;
+        for o in outcomes {
+            self.usage.add(o.usage);
+            if let Some(cp) = self.checkpoints.last_mut() {
+                for f in o.files {
+                    if !cp.files.iter().any(|g| g.path == f.path) {
+                        cp.files.push(f);
+                    }
+                }
+                cp.untracked.extend(o.untracked);
+            }
+        }
+        let _ = tx.send(AgentEvent::Usage(self.usage));
+        let text = expert::format_completion(&run);
+        let _ = tx.send(AgentEvent::TextDelta(text.clone()));
+        self.history.push(Message {
+            role: Role::Assistant,
+            content: vec![Block::Text { text }],
+        });
+        if let Err(e) = self.save() {
+            let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
+        }
+        let _ = tx.send(AgentEvent::TurnEnded);
+        !cancel.is_cancelled()
+    }
+
     /// Runs send_message: guides a running background agent, or resumes a
     /// stopped one in the background.
     fn send_message(
@@ -1340,77 +1625,27 @@ impl Agent {
     /// tools and system prompt, and this agent's permissions, hooks and MCP
     /// servers; empty history and tool state.
     fn subagent_for(&self, description: String, profile: Profile) -> Agent {
-        let mut child = Agent::new(self.subagent_provider(&profile), self.cwd.clone());
-        child.session_id = self.session_id.clone();
-        child.session_start = None;
-        child.hooks = self.hooks.clone();
-        // Collects what its write/edit calls change, for the parent's rewind.
-        child.checkpoints = vec![Checkpoint::new(0, "", 0)];
-        child.mode = subagents::child_mode(self.mode, profile.permission_mode);
-        child.always_allow = self.always_allow.clone();
-        child.permissions = self.permissions.clone();
-        let server_ok = |name: &str| match (&profile.mcp_servers, &self.mcp) {
-            (Some(servers), Some(mcp)) => mcp
-                .server_of(name)
-                .is_none_or(|s| servers.iter().any(|x| x == s)),
-            _ => true,
-        };
-        let memory = self.memory_enabled && profile.memory.is_some();
-        child.specs = self
-            .specs
-            .iter()
-            .filter(|s| profile.allows_with(&s.name, memory) && server_ok(&s.name))
-            .cloned()
-            .collect();
-        child.max_turns = profile.max_turns;
-        child.skill_filter = profile.skills.clone();
-        child.search_api = self.search_api.clone();
-        child.mcp = self.mcp.clone();
-        child.http = self.http.clone();
-        child.ask_lock = self.ask_lock.clone();
-        // As in ZCode, subagents don't get the project's memory; a custom
-        // agent with `memory` gets its own.
-        child.memory_enabled = self.memory_enabled;
-        child.memory = profile
-            .memory
-            .filter(|_| self.memory_enabled)
-            .map(|scope| crate::memory::agent_root(scope, &profile.name, &self.cwd));
-        let memory = child
-            .memory
-            .as_ref()
-            .zip(profile.memory)
-            .map(|(root, scope)| {
-                crate::memory::ensure(root);
-                if let Some((_, true)) = crate::memory::load_index(root) {
-                    child.state.mark_read(root.join(crate::memory::INDEX));
-                }
-                crate::memory::agent_prompt(root, scope)
-            });
-        child.subagent_system = profile.system_prompt(
-            &self.cwd,
-            &crate::prompt::system_prompt(&self.cwd, child.mode, None),
-            memory.as_deref(),
-        );
-        child.subagent = Some(description);
-        child
+        self.child_template().subagent(description, profile)
     }
 
-    /// The provider and model a subagent of type `profile` uses.
-    fn subagent_provider(&self, profile: &Profile) -> ProviderConfig {
-        let mut p = match &profile.model {
-            None => self.provider.clone(),
-            Some(m) => match crate::config::Config::load() {
-                Ok(config) => crate::slash::resolve(&config, &self.provider, m),
-                Err(_) => ProviderConfig {
-                    model: m.clone(),
-                    ..self.provider.clone()
-                },
-            },
-        };
-        if let Some(e) = &profile.effort {
-            p.effort = Some(e.clone());
+    /// What a subagent takes from this agent, to build one later (from a
+    /// workflow run in the background, too).
+    pub(crate) fn child_template(&self) -> ChildTemplate {
+        ChildTemplate {
+            provider: self.provider.clone(),
+            cwd: self.cwd.clone(),
+            session_id: self.session_id.clone(),
+            mode: self.mode,
+            hooks: self.hooks.clone(),
+            always_allow: self.always_allow.clone(),
+            permissions: self.permissions.clone(),
+            specs: self.specs.clone(),
+            search_api: self.search_api.clone(),
+            mcp: self.mcp.clone(),
+            http: self.http.clone(),
+            ask_lock: self.ask_lock.clone(),
+            memory_enabled: self.memory_enabled,
         }
-        p
     }
 
     /// Takes over what a finished subagent added: its usage, its file
@@ -1583,6 +1818,9 @@ impl Agent {
                 tools::finish(self.filtered_skill(input))
             }
             None if name == subagents::SEND_TOOL => tools::finish(self.send_message(id, input, tx)),
+            None if name == crate::workflow::TOOL => {
+                tools::finish(self.create_workflow(id, input, tx))
+            }
             None if control::is_tool(name) => {
                 tools::finish(self.session_tool(name, input, tx, cancel).await)
             }
@@ -2205,6 +2443,137 @@ async fn ask_user(
         a = rx => a.unwrap_or_default(),
     };
     Ok(crate::ask::format_answers(&questions, &answers))
+}
+
+/// What a subagent takes from the agent that starts it: see
+/// [`Agent::child_template`].
+#[derive(Clone)]
+pub(crate) struct ChildTemplate {
+    provider: ProviderConfig,
+    cwd: PathBuf,
+    session_id: String,
+    mode: Mode,
+    hooks: Hooks,
+    always_allow: HashSet<String>,
+    permissions: Permissions,
+    specs: Vec<ToolSpec>,
+    search_api: Option<SearchApi>,
+    mcp: Option<Arc<Mcp>>,
+    http: reqwest::Client,
+    ask_lock: Arc<tokio::sync::Mutex<()>>,
+    memory_enabled: bool,
+}
+
+impl ChildTemplate {
+    /// A subagent for a workflow (ZCode's workflow child): its agent type
+    /// or general-purpose, in bypass (yolo) mode, without subagents or
+    /// session tools, limited to the tools it asks for.
+    pub(crate) fn workflow_child(&self, req: &workflow::ChildRequest) -> Agent {
+        let catalog = subagents::discover(&self.cwd);
+        let mut profile = req
+            .agent_type
+            .as_deref()
+            .and_then(|t| catalog.find(t))
+            .or_else(|| catalog.find(subagents::GENERAL))
+            .cloned()
+            .expect("general-purpose is built in");
+        if let Some(m) = &req.model {
+            profile.model = Some(m.clone());
+        }
+        if req.max_turns.is_some() {
+            profile.max_turns = req.max_turns;
+        }
+        profile.memory = None;
+        let label = req.label.clone().unwrap_or_else(|| "workflow agent".into());
+        let mut child = self.subagent(label, profile.clone());
+        child.mode = Mode::Bypass;
+        child.subagent_system = profile.system_prompt(
+            &self.cwd,
+            &crate::prompt::system_prompt(&self.cwd, child.mode, None),
+            None,
+        );
+        if let Some(tools) = &req.tools {
+            child
+                .specs
+                .retain(|s| tools.iter().any(|t| t.eq_ignore_ascii_case(&s.name)));
+        }
+        child
+    }
+
+    /// A fresh agent for a subagent of type `profile`.
+    pub(crate) fn subagent(&self, description: String, profile: Profile) -> Agent {
+        let mut child = Agent::new(self.subagent_provider(&profile), self.cwd.clone());
+        child.session_id = self.session_id.clone();
+        child.session_start = None;
+        child.hooks = self.hooks.clone();
+        // Collects what its write/edit calls change, for the parent's rewind.
+        child.checkpoints = vec![Checkpoint::new(0, "", 0)];
+        child.mode = subagents::child_mode(self.mode, profile.permission_mode);
+        child.always_allow = self.always_allow.clone();
+        child.permissions = self.permissions.clone();
+        let server_ok = |name: &str| match (&profile.mcp_servers, &self.mcp) {
+            (Some(servers), Some(mcp)) => mcp
+                .server_of(name)
+                .is_none_or(|s| servers.iter().any(|x| x == s)),
+            _ => true,
+        };
+        let memory = self.memory_enabled && profile.memory.is_some();
+        child.specs = self
+            .specs
+            .iter()
+            .filter(|s| profile.allows_with(&s.name, memory) && server_ok(&s.name))
+            .cloned()
+            .collect();
+        child.max_turns = profile.max_turns;
+        child.skill_filter = profile.skills.clone();
+        child.search_api = self.search_api.clone();
+        child.mcp = self.mcp.clone();
+        child.http = self.http.clone();
+        child.ask_lock = self.ask_lock.clone();
+        // As in ZCode, subagents don't get the project's memory; a custom
+        // agent with `memory` gets its own.
+        child.memory_enabled = self.memory_enabled;
+        child.memory = profile
+            .memory
+            .filter(|_| self.memory_enabled)
+            .map(|scope| crate::memory::agent_root(scope, &profile.name, &self.cwd));
+        let memory = child
+            .memory
+            .as_ref()
+            .zip(profile.memory)
+            .map(|(root, scope)| {
+                crate::memory::ensure(root);
+                if let Some((_, true)) = crate::memory::load_index(root) {
+                    child.state.mark_read(root.join(crate::memory::INDEX));
+                }
+                crate::memory::agent_prompt(root, scope)
+            });
+        child.subagent_system = profile.system_prompt(
+            &self.cwd,
+            &crate::prompt::system_prompt(&self.cwd, child.mode, None),
+            memory.as_deref(),
+        );
+        child.subagent = Some(description);
+        child
+    }
+
+    /// The provider and model a subagent of type `profile` uses.
+    pub(crate) fn subagent_provider(&self, profile: &Profile) -> ProviderConfig {
+        let mut p = match &profile.model {
+            None => self.provider.clone(),
+            Some(m) => match crate::config::Config::load() {
+                Ok(config) => crate::slash::resolve(&config, &self.provider, m),
+                Err(_) => ProviderConfig {
+                    model: m.clone(),
+                    ..self.provider.clone()
+                },
+            },
+        };
+        if let Some(e) = &profile.effort {
+            p.effort = Some(e.clone());
+        }
+        p
+    }
 }
 
 /// What a subagent run gives back.

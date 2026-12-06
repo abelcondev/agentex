@@ -34,7 +34,8 @@ pub enum ToolKind {
 pub fn kind(name: &str) -> ToolKind {
     match name {
         "write" | "edit" => ToolKind::Edit,
-        "bash" => ToolKind::Exec,
+        // Starts subagents in bypass mode: the user confirms the script.
+        "bash" | crate::workflow::TOOL => ToolKind::Exec,
         "web_fetch" => ToolKind::Network,
         // Starts or changes other sessions: asks, like ZCode.
         n if crate::control::is_tool(n) && !crate::control::read_only(n) => ToolKind::Exec,
@@ -117,6 +118,7 @@ pub fn specs() -> Vec<ToolSpec> {
 fn base_specs() -> Vec<ToolSpec> {
     vec![
         crate::subagents::send_spec(),
+        crate::workflow::spec(),
         ToolSpec {
             name: "bash".into(),
             description: "Run a shell command with bash in the working directory. Use for builds, tests, git and other CLI tools. Output (stdout+stderr) is truncated to 30000 chars. Prefer the read/glob/grep tools over cat/find/grep. For commands that keep running (dev servers, watchers) set run_in_background: it returns a shell id at once; read the output later with bash_output and stop it with kill_shell.".into(),
@@ -287,6 +289,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         crate::ask::TOOL => crate::ask::summarize(input),
         crate::skills::TOOL => s("skill"),
         crate::plan::ENTER_TOOL => String::new(),
+        crate::workflow::TOOL => crate::workflow::summarize(input),
         crate::plan::EXIT_TOOL => input["plan"]
             .as_str()
             .and_then(|p| p.lines().find(|l| !l.trim().is_empty()))

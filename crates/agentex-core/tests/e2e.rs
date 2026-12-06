@@ -516,7 +516,7 @@ async fn anthropic_parallel_tools_round_trip() {
     assert_eq!(first.headers["anthropic-version"], "2023-06-01");
     assert_eq!(first.body["model"], "mock-model");
     assert_eq!(first.body["stream"], true);
-    assert_eq!(first.body["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(first.body["tools"].as_array().unwrap().len(), 25);
     assert_eq!(
         first.body["messages"],
         json!([{ "role": "user", "content": [{ "type": "text", "text": "read the files" }] }])
@@ -601,7 +601,7 @@ async fn openai_parallel_tools_round_trip() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].path, "/chat/completions");
     assert_eq!(reqs[0].headers["authorization"], "Bearer test-key");
-    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 24);
+    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 25);
     assert_eq!(reqs[0].body["messages"][0]["role"], "system");
 
     let msgs = reqs[1].body["messages"].as_array().unwrap();
@@ -4062,4 +4062,240 @@ async fn session_tools_fork_rename_and_refuse_own_session() {
     assert!(fork.rewind_notices[0].contains(&format!("parentSessionId: {old_id}")));
     // The original is untouched.
     assert_eq!(Session::load(&old_id).unwrap().title, "old question");
+}
+
+/// Events until `turns` turns ended, allowing every permission request.
+async fn allowed_events(rx: &mut mpsc::UnboundedReceiver<AgentEvent>, turns: usize) -> Vec<String> {
+    let mut events = Vec::new();
+    let mut ended = 0;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(ev) = rx.recv().await {
+            let d = describe(&ev);
+            if let AgentEvent::PermissionRequest { reply, .. } = ev {
+                reply.send(Decision::Allow).unwrap();
+            }
+            if let Some(d) = d {
+                if d == "turn_ended" {
+                    ended += 1;
+                }
+                events.push(d);
+                if ended == turns {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{turns} turns did not end: {events:#?}"));
+    events
+}
+
+#[tokio::test]
+async fn workflow_runs_in_the_background_and_notifies() {
+    let dir = TempDir::new();
+    let child = "You are running as a subagent";
+    let script = r#"export const meta = { name: "haiku", description: "one poem", phases: [{ title: "Write" }] };
+phase("Write");
+const h = await agent("Write a haiku", { label: "poet" });
+log("got it");
+return { h };"#;
+    let args = json!({ "script": script }).to_string();
+    let mock = MockProvider::routed(vec![
+        (
+            child,
+            vec![Routed::After(
+                Duration::from_millis(200),
+                o_text_sse("old pond"),
+            )],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[("w1", "create_workflow", &args)])),
+                Routed::Sse(o_text_sse("Launched.")),
+                Routed::Build(Box::new(|body| {
+                    assert!(body.contains("<task-notification>"), "{body}");
+                    assert!(body.contains("<tool-use-id>w1</tool-use-id>"));
+                    assert!(body.contains("old pond"));
+                    o_text_sse("Workflow done.")
+                })),
+            ],
+        ),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("/workflow write a poem".into()));
+    let events = allowed_events(&mut rx, 2).await;
+    let launched = events
+        .iter()
+        .find(|e| e.starts_with("ok:Workflow \"haiku\" started in the background."))
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    let run_id = launched
+        .lines()
+        .find_map(|l| l.strip_prefix("runId: "))
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:create_workflow:haiku (5 lines)",
+            "ask:create_workflow:haiku (5 lines) [diff] [project: create_workflow]",
+            launched.as_str(),
+            "text:Launched.",
+            "turn_ended",
+            "notice:Workflow \u{201c}haiku\u{201d} completed",
+            "turn_started",
+            "text:Workflow done.",
+            "turn_ended",
+        ]
+    );
+    // The /workflow prompt carried the authoring instructions.
+    let first = mock.requests()[0].body.to_string();
+    assert!(first.contains("You are running agentex's built-in /workflow command"));
+
+    let run = agentex_core::workflow::load(&run_id).unwrap();
+    assert_eq!(run.status, agentex_core::workflow::Status::Completed);
+    assert_eq!(run.result, Some(json!({ "h": "old pond" })));
+    assert_eq!(run.phase.as_deref(), Some("Write"));
+    assert!(run.logs.contains(&"got it".to_string()));
+    assert_eq!(run.stats.agent_calls, 1);
+
+    session.send(Command::Prompt("/dwf".into()));
+    let listed = allowed_events(&mut rx, 1).await;
+    assert!(
+        listed[1].starts_with(&format!(
+            "notice:Workflow runs:\n- {run_id} · completed · haiku"
+        )),
+        "{listed:#?}"
+    );
+    session.send(Command::Prompt(format!("/dwf resume {run_id}").into()));
+    let refused = allowed_events(&mut rx, 1).await;
+    assert_eq!(
+        refused[1],
+        format!("notice:Workflow run {run_id} already completed; nothing to resume.")
+    );
+    session.send(Command::Prompt("/dwf cancel".into()));
+    let none = allowed_events(&mut rx, 1).await;
+    assert_eq!(none[1], "notice:No workflow run is in flight.");
+    assert!(!session.background_busy());
+    // /dwf only shows text: the model saw three requests.
+    assert_eq!(mock.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn expert_runs_every_phase_as_a_turn() {
+    let dir = TempDir::new();
+    let phase = |id: &'static str, text: &'static str| (id, vec![Routed::Sse(o_text_sse(text))]);
+    let mock = MockProvider::routed(vec![
+        phase("workflow phase: clarify", "goal is clear"),
+        phase("workflow phase: task_analysis", "touch src/lib.rs"),
+        phase(
+            "workflow phase: arch_decompose",
+            r#"{"nodes":[{"id":"n1","title":"Write file"}]}"#,
+        ),
+        phase("workflow phase: env_setup", "nothing to set up"),
+        phase(
+            "workflow phase: meta_prompt",
+            r#"{"nodes":[{"id":"n1","prompt":"create done.txt"}]}"#,
+        ),
+        (
+            "Node id: n1",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "k1",
+                    "write",
+                    r#"{"path": "done.txt", "content": "ok\n"}"#,
+                )])),
+                Routed::Sse(o_text_sse("wrote done.txt")),
+            ],
+        ),
+        phase("workflow phase: final_critic", r#"{"verdict":"pass"}"#),
+    ])
+    .await;
+
+    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let ok = agent
+        .run_turn("/expert create done.txt", &tx, &CancellationToken::new())
+        .await;
+    drop(tx);
+    assert!(ok);
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.extend(describe(&ev));
+    }
+    assert_eq!(agent.mode, Mode::Bypass);
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("done.txt")).unwrap(),
+        "ok\n"
+    );
+    let calls: Vec<&String> = events
+        .iter()
+        .filter(|e| e.starts_with("call:expert:"))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "call:expert:Clarify",
+            "call:expert:Task Analysis",
+            "call:expert:Architecture Decompose",
+            "call:expert:Environment Setup",
+            "call:expert:Meta Prompt",
+            "call:expert:Execute · Write file",
+            "call:expert:Final Critic",
+        ]
+    );
+    // The node's own tool call shows as progress of its expert call.
+    assert!(
+        events.contains(&"output:write done.txt\n".to_string()),
+        "{events:#?}"
+    );
+    let last = events
+        .iter()
+        .rev()
+        .find(|e| e.starts_with("text:"))
+        .unwrap();
+    assert!(
+        last.starts_with("text:Expert workflow wf_") && last.contains(" completed."),
+        "{last}"
+    );
+    assert_eq!(events.last().unwrap(), "turn_ended");
+    // The prompt and the run's last word are the turn's history.
+    assert_eq!(agent.history.len(), 2);
+    let run = agentex_core::expert::latest(dir.path()).unwrap();
+    assert_eq!(run.status, agentex_core::expert::Status::Completed);
+    assert!(std::path::Path::new(run.report.as_ref().unwrap()).is_file());
+    // The node got the meta prompt's instructions.
+    let node = mock
+        .requests()
+        .iter()
+        .map(|r| r.body.to_string())
+        .find(|b| b.contains("Node id: n1"))
+        .unwrap();
+    assert!(node.contains("create done.txt"));
+    // Rewinding the turn undoes the node's write.
+    let checkpoint = agent.checkpoints().last().unwrap().id;
+    agent.rewind(checkpoint, Scope::Both).unwrap();
+    assert!(!dir.path().join("done.txt").exists());
+
+    // Status of the latest run, without the model.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    agent
+        .run_turn("/expert status", &tx, &CancellationToken::new())
+        .await;
+    drop(tx);
+    let mut status = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        status.extend(describe(&ev));
+    }
+    assert!(
+        status[1].starts_with(&format!(
+            "notice:Expert workflow {}\nStatus: completed",
+            run.id
+        )),
+        "{status:#?}"
+    );
 }
