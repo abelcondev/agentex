@@ -5,12 +5,13 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::ask::{Answers, Question};
 use crate::config::ProviderConfig;
+use crate::hooks::{self, Event as HookEvent, Hooks, Permission, RequestDecision};
 use crate::mcp::Mcp;
 use crate::message::{Block, Message, Role, StopReason, Usage};
 use crate::permissions::{self, Behavior, Permissions, Rule};
@@ -102,6 +103,17 @@ pub enum AgentEvent {
         questions: Vec<Question>,
         reply: oneshot::Sender<Answers>,
     },
+    /// The project declares hooks the user has not trusted yet. Reply
+    /// `true` to trust them (saved for later sessions); dropping `reply`
+    /// leaves them off for this session.
+    HookReview {
+        /// One line per hook, like `PreToolUse [bash] ./check.sh`.
+        hooks: Vec<String>,
+        reply: oneshot::Sender<bool>,
+    },
+    /// Something for the user that is neither an error nor model output,
+    /// like a prompt a hook blocked.
+    Notice(String),
     Todos(Vec<Todo>),
     /// Older history was replaced by a summary.
     Compacted {
@@ -139,7 +151,28 @@ pub struct Agent {
     permissions: Permissions,
     specs: Vec<ToolSpec>,
     mcp: Option<Arc<Mcp>>,
+    hooks: Hooks,
+    /// SessionStart's source for the next turn (startup, resume, clear);
+    /// `None` once its hooks ran.
+    session_start: Option<&'static str>,
+    /// Hook context for the next prompt (from SessionStart hooks).
+    pending_context: Vec<String>,
     http: reqwest::Client,
+}
+
+/// What the permission rules and the mode say about a call.
+enum Verdict {
+    Allow,
+    Deny(String),
+    Ask {
+        /// Asked even if a hook allows it (an ask rule matched, or plan
+        /// mode asks about every MCP call).
+        forced: bool,
+        /// "Always allow" for the session is offered.
+        allow_always: bool,
+        /// What "always allow in this project" would save.
+        rules: Vec<Rule>,
+    },
 }
 
 impl Agent {
@@ -158,6 +191,9 @@ impl Agent {
             permissions: Permissions::default(),
             specs: tools::specs(),
             mcp: None,
+            hooks: Hooks::default(),
+            session_start: Some("startup"),
+            pending_context: Vec::new(),
             // No overall timeout: a long response may stream for minutes. A
             // stalled connection fails the read and the request is retried.
             http: reqwest::Client::builder()
@@ -180,11 +216,18 @@ impl Agent {
         self
     }
 
+    /// Sets the hooks (see [`Hooks::load`]).
+    pub fn with_hooks(mut self, hooks: Hooks) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
     /// Continues a saved session. `provider` is the one to use from now on
     /// (usually the saved one, unless the caller overrides it).
     pub fn resume(session: Session, provider: ProviderConfig) -> Self {
         let mut agent = Self::new(provider, session.cwd);
         agent.session_id = session.id;
+        agent.session_start = Some("resume");
         agent.created_at = session.created_at;
         agent.mode = session.mode;
         agent.usage = session.usage;
@@ -201,6 +244,8 @@ impl Agent {
         self.context_tokens = 0;
         self.session_id = session::new_id();
         self.created_at = session::now_ms();
+        self.session_start = Some("clear");
+        self.pending_context.clear();
     }
 
     pub fn to_session(&self) -> Session {
@@ -237,7 +282,52 @@ impl Agent {
         cancel: &CancellationToken,
     ) {
         let _ = tx.send(AgentEvent::TurnStarted);
-        self.history.push(Message::user_text(prompt));
+        if let Some(source) = self.session_start.take() {
+            self.review_hooks(tx).await;
+            let model = format!("{}/{}", self.provider.name, self.provider.model);
+            let out = self
+                .run_hooks(
+                    HookEvent::SessionStart,
+                    Some(source),
+                    json!({ "source": source, "model": model }),
+                    tx,
+                    cancel,
+                )
+                .await;
+            self.pending_context
+                .extend(hooks::context_text(HookEvent::SessionStart, &out.contexts));
+        }
+        let out = self
+            .run_hooks(
+                HookEvent::UserPromptSubmit,
+                None,
+                json!({ "prompt": prompt }),
+                tx,
+                cancel,
+            )
+            .await;
+        if out.blocked {
+            let reason = out.block_reason("no reason given");
+            let _ = tx.send(AgentEvent::Notice(format!(
+                "Prompt blocked by a UserPromptSubmit hook: {reason}"
+            )));
+            let _ = tx.send(AgentEvent::TurnEnded);
+            return;
+        }
+        let mut content = vec![Block::Text { text: prompt }];
+        let contexts =
+            std::mem::take(&mut self.pending_context)
+                .into_iter()
+                .chain(hooks::context_text(
+                    HookEvent::UserPromptSubmit,
+                    &out.contexts,
+                ));
+        content.extend(contexts.map(|text| Block::Text { text }));
+        self.history.push(Message {
+            role: Role::User,
+            content,
+        });
+        let mut stop_continuations = 0;
         let system = crate::prompt::system_prompt(&self.cwd, self.mode);
         if let Some(mcp) = self.mcp.clone() {
             let errors = tokio::select! {
@@ -324,6 +414,13 @@ impl Agent {
                 _ => {}
             }
             if calls.is_empty() {
+                if self
+                    .stop_hooks_continue(stop_continuations, tx, cancel)
+                    .await
+                {
+                    stop_continuations += 1;
+                    continue;
+                }
                 break;
             }
 
@@ -358,7 +455,8 @@ impl Agent {
         let _ = tx.send(AgentEvent::TurnEnded);
     }
 
-    /// Runs one tool call behind the permission check.
+    /// Runs one tool call behind PreToolUse hooks and the permission check,
+    /// then its PostToolUse hooks.
     async fn run_call(
         &mut self,
         (id, name, input): (String, String, Value),
@@ -366,6 +464,23 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Block {
+        let mut input = input;
+        let runs = !cancel.is_cancelled() && !truncated;
+        let pre = if runs {
+            self.run_hooks(
+                HookEvent::PreToolUse,
+                Some(&name),
+                hooks::tool_payload(&name, &id, &input),
+                tx,
+                cancel,
+            )
+            .await
+        } else {
+            hooks::Outcome::default()
+        };
+        if let Some(updated) = pre.updated_input.clone() {
+            input = updated;
+        }
         let summary = tools::summarize(&name, &input);
         // Computed before the call runs, so it shows what is about to change.
         let diff = crate::diff::for_call(&name, &input, &self.cwd);
@@ -376,6 +491,7 @@ impl Agent {
             input: input.clone(),
             diff: diff.clone(),
         });
+        let mut contexts = hooks::tool_context_lines(HookEvent::PreToolUse, &name, &pre.contexts);
         let (content, is_error) = if cancel.is_cancelled() {
             ("Cancelled by user.".to_string(), true)
         } else if truncated {
@@ -384,59 +500,197 @@ impl Agent {
                     .into(),
                 true,
             )
+        } else if pre.denies() {
+            let fallback = format!("Hook PreToolUse:{name} denied this tool");
+            (format!("Refused: {}", pre.block_reason(&fallback)), true)
         } else if let Some(reason) = self
-            .check_permission(&name, &input, &summary, diff, tx, cancel)
+            .check_permission(
+                &name,
+                &mut input,
+                &summary,
+                diff,
+                pre.permission,
+                tx,
+                cancel,
+            )
             .await
         {
             (reason, true)
         } else {
-            let mut on_output = |text: &str| {
-                let _ = tx.send(AgentEvent::ToolOutput {
-                    id: id.clone(),
-                    text: text.to_string(),
-                });
-            };
-            let mcp_call = match &self.mcp {
-                Some(mcp) => mcp.call(&name, &input, cancel).await,
-                None => None,
-            };
-            let o = match mcp_call {
-                None if name == crate::ask::TOOL => {
-                    tools::finish(ask_user(&id, &input, tx, cancel).await)
-                }
-                None if name == "web_fetch" => {
-                    let result =
-                        crate::web::web_fetch(&input, &self.http, &self.provider, cancel).await;
-                    tools::finish(result.map(|(text, usage)| {
-                        self.add_usage(usage, tx);
-                        text
-                    }))
-                }
-                Some(result) => tools::finish(result.and_then(|(text, is_error)| {
-                    if is_error {
-                        Err(anyhow::anyhow!(text))
-                    } else {
-                        Ok(text)
-                    }
-                })),
-                None => {
-                    tools::execute(
-                        &name,
-                        &input,
-                        &self.cwd,
-                        &mut self.state,
-                        cancel,
-                        &mut on_output,
-                    )
-                    .await
-                }
-            };
-            if name == "todo_write" && !o.is_error {
-                let _ = tx.send(AgentEvent::Todos(self.state.todos.clone()));
+            let (content, is_error) = self.execute(&id, &name, &input, tx, cancel).await;
+            if !cancel.is_cancelled() {
+                let mut payload = hooks::tool_payload(&name, &id, &input);
+                let event = if is_error {
+                    payload["error"] = content.clone().into();
+                    payload["is_interrupt"] = false.into();
+                    HookEvent::PostToolUseFailure
+                } else {
+                    payload["tool_response"] = content.clone().into();
+                    HookEvent::PostToolUse
+                };
+                let post = self
+                    .run_hooks(event, Some(&name), payload, tx, cancel)
+                    .await;
+                contexts.extend(hooks::tool_context_lines(event, &name, &post.contexts));
             }
-            (o.content, o.is_error)
+            (content, is_error)
+        };
+        let content = if contexts.is_empty() {
+            content
+        } else {
+            format!("{}\n\n{}", content.trim_end(), contexts.join("\n\n"))
         };
         tool_result(id, content, is_error, tx)
+    }
+
+    /// Runs an allowed tool call.
+    async fn execute(
+        &mut self,
+        id: &str,
+        name: &str,
+        input: &Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> (String, bool) {
+        let mut on_output = |text: &str| {
+            let _ = tx.send(AgentEvent::ToolOutput {
+                id: id.to_string(),
+                text: text.to_string(),
+            });
+        };
+        let mcp_call = match &self.mcp {
+            Some(mcp) => mcp.call(name, input, cancel).await,
+            None => None,
+        };
+        let o = match mcp_call {
+            None if name == crate::ask::TOOL => {
+                tools::finish(ask_user(id, input, tx, cancel).await)
+            }
+            None if name == "web_fetch" => {
+                let result = crate::web::web_fetch(input, &self.http, &self.provider, cancel).await;
+                tools::finish(result.map(|(text, usage)| {
+                    self.add_usage(usage, tx);
+                    text
+                }))
+            }
+            Some(result) => tools::finish(result.and_then(|(text, is_error)| {
+                if is_error {
+                    Err(anyhow::anyhow!(text))
+                } else {
+                    Ok(text)
+                }
+            })),
+            None => {
+                tools::execute(
+                    name,
+                    input,
+                    &self.cwd,
+                    &mut self.state,
+                    cancel,
+                    &mut on_output,
+                )
+                .await
+            }
+        };
+        if name == "todo_write" && !o.is_error {
+            let _ = tx.send(AgentEvent::Todos(self.state.todos.clone()));
+        }
+        (o.content, o.is_error)
+    }
+
+    /// Runs the hooks of `event` matching `value`, reporting the ones that
+    /// failed.
+    async fn run_hooks(
+        &self,
+        event: HookEvent,
+        value: Option<&str>,
+        payload: Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> hooks::Outcome {
+        if !self.hooks.has(event, value) || cancel.is_cancelled() {
+            return hooks::Outcome::default();
+        }
+        let ctx = hooks::Context {
+            session_id: &self.session_id,
+            cwd: &self.cwd,
+            mode: self.mode,
+        };
+        let out = self.hooks.run(event, value, &ctx, payload, cancel).await;
+        for e in &out.errors {
+            let _ = tx.send(AgentEvent::Error(e.clone()));
+        }
+        out
+    }
+
+    /// Asks the user to trust the project's new hooks, once per session.
+    async fn review_hooks(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        if self.hooks.untrusted().is_empty() {
+            return;
+        }
+        let (reply, rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::HookReview {
+            hooks: self.hooks.untrusted().iter().map(|h| h.display()).collect(),
+            reply,
+        });
+        if rx.await.unwrap_or(false) {
+            if let Err(e) = self.hooks.trust() {
+                let _ = tx.send(AgentEvent::Error(format!(
+                    "could not save the hook trust: {e:#}"
+                )));
+            }
+        } else {
+            self.hooks.skip_untrusted();
+            let _ = tx.send(AgentEvent::Notice(
+                "Project hooks are off for this session.".into(),
+            ));
+        }
+    }
+
+    /// Runs the Stop hooks when the model ends its turn; `true` when they
+    /// want it to go on, after adding their context to history.
+    async fn stop_hooks_continue(
+        &mut self,
+        continuations: usize,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let last_text: String = self
+            .history
+            .last()
+            .filter(|m| m.role == Role::Assistant)
+            .map(|m| {
+                m.content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let payload = json!({
+            "last_assistant_message": last_text,
+            "stop_hook_active": continuations > 0,
+        });
+        let out = self
+            .run_hooks(HookEvent::Stop, None, payload, tx, cancel)
+            .await;
+        if !out.stop_continue
+            || continuations >= hooks::MAX_STOP_CONTINUATIONS
+            || cancel.is_cancelled()
+        {
+            return false;
+        }
+        let Some(text) = hooks::context_text(HookEvent::Stop, &out.contexts) else {
+            return false;
+        };
+        let _ = tx.send(AgentEvent::Notice(format!(
+            "A Stop hook asked the model to go on: {}",
+            out.reason.as_deref().unwrap_or("see its context")
+        )));
+        self.history.push(Message::user_text(text));
+        true
     }
 
     fn add_usage(&mut self, usage: Usage, tx: &mpsc::UnboundedSender<AgentEvent>) {
@@ -451,6 +705,17 @@ impl Agent {
     /// a network call, it is allowed without asking.
     fn parallel_ok(&self, (_, name, input): &(String, String, Value)) -> bool {
         if !tools::parallel_safe(name) {
+            return false;
+        }
+        // Tool hooks run one call at a time, in order.
+        if [
+            HookEvent::PreToolUse,
+            HookEvent::PostToolUse,
+            HookEvent::PostToolUseFailure,
+        ]
+        .into_iter()
+        .any(|e| self.hooks.has(e, Some(name)))
+        {
             return false;
         }
         if self.mode == Mode::Bypass {
@@ -569,93 +834,152 @@ impl Agent {
         }
     }
 
-    /// Returns `Some(reason)` when the call must not run. As in ZCode:
-    /// bypass mode, then deny rules, ask rules, plan mode, allow rules (and
-    /// tools allowed for the session), then the mode's defaults. So deny
-    /// always wins, ask beats allow, and allow rules don't loosen plan mode.
+    /// Returns `Some(reason)` when the call must not run: the [verdict](
+    /// Self::verdict) of the rules and the mode, adjusted by a PreToolUse
+    /// hook's decision (`hook`), with PermissionRequest hooks answering for
+    /// the user before the user is asked. A PermissionRequest hook may
+    /// change `input`.
+    #[allow(clippy::too_many_arguments)]
     async fn check_permission(
         &mut self,
         name: &str,
-        input: &Value,
+        input: &mut Value,
         summary: &str,
         diff: Option<String>,
+        hook: Option<Permission>,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        if self.mode == Mode::Bypass {
-            return None;
+        // As in ZCode: a hook's allow skips the question unless it is forced,
+        // its ask turns an allowed call into a question, and nothing a hook
+        // says loosens a denial.
+        let verdict = match (hook, self.verdict(name, input)) {
+            (Some(Permission::Allow), Verdict::Ask { forced: false, .. }) => Verdict::Allow,
+            (Some(Permission::Ask), Verdict::Allow) => Verdict::Ask {
+                forced: true,
+                allow_always: false,
+                rules: Vec::new(),
+            },
+            (_, v) => v,
+        };
+        let (allow_always, rules) = match verdict {
+            Verdict::Allow => return None,
+            Verdict::Deny(reason) => return Some(reason),
+            Verdict::Ask {
+                allow_always,
+                rules,
+                ..
+            } => (allow_always, rules),
+        };
+        let mut payload = json!({ "tool_name": name, "tool_input": input });
+        payload["permission_suggestions"] = rules.iter().map(Rule::to_string).collect();
+        let out = self
+            .run_hooks(
+                HookEvent::PermissionRequest,
+                Some(name),
+                payload,
+                tx,
+                cancel,
+            )
+            .await;
+        let denied = |out: &hooks::Outcome| {
+            Some(format!(
+                "Refused: {}",
+                out.block_reason("Denied by PermissionRequest hook")
+            ))
+        };
+        if out.blocked {
+            return denied(&out);
         }
+        match &out.request {
+            Some(RequestDecision::Deny { .. }) => return denied(&out),
+            Some(RequestDecision::Allow { updated_input }) => {
+                if let Some(u) = updated_input {
+                    *input = u.clone();
+                }
+                return None;
+            }
+            None => {}
+        }
+        match out.permission {
+            Some(Permission::Deny) => denied(&out),
+            Some(Permission::Allow) => None,
+            _ => {
+                self.ask(name, summary, diff, allow_always, rules, tx, cancel)
+                    .await
+            }
+        }
+    }
+
+    /// What the rules and the mode say about a call. As in ZCode: bypass
+    /// mode, then deny rules, ask rules, plan mode, allow rules (and tools
+    /// allowed for the session), then the mode's defaults. So deny always
+    /// wins, ask beats allow, and allow rules don't loosen plan mode.
+    fn verdict(&self, name: &str, input: &Value) -> Verdict {
+        if self.mode == Mode::Bypass {
+            return Verdict::Allow;
+        }
+        // Neither "always" choice: the ask rule would still win.
+        let forced = Verdict::Ask {
+            forced: true,
+            allow_always: false,
+            rules: Vec::new(),
+        };
         let rules = &self.permissions;
         if rules.matches(Behavior::Deny, name, input, &self.cwd) {
-            return Some("Refused: the user's permission rules deny this call.".into());
+            return Verdict::Deny("Refused: the user's permission rules deny this call.".into());
         }
         if rules.matches(Behavior::Ask, name, input, &self.cwd) {
-            // Neither "always" choice: the ask rule would still win.
-            return self
-                .ask(name, summary, diff, false, Vec::new(), tx, cancel)
-                .await;
+            return forced;
         }
         // Every MCP call asks, whatever the server's annotations say.
         let mcp_destructive = self.mcp.as_ref().and_then(|m| m.destructive(name));
         let kind = tools::kind(name);
+        let ask = || Verdict::Ask {
+            forced: false,
+            allow_always: true,
+            rules: permissions::suggest(name, input, &self.cwd),
+        };
+        // A network call runs if allowed, else asks.
+        let network = || {
+            if self.network_allowed(name, input) {
+                Verdict::Allow
+            } else {
+                ask()
+            }
+        };
         if self.mode == Mode::Plan {
             return match (mcp_destructive, kind) {
-                (Some(true), _) => Some(
+                (Some(true), _) => Verdict::Deny(
                     "Refused: plan mode does not allow MCP tools the server marks destructive."
                         .into(),
                 ),
                 // Asked every time, even if allowed by a rule or for the session.
-                (Some(false), _) => {
-                    self.ask(name, summary, diff, false, Vec::new(), tx, cancel)
-                        .await
-                }
-                (None, ToolKind::ReadOnly) => None,
+                (Some(false), _) => forced,
+                (None, ToolKind::ReadOnly) => Verdict::Allow,
                 // Read-only too, but asked about as outside plan mode.
-                (None, ToolKind::Network) => {
-                    self.check_network(name, input, summary, tx, cancel).await
-                }
-                (None, _) => Some(
+                (None, ToolKind::Network) => network(),
+                (None, _) => Verdict::Deny(
                     "Refused: plan mode is read-only. Describe the change instead of making it."
                         .into(),
                 ),
             };
         }
         if kind == ToolKind::Network && mcp_destructive.is_none() {
-            return self.check_network(name, input, summary, tx, cancel).await;
+            return network();
         }
         if self.always_allow.contains(name)
             || rules.matches(Behavior::Allow, name, input, &self.cwd)
         {
-            return None;
+            return Verdict::Allow;
         }
-        let ask = match (mcp_destructive, self.mode, kind) {
-            (Some(_), _, _) => true,
-            (None, _, ToolKind::ReadOnly) | (None, Mode::AcceptEdits, ToolKind::Edit) => false,
-            _ => true,
-        };
-        if !ask {
-            return None;
+        match (mcp_destructive, self.mode, kind) {
+            (Some(_), _, _) => ask(),
+            (None, _, ToolKind::ReadOnly) | (None, Mode::AcceptEdits, ToolKind::Edit) => {
+                Verdict::Allow
+            }
+            _ => ask(),
         }
-        let suggested = permissions::suggest(name, input, &self.cwd);
-        self.ask(name, summary, diff, true, suggested, tx, cancel)
-            .await
-    }
-
-    /// A network call runs if [allowed](Self::network_allowed), else asks.
-    async fn check_network(
-        &mut self,
-        name: &str,
-        input: &Value,
-        summary: &str,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-    ) -> Option<String> {
-        if self.network_allowed(name, input) {
-            return None;
-        }
-        let suggested = permissions::suggest(name, input, &self.cwd);
-        self.ask(name, summary, None, true, suggested, tx, cancel)
-            .await
     }
 
     /// Asks the user about a call; `Some(reason)` when denied. `project_rules`

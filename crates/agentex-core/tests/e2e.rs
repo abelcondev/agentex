@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use agentex_core::config::ApiKind;
+use agentex_core::hooks::{Event as HookEvent, Hook, Hooks};
 use agentex_core::mcp::{Mcp, ServerConfig};
 use agentex_core::message::{Block, Role};
 use agentex_core::permissions::{self, Permissions};
@@ -294,6 +295,8 @@ fn describe(ev: &AgentEvent) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(" ")
         ),
+        AgentEvent::HookReview { hooks, .. } => format!("hook_review:{}", hooks.join(" ; ")),
+        AgentEvent::Notice(n) => format!("notice:{n}"),
         AgentEvent::Todos(t) => format!("todos:{}", t.len()),
         AgentEvent::Compacted { .. } => "compacted".into(),
         AgentEvent::Retrying { .. } => "retrying".into(),
@@ -348,6 +351,9 @@ async fn run_turn(
                         .unwrap(),
                     None => unanswered.push(Box::new(reply)),
                 },
+                AgentEvent::HookReview { reply, .. } => {
+                    let _ = reply.send(decision == Some(Decision::Allow));
+                }
                 _ => {}
             }
             // Consecutive text deltas read as one entry.
@@ -1643,4 +1649,273 @@ async fn ask_user_question_skipped_invalid_and_cancelled() {
     .await;
     assert_eq!(events[3], "error:Error: Cancelled by user.");
     assert_eq!(mock.requests().len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Hooks
+// ---------------------------------------------------------------------------
+
+fn hook(event: HookEvent, matcher: Option<&str>, command: &str) -> Hook {
+    Hook {
+        event,
+        matcher: matcher.map(Into::into),
+        command: command.into(),
+        timeout: Duration::from_secs(10),
+        deny_on_error: false,
+        project: false,
+    }
+}
+
+/// The text blocks of the user messages the provider received in request `i`.
+fn user_texts(mock: &MockProvider, i: usize) -> Vec<String> {
+    mock.requests()[i].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .flat_map(|m| match &m["content"] {
+            Value::String(s) => vec![s.clone()],
+            Value::Array(parts) => parts
+                .iter()
+                .filter_map(|p| p["text"].as_str().map(String::from))
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn tool_hooks_block_allow_rewrite_and_add_context() {
+    let dir = TempDir::new();
+    let mock = mock_calls(&[
+        ("bash", r#"{"command": "rm -rf build"}"#),
+        ("bash", r#"{"command": "echo safe"}"#),
+        ("bash", r#"{"command": "echo old"}"#),
+        ("read", r#"{"path": "missing.txt"}"#),
+    ])
+    .await;
+    let pre = r#"input=$(cat)
+case "$input" in
+  *'rm -rf'*) echo "no rm here" >&2; exit 2 ;;
+  *'echo safe'*) echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","additionalContext":"checked"}}' ;;
+  *'echo old'*) echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"command":"echo new"}}}' ;;
+esac"#;
+    let hooks = Hooks::from_hooks(vec![
+        hook(HookEvent::PreToolUse, Some("Bash"), pre),
+        hook(
+            HookEvent::PostToolUse,
+            Some("bash"),
+            r#"echo '{"additionalContext":"post ok"}'"#,
+        ),
+        hook(
+            HookEvent::PostToolUseFailure,
+            None,
+            r#"grep -q '"error"' && echo '{"additionalContext":"read failed"}'"#,
+        ),
+    ]);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    let (_, events) = run_turn(agent, "go", |ev, _| {
+        ev.starts_with("ask:").then_some(Decision::Allow)
+    })
+    .await;
+    assert_eq!(
+        events[..13],
+        [
+            "turn_started",
+            "call:bash:rm -rf build",
+            "error:Refused: PreToolUse:bash hook blocked this call: no rm here",
+            // The hook's allow skips the question.
+            "call:bash:echo safe",
+            "output:safe\n",
+            "ok:safe\n\nPreToolUse:bash hook additional context: checked\n\nPostToolUse:bash hook additional context: post ok",
+            // The hook rewrote the command; it still asks, for the new one.
+            "call:bash:echo new",
+            "ask:bash:echo new [project: bash(echo new)]",
+            "output:new\n",
+            "ok:new\n\nPostToolUse:bash hook additional context: post ok",
+            "call:read:missing.txt",
+            events[11].as_str(),
+            "text:ok",
+        ],
+        "{events:#?}"
+    );
+    assert!(
+        events[11].starts_with("error:")
+            && events[11].ends_with("PostToolUseFailure:read hook additional context: read failed"),
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn prompt_and_session_hooks_add_context_or_block() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![Reply::Sse(openai(
+        [vec![o_text("hi")], o_finish("stop", 10, 1)].concat(),
+    ))])
+    .await;
+    let hooks = Hooks::from_hooks(vec![
+        hook(
+            HookEvent::SessionStart,
+            Some("startup"),
+            r#"echo '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"branch main"}}'"#,
+        ),
+        hook(
+            HookEvent::SessionStart,
+            Some("resume"),
+            "echo never >&2; exit 1",
+        ),
+        hook(
+            HookEvent::UserPromptSubmit,
+            None,
+            r#"if grep -q password; then echo '{"decision":"block","reason":"no secrets"}'; else echo '{"additionalContext":"today is monday"}'; fi"#,
+        ),
+    ]);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    // A blocked prompt never reaches the model or history.
+    let (agent, events) = run_turn(agent, "my password is x", no_permissions).await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "notice:Prompt blocked by a UserPromptSubmit hook: no secrets",
+            "turn_ended",
+        ]
+    );
+    assert!(agent.history.is_empty());
+    let (agent, events) = run_turn(agent, "hello", no_permissions).await;
+    assert_eq!(events, ["turn_started", "text:hi", "turn_ended"]);
+    // SessionStart's context was kept for the first prompt that went through.
+    // (The OpenAI format joins a message's text blocks with newlines.)
+    assert_eq!(
+        user_texts(&mock, 0),
+        [[
+            "hello",
+            "SessionStart hook additional context: \n#1\nbranch main",
+            "UserPromptSubmit hook additional context: \n#1\ntoday is monday",
+        ]
+        .join("\n")]
+    );
+    assert_eq!(agent.history.len(), 2);
+}
+
+#[tokio::test]
+async fn stop_hook_makes_the_model_go_on() {
+    let dir = TempDir::new();
+    let reply = |t: &str| Reply::Sse(openai([vec![o_text(t)], o_finish("stop", 10, 1)].concat()));
+    let mock = MockProvider::start(vec![reply("done"), reply("tests pass")]).await;
+    let hooks = Hooks::from_hooks(vec![hook(
+        HookEvent::Stop,
+        None,
+        // Only once: the second time stop_hook_active is true.
+        r#"grep -q '"stop_hook_active":false' && { echo "run the tests first" >&2; exit 2; }; exit 0"#,
+    )]);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    let (agent, events) = run_turn(agent, "fix it", no_permissions).await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "text:done",
+            "notice:A Stop hook asked the model to go on: run the tests first",
+            "text:tests pass",
+            "turn_ended",
+        ]
+    );
+    assert_eq!(
+        user_texts(&mock, 1)[1],
+        "Stop hook additional context: \n#1\nrun the tests first"
+    );
+    assert_eq!(agent.history.len(), 4);
+}
+
+#[tokio::test]
+async fn permission_request_hook_answers_for_the_user() {
+    let dir = TempDir::new();
+    let mock = mock_calls(&[
+        ("bash", r#"{"command": "echo yes"}"#),
+        ("bash", r#"{"command": "echo no"}"#),
+        // Allowed by the mode: no PermissionRequest.
+        ("glob", r#"{"pattern": "*.x"}"#),
+    ])
+    .await;
+    let hooks = Hooks::from_hooks(vec![hook(
+        HookEvent::PermissionRequest,
+        None,
+        r#"input=$(cat); echo "$input" >> requests.log
+case "$input" in
+  *'echo yes'*) echo '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}' ;;
+  *) echo '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"not today"}}}' ;;
+esac"#,
+    )]);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    let (_, events) = run_turn(agent, "go", |ev, _| {
+        assert!(!ev.starts_with("ask:"), "the user was asked: {ev}");
+        None
+    })
+    .await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:bash:echo yes",
+            "output:yes\n",
+            "ok:yes\n",
+            "call:bash:echo no",
+            "error:Refused: not today",
+            "call:glob:*.x",
+            "ok:No files found",
+            "text:ok",
+            "turn_ended",
+        ]
+    );
+    let log = std::fs::read_to_string(dir.path().join("requests.log")).unwrap();
+    assert_eq!(log.lines().count(), 2);
+    let first: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+    assert_eq!(first["hook_event_name"], "PermissionRequest");
+    assert_eq!(first["permission_suggestions"], json!(["bash(echo yes)"]));
+}
+
+#[tokio::test]
+async fn project_hooks_run_only_once_trusted() {
+    let dir = TempDir::new();
+    let (user, project, trust) = (
+        dir.path().join("user.toml"),
+        dir.path().join("project.toml"),
+        dir.path().join("trust.json"),
+    );
+    std::fs::write(&user, "").unwrap();
+    std::fs::write(
+        &project,
+        "[[hooks.UserPromptSubmit]]\nhooks = [{ command = \"touch ran\" }]\n",
+    )
+    .unwrap();
+    let reply = || {
+        Reply::Sse(openai(
+            [vec![o_text("hi")], o_finish("stop", 10, 1)].concat(),
+        ))
+    };
+    let mock = MockProvider::start(vec![reply(), reply()]).await;
+
+    // Not trusted: off for the session.
+    let hooks = Hooks::load_from(&user, &project, &trust, dir.path()).unwrap();
+    let first = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    let (_, events) = run_turn(first, "a", |_, _| Some(Decision::Deny)).await;
+    assert_eq!(
+        events[..3],
+        [
+            "turn_started",
+            "hook_review:UserPromptSubmit touch ran",
+            "notice:Project hooks are off for this session.",
+        ]
+    );
+    assert!(!dir.path().join("ran").exists());
+
+    // Trusted: runs now and is not asked about again.
+    let hooks = Hooks::load_from(&user, &project, &trust, dir.path()).unwrap();
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    let (_, events) = run_turn(agent, "b", |_, _| Some(Decision::Allow)).await;
+    assert_eq!(events[1], "hook_review:UserPromptSubmit touch ran");
+    assert!(dir.path().join("ran").exists());
+    let hooks = Hooks::load_from(&user, &project, &trust, dir.path()).unwrap();
+    assert!(hooks.untrusted().is_empty());
 }
