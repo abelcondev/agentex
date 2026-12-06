@@ -30,6 +30,11 @@ read first.
 
 "Always allow" approves that tool for the rest of the session.
 
+In the CLI, an empty line at a prompt allows the call; end of input (stdin
+closed or redirected, Ctrl+D) denies it, so a script running `agentex -p …`
+without a terminal never runs edits or commands unasked. Pass `--mode edits`
+or `--mode bypass` to run unattended on purpose.
+
 ## Usage
 
 ```sh

@@ -345,7 +345,13 @@ async fn run_turn(
                 let always = if allow_always { "[a]lways / " } else { "" };
                 print!("{CYAN}? allow {tool}: {summary}{RESET}  [y]es / {always}[n]o: ");
                 std::io::stdout().flush()?;
-                let answer = stdin.next_line().await?.unwrap_or_default();
+                // End of input (closed or redirected stdin, Ctrl+D) means
+                // nobody can answer: deny. Only an empty line allows.
+                let Some(answer) = stdin.next_line().await? else {
+                    println!("{RED}denied (no input){RESET}");
+                    let _ = reply.send(Decision::Deny);
+                    continue;
+                };
                 let _ = reply.send(match answer.trim() {
                     "y" | "yes" | "" => Decision::Allow,
                     "a" | "always" if allow_always => Decision::AllowAlways,
