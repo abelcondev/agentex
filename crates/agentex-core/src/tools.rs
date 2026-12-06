@@ -1,7 +1,7 @@
 //! The built-in tool set: bash (with bash_output/kill_shell for background
 //! shells), read, write, edit, glob, grep, todo_write, skill (see
-//! [`crate::skills`]), web_fetch and ask_user_question (run by the agent, see
-//! [`crate::web`] and [`crate::ask`]), and agent (run by [`crate::agent`]
+//! [`crate::skills`]), web_fetch, web_search and ask_user_question (run by the
+//! agent, see [`crate::web`], [`crate::search`] and [`crate::ask`]), and agent (run by [`crate::agent`]
 //! itself, since it needs a whole agent loop).
 
 use std::collections::HashSet;
@@ -40,11 +40,11 @@ pub fn kind(name: &str) -> ToolKind {
 }
 
 /// Read-only tools whose consecutive calls can run at the same time (see
-/// [`execute_parallel`]; web_fetch runs in the agent).
+/// [`execute_parallel`]; web_fetch and web_search run in the agent).
 pub fn parallel_safe(name: &str) -> bool {
     matches!(
         name,
-        "read" | "glob" | "grep" | "web_fetch" | crate::skills::TOOL
+        "read" | "glob" | "grep" | "web_fetch" | crate::search::TOOL | crate::skills::TOOL
     )
 }
 
@@ -268,6 +268,7 @@ When to use: when you have independent work to run in parallel (call agent sever
                 "additionalProperties": false
             }),
         },
+        crate::search::spec(),
         crate::ask::spec(),
         crate::skills::spec(),
     ]
@@ -285,6 +286,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "read" | "write" | "edit" => s("path"),
         "glob" => s("pattern"),
         "web_fetch" => s("url"),
+        crate::search::TOOL => s("query"),
         crate::ask::TOOL => crate::ask::summarize(input),
         crate::skills::TOOL => s("skill"),
         "grep" => match input["path"].as_str() {

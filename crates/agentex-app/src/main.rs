@@ -327,6 +327,7 @@ impl AgentexApp {
         let (hooks, hooks_error) = load_hooks(&cwd);
         let agent = Agent::new(provider.clone(), cwd.clone())
             .with_mcp(mcp.clone())
+            .with_web_search(config.web_search.clone())
             .with_permissions(permissions)
             .with_hooks(hooks);
         let session_id = agent.session_id.clone();
@@ -408,7 +409,10 @@ impl AgentexApp {
     fn install(&mut self, agent: Agent, cx: &mut Context<Self>) {
         let (permissions, rules_error) = load_permissions(&agent.cwd);
         let (hooks, hooks_error) = load_hooks(&agent.cwd);
-        let agent = agent.with_permissions(permissions).with_hooks(hooks);
+        let agent = agent
+            .with_web_search(self.config.web_search.clone())
+            .with_permissions(permissions)
+            .with_hooks(hooks);
         self.session.cancel();
         self.session_id = agent.session_id.clone();
         self.mode = agent.mode;

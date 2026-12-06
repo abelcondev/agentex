@@ -116,6 +116,19 @@ fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
     body
 }
 
+/// A `POST /v1/messages` with the version header and credentials set.
+pub(crate) fn post(
+    http: &reqwest::Client,
+    cfg: &ProviderConfig,
+) -> Result<reqwest::RequestBuilder> {
+    let url = format!("{}/v1/messages", cfg.base_url.trim_end_matches('/'));
+    let rb = http.post(url).header("anthropic-version", "2023-06-01");
+    Ok(match cfg.credential()? {
+        Credential::ApiKey(k) => rb.header("x-api-key", k),
+        Credential::Bearer(t) => rb.bearer_auth(t),
+    })
+}
+
 pub async fn complete(
     http: &reqwest::Client,
     cfg: &ProviderConfig,
@@ -123,15 +136,7 @@ pub async fn complete(
     on_event: &mut (dyn FnMut(StreamEvent) + Send),
     cancel: &CancellationToken,
 ) -> Result<TurnOutput> {
-    let url = format!("{}/v1/messages", cfg.base_url.trim_end_matches('/'));
-    let mut rb = http
-        .post(url)
-        .header("anthropic-version", "2023-06-01")
-        .json(&build_body(cfg, req));
-    rb = match cfg.credential()? {
-        Credential::ApiKey(k) => rb.header("x-api-key", k),
-        Credential::Bearer(t) => rb.bearer_auth(t),
-    };
+    let mut rb = post(http, cfg)?.json(&build_body(cfg, req));
     if cfg.fallbacks {
         rb = rb.header("anthropic-beta", "server-side-fallback-2026-07-01");
     }

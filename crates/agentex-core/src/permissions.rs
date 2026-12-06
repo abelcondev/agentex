@@ -12,7 +12,7 @@
 //! A rule is a tool name, optionally followed by `(content)`. The tool name
 //! may use `*` as a wildcard, and `edit` also covers `write`. The content is
 //! matched against the call's main argument (the first of `command`, `url`,
-//! `file_path`, `path`, `pattern`; for `web_fetch`, `domain:<host>` of the
+//! `file_path`, `path`, `pattern`, `query`; for `web_fetch`, `domain:<host>` of the
 //! URL, as in `web_fetch(domain:docs.rs)`): `prefix:*` matches the prefix as whole
 //! words, `*` is a wildcard, anything else must match exactly. A rule without
 //! content matches every call of the tool.
@@ -32,7 +32,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// Input fields tried, in order, for the argument a rule's content matches.
-const SUBJECT_KEYS: [&str; 5] = ["command", "url", "file_path", "path", "pattern"];
+const SUBJECT_KEYS: [&str; 6] = ["command", "url", "file_path", "path", "pattern", "query"];
 /// "Always allow in this project" saves at most this many prefix rules for a
 /// compound command; beyond that it saves the exact command.
 const MAX_SUGGESTED: usize = 5;
