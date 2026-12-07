@@ -27,6 +27,10 @@ pub struct ToolSpec {
 
 pub struct Request<'a> {
     pub system: &'a str,
+    /// The session context: sent at the start of the first user message,
+    /// so the system prompt and tools stay the same across sessions and
+    /// stay in the provider's prompt cache.
+    pub context: Option<&'a str>,
     pub messages: &'a [Message],
     pub tools: &'a [ToolSpec],
 }
@@ -70,6 +74,7 @@ pub async fn complete(
     let req = if !cfg.supports_images() && has_images(req.messages) {
         stripped = without_images(req.messages);
         &Request {
+            context: req.context,
             system: req.system,
             messages: &stripped,
             tools: req.tools,
@@ -325,6 +330,7 @@ mod tests {
     async fn run(responses: Vec<String>) -> (Result<TurnOutput>, Vec<String>) {
         let cfg = config(&mock_server(responses).await);
         let req = Request {
+            context: None,
             system: "s",
             messages: &[Message::user_text("hi".to_string())],
             tools: &[],

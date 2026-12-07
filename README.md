@@ -379,7 +379,21 @@ Fields that only apply to the native Anthropic API: `thinking` (adaptive,
 summarized), `prompt_cache`, `eager_tools`, `fallbacks`. The
 `anthropic` preset enables them all with `claude-opus-5-5` and effort `high`.
 
-`AGENTS.md` (or `CLAUDE.md`) in the project root is added to the system prompt.
+`AGENTS.md` (or `CLAUDE.md`) in the project root is added to the session
+context.
+
+### Prompt caching
+
+As in ZCode, the system prompt and the tool definitions are the same in every
+session and project, so a provider's prompt cache keeps them from one session
+to the next (OpenAI-compatible APIs such as DeepSeek put the tools after the
+system prompt, so any change to it would re-bill them). What varies goes in the
+**session context**, which opens the first user message and stays the same for
+the session: the working directory, platform and date, `AGENTS.md`, memory and
+the skills listing. Plan mode turning on or off, and a new date, are reminders
+added to the conversation instead of changes to the prompt, so every request
+only extends the previous one. With DeepSeek a session reads 97-99% of each
+request's input from the cache.
 
 ### MCP servers (optional)
 
@@ -513,7 +527,7 @@ when_to_use: the user asks to deploy or ship   # optional
 Run `${AGENTEX_SKILL_DIR}/deploy.sh` and check the health endpoint.
 ```
 
-The system prompt lists every skill (name and description) and the model
+The session context lists every skill (name and description) and the model
 loads one with the `skill` tool when the task fits; it is read-only and never
 asks. Typing `/<name> [args]` in the CLI or the app loads it yourself.
 `${AGENTEX_SKILL_DIR}` (also `${ZCODE_SKILL_DIR}`, `${CLAUDE_SKILL_DIR}`)
@@ -567,7 +581,7 @@ As in ZCode, the agent keeps a persistent file-based memory per project in
 `~/.local/share/agentex/memories/projects/<folder>-<hash>/memory/`: one
 Markdown file per fact (frontmatter `name`, `description`, `metadata.type`:
 user, feedback, project or reference) and a `MEMORY.md` index with one line
-per memory. The system prompt explains how to use it and carries the index
+per memory. The session context explains how to use it and carries the index
 (its first 200 lines and 25 KB), so what was saved in one session is known in
 the next. The agent saves memories with the ordinary write and edit tools;
 Markdown files in that directory are written without asking, even in plan

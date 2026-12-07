@@ -191,14 +191,17 @@ impl Profile {
         }
     }
 
-    /// The subagent's system prompt, given the main agent's and the section
-    /// about its own memory.
-    pub(crate) fn system_prompt(&self, cwd: &Path, main: &str, memory: Option<&str>) -> String {
-        let mut s = match &self.prompt {
-            None => main.to_string(),
+    /// Its system prompt and session context (see [`crate::prompt`]). A
+    /// general-purpose agent shares the main agent's system prompt, so the
+    /// provider's cache serves both; its own prompt replaces it.
+    pub(crate) fn prompts(&self, cwd: &Path, memory: Option<&str>) -> (String, String) {
+        let (system, mut context) = match &self.prompt {
+            None => (
+                crate::prompt::system_prompt().to_string(),
+                crate::prompt::context(cwd, None),
+            ),
             Some(p) => {
-                let mut s = p.clone();
-                s.push_str(&crate::prompt::environment(cwd));
+                let mut s = crate::prompt::environment(cwd);
                 if self.project_instructions
                     && let Some(text) = crate::prompt::project_instructions(cwd)
                 {
@@ -212,15 +215,15 @@ impl Profile {
                         s.push_str(&list);
                     }
                 }
-                s
+                (p.clone(), s)
             }
         };
         if let Some(m) = memory {
-            s.push_str("\n\n");
-            s.push_str(m);
+            context.push_str("\n\n");
+            context.push_str(m);
         }
-        s.push_str(crate::prompt::SUBAGENT);
-        s
+        context.push_str(crate::prompt::SUBAGENT);
+        (system, crate::prompt::wrap_context(&context))
     }
 
     /// Whether it may load skill `name`.

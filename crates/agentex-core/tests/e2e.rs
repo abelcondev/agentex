@@ -52,7 +52,73 @@ enum Routed {
 struct Recorded {
     path: String,
     headers: HashMap<String, String>,
+    /// The request body without the session context, which is taken out
+    /// of the first user message into `context`.
     body: Value,
+    context: Option<String>,
+}
+
+impl Recorded {
+    /// The system prompt (either API).
+    fn system(&self) -> String {
+        match &self.body["system"] {
+            Value::String(s) => s.clone(),
+            _ => self.body["messages"][0]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        }
+    }
+
+    /// The whole request as text, session context included.
+    fn text(&self) -> String {
+        format!("{}{}", self.body, self.context.as_deref().unwrap_or(""))
+    }
+
+    /// Everything the model is told before the conversation: the system
+    /// prompt and the session context.
+    fn prompt(&self) -> String {
+        format!(
+            "{}\n{}",
+            self.system(),
+            self.context.as_deref().unwrap_or("")
+        )
+    }
+}
+
+const CONTEXT_START: &str = "<system-reminder>\nAs you answer the user's questions";
+const CONTEXT_END: &str = "</system-reminder>";
+
+/// Takes the session context out of the first user message of `body`.
+fn split_context(body: &mut Value) -> Option<String> {
+    let messages = body["messages"].as_array_mut()?;
+    let first = messages.iter_mut().find(|m| m["role"] == "user")?;
+    let take = |text: &str| -> Option<(String, String)> {
+        if !text.starts_with(CONTEXT_START) {
+            return None;
+        }
+        let end = text.find(CONTEXT_END)? + CONTEXT_END.len();
+        let rest = text[end..].strip_prefix('\n').unwrap_or(&text[end..]);
+        Some((text[..end].to_string(), rest.to_string()))
+    };
+    match &mut first["content"] {
+        Value::String(text) => {
+            let (context, rest) = take(text)?;
+            *text = rest;
+            Some(context)
+        }
+        Value::Array(parts) => {
+            let text = parts.first()?["text"].as_str()?.to_string();
+            let (context, rest) = take(&text)?;
+            if rest.is_empty() {
+                parts.remove(0);
+            } else {
+                parts[0]["text"] = json!(rest);
+            }
+            Some(context)
+        }
+        _ => None,
+    }
 }
 
 struct MockProvider {
@@ -108,12 +174,15 @@ impl MockProvider {
             while routes.iter().any(|(_, r)| !r.is_empty()) {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let req = read_request(&mut sock).await;
+                // Needles may be in the session context; replies are built
+                // from the JSON body.
+                let text = req.text();
                 let body = req.body.to_string();
                 let reply = routes
                     .iter_mut()
-                    .find(|(needle, r)| body.contains(needle) && !r.is_empty())
+                    .find(|(needle, r)| text.contains(needle) && !r.is_empty())
                     .and_then(|(_, r)| r.pop_front())
-                    .unwrap_or_else(|| panic!("no reply left for {body}"));
+                    .unwrap_or_else(|| panic!("no reply left for {text}"));
                 let (delay, sse) = match reply {
                     Routed::Sse(s) => (Duration::ZERO, s),
                     Routed::After(d, s) => (d, s),
@@ -169,11 +238,13 @@ async fn read_request(sock: &mut TcpStream) -> Recorded {
         assert!(n > 0, "connection closed before the body was read");
         buf.extend_from_slice(&chunk[..n]);
     }
-    let body = serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
+    let mut body = serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
+    let context = split_context(&mut body);
     Recorded {
         path,
         headers,
         body,
+        context,
     }
 }
 
@@ -812,10 +883,13 @@ async fn plan_mode_refuses_edits_without_asking() {
         ]
     );
     assert!(!dir.path().join("x.txt").exists());
+    // Plan mode is a reminder in the conversation; the system prompt and
+    // the session context stay as in any other mode.
+    let first = &mock.requests()[0];
+    assert!(!first.prompt().contains("Plan mode is on"));
     assert!(
-        mock.requests()[0].body["system"]
-            .as_str()
-            .unwrap()
+        first.body["messages"]
+            .to_string()
             .contains("Plan mode is on")
     );
 }
@@ -2384,7 +2458,7 @@ async fn skill_tool_loads_listed_skills() {
         events[4],
         "error:Error: Unknown skill: deplyo. Did you mean deploy?"
     );
-    let first = mock.requests()[0].body["messages"][0]["content"].to_string();
+    let first = mock.requests()[0].prompt();
     assert!(
         first.contains("The following skills are available for use with the skill tool:")
             && first.contains("- deploy: Deploy the app to staging (file: "),
@@ -2510,12 +2584,10 @@ async fn subagent_runs_with_its_own_context() {
     // and no agent tool.
     let child = &reqs[1].body;
     assert_eq!(child["messages"][0]["role"], "system");
-    assert!(
-        child["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("You are running as a subagent")
-    );
+    assert!(reqs[1].prompt().contains("You are running as a subagent"));
+    // A general-purpose subagent shares the main agent's system prompt (and
+    // so the provider's cache of it).
+    assert_eq!(reqs[1].system(), reqs[0].system());
     assert_eq!(child["messages"][1]["content"], "Where is foo?");
     assert_eq!(child["messages"].as_array().unwrap().len(), 2);
     let tool_names: Vec<&str> = child["tools"]
@@ -2528,12 +2600,7 @@ async fn subagent_runs_with_its_own_context() {
     assert!(!tool_names.contains(&"agent"));
     // Nobody watches a subagent, so it can't ask the user questions.
     assert!(!tool_names.contains(&"ask_user_question"));
-    assert!(
-        !reqs[0].body["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("You are running as a subagent")
-    );
+    assert!(!reqs[0].prompt().contains("You are running as a subagent"));
 
     // Only the report reaches the parent: not the file the subagent read.
     let parent = reqs[3].body.to_string();
@@ -2694,7 +2761,7 @@ async fn parallel_subagents_and_cancellation() {
 fn request_with(reqs: &[Recorded], needle: &str) -> (Vec<String>, String) {
     let r = reqs
         .iter()
-        .find(|r| r.body.to_string().contains(needle))
+        .find(|r| r.text().contains(needle))
         .unwrap_or_else(|| panic!("no request with {needle}"));
     let tools = r.body["tools"]
         .as_array()
@@ -2702,11 +2769,7 @@ fn request_with(reqs: &[Recorded], needle: &str) -> (Vec<String>, String) {
         .iter()
         .map(|t| t["function"]["name"].as_str().unwrap().to_string())
         .collect();
-    let system = r.body["messages"][0]["content"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    (tools, system)
+    (tools, r.prompt())
 }
 
 #[tokio::test]
@@ -2902,7 +2965,7 @@ async fn background_subagent_notifies_and_resumes() {
 
     let reqs = mock.requests();
     assert_eq!(reqs.len(), 7);
-    let bodies: Vec<String> = reqs.iter().map(|r| r.body.to_string()).collect();
+    let bodies: Vec<String> = reqs.iter().map(|r| r.text()).collect();
     // The notification turns tell the model the report.
     let first = bodies
         .iter()
@@ -2980,7 +3043,7 @@ async fn message_to_a_running_background_agent_guides_it() {
     assert!(events.contains(&"text:Noted.".to_string()));
 
     let reqs = mock.requests();
-    let bodies: Vec<String> = reqs.iter().map(|r| r.body.to_string()).collect();
+    let bodies: Vec<String> = reqs.iter().map(|r| r.text()).collect();
     let guided = bodies
         .iter()
         .find(|b| b.contains(child) && b.contains("Also task two."))
@@ -3098,10 +3161,10 @@ async fn subagent_frontmatter_limits() {
     let reqs = mock.requests();
     let limited: Vec<&Recorded> = reqs
         .iter()
-        .filter(|r| r.body.to_string().contains("You are limited."))
+        .filter(|r| r.text().contains("You are limited."))
         .collect();
     assert_eq!(limited.len(), 2);
-    let system = limited[0].body["messages"][0]["content"].as_str().unwrap();
+    let system = &limited[0].prompt();
     // injectAgentsMd: false, and only the skills it may load are listed.
     assert!(!system.contains("PROJECT RULES"));
     assert!(system.contains("- alpha: The alpha skill"));
@@ -3332,11 +3395,90 @@ async fn mock_steps(calls: &[(&str, &str)]) -> MockProvider {
     MockProvider::start(replies).await
 }
 
-fn system_of(mock: &MockProvider, i: usize) -> String {
-    mock.requests()[i].body["messages"][0]["content"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string()
+#[tokio::test]
+async fn system_prompt_and_tools_are_the_same_in_every_session() {
+    let (a, b) = (TempDir::new(), TempDir::new());
+    std::fs::write(a.path().join("AGENTS.md"), "RULES OF A").unwrap();
+    std::fs::write(a.path().join("f.txt"), "x\n").unwrap();
+    let step = |i: usize, name: &str, args: &str| {
+        Reply::Sse(openai(
+            [
+                vec![o_call(0, Some((&format!("c{i}"), name)), args)],
+                o_finish("tool_calls", 10, 10),
+            ]
+            .concat(),
+        ))
+    };
+    let mock = MockProvider::start(vec![
+        step(0, "read", r#"{"path": "f.txt"}"#),
+        step(1, "glob", r#"{"pattern": "*.txt"}"#),
+        Reply::Sse(o_text_sse("one")),
+        Reply::Sse(o_text_sse("two")),
+        Reply::Sse(o_text_sse("other project")),
+    ])
+    .await;
+    let first = agent(ApiKind::Openai, &mock.url, a.path(), Mode::Default);
+    let (first, _) = run_turn(first, "look", no_permissions).await;
+    run_turn(first, "again", no_permissions).await;
+    let other = agent(ApiKind::Openai, &mock.url, b.path(), Mode::Default);
+    run_turn(other, "hi", no_permissions).await;
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 5);
+    // One session: every request extends the previous one.
+    assert_prefix_stable(&reqs[..4]);
+    // Another project: same system prompt and tools, its own context.
+    assert_eq!(reqs[4].system(), reqs[0].system());
+    assert_eq!(reqs[4].body["tools"], reqs[0].body["tools"]);
+    let (ctx_a, ctx_b) = (
+        reqs[0].context.clone().unwrap(),
+        reqs[4].context.clone().unwrap(),
+    );
+    assert!(ctx_a.contains("RULES OF A") && !ctx_b.contains("RULES OF A"));
+    assert!(ctx_a.contains(&a.path().display().to_string()));
+    assert!(ctx_b.contains(&b.path().display().to_string()));
+    // Nothing per project or per day is in the system prompt.
+    let system = reqs[0].system();
+    assert!(!system.contains(&a.path().display().to_string()));
+    assert!(!system.contains("Date:"));
+    // The context opens the first user message, before the prompt.
+    assert_eq!(reqs[0].body["messages"][1]["content"], "look");
+}
+
+/// The messages of request `i` after the system prompt, as JSON text.
+fn conversation_of(mock: &MockProvider, i: usize) -> String {
+    let body = &mock.requests()[i].body;
+    body["messages"].as_array().unwrap()[1..]
+        .iter()
+        .map(|m| m.to_string())
+        .collect()
+}
+
+/// Every request's system prompt, session context and tools are those of
+/// the first, and its messages start with the previous request's, so a
+/// provider's prefix cache covers all of it.
+fn assert_prefix_stable(reqs: &[Recorded]) {
+    for pair in reqs.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        assert_eq!(
+            a.body["messages"][0], b.body["messages"][0],
+            "system prompt changed"
+        );
+        assert_eq!(a.context, b.context, "session context changed");
+        assert_eq!(a.body["tools"], b.body["tools"], "tools changed");
+        let (old, new) = (
+            a.body["messages"].as_array().unwrap(),
+            b.body["messages"].as_array().unwrap(),
+        );
+        // The last user message may gain a reminder; everything before it
+        // is unchanged.
+        assert!(new.len() >= old.len());
+        assert_eq!(
+            old[..old.len() - 1],
+            new[..old.len() - 1],
+            "history changed"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3378,10 +3520,35 @@ async fn model_enters_plan_mode_and_an_approved_plan_goes_back() {
     assert!(events[11].starts_with("ok:Wrote"), "{}", events[11]);
     assert_eq!(agent.mode, Mode::AcceptEdits);
     assert!(dir.path().join("x.txt").exists());
-    // The system prompt follows the mode within the turn.
-    assert!(!system_of(&mock, 0).contains("Plan mode is on"));
-    assert!(system_of(&mock, 1).contains("Plan mode is on"));
-    assert!(!system_of(&mock, 3).contains("Plan mode is on"));
+    // The mode changes are reminders in the conversation, so the system
+    // prompt, context, tools and earlier messages stay as they were.
+    assert!(!conversation_of(&mock, 0).contains("Plan mode is"));
+    assert!(conversation_of(&mock, 1).contains("Plan mode is on"));
+    assert!(!conversation_of(&mock, 1).contains("Plan mode is off"));
+    assert!(conversation_of(&mock, 3).contains("Plan mode is off"));
+    assert!(
+        !mock
+            .requests()
+            .iter()
+            .any(|r| r.prompt().contains("Plan mode is"))
+    );
+    assert_prefix_stable(&mock.requests());
+    // The UIs don't show the reminders.
+    let reminders: Vec<&str> = agent
+        .history
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::Text { text } if text.contains("Plan mode is") => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reminders.len(), 2);
+    assert!(
+        reminders
+            .iter()
+            .all(|t| agentex_core::session::is_hidden(t))
+    );
     // The approved plan is kept for after compaction.
     let note = agentex_core::plan::reference(dir.path(), &agent.session_id).unwrap();
     assert!(note.contains("1. Write x.txt"));
@@ -3816,10 +3983,7 @@ async fn memory_is_in_the_prompt_and_writable_even_in_plan_mode() {
     );
     assert!(root.join("b.md").exists());
 
-    let system = mock.requests()[0].body["messages"][0]["content"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let system = mock.requests()[0].prompt();
     assert!(system.contains(&format!("persistent file-based memory at `{r}/`")));
     assert!(system.contains(&format!(
         "Contents of {r}/MEMORY.md (user's auto-memory, persists across conversations):\n\n- [A](a.md) — hook"
@@ -3835,11 +3999,7 @@ async fn memory_is_in_the_prompt_and_writable_even_in_plan_mode() {
     let mock = mock_calls(&[]).await;
     let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
     run_turn(a, "go", no_permissions).await;
-    let system = mock.requests()[0].body["messages"][0]["content"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(!system.contains("# Memory"));
+    assert!(!mock.requests()[0].prompt().contains("# Memory"));
 }
 
 #[tokio::test]
@@ -4027,7 +4187,7 @@ async fn session_tools_create_wait_and_read_a_session() {
     let child_req = reqs
         .iter()
         .find(|r| {
-            let b = r.body.to_string();
+            let b = r.text();
             b.contains("child task") && !b.contains("orchestrate")
         })
         .unwrap();
@@ -4328,7 +4488,7 @@ async fn expert_runs_every_phase_as_a_turn() {
     let node = mock
         .requests()
         .iter()
-        .map(|r| r.body.to_string())
+        .map(|r| r.text())
         .find(|b| b.contains("Node id: n1"))
         .unwrap();
     assert!(node.contains("create done.txt"));

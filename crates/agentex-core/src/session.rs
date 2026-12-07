@@ -267,6 +267,7 @@ pub fn is_hidden(text: &str) -> bool {
         || crate::checkpoint::is_notice(text)
         || text.starts_with(FORK_PREFIX)
         || text.starts_with(crate::prompt::COMMAND_TAG)
+        || text.starts_with(crate::prompt::REMINDER_TAG)
 }
 
 /// "just now", "5m ago", "3h ago", "2d ago", or a date.

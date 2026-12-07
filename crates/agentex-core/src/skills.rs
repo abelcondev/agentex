@@ -43,7 +43,7 @@ const EXCLUDED: &[&str] = &[
 const MAX_DESCRIPTION: usize = 1024;
 /// Longest skill body loaded, in bytes; longer ones are cut.
 const MAX_BYTES: usize = 100_000;
-/// The system prompt lists descriptions while the listing fits in this.
+/// The session context lists descriptions while the listing fits in this.
 const LISTING_BUDGET: usize = 20_000;
 const LINE_CHARS: usize = 250;
 const HEADER: &str = "The following skills are available for use with the skill tool:";
@@ -398,7 +398,7 @@ fn line(skill: &Skill) -> String {
     format!("- {}: {text} (file: {})", skill.name, skill.path.display())
 }
 
-/// The skills listing for the system prompt; `None` without skills.
+/// The skills listing for the session context; `None` without skills.
 pub fn listing(catalog: &Catalog) -> Option<String> {
     let mut skills: Vec<&Skill> = Vec::new();
     for s in &catalog.skills {
@@ -428,7 +428,7 @@ pub fn spec() -> ToolSpec {
         description: "\
 Invoke a skill.
 
-A skill is a packaged set of instructions the user or project has set up for a particular kind of task (deploy steps, a review checklist, a repo-specific workflow). Available skills are listed in the system prompt with one-line descriptions. When the task at hand is one a listed skill covers, call this tool first: the skill's instructions load into the turn for you to follow in place of your default approach. Users may also ask for one by name (`/<name>`, or \"slash command\"); that's a request to invoke it.
+A skill is a packaged set of instructions the user or project has set up for a particular kind of task (deploy steps, a review checklist, a repo-specific workflow). Available skills are listed in the context at the start of the conversation with one-line descriptions. When the task at hand is one a listed skill covers, call this tool first: the skill's instructions load into the turn for you to follow in place of your default approach. Users may also ask for one by name (`/<name>`, or \"slash command\"); that's a request to invoke it.
 
 - `skill`: exact name from the listing, no leading slash.
 - `args`: optional arguments to pass through.
