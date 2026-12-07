@@ -38,6 +38,8 @@ pub struct Palette {
     pub warning: Hsla,
     /// A finished todo.
     pub success: Hsla,
+    /// Errors and deny rules.
+    pub danger: Hsla,
 }
 
 fn white(a: f32) -> Hsla {
@@ -62,6 +64,7 @@ pub fn palette(cx: &App) -> Palette {
             faint: white(0.35),
             warning: rgb(0xf59e0b).into(),
             success: rgb(0x22c55e).into(),
+            danger: rgb(0xef4444).into(),
         }
     } else {
         Palette {
@@ -76,6 +79,7 @@ pub fn palette(cx: &App) -> Palette {
             faint: black(0.4),
             warning: rgb(0xd97706).into(),
             success: rgb(0x16a34a).into(),
+            danger: rgb(0xdc2626).into(),
         }
     }
 }

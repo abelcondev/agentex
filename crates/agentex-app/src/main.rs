@@ -5,6 +5,7 @@ mod composer;
 mod icons;
 mod launch;
 mod popup;
+mod providers;
 mod settings;
 mod side;
 mod sidebar;
@@ -21,7 +22,9 @@ use agentex_core::{
     SessionHandle,
     ask::{Answers, Question},
     checkpoint::Scope,
-    compact, diff, followup,
+    compact,
+    config::Appearance,
+    diff, followup,
     hooks::Hooks,
     image::{self as images, ImageSource},
     mcp::Mcp,
@@ -42,7 +45,7 @@ use gpui_kit::component::{
     menu::{DropdownMenu, PopupMenuItem},
     scroll::ScrollableElement,
     text::{TextView, TextViewState},
-    theme::Theme,
+    theme::{Theme, ThemeMode},
     tooltip::Tooltip,
     v_flex,
 };
@@ -52,7 +55,7 @@ use tokio::sync::oneshot;
 
 use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
 use composer::{Attached, Queued};
-use settings::{SettingsEvent, SettingsPanel};
+use settings::{SettingsEvent, SettingsView};
 use transcript::{DiffView, Item, MAX_LIVE_BYTES, first_lines, items_from_history, preview};
 
 actions!(
@@ -114,6 +117,22 @@ fn load_hooks(cwd: &std::path::Path) -> (Hooks, Option<String>) {
         Ok(h) => (h, None),
         Err(e) => (Hooks::default(), Some(format!("hooks not loaded: {e:#}"))),
     }
+}
+
+/// The appearance setting, for the system appearance observer.
+struct Look(Appearance);
+
+impl Global for Look {}
+
+/// Applies the appearance setting: the system's look, or a fixed one.
+fn apply_appearance(look: Appearance, window: &mut Window, cx: &mut App) {
+    cx.set_global(Look(look));
+    match look {
+        Appearance::System => Theme::sync_system_appearance(Some(window), cx),
+        Appearance::Light => Theme::change(ThemeMode::Light, Some(window), cx),
+        Appearance::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
+    }
+    window.refresh();
 }
 
 fn bind_keys(cx: &mut App) {
@@ -179,8 +198,8 @@ struct AgentexApp {
     /// The `/` or `@` popup over the composer.
     popup: Option<popup::Popup>,
     popup_data: popup::PopupData,
-    /// Provider settings, shown instead of the transcript when `Some`.
-    settings: Option<Entity<SettingsPanel>>,
+    /// The settings view, shown instead of the conversation when `Some`.
+    settings: Option<Entity<SettingsView>>,
     items: Vec<Item>,
     todos: Vec<Todo>,
     usage: Usage,
@@ -1166,19 +1185,32 @@ impl AgentexApp {
             let config = Config::load().unwrap_or_else(|_| self.config.clone());
             let current = self.provider.name.clone();
             let rt = self.rt.clone();
-            let panel = cx.new(|cx| SettingsPanel::new(rt, config, current, window, cx));
-            let sub = cx.subscribe(&panel, |this, _, ev: &SettingsEvent, cx| match ev {
-                SettingsEvent::Use(p) => {
-                    if let Ok(c) = Config::load() {
-                        this.config = c;
+            let (cwd, mode, mcp) = (self.cwd.clone(), self.mode, self.mcp.clone());
+            let view =
+                cx.new(|cx| SettingsView::new(rt, config, current, cwd, mode, mcp, window, cx));
+            let sub = cx.subscribe_in(&view, window, |this, _, ev: &SettingsEvent, window, cx| {
+                match ev {
+                    SettingsEvent::Use(p) => {
+                        if let Ok(c) = Config::load() {
+                            this.config = c;
+                        }
+                        this.provider = p.clone();
+                        this.session.send(Command::SetProvider(p.clone()));
                     }
-                    this.provider = p.clone();
-                    this.session.send(Command::SetProvider(p.clone()));
-                    cx.notify();
+                    SettingsEvent::SetMode(m) => this.set_mode(*m, cx),
+                    SettingsEvent::Permissions(p) => {
+                        this.session.send(Command::SetPermissions(p.clone()))
+                    }
+                    SettingsEvent::Appearance(look) => {
+                        this.config.appearance = *look;
+                        apply_appearance(*look, window, cx);
+                    }
+                    SettingsEvent::Memory(on) => this.config.memory = *on,
                 }
+                cx.notify();
             });
             self._subscriptions.push(sub);
-            self.settings = Some(panel);
+            self.settings = Some(view);
         }
         cx.notify();
     }
@@ -1292,7 +1324,14 @@ impl AgentexApp {
                 .id("header-folder")
                 .flex_none()
                 .text_color(p.muted)
-                .child(Icon::new(IconName::Folder).small())
+                .child(
+                    Icon::new(if self.settings.is_some() {
+                        IconName::Settings
+                    } else {
+                        IconName::Folder
+                    })
+                    .small(),
+                )
                 .tooltip({
                     let path = self.cwd.display().to_string();
                     move |window, cx| Tooltip::new(path.clone()).build(window, cx)
@@ -1375,21 +1414,20 @@ impl Render for AgentexApp {
         }
         let p = style::palette(cx);
         let main: AnyElement = match &self.settings {
-            Some(panel) => div()
-                .id("settings")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(style::CONTENT_WIDTH)
-                        .mx_auto()
-                        .px_6()
-                        .py_4()
-                        .child(panel.clone()),
-                )
-                .into_any_element(),
+            Some(view) => {
+                if view.read(cx).mode != self.mode {
+                    let mode = self.mode;
+                    view.update(cx, |v, _| v.mode = mode);
+                }
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .child(view.clone())
+                    .into_any_element()
+            }
             None if self.side.open => {
                 let expanded = self.side.expanded;
                 h_flex()
@@ -1542,10 +1580,14 @@ fn main() {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                Theme::sync_system_appearance(Some(window), cx);
+                let look = Config::load().map(|c| c.appearance).unwrap_or_default();
+                cx.set_global(Look(look));
+                apply_appearance(look, window, cx);
                 window
                     .observe_window_appearance(|window, cx| {
-                        Theme::sync_system_appearance(Some(window), cx)
+                        if cx.global::<Look>().0 == Appearance::System {
+                            Theme::sync_system_appearance(Some(window), cx)
+                        }
                     })
                     .detach();
                 cx.new(|cx| AgentexApp::new(handle, cwd, initial_prompt, window, cx))

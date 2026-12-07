@@ -229,23 +229,93 @@ pub fn save_project_rules(cwd: &Path, rules: &[Rule]) -> Result<()> {
 }
 
 fn save_rules_to(path: &Path, rules: &[Rule]) -> Result<()> {
+    add_rules(path, Behavior::Allow, rules)
+}
+
+impl Behavior {
+    pub const ALL: [Behavior; 3] = [Behavior::Allow, Behavior::Ask, Behavior::Deny];
+
+    /// The list's key in `[permissions]`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Behavior::Allow => "allow",
+            Behavior::Deny => "deny",
+            Behavior::Ask => "ask",
+        }
+    }
+}
+
+/// The rules one config file saves, as written, for the settings view.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Saved {
+    pub allow: Vec<String>,
+    pub deny: Vec<String>,
+    pub ask: Vec<String>,
+}
+
+impl Saved {
+    pub fn list(&self, behavior: Behavior) -> &[String] {
+        match behavior {
+            Behavior::Allow => &self.allow,
+            Behavior::Deny => &self.deny,
+            Behavior::Ask => &self.ask,
+        }
+    }
+}
+
+/// The `[permissions]` lists of one config file; a missing file has none.
+pub fn saved_rules(path: &Path) -> Result<Saved> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Saved::default()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let file: File =
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(Saved {
+        allow: file.permissions.allow,
+        deny: file.permissions.deny,
+        ask: file.permissions.ask,
+    })
+}
+
+/// Adds `rules` to the `behavior` list of a config file, keeping the rest
+/// of the file (comments included) and skipping rules already there.
+pub fn add_rules(path: &Path, behavior: Behavior, rules: &[Rule]) -> Result<()> {
     let mut doc = crate::config::read_doc(path)?;
+    let key = behavior.key();
     let table = doc
         .entry("permissions")
         .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
         .as_table_mut()
         .ok_or_else(|| anyhow!("`permissions` in {} is not a table", path.display()))?;
-    let allow = table
-        .entry("allow")
+    let list = table
+        .entry(key)
         .or_insert_with(|| toml_edit::value(toml_edit::Array::new()))
         .as_array_mut()
-        .ok_or_else(|| anyhow!("`permissions.allow` in {} is not a list", path.display()))?;
+        .ok_or_else(|| anyhow!("`permissions.{key}` in {} is not a list", path.display()))?;
     for rule in rules {
         let text = rule.to_string();
-        if !allow.iter().any(|v| v.as_str() == Some(text.as_str())) {
-            allow.push(text);
+        if !list.iter().any(|v| v.as_str() == Some(text.as_str())) {
+            list.push(text);
         }
     }
+    crate::config::write_doc(path, &doc)
+}
+
+/// Removes the rule written as `text` from the `behavior` list of a config
+/// file, keeping the rest of the file.
+pub fn remove_rule(path: &Path, behavior: Behavior, text: &str) -> Result<()> {
+    let mut doc = crate::config::read_doc(path)?;
+    let key = behavior.key();
+    let Some(list) = doc
+        .get_mut("permissions")
+        .and_then(|t| t.get_mut(key))
+        .and_then(|l| l.as_array_mut())
+    else {
+        return Ok(());
+    };
+    list.retain(|v| v.as_str() != Some(text));
     crate::config::write_doc(path, &doc)
 }
 
@@ -668,6 +738,36 @@ mod tests {
 
     fn allows(p: &Permissions, name: &str, input: Value) -> bool {
         p.matches(Behavior::Allow, name, &input, Path::new("/proj"))
+    }
+
+    #[test]
+    fn adds_lists_and_removes_saved_rules() {
+        let dir = std::env::temp_dir().join(format!("agentex-saved-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "# keep me\n[permissions]\nallow = [\"read\"]\n").unwrap();
+        let rule = Rule::parse("bash(rm:*)").unwrap();
+        add_rules(&path, Behavior::Deny, std::slice::from_ref(&rule)).unwrap();
+        add_rules(&path, Behavior::Deny, &[rule]).unwrap();
+        let saved = saved_rules(&path).unwrap();
+        assert_eq!(saved.allow, ["read"]);
+        assert_eq!(saved.list(Behavior::Deny), ["bash(rm:*)"]);
+        remove_rule(&path, Behavior::Allow, "read").unwrap();
+        let saved = saved_rules(&path).unwrap();
+        assert!(saved.allow.is_empty());
+        assert_eq!(saved.deny, ["bash(rm:*)"]);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("# keep me")
+        );
+        // A missing file has no rules, and removing from it changes nothing.
+        let missing = dir.join("none.toml");
+        assert_eq!(saved_rules(&missing).unwrap(), Saved::default());
+        remove_rule(&missing, Behavior::Ask, "x").unwrap();
+        assert!(!missing.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

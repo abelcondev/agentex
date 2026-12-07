@@ -1,536 +1,1107 @@
-//! Provider settings: add or edit a provider (API kind, base URL, model, key)
-//! and save it to `~/.config/agentex/config.toml`, the key to the Keychain.
+//! The settings view, like ZCode's: a list of sections on the left and the
+//! chosen one on the right. Providers, permission rules, plugins, memory and
+//! appearance can be changed here; MCP servers, skills and hooks are listed,
+//! with a way to open the file that defines them.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentex_core::{
-    Config, ProviderConfig,
-    config::{self, ApiKind, keychain},
-    provider,
+    Config, Mode, ProviderConfig,
+    config::{self, Appearance},
+    hooks::{Hook, Hooks},
+    mcp::{Mcp, ServerConfig, ServerState},
+    memory,
+    permissions::{self, Behavior, Permissions, Rule, Saved},
+    plugins::{self, Plugins},
+    skills::{self, Catalog},
 };
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Sizable,
+    ActiveTheme, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState},
-    searchable_list::SearchableVec,
-    select::{Select, SelectEvent, SelectState},
+    switch::Switch,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-type ModelSelect = SelectState<SearchableVec<String>>;
+use crate::composer::{MODE_MENU, mode_info};
+use crate::icons::Lucide;
+use crate::providers::{ProvidersEvent, ProvidersPage};
+use crate::style::{self, Palette};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Providers,
+    Permissions,
+    Mcp,
+    Plugins,
+    Skills,
+    Hooks,
+    Memory,
+    Appearance,
+}
+
+impl Section {
+    pub const ALL: [Section; 8] = [
+        Section::Providers,
+        Section::Permissions,
+        Section::Mcp,
+        Section::Plugins,
+        Section::Skills,
+        Section::Hooks,
+        Section::Memory,
+        Section::Appearance,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::Providers => "Providers & models",
+            Section::Permissions => "Permissions",
+            Section::Mcp => "MCP servers",
+            Section::Plugins => "Plugins",
+            Section::Skills => "Skills",
+            Section::Hooks => "Hooks",
+            Section::Memory => "Memory",
+            Section::Appearance => "Appearance",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        Icon::new(match self {
+            Section::Providers => Lucide::Bot,
+            Section::Permissions => Lucide::Shield,
+            Section::Mcp => Lucide::Server,
+            Section::Plugins => Lucide::Puzzle,
+            Section::Skills => Lucide::Sparkles,
+            Section::Hooks => Lucide::Webhook,
+            Section::Memory => Lucide::Brain,
+            Section::Appearance => Lucide::Palette,
+        })
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Section::Providers => {
+                "The model APIs agentex talks to. Keys are kept in the macOS Keychain."
+            }
+            Section::Permissions => {
+                "How much agentex may do without asking, and the rules that allow, ask or deny tool calls."
+            }
+            Section::Mcp => "Model Context Protocol servers whose tools the agent can use.",
+            Section::Plugins => {
+                "Local plugins bundle skills, commands, agents, hooks and MCP servers. Changes apply to new sessions."
+            }
+            Section::Skills => "Instructions the agent loads when a task calls for them.",
+            Section::Hooks => "Commands that run on agent events, such as before a tool call.",
+            Section::Memory => {
+                "Facts the agent saves about this project and loads into every session."
+            }
+            Section::Appearance => "How agentex looks.",
+        }
+    }
+}
 
 pub enum SettingsEvent {
-    /// The provider was saved: switch to it.
+    /// A provider was saved: switch to it.
     Use(ProviderConfig),
+    SetMode(Mode),
+    /// The saved permission rules changed.
+    Permissions(Permissions),
+    Appearance(Appearance),
+    Memory(bool),
 }
 
-enum Models {
-    Idle,
-    Loading,
-    Loaded(usize),
-    Failed(String),
+/// Where a permission rule is saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    User,
+    Project,
 }
 
-pub struct SettingsPanel {
-    rt: tokio::runtime::Handle,
-    config: Config,
-    /// Provider in use by the session.
-    current: String,
-    /// Provider whose settings fill the form; `None` for a new one.
-    editing: Option<String>,
-    /// The edited provider as loaded, so fields the form does not show
-    /// (limits, Anthropic extras, key command) survive a save.
-    base: ProviderConfig,
-    api: ApiKind,
-    name: Entity<InputState>,
-    base_url: Entity<InputState>,
-    model: Entity<InputState>,
-    key_env: Entity<InputState>,
-    key: Entity<InputState>,
-    models: Entity<ModelSelect>,
-    models_state: Models,
-    /// Bumped on every fetch so a slow, outdated answer is ignored.
-    fetch_gen: u64,
+/// What the read-only sections show, read when the view opens and after a
+/// change.
+struct Data {
+    user_rules: Result<Saved, String>,
+    project_rules: Result<Saved, String>,
+    plugins: Plugins,
+    skills: Catalog,
+    hooks: Result<Hooks, String>,
+    memory_files: Vec<String>,
+}
+
+impl Data {
+    fn load(cwd: &Path) -> Self {
+        let rules = |path: &Path| permissions::saved_rules(path).map_err(|e| format!("{e:#}"));
+        let memory_root = memory::project_root(cwd);
+        let mut memory_files: Vec<String> = std::fs::read_dir(&memory_root)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        (name.ends_with(".md") && name != memory::INDEX).then_some(name)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        memory_files.sort();
+        Data {
+            user_rules: rules(&user_file()),
+            project_rules: rules(&permissions::project_file(cwd)),
+            plugins: plugins::discover(),
+            skills: skills::discover(cwd),
+            hooks: Hooks::load(cwd).map_err(|e| format!("{e:#}")),
+            memory_files,
+        }
+    }
+}
+
+pub struct SettingsView {
+    pub section: Section,
+    cwd: PathBuf,
+    /// The session's mode; kept up to date by the app.
+    pub mode: Mode,
+    appearance: Appearance,
+    memory_on: bool,
+    mcp: Option<Arc<Mcp>>,
+    /// MCP servers of the config file, shown when none is running.
+    mcp_config: Vec<(String, ServerConfig)>,
+    providers: Entity<ProvidersPage>,
+    rule_input: Entity<InputState>,
+    rule_scope: Scope,
+    data: Data,
+    /// The last change's outcome: text and whether it failed.
     message: Option<(String, bool)>,
+    /// The theme's monospace font, for commands and paths.
+    mono: SharedString,
     _subscriptions: Vec<Subscription>,
 }
 
-impl EventEmitter<SettingsEvent> for SettingsPanel {}
+impl EventEmitter<SettingsEvent> for SettingsView {}
 
-impl SettingsPanel {
+#[allow(clippy::too_many_arguments)]
+impl SettingsView {
     pub fn new(
         rt: tokio::runtime::Handle,
         config: Config,
         current: String,
+        cwd: PathBuf,
+        mode: Mode,
+        mcp: Option<Arc<Mcp>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
-            let placeholder = placeholder.to_string();
-            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
-        };
-        let name = input("my-provider", window, cx);
-        let base_url = input("https://api.example.com/v1", window, cx);
-        let model = input("model id", window, cx);
-        let key_env = input("EXAMPLE_API_KEY (comma-separated, optional)", window, cx);
-        let key = cx.new(|cx| InputState::new(window, cx).masked(true));
-        let models = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(Vec::<String>::new()), None, window, cx)
-                .searchable(true)
-        });
-        let sub = cx.subscribe_in(
-            &models,
-            window,
-            |this, _, ev: &SelectEvent<SearchableVec<String>>, window, cx| {
-                let SelectEvent::Confirm(Some(id)) = ev else {
-                    return;
-                };
-                let id = id.clone();
-                this.model.update(cx, |s, cx| s.set_value(id, window, cx));
-            },
-        );
-        let base = config
-            .providers
-            .get(&current)
-            .cloned()
-            .unwrap_or_else(|| ProviderConfig::new("", ApiKind::Openai, "", ""));
-        let mut this = Self {
-            rt,
-            config,
-            current: current.clone(),
-            editing: None,
-            api: base.api,
-            base,
-            name,
-            base_url,
-            model,
-            key_env,
-            key,
-            models,
-            models_state: Models::Idle,
-            fetch_gen: 0,
-            message: None,
-            _subscriptions: vec![sub],
-        };
-        this.load(Some(current), window, cx);
-        this
-    }
-
-    /// Fills the form with a provider's settings, or empties it for a new one.
-    fn load(&mut self, name: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let p = name
-            .as_ref()
-            .and_then(|n| self.config.providers.get(n).cloned())
-            .unwrap_or_else(|| ProviderConfig::new("", ApiKind::Openai, "", ""));
-        self.editing = name.filter(|n| self.config.providers.contains_key(n));
-        self.api = p.api;
-        let set = |state: &Entity<InputState>,
-                   value: String,
-                   window: &mut Window,
-                   cx: &mut Context<Self>| {
-            state.update(cx, |s, cx| s.set_value(value, window, cx));
-        };
-        set(&self.name, p.name.clone(), window, cx);
-        set(&self.base_url, p.base_url.clone(), window, cx);
-        set(&self.model, p.model.clone(), window, cx);
-        set(&self.key_env, p.api_key_env.join(", "), window, cx);
-        set(&self.key, String::new(), window, cx);
-        let hint = if p.keychain {
-            "Saved in the Keychain (type to replace)"
-        } else {
-            "Paste a key to store it in the Keychain"
-        };
-        self.key
-            .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
-        self.base = p;
-        self.message = None;
-        self.models.update(cx, |s, cx| {
-            s.set_items(SearchableVec::new(Vec::<String>::new()), window, cx)
-        });
-        self.models_state = Models::Idle;
-        self.fetch_gen += 1;
-        if self.editing.is_some() {
-            self.fetch_models(window, cx);
-        }
-        cx.notify();
-    }
-
-    /// The provider as the form describes it. A typed key is kept in memory only.
-    fn form_provider(&self, cx: &App) -> ProviderConfig {
-        let text = |s: &Entity<InputState>| s.read(cx).value().trim().to_string();
-        let mut p = self.base.clone();
-        p.name = text(&self.name);
-        p.api = self.api;
-        p.base_url = text(&self.base_url);
-        p.model = text(&self.model);
-        p.api_key_env = text(&self.key_env)
-            .split([',', ' '])
-            .filter(|v| !v.is_empty())
-            .map(str::to_string)
+        let appearance = config.appearance;
+        let memory_on = config.memory;
+        let mcp_config = config
+            .mcp_servers
+            .iter()
+            .map(|(n, c)| (n.clone(), c.clone()))
             .collect();
-        let key = text(&self.key);
-        p.api_key = (!key.is_empty()).then_some(key);
-        p
+        let providers = cx.new(|cx| ProvidersPage::new(rt, config, current, window, cx));
+        let sub = cx.subscribe(&providers, |_, _, ev: &ProvidersEvent, cx| match ev {
+            ProvidersEvent::Use(p) => cx.emit(SettingsEvent::Use(p.clone())),
+        });
+        let rule_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Rule, like bash(git status:*) or read(.env)")
+        });
+        let cwd_for_data = cwd.clone();
+        Self {
+            section: Section::Providers,
+            cwd,
+            mode,
+            appearance,
+            memory_on,
+            mcp,
+            mcp_config,
+            providers,
+            rule_input,
+            rule_scope: Scope::User,
+            data: Data::load(&cwd_for_data),
+            message: None,
+            mono: SharedString::default(),
+            _subscriptions: vec![sub],
+        }
     }
 
-    fn fetch_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let p = self.form_provider(cx);
-        if p.base_url.is_empty() {
-            self.models_state = Models::Failed("set a base URL first".into());
-            cx.notify();
-            return;
-        }
-        self.fetch_gen += 1;
-        let generation = self.fetch_gen;
-        self.models_state = Models::Loading;
-        let job = self
-            .rt
-            .spawn(async move { provider::list_models(&p).await });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = job.await.map_err(anyhow::Error::from).and_then(|r| r);
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.fetch_gen != generation {
-                    return;
-                }
-                match result {
-                    Ok(ids) if !ids.is_empty() => {
-                        this.models_state = Models::Loaded(ids.len());
-                        let current = this.model.read(cx).value().to_string();
-                        this.models.update(cx, |s, cx| {
-                            s.set_items(SearchableVec::new(ids), window, cx);
-                            s.set_selected_value(&current, window, cx);
-                        });
-                    }
-                    Ok(_) => {
-                        this.models_state = Models::Failed("the provider listed no models".into())
-                    }
-                    Err(e) => this.models_state = Models::Failed(format!("{e:#}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+    /// Re-reads everything the sections list from disk.
+    fn reload(&mut self) {
+        self.data = Data::load(&self.cwd);
+    }
+
+    pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.section = section;
+        self.message = None;
+        self.reload();
         cx.notify();
     }
 
-    /// Saves the form to the config file (and the key to the Keychain),
-    /// makes it the default and switches the session to it.
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut p = self.form_provider(cx);
-        let result = (|| -> anyhow::Result<()> {
-            if p.name.is_empty() {
-                anyhow::bail!("the provider needs a name");
-            }
-            if let Some(key) = p.api_key.take() {
-                keychain::set(&p.name, &key)?;
-                p.keychain = true;
-            } else if p.keychain && p.name != self.base.name {
-                // Saved under a new name: the Keychain has the key under the
-                // old one only, so copy it.
-                match keychain::get(&self.base.name)? {
-                    Some(key) => keychain::set(&p.name, &key)?,
-                    None => p.keychain = false,
-                }
-            }
-            Config::save_provider(&p, true)?;
-            self.config = Config::load()?;
-            Ok(())
-        })();
-        if let Err(e) = result {
-            self.message = Some((format!("{e:#}"), true));
-            cx.notify();
-            return;
+    fn rules_path(&self, scope: Scope) -> PathBuf {
+        match scope {
+            Scope::User => user_file(),
+            Scope::Project => permissions::project_file(&self.cwd),
         }
-        let saved = self.config.providers.get(&p.name).cloned().unwrap_or(p);
-        self.current = saved.name.clone();
-        self.load(Some(saved.name.clone()), window, cx);
-        self.message = Some((
-            format!(
-                "Saved to {}",
-                config::config_dir().join("config.toml").display()
-            ),
-            false,
-        ));
-        cx.emit(SettingsEvent::Use(saved));
-        cx.notify();
     }
 
-    /// Removes the edited provider from the config file and the Keychain.
-    fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(name) = self.editing.clone() else {
-            return;
-        };
-        let result = Config::remove_provider(&name).and_then(|()| Config::load());
-        match result {
-            Ok(c) => {
-                self.config = c;
-                let still_there = self.config.providers.contains_key(&name);
-                self.load(still_there.then_some(name.clone()), window, cx);
-                let what = if still_there {
-                    "reset to its built-in settings"
-                } else {
-                    "removed"
-                };
-                self.message = Some((format!("'{name}' {what}"), false));
-                if name == self.current
-                    && let Some(p) = self.config.providers.get(&self.config.default).cloned()
-                {
-                    // The removed provider was in use: fall back to the default.
-                    let p = if still_there {
-                        self.config.providers[&name].clone()
-                    } else {
-                        p
-                    };
-                    self.current = p.name.clone();
-                    cx.emit(SettingsEvent::Use(p));
-                }
+    /// Reloads the rules after a change and hands them to the session.
+    fn rules_changed(&mut self, result: anyhow::Result<()>, ok: String, cx: &mut Context<Self>) {
+        self.reload();
+        match result.and_then(|()| Permissions::load(&self.cwd)) {
+            Ok(p) => {
+                self.message = Some((ok, false));
+                cx.emit(SettingsEvent::Permissions(p));
             }
             Err(e) => self.message = Some((format!("{e:#}"), true)),
         }
         cx.notify();
     }
 
-    fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn add_rule(&mut self, behavior: Behavior, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.rule_input.read(cx).value().trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let rule = match Rule::parse(&text) {
+            Ok(r) => r,
+            Err(e) => {
+                self.message = Some((format!("{e:#}"), true));
+                cx.notify();
+                return;
+            }
+        };
+        let path = self.rules_path(self.rule_scope);
+        let result = permissions::add_rules(&path, behavior, std::slice::from_ref(&rule));
+        if result.is_ok() {
+            self.rule_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        let ok = format!("Added {rule} to {}", behavior.key());
+        self.rules_changed(result, ok, cx);
+    }
+
+    fn remove_rule(
+        &mut self,
+        scope: Scope,
+        behavior: Behavior,
+        text: String,
+        cx: &mut Context<Self>,
+    ) {
+        let result = permissions::remove_rule(&self.rules_path(scope), behavior, &text);
+        self.rules_changed(result, format!("Removed {text}"), cx);
+    }
+
+    fn toggle_plugin(&mut self, id: String, on: bool, cx: &mut Context<Self>) {
+        self.message = Some(match plugins::set_plugin_enabled(&id, on) {
+            Ok(id) => (
+                format!(
+                    "{} {id}. Changes apply to new sessions.",
+                    if on { "Enabled" } else { "Disabled" }
+                ),
+                false,
+            ),
+            Err(e) => (format!("{e:#}"), true),
+        });
+        self.reload();
+        cx.notify();
+    }
+
+    fn set_memory(&mut self, on: bool, cx: &mut Context<Self>) {
+        match Config::save_memory(on) {
+            Ok(()) => {
+                self.memory_on = on;
+                self.message = Some(("Applies to new sessions.".into(), false));
+                cx.emit(SettingsEvent::Memory(on));
+            }
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+        cx.notify();
+    }
+
+    fn set_appearance(&mut self, look: Appearance, cx: &mut Context<Self>) {
+        match Config::save_appearance(look) {
+            Ok(()) => {
+                self.appearance = look;
+                self.message = None;
+                cx.emit(SettingsEvent::Appearance(look));
+            }
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+        cx.notify();
+    }
+
+    fn render_nav(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .w(px(220.))
+            .w(px(208.))
             .flex_none()
+            .h_full()
+            .p_2()
             .gap_0p5()
-            .children(self.config.providers.values().enumerate().map(|(ix, p)| {
-                let name = p.name.clone();
-                let selected = self.editing.as_deref() == Some(&p.name);
-                let tag = if !self.config.in_file.contains(&p.name) {
-                    "built-in"
-                } else if config::is_preset(&p.name) {
-                    "edited"
-                } else {
-                    "custom"
-                };
-                v_flex()
-                    .id(("provider", ix))
-                    .px_3()
-                    .py_1p5()
-                    .rounded_md()
+            .border_r_1()
+            .border_color(p.border)
+            .children(Section::ALL.into_iter().enumerate().map(|(ix, s)| {
+                let selected = s == self.section;
+                h_flex()
+                    .id(("settings-section", ix))
+                    .w_full()
+                    .h(px(32.))
+                    .px_2()
+                    .gap_2()
+                    .rounded_lg()
                     .cursor_pointer()
-                    .when(selected, |d| d.bg(theme.secondary))
-                    .hover(|d| d.bg(theme.muted))
+                    .text_sm()
+                    .when(selected, |d| d.bg(p.selected))
+                    .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .text_sm()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(p.name.clone()),
-                            )
-                            .when(p.name == self.current, |d| {
-                                d.child(div().text_xs().text_color(theme.success).child("in use"))
-                            }),
+                        s.icon()
+                            .small()
+                            .text_color(if selected { p.text } else { p.muted }),
                     )
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .flex_1()
                             .overflow_hidden()
                             .text_ellipsis()
                             .whitespace_nowrap()
-                            .child(format!("{tag} · {}", p.model)),
+                            .child(s.label()),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.load(Some(name.clone()), window, cx)
-                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| this.show(s, cx)))
             }))
-            .child(
-                div().pt_2().child(
-                    Button::new("new-provider")
-                        .ghost()
-                        .small()
-                        .label("+ New provider")
-                        .on_click(cx.listener(|this, _, window, cx| this.load(None, window, cx))),
-                ),
-            )
     }
 
-    fn render_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let field = |label: &'static str, hint: Option<String>, control: AnyElement| {
+    fn render_permissions(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let modes = card(p).children(MODE_MENU.into_iter().enumerate().map(|(ix, m)| {
+            let (title, text, icon) = mode_info(m);
+            let selected = m == self.mode;
+            row(("mode", ix), ix, p)
+                .cursor_pointer()
+                .hover(|d| d.bg(p.hover))
+                .child(Icon::new(icon).small().text_color(p.muted))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().child(title))
+                        .child(div().text_xs().text_color(p.muted).child(text)),
+                )
+                .when(selected, |r| {
+                    r.child(Icon::new(IconName::Check).small().text_color(p.text))
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.mode = m;
+                    cx.emit(SettingsEvent::SetMode(m));
+                    cx.notify();
+                }))
+        }));
+
+        let scope_button = |id: &'static str, label: &'static str, scope: Scope| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .label(label)
+                .when(self.rule_scope == scope, |b| b.bg(p.selected))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.rule_scope = scope;
+                    cx.notify();
+                }))
+        };
+        let add_button = |behavior: Behavior| {
+            Button::new(("add-rule", behavior as usize))
+                .outline()
+                .small()
+                .label(match behavior {
+                    Behavior::Allow => "Allow",
+                    Behavior::Ask => "Ask",
+                    Behavior::Deny => "Deny",
+                })
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.add_rule(behavior, window, cx)),
+                )
+        };
+        let add = v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(div().text_xs().text_color(p.muted).mr_1().child("Save to"))
+                    .child(scope_button("scope-user", "All projects", Scope::User))
+                    .child(scope_button(
+                        "scope-project",
+                        "This project",
+                        Scope::Project,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.rule_input).small()))
+                    .children(Behavior::ALL.map(add_button)),
+            );
+
+        let lists = [
+            (
+                Scope::User,
+                "All projects",
+                user_file(),
+                &self.data.user_rules,
+            ),
+            (
+                Scope::Project,
+                "This project",
+                permissions::project_file(&self.cwd),
+                &self.data.project_rules,
+            ),
+        ]
+        .into_iter()
+        .map(|(scope, title, path, rules)| {
+            let body: AnyElement =
+                match rules {
+                    Err(e) => error_text(e, p).into_any_element(),
+                    Ok(saved) if Behavior::ALL.iter().all(|b| saved.list(*b).is_empty()) => {
+                        empty("No saved rules.", p).into_any_element()
+                    }
+                    Ok(saved) => card(p)
+                        .children(
+                            Behavior::ALL
+                                .into_iter()
+                                .flat_map(|b| saved.list(b).iter().map(move |text| (b, text)))
+                                .enumerate()
+                                .map(|(ix, (b, text))| {
+                                    let t = text.clone();
+                                    row(SharedString::from(format!("rule-{scope:?}-{ix}")), ix, p)
+                                        .child(behavior_tag(b, p))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_sm()
+                                                .font_family(self.mono.clone())
+                                                .overflow_hidden()
+                                                .text_ellipsis()
+                                                .whitespace_nowrap()
+                                                .child(text.clone()),
+                                        )
+                                        .child(
+                                            Button::new(SharedString::from(format!(
+                                                "remove-rule-{scope:?}-{ix}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(Lucide::Trash)
+                                            .tooltip("Remove")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_rule(scope, b, t.clone(), cx)
+                                            })),
+                                        )
+                                }),
+                        )
+                        .into_any_element(),
+                };
             v_flex()
-                .w_full()
-                .gap_1()
-                .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(label))
-                .child(control)
-                .children(hint.map(|h| div().text_xs().text_color(theme.muted_foreground).child(h)))
-        };
-        let api_button = |id: &'static str, label: &'static str, kind: ApiKind| {
-            let b = Button::new(id).small().label(label);
-            let b = if self.api == kind {
-                b.primary()
-            } else {
-                b.outline()
-            };
-            b.on_click(cx.listener(move |this, _, _, cx| {
-                this.api = kind;
-                cx.notify();
-            }))
-        };
-        let models_hint = match &self.models_state {
-            Models::Idle => None,
-            Models::Loading => Some("Loading models…".to_string()),
-            Models::Loaded(n) => Some(format!(
-                "{n} models available: pick one above or type an id"
-            )),
-            Models::Failed(e) => Some(format!(
-                "Could not list models ({}); type the model id",
-                e.lines()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(160)
-                    .collect::<String>()
-            )),
-        };
-        let loaded = matches!(self.models_state, Models::Loaded(_));
-        let rename_hint = self
-            .editing
-            .as_ref()
-            .map(|n| format!("Saving under a name other than '{n}' adds a new provider."));
-        let url_hint = Some(match self.api {
-            ApiKind::Openai => "Requests go to {base URL}/chat/completions".to_string(),
-            ApiKind::Anthropic => "Requests go to {base URL}/v1/messages".to_string(),
+                .gap_2()
+                .child(subheading(title, Some(path), p))
+                .child(body)
         });
-        let removable = self
-            .editing
-            .as_ref()
-            .is_some_and(|n| self.config.in_file.contains(n));
-        let remove_label = match &self.editing {
-            Some(n) if config::is_preset(n) => "Reset to built-in",
-            _ => "Delete",
-        };
 
         v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap_4()
+            .gap_6()
             .child(
-                div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(match &self.editing {
-                        Some(n) => format!("Provider '{n}'"),
-                        None => "New provider".to_string(),
-                    }),
+                v_flex()
+                    .gap_2()
+                    .child(subheading("Mode", None, p))
+                    .child(modes),
             )
-            .child(field(
-                "Name",
-                rename_hint,
-                Input::new(&self.name).small().into_any_element(),
-            ))
-            .child(field(
-                "API",
-                None,
-                h_flex()
-                    .gap_2()
-                    .child(api_button(
-                        "api-openai",
-                        "OpenAI-compatible",
-                        ApiKind::Openai,
-                    ))
-                    .child(api_button(
-                        "api-anthropic",
-                        "Anthropic-compatible",
-                        ApiKind::Anthropic,
-                    ))
-                    .into_any_element(),
-            ))
-            .child(field(
-                "Base URL",
-                url_hint,
-                Input::new(&self.base_url).small().into_any_element(),
-            ))
-            .child(field(
-                "API key",
-                Some("Stored in the macOS Keychain, never in the config file.".into()),
-                Input::new(&self.key)
-                    .small()
-                    .mask_toggle()
-                    .into_any_element(),
-            ))
-            .child(field(
-                "Key environment variables",
-                Some("Checked before the Keychain.".into()),
-                Input::new(&self.key_env).small().into_any_element(),
-            ))
-            .child(field(
-                "Model",
-                models_hint,
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.model).small()))
-                    .when(loaded, |d| {
-                        d.child(
-                            div().w(px(240.)).child(
-                                Select::new(&self.models)
-                                    .small()
-                                    .placeholder("Pick a model")
-                                    .search_placeholder("Filter models")
-                                    .menu_max_h(px(320.)),
-                            ),
-                        )
-                    })
-                    .child(
-                        Button::new("fetch-models")
-                            .outline()
-                            .small()
-                            .label("Fetch models")
-                            .disabled(matches!(self.models_state, Models::Loading))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.fetch_models(window, cx)),
-                            ),
-                    )
-                    .into_any_element(),
-            ))
-            .children(self.message.as_ref().map(|(m, err)| {
-                div()
-                    .text_sm()
-                    .text_color(if *err { theme.danger } else { theme.success })
-                    .child(m.clone())
-            }))
             .child(
-                h_flex()
+                v_flex()
                     .gap_2()
-                    .child(
-                        Button::new("save-provider")
-                            .primary()
-                            .small()
-                            .label("Save and use")
-                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-                    )
-                    .when(removable, |d| {
-                        d.child(
-                            Button::new("remove-provider")
-                                .ghost()
+                    .child(subheading("Add a rule", None, p))
+                    .child(add)
+                    .child(div().text_xs().text_color(p.faint).child(
+                        "A tool name, optionally with what its call must match: \
+                         bash(npm test:*), edit(src/*), web_fetch(domain:docs.rs), mcp__github__*. \
+                         Deny wins over ask, ask over allow.",
+                    )),
+            )
+            .children(lists)
+            .into_any_element()
+    }
+
+    fn render_mcp(&self, p: &Palette) -> AnyElement {
+        let servers: Vec<(String, ServerConfig, Option<ServerState>)> = match &self.mcp {
+            Some(m) if m.cwd() == self.cwd => m
+                .servers()
+                .into_iter()
+                .map(|(n, c, s)| (n, c, Some(s)))
+                .collect(),
+            _ => {
+                let mut all = self.mcp_config.clone();
+                all.extend(plugins::mcp_servers(&self.cwd));
+                all.into_iter().map(|(n, c)| (n, c, None)).collect()
+            }
+        };
+        let list: AnyElement = if servers.is_empty() {
+            empty(
+                "No MCP servers. Add one to the config file as [mcp_servers.<name>] with a command.",
+                p,
+            )
+            .into_any_element()
+        } else {
+            card(p)
+                .children(
+                    servers
+                        .into_iter()
+                        .enumerate()
+                        .map(|(ix, (name, c, state))| {
+                            let (dot, status) = match &state {
+                                Some(ServerState::Running { tools }) => (
+                                    p.success,
+                                    format!("{tools} tool{}", if *tools == 1 { "" } else { "s" }),
+                                ),
+                                Some(ServerState::Starting) => (p.warning, "starting".into()),
+                                Some(ServerState::Failed(e)) => (p.danger, first_line(e)),
+                                None => (p.faint, "not started".into()),
+                            };
+                            let command = std::iter::once(c.command.as_str())
+                                .chain(c.args.iter().map(String::as_str))
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            row(("mcp", ix), ix, p)
+                                .child(div().size(px(8.)).flex_none().rounded_full().bg(dot))
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(div().text_sm().child(name))
+                                        .child(mono_line(command, p, &self.mono)),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(220.))
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(status),
+                                )
+                        }),
+                )
+                .into_any_element()
+        };
+        v_flex()
+            .gap_2()
+            .child(subheading("Servers", Some(user_file()), p))
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_plugins(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let plugins = &self.data.plugins;
+        let list: AnyElement = if plugins.plugins.is_empty() {
+            empty(
+                "No plugins. Put a plugin folder in ~/.config/agentex/plugins/ or list it in [plugins] dirs.",
+                p,
+            )
+            .into_any_element()
+        } else {
+            card(p)
+                .children(plugins.plugins.iter().enumerate().map(|(ix, plugin)| {
+                    let id = plugin.id.clone();
+                    let on = plugin.enabled;
+                    row(("plugin", ix), ix, p)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(
+                                    h_flex().gap_2().text_sm().child(plugin.name.clone()).child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.faint)
+                                            .child(format!("v{}", plugin.version)),
+                                    ),
+                                )
+                                .children(plugin.description.clone().map(|d| {
+                                    div().text_xs().text_color(p.muted).line_clamp(2).child(d)
+                                }))
+                                .child(mono_line(home_relative(&plugin.root), p, &self.mono)),
+                        )
+                        .child(
+                            Switch::new(("plugin-switch", ix))
+                                .checked(on)
                                 .small()
-                                .label(remove_label)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.remove(window, cx)),
+                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                    this.toggle_plugin(id.clone(), *checked, cx)
+                                })),
+                        )
+                }))
+                .into_any_element()
+        };
+        v_flex()
+            .gap_2()
+            .child(subheading("Installed", Some(user_file()), p))
+            .children(
+                plugins
+                    .warnings
+                    .iter()
+                    .map(|w| error_text(w, p).into_any_element()),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_skills(&self, p: &Palette) -> AnyElement {
+        let skills = &self.data.skills;
+        let list: AnyElement = if skills.skills.is_empty() {
+            empty(
+                "No skills. Add a folder with a SKILL.md to ~/.config/agentex/skills/ or the project's .agents/skills/.",
+                p,
+            )
+            .into_any_element()
+        } else {
+            card(p)
+                .children(skills.skills.iter().enumerate().map(|(ix, skill)| {
+                    let path = skill.path.clone();
+                    row(("skill", ix), ix, p)
+                        .cursor_pointer()
+                        .hover(|d| d.bg(p.hover))
+                        .child(Icon::new(Lucide::Sparkles).small().text_color(p.muted))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_sm().child(skill.name.clone()))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .line_clamp(2)
+                                        .child(skill.description.clone()),
+                                )
+                                .child(mono_line(home_relative(&skill.path), p, &self.mono)),
+                        )
+                        .on_click(move |_, _, cx| cx.open_with_system(&path))
+                }))
+                .into_any_element()
+        };
+        v_flex()
+            .gap_2()
+            .child(subheading("Available", None, p))
+            .children(
+                skills
+                    .warnings
+                    .iter()
+                    .map(|w| error_text(w, p).into_any_element()),
+            )
+            .child(list)
+            .into_any_element()
+    }
+
+    fn render_hooks(&self, p: &Palette) -> AnyElement {
+        let body: AnyElement = match &self.data.hooks {
+            Err(e) => error_text(e, p).into_any_element(),
+            Ok(h) if h.active().is_empty() && h.untrusted().is_empty() => empty(
+                "No hooks. Add them to the config file under [hooks], as in Claude Code.",
+                p,
+            )
+            .into_any_element(),
+            Ok(h) => {
+                let rows = h
+                    .active()
+                    .iter()
+                    .map(|hook| (hook, hook_source(hook), true))
+                    .chain(h.untrusted().iter().map(|hook| (hook, "project", false)));
+                card(p)
+                    .children(rows.enumerate().map(|(ix, (hook, source, trusted))| {
+                        row(("hook", ix), ix, p)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .text_sm()
+                                            .child(hook.event.name())
+                                            .children(
+                                                hook.matcher
+                                                    .as_ref()
+                                                    .filter(|m| !m.is_empty() && *m != "*")
+                                                    .map(|m| {
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(p.muted)
+                                                            .child(m.clone())
+                                                    }),
+                                            ),
+                                    )
+                                    .child(mono_line(hook.command.clone(), p, &self.mono)),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if trusted { p.muted } else { p.warning })
+                                    .child(if trusted {
+                                        source.to_string()
+                                    } else {
+                                        "project · not trusted yet".to_string()
+                                    }),
+                            )
+                    }))
+                    .into_any_element()
+            }
+        };
+        v_flex()
+            .gap_2()
+            .child(subheading("Configured", Some(user_file()), p))
+            .child(body)
+            .child(div().text_xs().text_color(p.faint).child(
+                "Project hooks come from .agentex/config.toml and run once you trust them at the start of a session.",
+            ))
+            .into_any_element()
+    }
+
+    fn render_memory(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let root = memory::project_root(&self.cwd);
+        let on = self.memory_on;
+        let files: AnyElement = if self.data.memory_files.is_empty() {
+            empty("Nothing remembered for this project yet.", p).into_any_element()
+        } else {
+            card(p)
+                .children(self.data.memory_files.iter().enumerate().map(|(ix, name)| {
+                    let path = root.join(name);
+                    row(("memory", ix), ix, p)
+                        .cursor_pointer()
+                        .hover(|d| d.bg(p.hover))
+                        .child(Icon::new(IconName::FileText).small().text_color(p.muted))
+                        .child(div().flex_1().min_w_0().text_sm().child(name.clone()))
+                        .on_click(move |_, _, cx| cx.open_with_system(&path))
+                }))
+                .into_any_element()
+        };
+        let reveal = root.clone();
+        v_flex()
+            .gap_6()
+            .child(
+                card(p).child(
+                    row("memory-switch-row", 0, p)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .child(div().text_sm().child("Use memory"))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.muted)
+                                        .child("Load the memory index into new sessions and let the agent save to it."),
                                 ),
                         )
-                    }),
+                        .child(
+                            Switch::new("memory-switch")
+                                .checked(on)
+                                .small()
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.set_memory(*checked, cx)
+                                })),
+                        ),
+                ),
             )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.muted)
+                                    .child("This project"),
+                            )
+                            .child(
+                                Button::new("memory-reveal")
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::FolderOpen)
+                                    .label("Show folder")
+                                    .on_click(move |_, _, cx| {
+                                        memory::ensure(&reveal);
+                                        cx.reveal_path(&reveal)
+                                    }),
+                            ),
+                    )
+                    .child(mono_line(home_relative(&root), p, &self.mono))
+                    .child(files),
+            )
+            .into_any_element()
+    }
+
+    fn render_appearance(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        card(p)
+            .child(
+                row("appearance-row", 0, p)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .child(div().text_sm().child("Theme"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child("System follows the macOS setting."),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p_0p5()
+                            .gap_0p5()
+                            .rounded_lg()
+                            .bg(p.raised)
+                            .children(Appearance::ALL.into_iter().map(|look| {
+                                let (label, icon) = match look {
+                                    Appearance::System => ("System", Lucide::Monitor),
+                                    Appearance::Light => ("Light", Lucide::Sun),
+                                    Appearance::Dark => ("Dark", Lucide::Moon),
+                                };
+                                let selected = look == self.appearance;
+                                h_flex()
+                                    .id(("appearance", look as usize))
+                                    .h(px(28.))
+                                    .px_3()
+                                    .gap_1p5()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(if selected { p.text } else { p.muted })
+                                    .when(selected, |d| {
+                                        d.bg(p.panel).border_1().border_color(p.border)
+                                    })
+                                    .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+                                    .child(Icon::new(icon).small())
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_appearance(look, cx)
+                                    }))
+                            })),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
-impl Render for SettingsPanel {
+impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        h_flex()
-            .w_full()
-            .items_start()
-            .gap_6()
-            .child(self.render_list(cx))
-            .child(self.render_form(cx))
+        let p = style::palette(cx);
+        self.mono = cx.theme().mono_font_family.clone();
+        let section = self.section;
+        let body = match section {
+            Section::Providers => self.providers.clone().into_any_element(),
+            Section::Permissions => self.render_permissions(&p, cx),
+            Section::Mcp => self.render_mcp(&p),
+            Section::Plugins => self.render_plugins(&p, cx),
+            Section::Skills => self.render_skills(&p),
+            Section::Hooks => self.render_hooks(&p),
+            Section::Memory => self.render_memory(&p, cx),
+            Section::Appearance => self.render_appearance(&p, cx),
+        };
+        h_flex().size_full().child(self.render_nav(&p, cx)).child(
+            div()
+                .id("settings-content")
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .overflow_y_scroll()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(760.))
+                        .mx_auto()
+                        .px_8()
+                        .py_6()
+                        .gap_6()
+                        .child(
+                            v_flex()
+                                .gap_1()
+                                .child(
+                                    h_flex()
+                                        .gap_4()
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_xl()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(section.label()),
+                                        )
+                                        .child(div().flex_1())
+                                        // Beside the title, so it never moves what is below.
+                                        .children(
+                                            self.message
+                                                .as_ref()
+                                                .filter(|_| section != Section::Providers)
+                                                .map(|(m, err)| {
+                                                    div()
+                                                        .min_w_0()
+                                                        .text_sm()
+                                                        .text_color(if *err {
+                                                            p.danger
+                                                        } else {
+                                                            p.success
+                                                        })
+                                                        .overflow_hidden()
+                                                        .text_ellipsis()
+                                                        .whitespace_nowrap()
+                                                        .child(m.clone())
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(p.muted)
+                                        .child(section.description()),
+                                ),
+                        )
+                        .child(body),
+                ),
+        )
     }
+}
+
+/// The user's config file.
+fn user_file() -> PathBuf {
+    config::config_dir().join("config.toml")
+}
+
+/// `~/...` for a path in the home folder.
+fn home_relative(path: &Path) -> String {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match home.and_then(|h| path.strip_prefix(h).ok().map(Path::to_path_buf)) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+fn first_line(text: &str) -> String {
+    text.lines()
+        .next()
+        .unwrap_or("")
+        .chars()
+        .take(160)
+        .collect()
+}
+
+/// Where a hook comes from: a plugin, the project or the user's config.
+fn hook_source(hook: &Hook) -> &'static str {
+    if hook.project {
+        "project"
+    } else if hook.env.iter().any(|(k, _)| k == "CLAUDE_PLUGIN_ROOT") {
+        "plugin"
+    } else {
+        "user"
+    }
+}
+
+/// A bordered list of rows.
+fn card(p: &Palette) -> Div {
+    v_flex()
+        .w_full()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(p.border)
+        .overflow_hidden()
+}
+
+/// Row `ix` of a card; rows after the first have a line above them.
+fn row(id: impl Into<ElementId>, ix: usize, p: &Palette) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .w_full()
+        .min_h(px(44.))
+        .px_3()
+        .py_2()
+        .gap_3()
+        .when(ix > 0, |d| d.border_t_1().border_color(p.border))
+}
+
+/// A list's title, with a button that opens the file it is saved in.
+fn subheading(title: &'static str, file: Option<PathBuf>, p: &Palette) -> impl IntoElement {
+    h_flex()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.muted)
+                .child(title),
+        )
+        .children(file.map(|path| {
+            // The project's file reads best relative to the project.
+            let label = match path.strip_prefix(path.ancestors().nth(2).unwrap_or(Path::new(""))) {
+                Ok(rest) if path.ends_with(".agentex/config.toml") => rest.display().to_string(),
+                _ => home_relative(&path),
+            };
+            Button::new(SharedString::from(format!("open-{title}")))
+                .ghost()
+                .xsmall()
+                .icon(IconName::ExternalLink)
+                .label(label)
+                .tooltip("Open the file")
+                .on_click(move |_, _, cx| {
+                    if !path.exists() {
+                        if let Some(dir) = path.parent() {
+                            let _ = std::fs::create_dir_all(dir);
+                        }
+                        let _ = std::fs::write(&path, "");
+                    }
+                    cx.open_with_system(&path)
+                })
+        }))
+}
+
+fn empty(text: &'static str, p: &Palette) -> impl IntoElement {
+    div()
+        .w_full()
+        .px_3()
+        .py_4()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(p.border)
+        .text_sm()
+        .text_color(p.muted)
+        .child(text)
+}
+
+fn error_text(text: &str, p: &Palette) -> impl IntoElement {
+    div().text_sm().text_color(p.danger).child(text.to_string())
+}
+
+fn mono_line(text: String, p: &Palette, mono: &SharedString) -> impl IntoElement {
+    div()
+        .text_xs()
+        .font_family(mono.clone())
+        .text_color(p.faint)
+        .overflow_hidden()
+        .text_ellipsis()
+        .whitespace_nowrap()
+        .child(text)
+}
+
+fn behavior_tag(b: Behavior, p: &Palette) -> impl IntoElement {
+    let (label, color) = match b {
+        Behavior::Allow => ("allow", p.success),
+        Behavior::Ask => ("ask", p.warning),
+        Behavior::Deny => ("deny", p.danger),
+    };
+    div()
+        .w(px(44.))
+        .flex_none()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(color)
+        .child(label)
 }

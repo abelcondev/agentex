@@ -36,7 +36,11 @@ icon_assets!(
         Keyboard,
         ListTodo,
         Circle,
-        CircleDot
+        CircleDot,
+        Server,
+        Puzzle,
+        Webhook,
+        Monitor
     ]
 );
 

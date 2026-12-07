@@ -47,6 +47,14 @@ pub struct ServerConfig {
     pub env: BTreeMap<String, String>,
 }
 
+/// How a server is doing ([`Mcp::servers`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerState {
+    Starting,
+    Running { tools: usize },
+    Failed(String),
+}
+
 /// A tool offered by a server.
 struct Tool {
     /// The name the model sees: `mcp__<server>__<tool>`.
@@ -129,6 +137,30 @@ impl Mcp {
                 s.as_ref()
                     .err()
                     .map(|e| format!("MCP server '{name}': {e}"))
+            })
+            .collect()
+    }
+
+    /// Every configured server (the plugins' too) and how it is doing, for
+    /// the settings view.
+    pub fn servers(&self) -> Vec<(String, ServerConfig, ServerState)> {
+        let ready = self.ready.get();
+        self.configs
+            .iter()
+            .map(|(name, config)| {
+                let state = match ready {
+                    None => ServerState::Starting,
+                    Some(r) => match r.servers.iter().position(|(n, _)| n == name) {
+                        Some(ix) => match &r.servers[ix].1 {
+                            Ok(_) => ServerState::Running {
+                                tools: r.tools.iter().filter(|t| t.server == ix).count(),
+                            },
+                            Err(e) => ServerState::Failed(e.clone()),
+                        },
+                        None => ServerState::Starting,
+                    },
+                };
+                (name.clone(), config.clone(), state)
             })
             .collect()
     }

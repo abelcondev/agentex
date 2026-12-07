@@ -162,6 +162,12 @@ fn expand(path: &str, config_dir: &Path) -> PathBuf {
     config_dir.join(path)
 }
 
+/// Turns a plugin on or off in the user's config file; returns its id.
+/// Changes apply to new sessions.
+pub fn set_plugin_enabled(key: &str, on: bool) -> Result<String> {
+    set_enabled(&crate::config::config_dir(), key, on)
+}
+
 /// The plugins of the user's config.
 pub fn discover() -> Plugins {
     discover_in(&crate::config::config_dir())

@@ -73,7 +73,8 @@ pub(crate) fn mode_info(mode: Mode) -> (&'static str, &'static str, Lucide) {
 }
 
 /// The order the mode menu lists them in, as ZCode does.
-const MODE_MENU: [Mode; 4] = [Mode::Plan, Mode::Default, Mode::AcceptEdits, Mode::Bypass];
+pub(crate) const MODE_MENU: [Mode; 4] =
+    [Mode::Plan, Mode::Default, Mode::AcceptEdits, Mode::Bypass];
 
 /// The branch checked out in the repository holding `cwd`, or the short
 /// commit when HEAD is detached; `None` outside a repository.
