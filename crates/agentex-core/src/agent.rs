@@ -254,6 +254,10 @@ pub enum AgentEvent {
     /// request's input), sent with each [`AgentEvent::Usage`]; 0 after a
     /// clear or compaction until the next request.
     ContextTokens(u64),
+    /// What the last request's context held, by source; sent with
+    /// [`AgentEvent::ContextTokens`] after each request, and empty after a
+    /// clear or compaction.
+    ContextBreakdown(crate::breakdown::Breakdown),
     Error(String),
     TurnEnded,
 }
@@ -306,6 +310,8 @@ pub struct Agent {
     /// first request and kept, so the conversation's prefix stays cached;
     /// a subagent's comes from its profile.
     session_context: Option<(String, String)>,
+    /// Characters of the skills listing in the session context.
+    context_skills: usize,
     /// A subagent's limit of model requests per run (`maxTurns`), and
     /// whether the last run stopped at it.
     max_turns: Option<usize>,
@@ -386,6 +392,7 @@ impl Agent {
             subagent: None,
             subagent_system: String::new(),
             session_context: None,
+            context_skills: 0,
             max_turns: None,
             hit_max_turns: false,
             skill_filter: None,
@@ -864,8 +871,10 @@ impl Agent {
                         self.state.mark_read(root.join(crate::memory::INDEX));
                     }
                 }
-                let text = crate::prompt::context(&self.cwd, self.memory.as_deref());
+                let (text, skills) =
+                    crate::prompt::context_parts(&self.cwd, self.memory.as_deref());
                 self.session_context = Some((crate::prompt::wrap_context(&text), today));
+                self.context_skills = skills;
             }
         }
     }
@@ -1013,10 +1022,20 @@ impl Agent {
                         return false;
                     }
                 };
+            let breakdown = crate::breakdown::Breakdown::measure(
+                req.system,
+                req.context,
+                self.context_skills,
+                req.tools,
+                req.messages,
+            );
             self.usage.add(out.usage);
             self.context_tokens = out.context_tokens;
             let _ = tx.send(AgentEvent::Usage(self.usage));
             let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
+            if self.subagent.is_none() {
+                let _ = tx.send(AgentEvent::ContextBreakdown(breakdown));
+            }
 
             let calls: Vec<(String, String, Value)> = out
                 .blocks
@@ -2285,6 +2304,7 @@ impl Agent {
                 self.context_tokens = 0;
                 let _ = tx.send(AgentEvent::Usage(self.usage));
                 let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
+                let _ = tx.send(AgentEvent::ContextBreakdown(Default::default()));
                 let _ = tx.send(AgentEvent::Compacted {
                     summarized: c.summarized,
                     kept: self.history.len() - 1,
@@ -3157,6 +3177,7 @@ impl SessionHandle {
                         agent.clear();
                         let _ = ev_tx.send(AgentEvent::Usage(agent.usage));
                         let _ = ev_tx.send(AgentEvent::ContextTokens(agent.context_tokens));
+                        let _ = ev_tx.send(AgentEvent::ContextBreakdown(Default::default()));
                     }
                     Command::Fork(id) => {
                         let _ = ev_tx.send(match agent.fork(id) {

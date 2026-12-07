@@ -42,6 +42,11 @@ pub fn system_prompt() -> &'static str {
 /// start of the first user message and kept for the session, so the
 /// conversation's prefix stays cached.
 pub fn context(cwd: &Path, memory: Option<&Path>) -> String {
+    context_parts(cwd, memory).0
+}
+
+/// [`context`], and how many of its characters are the skills listing.
+pub fn context_parts(cwd: &Path, memory: Option<&Path>) -> (String, usize) {
     let mut s = environment(cwd);
     if let Some(root) = memory {
         s.push_str(&crate::memory::section(root));
@@ -49,11 +54,13 @@ pub fn context(cwd: &Path, memory: Option<&Path>) -> String {
     if let Some(text) = project_instructions(cwd) {
         s.push_str(&text);
     }
+    let mut skills = 0;
     if let Some(list) = crate::skills::listing(&crate::skills::discover(cwd)) {
         s.push_str("\n\n");
         s.push_str(&list);
+        skills = list.len() + 2;
     }
-    s
+    (s, skills)
 }
 
 /// Wraps context sections (each starting with a blank line) for the first

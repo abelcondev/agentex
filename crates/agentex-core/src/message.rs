@@ -74,12 +74,20 @@ pub enum StopReason {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
+    /// Prompt tokens not read from the cache (cache writes included).
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
 }
 
 impl Usage {
+    /// Share of the prompt tokens read from the provider's cache, ZCode's
+    /// "average cache hit rate"; `None` before any request.
+    pub fn cache_hit_rate(&self) -> Option<f64> {
+        let total = self.input_tokens + self.cache_read_tokens;
+        (total > 0).then(|| self.cache_read_tokens as f64 / total as f64)
+    }
+
     pub fn add(&mut self, other: Usage) {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;

@@ -437,7 +437,9 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         AgentEvent::Rewound { report, .. } => format!("rewound:{report}"),
         AgentEvent::Forked { report, .. } => format!("forked:{report}"),
         AgentEvent::Retrying { .. } => "retrying".into(),
-        AgentEvent::Usage(_) | AgentEvent::ContextTokens(_) => return None,
+        AgentEvent::Usage(_) | AgentEvent::ContextTokens(_) | AgentEvent::ContextBreakdown(_) => {
+            return None;
+        }
         AgentEvent::FollowupSent { text, guided, .. } => {
             format!("{}:{text}", if *guided { "guided" } else { "dequeued" })
         }

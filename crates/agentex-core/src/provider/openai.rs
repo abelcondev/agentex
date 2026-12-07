@@ -162,12 +162,18 @@ pub async fn complete(
             bail!("API error: {err}");
         }
         if let Some(u) = ev.get("usage").filter(|u| u.is_object()) {
-            out.usage.input_tokens = u["prompt_tokens"].as_u64().unwrap_or(0);
-            out.context_tokens = out.usage.input_tokens;
-            out.usage.output_tokens = u["completion_tokens"].as_u64().unwrap_or(0);
-            out.usage.cache_read_tokens = u["prompt_tokens_details"]["cached_tokens"]
+            // prompt_tokens counts the cached part too; Usage keeps them
+            // apart, as Anthropic reports them.
+            let prompt = u["prompt_tokens"].as_u64().unwrap_or(0);
+            let cached = u["prompt_tokens_details"]["cached_tokens"]
                 .as_u64()
-                .unwrap_or(0);
+                .or_else(|| u["prompt_cache_hit_tokens"].as_u64())
+                .unwrap_or(0)
+                .min(prompt);
+            out.context_tokens = prompt;
+            out.usage.input_tokens = prompt - cached;
+            out.usage.output_tokens = u["completion_tokens"].as_u64().unwrap_or(0);
+            out.usage.cache_read_tokens = cached;
         }
         let Some(choice) = ev["choices"].get(0) else {
             return Ok(true);
