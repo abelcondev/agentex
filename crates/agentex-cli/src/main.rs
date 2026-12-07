@@ -23,6 +23,7 @@ use agentex_core::{
 };
 use anyhow::{Result, bail};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
+use tokio::sync::mpsc;
 
 const DIM: &str = "\x1b[2m";
 const CYAN: &str = "\x1b[36m";
@@ -44,8 +45,98 @@ fn ansi_color(name: &str) -> &'static str {
     }
 }
 
+/// Stdin, read line by line, and Ctrl+C. Listening for Ctrl+C replaces the
+/// default SIGINT handler for good, so one listener lives as long as the
+/// process and every wait for input also stops on Ctrl+C.
+struct Input {
+    lines: Lines<BufReader<Stdin>>,
+    interrupts: mpsc::UnboundedReceiver<()>,
+    /// The last [`next_line`](Self::next_line) ended on Ctrl+C.
+    interrupted: bool,
+}
+
+/// What [`Input::read`] got.
+enum Read {
+    Line(String),
+    /// End of input (closed or redirected stdin, Ctrl+D).
+    Eof,
+    Interrupt,
+}
+
+impl Input {
+    fn start() -> Self {
+        let (tx, interrupts) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while tokio::signal::ctrl_c().await.is_ok() {
+                if tx.send(()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            lines: BufReader::new(tokio::io::stdin()).lines(),
+            interrupts,
+            interrupted: false,
+        }
+    }
+
+    /// The next line or Ctrl+C; with `lines` false, only Ctrl+C.
+    async fn read(&mut self, lines: bool) -> Result<Read> {
+        tokio::select! {
+            i = self.interrupts.recv() => match i {
+                Some(()) => Ok(Read::Interrupt),
+                // No listener: never interrupted.
+                None => std::future::pending().await,
+            },
+            line = self.lines.next_line(), if lines => Ok(match line? {
+                Some(l) => Read::Line(l),
+                None => Read::Eof,
+            }),
+        }
+    }
+
+    /// The next line; `None` at end of input or on Ctrl+C, which
+    /// [`take_interrupted`](Self::take_interrupted) tells apart.
+    async fn next_line(&mut self) -> Result<Option<String>> {
+        self.interrupted = false;
+        Ok(match self.read(true).await? {
+            Read::Line(l) => Some(l),
+            Read::Eof => None,
+            Read::Interrupt => {
+                self.interrupted = true;
+                println!();
+                None
+            }
+        })
+    }
+
+    fn take_interrupted(&mut self) -> bool {
+        std::mem::take(&mut self.interrupted)
+    }
+
+    /// Forgets Ctrl+C presses nobody was waiting for.
+    fn clear(&mut self) {
+        while self.interrupts.try_recv().is_ok() {}
+        self.interrupted = false;
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() {
+    let result = run().await;
+    let _ = std::io::stdout().flush();
+    // Exit here rather than return: dropping the runtime would wait for the
+    // stdin read still blocked in its thread (after Ctrl+C at the prompt).
+    std::process::exit(match result {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            1
+        }
+    });
+}
+
+async fn run() -> Result<()> {
     let mut provider = None;
     let mut model = None;
     let mut mode = None;
@@ -96,7 +187,7 @@ async fn main() -> Result<()> {
     let config = Config::load()?;
     let cwd = std::env::current_dir()?;
     let cwd = cwd.canonicalize().unwrap_or(cwd);
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin = Input::start();
     let saved = match resume {
         None => None,
         Some(Resume::Id(id)) => Some(Session::load(&id)?),
@@ -153,9 +244,11 @@ async fn main() -> Result<()> {
         let prompt = match one_shot.take() {
             Some(p) => p,
             None => {
+                stdin.clear();
                 print!("\n{CYAN}›{RESET} ");
                 std::io::stdout().flush()?;
                 // A background agent can start a turn while this waits.
+                // Ctrl+C here exits, as it did before any turn.
                 let line = tokio::select! {
                     line = stdin.next_line() => line?,
                     ev = events.recv() => {
@@ -224,7 +317,13 @@ async fn main() -> Result<()> {
                         continue;
                     }
                     Some(l) if l.trim() == "/fork" || l.trim().starts_with("/fork ") => {
-                        fork(l.trim()["/fork".len()..].trim(), &session, &mut events).await;
+                        fork(
+                            l.trim()["/fork".len()..].trim(),
+                            &session,
+                            &mut events,
+                            &mut stdin,
+                        )
+                        .await?;
                         continue;
                     }
                     Some(l) if l.trim() == "/exit" => break,
@@ -445,7 +544,7 @@ async fn rewind(
     args: &str,
     session: &SessionHandle,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
-    stdin: &mut Lines<BufReader<Stdin>>,
+    stdin: &mut Input,
 ) -> Result<()> {
     let (reply, rx) = tokio::sync::oneshot::channel();
     session.send(Command::Checkpoints(reply));
@@ -527,7 +626,16 @@ async fn rewind(
         id: target.id,
         scope,
     });
-    while let Some(ev) = events.recv().await {
+    loop {
+        let ev = tokio::select! {
+            ev = events.recv() => ev,
+            r = stdin.read(false) => {
+                r?;
+                println!("{DIM}[stopped waiting]{RESET}");
+                break;
+            }
+        };
+        let Some(ev) = ev else { break };
         match ev {
             AgentEvent::Rewound { report, prompt, .. } => {
                 println!("{DIM}{report}{RESET}");
@@ -555,19 +663,29 @@ async fn fork(
     args: &str,
     session: &SessionHandle,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
-) {
+    stdin: &mut Input,
+) -> Result<()> {
     let id = match args {
         "" | "latest" => None,
         a => match a.parse::<u32>() {
             Ok(id) => Some(id),
             Err(_) => {
                 println!("{RED}usage: /fork [ID|latest] (IDs as /rewind lists them){RESET}");
-                return;
+                return Ok(());
             }
         },
     };
     session.send(Command::Fork(id));
-    while let Some(ev) = events.recv().await {
+    loop {
+        let ev = tokio::select! {
+            ev = events.recv() => ev,
+            r = stdin.read(false) => {
+                r?;
+                println!("{DIM}[stopped waiting]{RESET}");
+                break;
+            }
+        };
+        let Some(ev) = ev else { break };
         match ev {
             AgentEvent::Forked { report, prompt, .. } => {
                 println!("{DIM}{report}{RESET}");
@@ -583,6 +701,7 @@ async fn fork(
             _ => {}
         }
     }
+    Ok(())
 }
 
 enum Resume {
@@ -593,10 +712,7 @@ enum Resume {
 
 /// Lists this folder's sessions and reads a choice. `None` if there are none
 /// or the user picks nothing.
-async fn pick_session(
-    cwd: &std::path::Path,
-    stdin: &mut Lines<BufReader<Stdin>>,
-) -> Result<Option<String>> {
+async fn pick_session(cwd: &std::path::Path, stdin: &mut Input) -> Result<Option<String>> {
     pick_from(cwd, session::list(Some(cwd)), stdin).await
 }
 
@@ -605,7 +721,7 @@ async fn pick_session(
 async fn pick_from(
     cwd: &std::path::Path,
     sessions: Vec<session::SessionMeta>,
-    stdin: &mut Lines<BufReader<Stdin>>,
+    stdin: &mut Input,
 ) -> Result<Option<String>> {
     if sessions.is_empty() {
         println!("no saved sessions for {}", cwd.display());
@@ -627,7 +743,10 @@ async fn pick_from(
     }
     print!("resume which? [1] ");
     std::io::stdout().flush()?;
-    let answer = stdin.next_line().await?.unwrap_or_default();
+    // Ctrl+C or end of input picks nothing.
+    let Some(answer) = stdin.next_line().await? else {
+        return Ok(None);
+    };
     let answer = answer.trim();
     let n: usize = if answer.is_empty() {
         1
@@ -675,7 +794,7 @@ fn print_recap(s: &Session) {
 async fn run_turn(
     session: &SessionHandle,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
-    stdin: &mut Lines<BufReader<Stdin>>,
+    stdin: &mut Input,
     followup: Option<(Followup, &std::path::Path)>,
 ) -> Result<()> {
     show_events(None, session, events, stdin, followup).await
@@ -688,11 +807,16 @@ async fn show_events(
     mut first: Option<AgentEvent>,
     session: &SessionHandle,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
-    stdin: &mut Lines<BufReader<Stdin>>,
+    stdin: &mut Input,
     followup: Option<(Followup, &std::path::Path)>,
 ) -> Result<()> {
     let mut reading = followup.is_some();
-    let mut running = true;
+    // An event that arrived while idle and is not a turn (a background
+    // agent asking for a permission): answer it and go back to the prompt.
+    let once = first
+        .as_ref()
+        .is_some_and(|e| !matches!(e, AgentEvent::TurnStarted));
+    let mut running = !once;
     // Follow-ups typed here and not sent or dropped yet.
     let mut waiting: HashSet<u64> = HashSet::new();
     let mut thinking = false;
@@ -711,15 +835,14 @@ async fn show_events(
             Some(ev)
         } else {
             tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                session.cancel();
-                println!("\n{RED}[cancelled]{RESET}");
-                continue;
-            }
-            line = stdin.next_line(), if reading => {
-                match line? {
-                    None => reading = false,
-                    Some(line) => {
+            r = stdin.read(reading) => {
+                match r? {
+                    Read::Interrupt => {
+                        session.cancel();
+                        println!("\n{RED}[cancelled]{RESET}");
+                    }
+                    Read::Eof => reading = false,
+                    Read::Line(line) => {
                         if let Some((mode, cwd)) = followup
                             && let Some(id) = send_followup(session, line.trim(), mode, cwd)
                         {
@@ -852,17 +975,26 @@ async fn show_events(
                 std::io::stdout().flush()?;
                 // End of input (closed or redirected stdin, Ctrl+D) means
                 // nobody can answer: deny. Only an empty line allows.
-                let Some(answer) = stdin.next_line().await? else {
-                    println!("{RED}denied (no input){RESET}");
-                    let _ = reply.send(Decision::Deny);
-                    continue;
-                };
-                let _ = reply.send(match answer.trim() {
-                    "y" | "yes" | "" => Decision::Allow,
-                    "a" | "always" if allow_always => Decision::AllowAlways,
-                    "p" | "project" if !project_rules.is_empty() => Decision::AllowProject,
-                    _ => Decision::Deny,
-                });
+                // Ctrl+C denies and stops the turn.
+                match stdin.next_line().await? {
+                    None => {
+                        let why = if interrupt(stdin, session, running) {
+                            "cancelled"
+                        } else {
+                            "no input"
+                        };
+                        println!("{RED}denied ({why}){RESET}");
+                        let _ = reply.send(Decision::Deny);
+                    }
+                    Some(answer) => {
+                        let _ = reply.send(match answer.trim() {
+                            "y" | "yes" | "" => Decision::Allow,
+                            "a" | "always" if allow_always => Decision::AllowAlways,
+                            "p" | "project" if !project_rules.is_empty() => Decision::AllowProject,
+                            _ => Decision::Deny,
+                        });
+                    }
+                }
             }
             AgentEvent::Question {
                 questions, reply, ..
@@ -886,7 +1018,9 @@ async fn show_events(
                     std::io::stdout().flush()?;
                     // End of input: nobody can answer the rest.
                     let Some(line) = stdin.next_line().await? else {
-                        println!("{RED}no answer (no input){RESET}");
+                        if !interrupt(stdin, session, running) {
+                            println!("{RED}no answer (no input){RESET}");
+                        }
                         break;
                     };
                     answers.push(agentex_core::ask::parse_typed(q, &line));
@@ -904,6 +1038,7 @@ async fn show_events(
                 std::io::stdout().flush()?;
                 // End of input: nobody can approve, so it stays a plan.
                 let answer = stdin.next_line().await?.unwrap_or_else(|| "n".into());
+                interrupt(stdin, session, running);
                 let _ = reply.send(match answer.trim() {
                     // Like a permission prompt, an empty line says yes.
                     "y" | "yes" | "" => PlanReply::Approve,
@@ -921,6 +1056,7 @@ async fn show_events(
                 std::io::stdout().flush()?;
                 // No input, or anything but yes: leave them off.
                 let answer = stdin.next_line().await?.unwrap_or_default();
+                interrupt(stdin, session, running);
                 let _ = reply.send(matches!(answer.trim(), "y" | "yes"));
             }
             AgentEvent::Notice(n) => println!("\n{DIM}[{n}]{RESET}"),
@@ -982,7 +1118,22 @@ async fn show_events(
             }
         }
         std::io::stdout().flush()?;
+        if once && !running {
+            return Ok(());
+        }
     }
+}
+
+/// Whether the last line read ended on Ctrl+C; then the turn, if one is
+/// `running`, is cancelled (an idle prompt from a background agent only gets
+/// its "no").
+fn interrupt(stdin: &mut Input, session: &SessionHandle, running: bool) -> bool {
+    let hit = stdin.take_interrupted();
+    if hit && running {
+        session.cancel();
+        println!("{RED}[cancelled]{RESET}");
+    }
+    hit
 }
 
 /// Sends a line typed during a turn; its id, or `None` when nothing was
