@@ -453,13 +453,28 @@ impl AgentexApp {
             Some(e) => format!("{} {}", self.provider.model, capitalize(e)),
             None => self.provider.model.clone(),
         };
-        let providers: Vec<(String, String)> = self
-            .config
-            .providers
-            .values()
-            .map(|p| (p.name.clone(), p.model.clone()))
-            .collect();
-        let current_provider = self.provider.name.clone();
+        // (group, provider, model, what to switch to, current)
+        let mut providers: Vec<(&'static str, String, String, String, bool)> = Vec::new();
+        for p in self.config.providers.values() {
+            if p.is_subscription() {
+                for m in p.offered_models() {
+                    let current = p.name == self.provider.name && m == self.provider.model;
+                    let target = format!("{}/{m}", p.name);
+                    providers.push(("Subscriptions", p.name.clone(), m, target, current));
+                }
+            } else {
+                let current = p.name == self.provider.name;
+                providers.push((
+                    "API keys",
+                    p.name.clone(),
+                    p.model.clone(),
+                    p.name.clone(),
+                    current,
+                ));
+            }
+        }
+        // API keys first, as Settings lists them.
+        providers.sort_by_key(|e| e.0 != "API keys");
         let efforts = self.provider.efforts();
         let current_effort = self.provider.effort.clone();
         let model_menu = Button::new("model")
@@ -476,12 +491,20 @@ impl AgentexApp {
                         .check_side(Side::Right)
                         .min_w(px(280.))
                         .max_h(px(480.))
-                        .scrollable(true)
-                        .label("Models");
-                    for (name, model) in &providers {
+                        .scrollable(true);
+                    let mut group = "";
+                    for (g, name, model, target, current) in &providers {
+                        if *g != group {
+                            if !group.is_empty() {
+                                menu = menu.separator();
+                            }
+                            group = g;
+                            menu = menu.label(*g);
+                        }
                         let this = this.clone();
                         let (name, model) = (name.clone(), model.clone());
-                        let target = name.clone();
+                        let target = target.clone();
+                        let current = *current;
                         menu = menu.item(
                             PopupMenuItem::element(move |_, _| {
                                 h_flex()
@@ -490,7 +513,7 @@ impl AgentexApp {
                                     .child(div().text_sm().child(model.clone()))
                                     .child(div().text_xs().text_color(faint).child(name.clone()))
                             })
-                            .checked(target == current_provider)
+                            .checked(current)
                             .on_click(move |_, _, cx| {
                                 let _ = this.update(cx, |this, cx| this.switch_model(&target, cx));
                             }),

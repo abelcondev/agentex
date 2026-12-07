@@ -509,8 +509,10 @@ fn model_list(config: &Config, current: &ProviderConfig) -> String {
         "Current model: {}/{}.",
         current.name, current.model
     )];
-    lines.push("Available models:".into());
-    for p in config.providers.values() {
+    let (subscriptions, apis): (Vec<_>, Vec<_>) =
+        config.providers.values().partition(|p| p.is_subscription());
+    lines.push("API keys:".into());
+    for p in apis {
         let mark = if p.name == current.name { "*" } else { "-" };
         let note = if p.has_key_source() {
             ""
@@ -521,6 +523,19 @@ fn model_list(config: &Config, current: &ProviderConfig) -> String {
             "{mark} {}/{} ({}){note}",
             p.name, p.model, p.base_url
         ));
+    }
+    if !subscriptions.is_empty() {
+        lines.push("Subscriptions (sign in with the engine's own CLI):".into());
+        for p in subscriptions {
+            for m in p.offered_models() {
+                let mark = if p.name == current.name && m == current.model {
+                    "*"
+                } else {
+                    "-"
+                };
+                lines.push(format!("{mark} {}/{m}", p.name));
+            }
+        }
     }
     lines.push(
         "Use /model <provider> or /model <provider/model> to switch; a bare model id keeps the provider."
@@ -722,5 +737,24 @@ mod tests {
         assert!(r.text.contains("* openrouter/x/y"));
         assert!(r.text.contains("- deepseek/deepseek-chat"));
         assert!(r.text.contains("no API key"));
+    }
+
+    #[test]
+    fn model_list_puts_subscriptions_apart() {
+        let mut c = config();
+        c.providers.insert(
+            "claude-code".into(),
+            ProviderConfig::new("claude-code", ApiKind::ClaudeCode, "claude", "default"),
+        );
+        let current = ProviderConfig {
+            model: "opus".into(),
+            ..c.providers["claude-code"].clone()
+        };
+        let text = model(&c, &current, "list").text;
+        let subs = text.find("Subscriptions").unwrap();
+        assert!(text.find("- deepseek/deepseek-chat").unwrap() < subs);
+        assert!(text[subs..].contains("* claude-code/opus"), "{text}");
+        assert!(text[subs..].contains("- claude-code/haiku"));
+        assert!(!text[subs..].contains("no API key"));
     }
 }

@@ -36,7 +36,118 @@ pub const MODELS: [&str; 4] = ["default", "opus", "sonnet", "haiku"];
 /// How long a cancelled turn may take to stop before the process is killed.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
 
+const SIGN_IN_HINT: &str =
+    "Sign in to Claude Code in Settings › Providers, or run `claude auth login`.";
+
 const INSTALL_HINT: &str = "Install Claude Code (https://claude.com/product/claude-code) and sign in with `claude auth login`.";
+
+/// The executable a provider's `base_url` names: `claude` when empty.
+pub fn program(base_url: &str) -> &str {
+    match base_url.trim() {
+        "" => "claude",
+        p => p,
+    }
+}
+
+/// Whether Claude Code is installed and signed in, for Settings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    /// `claude --version`; `None` when it could not be run.
+    pub version: Option<String>,
+    pub logged_in: bool,
+    /// The account's email, as `claude auth status` shows it.
+    pub account: Option<String>,
+    /// The subscription, like `max` or `team`.
+    pub plan: Option<String>,
+    /// When the login expires (ISO 8601).
+    pub expires: Option<String>,
+    /// Why the status is unknown.
+    pub error: Option<String>,
+}
+
+impl Status {
+    /// One line for the user.
+    pub fn summary(&self) -> String {
+        let Some(version) = &self.version else {
+            return format!(
+                "Claude Code not found{}. {INSTALL_HINT}",
+                self.error
+                    .as_deref()
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default()
+            );
+        };
+        if !self.logged_in {
+            return format!(
+                "Claude Code {version}: not signed in. Sign in to use your subscription."
+            );
+        }
+        let mut s = format!("Claude Code {version}: signed in");
+        if let Some(a) = &self.account {
+            s.push_str(&format!(" as {a}"));
+        }
+        if let Some(p) = &self.plan {
+            s.push_str(&format!(" ({p} plan)"));
+        }
+        if let Some(e) = self.expires.as_deref().and_then(|e| e.get(..10)) {
+            s.push_str(&format!(", login valid until {e}"));
+        }
+        s.push('.');
+        s
+    }
+
+    /// Reads `claude auth status --json`.
+    fn parse_auth(&mut self, json: &Value) {
+        let text = |k: &str| json[k].as_str().filter(|s| !s.is_empty()).map(String::from);
+        self.logged_in = json["loggedIn"].as_bool().unwrap_or(false);
+        self.account = text("email");
+        self.plan = text("subscriptionType");
+        self.expires = text("loginExpiresAt");
+    }
+}
+
+/// Runs `program args` with a timeout; its stdout.
+async fn run_cli(program: &str, args: &[&str]) -> Result<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::process::Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("timed out")??;
+    if !out.status.success() && out.stdout.is_empty() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(anyhow!("{} {}", out.status, err));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Asks the `claude` at `base_url` whether it is installed and signed in.
+/// Only the CLI's own status report is read; no credentials.
+pub async fn status(base_url: &str) -> Status {
+    let program = program(base_url);
+    let mut status = Status::default();
+    match run_cli(program, &["--version"]).await {
+        Ok(v) => {
+            status.version = Some(v.split_whitespace().next().unwrap_or(&v).to_string());
+        }
+        Err(e) => {
+            status.error = Some(format!("{e:#}"));
+            return status;
+        }
+    }
+    match run_cli(program, &["auth", "status", "--json"]).await {
+        Ok(out) => match serde_json::from_str::<Value>(&out) {
+            Ok(json) => status.parse_auth(&json),
+            Err(_) => status.error = Some("unreadable `claude auth status`".into()),
+        },
+        Err(e) => status.error = Some(format!("{e:#}")),
+    }
+    status
+}
 
 /// A running `claude` process.
 pub struct Engine {
@@ -117,11 +228,7 @@ impl Engine {
         mode: Mode,
         resume: Option<&str>,
     ) -> Result<Self> {
-        let program = if program.trim().is_empty() {
-            "claude"
-        } else {
-            program.trim()
-        };
+        let program = self::program(program);
         let mut child = tokio::process::Command::new(program)
             .args(args(model, effort, mode, resume))
             .current_dir(cwd)
@@ -826,6 +933,11 @@ impl Agent {
                                 msg["subtype"].as_str().unwrap_or("error")
                             )
                         });
+                    let text = if text.to_lowercase().contains("log") {
+                        format!("{text}\n{SIGN_IN_HINT}")
+                    } else {
+                        text
+                    };
                     let _ = tx.send(AgentEvent::Error(text));
                 }
                 return Ok(Some(!failed));
@@ -1038,6 +1150,35 @@ mod tests {
         assert_eq!(u["answers"], json!({ "B?": "Yes" }));
         assert_eq!(u["questions"], input["questions"]);
         assert!(answered_input(&input, &vec![None, Some("  ".into())]).is_none());
+    }
+
+    #[test]
+    fn status_reads_auth_and_summarizes() {
+        let mut s = Status {
+            version: Some("2.1.337".into()),
+            ..Status::default()
+        };
+        s.parse_auth(&json!({ "loggedIn": true, "email": "a@b.c",
+            "subscriptionType": "max", "loginExpiresAt": "2027-01-06T06:12:43.199Z" }));
+        assert_eq!(
+            s.summary(),
+            "Claude Code 2.1.337: signed in as a@b.c (max plan), login valid until 2027-01-06."
+        );
+        s.parse_auth(&json!({ "loggedIn": false }));
+        assert!(s.summary().contains("not signed in"));
+        assert!(
+            Status::default()
+                .summary()
+                .starts_with("Claude Code not found.")
+        );
+    }
+
+    #[tokio::test]
+    async fn status_of_a_missing_cli() {
+        let s = status("/nonexistent/claude").await;
+        assert_eq!(s.version, None);
+        assert!(s.error.is_some());
+        assert!(!s.logged_in);
     }
 
     #[test]
