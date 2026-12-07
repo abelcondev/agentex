@@ -186,7 +186,7 @@ fn base_specs() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "edit".into(),
-            description: "Replace an exact string in a file. old_string must match exactly (including whitespace) and be unique unless replace_all is true. The file must have been read first.".into(),
+            description: "Replace an exact string in a file. old_string must match exactly (including whitespace) and be unique unless replace_all is true. The file must have been read first. An empty old_string creates a new (or empty) file with new_string as its content.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -526,27 +526,74 @@ fn edit(input: &Value, cwd: &Path, state: &mut ToolState) -> Result<String> {
     let old = str_arg(input, "old_string")?;
     let new = str_arg(input, "new_string")?;
     let all = input["replace_all"].as_bool().unwrap_or(false);
-    if !state.read_files.contains(&path) {
-        bail!("read {} before editing it", path.display());
-    }
     if old == new {
         bail!("old_string and new_string are identical");
     }
-    let text = std::fs::read_to_string(&path)?;
-    let count = text.matches(old).count();
-    let updated = match (count, all) {
-        (0, _) => bail!("old_string not found in {}", path.display()),
-        (1, _) | (_, true) => text.replace(old, new),
-        (n, false) => bail!(
-            "old_string appears {n} times; add surrounding context to make it unique or set replace_all"
-        ),
+    // An empty old_string creates the file, like ZCode: no read is needed when
+    // there is nothing there yet.
+    let creating = old.is_empty() && !path.exists();
+    if !creating && !state.read_files.contains(&path) {
+        bail!("read {} before editing it", path.display());
+    }
+    let text = if creating {
+        String::new()
+    } else {
+        std::fs::read_to_string(&path)?
     };
+    let (updated, count) =
+        apply_edit(&text, old, new, all).map_err(|e| anyhow!("{e} in {}", path.display()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     std::fs::write(&path, updated)?;
+    state.read_files.insert(path.clone());
+    if old.is_empty() {
+        return Ok(format!("Wrote {}", path.display()));
+    }
     Ok(format!(
         "Edited {} ({count} replacement{})",
         path.display(),
         if count == 1 { "" } else { "s" }
     ))
+}
+
+/// Applies an `edit` call to a file's text and returns the new text with the
+/// number of replacements. Mirrors ZCode: line endings are compared as `\n`
+/// (`read` shows CRLF lines without the `\r`, so the model sends `\n`) and the
+/// result keeps the file's dominant line ending; an empty `old_string` only
+/// fills an empty file.
+pub(crate) fn apply_edit(text: &str, old: &str, new: &str, all: bool) -> Result<(String, usize)> {
+    let crlf = uses_crlf(text);
+    let lf = |s: &str| s.replace("\r\n", "\n");
+    let (text, old, new) = (lf(text), lf(old), lf(new));
+    let (updated, count) = if old.is_empty() {
+        if !text.trim().is_empty() {
+            bail!(
+                "old_string is empty but the file is not: cannot create a file that already has content"
+            );
+        }
+        (new, 1)
+    } else {
+        match (text.matches(old.as_str()).count(), all) {
+            (0, _) => bail!("old_string not found"),
+            (n @ 1, _) | (n, true) => (text.replace(old.as_str(), &new), n),
+            (n, false) => bail!(
+                "old_string appears {n} times; add surrounding context to make it unique or set replace_all"
+            ),
+        }
+    };
+    let updated = if crlf {
+        updated.replace('\n', "\r\n")
+    } else {
+        updated
+    };
+    Ok((updated, count))
+}
+
+/// Whether most of the text's line breaks are `\r\n`.
+fn uses_crlf(text: &str) -> bool {
+    let crlf = text.matches("\r\n").count();
+    crlf > text.matches('\n').count() - crlf
 }
 
 fn walker(root: &Path) -> ignore::Walk {
@@ -688,6 +735,59 @@ mod tests {
             &mut |_| {},
         )
         .await
+    }
+
+    #[test]
+    fn empty_old_string_only_fills_an_empty_file() {
+        let e = apply_edit("ab", "", "X", true).unwrap_err();
+        assert!(e.to_string().contains("not"), "{e}");
+        assert_eq!(apply_edit("", "", "new\n", false).unwrap().0, "new\n");
+        assert_eq!(apply_edit(" \n", "", "new", false).unwrap().0, "new");
+    }
+
+    #[test]
+    fn multi_line_edits_match_crlf_files_and_keep_crlf() {
+        let (out, n) = apply_edit("a\r\nb\r\nc\r\n", "a\nb", "x\ny", false).unwrap();
+        assert_eq!((out.as_str(), n), ("x\r\ny\r\nc\r\n", 1));
+        // LF files stay LF.
+        assert_eq!(
+            apply_edit("a\nb\n", "a\nb", "x\ny", false).unwrap().0,
+            "x\ny\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_with_empty_old_string_creates_a_new_file() {
+        let dir = std::env::temp_dir().join(format!("agentex-create-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join("n/new.txt"));
+        let mut st = ToolState::default();
+        let o = run(
+            "edit",
+            json!({"path":"n/new.txt","old_string":"","new_string":"hi\n"}),
+            &dir,
+            &mut st,
+        )
+        .await;
+        assert!(!o.is_error, "{}", o.content);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("n/new.txt")).unwrap(),
+            "hi\n"
+        );
+        // Now it has content: an empty old_string is refused and the file kept.
+        let o = run(
+            "edit",
+            json!({"path":"n/new.txt","old_string":"","new_string":"X","replace_all":true}),
+            &dir,
+            &mut st,
+        )
+        .await;
+        assert!(o.is_error);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("n/new.txt")).unwrap(),
+            "hi\n"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[tokio::test]

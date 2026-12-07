@@ -63,11 +63,10 @@ pub fn for_call(name: &str, input: &Value, cwd: &Path) -> Option<String> {
             let old = input["old_string"].as_str()?;
             let new = input["new_string"].as_str()?;
             let all = input["replace_all"].as_bool().unwrap_or(false);
-            match current {
-                Some(text) if !old.is_empty() && (all || text.matches(old).count() == 1) => {
-                    Some(unified(&shown, &text, &text.replace(old, new)))
-                }
-                _ => from_input(name, input),
+            let text = current.unwrap_or_default();
+            match crate::tools::apply_edit(&text, old, new, all) {
+                Ok((updated, _)) => Some(unified(&shown, &text, &updated)),
+                Err(_) => from_input(name, input),
             }
         }
         _ => None,
