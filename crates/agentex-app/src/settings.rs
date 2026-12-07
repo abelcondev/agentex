@@ -225,6 +225,13 @@ impl SettingsPanel {
             if let Some(key) = p.api_key.take() {
                 keychain::set(&p.name, &key)?;
                 p.keychain = true;
+            } else if p.keychain && p.name != self.base.name {
+                // Saved under a new name: the Keychain has the key under the
+                // old one only, so copy it.
+                match keychain::get(&self.base.name)? {
+                    Some(key) => keychain::set(&p.name, &key)?,
+                    None => p.keychain = false,
+                }
             }
             Config::save_provider(&p, true)?;
             self.config = Config::load()?;

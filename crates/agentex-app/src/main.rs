@@ -479,6 +479,8 @@ impl AgentexApp {
         self.queued.clear();
         self.pending.clear();
         self.questions = None;
+        // Its buttons would answer the old session.
+        self.plan = None;
         self.past = None;
         self.settings = None;
         self.scroll.scroll_to_bottom();
