@@ -270,7 +270,9 @@ fn parse(text: &str, project: bool) -> Result<Vec<Hook>> {
                 }
                 let timeout = match (c.timeout_ms, c.timeout) {
                     (Some(ms), _) => Duration::from_millis(ms.max(1)),
-                    (None, Some(s)) if s > 0.0 => Duration::from_secs_f64(s),
+                    (None, Some(s)) if s > 0.0 => {
+                        Duration::try_from_secs_f64(s).unwrap_or(default_timeout)
+                    }
                     _ => default_timeout,
                 };
                 hooks.push(Hook {
@@ -332,7 +334,9 @@ pub(crate) fn from_plugin(
                 }
                 let timeout = match (h["timeoutMs"].as_u64(), h["timeout"].as_f64()) {
                     (Some(ms), _) => Duration::from_millis(ms.max(1)),
-                    (None, Some(s)) if s > 0.0 => Duration::from_secs_f64(s),
+                    (None, Some(s)) if s > 0.0 => {
+                        Duration::try_from_secs_f64(s).unwrap_or(DEFAULT_TIMEOUT)
+                    }
                     _ => DEFAULT_TIMEOUT,
                 };
                 hooks.push(Hook {
@@ -1003,6 +1007,19 @@ hooks = [{ command = "c", enabled = false }, { command = "d", timeout_ms = 300 }
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn huge_or_infinite_timeouts_fall_back_instead_of_panicking() {
+        let hooks = parse(
+            "[[hooks.Stop]]\nhooks = [{ command = \"a\", timeout = inf }, { command = \"b\", timeout = 1e20 }]",
+            false,
+        )
+        .unwrap();
+        assert!(hooks.iter().all(|h| h.timeout == DEFAULT_TIMEOUT));
+        let events = json!({ "Stop": [{ "hooks": [{ "type": "command", "command": "c", "timeout": 1e20 }] }] });
+        let hooks = from_plugin(&events, "kit@inline", Vec::new(), &mut Vec::new());
+        assert_eq!(hooks[0].timeout, DEFAULT_TIMEOUT);
     }
 
     #[tokio::test]
