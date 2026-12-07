@@ -223,7 +223,7 @@ impl AgentexApp {
                         .w_full()
                         .max_w(px(720.))
                         .gap_2()
-                        .children(self.render_permission(cx))
+                        .children(self.render_card(cx))
                         .child(self.render_composer(true, cx)),
                 )
                 .into_any_element();
@@ -294,9 +294,7 @@ impl AgentexApp {
                     .pb_4()
                     .gap_2()
                     .children(self.render_todos(cx))
-                    .children(self.render_permission(cx))
-                    .children(self.render_questions(cx))
-                    .children(self.render_plan(cx))
+                    .children(self.render_card(cx))
                     .children(self.render_queued(cx))
                     .child(self.render_composer(false, cx)),
             )
