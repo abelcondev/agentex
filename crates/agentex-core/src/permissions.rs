@@ -409,8 +409,79 @@ fn bash_matches(behavior: Behavior, contents: &[&str], cmd: &str) -> bool {
         (_, parts) => parts
             .unwrap_or_else(|| loose_parts(cmd))
             .iter()
-            .any(|p| contents.iter().any(|c| matches_content(p, c))),
+            .flat_map(|p| unwrapped(p))
+            .any(|p| contents.iter().any(|c| matches_content(&p, c))),
     }
+}
+
+/// Programs that run the command after them, with their options that take
+/// a value (`sudo -u root rm`).
+const WRAPPERS: [(&str, &[&str]); 11] = [
+    (
+        "sudo",
+        &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"],
+    ),
+    ("doas", &["-u", "-C"]),
+    ("env", &["-u", "-C", "-S", "--unset", "--chdir"]),
+    ("command", &[]),
+    ("builtin", &[]),
+    ("exec", &["-a"]),
+    ("nice", &["-n"]),
+    ("nohup", &[]),
+    ("time", &["-f", "-o"]),
+    ("timeout", &["-s", "-k", "--signal", "--kill-after"]),
+    ("xargs", &["-I", "-n", "-P", "-L", "-s", "-d", "-E", "-a"]),
+];
+
+/// `part` and the forms a deny or ask rule should also see: without a
+/// leading `\`, `VAR=value` assignments and wrappers, and with the
+/// program's basename (`/bin/rm -rf x` is also `rm -rf x`).
+fn unwrapped(part: &str) -> Vec<String> {
+    let mut out = vec![part.to_string()];
+    let mut words: Vec<&str> = part.split_whitespace().collect();
+    while let Some(&first) = words.first() {
+        let program = first.strip_prefix('\\').unwrap_or(first);
+        let assignment = program.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty()
+                && !name.starts_with(|c: char| c.is_ascii_digit())
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        });
+        if assignment {
+            words.remove(0);
+        } else {
+            let base = program.rsplit('/').next().unwrap_or(program);
+            if base.is_empty() {
+                break;
+            }
+            words[0] = base;
+            if let Some((name, valued)) = WRAPPERS.iter().find(|(w, _)| *w == base) {
+                words.remove(0);
+                while let Some(&opt) = words.first().filter(|w| w.starts_with('-')) {
+                    words.remove(0);
+                    if opt == "--" {
+                        break;
+                    }
+                    if valued.contains(&opt) && !words.is_empty() {
+                        words.remove(0);
+                    }
+                }
+                // `timeout 10 rm x`: the duration comes first.
+                if *name == "timeout" && !words.is_empty() {
+                    words.remove(0);
+                }
+            } else if base == program && program == first {
+                break;
+            }
+        }
+        let form = words.join(" ");
+        if form.is_empty() {
+            break;
+        }
+        if !out.contains(&form) {
+            out.push(form);
+        }
+    }
+    out
 }
 
 /// Splits a shell command into its simple commands, each normalized to its
@@ -682,6 +753,25 @@ mod tests {
         assert!(deny("echo $(rm -rf x)"));
         assert!(deny("ls > y && rm x"));
         assert!(!deny("ls -la"));
+        // Paths, a leading backslash, assignments and wrappers don't hide
+        // the program.
+        for c in [
+            "/bin/rm -rf x",
+            "\\rm x",
+            "FOO=1 rm x",
+            "command rm x",
+            "sudo rm x",
+            "sudo -u root /usr/bin/rm x",
+            "env -i A=b nice -n 5 rm x",
+            "timeout 10 rm x",
+            "find . | xargs -I {} rm {}",
+            "ls && FOO=1 \\rm x",
+        ] {
+            assert!(deny(c), "{c}");
+        }
+        assert!(!deny("echo rm x"));
+        assert!(!deny("sudo ls"));
+        assert!(!deny("FOO=rm ls"));
         // An exact rule matches the whole command, however complex.
         let exact = p(&["bash(make > log.txt)"], &[], &[]);
         assert!(allows(&exact, "bash", json!({"command": "make > log.txt"})));
