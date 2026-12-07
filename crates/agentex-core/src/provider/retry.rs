@@ -86,7 +86,7 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 }
 
 fn secs(s: f64) -> Option<Duration> {
-    (s.is_finite() && s >= 0.0).then(|| Duration::from_secs_f64(s))
+    Duration::try_from_secs_f64(s).ok()
 }
 
 /// Wait before retry number `attempt` (1-based): the server's `retry-after`

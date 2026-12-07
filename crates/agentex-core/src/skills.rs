@@ -348,7 +348,9 @@ pub(crate) fn fields(front: &str) -> Vec<(String, String)> {
                 if l.trim().is_empty() {
                     ""
                 } else {
-                    &l[indent..]
+                    // `indent` counts bytes; a line indented with wider
+                    // Unicode whitespace (NBSP, U+3000) has no boundary there.
+                    l.get(indent..).unwrap_or_else(|| l.trim_start())
                 }
             })
             .collect();
@@ -593,6 +595,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn block_scalar_with_unicode_indent_does_not_panic() {
+        let f = fields("description: |\n a\n\u{a0}b\n");
+        assert_eq!(f[0].0, "description");
+        assert_eq!(f[0].1, "a\nb");
     }
 
     #[test]
