@@ -159,6 +159,10 @@ struct AgentexApp {
     items: Vec<Item>,
     todos: Vec<Todo>,
     usage: Usage,
+    /// Tokens the conversation takes in the context window now.
+    context_tokens: u64,
+    /// The composer's placeholder: it differs on the home screen.
+    placeholder: &'static str,
     running: bool,
     /// Permission requests in arrival order; the first is shown. Background
     /// agents can ask while the main turn does, or after it ended.
@@ -201,11 +205,8 @@ impl AgentexApp {
         let provider = config.provider(None).expect("default provider");
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, 10)
+                .auto_grow(2, 10)
                 .submit_on_enter(true)
-                .placeholder(
-                    "Ask agentex to do something… (Enter to send, Shift+Enter for a newline)",
-                )
         });
         let subscription =
             cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
@@ -253,6 +254,8 @@ impl AgentexApp {
                 .collect(),
             todos: Vec::new(),
             usage: Usage::default(),
+            context_tokens: 0,
+            placeholder: "",
             running: false,
             pending: VecDeque::new(),
             rewind_menu: None,
@@ -324,6 +327,7 @@ impl AgentexApp {
         self.session_id = agent.session_id.clone();
         self.mode = agent.mode;
         self.usage = agent.usage;
+        self.context_tokens = agent.context_tokens;
         self.todos = agent.todos().to_vec();
         self.items = items_from_history(&agent.history, &agent.checkpoint_marks(), &agent.cwd, cx);
         self.rewind_menu = None;
@@ -858,6 +862,7 @@ impl AgentexApp {
             }
             AgentEvent::Todos(t) => self.todos = t,
             AgentEvent::Usage(u) => self.usage = u,
+            AgentEvent::ContextTokens(t) => self.context_tokens = t,
             AgentEvent::Retrying {
                 attempt,
                 max,
