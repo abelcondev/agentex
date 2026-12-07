@@ -228,34 +228,62 @@ impl AgentexApp {
                 )
                 .into_any_element();
         }
-        let items: Vec<AnyElement> = self
-            .items
-            .iter()
-            .enumerate()
-            .map(|(ix, item)| self.render_item(ix, item, cx))
-            .collect();
+        let rows = self.render_transcript(cx);
+        let p = style::palette(cx);
+        let at_bottom = self.at_bottom();
         v_flex()
             .flex_1()
             .min_h_0()
             .w_full()
             .child(
                 div()
-                    .id("transcript")
+                    .relative()
                     .flex_1()
+                    .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .vertical_scrollbar(&self.scroll)
                     .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(style::CONTENT_WIDTH)
-                            .mx_auto()
-                            .px_6()
-                            .py_4()
-                            .gap_3()
-                            .children(items),
-                    ),
+                        div()
+                            .id("transcript")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .vertical_scrollbar(&self.scroll)
+                            // Shows or hides the scroll-to-bottom button.
+                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .max_w(style::CONTENT_WIDTH)
+                                    .mx_auto()
+                                    .px_6()
+                                    .py_6()
+                                    .gap_4()
+                                    .children(rows),
+                            ),
+                    )
+                    .when(!at_bottom, |area| {
+                        area.child(
+                            h_flex()
+                                .absolute()
+                                .bottom_3()
+                                .left_0()
+                                .right_0()
+                                .justify_center()
+                                .child(
+                                    Button::new("scroll-to-bottom")
+                                        .icon(IconName::ArrowDown)
+                                        .with_size(px(32.))
+                                        .rounded(ButtonRounded::Size(px(16.)))
+                                        .outline()
+                                        .bg(p.panel)
+                                        .tooltip("Scroll to bottom")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.scroll.scroll_to_bottom();
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    }),
             )
             .child(
                 v_flex()
