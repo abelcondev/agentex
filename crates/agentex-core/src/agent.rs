@@ -461,7 +461,11 @@ impl Agent {
     pub fn clear(&mut self) {
         self.history.clear();
         self.session_context = None;
+        // The shells handle is shared with the SessionHandle: keep it.
+        let shells = std::mem::take(&mut self.state.shells);
+        shells.kill_all();
         self.state = ToolState::default();
+        self.state.shells = shells;
         self.usage = Usage::default();
         self.context_tokens = 0;
         self.session_id = session::new_id();
@@ -1295,7 +1299,7 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
     ) {
         let registry = self.subagents.clone();
-        let token = registry.start_workflow(&run.id);
+        let token = registry.start_workflow(&run.id, &run.name);
         let spawn = self.workflow_spawner(tx);
         let tx = tx.clone();
         tokio::spawn(async move {
@@ -1307,6 +1311,7 @@ impl Agent {
                 ended.run.name,
                 ended.run.status.id()
             )));
+            registry.end_task(&id, ended.run.status.id());
             let text = workflow::notification(&ended.run, &call_id, started.elapsed().as_millis());
             registry.end_workflow(
                 &id,
@@ -2772,10 +2777,10 @@ fn spawn_background(
     inbox: Inbox,
     tx: mpsc::UnboundedSender<AgentEvent>,
 ) {
-    let cancel = registry.token();
+    let description = child.subagent.clone().unwrap_or_else(|| "subagent".into());
+    let cancel = registry.start_task(&id, crate::tasks::TaskKind::Agent, &description);
     tokio::spawn(async move {
         let started = Instant::now();
-        let description = child.subagent.clone().unwrap_or_else(|| "subagent".into());
         let mut child = child;
         child.inbox = Some(inbox.clone());
         let mut prompt = prompt;
@@ -2811,6 +2816,7 @@ fn spawn_background(
             };
             match registry.finish(&id, &inbox, done.agent, status == Status::Killed, finished) {
                 None => {
+                    registry.end_task(&id, status.verb());
                     let _ = tx.send(AgentEvent::Notice(format!(
                         "Background agent \u{201c}{description}\u{201d} {}",
                         status.verb()
@@ -2995,6 +3001,9 @@ pub enum Command {
     },
     /// Lists the checkpoints, oldest first.
     Checkpoints(oneshot::Sender<Vec<checkpoint::Summary>>),
+    /// The files changed in the session, as they were before
+    /// ([`checkpoint::session_files`]).
+    Changes(oneshot::Sender<Vec<checkpoint::FileSnapshot>>),
     /// The session's mode and provider (with its model) right now.
     Current(oneshot::Sender<(Mode, ProviderConfig)>),
     /// The id of the session's file right now (it changes on clear and fork).
@@ -3015,6 +3024,7 @@ pub struct SessionHandle {
     cancel: Arc<Mutex<CancellationToken>>,
     inbox: Inbox,
     subagents: Registry,
+    shells: crate::shell::Shells,
 }
 
 impl SessionHandle {
@@ -3031,6 +3041,7 @@ impl SessionHandle {
         let queue = inbox.clone();
         let subagents = agent.subagents.clone();
         subagents.set_wake(cmd_tx.downgrade());
+        let shells = agent.state.shells.clone();
         rt.spawn(async move {
             // Runs `first` (if any), then the waiting follow-ups one turn
             // each, and a turn for the background agents that stopped,
@@ -3117,6 +3128,9 @@ impl SessionHandle {
                     Command::Checkpoints(reply) => {
                         let _ = reply.send(agent.checkpoints());
                     }
+                    Command::Changes(reply) => {
+                        let _ = reply.send(checkpoint::session_files(&agent.checkpoints));
+                    }
                     Command::Current(reply) => {
                         let _ = reply.send((agent.mode, agent.provider.clone()));
                     }
@@ -3141,6 +3155,7 @@ impl SessionHandle {
                 cancel,
                 inbox,
                 subagents,
+                shells,
             },
             ev_rx,
         )
@@ -3180,6 +3195,20 @@ impl SessionHandle {
     /// to the model: a turn about it is still to come.
     pub fn background_busy(&self) -> bool {
         self.subagents.busy()
+    }
+
+    /// What runs in the background, oldest first: shells, background
+    /// agents and workflow runs, including those that ended.
+    pub fn tasks(&self) -> Vec<crate::tasks::TaskInfo> {
+        let mut tasks = self.shells.tasks();
+        tasks.extend(self.subagents.tasks());
+        tasks.sort_by_key(|t| t.started_ms);
+        tasks
+    }
+
+    /// Stops background task `id`; false if it isn't running.
+    pub fn stop_task(&self, id: &str) -> bool {
+        self.shells.stop(id) || self.subagents.stop_task(id)
     }
 }
 

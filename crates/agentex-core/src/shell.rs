@@ -183,6 +183,7 @@ struct Background {
     command: String,
     output: Arc<Mutex<OutputBuf>>,
     stop: CancellationToken,
+    started_ms: u64,
 }
 
 impl Drop for Background {
@@ -191,19 +192,25 @@ impl Drop for Background {
     }
 }
 
-/// Background shells started this session. Dropping it kills them.
+/// Background shells started this session: a handle shared with
+/// [`crate::SessionHandle`], so a UI can list and stop them. They are killed
+/// by [`Shells::kill_all`], or when the last handle is dropped.
+#[derive(Clone, Default)]
+pub struct Shells(Arc<Mutex<ShellsState>>);
+
 #[derive(Default)]
-pub struct Shells {
+struct ShellsState {
     next: u32,
     running: BTreeMap<String, Background>,
 }
 
 impl Shells {
     /// Starts `command` in the background and returns its id.
-    pub fn start(&mut self, command: &str, cwd: &std::path::Path) -> Result<String> {
+    pub fn start(&self, command: &str, cwd: &std::path::Path) -> Result<String> {
         let (mut child, mut stdout) = spawn(command, cwd)?;
-        self.next += 1;
-        let id = format!("shell_{}", self.next);
+        let mut state = self.0.lock().unwrap();
+        state.next += 1;
+        let id = format!("shell_{}", state.next);
         let output = Arc::new(Mutex::new(OutputBuf::default()));
         let stop = CancellationToken::new();
         let (out, token) = (output.clone(), stop.clone());
@@ -240,21 +247,23 @@ impl Shells {
             lines.finish(&mut push);
             out.lock().unwrap().exit = Some(exit);
         });
-        self.running.insert(
+        state.running.insert(
             id.clone(),
             Background {
                 command: command.to_string(),
                 output,
                 stop,
+                started_ms: crate::session::now_ms(),
             },
         );
         Ok(id)
     }
 
     /// New output of a background shell since the last read, with its status.
-    pub fn read(&mut self, id: &str) -> Result<String> {
-        let Some(shell) = self.running.get(id) else {
-            bail!("no background shell '{id}'{}", self.list_hint());
+    pub fn read(&self, id: &str) -> Result<String> {
+        let mut state = self.0.lock().unwrap();
+        let Some(shell) = state.running.get(id) else {
+            bail!("no background shell '{id}'{}", state.list_hint());
         };
         let (new, dropped, exit) = {
             let mut buf = shell.output.lock().unwrap();
@@ -277,16 +286,17 @@ impl Shells {
             Some(e) => {
                 out.push_str(&format!("[{id} {e}]"));
                 // Finished and fully read: forget it.
-                self.running.remove(id);
+                state.running.remove(id);
             }
             None => out.push_str(&format!("[{id} still running]")),
         }
         Ok(out)
     }
 
-    pub fn kill(&mut self, id: &str) -> Result<String> {
-        let Some(shell) = self.running.remove(id) else {
-            bail!("no background shell '{id}'{}", self.list_hint());
+    pub fn kill(&self, id: &str) -> Result<String> {
+        let mut state = self.0.lock().unwrap();
+        let Some(shell) = state.running.remove(id) else {
+            bail!("no background shell '{id}'{}", state.list_hint());
         };
         let done = shell.output.lock().unwrap().exit.is_some();
         Ok(if done {
@@ -296,6 +306,48 @@ impl Shells {
         })
     }
 
+    /// Kills every background shell and forgets them.
+    pub fn kill_all(&self) {
+        self.0.lock().unwrap().running.clear();
+    }
+
+    /// The background shells, oldest first, with their latest output.
+    pub fn tasks(&self) -> Vec<crate::tasks::TaskInfo> {
+        let state = self.0.lock().unwrap();
+        state
+            .running
+            .iter()
+            .map(|(id, shell)| {
+                let buf = shell.output.lock().unwrap();
+                crate::tasks::TaskInfo {
+                    id: id.clone(),
+                    kind: crate::tasks::TaskKind::Shell,
+                    title: shell.command.clone(),
+                    running: buf.exit.is_none(),
+                    status: buf.exit.clone().unwrap_or_default(),
+                    started_ms: shell.started_ms,
+                    output: crate::tasks::tail(&buf.text, crate::tasks::MAX_TASK_OUTPUT)
+                        .to_string(),
+                }
+            })
+            .collect()
+    }
+
+    /// Stops background shell `id`, which stays listed as killed until the
+    /// model reads it; false if there is none running with that id.
+    pub fn stop(&self, id: &str) -> bool {
+        let state = self.0.lock().unwrap();
+        match state.running.get(id) {
+            Some(shell) if shell.output.lock().unwrap().exit.is_none() => {
+                shell.stop.cancel();
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ShellsState {
     fn list_hint(&self) -> String {
         if self.running.is_empty() {
             return "; none are running".into();
@@ -415,7 +467,7 @@ mod tests {
     #[tokio::test]
     async fn background_shell_lifecycle() {
         let dir = std::env::temp_dir();
-        let mut shells = Shells::default();
+        let shells = Shells::default();
         let id = shells
             .start("echo ready; sleep 0.3; echo done", &dir)
             .unwrap();
@@ -439,6 +491,24 @@ mod tests {
         let id = shells.start("sleep 30", &dir).unwrap();
         assert!(shells.kill(&id).unwrap().starts_with("Killed"));
         assert!(shells.kill(&id).is_err());
+
+        // A UI lists it with its output, and stops it.
+        let id = shells.start("echo hi; sleep 30", &dir).unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let tasks = shells.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].running && tasks[0].output == "hi\n", "{tasks:?}");
+        assert_eq!(tasks[0].title, "echo hi; sleep 30");
+        assert!(shells.stop(&id));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let tasks = shells.tasks();
+        assert!(
+            !tasks[0].running && tasks[0].status == "killed",
+            "{tasks:?}"
+        );
+        assert!(!shells.stop(&id));
+        shells.kill_all();
+        assert!(shells.tasks().is_empty());
     }
 
     #[tokio::test]
