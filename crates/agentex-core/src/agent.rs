@@ -717,8 +717,16 @@ impl Agent {
                 &out.contexts,
             ));
         content.extend(contexts.map(|text| Block::Text { text }));
-        // Background agents that stopped since the last turn.
+        // Background agents that stopped since the last turn, as their own
+        // message before the prompt's checkpoint: they arrived before it, so
+        // rewinding the prompt keeps them (the registry no longer has them).
         let notifications = self.take_notifications(tx);
+        if !notifications.is_empty() {
+            self.history.push(Message {
+                role: Role::User,
+                content: notifications,
+            });
+        }
         self.history.push(Message {
             role: Role::User,
             content,
@@ -727,9 +735,6 @@ impl Agent {
         self.checkpoints
             .push(Checkpoint::new(id, &prompt, self.history.len() - 1));
         let _ = tx.send(AgentEvent::Checkpoint { id });
-        if let Some(last) = self.history.last_mut() {
-            last.content.extend(notifications);
-        }
         self.finish_turn(tx, cancel).await
     }
 
@@ -817,14 +822,7 @@ impl Agent {
         let mut blocks = Vec::new();
         for f in done {
             self.usage.add(f.usage);
-            if let Some(cp) = self.checkpoints.last_mut() {
-                for file in f.files {
-                    if !cp.files.iter().any(|g| g.path == file.path) {
-                        cp.files.push(file);
-                    }
-                }
-                cp.untracked.extend(f.untracked);
-            }
+            checkpoint::adopt(&mut self.checkpoints, f.files, f.untracked);
             blocks.push(Block::Text { text: f.text });
         }
         let _ = tx.send(AgentEvent::Usage(self.usage));
@@ -1407,14 +1405,7 @@ impl Agent {
         let outcomes = expert::drive(&mut run, &spawn, cancel, &progress).await;
         for o in outcomes {
             self.usage.add(o.usage);
-            if let Some(cp) = self.checkpoints.last_mut() {
-                for f in o.files {
-                    if !cp.files.iter().any(|g| g.path == f.path) {
-                        cp.files.push(f);
-                    }
-                }
-                cp.untracked.extend(o.untracked);
-            }
+            checkpoint::adopt(&mut self.checkpoints, o.files, o.untracked);
         }
         let _ = tx.send(AgentEvent::Usage(self.usage));
         let text = expert::format_completion(&run);
@@ -1659,14 +1650,7 @@ impl Agent {
         let (files, untracked) = take_changes(child);
         // Its file changes and untracked calls belong to the parent's turn,
         // so rewinding the turn undoes them too.
-        if let Some(cp) = self.checkpoints.last_mut() {
-            for f in files {
-                if !cp.files.iter().any(|g| g.path == f.path) {
-                    cp.files.push(f);
-                }
-            }
-            cp.untracked.extend(untracked);
-        }
+        checkpoint::adopt(&mut self.checkpoints, files, untracked);
         self.always_allow.extend(child.always_allow.iter().cloned());
         for rule in &child.permissions.allow {
             if !self.permissions.allow.contains(rule) {

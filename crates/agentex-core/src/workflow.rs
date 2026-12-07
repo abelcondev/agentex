@@ -586,20 +586,25 @@ pub(crate) async fn execute(
                         let token = children.child_token();
                         let done_tx = done_tx.clone();
                         tokio::spawn(async move {
-                            let Ok(_permit) = limiter.acquire_owned().await else { return };
-                            let run = spawn(req, token.clone());
+                            // A call still queued when the run is cancelled never starts.
+                            let _permit = tokio::select! {
+                                _ = token.cancelled() => return,
+                                p = limiter.acquire_owned() => match p {
+                                    Ok(p) => p,
+                                    Err(_) => return,
+                                },
+                            };
+                            let mut run = spawn(req, token.clone());
                             let outcome = match timeout {
-                                Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), run).await {
+                                Some(ms) => match tokio::time::timeout(std::time::Duration::from_millis(ms), &mut run).await {
                                     Ok(o) => o,
                                     Err(_) => {
+                                        // Stop it, but wait for it: the files it
+                                        // already changed must reach the checkpoint.
                                         token.cancel();
-                                        ChildOutcome {
-                                            text: Err(format!("the agent timed out after {ms} ms")),
-                                            tool_uses: 0,
-                                            usage: Usage::default(),
-                                            files: Vec::new(),
-                                            untracked: Vec::new(),
-                                        }
+                                        let mut o = run.await;
+                                        o.text = Err(format!("the agent timed out after {ms} ms"));
+                                        o
                                     }
                                 },
                                 None => run.await,
@@ -621,9 +626,7 @@ pub(crate) async fn execute(
                 run.stats.tool_calls += o.tool_uses as u64;
                 run.stats.tokens += tokens;
                 for f in o.files {
-                    if !files.iter().any(|g| g.path == f.path) {
-                        files.push(f);
-                    }
+                    crate::checkpoint::keep_oldest(&mut files, f);
                 }
                 untracked.extend(o.untracked);
                 let result = o.text.and_then(|text| {
@@ -650,6 +653,18 @@ pub(crate) async fn execute(
         let _ = run.save();
     };
     children.cancel();
+    // Agents still running (the run was cancelled, or the script returned
+    // without awaiting them) stop now; wait for them, so their usage and the
+    // files they already changed are not lost.
+    drop(done_tx);
+    while let Some((_, _, o, _)) = done_rx.recv().await {
+        usage.add(o.usage);
+        run.stats.tool_calls += o.tool_uses as u64;
+        for f in o.files {
+            crate::checkpoint::keep_oldest(&mut files, f);
+        }
+        untracked.extend(o.untracked);
+    }
     match outcome {
         Ok(v) => {
             run.status = Status::Completed;
@@ -1029,6 +1044,79 @@ mod tests {
             })
         });
         (spawn, calls)
+    }
+
+    /// Agents that run until cancelled, then report a changed file named
+    /// after their prompt.
+    fn until_cancelled() -> (Spawner, Arc<std::sync::Mutex<Vec<String>>>) {
+        let calls: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let c = calls.clone();
+        let spawn: Spawner = Arc::new(move |req: ChildRequest, token: CancellationToken| {
+            c.lock().unwrap().push(req.prompt.clone());
+            let path = PathBuf::from(format!("/tmp/{}", req.prompt.trim()));
+            Box::pin(async move {
+                token.cancelled().await;
+                ChildOutcome {
+                    text: Err("Interrupted.".into()),
+                    tool_uses: 1,
+                    usage: Usage::default(),
+                    files: vec![crate::checkpoint::FileSnapshot {
+                        path,
+                        before: crate::checkpoint::Before::Missing,
+                        taken_at: 1,
+                    }],
+                    untracked: vec!["bash: x".into()],
+                }
+            })
+        });
+        (spawn, calls)
+    }
+
+    #[tokio::test]
+    async fn cancel_and_timeout_keep_the_agents_file_changes() {
+        let tmp = session::test_data_dir().join("cwd");
+        let launch = |script: &str| Launch {
+            name: None,
+            script: format!("export const meta = {{ name: \"t\" }};\n{script}"),
+            args: Value::Null,
+            max_concurrency: Some(1),
+        };
+        // Timeout: the agent is stopped but its changes come back.
+        let (run, body) = prepare(
+            launch("const a = await agent(\"timed\", { timeoutMs: 20 }); return a;"),
+            &tmp,
+            "s1",
+        )
+        .unwrap();
+        let (spawn, _) = until_cancelled();
+        let ended = execute(run, body, Vec::new(), spawn, CancellationToken::new()).await;
+        assert_eq!(ended.run.status, Status::Failed);
+        assert!(ended.run.error.as_deref().unwrap().contains("timed out"));
+        assert_eq!(ended.files.len(), 1);
+        assert_eq!(ended.untracked.len(), 1);
+
+        // Cancel: the running agent's changes come back, the queued one
+        // never starts.
+        let (run, body) = prepare(
+            launch(
+                "const a = agent(\"one\"); const b = agent(\"two\"); return [await a, await b];",
+            ),
+            &tmp,
+            "s1",
+        )
+        .unwrap();
+        let (spawn, calls) = until_cancelled();
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            c.cancel();
+        });
+        let ended = execute(run, body, Vec::new(), spawn, cancel).await;
+        assert_eq!(ended.run.status, Status::Cancelled);
+        assert_eq!(*calls.lock().unwrap(), vec!["one".to_string()]);
+        assert_eq!(ended.files.len(), 1);
+        assert_eq!(ended.files[0].path, PathBuf::from("/tmp/one"));
     }
 
     #[tokio::test]

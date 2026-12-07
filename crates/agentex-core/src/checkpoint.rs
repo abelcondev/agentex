@@ -45,6 +45,22 @@ pub struct Checkpoint {
 pub struct FileSnapshot {
     pub path: PathBuf,
     pub before: Before,
+    /// When it was taken, in unix microseconds, strictly increasing within
+    /// the process ([`stamp`]); 0 in sessions saved before it existed. Orders
+    /// the snapshots subagents hand back, which can arrive out of order.
+    #[serde(default)]
+    pub taken_at: u64,
+}
+
+/// A strictly increasing unix-microseconds timestamp.
+fn stamp() -> u64 {
+    static LAST: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_micros() as u64);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    *last = now.max(*last + 1);
+    *last
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,8 +158,15 @@ impl Checkpoint {
         self.files.push(FileSnapshot {
             path: path.to_path_buf(),
             before: read_before(path),
+            taken_at: stamp(),
         });
         true
+    }
+
+    /// Adds `file` unless an older snapshot of its path is already here; a
+    /// newer one is replaced, since the older content is what came first.
+    fn keep(&mut self, file: FileSnapshot) {
+        keep_oldest(&mut self.files, file);
     }
 
     pub fn forget(&mut self, path: &Path) {
@@ -170,6 +193,39 @@ fn read_before(path: &Path) -> Before {
         },
         Err(e) => Before::Unavailable(e.to_string()),
     }
+}
+
+/// Adds `file` to `files` unless an older snapshot of its path is there;
+/// replaces a newer one.
+pub fn keep_oldest(files: &mut Vec<FileSnapshot>, file: FileSnapshot) {
+    match files.iter_mut().find(|f| f.path == file.path) {
+        Some(f) if file.taken_at < f.taken_at => *f = file,
+        Some(_) => {}
+        None => files.push(file),
+    }
+}
+
+/// Takes in the file changes and untracked calls a subagent, workflow or
+/// background agent made. Each snapshot joins the checkpoint of the turn it
+/// was taken in (a background agent can finish turns later), keeping the
+/// oldest per file, so rewinding restores what was there first whatever
+/// order the changes come back in. Untracked calls join the last checkpoint.
+pub fn adopt(checkpoints: &mut [Checkpoint], files: Vec<FileSnapshot>, untracked: Vec<String>) {
+    let Some(last) = checkpoints.len().checked_sub(1) else {
+        return;
+    };
+    for f in files {
+        let at = if f.taken_at == 0 {
+            last
+        } else {
+            checkpoints
+                .iter()
+                .rposition(|c| c.created_at.saturating_mul(1000) <= f.taken_at)
+                .unwrap_or(0)
+        };
+        checkpoints[at].keep(f);
+    }
+    checkpoints[last].untracked.extend(untracked);
 }
 
 /// Summaries of `checkpoints`, oldest first.
@@ -412,6 +468,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn adopted_snapshots_join_their_turn_and_keep_the_oldest() {
+        let dir = tmp();
+        let f = dir.join("f.txt");
+        std::fs::write(&f, "O").unwrap();
+        let mut cps = vec![Checkpoint::new(1, "first", 0)];
+        // A background agent started in turn 1 edits F.
+        let mut bg = Checkpoint::new(0, "", 0);
+        bg.snapshot(&f);
+        std::fs::write(&f, "B").unwrap();
+        // Turn 2 starts later; the parent edits F (snapshot B) before the
+        // background agent's changes come back.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        cps.push(Checkpoint::new(2, "second", 2));
+        cps[1].snapshot(&f);
+        std::fs::write(&f, "P").unwrap();
+        adopt(
+            &mut cps,
+            std::mem::take(&mut bg.files),
+            vec!["bash: x".into()],
+        );
+        assert!(
+            cps[0]
+                .files
+                .iter()
+                .any(|s| s.before == Before::Content("O".into()))
+        );
+        assert_eq!(cps[1].files[0].before, Before::Content("B".into()));
+        assert_eq!(cps[1].untracked, vec!["bash: x".to_string()]);
+        // Rewinding turn 2 goes back to B; turn 1, to O.
+        restore(&cps[1..]);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "B");
+        restore(&cps);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "O");
+
+        // Parallel subagents handing back snapshots out of order: the
+        // older one wins.
+        let mut first = Checkpoint::new(0, "", 0);
+        first.snapshot(&f);
+        std::fs::write(&f, "X").unwrap();
+        let mut second = Checkpoint::new(0, "", 0);
+        second.snapshot(&f);
+        let mut cps = vec![Checkpoint::new(1, "p", 0)];
+        adopt(&mut cps, second.files, Vec::new());
+        adopt(&mut cps, first.files, Vec::new());
+        assert_eq!(cps[0].files.len(), 1);
+        assert_eq!(cps[0].files[0].before, Before::Content("O".into()));
     }
 
     #[test]
