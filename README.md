@@ -335,6 +335,23 @@ conversation):
 - **Tasks**: background shells, background agents and workflow runs, with
   their status, a shell's latest output, and Stop.
 
+### / commands and @ mentions
+
+Type `/` at the start of a prompt in the app and a list of the slash
+commands and the project's skills opens over the message box, filtered as
+you type; ↑ ↓ (or Ctrl+P / Ctrl+N) move, Enter or Tab picks, Esc closes it.
+Picking a command that takes no arguments (like `/new`) runs it; the others
+are put in the box for you to finish.
+
+Type `@` at the start of a word and the list shows the project's files and
+folders (respecting .gitignore) matching what follows, best name match first.
+Picking one puts it in the prompt as a chip. In the app and the CLI alike, a
+prompt that mentions an existing file or folder as `@path` (or
+`@"path with spaces"`) shows the model its contents (up to 100 KB of a file,
+200 entries of a folder) after the prompt, as ZCode does, so it doesn't need
+to read them first; a mentioned file counts as read for write and edit.
+Mentioned images go as images (see Images).
+
 ### macOS app bundle
 
 ```sh

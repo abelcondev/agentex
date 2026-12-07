@@ -11,6 +11,7 @@ pub mod hooks;
 pub mod image;
 pub mod mcp;
 pub mod memory;
+pub mod mention;
 pub mod message;
 pub mod permissions;
 pub mod plan;
