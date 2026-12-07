@@ -1,0 +1,689 @@
+//! The left sidebar, as ZCode lays it out: window controls, New task, the
+//! task list (projects, each with its sessions), and settings at the foot.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::{
+    Icon,
+    menu::{DropdownMenu, PopupMenuItem},
+};
+
+use super::*;
+use crate::icons::Lucide;
+use crate::style::{self, Palette};
+
+/// Dragging the sidebar's right edge.
+#[derive(Clone)]
+pub(crate) struct SidebarResize;
+
+/// What a drag shows under the pointer: nothing.
+pub(crate) struct NoDragImage;
+
+impl Render for NoDragImage {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// A project in the task list: a folder and its sessions, newest first.
+pub(crate) struct Project<'a> {
+    pub(crate) cwd: PathBuf,
+    pub(crate) sessions: Vec<&'a SessionMeta>,
+}
+
+/// Groups `sessions` by folder, the folder with the newest session first.
+/// `current` is listed even without sessions, so a new project shows up.
+pub(crate) fn projects<'a>(
+    sessions: &'a [SessionMeta],
+    current: &Path,
+    filter: &str,
+) -> Vec<Project<'a>> {
+    let filter = filter.trim().to_lowercase();
+    let mut out: Vec<Project<'a>> = Vec::new();
+    for s in sessions {
+        if !filter.is_empty() && !s.title.to_lowercase().contains(&filter) {
+            continue;
+        }
+        match out.iter_mut().find(|p| p.cwd == s.cwd) {
+            Some(p) => p.sessions.push(s),
+            None => out.push(Project {
+                cwd: s.cwd.clone(),
+                sessions: vec![s],
+            }),
+        }
+    }
+    if filter.is_empty() && !out.iter().any(|p| p.cwd == current) {
+        out.insert(
+            0,
+            Project {
+                cwd: current.to_path_buf(),
+                sessions: Vec::new(),
+            },
+        );
+    }
+    out
+}
+
+/// The folder's name, or its whole path when it has none (`/`).
+pub(crate) fn folder_name(cwd: &Path) -> String {
+    cwd.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| cwd.display().to_string())
+}
+
+/// A session's title as listed: "New task" until it has one.
+pub(crate) fn title_of(meta: &SessionMeta) -> String {
+    if meta.title.trim().is_empty() {
+        "New task".into()
+    } else {
+        meta.title.clone()
+    }
+}
+
+/// A small icon-only button in ZCode's muted style.
+pub(crate) fn icon_button(
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    tooltip: impl Into<SharedString>,
+) -> Button {
+    Button::new(id).ghost().small().icon(icon).tooltip(tooltip)
+}
+
+impl AgentexApp {
+    /// Re-reads the saved sessions.
+    pub(crate) fn refresh_sessions(&mut self) {
+        self.sessions = session::list(None);
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        cx.notify();
+    }
+
+    /// Whether the session is saved, so it can be gone back to.
+    fn is_saved(&self, id: &str) -> bool {
+        self.sessions.iter().any(|s| s.id == id)
+    }
+
+    /// Opens a session from the sidebar, remembering the current one for Back.
+    pub(crate) fn go_to_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.running || id == self.session_id {
+            return;
+        }
+        if self.is_saved(&self.session_id) {
+            self.nav_back.push(self.session_id.clone());
+        }
+        self.nav_forward.clear();
+        self.open_session(id, cx);
+    }
+
+    /// A new session in `cwd`, remembering the current one for Back.
+    pub(crate) fn new_task_in(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        if self.is_saved(&self.session_id) {
+            self.nav_back.push(self.session_id.clone());
+            self.nav_forward.clear();
+        }
+        if let Some(cwd) = cwd {
+            launch::remember_folder(&cwd);
+            self.cwd = cwd;
+        }
+        self.reset(cx);
+    }
+
+    pub(crate) fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        while let Some(id) = self.nav_back.pop() {
+            if self.is_saved(&id) {
+                if self.is_saved(&self.session_id) {
+                    self.nav_forward.push(self.session_id.clone());
+                }
+                self.open_session(&id, cx);
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn go_forward(&mut self, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        while let Some(id) = self.nav_forward.pop() {
+            if self.is_saved(&id) {
+                if self.is_saved(&self.session_id) {
+                    self.nav_back.push(self.session_id.clone());
+                }
+                self.open_session(&id, cx);
+                return;
+            }
+        }
+    }
+
+    /// Starts renaming a session in place.
+    pub(crate) fn start_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| s.title.clone())
+            .unwrap_or_default();
+        let input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("Task name");
+            s.set_value(current, window, cx);
+            s
+        });
+        input.update(cx, |s, cx| s.focus(window, cx));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.finish_rename(true, window, cx)
+            }
+        });
+        self._subscriptions.push(sub);
+        self.renaming = Some((id, input));
+        cx.notify();
+    }
+
+    /// Saves (or, with `save` false, drops) the name being typed.
+    pub(crate) fn finish_rename(
+        &mut self,
+        save: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((id, input)) = self.renaming.take() else {
+            return;
+        };
+        // The field goes away; keys go back to the composer.
+        if input.read(cx).focus_handle(cx).is_focused(window) {
+            self.input.update(cx, |s, cx| s.focus(window, cx));
+        }
+        let title = input.read(cx).value().trim().to_string();
+        if save && !title.is_empty() {
+            if let Err(e) = self.rename_session(&id, &title) {
+                self.items
+                    .push(Item::Error(format!("could not rename the task: {e:#}")));
+            }
+            self.refresh_sessions();
+        }
+        cx.notify();
+    }
+
+    fn rename_session(&mut self, id: &str, title: &str) -> anyhow::Result<()> {
+        if id == self.session_id {
+            self.session.send(Command::Rename(title.to_string()));
+            // The agent saves it; show it now.
+            if let Some(m) = self.sessions.iter_mut().find(|s| s.id == id) {
+                m.title = title.to_string();
+            }
+            return Ok(());
+        }
+        let mut saved = Session::load(id)?;
+        saved.custom_title = Some(title.to_string());
+        saved.title = title.to_string();
+        saved.save()
+    }
+
+    /// Deletes a saved session; the open one is replaced by a new task.
+    pub(crate) fn delete_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.running && id == self.session_id {
+            return;
+        }
+        if let Err(e) = session::remove(id) {
+            self.items
+                .push(Item::Error(format!("could not delete the task: {e:#}")));
+        }
+        self.nav_back.retain(|s| s != id);
+        self.nav_forward.retain(|s| s != id);
+        if id == self.session_id {
+            self.reset(cx);
+        }
+        self.refresh_sessions();
+        cx.notify();
+    }
+
+    /// Opens a session and forks it: the copy goes on, the original stays.
+    pub(crate) fn fork_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.running {
+            return;
+        }
+        if id != self.session_id {
+            self.go_to_session(id, cx);
+        }
+        self.session.send(Command::Fork(None));
+    }
+
+    /// Mouse handlers that move the window from an empty part of a top row.
+    pub(crate) fn drag_area(&self, el: Stateful<Div>, cx: &mut Context<Self>) -> Stateful<Div> {
+        el.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, _| {
+                // A button took the press: it is a click, not a drag.
+                this.window_drag = !window.default_prevented();
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, _| this.window_drag = false),
+        )
+        .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, _| {
+            if ev.pressed_button != Some(MouseButton::Left) {
+                this.window_drag = false;
+            } else if std::mem::take(&mut this.window_drag) {
+                window.start_window_move();
+            }
+        }))
+        .on_click(|ev, window, _| {
+            if ev.click_count() == 2 && !window.default_prevented() {
+                window.titlebar_double_click();
+            }
+        })
+    }
+
+    pub(crate) fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let p = style::palette(cx);
+        let filter = self
+            .sidebar_search
+            .as_ref()
+            .map(|s| s.read(cx).value().to_string())
+            .unwrap_or_default();
+        let projects = projects(&self.sessions, &self.cwd, &filter);
+        let controls = self.drag_area(
+            h_flex()
+                .id("sidebar-controls")
+                .h(style::HEADER_HEIGHT)
+                .flex_none()
+                .pl(style::TRAFFIC_LIGHTS)
+                .pr_2()
+                .gap_1(),
+            cx,
+        );
+        v_flex()
+            .relative()
+            .w(self.sidebar_width)
+            .h_full()
+            .flex_none()
+            .child(
+                controls
+                    .child(
+                        icon_button("toggle-sidebar", IconName::PanelLeft, "Toggle sidebar (⌘B)")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                    )
+                    .child(
+                        icon_button("back", IconName::ArrowLeft, "Go back (⌘[)")
+                            .disabled(self.nav_back.is_empty() || self.running)
+                            .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
+                    )
+                    .child(
+                        icon_button("forward", IconName::ArrowRight, "Go forward (⌘])")
+                            .disabled(self.nav_forward.is_empty() || self.running)
+                            .on_click(cx.listener(|this, _, _, cx| this.go_forward(cx))),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .px_2()
+                    .pb_3()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(
+                        nav_row("new-task", Lucide::CirclePlus, "New task", &p)
+                            .child(div().text_xs().text_color(p.faint).child("⌘N"))
+                            .on_click(cx.listener(|this, _, _, cx| this.new_task_in(None, cx))),
+                    )
+                    .child(
+                        nav_row("open-folder", IconName::FolderOpen, "Open folder", &p)
+                            .child(div().text_xs().text_color(p.faint).child("⌘O"))
+                            .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px_4()
+                    .pt_3()
+                    .pb_1()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child(div().flex_1().child("Task list"))
+                    .child(
+                        icon_button("search-tasks", IconName::Search, "Search tasks")
+                            .xsmall()
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
+                            ),
+                    ),
+            )
+            .children(self.sidebar_search.as_ref().map(|s| {
+                div()
+                    .px_3()
+                    .pb_1()
+                    .child(Input::new(s).small().cleanable(true))
+            }))
+            .child(
+                div()
+                    .id("task-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .pb_2()
+                    .child(
+                        div()
+                            .px_2()
+                            .pt_2()
+                            .pb_1()
+                            .text_sm()
+                            .text_color(p.faint)
+                            .child("Projects"),
+                    )
+                    .when(projects.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_sm()
+                                .text_color(p.faint)
+                                .child("No matching tasks"),
+                        )
+                    })
+                    .children(
+                        projects
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, project)| self.render_project(ix, project, &p, window, cx)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(p.border)
+                    .child(
+                        nav_row("settings", IconName::Settings, "Settings", &p)
+                            .when(self.settings.is_some(), |r| r.bg(p.selected))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                // The drag handle on the right edge.
+                div()
+                    .id("sidebar-resize")
+                    .absolute()
+                    .top_0()
+                    .right(px(-3.))
+                    .w(px(6.))
+                    .h_full()
+                    .cursor_col_resize()
+                    .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| NoDragImage)),
+            )
+    }
+
+    fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_search.take().is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search tasks"));
+            input.update(cx, |s, cx| s.focus(window, cx));
+            let sub = cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify());
+            self._subscriptions.push(sub);
+            self.sidebar_search = Some(input);
+        }
+        cx.notify();
+    }
+
+    fn render_project(
+        &self,
+        ix: usize,
+        project: &Project<'_>,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapsed = self.collapsed_projects.contains(&project.cwd);
+        let group = SharedString::from(format!("project-{ix}"));
+        let toggle_cwd = project.cwd.clone();
+        let new_cwd = project.cwd.clone();
+        v_flex()
+            .child(
+                h_flex()
+                    .id(("project", ix))
+                    .group(group.clone())
+                    .h(px(32.))
+                    .px_2()
+                    .gap_2()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .text_color(p.muted)
+                    .hover(|d| d.bg(p.hover))
+                    .child(
+                        Icon::new(if collapsed {
+                            IconName::Folder
+                        } else {
+                            IconName::FolderOpen
+                        })
+                        .small(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(folder_name(&project.cwd)),
+                    )
+                    .child(
+                        div().invisible().group_hover(group, |s| s.visible()).child(
+                            icon_button(("project-new", ix), IconName::Plus, "New task")
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.new_task_in(Some(new_cwd.clone()), cx)
+                                })),
+                        ),
+                    )
+                    .tooltip({
+                        let path = project.cwd.display().to_string();
+                        move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(path.clone())
+                                .build(window, cx)
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.collapsed_projects.remove(&toggle_cwd) {
+                            this.collapsed_projects.insert(toggle_cwd.clone());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(!collapsed, |col| {
+                col.children(
+                    project
+                        .sessions
+                        .iter()
+                        .map(|m| self.render_session_row(m, p, window, cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_session_row(
+        &self,
+        meta: &SessionMeta,
+        p: &Palette,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = meta.id.clone();
+        let selected = meta.id == self.session_id && self.settings.is_none();
+        let group = SharedString::from(format!("session-{}", meta.id));
+        if let Some((_, input)) = self.renaming.as_ref().filter(|(r, _)| *r == meta.id) {
+            return div()
+                .pl(px(28.))
+                .pr_1()
+                .py_0p5()
+                .child(Input::new(input).small())
+                .into_any_element();
+        }
+        let this = cx.entity().downgrade();
+        let menu_id = meta.id.clone();
+        let menu =
+            Button::new(SharedString::from(format!("session-menu-{}", meta.id)))
+                .ghost()
+                .xsmall()
+                .icon(IconName::Ellipsis)
+                .dropdown_menu(move |menu, _, _| {
+                    let (rename, fork, delete) = (this.clone(), this.clone(), this.clone());
+                    let (a, b, c) = (menu_id.clone(), menu_id.clone(), menu_id.clone());
+                    menu.item(PopupMenuItem::new("Rename").icon(Lucide::Pencil).on_click(
+                        move |_, window, cx| {
+                            let _ = rename
+                                .update(cx, |this, cx| this.start_rename(a.clone(), window, cx));
+                        },
+                    ))
+                    .item(PopupMenuItem::new("Fork").icon(Lucide::GitFork).on_click(
+                        move |_, _, cx| {
+                            let _ = fork.update(cx, |this, cx| this.fork_session(&b, cx));
+                        },
+                    ))
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Delete")
+                            .icon(Lucide::Trash)
+                            .danger()
+                            .on_click(move |_, _, cx| {
+                                let _ = delete.update(cx, |this, cx| this.delete_session(&c, cx));
+                            }),
+                    )
+                });
+        h_flex()
+            .id(SharedString::from(format!("session-{}", meta.id)))
+            .group(group.clone())
+            .h(px(32.))
+            .pl(px(28.))
+            .pr_1()
+            .gap_1()
+            .rounded_lg()
+            .cursor_pointer()
+            .when(selected, |d| d.bg(p.selected))
+            .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .child(title_of(meta)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(p.faint)
+                    .group_hover(group.clone(), |s| s.invisible())
+                    .child(style::short_ago(meta.updated_at)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right_1()
+                    .invisible()
+                    .group_hover(group, |s| s.visible())
+                    .child(menu),
+            )
+            .relative()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.settings.is_some() {
+                    this.settings = None;
+                    cx.notify();
+                }
+                this.go_to_session(&id, cx)
+            }))
+            .into_any_element()
+    }
+}
+
+/// A row in the sidebar's top section: icon, label, and what follows.
+fn nav_row(
+    id: &'static str,
+    icon: impl Into<Icon>,
+    label: &'static str,
+    p: &Palette,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .w_full()
+        .h(px(34.))
+        .px_2()
+        .gap_2()
+        .rounded_lg()
+        .cursor_pointer()
+        .hover(|d| d.bg(p.hover))
+        .child(Icon::new(icon).small().text_color(p.muted))
+        .child(div().flex_1().text_sm().child(label))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use agentex_core::session::SessionMeta;
+
+    use super::{folder_name, projects, title_of};
+
+    fn meta(id: &str, cwd: &str, title: &str) -> SessionMeta {
+        SessionMeta {
+            id: id.into(),
+            cwd: cwd.into(),
+            title: title.into(),
+            provider: "p".into(),
+            model: "m".into(),
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn projects_group_sessions_by_folder_in_order() {
+        let sessions = [
+            meta("a", "/w/one", "fix login"),
+            meta("b", "/w/two", "add docs"),
+            meta("c", "/w/one", "refactor"),
+        ];
+        let got = projects(&sessions, Path::new("/w/one"), "");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].cwd, Path::new("/w/one"));
+        let ids: Vec<_> = got[0].sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["a", "c"]);
+        assert_eq!(got[1].sessions[0].id, "b");
+    }
+
+    #[test]
+    fn the_current_folder_is_listed_without_sessions() {
+        let sessions = [meta("a", "/w/one", "x")];
+        let got = projects(&sessions, Path::new("/w/new"), "");
+        assert_eq!(got[0].cwd, Path::new("/w/new"));
+        assert!(got[0].sessions.is_empty());
+        assert_eq!(got.len(), 2);
+    }
+
+    #[test]
+    fn search_filters_titles_and_hides_empty_projects() {
+        let sessions = [
+            meta("a", "/w/one", "Fix Login"),
+            meta("b", "/w/two", "docs"),
+        ];
+        let got = projects(&sessions, Path::new("/w/new"), "login");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].sessions[0].id, "a");
+    }
+
+    #[test]
+    fn untitled_sessions_read_new_task() {
+        assert_eq!(title_of(&meta("a", "/", "  ")), "New task");
+        assert_eq!(folder_name(Path::new("/w/one")), "one");
+        assert_eq!(folder_name(Path::new("/")), "/");
+    }
+}
