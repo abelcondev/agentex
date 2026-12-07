@@ -2993,6 +2993,8 @@ pub enum Command {
     Prompt(Prompt),
     SetMode(Mode),
     SetProvider(ProviderConfig),
+    /// Replaces the permission rules (after the settings view changed them).
+    SetPermissions(Permissions),
     /// Summarize older history now, following the instructions if given
     /// (`/compact [instructions]`).
     Compact(Option<String>),
@@ -3099,6 +3101,7 @@ impl SessionHandle {
                     Command::RunPending => run(&mut agent, None, &queue, &slot, &ev_tx).await,
                     Command::SetMode(m) => agent.set_mode(m),
                     Command::SetProvider(p) => agent.provider = p,
+                    Command::SetPermissions(p) => agent.permissions = p,
                     Command::Compact(instructions) => {
                         let token = CancellationToken::new();
                         *slot.lock().unwrap() = token.clone();

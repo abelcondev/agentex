@@ -97,6 +97,31 @@ struct FileConfig {
     #[serde(default)]
     followup: Followup,
     memory: Option<bool>,
+    #[serde(default)]
+    appearance: Appearance,
+}
+
+/// The app's light or dark look (`appearance` in the config file).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appearance {
+    /// Follow the system.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Appearance {
+    pub const ALL: [Appearance; 3] = [Appearance::System, Appearance::Light, Appearance::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Appearance::System => "system",
+            Appearance::Light => "light",
+            Appearance::Dark => "dark",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +140,8 @@ pub struct Config {
     /// Persistent memory (`memory = false` turns it off); see
     /// [`crate::memory`].
     pub memory: bool,
+    /// The app's look; the CLI ignores it.
+    pub appearance: Appearance,
 }
 
 /// A plain provider: no Anthropic-only extras.
@@ -363,6 +390,7 @@ impl Config {
             web_search: file.web_search.or_else(SearchApi::detect),
             followup: file.followup,
             memory: file.memory.unwrap_or(true),
+            appearance: file.appearance,
         })
     }
 
@@ -371,6 +399,22 @@ impl Config {
         let path = config_path();
         let mut doc = read_doc(&path)?;
         doc["followup"] = toml_edit::value(mode.label());
+        write_doc(&path, &doc)
+    }
+
+    /// Writes `memory = <on>` to the config file, keeping the rest.
+    pub fn save_memory(on: bool) -> Result<()> {
+        let path = config_path();
+        let mut doc = read_doc(&path)?;
+        doc["memory"] = toml_edit::value(on);
+        write_doc(&path, &doc)
+    }
+
+    /// Writes `appearance = "<look>"` to the config file, keeping the rest.
+    pub fn save_appearance(look: Appearance) -> Result<()> {
+        let path = config_path();
+        let mut doc = read_doc(&path)?;
+        doc["appearance"] = toml_edit::value(look.label());
         write_doc(&path, &doc)
     }
 

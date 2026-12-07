@@ -551,6 +551,7 @@ mod tests {
             web_search: None,
             followup: Default::default(),
             memory: true,
+            appearance: Default::default(),
         }
     }
 

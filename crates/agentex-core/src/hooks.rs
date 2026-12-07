@@ -444,6 +444,12 @@ impl Hooks {
         self.hooks.is_empty()
     }
 
+    /// The hooks that run: the user's, the plugins' and the trusted
+    /// project ones.
+    pub fn active(&self) -> &[Hook] {
+        &self.hooks
+    }
+
     /// Project hooks waiting for the user's trust.
     pub fn untrusted(&self) -> &[Hook] {
         &self.untrusted
