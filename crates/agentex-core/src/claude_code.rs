@@ -23,8 +23,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::{Agent, AgentEvent, Decision, Mode};
+use crate::ask::Answers;
 use crate::image::ImageSource;
 use crate::message::{Block, Message, Role, Usage};
+use crate::plan::PlanReply;
 use crate::tools::Todo;
 
 /// The models offered for the engine: `default` leaves Claude Code's own
@@ -49,6 +51,8 @@ pub struct Engine {
     /// The permission mode it runs in now.
     mode: Mode,
     next_request: u64,
+    /// The last rate-limit status reported, so each change is told once.
+    rate_status: String,
 }
 
 /// The `--permission-mode` value of a mode.
@@ -59,6 +63,18 @@ fn mode_flag(mode: Mode) -> &'static str {
         Mode::Plan => "plan",
         Mode::Bypass => "bypassPermissions",
     }
+}
+
+/// The mode of a `--permission-mode` value; `None` for Claude Code's own
+/// modes agentex has no match for.
+fn parse_mode(flag: &str) -> Option<Mode> {
+    Some(match flag {
+        "default" => Mode::Default,
+        "acceptEdits" => Mode::AcceptEdits,
+        "plan" => Mode::Plan,
+        "bypassPermissions" => Mode::Bypass,
+        _ => return None,
+    })
 }
 
 /// The command line `claude` is started with.
@@ -145,6 +161,7 @@ impl Engine {
             effort: effort.map(String::from),
             mode,
             next_request: 0,
+            rate_status: "allowed".into(),
         };
         engine.request(json!({ "subtype": "initialize" })).await?;
         Ok(engine)
@@ -238,6 +255,9 @@ pub fn translate(name: &str, input: &Value) -> (String, Value) {
         "WebFetch" => "web_fetch",
         "WebSearch" => crate::search::TOOL,
         "TodoWrite" => "todo_write",
+        "AskUserQuestion" => crate::ask::TOOL,
+        "EnterPlanMode" => crate::plan::ENTER_TOOL,
+        "ExitPlanMode" => crate::plan::EXIT_TOOL,
         "Task" | "Agent" => {
             // Its `prompt` would show as the row's summary otherwise.
             crate::tools::AGENT_TOOL
@@ -298,6 +318,88 @@ fn rule_updates(suggestions: &Value, destination: &str) -> Value {
     Value::Array(updates)
 }
 
+/// The `updatedInput` of an answered AskUserQuestion: its input with
+/// `answers`, keyed by question text. `None` when nothing was answered.
+fn answered_input(input: &Value, answers: &Answers) -> Option<Value> {
+    let mut given = serde_json::Map::new();
+    for (q, a) in input["questions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .zip(answers)
+    {
+        if let (Some(q), Some(a)) = (q["question"].as_str(), a.as_deref().map(str::trim))
+            && !a.is_empty()
+        {
+            given.insert(q.into(), json!(a));
+        }
+    }
+    if given.is_empty() {
+        return None;
+    }
+    let mut input = input.clone();
+    input["answers"] = Value::Object(given);
+    Some(input)
+}
+
+/// What Claude Code is told when a plan is not approved.
+fn keep_planning(feedback: &str) -> String {
+    let feedback = feedback.trim();
+    let mut s = String::from(
+        "The user did not approve the plan, so you are still in plan mode. Do not write or edit any files.",
+    );
+    if feedback.is_empty() {
+        s.push_str(" Ask the user what they want changed, or revise the plan, then call ExitPlanMode again.");
+    } else {
+        s.push_str(&format!(
+            " Revise the plan with the user's feedback, then call ExitPlanMode again.\n\nUser feedback:\n{feedback}"
+        ));
+    }
+    s
+}
+
+/// A notice for a `rate_limit_event` whose status is not `allowed`.
+fn rate_limit_notice(info: &Value, now: u64) -> Option<String> {
+    let status = info["status"].as_str().unwrap_or("allowed");
+    if status == "allowed" {
+        return None;
+    }
+    let window = match info["rateLimitType"].as_str() {
+        Some("five_hour") => "5-hour",
+        Some("seven_day") => "weekly",
+        Some("seven_day_opus") => "weekly Opus",
+        Some("seven_day_sonnet") => "weekly Sonnet",
+        Some(other) => other,
+        None => "usage",
+    };
+    let what = if status == "rejected" {
+        format!("Claude {window} limit reached")
+    } else {
+        let used = info["utilization"]
+            .as_f64()
+            .or_else(|| {
+                info["unifiedWindows"][info["rateLimitType"].as_str().unwrap_or("")]["utilization"]
+                    .as_f64()
+            })
+            .map(|u| format!(" ({:.0}% used)", u * 100.0))
+            .unwrap_or_default();
+        format!("Close to the Claude {window} limit{used}")
+    };
+    let resets = info["resetsAt"]
+        .as_u64()
+        .filter(|&t| t > now)
+        .map(|t| {
+            let mins = (t - now).div_ceil(60);
+            if mins >= 60 {
+                format!("; resets in {}h {}m", mins / 60, mins % 60)
+            } else {
+                format!("; resets in {mins}m")
+            }
+        })
+        .unwrap_or_default();
+    Some(format!("{what}{resets}."))
+}
+
 /// Appends `block` to the conversation's last message if it has `role`,
 /// else starts a new message.
 fn append(history: &mut Vec<Message>, role: Role, block: Block) {
@@ -333,8 +435,38 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> bool {
+        self.claude_code(&text, &images, true, tx, cancel).await
+    }
+
+    /// Runs Claude Code's `/compact [instructions]`.
+    pub async fn compact_claude_code(
+        &mut self,
+        instructions: Option<&str>,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let text = match instructions.map(str::trim) {
+            Some(i) if !i.is_empty() => format!("/compact {i}"),
+            _ => "/compact".to_string(),
+        };
+        self.claude_code(&text, &[], false, tx, cancel).await
+    }
+
+    /// Sends `text` as a turn; `record` puts it in the history (not for
+    /// slash commands).
+    async fn claude_code(
+        &mut self,
+        text: &str,
+        images: &[ImageSource],
+        record: bool,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
         let _ = tx.send(AgentEvent::TurnStarted);
-        let ok = match self.claude_code_turn(&text, &images, tx, cancel).await {
+        let ok = match self
+            .claude_code_turn(text, images, record, tx, cancel)
+            .await
+        {
             Ok(ok) => ok,
             Err(e) => {
                 let _ = tx.send(AgentEvent::Error(format!("{e:#}")));
@@ -384,15 +516,8 @@ impl Agent {
         Ok(engine)
     }
 
-    async fn claude_code_turn(
-        &mut self,
-        text: &str,
-        images: &[ImageSource],
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-    ) -> Result<bool> {
-        let message = user_message(text, images);
-        self.claude_engine().await?.write(&message).await?;
+    /// Puts the user's prompt in the history.
+    fn record_prompt(&mut self, text: &str, images: &[ImageSource]) {
         let mut content: Vec<Block> = images
             .iter()
             .map(|i| Block::Image { source: i.clone() })
@@ -402,6 +527,21 @@ impl Agent {
             role: Role::User,
             content,
         });
+    }
+
+    async fn claude_code_turn(
+        &mut self,
+        text: &str,
+        images: &[ImageSource],
+        record: bool,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        let message = user_message(text, images);
+        self.claude_engine().await?.write(&message).await?;
+        if record {
+            self.record_prompt(text, images);
+        }
         let turn = Turn { tx };
         let mut interrupted = false;
         let mut deadline: Option<tokio::time::Instant> = None;
@@ -468,6 +608,64 @@ impl Agent {
                 {
                     self.engine_session = Some(id.to_string());
                     self.save()?;
+                }
+            }
+            // Claude Code changed its own mode (EnterPlanMode, an approved
+            // plan).
+            "system" if msg["subtype"] == "status" => {
+                if let Some(mode) = msg["permissionMode"].as_str().and_then(parse_mode)
+                    && mode != self.mode
+                {
+                    self.set_mode(mode);
+                    if let Some(e) = self.claude.as_mut() {
+                        e.mode = mode;
+                    }
+                    let _ = tx.send(AgentEvent::ModeChanged(mode));
+                }
+            }
+            "system" if msg["subtype"] == "compact_boundary" => {
+                let m = &msg["compact_metadata"];
+                let pre = m["pre_tokens"].as_u64();
+                let post = m["post_tokens"].as_u64();
+                let mut notice = "Claude Code compacted the conversation".to_string();
+                if let (Some(pre), Some(post)) = (pre, post) {
+                    notice.push_str(&format!(": {pre} → {post} tokens"));
+                }
+                notice.push('.');
+                let _ = tx.send(AgentEvent::Notice(notice));
+                if let Some(post) = post {
+                    self.context_tokens = post;
+                }
+            }
+            "rate_limit_event" => {
+                let info = &msg["rate_limit_info"];
+                let status = info["status"].as_str().unwrap_or("allowed").to_string();
+                if let Some(e) = self.claude.as_mut()
+                    && e.rate_status != status
+                {
+                    e.rate_status = status;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if let Some(n) = rate_limit_notice(info, now) {
+                        let _ = tx.send(AgentEvent::Notice(n));
+                    }
+                }
+            }
+            // A subagent's tool calls: output lines of its agent row.
+            "assistant" if nested => {
+                let parent = msg["parent_tool_use_id"].as_str().unwrap_or("").to_string();
+                for b in msg["message"]["content"].as_array().into_iter().flatten() {
+                    if b["type"] == "tool_use" {
+                        let (name, input) =
+                            translate(b["name"].as_str().unwrap_or(""), &b["input"]);
+                        let summary = crate::tools::summarize_in(&name, &input, &self.cwd);
+                        let _ = tx.send(AgentEvent::ToolOutput {
+                            id: parent.clone(),
+                            text: format!("{name} {summary}\n"),
+                        });
+                    }
                 }
             }
             "stream_event" if !nested => {
@@ -645,6 +843,14 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Value {
         let input = req["input"].clone();
+        let id = req["tool_use_id"].as_str().unwrap_or("").to_string();
+        match req["tool_name"].as_str().unwrap_or("") {
+            "AskUserQuestion" => return self.claude_question(id, input, tx, cancel).await,
+            "ExitPlanMode" => return self.claude_plan(id, input, tx, cancel).await,
+            // Planning first is always fine.
+            "EnterPlanMode" => return json!({ "behavior": "allow", "updatedInput": input }),
+            _ => {}
+        }
         let (name, shown) = translate(req["tool_name"].as_str().unwrap_or(""), &input);
         let suggestions = &req["permission_suggestions"];
         let (reply, rx) = oneshot::channel();
@@ -677,6 +883,77 @@ impl Agent {
                 "behavior": "deny",
                 "message": "The user denied this tool call.",
             }),
+        }
+    }
+
+    /// AskUserQuestion: the question card; the answers go back in its input.
+    async fn claude_question(
+        &mut self,
+        id: String,
+        input: Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Value {
+        let questions = match crate::ask::parse(&input) {
+            Ok(q) => q,
+            Err(e) => return json!({ "behavior": "deny", "message": format!("{e:#}") }),
+        };
+        let (reply, rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::Question {
+            id,
+            questions: questions.clone(),
+            reply,
+        });
+        let answers = tokio::select! {
+            _ = cancel.cancelled() => {
+                return json!({ "behavior": "deny", "message": "Cancelled by user." });
+            }
+            a = rx => a.unwrap_or_default(),
+        };
+        match answered_input(&input, &answers) {
+            Some(updated) => json!({ "behavior": "allow", "updatedInput": updated }),
+            None => json!({
+                "behavior": "deny",
+                "message": crate::ask::format_answers(&questions, &answers),
+            }),
+        }
+    }
+
+    /// ExitPlanMode: the plan card. Approved, the session goes back to the
+    /// mode it was in before plan mode.
+    async fn claude_plan(
+        &mut self,
+        id: String,
+        input: Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Value {
+        let plan = input["plan"].as_str().unwrap_or("").to_string();
+        let (reply, rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::PlanApproval { id, plan, reply });
+        let reply = tokio::select! {
+            _ = cancel.cancelled() => {
+                return json!({ "behavior": "deny", "message": "Cancelled by user." });
+            }
+            r = rx => r.unwrap_or(PlanReply::KeepPlanning(String::new())),
+        };
+        match reply {
+            PlanReply::Approve => {
+                let back = match self.pre_plan_mode {
+                    Mode::Plan => Mode::Default,
+                    m => m,
+                };
+                json!({
+                    "behavior": "allow",
+                    "updatedInput": input,
+                    "updatedPermissions": [
+                        { "type": "setMode", "mode": mode_flag(back), "destination": "session" }
+                    ],
+                })
+            }
+            PlanReply::KeepPlanning(feedback) => {
+                json!({ "behavior": "deny", "message": keep_planning(&feedback) })
+            }
         }
     }
 }
@@ -752,6 +1029,41 @@ mod tests {
         assert_eq!(h.len(), 3);
         assert_eq!(h[1].content.len(), 2);
         assert_eq!(h[2].content.len(), 2);
+    }
+
+    #[test]
+    fn answers_go_back_keyed_by_question() {
+        let input = json!({ "questions": [{ "question": "A?" }, { "question": "B?" }] });
+        let u = answered_input(&input, &vec![None, Some("Yes".into())]).unwrap();
+        assert_eq!(u["answers"], json!({ "B?": "Yes" }));
+        assert_eq!(u["questions"], input["questions"]);
+        assert!(answered_input(&input, &vec![None, Some("  ".into())]).is_none());
+    }
+
+    #[test]
+    fn modes_round_trip() {
+        for m in Mode::ALL {
+            assert_eq!(parse_mode(mode_flag(m)), Some(m));
+        }
+        assert_eq!(parse_mode("dontAsk"), None);
+    }
+
+    #[test]
+    fn rate_limits_become_notices() {
+        let ok = json!({ "status": "allowed", "rateLimitType": "five_hour" });
+        assert_eq!(rate_limit_notice(&ok, 0), None);
+        let warn = json!({ "status": "allowed_warning", "rateLimitType": "seven_day",
+            "resetsAt": 100 + 3 * 3600 + 5 * 60,
+            "unifiedWindows": { "seven_day": { "utilization": 0.8 } } });
+        assert_eq!(
+            rate_limit_notice(&warn, 100).unwrap(),
+            "Close to the Claude weekly limit (80% used); resets in 3h 5m."
+        );
+        let hit = json!({ "status": "rejected", "rateLimitType": "five_hour", "resetsAt": 160 });
+        assert_eq!(
+            rate_limit_notice(&hit, 100).unwrap(),
+            "Claude 5-hour limit reached; resets in 1m."
+        );
     }
 
     #[test]

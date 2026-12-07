@@ -4643,3 +4643,149 @@ async fn claude_code_engine_maps_events_and_permissions() {
     let second = args.lines().nth(1).unwrap();
     assert!(second.contains("--model sonnet --resume cc-1"), "{second}");
 }
+
+/// A `claude` that asks a question, enters plan mode and shows a plan, runs
+/// a subagent and warns about the rate limit; `/compact` compacts.
+const FAKE_CLAUDE_INTERACTIVE: &str = r#"#!/usr/bin/env python3
+import json, sys
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def ask(rid, tool, inp):
+    out({"type": "control_request", "request_id": rid, "request": {"subtype": "can_use_tool", "tool_name": tool, "input": inp, "tool_use_id": "u-" + rid}})
+    return json.loads(sys.stdin.readline())["response"]["response"]
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "control_request":
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+        continue
+    if m["type"] != "user":
+        continue
+    text = m["message"]["content"][-1]["text"]
+    out({"type": "system", "subtype": "init", "session_id": "cc-2", "permissionMode": "default"})
+    if text.startswith("/compact"):
+        open("compact.txt", "w").write(text)
+        out({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "manual", "pre_tokens": 2000, "post_tokens": 300}})
+        out({"type": "result", "subtype": "success", "is_error": False, "usage": {}})
+        continue
+    out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning", "rateLimitType": "five_hour", "utilization": 0.9}})
+    q = {"questions": [{"question": "Which color?", "header": "Color", "multiSelect": False, "options": [{"label": "Red", "description": ""}, {"label": "Blue", "description": ""}]}]}
+    a = ask("q1", "AskUserQuestion", q)
+    open("answer.txt", "w").write(json.dumps(a))
+    a = ask("e1", "EnterPlanMode", {})
+    out({"type": "system", "subtype": "status", "status": None, "permissionMode": "plan"})
+    a = ask("x1", "ExitPlanMode", {"plan": "1. paint it"})
+    open("plan1.txt", "w").write(json.dumps(a))
+    a = ask("x2", "ExitPlanMode", {"plan": "1. paint it red"})
+    open("plan2.txt", "w").write(json.dumps(a))
+    out({"type": "system", "subtype": "status", "status": None, "permissionMode": "acceptEdits"})
+    out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_use", "id": "task1", "name": "Task", "input": {"description": "look around", "prompt": "find it"}}]}})
+    out({"type": "assistant", "parent_tool_use_id": "task1", "message": {"content": [{"type": "tool_use", "id": "sub1", "name": "Read", "input": {"file_path": "a.txt"}}]}})
+    out({"type": "user", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_result", "tool_use_id": "task1", "content": "found"}]}})
+    out({"type": "result", "subtype": "success", "is_error": False, "usage": {}})
+"#;
+
+#[tokio::test]
+async fn claude_code_engine_questions_plans_subagents_and_compact() {
+    use std::os::unix::fs::PermissionsExt;
+    isolate_sessions();
+    let dir = TempDir::new();
+    let script = dir.path().join("fake-claude");
+    std::fs::write(&script, FAKE_CLAUDE_INTERACTIVE).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = ProviderConfig::new(
+        "cc",
+        ApiKind::ClaudeCode,
+        script.to_str().unwrap(),
+        "default",
+    );
+    let mut agent = Agent::new(cfg, dir.path().to_path_buf());
+    agent.set_mode(Mode::AcceptEdits);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let seen = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        let mut plans = 0;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                AgentEvent::Question {
+                    questions, reply, ..
+                } => {
+                    seen.push(format!("question:{}", questions[0].question));
+                    let _ = reply.send(vec![Some("Blue".into())]);
+                }
+                AgentEvent::PlanApproval { plan, reply, .. } => {
+                    seen.push(format!("plan:{plan}"));
+                    plans += 1;
+                    let _ = reply.send(if plans == 1 {
+                        PlanReply::KeepPlanning("make it red".into())
+                    } else {
+                        PlanReply::Approve
+                    });
+                }
+                AgentEvent::ModeChanged(m) => seen.push(format!("mode:{}", m.label())),
+                AgentEvent::Notice(n) => seen.push(format!("notice:{n}")),
+                AgentEvent::ToolOutput { id, text } => seen.push(format!("out:{id}:{text}")),
+                AgentEvent::PermissionRequest { tool, .. } => seen.push(format!("ask:{tool}")),
+                _ => {}
+            }
+        }
+        seen
+    });
+    assert!(agent.run_turn("go", &tx, &CancellationToken::new()).await);
+    drop(tx);
+    let seen = seen.await.unwrap();
+    let at = |s: &str| {
+        seen.iter()
+            .position(|x| x.starts_with(s))
+            .unwrap_or_else(|| panic!("{s} not in {seen:?}"))
+    };
+    assert!(seen[at("notice:Close to the Claude 5-hour limit (90% used)")].ends_with('.'));
+    at("question:Which color?");
+    assert!(at("mode:Plan") < at("plan:1. paint it"));
+    at("plan:1. paint it red");
+    assert!(at("mode:Accept edits") > at("mode:Plan"), "{seen:?}");
+    assert!(
+        seen.contains(&"out:task1:read a.txt\n".to_string()),
+        "{seen:?}"
+    );
+    // No permission card for the planning tools.
+    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
+    let read = |f: &str| std::fs::read_to_string(dir.path().join(f)).unwrap();
+    let answer: serde_json::Value = serde_json::from_str(&read("answer.txt")).unwrap();
+    assert_eq!(answer["behavior"], "allow");
+    assert_eq!(answer["updatedInput"]["answers"]["Which color?"], "Blue");
+    let plan1: serde_json::Value = serde_json::from_str(&read("plan1.txt")).unwrap();
+    assert_eq!(plan1["behavior"], "deny");
+    assert!(plan1["message"].as_str().unwrap().contains("make it red"));
+    let plan2: serde_json::Value = serde_json::from_str(&read("plan2.txt")).unwrap();
+    assert_eq!(plan2["behavior"], "allow");
+    // Back to the mode from before plan mode.
+    assert_eq!(plan2["updatedPermissions"][0]["mode"], "acceptEdits");
+    assert_eq!(agent.mode, Mode::AcceptEdits);
+
+    // `/compact` goes to Claude Code, and stays out of the history.
+    let before = agent.history.len();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let notices = tokio::spawn(async move {
+        let mut n = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::Notice(t) = ev {
+                n.push(t);
+            }
+        }
+        n
+    });
+    assert!(
+        agent
+            .compact_claude_code(Some("keep the colors"), &tx, &CancellationToken::new())
+            .await
+    );
+    drop(tx);
+    assert_eq!(
+        notices.await.unwrap(),
+        ["Claude Code compacted the conversation: 2000 → 300 tokens."]
+    );
+    assert_eq!(read("compact.txt"), "/compact keep the colors");
+    assert_eq!(agent.history.len(), before);
+    assert_eq!(agent.context_tokens, 300);
+}
