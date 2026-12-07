@@ -1,6 +1,13 @@
 //! The conversation: its items and how each one renders.
 
+use std::ops::Range;
+use std::time::Duration;
+
+use gpui_kit::component::{Icon, spinner::Spinner};
+
 use super::*;
+use crate::icons::Lucide;
+use crate::style::Palette;
 
 pub(crate) enum Item {
     User {
@@ -8,9 +15,21 @@ pub(crate) enum Item {
         images: Vec<Arc<Image>>,
         /// The checkpoint this prompt started, if it can be rewound to.
         checkpoint: Option<u32>,
+        /// How long the turn it started ran; `None` for one still running or
+        /// loaded from a saved session.
+        elapsed: Option<Duration>,
+        /// Whether the turn's work shows instead of "Worked for …".
+        show_work: bool,
     },
-    Assistant(Entity<TextViewState>),
-    Thinking(String),
+    Assistant {
+        view: Entity<TextViewState>,
+        /// The markdown, for Copy.
+        text: String,
+    },
+    Thinking {
+        text: String,
+        expanded: bool,
+    },
     Tool {
         id: String,
         name: String,
@@ -90,81 +109,466 @@ impl DiffView {
                     .size_full(),
             )
     }
+}
 
-    pub(crate) fn stats(&self) -> String {
-        format!("+{} −{}", self.added, self.removed)
+/// What an item is, for laying out the transcript.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Kind {
+    User,
+    Assistant,
+    Thinking,
+    Tool,
+    Error,
+    Notice,
+}
+
+impl Item {
+    pub(crate) fn kind(&self) -> Kind {
+        match self {
+            Item::User { .. } => Kind::User,
+            Item::Assistant { .. } => Kind::Assistant,
+            Item::Thinking { .. } => Kind::Thinking,
+            Item::Tool { .. } => Kind::Tool,
+            Item::Error(_) => Kind::Error,
+            Item::Notice(_) => Kind::Notice,
+        }
+    }
+}
+
+/// One line of the laid-out transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Row {
+    Item(usize),
+    /// Two or more tool calls in a row, with the thoughts between them,
+    /// under one summary line ("Explored 2 items, Ran 2 commands").
+    Tools(Range<usize>),
+    /// What a finished turn did before its answer, behind "Worked for …".
+    Work {
+        user: usize,
+        range: Range<usize>,
+    },
+}
+
+/// Lays out the transcript as ZCode does: each finished turn folds the work
+/// before its answer under its prompt, and runs of tool calls fold into a
+/// summary line. The turn still running stays open.
+pub(crate) fn layout(kinds: &[Kind], running: bool) -> Vec<Row> {
+    let first_user = kinds
+        .iter()
+        .position(|k| *k == Kind::User)
+        .unwrap_or(kinds.len());
+    let mut rows = group(kinds, 0..first_user);
+    let mut user = first_user;
+    while user < kinds.len() {
+        let end = kinds[user + 1..]
+            .iter()
+            .position(|k| *k == Kind::User)
+            .map_or(kinds.len(), |p| user + 1 + p);
+        rows.push(Row::Item(user));
+        let body = user + 1..end;
+        if running && end == kinds.len() {
+            rows.extend(group(kinds, body));
+        } else {
+            // The answer: the text (and errors, notices) after the last
+            // tool call or thought.
+            let mut answer = end;
+            while answer > body.start
+                && matches!(
+                    kinds[answer - 1],
+                    Kind::Assistant | Kind::Error | Kind::Notice
+                )
+            {
+                answer -= 1;
+            }
+            let work = body.start..answer;
+            if kinds[work.clone()]
+                .iter()
+                .any(|k| matches!(k, Kind::Tool | Kind::Thinking))
+            {
+                rows.push(Row::Work { user, range: work });
+            } else {
+                rows.extend(group(kinds, work));
+            }
+            rows.extend((answer..end).map(Row::Item));
+        }
+        user = end;
+    }
+    rows
+}
+
+/// The items of `range`, with runs holding two or more tool calls folded.
+pub(crate) fn group(kinds: &[Kind], range: Range<usize>) -> Vec<Row> {
+    let mut rows = Vec::new();
+    let mut i = range.start;
+    while i < range.end {
+        if !matches!(kinds[i], Kind::Tool | Kind::Thinking) {
+            rows.push(Row::Item(i));
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < range.end && matches!(kinds[j], Kind::Tool | Kind::Thinking) {
+            j += 1;
+        }
+        if kinds[i..j].iter().filter(|k| **k == Kind::Tool).count() >= 2 {
+            rows.push(Row::Tools(i..j));
+        } else {
+            rows.extend((i..j).map(Row::Item));
+        }
+        i = j;
+    }
+    rows
+}
+
+/// "Explored 2 items, Ran 2 commands, Edited 1 file" for these tool calls.
+pub(crate) fn summarize_tools<'a>(names: impl IntoIterator<Item = &'a str>) -> String {
+    // (count, singular, plural), in the order ZCode lists them.
+    let mut counts = [
+        (0, "Explored 1 item", "Explored {} items"),
+        (0, "Ran 1 command", "Ran {} commands"),
+        (0, "Edited 1 file", "Edited {} files"),
+        (0, "Searched the web once", "Searched the web {} times"),
+        (0, "Ran 1 agent", "Ran {} agents"),
+        (0, "Used 1 tool", "Used {} tools"),
+    ];
+    for name in names {
+        let at = match name {
+            "read" | "glob" | "grep" | "bash_output" => 0,
+            "bash" => 1,
+            "edit" | "write" => 2,
+            "web_fetch" | "web_search" => 3,
+            tools::AGENT_TOOL => 4,
+            _ => 5,
+        };
+        counts[at].0 += 1;
+    }
+    counts
+        .iter()
+        .filter(|(n, ..)| *n > 0)
+        .map(|(n, one, many)| {
+            if *n == 1 {
+                one.to_string()
+            } else {
+                many.replace("{}", &n.to_string())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// "43s", "2m 5s", "1h 3m".
+pub(crate) fn duration_label(d: Duration) -> String {
+    let secs = d.as_secs();
+    match secs {
+        0..60 => format!("{}s", secs.max(1)),
+        60..3600 => format!("{}m {}s", secs / 60, secs % 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// How a tool call reads in its row: the verb ZCode puts before it.
+fn tool_verb(name: &str, done: bool) -> &str {
+    let (past, now) = match name {
+        "read" => ("Read", "Reading"),
+        "write" => ("Wrote", "Writing"),
+        "edit" => ("Edited", "Editing"),
+        "bash" => ("Ran", "Running"),
+        "bash_output" => ("Read output", "Reading output"),
+        "kill_shell" => ("Stopped", "Stopping"),
+        "glob" | "grep" => ("Searched", "Searching"),
+        "web_fetch" => ("Fetched", "Fetching"),
+        "web_search" => ("Searched the web", "Searching the web"),
+        "todo_write" => ("Updated todos", "Updating todos"),
+        tools::AGENT_TOOL => ("Agent", "Agent"),
+        "skill" => ("Used skill", "Using skill"),
+        "ask_user_question" => ("Asked", "Asking"),
+        "enter_plan_mode" => ("Entered plan mode", "Entering plan mode"),
+        "exit_plan_mode" => ("Proposed a plan", "Proposing a plan"),
+        other => (other, other),
+    };
+    if done { past } else { now }
+}
+
+/// The icon and color of a file by its extension, as ZCode tints them.
+fn file_icon(path: &str) -> (Lucide, Hsla) {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let color = |hex: u32| -> Hsla { gpui::rgb(hex).into() };
+    match ext.as_str() {
+        "json" | "toml" | "yaml" | "yml" | "lock" => (Lucide::Braces, color(0xf59e0b)),
+        "md" | "mdx" | "txt" => (Lucide::Info, color(0x3b82f6)),
+        "rs" => (Lucide::FileCode, color(0xf97316)),
+        "ts" | "tsx" => (Lucide::FileCode, color(0x3b82f6)),
+        "js" | "jsx" | "mjs" | "cjs" => (Lucide::FileCode, color(0xeab308)),
+        "py" => (Lucide::FileCode, color(0x60a5fa)),
+        "go" => (Lucide::FileCode, color(0x22d3ee)),
+        "html" | "css" | "scss" | "swift" | "kt" | "java" | "c" | "h" | "cpp" | "sh" => {
+            (Lucide::FileCode, color(0xa78bfa))
+        }
+        _ => (Lucide::FileText, color(0x9ca3af)),
     }
 }
 
 impl AgentexApp {
+    /// The transcript's rows, laid out ZCode's way.
+    pub(crate) fn render_transcript(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let kinds: Vec<Kind> = self.items.iter().map(Item::kind).collect();
+        let mut rows: Vec<AnyElement> = layout(&kinds, self.running)
+            .into_iter()
+            .map(|row| self.render_row(row, &kinds, cx))
+            .collect();
+        if self.running && !self.tool_in_flight() {
+            let p = style::palette(cx);
+            rows.push(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(p.faint)
+                    .child(Spinner::new().xsmall().color(p.faint))
+                    .child("Working…")
+                    .into_any_element(),
+            );
+        }
+        rows
+    }
+
+    /// Whether a tool call is waiting for its result: its row has a spinner.
+    fn tool_in_flight(&self) -> bool {
+        self.items
+            .iter()
+            .rev()
+            .take_while(|item| !matches!(item, Item::User { .. }))
+            .any(|item| matches!(item, Item::Tool { output: None, .. }))
+    }
+
+    fn render_row(&self, row: Row, kinds: &[Kind], cx: &mut Context<Self>) -> AnyElement {
+        match row {
+            Row::Item(ix) => self.render_item(ix, &self.items[ix], cx),
+            Row::Tools(range) => self.render_tool_group(range, cx),
+            Row::Work { user, range } => self.render_work(user, range, kinds, cx),
+        }
+    }
+
+    /// "Worked for 43s ›" over a finished turn's work, which a click opens.
+    fn render_work(
+        &self,
+        user: usize,
+        range: Range<usize>,
+        kinds: &[Kind],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = style::palette(cx);
+        let (elapsed, open) = match &self.items[user] {
+            Item::User {
+                elapsed, show_work, ..
+            } => (*elapsed, *show_work),
+            _ => (None, false),
+        };
+        let label = match elapsed {
+            Some(d) => format!("Worked for {}", duration_label(d)),
+            None => {
+                let steps = kinds[range.clone()]
+                    .iter()
+                    .filter(|k| **k == Kind::Tool)
+                    .count();
+                match steps {
+                    0 => "Thought it through".to_string(),
+                    1 => "Worked through 1 step".to_string(),
+                    n => format!("Worked through {n} steps"),
+                }
+            }
+        };
+        let header = h_flex()
+            .id(("work", user))
+            .w_full()
+            .gap_1()
+            .pb_2()
+            .border_b_1()
+            .border_color(p.border)
+            .cursor_pointer()
+            .text_sm()
+            .text_color(p.muted)
+            .hover(|d| d.text_color(p.text))
+            .child(label)
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall(),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(Item::User { show_work, .. }) = this.items.get_mut(user) {
+                    *show_work = !*show_work;
+                    cx.notify();
+                }
+            }));
+        v_flex()
+            .w_full()
+            .gap_3()
+            .child(header)
+            .when(open, |col| {
+                col.children(
+                    group(kinds, range)
+                        .into_iter()
+                        .map(|row| self.render_row(row, kinds, cx)),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// A run of tool calls: its summary line, and the calls under a guide
+    /// line when open. The run still going stays open.
+    fn render_tool_group(&self, range: Range<usize>, cx: &mut Context<Self>) -> AnyElement {
+        let p = style::palette(cx);
+        let start = range.start;
+        let live = self.running && range.end == self.items.len();
+        let open = live || self.expanded_groups.contains(&start);
+        let summary = summarize_tools(self.items[range.clone()].iter().filter_map(|i| match i {
+            Item::Tool { name, .. } => Some(name.as_str()),
+            _ => None,
+        }));
+        let failed = self.items[range.clone()].iter().any(|i| {
+            matches!(
+                i,
+                Item::Tool {
+                    output: Some((_, true)),
+                    ..
+                }
+            )
+        });
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .id(("tools", start))
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .hover(|d| d.text_color(p.text))
+                    .child(Icon::new(Lucide::Terminal).small())
+                    .child(summary)
+                    .when(failed && !open, |row| {
+                        row.child(
+                            Icon::new(IconName::CircleAlert)
+                                .xsmall()
+                                .text_color(cx.theme().danger),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.expanded_groups.remove(&start) {
+                            this.expanded_groups.insert(start);
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(open, |col| {
+                col.child(
+                    v_flex()
+                        .ml(px(7.))
+                        .pl_4()
+                        .gap_2()
+                        .border_l_1()
+                        .border_color(p.border)
+                        .children(range.map(|ix| self.render_item(ix, &self.items[ix], cx))),
+                )
+            })
+            .into_any_element()
+    }
+
     pub(crate) fn render_item(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
+        let p = style::palette(cx);
         match item {
             Item::User {
                 text,
                 images,
                 checkpoint,
-            } => {
-                let group = SharedString::from(format!("user-{ix}"));
-                let id = checkpoint.filter(|_| !self.running);
-                let menu = id.filter(|id| self.rewind_menu == Some(*id));
+                ..
+            } => self.render_user(ix, text, images, *checkpoint, &p, cx),
+            Item::Assistant { view, text } => {
+                let group = SharedString::from(format!("assistant-{ix}"));
+                let copy = text.clone();
+                // Fork from after this answer: before the next prompt.
+                let fork_at = self.items[ix + 1..].iter().find_map(|i| match i {
+                    Item::User { checkpoint, .. } => Some(*checkpoint),
+                    _ => None,
+                });
                 v_flex()
                     .w_full()
-                    .items_end()
                     .gap_1()
                     .group(group.clone())
-                    .when(!images.is_empty(), |col| {
-                        col.child(h_flex().gap_2().flex_wrap().justify_end().children(
-                            images.iter().map(|image| {
-                                img(image.clone())
-                                    .max_w(px(240.))
-                                    .max_h(px(180.))
-                                    .rounded_lg()
-                                    .object_fit(ObjectFit::Contain)
-                            }),
-                        ))
-                    })
-                    .when(!text.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .max_w(relative(0.8))
-                                .px_3()
-                                .py_2()
-                                .rounded_xl()
-                                .bg(style::palette(cx).raised)
-                                .child(text.clone()),
-                        )
-                    })
-                    .when_some(id.filter(|_| menu.is_none()), |col, id| {
-                        col.child(
-                            div()
-                                .invisible()
-                                .group_hover(group.clone(), |s| s.visible())
-                                .child(
-                                    Button::new(("rewind", ix))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Rewind")
-                                        .tooltip("Go back to before this message")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.rewind_menu = Some(id);
+                    .child(TextView::new(view).selectable(true))
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .invisible()
+                            .group_hover(group, |s| s.visible())
+                            .child(
+                                sidebar::icon_button(("copy-answer", ix), IconName::Copy, "Copy")
+                                    .xsmall()
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy.clone(),
+                                        ))
+                                    }),
+                            )
+                            .when(!self.running && fork_at != Some(None), |row| {
+                                row.child(
+                                    sidebar::icon_button(
+                                        ("fork-answer", ix),
+                                        Lucide::GitFork,
+                                        "Fork from here: go on in a new session from this answer",
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.session.send(Command::Fork(fork_at.flatten()));
                                             cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
-                    .when_some(menu, |col, id| col.child(self.render_rewind_menu(id, cx)))
+                                        },
+                                    )),
+                                )
+                            }),
+                    )
                     .into_any_element()
             }
-            Item::Assistant(state) => TextView::new(state).selectable(true).into_any_element(),
-            Item::Thinking(text) => div()
-                .text_sm()
-                .italic()
-                .text_color(theme.muted_foreground)
-                .pl_3()
-                .border_l_2()
-                .border_color(theme.border)
-                .child(last_lines(text, 3))
+            Item::Thinking { text, expanded } => v_flex()
+                .id(("thinking", ix))
+                .w_full()
+                .gap_1()
+                .cursor_pointer()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(div().flex_none().text_color(p.muted).child("Thought"))
+                        .when(!*expanded, |row| {
+                            row.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(p.faint)
+                                    .child(text.trim().lines().next().unwrap_or("").to_string()),
+                            )
+                        }),
+                )
+                .when(*expanded, |col| {
+                    col.child(
+                        div()
+                            .text_sm()
+                            .italic()
+                            .text_color(p.muted)
+                            .child(text.trim().to_string()),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(Item::Thinking { expanded, .. }) = this.items.get_mut(ix) {
+                        *expanded = !*expanded;
+                        cx.notify();
+                    }
+                }))
                 .into_any_element(),
             Item::Tool {
                 name,
@@ -176,88 +580,92 @@ impl AgentexApp {
                 expanded,
                 ..
             } => {
-                let (dot, color) = match output {
-                    None => ("○", theme.muted_foreground),
-                    Some((_, false)) => ("●", theme.success),
-                    Some((_, true)) => ("●", theme.danger),
-                };
-                let mut col = v_flex().w_full().gap_1().child(
-                    h_flex()
-                        .id(("tool", ix))
-                        .gap_2()
-                        .cursor_pointer()
-                        .text_sm()
-                        .child(div().text_color(color).child(dot))
+                let theme = cx.theme();
+                let failed = matches!(output, Some((_, true)));
+                let verb_color = if failed { theme.danger } else { p.muted };
+                let file = matches!(name.as_str(), "read" | "write" | "edit");
+                let done = output.is_some() || !self.running;
+                let mut row = h_flex()
+                    .id(("tool", ix))
+                    .w_full()
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_sm()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(verb_color)
+                            .when_some(agent_color.as_deref().and_then(type_color), |d, c| {
+                                d.text_color(c)
+                            })
+                            .child(tool_verb(name, done).to_string()),
+                    );
+                if file {
+                    let (icon, tint) = file_icon(summary);
+                    row = row
+                        .child(Icon::new(icon).small().text_color(tint))
+                        .child(div().min_w_0().truncate().child(summary.clone()));
+                } else if !summary.is_empty() {
+                    row = row.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(p.faint)
+                            .when(name == "bash", |d| {
+                                d.font_family(theme.mono_font_family.clone())
+                            })
+                            .child(summary.clone()),
+                    );
+                }
+                if let Some(d) = diff {
+                    row = row
                         .child(
                             div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .when_some(agent_color.as_deref().and_then(type_color), |d, c| {
-                                    d.text_color(c)
-                                })
-                                .child(name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_color(theme.muted_foreground)
-                                .child(summary.clone()),
-                        )
-                        .children(diff.as_ref().map(|d| {
-                            div()
-                                .font_family(theme.mono_font_family.clone())
+                                .flex_none()
                                 .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(d.stats())
-                        }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(Item::Tool { expanded, .. }) = this.items.get_mut(ix) {
-                                *expanded = !*expanded;
-                                cx.notify();
-                            }
-                        })),
-                );
+                                .text_color(theme.success)
+                                .child(format!("+{}", d.added)),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(format!("−{}", d.removed)),
+                        );
+                }
+                if !done {
+                    row = row.child(Spinner::new().xsmall().color(p.faint));
+                }
+                let row = row.on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(Item::Tool { expanded, .. }) = this.items.get_mut(ix) {
+                        *expanded = !*expanded;
+                        cx.notify();
+                    }
+                }));
+                let mut col = v_flex().w_full().gap_1().child(row);
                 if let (Some(d), true) = (diff, *expanded) {
-                    col = col.child(div().ml_4().child(d.render(cx)));
+                    col = col.child(d.render(cx));
                 }
                 // A running command shows the end of its output as it comes.
                 if output.is_none() && !live.trim().is_empty() {
-                    col = col.child(
-                        div()
-                            .ml_4()
-                            .p_2()
-                            .rounded_md()
-                            .bg(theme.muted)
-                            .text_xs()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_color(theme.muted_foreground)
-                            .child(last_lines(live, LIVE_LINES)),
-                    );
+                    col = col.child(output_box(&last_lines(live, LIVE_LINES), false, &p, cx));
                 }
                 // A successful write/edit's diff says more than its one-line result.
-                let show_output = diff.is_none() || output.as_ref().is_some_and(|(_, e)| *e);
+                let show_output = diff.is_none() || failed;
                 if let (Some((content, is_error)), true, true) = (output, *expanded, show_output) {
-                    col = col.child(
-                        div()
-                            .ml_4()
-                            .p_2()
-                            .rounded_md()
-                            .bg(theme.muted)
-                            .text_xs()
-                            .font_family(theme.mono_font_family.clone())
-                            .when(*is_error, |d| d.text_color(theme.danger))
-                            .child(first_lines(content, 40)),
-                    );
+                    col = col.child(output_box(&first_lines(content, 40), *is_error, &p, cx));
                 }
                 col.into_any_element()
             }
-            Item::Error(e) => div()
+            Item::Error(e) => h_flex()
+                .w_full()
+                .gap_2()
+                .items_start()
                 .text_sm()
-                .text_color(theme.danger)
-                .child(e.clone())
+                .text_color(cx.theme().danger)
+                .child(Icon::new(IconName::CircleAlert).small().mt_0p5())
+                .child(div().flex_1().min_w_0().child(e.clone()))
                 .into_any_element(),
             // A one-line notice is centered; a listing (/help, /model
             // list) reads better left-aligned.
@@ -265,10 +673,93 @@ impl AgentexApp {
                 .w_full()
                 .when(!n.contains('\n'), |d| d.text_center())
                 .text_xs()
-                .text_color(theme.muted_foreground)
+                .text_color(p.faint)
                 .child(n.clone())
                 .into_any_element(),
         }
+    }
+
+    fn render_user(
+        &self,
+        ix: usize,
+        text: &SharedString,
+        images: &[Arc<Image>],
+        checkpoint: Option<u32>,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let group = SharedString::from(format!("user-{ix}"));
+        let id = checkpoint.filter(|_| !self.running);
+        let menu = id.filter(|id| self.rewind_menu == Some(*id));
+        let copy = text.to_string();
+        v_flex()
+            .w_full()
+            .items_end()
+            .gap_1()
+            .group(group.clone())
+            .when(!images.is_empty(), |col| {
+                col.child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .justify_end()
+                        .children(images.iter().map(|image| {
+                            img(image.clone())
+                                .max_w(px(240.))
+                                .max_h(px(180.))
+                                .rounded_lg()
+                                .object_fit(ObjectFit::Contain)
+                        })),
+                )
+            })
+            .when(!text.is_empty(), |col| {
+                col.child(
+                    div()
+                        .max_w(relative(0.8))
+                        .px_4()
+                        .py_2p5()
+                        .rounded(px(18.))
+                        .bg(p.raised)
+                        .child(text.clone()),
+                )
+            })
+            .when(menu.is_none(), |col| {
+                col.child(
+                    h_flex()
+                        .gap_0p5()
+                        .invisible()
+                        .group_hover(group.clone(), |s| s.visible())
+                        .when(!text.is_empty(), |row| {
+                            row.child(
+                                sidebar::icon_button(("copy-prompt", ix), IconName::Copy, "Copy")
+                                    .xsmall()
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy.clone(),
+                                        ))
+                                    }),
+                            )
+                        })
+                        .when_some(id, |row, id| {
+                            row.child(
+                                sidebar::icon_button(
+                                    ("rewind", ix),
+                                    IconName::Undo2,
+                                    "Rewind: go back to before this message",
+                                )
+                                .xsmall()
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.rewind_menu = Some(id);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                        }),
+                )
+            })
+            .when_some(menu, |col, id| col.child(self.render_rewind_menu(id, cx)))
+            .into_any_element()
     }
 
     /// The rewind choices under a prompt.
@@ -369,6 +860,8 @@ pub(crate) fn items_from_history(
                         text: text.to_string().into(),
                         images: Vec::new(),
                         checkpoint,
+                        elapsed: None,
+                        show_work: false,
                     })
                 }
                 (Role::User, Block::Image { source }) => {
@@ -377,6 +870,8 @@ pub(crate) fn items_from_history(
                             text: SharedString::default(),
                             images: Vec::new(),
                             checkpoint,
+                            elapsed: None,
+                            show_work: false,
                         });
                         items.len() - 1
                     });
@@ -387,13 +882,19 @@ pub(crate) fn items_from_history(
                     }
                 }
                 (Role::Assistant, Block::Text { text }) => {
-                    let state = cx.new(|cx| TextViewState::markdown(text, cx));
-                    items.push(Item::Assistant(state));
+                    let view = cx.new(|cx| TextViewState::markdown(text, cx));
+                    items.push(Item::Assistant {
+                        view,
+                        text: text.clone(),
+                    });
                 }
                 (Role::Assistant, Block::Thinking { thinking, .. })
                     if !thinking.trim().is_empty() =>
                 {
-                    items.push(Item::Thinking(thinking.clone()))
+                    items.push(Item::Thinking {
+                        text: thinking.clone(),
+                        expanded: false,
+                    })
                 }
                 (_, Block::ToolUse { id, name, input }) => items.push(Item::Tool {
                     id: id.clone(),
@@ -434,6 +935,19 @@ pub(crate) fn items_from_history(
     items
 }
 
+/// Tool output in a muted mono box.
+fn output_box(text: &str, error: bool, p: &Palette, cx: &App) -> impl IntoElement + use<> {
+    div()
+        .w_full()
+        .p_2()
+        .rounded_lg()
+        .bg(p.raised)
+        .text_xs()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_color(if error { cx.theme().danger } else { p.muted })
+        .child(text.to_string())
+}
+
 pub(crate) fn first_lines(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     let mut out = lines.iter().take(n).copied().collect::<Vec<_>>().join("\n");
@@ -446,4 +960,98 @@ pub(crate) fn first_lines(s: &str, n: usize) -> String {
 pub(crate) fn last_lines(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.trim().lines().collect();
     lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{Kind, Row, duration_label, group, layout, summarize_tools, tool_verb};
+    use Kind::*;
+
+    #[test]
+    fn finished_turn_folds_its_work_before_the_answer() {
+        // prompt, thought, two tools, a note in between, a tool, the answer
+        let kinds = [User, Thinking, Tool, Tool, Assistant, Tool, Assistant];
+        assert_eq!(
+            layout(&kinds, false),
+            vec![
+                Row::Item(0),
+                Row::Work {
+                    user: 0,
+                    range: 1..6
+                },
+                Row::Item(6),
+            ]
+        );
+    }
+
+    #[test]
+    fn turn_without_tools_is_not_folded() {
+        let kinds = [User, Assistant, User, Error];
+        assert_eq!(
+            layout(&kinds, false),
+            vec![Row::Item(0), Row::Item(1), Row::Item(2), Row::Item(3)]
+        );
+    }
+
+    #[test]
+    fn running_turn_stays_open_with_tool_runs_grouped() {
+        let kinds = [User, Tool, Assistant, User, Tool, Thinking, Tool, Tool];
+        assert_eq!(
+            layout(&kinds, true),
+            vec![
+                Row::Item(0),
+                Row::Work {
+                    user: 0,
+                    range: 1..2
+                },
+                Row::Item(2),
+                Row::Item(3),
+                Row::Tools(4..8),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_single_tool_is_not_grouped() {
+        let kinds = [Assistant, Tool, Thinking, Assistant, Tool, Tool];
+        assert_eq!(
+            group(&kinds, 0..kinds.len()),
+            vec![
+                Row::Item(0),
+                Row::Item(1),
+                Row::Item(2),
+                Row::Item(3),
+                Row::Tools(4..6),
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_summary_counts_by_kind_in_order() {
+        assert_eq!(
+            summarize_tools(["edit", "read", "bash", "grep", "bash", "todo_write"]),
+            "Explored 2 items, Ran 2 commands, Edited 1 file, Used 1 tool"
+        );
+        assert_eq!(
+            summarize_tools(["agent", "web_search"]),
+            "Searched the web once, Ran 1 agent"
+        );
+    }
+
+    #[test]
+    fn durations_read_like_zcode() {
+        assert_eq!(duration_label(Duration::from_millis(300)), "1s");
+        assert_eq!(duration_label(Duration::from_secs(43)), "43s");
+        assert_eq!(duration_label(Duration::from_secs(125)), "2m 5s");
+        assert_eq!(duration_label(Duration::from_secs(3780)), "1h 3m");
+    }
+
+    #[test]
+    fn running_tools_read_in_the_present() {
+        assert_eq!(tool_verb("bash", true), "Ran");
+        assert_eq!(tool_verb("bash", false), "Running");
+        assert_eq!(tool_verb("mcp__x", false), "mcp__x");
+    }
 }

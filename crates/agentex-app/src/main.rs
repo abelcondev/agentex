@@ -159,6 +159,10 @@ struct AgentexApp {
     items: Vec<Item>,
     todos: Vec<Todo>,
     usage: Usage,
+    /// When the running turn started, for "Worked for …".
+    turn_started: Option<std::time::Instant>,
+    /// Tool groups opened by a click, by their first item.
+    expanded_groups: std::collections::HashSet<usize>,
     /// Tokens the conversation takes in the context window now.
     context_tokens: u64,
     /// The composer's placeholder: it differs on the home screen.
@@ -255,6 +259,8 @@ impl AgentexApp {
             todos: Vec::new(),
             usage: Usage::default(),
             context_tokens: 0,
+            turn_started: None,
+            expanded_groups: Default::default(),
             placeholder: "",
             running: false,
             pending: VecDeque::new(),
@@ -330,6 +336,8 @@ impl AgentexApp {
         self.context_tokens = agent.context_tokens;
         self.todos = agent.todos().to_vec();
         self.items = items_from_history(&agent.history, &agent.checkpoint_marks(), &agent.cwd, cx);
+        self.expanded_groups.clear();
+        self.turn_started = None;
         self.rewind_menu = None;
         self.items
             .extend(rules_error.into_iter().chain(hooks_error).map(Item::Error));
@@ -551,7 +559,10 @@ impl AgentexApp {
             text: text.clone().into(),
             images: attached.iter().map(|a| a.preview.clone()).collect(),
             checkpoint: None,
+            elapsed: None,
+            show_work: false,
         });
+        self.turn_started = Some(std::time::Instant::now());
         self.rewind_menu = None;
         self.running = true;
         self.session.send(Command::Prompt(Prompt {
@@ -642,7 +653,11 @@ impl AgentexApp {
     fn on_event(&mut self, ev: AgentEvent, cx: &mut Context<Self>) {
         let follow = self.at_bottom();
         match ev {
-            AgentEvent::TurnStarted => self.running = true,
+            AgentEvent::TurnStarted => {
+                self.running = true;
+                self.turn_started
+                    .get_or_insert_with(std::time::Instant::now);
+            }
             AgentEvent::FollowupSent { id, text, .. } => {
                 let images = match self.queued.iter().position(|q| q.id == id) {
                     Some(at) => self
@@ -658,6 +673,8 @@ impl AgentexApp {
                     text: text.into(),
                     images,
                     checkpoint: None,
+                    elapsed: None,
+                    show_work: false,
                 });
                 self.rewind_menu = None;
             }
@@ -680,17 +697,23 @@ impl AgentexApp {
                 self.restore_input = Some(texts.join("\n\n"));
             }
             AgentEvent::TextDelta(t) => match self.items.last() {
-                Some(Item::Assistant(state)) => {
-                    state.update(cx, |s, cx| s.push_str(&t, cx));
+                Some(Item::Assistant { .. }) => {
+                    if let Some(Item::Assistant { view, text }) = self.items.last_mut() {
+                        text.push_str(&t);
+                        view.update(cx, |s, cx| s.push_str(&t, cx));
+                    }
                 }
                 _ => {
-                    let state = cx.new(|cx| TextViewState::markdown(&t, cx));
-                    self.items.push(Item::Assistant(state));
+                    let view = cx.new(|cx| TextViewState::markdown(&t, cx));
+                    self.items.push(Item::Assistant { view, text: t });
                 }
             },
             AgentEvent::ThinkingDelta(t) => match self.items.last_mut() {
-                Some(Item::Thinking(s)) => s.push_str(&t),
-                _ => self.items.push(Item::Thinking(t)),
+                Some(Item::Thinking { text, .. }) => text.push_str(&t),
+                _ => self.items.push(Item::Thinking {
+                    text: t,
+                    expanded: false,
+                }),
             },
             AgentEvent::ToolCall {
                 id,
@@ -804,6 +827,7 @@ impl AgentexApp {
                 todos,
             } => {
                 self.items = items_from_history(&history, &marks, &self.cwd, cx);
+                self.expanded_groups.clear();
                 self.items.push(Item::Notice(report));
                 self.todos = todos;
                 self.rewind_menu = None;
@@ -821,6 +845,7 @@ impl AgentexApp {
                 self.session_id = session_id;
                 self.refresh_sessions();
                 self.items = items_from_history(&history, &marks, &self.cwd, cx);
+                self.expanded_groups.clear();
                 self.items.push(Item::Notice(report));
                 self.todos = todos;
                 self.rewind_menu = None;
@@ -872,7 +897,7 @@ impl AgentexApp {
                 // The request starts over; drop what it had streamed.
                 while matches!(
                     self.items.last(),
-                    Some(Item::Assistant(_) | Item::Thinking(_))
+                    Some(Item::Assistant { .. } | Item::Thinking { .. })
                 ) {
                     self.items.pop();
                 }
@@ -894,6 +919,17 @@ impl AgentexApp {
             ))),
             AgentEvent::TurnEnded => {
                 self.running = false;
+                // The turn's prompt shows how long it worked.
+                if let Some(started) = self.turn_started.take()
+                    && let Some(Item::User { elapsed, .. }) = self
+                        .items
+                        .iter_mut()
+                        .rev()
+                        .find(|i| matches!(i, Item::User { .. }))
+                    && elapsed.is_none()
+                {
+                    *elapsed = Some(started.elapsed());
+                }
                 // The session was saved (and maybe titled).
                 self.refresh_sessions();
                 // Drop only the prompts nobody waits for any more (a cancelled
