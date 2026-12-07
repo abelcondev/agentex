@@ -301,6 +301,21 @@ impl Run {
     }
 }
 
+impl Run {
+    /// Readies a paused run for `/expert resume`: active work becomes pending
+    /// and nodes that used up their attempts get a fresh set, so the scheduler
+    /// starts them again instead of pausing on them at once.
+    pub fn prepare_resume(&mut self) {
+        self.reset_active();
+        for n in &mut self.nodes {
+            if n.status == Status::Failed {
+                n.status = Status::Pending;
+                n.attempts = 0;
+            }
+        }
+    }
+}
+
 /// Loads expert run `id`.
 pub fn load(id: &str) -> Result<Run> {
     let path = workflow::run_dir(id).join("run.json");
@@ -996,6 +1011,9 @@ async fn graph_phase(
     run.save()?;
     let mut running = FuturesUnordered::new();
     let run_id = run.id.clone();
+    // The first node that used up its attempts: nothing new starts after it,
+    // but the nodes already running finish and keep their results.
+    let mut failed: Option<(String, String)> = None;
     loop {
         let done: HashSet<String> = run
             .nodes
@@ -1004,7 +1022,7 @@ async fn graph_phase(
             .map(|n| n.id.clone())
             .collect();
         // Start what is ready, up to the limit.
-        while running.len() < MAX_CONCURRENT_LOOPS {
+        while failed.is_none() && running.len() < MAX_CONCURRENT_LOOPS {
             let Some(i) = run.nodes.iter().position(|n| {
                 n.status == Status::Pending && n.depends_on.iter().all(|d| done.contains(d))
             }) else {
@@ -1079,16 +1097,15 @@ async fn graph_phase(
                     n.status = Status::Pending;
                 } else {
                     n.status = Status::Failed;
-                    while let Some((_, _, o)) = running.next().await {
-                        outcomes.push(o);
-                    }
-                    run.reset_active();
-                    run.set_phase(phase.id, Status::Pending, Some(format!("node {id} failed")));
-                    run.save()?;
-                    bail!("Workflow exec scheduler paused: node {id} failed: {e}");
+                    failed.get_or_insert((id, e));
                 }
             }
         }
+    }
+    if let Some((id, e)) = failed {
+        run.set_phase(phase.id, Status::Pending, Some(format!("node {id} failed")));
+        run.save()?;
+        bail!("Workflow exec scheduler paused: node {id} failed: {e}");
     }
     if let Some(n) = run.nodes.iter().find(|n| n.status != Status::Completed) {
         bail!(
@@ -1380,6 +1397,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_node_keeps_parallel_work_and_resumes() {
+        session::test_data_dir();
+        let cwd = Path::new("/tmp/expert-failed-node");
+        let fail = Arc::new(Mutex::new(true));
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let (f, s) = (fail.clone(), seen.clone());
+        let spawn: Spawner = Arc::new(move |req: ChildRequest, _| {
+            let label = req.label.clone().unwrap_or_default();
+            s.lock().unwrap().push(label.clone());
+            let slow = req.prompt.contains("Node id: slow");
+            let text = if req.prompt.contains("workflow phase: arch_decompose") {
+                Ok("{\"nodes\":[{\"id\":\"bad\",\"title\":\"Bad\"},{\"id\":\"slow\",\"title\":\"Slow\"}]}".to_string())
+            } else if req.prompt.contains("workflow phase: meta_prompt") {
+                Ok("{\"nodes\":[]}".to_string())
+            } else if req.prompt.contains("workflow phase: final_critic") {
+                Ok("{\"verdict\":\"pass\"}".to_string())
+            } else if req.prompt.contains("Node id: bad") && *f.lock().unwrap() {
+                Err("boom".to_string())
+            } else {
+                Ok(format!("{label} done"))
+            };
+            Box::pin(async move {
+                if slow {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+                ChildOutcome {
+                    text,
+                    tool_uses: 0,
+                    usage: Usage::default(),
+                    files: Vec::new(),
+                    untracked: Vec::new(),
+                }
+            })
+        });
+        let mut run = Run::new("t", cwd, "s1");
+        drive(&mut run, &spawn, &CancellationToken::new(), &|_| {}).await;
+        assert_eq!(run.status, Status::Paused);
+        let node = |run: &Run, id: &str| run.nodes.iter().find(|n| n.id == id).unwrap().clone();
+        assert_eq!(node(&run, "bad").status, Status::Failed);
+        // The node running alongside finished and kept its result.
+        assert_eq!(node(&run, "slow").status, Status::Completed);
+        assert!(run.dir().join("artifacts/exec/slow.md").is_file());
+
+        *fail.lock().unwrap() = false;
+        seen.lock().unwrap().clear();
+        let mut run = load(&run.id).unwrap();
+        assert!(refuse_resume(&run).is_none());
+        run.prepare_resume();
+        drive(&mut run, &spawn, &CancellationToken::new(), &|_| {}).await;
+        assert_eq!(run.status, Status::Completed, "{:?}", run.error);
+        assert_eq!(*seen.lock().unwrap(), vec!["Bad", "Final Critic"]);
+    }
+
+    #[tokio::test]
     async fn runs_every_phase_with_a_reopen() {
         session::test_data_dir();
         let cwd = Path::new("/tmp/expert-test");
@@ -1463,7 +1534,7 @@ mod tests {
         *fail.lock().unwrap() = false;
         let mut run = resolve(None, cwd).unwrap();
         assert!(refuse_resume(&run).is_none());
-        run.reset_active();
+        run.prepare_resume();
         drive(&mut run, &spawn, &CancellationToken::new(), &|_| {}).await;
         assert_eq!(run.status, Status::Completed, "{:?}", run.error);
         // No graph: exec ran as one step.
