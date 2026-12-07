@@ -194,21 +194,24 @@ cargo run -p agentex-app -- /path/to/project      # desktop app
 ```
 
 The provider is chosen in this order: `--provider` / `AGENTEX_PROVIDER`,
-`default` in the config file, then the first preset whose key is in the
-environment (anthropic, deepseek, zai). `--model` / `AGENTEX_MODEL` overrides
+`default` in the config file, then `deepseek` when `DEEPSEEK_API_KEY` is set,
+else `claude-code`. `--model` / `AGENTEX_MODEL` overrides
 the model.
 
 Any provider with an OpenAI-compatible (`api = "openai"`) or
 Anthropic-compatible (`api = "anthropic"`) API works: add it in the app or in
 the config file as shown below.
 
-In the app, click the provider name in the header to open the settings: pick a
-provider or add one (API kind, base URL, model, key). **Fetch models** fills a
-model picker from the provider's `GET /models` (OpenAI-compatible) or
-`GET /v1/models` (Anthropic); when a provider has no such endpoint, type the
-model id. **Save and use** writes the entry to the config file (comments and
-other entries are kept), makes it the default and switches the session to it.
-A key typed there goes to the macOS Keychain (service `agentex`, account = the
+In the app, Settings › Model settings lists the providers on the left (a
+green dot when it has a key or is signed in, orange when it needs one) and
+the chosen one on the right: its base URL and key, or for Claude Code its
+login, and its **model list**, filled from the provider's `GET /models`
+(OpenAI-compatible) or `GET /v1/models` (Anthropic); click a model to make
+it the default, or **Add model** to type an id. **Add provider** creates a
+custom OpenAI- or Anthropic-compatible one. **Save and use** writes the entry
+to the config file (comments and other entries are kept), makes it the
+default and switches the session to it. A key typed there goes to the macOS
+Keychain (service `agentex`, account = the
 provider name), never to the config file.
 
 ### /model, /effort and /mode
@@ -380,11 +383,7 @@ once a second (macOS lets a process capture its own windows).
 
 | Preset | API | Default model |
 |---|---|---|
-| `anthropic` | Anthropic | `claude-opus-5-5` |
 | `deepseek` | OpenAI-compatible | `deepseek-v4-pro` (also `deepseek-flash`) |
-| `deepseek-anthropic` | Anthropic-compatible | `deepseek-v4-pro` |
-| `zai` | Anthropic-compatible | `GLM-5.4` |
-| `zai-openai` | OpenAI-compatible | `GLM-5.4` |
 | `claude-code` | Claude Code (subscription) | `default` (also `opus`, `sonnet`, `haiku`) |
 
 ### Claude Code: your Claude subscription
@@ -407,7 +406,9 @@ memory don't apply (Claude Code's own do).
 agentex --provider claude-code --model sonnet
 ```
 
-Any entry can be overridden or new ones added:
+Any entry can be overridden, and any other provider (Anthropic's API, Z.ai,
+a local server…) added as a custom one, in the app (Settings › Model
+settings › Add provider) or here:
 
 ```toml
 default = "zai"

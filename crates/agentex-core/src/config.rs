@@ -292,55 +292,16 @@ impl SearchApi {
     }
 }
 
-/// Built-in providers, in the order used to pick a default from available keys.
+/// Built-in providers: DeepSeek's API and the user's Claude subscription
+/// through Claude Code. Anything else is added in the config file.
 fn presets() -> Vec<ProviderConfig> {
-    use ApiKind::{Anthropic, Openai};
     vec![
-        ProviderConfig {
-            api_key_env: vec!["ANTHROPIC_API_KEY".into(), "ANTHROPIC_AUTH_TOKEN".into()],
-            api_key_cmd: Some("ant auth print-credentials --access-token".into()),
-            max_tokens: 64_000,
-            context_window: 1_000_000,
-            thinking: true,
-            effort: Some("high".into()),
-            prompt_cache: true,
-            eager_tools: true,
-            fallbacks: true,
-            ..basic(
-                "anthropic",
-                Anthropic,
-                "https://api.anthropic.com",
-                "claude-opus-5-5",
-                "",
-            )
-        },
         basic(
             "deepseek",
-            Openai,
+            ApiKind::Openai,
             "https://api.deepseek.com",
             "deepseek-v4-pro",
             "DEEPSEEK_API_KEY",
-        ),
-        basic(
-            "deepseek-anthropic",
-            Anthropic,
-            "https://api.deepseek.com/anthropic",
-            "deepseek-v4-pro",
-            "DEEPSEEK_API_KEY",
-        ),
-        basic(
-            "zai",
-            Anthropic,
-            "https://api.z.ai/api/anthropic",
-            "GLM-5.4",
-            "ZAI_API_KEY",
-        ),
-        basic(
-            "zai-openai",
-            Openai,
-            "https://api.z.ai/api/paas/v4",
-            "GLM-5.4",
-            "ZAI_API_KEY",
         ),
         // The user's Claude subscription, through their own `claude` login.
         ProviderConfig {
@@ -365,7 +326,7 @@ pub fn config_dir() -> PathBuf {
 impl Config {
     pub fn load() -> Result<Self> {
         let presets = presets();
-        // First preset whose key is in the environment, else anthropic.
+        // DeepSeek when its key is in the environment, else the Claude subscription.
         let detected = presets
             .iter()
             .find(|p| {
@@ -373,7 +334,7 @@ impl Config {
                     .iter()
                     .any(|v| std::env::var(v).is_ok_and(|k| !k.is_empty()))
             })
-            .map_or_else(|| "anthropic".to_string(), |p| p.name.clone());
+            .map_or_else(|| "claude-code".to_string(), |p| p.name.clone());
         let mut providers: BTreeMap<String, ProviderConfig> =
             presets.into_iter().map(|p| (p.name.clone(), p)).collect();
         let path = config_path();
