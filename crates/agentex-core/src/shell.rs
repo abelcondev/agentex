@@ -14,6 +14,9 @@ use tokio_util::sync::CancellationToken;
 
 /// Output kept per background shell; older output is dropped first.
 const MAX_BACKGROUND_BYTES: usize = 1 << 20;
+/// Foreground output kept for the result: more than the 30k-char tool cap
+/// even at 4 bytes a char; the rest is still streamed, but only counted.
+const MAX_FOREGROUND_BYTES: usize = 128 << 10;
 /// A partial line this long is streamed without waiting for its newline.
 const MAX_PENDING_BYTES: usize = 4096;
 
@@ -89,6 +92,7 @@ pub async fn run(
 ) -> Result<String> {
     let (mut child, mut stdout) = spawn(command, cwd)?;
     let mut buf = Vec::new();
+    let mut omitted = 0usize;
     let mut lines = LineSplitter {
         pending: Vec::new(),
     };
@@ -114,7 +118,9 @@ pub async fn run(
                     open = false;
                     continue;
                 }
-                buf.extend_from_slice(&chunk[..n]);
+                let keep = n.min(MAX_FOREGROUND_BYTES.saturating_sub(buf.len()));
+                buf.extend_from_slice(&chunk[..keep]);
+                omitted += n - keep;
                 lines.push(&chunk[..n], on_output);
             }
             status = child.wait(), if !open => {
@@ -127,6 +133,9 @@ pub async fn run(
     let mut out = String::from_utf8_lossy(&buf).into_owned();
     if out.trim().is_empty() {
         out = "(no output)".into();
+    }
+    if omitted > 0 {
+        out.push_str(&format!("\n… [{omitted} more bytes of output omitted]"));
     }
     if !ending.is_empty() {
         out.push('\n');
@@ -430,5 +439,25 @@ mod tests {
         let id = shells.start("sleep 30", &dir).unwrap();
         assert!(shells.kill(&id).unwrap().starts_with("Killed"));
         assert!(shells.kill(&id).is_err());
+    }
+
+    #[tokio::test]
+    async fn foreground_keeps_only_the_head_of_huge_output() {
+        let out = run(
+            "head -c 1000000 /dev/zero | tr '\\0' x",
+            &std::env::temp_dir(),
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        let omitted = 1_000_000 - MAX_FOREGROUND_BYTES;
+        assert!(out.starts_with(&"x".repeat(MAX_FOREGROUND_BYTES)));
+        assert!(
+            out.ends_with(&format!("[{omitted} more bytes of output omitted]")),
+            "{}",
+            &out[out.len() - 80..]
+        );
     }
 }
