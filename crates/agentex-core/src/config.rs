@@ -17,6 +17,10 @@ pub enum ApiKind {
     Anthropic,
     /// OpenAI-compatible Chat Completions (`POST {base_url}/chat/completions`).
     Openai,
+    /// The user's Claude subscription through the official `claude` CLI
+    /// (see [`crate::claude_code`]): Claude Code runs the loop and its own
+    /// tools. `base_url` is the executable (`claude` when empty); no key.
+    ClaudeCode,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -205,6 +209,7 @@ impl ProviderConfig {
         match self.api {
             ApiKind::Anthropic => &["low", "medium", "high", "xhigh", "max"],
             ApiKind::Openai => &["none", "minimal", "low", "medium", "high", "xhigh"],
+            ApiKind::ClaudeCode => &["low", "medium", "high", "xhigh", "max"],
         }
     }
 
@@ -337,6 +342,11 @@ fn presets() -> Vec<ProviderConfig> {
             "GLM-5.4",
             "ZAI_API_KEY",
         ),
+        // The user's Claude subscription, through their own `claude` login.
+        ProviderConfig {
+            context_window: 1_000_000,
+            ..ProviderConfig::new("claude-code", ApiKind::ClaudeCode, "claude", "default")
+        },
     ]
 }
 

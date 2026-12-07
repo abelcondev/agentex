@@ -11,6 +11,9 @@ use crate::config::{ApiKind, Credential, ProviderConfig};
 /// `GET {base_url}/v1/models` (Anthropic, all pages), sorted. Fails when the
 /// provider has no such endpoint; callers then let the user type a model.
 pub async fn list_models(cfg: &ProviderConfig) -> Result<Vec<String>> {
+    if cfg.api == ApiKind::ClaudeCode {
+        return Ok(crate::claude_code::MODELS.map(String::from).to_vec());
+    }
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()?;
@@ -20,6 +23,7 @@ pub async fn list_models(cfg: &ProviderConfig) -> Result<Vec<String>> {
     let mut after: Option<String> = None;
     loop {
         let rb = match cfg.api {
+            ApiKind::ClaudeCode => unreachable!("listed above"),
             ApiKind::Openai => http
                 .get(format!("{base}/models"))
                 .bearer_auth(match &credential {

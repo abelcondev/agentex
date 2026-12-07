@@ -16,6 +16,9 @@ pub(crate) struct PendingPermission {
     pub(crate) allow_always: bool,
     /// Rules "always allow in this project" saves; empty when not offered.
     pub(crate) project_rules: Vec<String>,
+    /// The file they are saved to: `.agentex/config.toml`, or Claude Code's
+    /// `.claude/settings.local.json` in its sessions.
+    pub(crate) rules_file: &'static str,
     /// Description of the subagent asking; `None` for the main agent.
     pub(crate) subagent: Option<String>,
     pub(crate) reply: PermissionReply,
@@ -45,6 +48,11 @@ pub(crate) struct CardOption {
     pub(crate) label: String,
     pub(crate) description: String,
 }
+
+/// Where agentex saves project permission rules.
+pub(crate) const AGENTEX_RULES: &str = ".agentex/config.toml";
+/// Where Claude Code saves them, in its sessions.
+pub(crate) const CLAUDE_RULES: &str = ".claude/settings.local.json";
 
 impl PendingPermission {
     /// The card's choices, in ZCode's order: allow, the "always" ones, deny.
@@ -81,8 +89,9 @@ impl PendingPermission {
                 Decision::AllowProject,
                 "Always allow in this project",
                 format!(
-                    "Adds {} to .agentex/config.toml",
-                    self.project_rules.join(", ")
+                    "Adds {} to {}",
+                    self.project_rules.join(", "),
+                    self.rules_file
                 ),
             ));
         }
@@ -993,6 +1002,7 @@ mod tests {
             diff: None,
             allow_always,
             project_rules: project_rules.iter().map(|r| r.to_string()).collect(),
+            rules_file: super::AGENTEX_RULES,
             subagent: None,
             reply: PermissionReply::Tool(tx),
         }

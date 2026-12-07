@@ -47,6 +47,10 @@ pub struct Session {
     /// The todo list, which compaction removes from the history.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub todos: Vec<Todo>,
+    /// The engine's own conversation id (Claude Code's session id), for a
+    /// session that runs on one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_session: Option<String>,
 }
 
 /// A session without its history, for listings.
@@ -348,6 +352,7 @@ mod tests {
             checkpoints: vec![Checkpoint::new(1, "fix the bug", 0)],
             rewind_notices: Vec::new(),
             todos: Vec::new(),
+            engine_session: None,
         };
         assert_eq!(s.title, "fix the bug");
         s.save().unwrap();

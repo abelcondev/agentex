@@ -385,6 +385,24 @@ once a second (macOS lets a process capture its own windows).
 | `deepseek-anthropic` | Anthropic-compatible | `deepseek-v4-pro` |
 | `zai` | Anthropic-compatible | `GLM-5.4` |
 | `zai-openai` | OpenAI-compatible | `GLM-5.4` |
+| `claude-code` | Claude Code (subscription) | `default` (also `opus`, `sonnet`, `haiku`) |
+
+### Claude Code: your Claude subscription
+
+The `claude-code` preset runs sessions on your own Claude subscription
+through the official `claude` CLI, unmodified: install Claude Code and sign
+in with `claude auth login`. agentex never reads or stores Claude
+credentials; it drives the CLI over its stream-json protocol, so Claude Code
+runs the agent loop and its own tools while agentex shows the transcript,
+diffs and permission cards. `model = "default"` keeps Claude Code's own
+choice; `base_url` is the executable (`claude`). Sessions resume Claude's
+conversation (`--resume`). Compact, fork and rewind are not available in
+these sessions yet; agentex's hooks, skills and memory don't apply (Claude
+Code's own do).
+
+```sh
+agentex --provider claude-code --model sonnet
+```
 
 Any entry can be overridden or new ones added:
 

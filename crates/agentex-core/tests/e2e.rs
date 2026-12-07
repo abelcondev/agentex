@@ -4515,3 +4515,131 @@ async fn expert_runs_every_phase_as_a_turn() {
         "{status:#?}"
     );
 }
+
+/// A stand-in for the `claude` CLI that speaks its stream-json protocol: each
+/// prompt asks to run a bash command, waits for the permission answer, and
+/// reports it. It records its arguments and how many prompts it got.
+const FAKE_CLAUDE: &str = r#"#!/usr/bin/env python3
+import json, sys
+open("args.txt", "a").write(" ".join(sys.argv[1:]) + "\n")
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+turns = 0
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "control_request":
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+        continue
+    if m["type"] != "user":
+        continue
+    turns += 1
+    out({"type": "system", "subtype": "init", "session_id": "cc-1"})
+    out({"type": "stream_event", "parent_tool_use_id": None, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "on it"}}})
+    out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": "on it"}], "usage": {"input_tokens": 10, "cache_read_input_tokens": 90}}})
+    out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_use", "id": "t%d" % turns, "name": "Bash", "input": {"command": "rm -rf build"}}]}})
+    out({"type": "control_request", "request_id": "p%d" % turns, "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf build"},
+         "permission_suggestions": [{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "rm:*"}], "behavior": "allow", "destination": "localSettings"}]}})
+    answer = json.loads(sys.stdin.readline())["response"]["response"]
+    ok = answer["behavior"] == "allow"
+    out({"type": "user", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_result", "tool_use_id": "t%d" % turns, "content": "ran" if ok else answer["message"], "is_error": not ok}]}})
+    out({"type": "result", "subtype": "success", "is_error": False, "result": "done", "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 90}})
+    open("turns.txt", "w").write(str(turns))
+"#;
+
+#[tokio::test]
+async fn claude_code_engine_maps_events_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    isolate_sessions();
+    let dir = TempDir::new();
+    let script = dir.path().join("fake-claude");
+    std::fs::write(&script, FAKE_CLAUDE).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = ProviderConfig::new("cc", ApiKind::ClaudeCode, script.to_str().unwrap(), "opus");
+    let mut agent = Agent::new(cfg, dir.path().to_path_buf());
+
+    for (turn, decision) in [(1, Decision::Allow), (2, Decision::Deny)] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let answer = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(ev) = rx.recv().await {
+                if let AgentEvent::PermissionRequest {
+                    tool,
+                    summary,
+                    project_rules,
+                    reply,
+                    ..
+                } = ev
+                {
+                    seen.push(format!("ask:{tool}:{summary}:{}", project_rules.join(",")));
+                    let _ = reply.send(decision);
+                    continue;
+                }
+                if let Some(d) = describe(&ev) {
+                    seen.push(d);
+                }
+            }
+            seen
+        });
+        assert!(agent.run_turn(format!("prompt {turn}"), &tx, &cancel).await);
+        drop(tx);
+        let seen = answer.await.unwrap();
+        assert!(seen.contains(&"text:on it".to_string()), "{seen:?}");
+        assert!(
+            seen.contains(&"call:bash:rm -rf build".to_string()),
+            "{seen:?}"
+        );
+        assert!(
+            seen.contains(&"ask:bash:rm -rf build:Bash(rm:*)".to_string()),
+            "{seen:?}"
+        );
+        let result = if turn == 1 {
+            "ok:ran"
+        } else {
+            "error:The user denied this tool call."
+        };
+        assert!(seen.contains(&result.to_string()), "{seen:?}");
+    }
+    // One process served both turns, started with the model.
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("turns.txt")).unwrap(),
+        "2"
+    );
+    let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    assert_eq!(args.lines().count(), 1);
+    assert!(args.contains("--model opus"), "{args}");
+    assert!(args.contains("--permission-prompt-tool stdio"), "{args}");
+    // The conversation is kept, with Claude's id to resume it.
+    let saved = agent.to_session();
+    assert_eq!(saved.engine_session.as_deref(), Some("cc-1"));
+    assert_eq!(agent.usage.output_tokens, 10);
+    assert_eq!(agent.context_tokens, 100);
+    let tools: Vec<_> = agent
+        .history
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter(|b| matches!(b, Block::ToolUse { .. }))
+        .collect();
+    assert_eq!(tools.len(), 2);
+
+    // A changed model starts it again, resuming Claude's conversation.
+    agent.provider.model = "sonnet".into();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let drain = tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::PermissionRequest { reply, .. } = ev {
+                let _ = reply.send(Decision::Allow);
+            }
+        }
+    });
+    assert!(
+        agent
+            .run_turn("prompt 3", &tx, &CancellationToken::new())
+            .await
+    );
+    drop(tx);
+    drain.await.unwrap();
+    let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
+    let second = args.lines().nth(1).unwrap();
+    assert!(second.contains("--model sonnet --resume cc-1"), "{second}");
+}
