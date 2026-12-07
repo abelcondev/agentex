@@ -25,8 +25,9 @@ read first.
 `ask_user_question` (ZCode's AskUserQuestion) lets the model ask 1-4
 multiple-choice questions; the answers go back as the tool result. It never
 needs permission and works in every mode, plan mode included. The app shows a
-card with the options (click to pick; a lone single-choice question is
-answered by the click) and an "Other" box for your own answer; Esc skips. The
+card docked on the composer, one question at a time as ZCode does: numbered
+options (click, or a digit; a single-choice pick moves on to the next
+question), a last row to type your own answer, and Dismiss (Esc) to skip. The
 CLI lists numbered options: type a number (comma-separated for a multi-choice
 question) or your own answer; an empty line skips the question and end of
 input skips the rest. Skipped questions are reported to the model as
@@ -308,11 +309,16 @@ conversation rewind the prompt goes back into the message box. In the CLI,
 | Shift+Tab | Cycle the permission mode |
 | ⌘N | New session |
 | ⌘O | Open a folder |
-| Enter / A / P / Esc | On a permission card: allow / allow this session / always allow in this project / deny |
-| Esc | On a question card: skip the questions |
+| 1–9 | On a permission, question or plan card: pick that option |
+| ↑ ↓ / Tab / Shift+Tab | On a card: move between options |
+| Enter | On a card: confirm the highlighted option (on a multiple-choice question: go on) |
+| Space | On a multiple-choice question: toggle the highlighted option |
+| Esc | On a card: deny / dismiss the questions / keep planning; in a card's text field, leave the field |
 
-A permission card takes focus when it appears, so its keys answer it; focus
-goes back to the message box afterwards.
+Permission, question and plan cards sit on top of the composer, numbered as
+in ZCode: a permission card offers Allow, Allow for session, Always allow in
+this project (when it applies) and Deny. A card takes focus when it appears,
+so its keys answer it; focus goes back to the message box afterwards.
 
 ### macOS app bundle
 

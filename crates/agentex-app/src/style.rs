@@ -36,6 +36,8 @@ pub struct Palette {
     pub faint: Hsla,
     /// The "Full access" mode, as ZCode shows it.
     pub warning: Hsla,
+    /// A finished todo.
+    pub success: Hsla,
 }
 
 fn white(a: f32) -> Hsla {
@@ -59,6 +61,7 @@ pub fn palette(cx: &App) -> Palette {
             muted: white(0.6),
             faint: white(0.35),
             warning: rgb(0xf59e0b).into(),
+            success: rgb(0x22c55e).into(),
         }
     } else {
         Palette {
@@ -72,6 +75,7 @@ pub fn palette(cx: &App) -> Palette {
             muted: black(0.6),
             faint: black(0.4),
             warning: rgb(0xd97706).into(),
+            success: rgb(0x16a34a).into(),
         }
     }
 }

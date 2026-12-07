@@ -60,9 +60,8 @@ actions!(
         CycleMode,
         NewSession,
         OpenFolder,
-        Allow,
-        AllowAlways,
-        AllowProject,
+        CardNext,
+        CardPrev,
         Deny,
         SkipQuestions,
         KeepPlanning,
@@ -80,8 +79,7 @@ const FOLLOW_SLACK: f32 = 48.;
 const APP_CONTEXT: &str = "Agentex";
 const COMPOSER_CONTEXT: &str = "Composer";
 const PERMISSION_CONTEXT: &str = "Permission";
-/// The question card's. Not the permission card's: its letter keys would
-/// swallow what is typed in an "Other" answer.
+/// The question card's, which has a text field for a typed answer.
 const QUESTION_CONTEXT: &str = "Question";
 /// The plan approval card's, which also has a text field.
 const PLAN_CONTEXT: &str = "Plan";
@@ -120,9 +118,13 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-b", ToggleSidebar, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-[", GoBack, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-]", GoForward, Some(APP_CONTEXT)),
-        KeyBinding::new("enter", Allow, Some(PERMISSION_CONTEXT)),
-        KeyBinding::new("a", AllowAlways, Some(PERMISSION_CONTEXT)),
-        KeyBinding::new("p", AllowProject, Some(PERMISSION_CONTEXT)),
+        // Digits, arrows and Enter on a card: AgentexApp::card_key.
+        KeyBinding::new("tab", CardNext, Some(PERMISSION_CONTEXT)),
+        KeyBinding::new("shift-tab", CardPrev, Some(PERMISSION_CONTEXT)),
+        KeyBinding::new("tab", CardNext, Some(QUESTION_CONTEXT)),
+        KeyBinding::new("shift-tab", CardPrev, Some(QUESTION_CONTEXT)),
+        KeyBinding::new("tab", CardNext, Some(PLAN_CONTEXT)),
+        KeyBinding::new("shift-tab", CardPrev, Some(PLAN_CONTEXT)),
         KeyBinding::new("escape", Deny, Some(PERMISSION_CONTEXT)),
         KeyBinding::new("escape", SkipQuestions, Some(QUESTION_CONTEXT)),
         KeyBinding::new("escape", KeepPlanning, Some(PLAN_CONTEXT)),
@@ -188,6 +190,10 @@ struct AgentexApp {
     permission_focus: FocusHandle,
     /// Set when a permission card arrives; render moves focus to it.
     focus_permission: bool,
+    /// The highlighted option of the card on top.
+    card_row: usize,
+    /// Whether the todo panel shows the whole list.
+    todos_open: bool,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
     _events: Task<()>,
@@ -273,6 +279,8 @@ impl AgentexApp {
             plan: None,
             permission_focus: cx.focus_handle(),
             focus_permission: false,
+            card_row: 0,
+            todos_open: false,
             input,
             scroll: ScrollHandle::new(),
             _events: events,
@@ -794,6 +802,9 @@ impl AgentexApp {
                     subagent,
                     reply: PermissionReply::Tool(reply),
                 });
+                if self.pending.len() == 1 {
+                    self.card_row = 0;
+                }
                 self.focus_permission = true;
             }
             AgentEvent::HookReview { hooks, reply } => {
@@ -806,6 +817,9 @@ impl AgentexApp {
                     subagent: None,
                     reply: PermissionReply::HookTrust(reply),
                 });
+                if self.pending.len() == 1 {
+                    self.card_row = 0;
+                }
                 self.focus_permission = true;
             }
             AgentEvent::Notice(n) => self.items.push(Item::Notice(n)),
@@ -857,11 +871,15 @@ impl AgentexApp {
             } => {
                 self.questions = Some(PendingQuestions {
                     picked: vec![Vec::new(); questions.len()],
+                    page: 0,
                     questions,
                     // Made in render, which has the window.
                     other: Vec::new(),
                     reply,
                 });
+                if self.pending.is_empty() {
+                    self.card_row = 0;
+                }
                 self.focus_permission = true;
             }
             AgentEvent::PlanApproval { plan, reply, .. } => {
@@ -870,6 +888,9 @@ impl AgentexApp {
                     feedback: None,
                     reply,
                 });
+                if self.pending.is_empty() && self.questions.is_none() {
+                    self.card_row = 0;
+                }
                 self.focus_permission = true;
             }
             AgentEvent::ModeChanged(m) => {
@@ -952,7 +973,9 @@ impl AgentexApp {
 
     fn respond(&mut self, decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.pending.pop_front() {
-            self.focus_permission = !self.pending.is_empty();
+            self.card_row = 0;
+            self.focus_permission =
+                !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
             match p.reply {
                 PermissionReply::Tool(reply) => {
                     let _ = reply.send(decision);
@@ -968,24 +991,49 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// Picks (or, for a multi-select question, toggles) an option. A lone
-    /// single-select question is answered by the click.
-    fn pick(&mut self, q: usize, option: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Picks an option of the question showing: a multiple-choice one
+    /// toggles it, a single-choice one moves on to the next question (or
+    /// sends the answers after the last).
+    fn pick(&mut self, option: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.questions.as_mut() else {
             return;
         };
-        let picked = &mut p.picked[q];
-        if p.questions[q].multi_select {
+        if p.questions[p.page].multi_select {
+            return self.toggle_option(option, cx);
+        }
+        p.picked[p.page] = vec![option];
+        self.advance_questions(window, cx);
+    }
+
+    fn toggle_option(&mut self, option: usize, cx: &mut Context<Self>) {
+        if let Some(p) = self.questions.as_mut() {
+            let picked = &mut p.picked[p.page];
             match picked.iter().position(|&i| i == option) {
                 Some(at) => {
                     picked.remove(at);
                 }
                 None => picked.push(option),
             }
-        } else {
-            *picked = vec![option];
-            if p.questions.len() == 1 {
-                return self.answer_questions(true, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Continue: the next question, or Submit after the last.
+    fn advance_questions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.questions {
+            Some(p) if p.is_last_page() => self.answer_questions(true, window, cx),
+            Some(_) => self.turn_question_page(1, window, cx),
+            None => {}
+        }
+    }
+
+    fn turn_question_page(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.questions.as_mut() {
+            let page = p.page as isize + delta;
+            if (0..p.questions.len() as isize).contains(&page) {
+                p.page = page as usize;
+                self.card_row = 0;
+                window.focus(&self.permission_focus, cx);
             }
         }
         cx.notify();
@@ -997,7 +1045,17 @@ impl AgentexApp {
             let answers = if submit { p.answers(cx) } else { Vec::new() };
             let _ = p.reply.send(answers);
         }
-        self.input.update(cx, |s, cx| s.focus(window, cx));
+        self.after_card(window, cx);
+    }
+
+    /// Focus goes to the next card, or back to the composer.
+    fn after_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.card_row = 0;
+        if self.pending.is_empty() && self.questions.is_none() && self.plan.is_none() {
+            self.input.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            window.focus(&self.permission_focus, cx);
+        }
         cx.notify();
     }
 
@@ -1012,8 +1070,7 @@ impl AgentexApp {
             };
             let _ = p.reply.send(reply);
         }
-        self.input.update(cx, |s, cx| s.focus(window, cx));
-        cx.notify();
+        self.after_card(window, cx);
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -1217,19 +1274,32 @@ impl Render for AgentexApp {
             p.other = p
                 .questions
                 .iter()
-                .map(|_| {
-                    cx.new(|cx| {
-                        InputState::new(window, cx).placeholder("Other: type your own answer")
-                    })
-                })
+                .map(|_| cx.new(|cx| InputState::new(window, cx).placeholder("Enter your answer…")))
                 .collect();
+            for other in p.other.clone() {
+                // Enter in a typed answer moves on, as Continue does.
+                let sub =
+                    cx.subscribe_in(&other, window, |this, _, ev: &InputEvent, window, cx| {
+                        if let InputEvent::PressEnter { .. } = ev {
+                            this.advance_questions(window, cx);
+                        }
+                    });
+                self._subscriptions.push(sub);
+            }
         }
         if let Some(p) = self.plan.as_mut()
             && p.feedback.is_none()
         {
-            p.feedback = Some(cx.new(|cx| {
-                InputState::new(window, cx).placeholder("What should change? (for Keep planning)")
-            }));
+            let feedback = cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Tell the model what to change…")
+            });
+            let sub = cx.subscribe_in(&feedback, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    this.answer_plan(false, window, cx);
+                }
+            });
+            self._subscriptions.push(sub);
+            p.feedback = Some(feedback);
         }
         if let Some(prompt) = self.restore_input.take() {
             self.input.update(cx, |s, cx| {
@@ -1273,35 +1343,29 @@ impl Render for AgentexApp {
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_forward(cx)))
             .on_action(
-                cx.listener(|this, _: &Allow, window, cx| {
-                    this.respond(Decision::Allow, window, cx)
-                }),
+                cx.listener(|this, _: &CardNext, window, cx| this.move_card_row(1, window, cx)),
             )
-            .on_action(cx.listener(|this, _: &AllowAlways, window, cx| {
-                if this.pending.front().is_some_and(|p| p.allow_always) {
-                    this.respond(Decision::AllowAlways, window, cx)
-                }
-            }))
-            .on_action(cx.listener(|this, _: &AllowProject, window, cx| {
-                if this
-                    .pending
-                    .front()
-                    .is_some_and(|p| !p.project_rules.is_empty())
-                {
-                    this.respond(Decision::AllowProject, window, cx)
-                }
-            }))
+            .on_action(
+                cx.listener(|this, _: &CardPrev, window, cx| this.move_card_row(-1, window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &Deny, window, cx| this.respond(Decision::Deny, window, cx)),
             )
+            // Esc in a card's text field gives focus back to the card.
             .on_action(cx.listener(|this, _: &SkipQuestions, window, cx| {
-                this.answer_questions(false, window, cx)
+                if this.permission_focus.is_focused(window) {
+                    this.answer_questions(false, window, cx)
+                } else {
+                    window.focus(&this.permission_focus, cx);
+                }
             }))
-            .on_action(
-                cx.listener(|this, _: &KeepPlanning, window, cx| {
+            .on_action(cx.listener(|this, _: &KeepPlanning, window, cx| {
+                if this.permission_focus.is_focused(window) {
                     this.answer_plan(false, window, cx)
-                }),
-            )
+                } else {
+                    window.focus(&this.permission_focus, cx);
+                }
+            }))
             .on_drag_move(
                 cx.listener(|this, ev: &DragMoveEvent<sidebar::SidebarResize>, _, cx| {
                     let x = f32::from(ev.event.position.x);

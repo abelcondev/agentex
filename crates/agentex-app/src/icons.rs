@@ -32,7 +32,11 @@ icon_assets!(
         FilePen,
         FileSearch,
         Hash,
-        Image
+        Image,
+        Keyboard,
+        ListTodo,
+        Circle,
+        CircleDot
     ]
 );
 
