@@ -1,6 +1,6 @@
 //! Persistent file-based memory, as in ZCode: a directory per project
 //! (`<data dir>/memories/projects/<name>-<hash>/memory/`) holding one
-//! Markdown file per fact and a `MEMORY.md` index. The system prompt says
+//! Markdown file per fact and a `MEMORY.md` index. The session context says
 //! how to use it and carries the index; the agent writes memories with the
 //! normal write and edit tools, which may write Markdown there without asking.
 //!
@@ -318,7 +318,7 @@ fn strip_comments(text: &str) -> String {
     out
 }
 
-/// The system prompt sections of the main agent's memory at `root`, the
+/// The session context sections of the main agent's memory at `root`, the
 /// index included when there is one.
 pub fn section(root: &Path) -> String {
     let mut s = format!(
@@ -351,7 +351,7 @@ Avoid saving an unnecessary record of completed work (commits, merges, review ou
 Don't overindex on soft feedback - give it the appropriate weight based on the context, and if you can't tell whether it's an instruction or just a comment, ask once but carry on. When saving feedback, record the specifics (what, who, when, why, scope) and label your own interpretations as yours.\n\n\
 Same for your notes - if they contain some caution or limitation, question whether the reason still holds and drop it if not. This isn't a reason to take risky, irreversible, destructive actions without confirmation though, and an old or general go-ahead doesn't count as confirmation, so if the caution is about these kinds of actions then keep it until a human gives confirmation (even if you wrote it yourself).";
 
-/// The system prompt section of a custom agent's memory at `root`.
+/// The session context section of a custom agent's memory at `root`.
 pub fn agent_prompt(root: &Path, scope: Scope) -> String {
     let index = load_index(root).map(|(i, _)| i).unwrap_or_else(|| {
         format!(

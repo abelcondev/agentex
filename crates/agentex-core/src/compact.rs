@@ -206,6 +206,7 @@ pub async fn compact(
     let prompt = summary_prompt(&transcript(&history[..cut], max_chars), instructions);
     let messages = [Message::user_text(prompt)];
     let req = Request {
+        context: None,
         system: SYSTEM,
         messages: &messages,
         tools: &[],

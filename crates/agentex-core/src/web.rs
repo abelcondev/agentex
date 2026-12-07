@@ -306,6 +306,7 @@ async fn answer(
     let text = format!("Web page content:\n---\n{cut}{more}\n---\n\n{prompt}\n\n{rules}");
     let messages = [Message::user_text(text)];
     let req = Request {
+        context: None,
         system: "You answer questions about a web page from its content.",
         messages: &messages,
         tools: &[],

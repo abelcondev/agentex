@@ -53,7 +53,7 @@ fn block_json(b: &Block) -> Value {
 fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
     // Thinking blocks without a signature (e.g. produced by an OpenAI-compatible
     // provider earlier in the session) cannot be replayed to Anthropic.
-    let messages: Vec<Value> = req
+    let mut messages: Vec<Value> = req
         .messages
         .iter()
         .map(|m| {
@@ -74,6 +74,18 @@ fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
             json!({ "role": m.role, "content": content })
         })
         .collect();
+    // The session context opens the first user message.
+    if let Some(c) = req.context.filter(|c| !c.is_empty()) {
+        let block = json!({ "type": "text", "text": c });
+        match messages.first_mut() {
+            Some(first) if first["role"] == "user" => {
+                if let Some(content) = first["content"].as_array_mut() {
+                    content.insert(0, block);
+                }
+            }
+            _ => messages.insert(0, json!({ "role": "user", "content": [block] })),
+        }
+    }
 
     let tools: Vec<Value> = req
         .tools
@@ -255,4 +267,48 @@ pub async fn complete(
         })
         .collect();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ApiKind;
+    use crate::message::{Message, Role};
+
+    #[test]
+    fn the_session_context_opens_the_first_user_message() {
+        let cfg = ProviderConfig::new("p", ApiKind::Anthropic, "http://h", "m");
+        let messages = [Message::user_text("hi")];
+        let req = Request {
+            context: Some("CTX"),
+            system: "s",
+            messages: &messages,
+            tools: &[],
+        };
+        let body = build_body(&cfg, &req);
+        assert_eq!(body["system"], "s");
+        assert_eq!(
+            body["messages"],
+            json!([{ "role": "user", "content": [
+                { "type": "text", "text": "CTX" },
+                { "type": "text", "text": "hi" },
+            ]}])
+        );
+        let messages = [Message {
+            role: Role::Assistant,
+            content: vec![Block::Text { text: "a".into() }],
+        }];
+        let body = build_body(
+            &cfg,
+            &Request {
+                messages: &messages,
+                ..req
+            },
+        );
+        assert_eq!(
+            body["messages"][0],
+            json!({ "role": "user", "content": [{ "type": "text", "text": "CTX" }] })
+        );
+        assert_eq!(body["messages"][1]["role"], "assistant");
+    }
 }

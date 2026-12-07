@@ -11,10 +11,17 @@ use crate::message::{Block, Role, StopReason};
 
 fn build_body(cfg: &ProviderConfig, req: &Request<'_>) -> Value {
     let mut messages = vec![json!({ "role": "system", "content": req.system })];
+    let mut context = req.context.filter(|c| !c.is_empty());
+    if req.messages.first().is_none_or(|m| m.role != Role::User)
+        && let Some(c) = context.take()
+    {
+        messages.push(json!({ "role": "user", "content": c }));
+    }
     for m in req.messages {
         match m.role {
             Role::User => {
-                let mut text = String::new();
+                // The session context opens the first user message.
+                let mut text = context.take().map(str::to_string).unwrap_or_default();
                 // Tool messages take text only, so a tool's images follow
                 // in a user message, with the prompt's own.
                 let mut images = Vec::new();
@@ -250,6 +257,7 @@ mod tests {
     fn reasoning_effort_is_sent_only_when_set() {
         let mut cfg = ProviderConfig::new("p", ApiKind::Openai, "http://h", "m");
         let req = Request {
+            context: None,
             system: "s",
             messages: &[],
             tools: &[],
@@ -257,5 +265,48 @@ mod tests {
         assert!(build_body(&cfg, &req).get("reasoning_effort").is_none());
         cfg.effort = Some("minimal".into());
         assert_eq!(build_body(&cfg, &req)["reasoning_effort"], "minimal");
+    }
+
+    #[test]
+    fn the_session_context_opens_the_first_user_message() {
+        use crate::message::Message;
+        let cfg = ProviderConfig::new("p", ApiKind::Openai, "http://h", "m");
+        let messages = [Message::user_text("hi"), Message::user_text("more")];
+        let req = Request {
+            context: Some("CTX"),
+            system: "s",
+            messages: &messages,
+            tools: &[],
+        };
+        let body = build_body(&cfg, &req);
+        assert_eq!(
+            body["messages"][0],
+            json!({ "role": "system", "content": "s" })
+        );
+        assert_eq!(
+            body["messages"][1],
+            json!({ "role": "user", "content": "CTX\nhi" })
+        );
+        assert_eq!(
+            body["messages"][2],
+            json!({ "role": "user", "content": "more" })
+        );
+        // Before a conversation that doesn't start with the user, on its own.
+        let messages = [Message {
+            role: Role::Assistant,
+            content: vec![Block::Text { text: "a".into() }],
+        }];
+        let body = build_body(
+            &cfg,
+            &Request {
+                messages: &messages,
+                ..req
+            },
+        );
+        assert_eq!(
+            body["messages"][1],
+            json!({ "role": "user", "content": "CTX" })
+        );
+        assert_eq!(body["messages"][2]["role"], "assistant");
     }
 }

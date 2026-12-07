@@ -297,6 +297,11 @@ pub struct Agent {
     subagent: Option<String>,
     /// A subagent's system prompt, from its profile.
     subagent_system: String,
+    /// The session context sent at the start of the first user message
+    /// (see [`crate::prompt::context`]), and the date it gave. Made at the
+    /// first request and kept, so the conversation's prefix stays cached;
+    /// a subagent's comes from its profile.
+    session_context: Option<(String, String)>,
     /// A subagent's limit of model requests per run (`maxTurns`), and
     /// whether the last run stopped at it.
     max_turns: Option<usize>,
@@ -371,6 +376,7 @@ impl Agent {
             ask_lock: Arc::default(),
             subagent: None,
             subagent_system: String::new(),
+            session_context: None,
             max_turns: None,
             hit_max_turns: false,
             skill_filter: None,
@@ -450,6 +456,7 @@ impl Agent {
     /// Starts a new conversation (and a new session file).
     pub fn clear(&mut self) {
         self.history.clear();
+        self.session_context = None;
         self.state = ToolState::default();
         self.usage = Usage::default();
         self.context_tokens = 0;
@@ -777,7 +784,8 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> bool {
-        let system = self.main_system_prompt();
+        self.main_context();
+        let system = crate::prompt::system_prompt();
         if let Some(mcp) = self.mcp.clone() {
             let errors = tokio::select! {
                 _ = cancel.cancelled() => Vec::new(),
@@ -793,7 +801,7 @@ impl Agent {
             self.specs.retain(|s| !control::is_tool(&s.name));
         }
         self.refresh_agent_spec();
-        let ok = self.run_loop(&system, tx, cancel).await;
+        let ok = self.run_loop(system, tx, cancel).await;
         if let Err(e) = self.save() {
             let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
         }
@@ -801,17 +809,65 @@ impl Agent {
         ok && !cancel.is_cancelled()
     }
 
-    /// The main agent's system prompt. Its memory index counts as read, so
-    /// the model can edit it without reading it again, unless only part of it
-    /// was loaded.
-    fn main_system_prompt(&mut self) -> String {
-        if let Some(root) = &self.memory {
-            crate::memory::ensure(root);
-            if let Some((_, true)) = crate::memory::load_index(root) {
-                self.state.mark_read(root.join(crate::memory::INDEX));
+    /// Makes the main agent's session context if the session has none yet;
+    /// if the date changed since it was made, tells the model in a reminder
+    /// instead of changing it. Its memory index counts as read, so the model
+    /// can edit it without reading it again, unless only part of it was
+    /// loaded.
+    fn main_context(&mut self) {
+        if self.subagent.is_some() {
+            return;
+        }
+        let today = crate::prompt::today();
+        match &mut self.session_context {
+            Some((_, date)) => {
+                if *date != today {
+                    self.add_reminder(crate::prompt::date_reminder(&today));
+                    if let Some((_, date)) = &mut self.session_context {
+                        *date = today;
+                    }
+                }
+            }
+            None => {
+                if let Some(root) = &self.memory {
+                    crate::memory::ensure(root);
+                    if let Some((_, true)) = crate::memory::load_index(root) {
+                        self.state.mark_read(root.join(crate::memory::INDEX));
+                    }
+                }
+                let text = crate::prompt::context(&self.cwd, self.memory.as_deref());
+                self.session_context = Some((crate::prompt::wrap_context(&text), today));
             }
         }
-        crate::prompt::system_prompt(&self.cwd, self.mode, self.memory.as_deref())
+    }
+
+    /// Adds a reminder to the conversation: to the last user message, or as
+    /// one of its own.
+    fn add_reminder(&mut self, text: String) {
+        match self.history.last_mut() {
+            Some(m) if m.role == Role::User => m.content.push(Block::Text { text }),
+            _ => self.history.push(Message::user_text(text)),
+        }
+    }
+
+    /// Tells the model when plan mode turned on or off since it last heard,
+    /// with a reminder in the conversation rather than a different system
+    /// prompt, which would make the provider re-read the whole prompt.
+    fn sync_plan_reminder(&mut self) {
+        let plan = self.mode == Mode::Plan;
+        let announced = crate::prompt::plan_announced(
+            self.history
+                .iter()
+                .filter(|m| m.role == Role::User)
+                .flat_map(|m| &m.content)
+                .filter_map(|b| match b {
+                    Block::Text { text } => Some(text.as_str()),
+                    _ => None,
+                }),
+        );
+        if plan != announced {
+            self.add_reminder(crate::prompt::plan_reminder(plan));
+        }
     }
 
     /// Lists the project's agent types in the `agent` tool.
@@ -856,9 +912,7 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> bool {
         let mut stop_continuations = 0;
-        // The mode can change mid-turn (enter_plan_mode, an approved plan),
-        // and the system prompt says what it allows.
-        let mut system = system.to_string();
+        // The mode can change mid-turn (enter_plan_mode, an approved plan).
         let mut system_mode = self.mode;
         let mut requests = 0;
         self.hit_max_turns = false;
@@ -869,7 +923,6 @@ impl Agent {
             }
             requests += 1;
             if self.mode != system_mode && self.subagent.is_none() {
-                system = self.main_system_prompt();
                 system_mode = self.mode;
                 self.refresh_agent_spec();
             }
@@ -879,6 +932,8 @@ impl Agent {
                     break;
                 }
             }
+            self.main_context();
+            self.sync_plan_reminder();
             // web_search is offered only with a way to search, which
             // depends on the provider (it can change between turns).
             let specs: Vec<ToolSpec>;
@@ -894,7 +949,8 @@ impl Agent {
                 &specs
             };
             let req = Request {
-                system: &system,
+                system,
+                context: self.session_context.as_ref().map(|(text, _)| text.as_str()),
                 messages: &self.history,
                 tools,
             };
@@ -2184,6 +2240,11 @@ impl Agent {
                     self.compacted_title = session::title_from(&self.history);
                 }
                 self.history = c.history;
+                // The prefix is new anyway: the next request makes a fresh
+                // session context (a subagent keeps its profile's).
+                if self.subagent.is_none() {
+                    self.session_context = None;
+                }
                 checkpoint::remap(&mut self.checkpoints, &c.new_index);
                 // Unknown until the next request reports it.
                 self.context_tokens = 0;
@@ -2486,11 +2547,9 @@ impl ChildTemplate {
         let label = req.label.clone().unwrap_or_else(|| "workflow agent".into());
         let mut child = self.subagent(label, profile.clone());
         child.mode = Mode::Bypass;
-        child.subagent_system = profile.system_prompt(
-            &self.cwd,
-            &crate::prompt::system_prompt(&self.cwd, child.mode, None),
-            None,
-        );
+        let (system, context) = profile.prompts(&self.cwd, None);
+        child.subagent_system = system;
+        child.session_context = Some((context, crate::prompt::today()));
         if let Some(tools) = &req.tools {
             child
                 .specs
@@ -2547,11 +2606,9 @@ impl ChildTemplate {
                 }
                 crate::memory::agent_prompt(root, scope)
             });
-        child.subagent_system = profile.system_prompt(
-            &self.cwd,
-            &crate::prompt::system_prompt(&self.cwd, child.mode, None),
-            memory.as_deref(),
-        );
+        let (system, context) = profile.prompts(&self.cwd, memory.as_deref());
+        child.subagent_system = system;
+        child.session_context = Some((context, crate::prompt::today()));
         child.subagent = Some(description);
         child
     }

@@ -1,7 +1,5 @@
 use std::path::Path;
 
-use crate::agent::Mode;
-
 const BASE: &str = "\
 You are agentex, a coding agent working in the user's local repository through tools.
 
@@ -14,7 +12,12 @@ How to work:
 - Never run destructive commands (rm -rf, git reset --hard, force pushes) unless the user asked for them.
 - Be concise. When you finish, say briefly what you changed and how you verified it, or what is still unverified.";
 
-/// Appended to a subagent's system prompt.
+/// Opens the session context and the reminders the agent adds to the
+/// conversation (plan mode, a new date); the UIs hide history text that
+/// starts with it.
+pub const REMINDER_TAG: &str = "<system-reminder>";
+
+/// Starts a subagent's session context.
 pub const SUBAGENT: &str = "\n\n\
 You are running as a subagent: another agent delegated the task in the first message to you. \
 Work on your own: the user is not watching this conversation and cannot answer questions. \
@@ -23,16 +26,23 @@ or changed, with file paths and the details it needs to act on it.";
 
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 
-/// The main agent's system prompt; `memory` is its memory directory, if any
-/// (see [`crate::memory`]).
-pub fn system_prompt(cwd: &Path, mode: Mode, memory: Option<&Path>) -> String {
-    let mut s = String::from(BASE);
-    s.push_str(&environment(cwd));
-    if mode == Mode::Plan {
-        s.push_str(
-            "\n\nPlan mode is on: you may only read and search. Investigate, then call exit_plan_mode with a concrete step-by-step plan for the user to approve. Once they approve it, you can make changes.",
-        );
-    }
+/// The system prompt of the main agent and of general-purpose subagents.
+///
+/// It is the same in every session and project, so a provider's prompt
+/// cache keeps it and the tool definitions (OpenAI-compatible APIs such as
+/// DeepSeek put the tools after the system prompt) from one session to the
+/// next. Everything that varies goes in the session context ([`context`])
+/// or in reminders ([`plan_reminder`]), as in ZCode.
+pub fn system_prompt() -> &'static str {
+    BASE
+}
+
+/// The main agent's session context: the environment, its memory (see
+/// [`crate::memory`]), the project's AGENTS.md and the skills. Sent at the
+/// start of the first user message and kept for the session, so the
+/// conversation's prefix stays cached.
+pub fn context(cwd: &Path, memory: Option<&Path>) -> String {
+    let mut s = environment(cwd);
     if let Some(root) = memory {
         s.push_str(&crate::memory::section(root));
     }
@@ -46,6 +56,55 @@ pub fn system_prompt(cwd: &Path, mode: Mode, memory: Option<&Path>) -> String {
     s
 }
 
+/// Wraps context sections (each starting with a blank line) for the first
+/// user message.
+pub fn wrap_context(sections: &str) -> String {
+    format!(
+        "{REMINDER_TAG}\nAs you answer the user's questions, you can use the following context:{sections}\n</system-reminder>"
+    )
+}
+
+/// The reminder added to the conversation when plan mode turns on (`true`)
+/// or off.
+pub fn plan_reminder(on: bool) -> String {
+    let text = if on { PLAN_ON } else { PLAN_OFF };
+    format!("{REMINDER_TAG}\n{text}\n</system-reminder>")
+}
+
+const PLAN_ON: &str = "Plan mode is on: you may only read and search. Investigate, then call exit_plan_mode with a concrete step-by-step plan for the user to approve. Once they approve it, you can make changes.";
+const PLAN_OFF: &str = "Plan mode is off: you can now make edits, run tools, and take actions.";
+
+/// Whether the latest plan-mode reminder in `texts` (oldest first) turned
+/// plan mode on.
+pub fn plan_announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> bool {
+    texts
+        .rev()
+        .find_map(|t| {
+            let body = t.strip_prefix(REMINDER_TAG)?.trim_start();
+            if body.starts_with(PLAN_ON) {
+                Some(true)
+            } else if body.starts_with(PLAN_OFF) {
+                Some(false)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(false)
+}
+
+/// The reminder added when the date changed since the session context was
+/// made, worded as ZCode's.
+pub fn date_reminder(date: &str) -> String {
+    format!(
+        "{REMINDER_TAG}\nThe date has changed. Today's date is now {date}. No need to announce the new date \u{2014} the user's own clock shows it.\n</system-reminder>"
+    )
+}
+
+/// Today's date as the session context gives it.
+pub fn today() -> String {
+    chrono::Local::now().format("%Y-%m-%d").to_string()
+}
+
 /// The environment section of a system prompt.
 pub(crate) fn environment(cwd: &Path) -> String {
     format!(
@@ -53,7 +112,7 @@ pub(crate) fn environment(cwd: &Path) -> String {
         cwd.display(),
         std::env::consts::OS,
         std::env::consts::ARCH,
-        chrono::Local::now().format("%Y-%m-%d"),
+        today(),
         if cwd.join(".git").exists() {
             "yes"
         } else {
@@ -132,6 +191,30 @@ pub fn init_command(prompt: &str, cwd: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plan_reminders_are_tracked_by_the_latest() {
+        let (on, off) = (plan_reminder(true), plan_reminder(false));
+        assert!(!plan_announced([].into_iter()));
+        assert!(plan_announced(["hi", on.as_str(), "x"].into_iter()));
+        assert!(!plan_announced([on.as_str(), off.as_str()].into_iter()));
+        assert!(plan_announced([off.as_str(), on.as_str()].into_iter()));
+        // Other reminders don't count.
+        let date = date_reminder("2030-01-01");
+        assert!(plan_announced([on.as_str(), date.as_str()].into_iter()));
+        assert!(crate::session::is_hidden(&on) && crate::session::is_hidden(&date));
+    }
+
+    #[test]
+    fn the_system_prompt_has_nothing_per_project() {
+        let cwd = Path::new("/some/project");
+        assert!(!system_prompt().contains("/some/project"));
+        let ctx = wrap_context(&context(cwd, None));
+        assert!(ctx.starts_with(REMINDER_TAG));
+        assert!(ctx.contains("Working directory: /some/project"));
+        assert!(ctx.contains(&today()));
+        assert!(ctx.ends_with("</system-reminder>"));
+    }
 
     #[test]
     fn init_command_takes_notes_and_ignores_lookalikes() {
