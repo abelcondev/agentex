@@ -2177,7 +2177,7 @@ fn items_from_history(
                 (_, Block::ToolUse { id, name, input }) => items.push(Item::Tool {
                     id: id.clone(),
                     name: name.clone(),
-                    summary: tools::summarize(name, input),
+                    summary: tools::summarize_in(name, input, cwd),
                     color: (name == tools::AGENT_TOOL)
                         .then(|| agentex_core::subagents::color(cwd, input))
                         .flatten(),
