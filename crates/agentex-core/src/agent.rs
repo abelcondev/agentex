@@ -273,7 +273,7 @@ pub struct Agent {
     pub usage: Usage,
     /// Prompt size of the last request; drives compaction.
     pub context_tokens: u64,
-    state: ToolState,
+    pub(crate) state: ToolState,
     always_allow: HashSet<String>,
     /// Allow, deny and ask rules from the config files.
     permissions: Permissions,
@@ -328,6 +328,11 @@ pub struct Agent {
     /// Whether it has the session control tools (not a session another one
     /// controls).
     session_tools: bool,
+    /// The `claude` process of a Claude Code session, while it runs.
+    pub(crate) claude: Option<crate::claude_code::Engine>,
+    /// The engine's own id for the conversation (Claude Code's session id),
+    /// to resume it.
+    pub(crate) engine_session: Option<String>,
 }
 
 /// What the permission rules and the mode say about a call.
@@ -390,6 +395,8 @@ impl Agent {
             memory: None,
             control: Control::default(),
             session_tools: true,
+            claude: None,
+            engine_session: None,
         }
     }
 
@@ -445,6 +452,7 @@ impl Agent {
         agent.history = session.history;
         agent.checkpoints = session.checkpoints;
         agent.rewind_notices = session.rewind_notices;
+        agent.engine_session = session.engine_session;
         agent
     }
 
@@ -477,6 +485,8 @@ impl Agent {
         self.rewind_notices.clear();
         self.compacted_title.clear();
         self.subagents.reset();
+        self.claude = None;
+        self.engine_session = None;
     }
 
     pub fn to_session(&self) -> Session {
@@ -496,6 +506,7 @@ impl Agent {
             checkpoints: self.checkpoints.clone(),
             rewind_notices: self.rewind_notices.clone(),
             todos: self.state.todos.clone(),
+            engine_session: self.engine_session.clone(),
         }
     }
 
@@ -643,6 +654,9 @@ impl Agent {
             text: prompt,
             images,
         } = prompt.into();
+        if self.provider.api == crate::config::ApiKind::ClaudeCode {
+            return self.run_claude_code(prompt, images, tx, cancel).await;
+        }
         let _ = tx.send(AgentEvent::TurnStarted);
         if !images.is_empty() && !self.provider.supports_images() {
             let _ = tx.send(AgentEvent::Error(format!(
@@ -3096,6 +3110,19 @@ impl SessionHandle {
                 }
             }
             while let Some(cmd) = cmd_rx.recv().await {
+                // Claude Code keeps its own conversation: agentex can't
+                // compact, fork or rewind it.
+                if agent.provider.api == crate::config::ApiKind::ClaudeCode
+                    && matches!(
+                        cmd,
+                        Command::Compact(_) | Command::Fork(_) | Command::Rewind { .. }
+                    )
+                {
+                    let _ = ev_tx.send(AgentEvent::Error(
+                        "Not available in Claude Code sessions yet.".into(),
+                    ));
+                    continue;
+                }
                 match cmd {
                     Command::Prompt(p) => run(&mut agent, Some(p), &queue, &slot, &ev_tx).await,
                     Command::RunPending => run(&mut agent, None, &queue, &slot, &ev_tx).await,

@@ -403,6 +403,9 @@ impl ProvidersPage {
         let url_hint = Some(match self.api {
             ApiKind::Openai => "Requests go to {base URL}/chat/completions".to_string(),
             ApiKind::Anthropic => "Requests go to {base URL}/v1/messages".to_string(),
+            ApiKind::ClaudeCode => {
+                "The `claude` executable; it uses your own Claude Code login (`claude auth login`), no key".to_string()
+            }
         });
         let removable = self
             .editing
@@ -445,6 +448,11 @@ impl ProvidersPage {
                         "api-anthropic",
                         "Anthropic-compatible",
                         ApiKind::Anthropic,
+                    ))
+                    .child(api_button(
+                        "api-claude-code",
+                        "Claude Code (subscription)",
+                        ApiKind::ClaudeCode,
                     ))
                     .into_any_element(),
             ))

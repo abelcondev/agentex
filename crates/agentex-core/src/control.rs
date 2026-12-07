@@ -963,6 +963,7 @@ pub(crate) fn fork(parent: &Session, at: &str) -> Result<Session> {
             .collect(),
         rewind_notices: vec![session::fork_notice_at(&parent.id, at)],
         todos: Vec::new(),
+        engine_session: None,
         history,
     })
 }
@@ -1040,6 +1041,7 @@ mod tests {
             checkpoints: Vec::new(),
             rewind_notices: Vec::new(),
             todos: Vec::new(),
+            engine_session: None,
         }
     }
 

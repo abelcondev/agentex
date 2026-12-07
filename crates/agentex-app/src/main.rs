@@ -861,6 +861,11 @@ impl AgentexApp {
                     diff,
                     allow_always,
                     project_rules,
+                    rules_file: if self.provider.api == agentex_core::config::ApiKind::ClaudeCode {
+                        cards::CLAUDE_RULES
+                    } else {
+                        cards::AGENTEX_RULES
+                    },
                     subagent,
                     reply: PermissionReply::Tool(reply),
                 });
@@ -876,6 +881,7 @@ impl AgentexApp {
                     diff: None,
                     allow_always: false,
                     project_rules: Vec::new(),
+                    rules_file: cards::AGENTEX_RULES,
                     subagent: None,
                     reply: PermissionReply::HookTrust(reply),
                 });
