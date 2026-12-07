@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::{
     Icon,
     menu::{DropdownMenu, PopupMenuItem},
+    spinner::Spinner,
 };
 
 use super::*;
@@ -23,6 +24,14 @@ impl Render for NoDragImage {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
     }
+}
+
+/// A session at work, shown in its row instead of its age.
+#[derive(Clone, Copy, PartialEq)]
+enum Live {
+    Running,
+    /// A permission, question or plan card waits for the user.
+    Waiting,
 }
 
 /// A project in the task list: a folder and its sessions, newest first.
@@ -92,7 +101,59 @@ pub(crate) fn icon_button(
 impl AgentexApp {
     /// Re-reads the saved sessions.
     pub(crate) fn refresh_sessions(&mut self) {
-        self.sessions = session::list(None);
+        let mut list = session::list(None);
+        // A task on its first turn isn't saved yet: list it anyway, so it
+        // can be gone back to while it works.
+        let open =
+            self.running
+                .then_some((&self.session_id, &self.cwd, &self.provider, &self.items));
+        let parked = self
+            .parked
+            .iter()
+            .map(|c| (&c.session_id, &c.cwd, &c.provider, &c.items));
+        let mut unsaved = Vec::new();
+        for (id, cwd, provider, items) in open.into_iter().chain(parked) {
+            if list.iter().all(|m| m.id != *id) {
+                let title = items
+                    .iter()
+                    .find_map(|i| match i {
+                        Item::User { text, .. } => Some(text.to_string()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let now = session::now_ms();
+                unsaved.push(SessionMeta {
+                    id: id.clone(),
+                    cwd: cwd.clone(),
+                    title: title.split_whitespace().collect::<Vec<_>>().join(" "),
+                    provider: provider.name.clone(),
+                    model: provider.model.clone(),
+                    created_at: now,
+                    updated_at: now,
+                });
+            }
+        }
+        unsaved.append(&mut list);
+        self.sessions = unsaved;
+    }
+
+    /// Whether a session works, or waits on the user, open or parked.
+    fn live(&self, id: &str) -> Option<Live> {
+        let (running, waiting) = if id == self.session_id {
+            let waiting =
+                !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
+            (self.running, waiting)
+        } else {
+            let c = self.parked(id)?;
+            (c.running, c.waiting())
+        };
+        if waiting {
+            Some(Live::Waiting)
+        } else if running {
+            Some(Live::Running)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -107,7 +168,7 @@ impl AgentexApp {
 
     /// Opens a session from the sidebar, remembering the current one for Back.
     pub(crate) fn go_to_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.running || id == self.session_id {
+        if id == self.session_id {
             return;
         }
         if self.is_saved(&self.session_id) {
@@ -119,24 +180,17 @@ impl AgentexApp {
 
     /// A new session in `cwd`, remembering the current one for Back.
     pub(crate) fn new_task_in(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
-        if self.running {
-            return;
-        }
         if self.is_saved(&self.session_id) {
             self.nav_back.push(self.session_id.clone());
             self.nav_forward.clear();
         }
-        if let Some(cwd) = cwd {
-            launch::remember_folder(&cwd);
-            self.cwd = cwd;
+        if let Some(cwd) = &cwd {
+            launch::remember_folder(cwd);
         }
-        self.reset(cx);
+        self.reset(cwd, cx);
     }
 
     pub(crate) fn go_back(&mut self, cx: &mut Context<Self>) {
-        if self.running {
-            return;
-        }
         while let Some(id) = self.nav_back.pop() {
             if self.is_saved(&id) {
                 if self.is_saved(&self.session_id) {
@@ -149,9 +203,6 @@ impl AgentexApp {
     }
 
     pub(crate) fn go_forward(&mut self, cx: &mut Context<Self>) {
-        if self.running {
-            return;
-        }
         while let Some(id) = self.nav_forward.pop() {
             if self.is_saved(&id) {
                 if self.is_saved(&self.session_id) {
@@ -221,6 +272,13 @@ impl AgentexApp {
             }
             return Ok(());
         }
+        if let Some(c) = self.parked(id) {
+            c.session.send(Command::Rename(title.to_string()));
+            if let Some(m) = self.sessions.iter_mut().find(|s| s.id == id) {
+                m.title = title.to_string();
+            }
+            return Ok(());
+        }
         let mut saved = Session::load(id)?;
         saved.custom_title = Some(title.to_string());
         saved.title = title.to_string();
@@ -229,8 +287,12 @@ impl AgentexApp {
 
     /// Deletes a saved session; the open one is replaced by a new task.
     pub(crate) fn delete_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.running && id == self.session_id {
+        if (self.running && id == self.session_id) || self.parked(id).is_some_and(|c| c.running) {
             return;
+        }
+        // Waiting on a card, or with background work: that ends too.
+        if let Some(at) = self.parked.iter().position(|c| c.session_id == id) {
+            self.parked.remove(at).session.cancel();
         }
         if let Err(e) = session::remove(id) {
             self.items
@@ -239,7 +301,7 @@ impl AgentexApp {
         self.nav_back.retain(|s| s != id);
         self.nav_forward.retain(|s| s != id);
         if id == self.session_id {
-            self.reset(cx);
+            self.reset(None, cx);
         }
         self.refresh_sessions();
         cx.notify();
@@ -247,11 +309,11 @@ impl AgentexApp {
 
     /// Opens a session and forks it: the copy goes on, the original stays.
     pub(crate) fn fork_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.running {
-            return;
-        }
         if id != self.session_id {
             self.go_to_session(id, cx);
+        }
+        if self.running || id != self.session_id {
+            return;
         }
         self.session.send(Command::Fork(None));
     }
@@ -314,12 +376,12 @@ impl AgentexApp {
                     )
                     .child(
                         icon_button("back", IconName::ArrowLeft, "Go back (⌘[)")
-                            .disabled(self.nav_back.is_empty() || self.running)
+                            .disabled(self.nav_back.is_empty())
                             .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
                     )
                     .child(
                         icon_button("forward", IconName::ArrowRight, "Go forward (⌘])")
-                            .disabled(self.nav_forward.is_empty() || self.running)
+                            .disabled(self.nav_forward.is_empty())
                             .on_click(cx.listener(|this, _, _, cx| this.go_forward(cx))),
                     ),
             )
@@ -578,12 +640,18 @@ impl AgentexApp {
                     .child(title_of(meta)),
             )
             .child(
-                div()
+                h_flex()
                     .flex_none()
                     .text_xs()
                     .text_color(p.faint)
                     .group_hover(group.clone(), |s| s.invisible())
-                    .child(style::short_ago(meta.updated_at)),
+                    .map(|d| match self.live(&meta.id) {
+                        Some(Live::Running) => d.child(Spinner::new().xsmall().color(p.faint)),
+                        Some(Live::Waiting) => {
+                            d.child(div().size(px(7.)).rounded_full().bg(p.warning))
+                        }
+                        None => d.child(style::short_ago(meta.updated_at)),
+                    }),
             )
             .child(
                 div()
