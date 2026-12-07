@@ -358,14 +358,16 @@ Mentioned images go as images (see Images).
 ### macOS app bundle
 
 ```sh
-scripts/bundle-macos.sh                      # target/release/bundle/agentex.app (+ agentex.zip)
+scripts/bundle-macos.sh                      # target/release/bundle/agentex.app (+ agentex.dmg, agentex.zip)
 scripts/bundle-macos.sh --sign "Developer ID Application: …"   # signed, hardened runtime
 ```
 
-Drag `agentex.app` to `/Applications`. Without `--sign` the bundle is ad-hoc
-signed: it opens on the Mac that built it, and on another Mac only after
-right-click > Open. Pushing a `v*` tag builds the zip on GitHub Actions and
-attaches it to a release.
+Open `agentex.dmg` and drag `agentex.app` to Applications. Without `--sign` the
+bundle is ad-hoc signed: it opens on the Mac that built it; on another Mac,
+after a download, macOS refuses it the first time: open System Settings ›
+Privacy & Security and click **Open Anyway** (or run
+`xattr -dr com.apple.quarantine /Applications/agentex.app`). Pushing a `v*` tag
+builds the dmg and the zip on GitHub Actions and attaches them to a release.
 
 Launched from Finder or the Dock, the app opens the folder used last time (else
 your home folder; ⌘O picks another) and loads your login shell's environment
