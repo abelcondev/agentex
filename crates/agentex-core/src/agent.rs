@@ -1349,7 +1349,7 @@ impl Agent {
                     Some(why) => return show(why),
                     None => {
                         let mut r = r;
-                        r.reset_active();
+                        r.prepare_resume();
                         r
                     }
                 },
