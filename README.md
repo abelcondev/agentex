@@ -309,6 +309,7 @@ conversation rewind the prompt goes back into the message box. In the CLI,
 | Shift+Tab | Cycle the permission mode |
 | ⌘N | New session |
 | ⌘O | Open a folder |
+| ⌘J | Show or hide the side pane (Review, Files, Tasks) |
 | 1–9 | On a permission, question or plan card: pick that option |
 | ↑ ↓ / Tab / Shift+Tab | On a card: move between options |
 | Enter | On a card: confirm the highlighted option (on a multiple-choice question: go on) |
@@ -319,6 +320,20 @@ Permission, question and plan cards sit on top of the composer, numbered as
 in ZCode: a permission card offers Allow, Allow for session, Always allow in
 this project (when it applies) and Deny. A card takes focus when it appears,
 so its keys answer it; focus goes back to the message box afterwards.
+
+### Side pane (app)
+
+⌘J, or the button at the right of the session header, opens a pane beside
+the conversation (drag its edge to resize, or expand it over the
+conversation):
+
+- **Review**: the files write/edit changed in this session, with +/− counts;
+  click one for its diff against how it was before the session changed it.
+- **Files**: the project tree (respecting .gitignore); click a file to
+  preview it with syntax highlighting. Clicking a path in a read/write/edit
+  row of the transcript opens it here.
+- **Tasks**: background shells, background agents and workflow runs, with
+  their status, a shell's latest output, and Stop.
 
 ### macOS app bundle
 

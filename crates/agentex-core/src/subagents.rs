@@ -593,6 +593,13 @@ struct State {
     cancel: CancellationToken,
     /// The workflow runs going on in the background, by run id.
     workflows: HashMap<String, CancellationToken>,
+    /// Background agents and workflow runs, running or ended, for a UI.
+    tasks: Vec<Task>,
+}
+
+struct Task {
+    info: crate::tasks::TaskInfo,
+    stop: CancellationToken,
 }
 
 impl Registry {
@@ -607,11 +614,6 @@ impl Registry {
         self.0.lock().unwrap().wake = Some(wake);
     }
 
-    /// A token cancelled when the session's background runs must stop.
-    pub fn token(&self) -> CancellationToken {
-        self.0.lock().unwrap().cancel.child_token()
-    }
-
     /// Stops the background runs and forgets every subagent.
     pub fn reset(&self) {
         let mut s = self.0.lock().unwrap();
@@ -620,13 +622,80 @@ impl Registry {
         s.slots.clear();
         s.done.clear();
         s.workflows.clear();
+        s.tasks.clear();
+    }
+
+    /// Records a run of background agent `id` (or workflow run `id`)
+    /// starting; the token stops it, and so does a reset.
+    pub fn start_task(
+        &self,
+        id: &str,
+        kind: crate::tasks::TaskKind,
+        title: &str,
+    ) -> CancellationToken {
+        let mut s = self.0.lock().unwrap();
+        let stop = s.cancel.child_token();
+        let info = crate::tasks::TaskInfo {
+            id: id.to_string(),
+            kind,
+            title: title.to_string(),
+            running: true,
+            status: String::new(),
+            started_ms: crate::session::now_ms(),
+            output: String::new(),
+        };
+        let task = Task {
+            info,
+            stop: stop.clone(),
+        };
+        match s.tasks.iter_mut().find(|t| t.info.id == id) {
+            Some(t) => *t = task,
+            None => s.tasks.push(task),
+        }
+        stop
+    }
+
+    /// Records that task `id` ended, saying how.
+    pub fn end_task(&self, id: &str, status: &str) {
+        if let Some(t) = self
+            .0
+            .lock()
+            .unwrap()
+            .tasks
+            .iter_mut()
+            .find(|t| t.info.id == id)
+        {
+            t.info.running = false;
+            t.info.status = status.to_string();
+        }
+    }
+
+    /// The background agents and workflow runs, oldest first.
+    pub fn tasks(&self) -> Vec<crate::tasks::TaskInfo> {
+        let s = self.0.lock().unwrap();
+        s.tasks.iter().map(|t| t.info.clone()).collect()
+    }
+
+    /// Stops task `id`; false if it isn't running.
+    pub fn stop_task(&self, id: &str) -> bool {
+        let s = self.0.lock().unwrap();
+        match s.tasks.iter().find(|t| t.info.id == id && t.info.running) {
+            Some(t) => {
+                t.stop.cancel();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Records workflow run `id` as running; the token stops it.
-    pub fn start_workflow(&self, id: &str) -> CancellationToken {
-        let mut s = self.0.lock().unwrap();
-        let token = s.cancel.child_token();
-        s.workflows.insert(id.to_string(), token.clone());
+    pub fn start_workflow(&self, id: &str, name: &str) -> CancellationToken {
+        let token = self.start_task(id, crate::tasks::TaskKind::Workflow, name);
+        self.0
+            .lock()
+            .unwrap()
+            .workflows
+            .insert(id.to_string(), token.clone());
         token
     }
 
@@ -1130,5 +1199,32 @@ mod tests {
         assert!(text.contains("<summary>Agent \"find &lt;x&gt;\" completed</summary>"));
         assert!(text.contains("<result>a &lt; b &amp;&amp; c</result>"));
         assert!(text.ends_with("</task-notification>"));
+    }
+
+    #[test]
+    fn registry_lists_and_stops_background_tasks() {
+        use crate::tasks::TaskKind;
+        let r = Registry::default();
+        let agent = r.start_task("agent_1", TaskKind::Agent, "find bugs");
+        let run = r.start_workflow("run_1", "review");
+        let tasks = r.tasks();
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().all(|t| t.running));
+        assert_eq!(
+            (tasks[0].kind, tasks[0].title.as_str()),
+            (TaskKind::Agent, "find bugs")
+        );
+        assert!(r.stop_task("agent_1") && agent.is_cancelled() && !run.is_cancelled());
+        r.end_task("agent_1", "killed");
+        assert!(!r.stop_task("agent_1"));
+        let t = &r.tasks()[0];
+        assert!(!t.running && t.status == "killed");
+        // A new run of the same agent (send_message) replaces its entry.
+        r.start_task("agent_1", TaskKind::Agent, "find bugs");
+        assert_eq!(r.tasks().len(), 2);
+        assert!(r.tasks()[0].running);
+        // /new stops and forgets everything.
+        r.reset();
+        assert!(run.is_cancelled() && r.tasks().is_empty());
     }
 }

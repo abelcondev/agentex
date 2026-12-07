@@ -5,6 +5,7 @@ mod composer;
 mod icons;
 mod launch;
 mod settings;
+mod side;
 mod sidebar;
 mod snapshot;
 mod style;
@@ -66,6 +67,7 @@ actions!(
         SkipQuestions,
         KeepPlanning,
         ToggleSidebar,
+        ToggleSidePane,
         GoBack,
         GoForward
     ]
@@ -116,6 +118,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-n", NewSession, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-o", OpenFolder, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-b", ToggleSidebar, Some(APP_CONTEXT)),
+        KeyBinding::new("cmd-j", ToggleSidePane, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-[", GoBack, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-]", GoForward, Some(APP_CONTEXT)),
         // Digits, arrows and Enter on a card: AgentexApp::card_key.
@@ -156,6 +159,8 @@ struct AgentexApp {
     nav_forward: Vec<String>,
     /// A press on an empty part of a top row: moving now moves the window.
     window_drag: bool,
+    /// Review, Files and Tasks, on the right of the conversation.
+    side: side::SidePane,
     /// Provider settings, shown instead of the transcript when `Some`.
     settings: Option<Entity<SettingsPanel>>,
     items: Vec<Item>,
@@ -256,6 +261,7 @@ impl AgentexApp {
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             window_drag: false,
+            side: Default::default(),
             settings: None,
             items: rules_error
                 .into_iter()
@@ -360,6 +366,15 @@ impl AgentexApp {
         self.plan = None;
         self.renaming = None;
         self.settings = None;
+        self.side.changes.clear();
+        self.side.open_changes.clear();
+        if self.side.tree_root.as_deref() != Some(self.cwd.as_path()) {
+            self.side.preview = None;
+            self.side.open_dirs.clear();
+        }
+        if self.side.open {
+            self.show_side_tab(self.side.tab, cx);
+        }
         self.refresh_sessions();
         self.scroll.scroll_to_bottom();
         cx.notify();
@@ -953,6 +968,9 @@ impl AgentexApp {
                 }
                 // The session was saved (and maybe titled).
                 self.refresh_sessions();
+                if self.side.open && self.side.tab == side::SideTab::Review {
+                    self.refresh_review(cx);
+                }
                 // Drop only the prompts nobody waits for any more (a cancelled
                 // turn's): a background agent may still be waiting on one, and
                 // dropping its reply would deny it unanswered.
@@ -1263,6 +1281,20 @@ impl AgentexApp {
         })
         .when(self.settings.is_none(), |row| row.child(menu))
         .child(div().flex_1())
+        .when(self.settings.is_none(), |row| {
+            row.child(
+                sidebar::icon_button(
+                    "toggle-side",
+                    if self.side.open {
+                        IconName::PanelRightClose
+                    } else {
+                        IconName::PanelRightOpen
+                    },
+                    "Review, files and tasks (⌘J)",
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))),
+            )
+        })
     }
 }
 
@@ -1329,6 +1361,37 @@ impl Render for AgentexApp {
                         .child(panel.clone()),
                 )
                 .into_any_element(),
+            None if self.side.open => {
+                let expanded = self.side.expanded;
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .when(!expanded, |row| {
+                        row.child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .child(self.render_conversation(window, cx)),
+                        )
+                        .child(
+                            div()
+                                .id("side-resize")
+                                .w(px(6.))
+                                .ml(px(-3.))
+                                .mr(px(-3.))
+                                .h_full()
+                                .flex_none()
+                                .cursor_col_resize()
+                                .on_drag(side::SideResize, |_, _, _, cx| {
+                                    cx.new(|_| sidebar::NoDragImage)
+                                }),
+                        )
+                    })
+                    .child(self.render_side(cx))
+                    .into_any_element()
+            }
             None => self.render_conversation(window, cx).into_any_element(),
         };
         let sidebar = self.sidebar_open.then(|| self.render_sidebar(window, cx));
@@ -1340,6 +1403,7 @@ impl Render for AgentexApp {
             .on_action(cx.listener(|this, _: &NewSession, _, cx| this.new_task_in(None, cx)))
             .on_action(cx.listener(|this, _: &OpenFolder, _, cx| this.open_folder(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidePane, _, cx| this.toggle_side(cx)))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_forward(cx)))
             .on_action(
@@ -1366,6 +1430,11 @@ impl Render for AgentexApp {
                     window.focus(&this.permission_focus, cx);
                 }
             }))
+            .on_drag_move(
+                cx.listener(|this, ev: &DragMoveEvent<side::SideResize>, window, cx| {
+                    this.resize_side(ev.event.position.x, window, cx)
+                }),
+            )
             .on_drag_move(
                 cx.listener(|this, ev: &DragMoveEvent<sidebar::SidebarResize>, _, cx| {
                     let x = f32::from(ev.event.position.x);

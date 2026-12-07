@@ -64,8 +64,8 @@ pub struct ToolState {
     /// Files read this session; write/edit of an existing file requires a read first.
     read_files: HashSet<PathBuf>,
     pub todos: Vec<Todo>,
-    /// Commands started with `run_in_background`; killed when this is dropped.
-    shells: Shells,
+    /// Commands started with `run_in_background`; see [`Shells`].
+    pub(crate) shells: Shells,
 }
 
 pub struct ToolOutput {
@@ -637,6 +637,27 @@ fn uses_crlf(text: &str) -> bool {
     crlf > text.matches('\n').count() - crlf
 }
 
+/// The project's files, relative to `root` and sorted, respecting
+/// .gitignore as glob does; at most `limit`, and whether more were left out.
+pub fn project_files(root: &Path, limit: usize) -> (Vec<PathBuf>, bool) {
+    let mut files = Vec::new();
+    let mut more = false;
+    for entry in walker(root).flatten() {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
+            continue;
+        }
+        if files.len() == limit {
+            more = true;
+            break;
+        }
+        if let Ok(rel) = entry.path().strip_prefix(root) {
+            files.push(rel.to_path_buf());
+        }
+    }
+    files.sort();
+    (files, more)
+}
+
 fn walker(root: &Path) -> ignore::Walk {
     ignore::WalkBuilder::new(root)
         .hidden(false)
@@ -776,6 +797,33 @@ mod tests {
             &mut |_| {},
         )
         .await
+    }
+
+    #[test]
+    fn project_files_respect_gitignore_and_the_limit() {
+        let dir = std::env::temp_dir().join(format!("agentex-pf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("target")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+        std::fs::write(dir.join("src/main.rs"), "").unwrap();
+        std::fs::write(dir.join("b.md"), "").unwrap();
+        std::fs::write(dir.join("target/x"), "").unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "").unwrap();
+        let (files, more) = project_files(&dir, 10);
+        assert_eq!(
+            files,
+            [
+                PathBuf::from(".gitignore"),
+                PathBuf::from("b.md"),
+                PathBuf::from("src/main.rs")
+            ]
+        );
+        assert!(!more);
+        let (files, more) = project_files(&dir, 2);
+        assert!(files.len() == 2 && more);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

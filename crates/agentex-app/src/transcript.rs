@@ -602,9 +602,22 @@ impl AgentexApp {
                     );
                 if file {
                     let (icon, tint) = file_icon(summary);
-                    row = row
-                        .child(Icon::new(icon).small().text_color(tint))
-                        .child(div().min_w_0().truncate().child(summary.clone()));
+                    let path = PathBuf::from(summary);
+                    row = row.child(Icon::new(icon).small().text_color(tint)).child(
+                        div()
+                            .id(("tool-path", ix))
+                            .min_w_0()
+                            .truncate()
+                            .hover(|d| d.underline())
+                            .tooltip(|window, cx| {
+                                Tooltip::new("Open in the side pane").build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_file(&path, cx);
+                            }))
+                            .child(summary.clone()),
+                    );
                 } else if !summary.is_empty() {
                     row = row.child(
                         div()

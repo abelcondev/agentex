@@ -24,6 +24,7 @@ pub mod shell;
 pub mod skills;
 pub mod slash;
 pub mod subagents;
+pub mod tasks;
 pub mod tools;
 pub mod web;
 pub mod workflow;

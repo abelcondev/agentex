@@ -228,6 +228,18 @@ pub fn adopt(checkpoints: &mut [Checkpoint], files: Vec<FileSnapshot>, untracked
     checkpoints[last].untracked.extend(untracked);
 }
 
+/// Every file write/edit changed in the session, as it was before its
+/// first change, in the order they were first changed.
+pub fn session_files(checkpoints: &[Checkpoint]) -> Vec<FileSnapshot> {
+    let mut files: Vec<FileSnapshot> = Vec::new();
+    for f in checkpoints.iter().flat_map(|c| &c.files) {
+        if !files.iter().any(|x| x.path == f.path) {
+            files.push(f.clone());
+        }
+    }
+    files
+}
+
 /// Summaries of `checkpoints`, oldest first.
 pub fn summaries(checkpoints: &[Checkpoint]) -> Vec<Summary> {
     (0..checkpoints.len())
@@ -468,6 +480,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn session_files_keep_each_file_as_it_first_was() {
+        let dir = tmp();
+        let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+        std::fs::write(&a, "a0").unwrap();
+        let mut cps = vec![Checkpoint::new(1, "one", 0), Checkpoint::new(2, "two", 2)];
+        cps[0].snapshot(&a);
+        std::fs::write(&a, "a1").unwrap();
+        cps[1].snapshot(&a);
+        cps[1].snapshot(&b);
+        let files = session_files(&cps);
+        let got: Vec<_> = files
+            .iter()
+            .map(|f| (f.path.clone(), f.before.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [(a, Before::Content("a0".into())), (b, Before::Missing)]
+        );
     }
 
     #[test]
