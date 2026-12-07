@@ -250,6 +250,10 @@ pub enum AgentEvent {
     FollowupsDropped(Vec<Pending>),
     /// Cumulative usage for the session.
     Usage(Usage),
+    /// Tokens the conversation takes in the context window now (the last
+    /// request's input), sent with each [`AgentEvent::Usage`]; 0 after a
+    /// clear or compaction until the next request.
+    ContextTokens(u64),
     Error(String),
     TurnEnded,
 }
@@ -894,6 +898,7 @@ impl Agent {
             blocks.push(Block::Text { text: f.text });
         }
         let _ = tx.send(AgentEvent::Usage(self.usage));
+        let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
         blocks
     }
 
@@ -986,6 +991,7 @@ impl Agent {
             self.usage.add(out.usage);
             self.context_tokens = out.context_tokens;
             let _ = tx.send(AgentEvent::Usage(self.usage));
+            let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
 
             let calls: Vec<(String, String, Value)> = out
                 .blocks
@@ -1219,6 +1225,7 @@ impl Agent {
                     // send_message can continue it.
                     self.subagents.park(&done.id, done.agent);
                     let _ = tx.send(AgentEvent::Usage(self.usage));
+                    let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
                     (done.content, done.is_error)
                 }
             };
@@ -1476,6 +1483,7 @@ impl Agent {
             checkpoint::adopt(&mut self.checkpoints, o.files, o.untracked);
         }
         let _ = tx.send(AgentEvent::Usage(self.usage));
+        let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
         let text = expert::format_completion(&run);
         let _ = tx.send(AgentEvent::TextDelta(text.clone()));
         self.history.push(Message {
@@ -2089,6 +2097,7 @@ impl Agent {
         if usage != Usage::default() {
             self.usage.add(usage);
             let _ = tx.send(AgentEvent::Usage(self.usage));
+            let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
         }
     }
 
@@ -2249,6 +2258,7 @@ impl Agent {
                 // Unknown until the next request reports it.
                 self.context_tokens = 0;
                 let _ = tx.send(AgentEvent::Usage(self.usage));
+                let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
                 let _ = tx.send(AgentEvent::Compacted {
                     summarized: c.summarized,
                     kept: self.history.len() - 1,
@@ -3090,6 +3100,7 @@ impl SessionHandle {
                     Command::Clear => {
                         agent.clear();
                         let _ = ev_tx.send(AgentEvent::Usage(agent.usage));
+                        let _ = ev_tx.send(AgentEvent::ContextTokens(agent.context_tokens));
                     }
                     Command::Fork(id) => {
                         let _ = ev_tx.send(match agent.fork(id) {

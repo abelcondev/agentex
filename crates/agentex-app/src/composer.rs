@@ -1,6 +1,12 @@
 //! The composer: the prompt box, its attachments and controls.
 
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::{Side, Sizable as _, button::ButtonRounded, progress::ProgressCircle};
+
 use super::*;
+use crate::icons::Lucide;
+use crate::style::Palette;
 
 /// An image waiting in the composer to go with the next prompt.
 pub(crate) struct Attached {
@@ -44,30 +50,190 @@ impl AgentexApp {
     }
 }
 
+/// How ZCode names and describes each permission mode in its menu.
+pub(crate) fn mode_info(mode: Mode) -> (&'static str, &'static str, Lucide) {
+    match mode {
+        Mode::Plan => ("Plan mode", "Plan before editing.", Lucide::Lightbulb),
+        Mode::Default => (
+            "Ask before changes",
+            "Ask before file changes and commands.",
+            Lucide::Hand,
+        ),
+        Mode::AcceptEdits => (
+            "Accept edits",
+            "Edit files without asking; ask before commands.",
+            Lucide::ShieldCheck,
+        ),
+        Mode::Bypass => (
+            "Full access",
+            "Run with fewer confirmations.",
+            Lucide::ShieldAlert,
+        ),
+    }
+}
+
+/// The order the mode menu lists them in, as ZCode does.
+const MODE_MENU: [Mode; 4] = [Mode::Plan, Mode::Default, Mode::AcceptEdits, Mode::Bypass];
+
+/// The branch checked out in the repository holding `cwd`, or the short
+/// commit when HEAD is detached; `None` outside a repository.
+pub(crate) fn git_branch(cwd: &Path) -> Option<String> {
+    let mut dir = Some(cwd);
+    while let Some(d) = dir {
+        let git = d.join(".git");
+        let git_dir = if git.is_dir() {
+            Some(git)
+        } else if git.is_file() {
+            // A worktree or submodule: "gitdir: <path>".
+            let text = std::fs::read_to_string(&git).ok()?;
+            let path = text.strip_prefix("gitdir:")?.trim();
+            Some(d.join(path))
+        } else {
+            None
+        };
+        if let Some(git_dir) = git_dir {
+            let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+            let head = head.trim();
+            return Some(match head.strip_prefix("ref: refs/heads/") {
+                Some(branch) => branch.to_string(),
+                None => head.chars().take(7).collect(),
+            });
+        }
+        dir = d.parent();
+    }
+    None
+}
+
+/// The home screen's greeting for the hour of day.
+pub(crate) fn greeting(hour: u32) -> &'static str {
+    match hour {
+        5..12 => "Morning, what are we building?",
+        12..18 => "Afternoon, what's next?",
+        _ => "Evening, nice work today",
+    }
+}
+
+/// "33,028": a token count with thousands separators.
+pub(crate) fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 impl AgentexApp {
-    /// The transcript and, under it, the cards and the composer.
+    /// Opens a file picker; images are attached, other files typed in.
+    pub(crate) fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = paths.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.drop_paths(&ExternalPaths(paths.into()), window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.session.send(Command::SetMode(mode));
+        cx.notify();
+    }
+
+    /// Switches to another provider's model, as `/model <provider>` does.
+    pub(crate) fn switch_model(&mut self, provider: &str, cx: &mut Context<Self>) {
+        if let Ok(c) = Config::load() {
+            self.config = c;
+        }
+        let r = slash::model(&self.config, &self.provider, provider);
+        if let Some(p) = r.switch {
+            self.provider = p.clone();
+            self.session.send(Command::SetProvider(p));
+        }
+        // Only warnings are worth a line in the transcript.
+        if r.text.contains("Warning") {
+            self.items.push(Item::Notice(r.text));
+        }
+        cx.notify();
+    }
+
+    /// Sets the reasoning effort, as `/effort <level>` does.
+    pub(crate) fn switch_effort(&mut self, level: &str, cx: &mut Context<Self>) {
+        let r = slash::effort(&self.provider, level);
+        if let Some(p) = r.switch {
+            if let Ok(c) = Config::load() {
+                self.config = c;
+            }
+            self.provider = p.clone();
+            self.session.send(Command::SetProvider(p));
+        }
+        if r.text.contains("Warning") {
+            self.items.push(Item::Notice(r.text));
+        }
+        cx.notify();
+    }
+
+    /// The transcript and, under it, the cards and the composer; with no
+    /// messages yet, the home screen: a greeting over a centered composer.
     pub(crate) fn render_conversation(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = style::palette(cx);
+        let home = self.items.is_empty() && !self.running;
+        let placeholder = if home {
+            "Ask agentex anything, / for commands"
+        } else {
+            "Ask for follow-up changes"
+        };
+        if self.placeholder != placeholder {
+            self.placeholder = placeholder;
+            self.input
+                .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+        }
+        if home {
+            return v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .px_6()
+                .pb(px(120.))
+                .child(
+                    div()
+                        .pb_8()
+                        .text_3xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(greeting(chrono::Timelike::hour(&chrono::Local::now()))),
+                )
+                .child(
+                    v_flex()
+                        .w_full()
+                        .max_w(px(720.))
+                        .gap_2()
+                        .children(self.render_permission(cx))
+                        .child(self.render_composer(true, cx)),
+                )
+                .into_any_element();
+        }
         let items: Vec<AnyElement> = self
             .items
             .iter()
             .enumerate()
             .map(|(ix, item)| self.render_item(ix, item, cx))
             .collect();
-        let empty = items.is_empty();
-        let status = if self.running { "Working…" } else { "" };
-        let usage = format!(
-            "{} in · {} cached · {} out",
-            self.usage.input_tokens, self.usage.cache_read_tokens, self.usage.output_tokens
-        );
-        let model = match &self.provider.effort {
-            Some(e) => format!("{} · {} · {e}", self.provider.name, self.provider.model),
-            None => format!("{} · {}", self.provider.name, self.provider.model),
-        };
         v_flex()
             .flex_1()
             .min_h_0()
@@ -88,18 +254,6 @@ impl AgentexApp {
                             .px_6()
                             .py_4()
                             .gap_3()
-                            .when(empty, |d| {
-                                d.child(
-                                    div()
-                                        .pt_24()
-                                        .text_center()
-                                        .text_color(p.muted)
-                                        .child(format!(
-                                            "What should we build in {}?",
-                                            self.cwd.display()
-                                        )),
-                                )
-                            })
                             .children(items),
                     ),
             )
@@ -116,86 +270,347 @@ impl AgentexApp {
                     .children(self.render_questions(cx))
                     .children(self.render_plan(cx))
                     .children(self.render_queued(cx))
-                    .child({
-                        let this = cx.entity().downgrade();
-                        v_flex()
-                            .key_context(COMPOSER_CONTEXT)
-                            .gap_2()
-                            .rounded_lg()
-                            .drag_over::<ExternalPaths>(|style, _, _, cx| {
-                                style.bg(cx.theme().drop_target)
-                            })
-                            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                                this.drop_paths(paths, window, cx)
-                            }))
-                            .children(self.render_attachments(cx))
-                            .child(Textarea::new(&self.input).on_paste(move |item, _, cx| {
+                    .child(self.render_composer(false, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// ZCode's composer: a rounded card with the prompt and, under it, the
+    /// attach button, mode, context use, model and send. On the home
+    /// screen a strip on top picks the project.
+    fn render_composer(&self, home: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = style::palette(cx);
+        let this = cx.entity().downgrade();
+        v_flex()
+            .key_context(COMPOSER_CONTEXT)
+            .w_full()
+            .rounded(px(24.))
+            .bg(p.raised)
+            .border_1()
+            .border_color(p.border)
+            .overflow_hidden()
+            .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_paths(paths, window, cx)
+            }))
+            .when(home, |card| card.child(self.render_project_strip(&p, cx)))
+            .child(
+                v_flex()
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
+                    .gap_2()
+                    .children(self.render_attachments(cx))
+                    .child(div().px_1().child(
+                        Textarea::new(&self.input).appearance(false).on_paste(
+                            move |item, _, cx| {
                                 this.update(cx, |this, cx| this.paste(item, cx))
                                     .unwrap_or(false)
-                            }))
-                    })
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(
-                                Button::new("mode")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(self.mode.label())
-                                    .when(self.mode == Mode::Bypass, |b| b.text_color(p.warning))
-                                    .tooltip("Permission mode (Shift+Tab)")
-                                    .on_click(cx.listener(|this, _, _, cx| this.cycle_mode(cx))),
-                            )
-                            .child(
-                                Button::new("provider")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(model)
-                                    .tooltip("Provider and model settings")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_settings(window, cx)
-                                    })),
-                            )
-                            .child(status)
-                            .child(div().flex_1())
-                            .child(
-                                Button::new("followup")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(match self.followup {
-                                        Followup::Queue => "While working: queue",
-                                        Followup::Guide => "While working: guide",
-                                    })
-                                    .tooltip(match self.followup {
-                                        Followup::Queue => {
-                                            "Messages sent while the agent works wait for the next turn. Click to guide the running turn instead."
-                                        }
-                                        Followup::Guide => {
-                                            "Messages sent while the agent works join the running turn. Click to queue them instead."
-                                        }
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_followup(cx))),
-                            )
-                            .child(usage)
-                            .child(if self.running {
-                                Button::new("stop")
-                                    .danger()
-                                    .small()
-                                    .label("Stop")
-                                    .tooltip("Esc")
-                                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                            } else {
-                                Button::new("send")
-                                    .primary()
-                                    .small()
-                                    .label("Send")
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.submit(window, cx)),
-                                    )
-                            }),
-                    ),
+                            },
+                        ),
+                    ))
+                    .child(self.render_composer_bar(&p, cx)),
             )
+    }
+
+    /// The project picker and git branch over the home screen's composer.
+    fn render_project_strip(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let current = self.cwd.clone();
+        let folders: Vec<PathBuf> = sidebar::projects(&self.sessions, &self.cwd, "")
+            .into_iter()
+            .map(|p| p.cwd)
+            .collect();
+        let picker = Button::new("project-picker")
+            .ghost()
+            .small()
+            .icon(IconName::Folder)
+            .label(sidebar::folder_name(&self.cwd))
+            .dropdown_caret(true)
+            .tooltip(self.cwd.display().to_string())
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu.check_side(Side::Right).min_w(px(260.));
+                for folder in &folders {
+                    let this = this.clone();
+                    let target = folder.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(sidebar::folder_name(folder))
+                            .icon(IconName::Folder)
+                            .checked(*folder == current)
+                            .on_click(move |_, _, cx| {
+                                let _ = this.update(cx, |this, cx| {
+                                    if this.cwd != target {
+                                        this.new_task_in(Some(target.clone()), cx)
+                                    }
+                                });
+                            }),
+                    );
+                }
+                let this = this.clone();
+                menu.separator().item(
+                    PopupMenuItem::new("Open folder…")
+                        .icon(IconName::FolderOpen)
+                        .on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.open_folder(cx));
+                        }),
+                )
+            });
+        h_flex()
+            .px_3()
+            .py_1p5()
+            .gap_2()
+            .border_b_1()
+            .border_color(p.border)
+            .child(picker)
+            .children(git_branch(&self.cwd).map(|branch| {
+                h_flex()
+                    .gap_1p5()
+                    .px_2()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child(Icon::new(Lucide::GitBranch).small())
+                    .child(div().max_w(px(220.)).truncate().child(branch))
+            }))
+    }
+
+    /// The row under the prompt.
+    fn render_composer_bar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let mode = self.mode;
+        let (title, _, icon) = mode_info(mode);
+        let mode_menu = Button::new("mode")
+            .ghost()
+            .small()
+            .icon(icon)
+            .label(title)
+            .dropdown_caret(true)
+            .when(mode == Mode::Bypass, |b| b.text_color(p.warning))
+            .tooltip("Permission mode (Shift+Tab)")
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, {
+                let this = this.clone();
+                move |menu, _, cx| {
+                    let faint = style::palette(cx).muted;
+                    let mut menu = menu.check_side(Side::Right).min_w(px(300.));
+                    for m in MODE_MENU {
+                        let this = this.clone();
+                        let (title, description, icon) = mode_info(m);
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                v_flex()
+                                    .w_full()
+                                    .py_0p5()
+                                    .child(div().text_sm().child(title))
+                                    .child(div().text_xs().text_color(faint).child(description))
+                            })
+                            .icon(icon)
+                            .checked(m == mode)
+                            .on_click(move |_, _, cx| {
+                                let _ = this.update(cx, |this, cx| this.set_mode(m, cx));
+                            }),
+                        );
+                    }
+                    menu
+                }
+            });
+        let model_label = match &self.provider.effort {
+            Some(e) => format!("{} {}", self.provider.model, capitalize(e)),
+            None => self.provider.model.clone(),
+        };
+        let providers: Vec<(String, String)> = self
+            .config
+            .providers
+            .values()
+            .map(|p| (p.name.clone(), p.model.clone()))
+            .collect();
+        let current_provider = self.provider.name.clone();
+        let efforts = self.provider.efforts();
+        let current_effort = self.provider.effort.clone();
+        let model_menu = Button::new("model")
+            .ghost()
+            .small()
+            .label(model_label)
+            .dropdown_caret(true)
+            .tooltip("Model and reasoning effort")
+            .dropdown_menu_with_anchor(Anchor::BottomRight, {
+                let this = this.clone();
+                move |menu, _, cx| {
+                    let faint = style::palette(cx).muted;
+                    let mut menu = menu
+                        .check_side(Side::Right)
+                        .min_w(px(280.))
+                        .max_h(px(480.))
+                        .scrollable(true)
+                        .label("Models");
+                    for (name, model) in &providers {
+                        let this = this.clone();
+                        let (name, model) = (name.clone(), model.clone());
+                        let target = name.clone();
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_, _| {
+                                h_flex()
+                                    .w_full()
+                                    .gap_2()
+                                    .child(div().text_sm().child(model.clone()))
+                                    .child(div().text_xs().text_color(faint).child(name.clone()))
+                            })
+                            .checked(target == current_provider)
+                            .on_click(move |_, _, cx| {
+                                let _ = this.update(cx, |this, cx| this.switch_model(&target, cx));
+                            }),
+                        );
+                    }
+                    menu = menu.separator().label("Effort");
+                    for level in efforts {
+                        let this = this.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(capitalize(level))
+                                .checked(current_effort.as_deref() == Some(*level))
+                                .on_click(move |_, _, cx| {
+                                    let _ =
+                                        this.update(cx, |this, cx| this.switch_effort(level, cx));
+                                }),
+                        );
+                    }
+                    menu
+                }
+            });
+        let window = self.provider.context_window.max(1);
+        let used = self.context_tokens.min(window);
+        let pct = used as f32 * 100. / window as f32;
+        let ring = div()
+            .id("context-usage")
+            .flex_none()
+            .px_1()
+            .child(
+                ProgressCircle::new("context-ring")
+                    .value(pct)
+                    .size(px(16.))
+                    .color(if pct >= 80. { p.warning } else { p.muted }),
+            )
+            .tooltip({
+                let text = format!(
+                    "Context: {} of {} tokens ({:.0}%)\nSession: {} in · {} cached · {} out",
+                    thousands(used),
+                    thousands(window),
+                    pct,
+                    thousands(self.usage.input_tokens),
+                    thousands(self.usage.cache_read_tokens),
+                    thousands(self.usage.output_tokens)
+                );
+                move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+            });
+        let can_send =
+            !self.input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
+        let send = if self.running && !can_send {
+            Button::new("stop")
+                .icon(Icon::new(IconName::Square).size_3())
+                .rounded(ButtonRounded::Size(px(16.)))
+                .with_size(px(32.))
+                .primary()
+                .tooltip("Stop (Esc)")
+                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+        } else {
+            Button::new("send")
+                .icon(IconName::ArrowUp)
+                .rounded(ButtonRounded::Size(px(16.)))
+                .with_size(px(32.))
+                .primary()
+                .when(!can_send, |b| b.opacity(0.5))
+                .tooltip(if self.running {
+                    "Send (it waits for the running turn, or guides it)"
+                } else {
+                    "Send (Enter)"
+                })
+                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+        };
+        h_flex()
+            .gap_1()
+            .child(
+                sidebar::icon_button("attach", IconName::Plus, "Attach images or files")
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
+            )
+            .child(mode_menu)
+            .child(div().flex_1())
+            .when(self.running, |row| {
+                row.child(
+                    Button::new("followup")
+                        .ghost()
+                        .xsmall()
+                        .label(match self.followup {
+                            Followup::Queue => "Queue",
+                            Followup::Guide => "Guide",
+                        })
+                        .tooltip(match self.followup {
+                            Followup::Queue => {
+                                "Messages sent now wait for the next turn. Click to guide the running turn instead."
+                            }
+                            Followup::Guide => {
+                                "Messages sent now join the running turn. Click to queue them instead."
+                            }
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_followup(cx))),
+                )
+            })
+            .child(ring)
+            .child(model_menu)
+            .child(send)
+    }
+}
+
+/// "high" → "High".
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(first) => first.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::{capitalize, git_branch, greeting, thousands};
+
+    #[test]
+    fn thousands_separators() {
+        assert_eq!(thousands(0), "0");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(33_028), "33,028");
+        assert_eq!(thousands(1_000_000), "1,000,000");
+    }
+
+    #[test]
+    fn greetings_follow_the_hour() {
+        assert!(greeting(8).starts_with("Morning"));
+        assert!(greeting(15).starts_with("Afternoon"));
+        assert!(greeting(21).starts_with("Evening"));
+        assert!(greeting(2).starts_with("Evening"));
+        assert_eq!(capitalize("xhigh"), "Xhigh");
+    }
+
+    #[test]
+    fn git_branch_reads_head_from_a_parent_folder() {
+        let dir = std::env::temp_dir().join(format!("agentex-branch-{}", std::process::id()));
+        let sub = dir.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+        assert_eq!(git_branch(&sub).as_deref(), Some("feature/x"));
+        std::fs::write(dir.join(".git/HEAD"), "0123456789abcdef\n").unwrap();
+        assert_eq!(git_branch(&dir).as_deref(), Some("0123456"));
+        // A worktree's .git file points at its git dir.
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(dir.join("gitdirs/wt")).unwrap();
+        std::fs::write(dir.join("gitdirs/wt/HEAD"), "ref: refs/heads/side\n").unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", dir.join("gitdirs/wt").display()),
+        )
+        .unwrap();
+        assert_eq!(git_branch(&wt).as_deref(), Some("side"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(git_branch(Path::new("/")), None);
     }
 }
