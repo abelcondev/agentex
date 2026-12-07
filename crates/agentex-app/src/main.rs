@@ -210,6 +210,8 @@ struct AgentexApp {
     expanded_groups: std::collections::HashSet<usize>,
     /// Tokens the conversation takes in the context window now.
     context_tokens: u64,
+    /// What the context holds, by source (none from the Claude Code engine).
+    context_breakdown: agentex_core::breakdown::Breakdown,
     /// The composer's placeholder: it differs on the home screen.
     placeholder: &'static str,
     running: bool,
@@ -315,6 +317,7 @@ impl AgentexApp {
             todos: Vec::new(),
             usage: Usage::default(),
             context_tokens: 0,
+            context_breakdown: Default::default(),
             turn_started: None,
             expanded_groups: Default::default(),
             placeholder: "",
@@ -395,6 +398,7 @@ impl AgentexApp {
         self.mode = agent.mode;
         self.usage = agent.usage;
         self.context_tokens = agent.context_tokens;
+        self.context_breakdown = Default::default();
         self.todos = agent.todos().to_vec();
         self.items = items_from_history(&agent.history, &agent.checkpoint_marks(), &agent.cwd, cx);
         self.expanded_groups.clear();
@@ -977,6 +981,7 @@ impl AgentexApp {
             AgentEvent::Todos(t) => self.todos = t,
             AgentEvent::Usage(u) => self.usage = u,
             AgentEvent::ContextTokens(t) => self.context_tokens = t,
+            AgentEvent::ContextBreakdown(b) => self.context_breakdown = b,
             AgentEvent::Retrying {
                 attempt,
                 max,

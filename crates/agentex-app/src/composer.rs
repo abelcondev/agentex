@@ -2,7 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::{Side, Sizable as _, button::ButtonRounded, progress::ProgressCircle};
+use agentex_core::breakdown::Breakdown;
+use gpui_kit::component::{
+    Side, Sizable as _, button::ButtonRounded, hover_card::HoverCard, progress::ProgressCircle,
+};
 
 use super::*;
 use crate::icons::Lucide;
@@ -112,19 +115,6 @@ pub(crate) fn greeting(hour: u32) -> &'static str {
         12..18 => "Afternoon, what's next?",
         _ => "Evening, nice work today",
     }
-}
-
-/// "33,028": a token count with thousands separators.
-pub(crate) fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 impl AgentexApp {
@@ -534,31 +524,26 @@ impl AgentexApp {
                     menu
                 }
             });
-        let window = self.provider.context_window.max(1);
-        let used = self.context_tokens.min(window);
-        let pct = used as f32 * 100. / window as f32;
-        let ring = div()
-            .id("context-usage")
-            .flex_none()
-            .px_1()
-            .child(
-                ProgressCircle::new("context-ring")
-                    .value(pct)
-                    .size(px(16.))
-                    .color(if pct >= 80. { p.warning } else { p.muted }),
+        let info = ContextInfo {
+            used: self.context_tokens,
+            window: self.provider.context_window.max(1),
+            breakdown: self.context_breakdown,
+            usage: self.usage,
+        };
+        let pct = info.fraction() * 100.;
+        let ring = HoverCard::new("context-usage")
+            .anchor(Anchor::BottomRight)
+            .open_delay(std::time::Duration::from_millis(100))
+            .close_delay(std::time::Duration::from_millis(150))
+            .trigger(
+                div().id("context-ring-trigger").flex_none().px_1().child(
+                    ProgressCircle::new("context-ring")
+                        .value(pct)
+                        .size(px(16.))
+                        .color(if pct >= 80. { p.warning } else { p.muted }),
+                ),
             )
-            .tooltip({
-                let text = format!(
-                    "Context: {} of {} tokens ({:.0}%)\nSession: {} in · {} cached · {} out",
-                    thousands(used),
-                    thousands(window),
-                    pct,
-                    thousands(self.usage.input_tokens),
-                    thousands(self.usage.cache_read_tokens),
-                    thousands(self.usage.output_tokens)
-                );
-                move |window, cx| Tooltip::new(text.clone()).build(window, cx)
-            });
+            .content(move |_, _, cx| context_card(&info, cx));
         let can_send =
             !self.input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
         let send = if self.running && !can_send {
@@ -631,6 +616,193 @@ impl AgentexApp {
     }
 }
 
+/// What the context usage card shows.
+#[derive(Clone, Copy)]
+struct ContextInfo {
+    used: u64,
+    window: u64,
+    breakdown: Breakdown,
+    usage: Usage,
+}
+
+impl ContextInfo {
+    fn fraction(&self) -> f32 {
+        (self.used as f32 / self.window as f32).clamp(0., 1.)
+    }
+}
+
+/// ZCode's `usage-chart-1` (theme-zai-dark / -light).
+fn chart_color(dark: bool) -> Hsla {
+    rgb(if dark { 0x4099ff } else { 0x0b7fff }).into()
+}
+
+/// The color of the `i`th largest source: ZCode's chart color mixed into
+/// the surface, fainter for each smaller one.
+fn source_color(i: usize, dark: bool) -> Hsla {
+    const MIX: [f32; 5] = [1., 0.78, 0.58, 0.42, 0.28];
+    chart_color(dark).opacity(MIX[i.min(MIX.len() - 1)])
+}
+
+/// The card the context ring shows on hover, laid out like ZCode's: the
+/// window's fill with a bar split by source, the sources' shares, the
+/// cache hit rate, and the session's token totals.
+fn context_card(info: &ContextInfo, cx: &App) -> Div {
+    let p = style::palette(cx);
+    let dark = cx.theme().is_dark();
+    let mono = cx.theme().mono_font_family.clone();
+    let shares = info.breakdown.shares();
+    let fill = info.fraction();
+    let row = |label: SharedString, value: String| {
+        h_flex()
+            .gap_3()
+            .text_xs()
+            .child(div().text_color(p.muted).child(label))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .font_family(mono.clone())
+                    .text_color(p.text)
+                    .child(value),
+            )
+    };
+    let bar = div()
+        .h(px(8.))
+        .w_full()
+        .rounded_full()
+        .overflow_hidden()
+        .bg(p.surface)
+        .child(
+            h_flex()
+                .h_full()
+                .min_w(px(8.))
+                .w(relative(fill))
+                .rounded_full()
+                .overflow_hidden()
+                .when(shares.is_empty(), |d| d.bg(chart_color(dark)))
+                .children(shares.iter().enumerate().map(|(i, (_, share))| {
+                    div().h_full().w(relative(*share)).bg(source_color(i, dark))
+                })),
+        );
+    let sources =
+        v_flex()
+            .gap(px(6.))
+            .children(shares.iter().enumerate().map(|(i, (source, share))| {
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .flex_none()
+                            .rounded(px(2.))
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(source_color(i, dark)),
+                    )
+                    .child(div().text_color(p.muted).child(source.label()))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .font_family(mono.clone())
+                            .text_color(p.text)
+                            .child(percent(*share)),
+                    )
+            }));
+    let u = info.usage;
+    let hit_rate = u.cache_hit_rate();
+    let section = || {
+        v_flex()
+            .gap(px(6.))
+            .pt_3()
+            .border_t_1()
+            .border_color(p.border)
+    };
+    // The popover adds its own 12px padding: 320px wide in all, as ZCode.
+    v_flex()
+        .w(px(296.))
+        .gap_3()
+        .child(
+            v_flex()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(p.text)
+                                .child("Context window"),
+                        )
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .font_family(mono.clone())
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(format!(
+                                    "{}/{} ({})",
+                                    compact(info.used),
+                                    compact(info.window),
+                                    percent(fill)
+                                )),
+                        ),
+                )
+                .child(bar),
+        )
+        .when(!shares.is_empty(), |c| c.child(sources))
+        .when(info.used == 0 && u == Usage::default(), |c| {
+            c.child(
+                div()
+                    .text_xs()
+                    .text_color(p.faint)
+                    .child("Prompt text, tool calls, and responses all share this context window."),
+            )
+        })
+        .when_some(hit_rate, |c, rate| {
+            c.child(section().child(row("Average cache hit rate".into(), percent(rate as f32))))
+        })
+        .when(u != Usage::default(), |c| {
+            c.child(
+                section()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child("Session tokens"),
+                    )
+                    .child(row("Input".into(), compact(u.input_tokens)))
+                    .child(row("Cache read".into(), compact(u.cache_read_tokens)))
+                    .child(row("Output".into(), compact(u.output_tokens)))
+                    .child(row(
+                        "Total".into(),
+                        compact(u.input_tokens + u.cache_read_tokens + u.output_tokens),
+                    )),
+            )
+        })
+}
+
+/// 0.0923 → "9.2%", 0.5 → "50%".
+fn percent(f: f32) -> String {
+    let s = format!("{:.1}", f * 100.);
+    format!("{}%", s.strip_suffix(".0").unwrap_or(&s))
+}
+
+/// 91_600 → "91.6K", 1_000_000 → "1M", as ZCode shortens token counts.
+fn compact(n: u64) -> String {
+    let short = |v: f64, unit: &str| {
+        let s = format!("{v:.1}");
+        format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
+    };
+    // 999_950 would round to "1000K": from there on it is "1M".
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..999_950 => short(n as f64 / 1e3, "K"),
+        _ => short(n as f64 / 1e6, "M"),
+    }
+}
+
 /// "high" → "High".
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
@@ -644,14 +816,19 @@ fn capitalize(s: &str) -> String {
 mod tests {
     use std::path::Path;
 
-    use super::{capitalize, git_branch, greeting, thousands};
+    use super::{capitalize, compact, git_branch, greeting, percent};
 
     #[test]
-    fn thousands_separators() {
-        assert_eq!(thousands(0), "0");
-        assert_eq!(thousands(999), "999");
-        assert_eq!(thousands(33_028), "33,028");
-        assert_eq!(thousands(1_000_000), "1,000,000");
+    fn short_counts_and_percents() {
+        assert_eq!(compact(999), "999");
+        assert_eq!(compact(91_600), "91.6K");
+        assert_eq!(compact(128_000), "128K");
+        assert_eq!(compact(1_000_000), "1M");
+        assert_eq!(compact(10_000), "10K");
+        assert_eq!(compact(999_999), "1M");
+        assert_eq!(compact(1_808_277), "1.8M");
+        assert_eq!(percent(0.0916), "9.2%");
+        assert_eq!(percent(0.5), "50%");
     }
 
     #[test]

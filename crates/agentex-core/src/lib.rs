@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod ask;
+pub mod breakdown;
 pub mod checkpoint;
 pub mod claude_code;
 pub mod compact;
