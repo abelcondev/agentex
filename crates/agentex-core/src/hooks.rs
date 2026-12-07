@@ -185,8 +185,10 @@ impl Hook {
         else {
             return true;
         };
+        // Events with nothing to match (UserPromptSubmit, Stop) ignore the
+        // matcher, like Claude Code.
         let Some(value) = value else {
-            return false;
+            return true;
         };
         // Plain names are compared without case, so Claude Code style
         // `Bash|Edit` matches agentex's `bash` and `edit`.
@@ -1042,7 +1044,10 @@ hooks = [{ command = "c", enabled = false }, { command = "d", timeout_ms = 300 }
         assert!(h("mcp__.*").matches(Some("mcp__github__issue")));
         assert!(!h("mcp__.*").matches(Some("bash")));
         assert!(hook(Event::Stop, None, "x").matches(None));
-        assert!(!h("bash").matches(None));
+        // No value to match: the matcher is ignored.
+        assert!(h("bash").matches(None));
+        assert!(hook(Event::Stop, Some(".*"), "x").matches(None));
+        assert!(hook(Event::UserPromptSubmit, Some("foo"), "x").matches(None));
     }
 
     #[tokio::test]
