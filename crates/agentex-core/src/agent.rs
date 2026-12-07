@@ -1089,7 +1089,7 @@ impl Agent {
         let mut outcomes: Vec<Option<(String, bool)>> = Vec::with_capacity(group.len());
         let mut runs = Vec::new();
         for (id, name, input) in &group {
-            let summary = tools::summarize(name, input);
+            let summary = tools::summarize_in(name, input, &self.cwd);
             let _ = tx.send(AgentEvent::ToolCall {
                 id: id.clone(),
                 name: name.clone(),
@@ -1694,7 +1694,7 @@ impl Agent {
         if let Some(updated) = pre.updated_input.clone() {
             input = updated;
         }
-        let summary = tools::summarize(&name, &input);
+        let summary = tools::summarize_in(&name, &input, &self.cwd);
         // Computed before the call runs, so it shows what is about to change.
         let diff = crate::diff::for_call(&name, &input, &self.cwd);
         let _ = tx.send(AgentEvent::ToolCall {
@@ -2097,7 +2097,7 @@ impl Agent {
             let _ = tx.send(AgentEvent::ToolCall {
                 id: id.clone(),
                 name: name.clone(),
-                summary: tools::summarize(name, input),
+                summary: tools::summarize_in(name, input, &self.cwd),
                 input: input.clone(),
                 diff: None,
                 color: None,

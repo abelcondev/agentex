@@ -273,6 +273,47 @@ fn base_specs() -> Vec<ToolSpec> {
     .collect()
 }
 
+/// [`summarize`] for display in a session rooted at `cwd`: a path inside the
+/// project is shown relative to it (`src/main.rs`, not the absolute path the
+/// model passed), so rows stay short; a path outside it is left as is.
+pub fn summarize_in(name: &str, input: &Value, cwd: &Path) -> String {
+    let Some(path) = input["path"].as_str() else {
+        return summarize(name, input);
+    };
+    if !matches!(name, "read" | "write" | "edit" | "grep") {
+        return summarize(name, input);
+    }
+    let shown = display_path(cwd, path);
+    if shown == path {
+        return summarize(name, input);
+    }
+    let mut input = input.clone();
+    input["path"] = Value::String(shown);
+    summarize(name, &input)
+}
+
+/// `path` relative to `cwd` when it lies inside it (`.` for `cwd` itself),
+/// otherwise unchanged. Also matches through symlinks in `cwd` (such as
+/// macOS's `/tmp` -> `/private/tmp`).
+pub fn display_path(cwd: &Path, path: &str) -> String {
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return path.to_string();
+    }
+    let canonical = std::fs::canonicalize(cwd).ok();
+    for root in std::iter::once(cwd).chain(canonical.as_deref()) {
+        if let Ok(rest) = p.strip_prefix(root) {
+            let rest = rest.to_string_lossy();
+            return if rest.is_empty() {
+                ".".into()
+            } else {
+                rest.into_owned()
+            };
+        }
+    }
+    path.to_string()
+}
+
 /// One-line description of a call, for transcripts and permission prompts.
 pub fn summarize(name: &str, input: &Value) -> String {
     let s = |k: &str| input[k].as_str().unwrap_or("").to_string();
@@ -735,6 +776,50 @@ mod tests {
             &mut |_| {},
         )
         .await
+    }
+
+    #[test]
+    fn summaries_show_project_paths_relative() {
+        let cwd = Path::new("/work/proj");
+        let row = |name: &str, input: Value| summarize_in(name, &input, cwd);
+        assert_eq!(
+            row("read", json!({ "path": "/work/proj/src/a.rs" })),
+            "src/a.rs"
+        );
+        assert_eq!(row("edit", json!({ "path": "/work/proj" })), ".");
+        assert_eq!(row("write", json!({ "path": "notes.md" })), "notes.md");
+        // Outside the project, and a mere name prefix, stay absolute.
+        assert_eq!(row("read", json!({ "path": "/etc/hosts" })), "/etc/hosts");
+        assert_eq!(
+            row("read", json!({ "path": "/work/project2/x" })),
+            "/work/project2/x"
+        );
+        assert_eq!(
+            row(
+                "grep",
+                json!({ "pattern": "fn main", "path": "/work/proj/src" })
+            ),
+            "fn main in src"
+        );
+        // Other tools are untouched.
+        assert_eq!(
+            row("bash", json!({ "command": "ls /work/proj" })),
+            "ls /work/proj"
+        );
+    }
+
+    #[test]
+    fn display_path_sees_through_a_symlinked_cwd() {
+        let base = std::env::temp_dir().join(format!("agentex-disp-{}", std::process::id()));
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = base.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real = real.canonicalize().unwrap();
+        let shown = display_path(&link, &real.join("a.py").to_string_lossy());
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(shown, "a.py");
     }
 
     #[test]
