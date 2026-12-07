@@ -19,11 +19,15 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: agentex-macos-arm64
-          path: target/release/bundle/agentex.zip
+          path: |
+            target/release/bundle/agentex.dmg
+            target/release/bundle/agentex.zip
       - name: Attach to the GitHub release
         if: startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cp target/release/bundle/agentex.zip "agentex-${GITHUB_REF_NAME}-macos-arm64.zip"
-          gh release create "$GITHUB_REF_NAME" "agentex-${GITHUB_REF_NAME}-macos-arm64.zip" --generate-notes
+          name="agentex-${GITHUB_REF_NAME}-macos-arm64"
+          cp target/release/bundle/agentex.dmg "$name.dmg"
+          cp target/release/bundle/agentex.zip "$name.zip"
+          gh release create "$GITHUB_REF_NAME" "$name.dmg" "$name.zip" --generate-notes

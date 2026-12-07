@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds target/release/bundle/agentex.app (and a zip of it next to it).
+# Builds target/release/bundle/agentex.app, and next to it agentex.dmg (the app
+# plus an Applications link to drag it to) and agentex.zip.
 #
 #   scripts/bundle-macos.sh [--target <triple>] [--sign <identity>]
 #
@@ -68,4 +69,15 @@ codesign "${sign[@]}" "$app"
 codesign --verify --strict "$app"
 
 (cd "$out" && rm -f agentex.zip && ditto -c -k --keepParent agentex.app agentex.zip)
-echo "built $app ($version)"
+
+# Disk image: the app and a link to /Applications, compressed (UDZO).
+stage=$(mktemp -d)
+ditto "$app" "$stage/agentex.app"
+ln -s /Applications "$stage/Applications"
+rm -f "$out/agentex.dmg"
+hdiutil create -quiet -volname "agentex $version" -srcfolder "$stage" \
+  -fs HFS+ -format UDZO -ov "$out/agentex.dmg"
+rm -rf "$stage"
+[[ "$identity" != "-" ]] && codesign --force --sign "$identity" --timestamp "$out/agentex.dmg"
+
+echo "built $app, agentex.dmg and agentex.zip ($version)"
