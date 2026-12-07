@@ -552,6 +552,9 @@ pub(crate) async fn execute(
     let children = cancel.child_token();
     let outcome: Result<Value, String> = loop {
         tokio::select! {
+            // Cancelling stops the agents too, and their "Interrupted." must
+            // not reach the script first and fail the run.
+            biased;
             _ = cancel.cancelled() => {
                 sandbox.stop();
                 children.cancel();
@@ -1113,7 +1116,7 @@ mod tests {
             c.cancel();
         });
         let ended = execute(run, body, Vec::new(), spawn, cancel).await;
-        assert_eq!(ended.run.status, Status::Cancelled);
+        assert_eq!(ended.run.status, Status::Cancelled, "{:?}", ended.run.error);
         assert_eq!(*calls.lock().unwrap(), vec!["one".to_string()]);
         assert_eq!(ended.files.len(), 1);
         assert_eq!(ended.files[0].path, PathBuf::from("/tmp/one"));
