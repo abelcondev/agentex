@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::Mode;
 use crate::checkpoint::Checkpoint;
 use crate::message::{Block, Message, Role, Usage};
+use crate::tools::Todo;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
@@ -43,6 +44,9 @@ pub struct Session {
     /// Code-only rewinds the model has not been told about yet.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rewind_notices: Vec<String>,
+    /// The todo list, which compaction removes from the history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub todos: Vec<Todo>,
 }
 
 /// A session without its history, for listings.
@@ -123,14 +127,39 @@ fn path_for(id: &str) -> Result<PathBuf> {
     Ok(sessions_dir().join(format!("{id}.json")))
 }
 
-/// First user text in the history, on one line, at most 80 chars.
+/// Whether `history` starts with a compaction summary.
+pub fn is_compacted(history: &[Message]) -> bool {
+    history.first().is_some_and(|m| {
+        m.role == Role::User
+            && m.content.iter().any(|b| {
+                matches!(b, Block::Text { text } if text.starts_with(crate::compact::SUMMARY_MARKER))
+            })
+    })
+}
+
+/// The title of `history`: after compaction the first prompt is gone, so it
+/// is `before` (the title the session had), when there is one.
+pub fn derived_title(history: &[Message], before: &str) -> String {
+    if is_compacted(history) && !before.is_empty() {
+        before.to_string()
+    } else {
+        title_from(history)
+    }
+}
+
+/// First user text in the history (not a summary or a hidden text), on one
+/// line, at most 80 chars.
 pub fn title_from(history: &[Message]) -> String {
     let text = history
         .iter()
         .filter(|m| m.role == Role::User)
         .flat_map(|m| &m.content)
         .find_map(|b| match b {
-            Block::Text { text } => Some(text.as_str()),
+            Block::Text { text }
+                if !text.starts_with(crate::compact::SUMMARY_MARKER) && !is_hidden(text) =>
+            {
+                Some(text.as_str())
+            }
             _ => None,
         })
         .unwrap_or_default();
@@ -264,6 +293,21 @@ mod tests {
     use crate::message::Block;
 
     #[test]
+    fn title_skips_the_compaction_summary() {
+        let history = vec![
+            Message::user_text(format!(
+                "{}\n\nearlier stuff",
+                crate::compact::SUMMARY_MARKER
+            )),
+            Message::user_text("next prompt"),
+        ];
+        assert!(is_compacted(&history));
+        assert_eq!(title_from(&history), "next prompt");
+        assert_eq!(derived_title(&history, "first prompt"), "first prompt");
+        assert_eq!(derived_title(&history[1..], "first prompt"), "next prompt");
+    }
+
+    #[test]
     fn round_trip_keeps_thinking_and_lists_by_cwd() {
         let dir = test_data_dir();
 
@@ -302,6 +346,7 @@ mod tests {
             history,
             checkpoints: vec![Checkpoint::new(1, "fix the bug", 0)],
             rewind_notices: Vec::new(),
+            todos: Vec::new(),
         };
         assert_eq!(s.title, "fix the bug");
         s.save().unwrap();

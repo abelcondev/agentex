@@ -3712,6 +3712,61 @@ async fn manual_compact_passes_instructions_to_the_summary() {
     assert!(events.contains(&"compacted".to_string()), "{events:?}");
 }
 
+#[tokio::test]
+async fn compaction_keeps_the_title_and_todos_across_resume() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![Reply::Sse(openai(
+        [vec![o_text("Goal: ship it")], o_finish("stop", 10, 3)].concat(),
+    ))])
+    .await;
+    let base = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let mut session = base.to_session();
+    let todos = json!([{ "content": "write tests", "status": "in_progress" }]);
+    session.history = vec![
+        Message::user_text("Fix the login bug"),
+        Message {
+            role: Role::Assistant,
+            content: vec![Block::ToolUse {
+                id: "t1".into(),
+                name: "todo_write".into(),
+                input: json!({ "todos": todos }),
+            }],
+        },
+        Message {
+            role: Role::User,
+            content: vec![Block::ToolResult {
+                tool_use_id: "t1".into(),
+                content: "ok".into(),
+                is_error: false,
+                images: Vec::new(),
+            }],
+        },
+        Message {
+            role: Role::Assistant,
+            content: vec![Block::Text {
+                text: "on it".into(),
+            }],
+        },
+    ];
+    let mut agent = Agent::resume(session, base.provider.clone());
+    assert_eq!(agent.todos().len(), 1);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    assert!(
+        agent
+            .compact(&tx, &CancellationToken::new(), Trigger::Manual(None))
+            .await
+    );
+    assert!(session::is_compacted(&agent.history));
+    let saved = agent.to_session();
+    assert_eq!(saved.title, "Fix the login bug");
+    assert_eq!(saved.todos.len(), 1);
+
+    // Resumed, the todos and the title are still there.
+    let resumed = Agent::resume(saved, base.provider.clone());
+    assert_eq!(resumed.todos()[0].content, "write tests");
+    assert_eq!(resumed.to_session().title, "Fix the login bug");
+}
+
 // ---------------------------------------------------------------------------
 // Persistent memory (#56)
 
