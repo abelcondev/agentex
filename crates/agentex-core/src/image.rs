@@ -166,39 +166,11 @@ fn encode(media_type: &str, bytes: &[u8]) -> ImageSource {
 /// resolved against `cwd`. Only paths with an image extension count, so
 /// `@user` or `@src/main.rs` stay plain text.
 pub fn mentions(prompt: &str, cwd: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(off) = prompt[from..].find('@') {
-        let at = from + off;
-        from = at + 1;
-        // Only at the start of a word, so emails don't count.
-        if prompt[..at]
-            .chars()
-            .next_back()
-            .is_some_and(|c| !c.is_whitespace())
-        {
-            continue;
-        }
-        let rest = &prompt[at + 1..];
-        let token = if let Some(quoted) = rest.strip_prefix('"') {
-            let Some(end) = quoted.find('"') else {
-                continue;
-            };
-            &quoted[..end]
-        } else {
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            rest[..end].trim_end_matches([',', ';', ')', '?', '!'])
-        };
-        let token = token.strip_suffix('.').unwrap_or(token);
-        let expanded = match token.strip_prefix("~/") {
-            Some(t) => dirs::home_dir().map_or_else(|| PathBuf::from(token), |h| h.join(t)),
-            None => PathBuf::from(token),
-        };
-        if !token.is_empty() && is_image_path(&expanded) {
-            out.push(crate::tools::resolve(cwd, &expanded.to_string_lossy()));
-        }
-    }
-    out
+    crate::mention::tokens(prompt)
+        .into_iter()
+        .filter(|t| is_image_path(t))
+        .map(|t| crate::tools::resolve(cwd, &t.to_string_lossy()))
+        .collect()
 }
 
 #[cfg(test)]

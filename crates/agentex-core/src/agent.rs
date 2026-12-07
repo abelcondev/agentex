@@ -717,6 +717,13 @@ impl Agent {
             }]
         };
         content.extend(images.into_iter().map(|source| Block::Image { source }));
+        // Files and folders mentioned with @ go along as context.
+        if let Some((text, read)) = crate::mention::context(&prompt, &self.cwd) {
+            for path in read {
+                self.state.mark_read(path);
+            }
+            content.push(Block::Text { text });
+        }
         // `/init [notes]` asks for AGENTS.md; `/skill <name> [task]` has the
         // model load a skill, `/<name> [args]` loads it here.
         if let Some(text) = crate::prompt::init_command(&prompt, &self.cwd)

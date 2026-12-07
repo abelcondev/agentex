@@ -4,6 +4,7 @@ mod cards;
 mod composer;
 mod icons;
 mod launch;
+mod popup;
 mod settings;
 mod side;
 mod sidebar;
@@ -69,7 +70,11 @@ actions!(
         ToggleSidebar,
         ToggleSidePane,
         GoBack,
-        GoForward
+        GoForward,
+        PopupUp,
+        PopupDown,
+        PopupPick,
+        PopupClose
     ]
 );
 
@@ -85,6 +90,8 @@ const PERMISSION_CONTEXT: &str = "Permission";
 const QUESTION_CONTEXT: &str = "Question";
 /// The plan approval card's, which also has a text field.
 const PLAN_CONTEXT: &str = "Plan";
+/// Added to the composer's while its `/` or `@` popup shows.
+const POPUP_CONTEXT: &str = "Popup";
 
 /// The permission rules for `cwd`. A broken config file is reported and,
 /// since its deny rules can't be honored, every tool call asks until it is
@@ -131,6 +138,14 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Deny, Some(PERMISSION_CONTEXT)),
         KeyBinding::new("escape", SkipQuestions, Some(QUESTION_CONTEXT)),
         KeyBinding::new("escape", KeepPlanning, Some(PLAN_CONTEXT)),
+        // The popup over the composer; Enter picks too (AgentexApp::new). Bound
+        // after the textarea's own keys, so these win.
+        KeyBinding::new("up", PopupUp, Some("Popup > Input")),
+        KeyBinding::new("down", PopupDown, Some("Popup > Input")),
+        KeyBinding::new("ctrl-p", PopupUp, Some("Popup > Input")),
+        KeyBinding::new("ctrl-n", PopupDown, Some("Popup > Input")),
+        KeyBinding::new("tab", PopupPick, Some("Popup > Input")),
+        KeyBinding::new("escape", PopupClose, Some("Popup > Input")),
     ]);
 }
 
@@ -161,6 +176,9 @@ struct AgentexApp {
     window_drag: bool,
     /// Review, Files and Tasks, on the right of the conversation.
     side: side::SidePane,
+    /// The `/` or `@` popup over the composer.
+    popup: Option<popup::Popup>,
+    popup_data: popup::PopupData,
     /// Provider settings, shown instead of the transcript when `Some`.
     settings: Option<Entity<SettingsPanel>>,
     items: Vec<Item>,
@@ -223,12 +241,18 @@ impl AgentexApp {
                 .auto_grow(2, 10)
                 .submit_on_enter(true)
         });
-        let subscription =
-            cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { shift: false, .. } = ev {
-                    this.submit(window, cx);
-                }
-            });
+        let subscription = cx.subscribe_in(
+            &input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { shift: false, .. } => match &this.popup {
+                    Some(p) if !p.entries.is_empty() => this.pick_popup(p.row, window, cx),
+                    _ => this.submit(window, cx),
+                },
+                InputEvent::Change => this.update_popup(cx),
+                _ => {}
+            },
+        );
         input.update(cx, |s, cx| s.focus(window, cx));
 
         let mcp = Mcp::start(&rt, &config.mcp_servers, &cwd);
@@ -287,6 +311,8 @@ impl AgentexApp {
             focus_permission: false,
             card_row: 0,
             todos_open: false,
+            popup: None,
+            popup_data: Default::default(),
             input,
             scroll: ScrollHandle::new(),
             _events: events,
@@ -336,6 +362,7 @@ impl AgentexApp {
     /// Replaces the running agent (the old one is cancelled and dropped),
     /// giving it the permission rules and hooks of its folder.
     fn install(&mut self, agent: Agent, cx: &mut Context<Self>) {
+        self.forget_popup_files();
         let (permissions, rules_error) = load_permissions(&agent.cwd);
         let (hooks, hooks_error) = load_hooks(&agent.cwd);
         let agent = agent
@@ -955,6 +982,8 @@ impl AgentexApp {
             ))),
             AgentEvent::TurnEnded => {
                 self.running = false;
+                // The turn may have added or removed files.
+                self.forget_popup_files();
                 // The turn's prompt shows how long it worked.
                 if let Some(started) = self.turn_started.take()
                     && let Some(Item::User { elapsed, .. }) = self
@@ -1406,6 +1435,14 @@ impl Render for AgentexApp {
             .on_action(cx.listener(|this, _: &ToggleSidePane, _, cx| this.toggle_side(cx)))
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_forward(cx)))
+            .on_action(cx.listener(|this, _: &PopupUp, _, cx| this.move_popup(-1, cx)))
+            .on_action(cx.listener(|this, _: &PopupDown, _, cx| this.move_popup(1, cx)))
+            .on_action(cx.listener(|this, _: &PopupPick, window, cx| {
+                if let Some(row) = this.popup.as_ref().map(|p| p.row) {
+                    this.pick_popup(row, window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &PopupClose, _, cx| this.close_popup(cx)))
             .on_action(
                 cx.listener(|this, _: &CardNext, window, cx| this.move_card_row(1, window, cx)),
             )

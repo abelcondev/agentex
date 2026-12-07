@@ -307,8 +307,12 @@ impl AgentexApp {
     fn render_composer(&self, home: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = style::palette(cx);
         let this = cx.entity().downgrade();
-        v_flex()
-            .key_context(COMPOSER_CONTEXT)
+        let context = if self.popup_open() {
+            format!("{COMPOSER_CONTEXT} {POPUP_CONTEXT}")
+        } else {
+            COMPOSER_CONTEXT.to_string()
+        };
+        let card = v_flex()
             .w_full()
             .rounded(px(24.))
             .bg(p.raised)
@@ -336,7 +340,13 @@ impl AgentexApp {
                         ),
                     ))
                     .child(self.render_composer_bar(&p, cx)),
-            )
+            );
+        div()
+            .key_context(context.as_str())
+            .relative()
+            .w_full()
+            .child(card)
+            .children(self.render_popup(home, cx))
     }
 
     /// The project picker and git branch over the home screen's composer.
