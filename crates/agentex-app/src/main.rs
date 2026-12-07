@@ -241,8 +241,60 @@ struct AgentexApp {
     todos_open: bool,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
-    _events: Task<()>,
+    /// Tells the open conversation's events from parked ones'.
+    token: u64,
+    next_token: u64,
+    events: Task<()>,
+    /// Conversations left while they worked (or waited on a card): they go
+    /// on in the background and come back when opened again.
+    parked: Vec<Conv>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// One conversation's state. The open one lives in `AgentexApp`'s fields of
+/// the same names; `AgentexApp::swap_conv` trades them with a parked one.
+struct Conv {
+    token: u64,
+    session: SessionHandle,
+    events: Task<()>,
+    session_id: String,
+    provider: ProviderConfig,
+    cwd: PathBuf,
+    mcp: Option<Arc<Mcp>>,
+    mode: Mode,
+    items: Vec<Item>,
+    todos: Vec<Todo>,
+    usage: Usage,
+    turn_started: Option<std::time::Instant>,
+    expanded_groups: std::collections::HashSet<usize>,
+    context_tokens: u64,
+    context_breakdown: agentex_core::breakdown::Breakdown,
+    running: bool,
+    pending: VecDeque<PendingPermission>,
+    rewind_menu: Option<u32>,
+    restore_input: Option<String>,
+    queued: Vec<Queued>,
+    questions: Option<PendingQuestions>,
+    plan: Option<PendingPlan>,
+    card_row: usize,
+    focus_permission: bool,
+}
+
+impl Conv {
+    /// Whether leaving it would cut work short or leave a card unanswered.
+    fn busy(&self) -> bool {
+        self.running
+            || !self.pending.is_empty()
+            || self.questions.is_some()
+            || self.plan.is_some()
+            || !self.queued.is_empty()
+            || self.session.background_busy()
+    }
+
+    /// Whether it waits on the user: a permission, a question or a plan.
+    fn waiting(&self) -> bool {
+        !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some()
+    }
 }
 
 impl AgentexApp {
@@ -287,7 +339,7 @@ impl AgentexApp {
             .with_permissions(permissions)
             .with_hooks(hooks);
         let session_id = agent.session_id.clone();
-        let (session, events) = Self::start_session(&rt, agent, cx);
+        let (session, events) = Self::start_session(&rt, agent, 1, cx);
         let followup = config.followup;
         let mut this = Self {
             rt,
@@ -338,7 +390,10 @@ impl AgentexApp {
             popup_data: Default::default(),
             input,
             scroll: ScrollHandle::new(),
-            _events: events,
+            token: 1,
+            next_token: 1,
+            events,
+            parked: Vec::new(),
             _subscriptions: vec![subscription],
         };
         if let Some(prompt) = initial_prompt {
@@ -352,12 +407,16 @@ impl AgentexApp {
     fn start_session(
         rt: &tokio::runtime::Handle,
         agent: Agent,
+        token: u64,
         cx: &mut Context<Self>,
     ) -> (SessionHandle, Task<()>) {
         let (session, mut rx) = SessionHandle::spawn(rt, agent);
         let task = cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.recv().await {
-                if this.update(cx, |this, cx| this.on_event(ev, cx)).is_err() {
+                if this
+                    .update(cx, |this, cx| this.dispatch(token, ev, cx))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -365,56 +424,153 @@ impl AgentexApp {
         (session, task)
     }
 
-    /// Starts a fresh conversation (new folder or "New" button).
-    fn reset(&mut self, cx: &mut Context<Self>) {
-        let mut agent =
-            Agent::new(self.provider.clone(), self.cwd.clone()).with_mcp(self.mcp_for_cwd());
-        agent.set_mode(self.mode);
-        self.install(agent, cx);
-    }
-
-    /// The MCP servers for the current folder, restarting them in it when the
-    /// folder changed.
-    fn mcp_for_cwd(&mut self) -> Option<Arc<Mcp>> {
-        if self.mcp.as_ref().is_some_and(|m| m.cwd() != self.cwd) {
-            self.mcp = Mcp::start(&self.rt, &self.config.mcp_servers, &self.cwd);
+    /// Trades the open conversation's state with `c`'s.
+    fn swap_conv(&mut self, c: &mut Conv) {
+        macro_rules! swap {
+            ($($f:ident),*) => { $(std::mem::swap(&mut self.$f, &mut c.$f);)* };
         }
-        self.mcp.clone()
+        swap!(
+            token,
+            session,
+            events,
+            session_id,
+            provider,
+            cwd,
+            mcp,
+            mode,
+            items,
+            todos,
+            usage,
+            turn_started,
+            expanded_groups,
+            context_tokens,
+            context_breakdown,
+            running,
+            pending,
+            rewind_menu,
+            restore_input,
+            queued,
+            questions,
+            plan,
+            card_row,
+            focus_permission
+        );
     }
 
-    /// Replaces the running agent (the old one is cancelled and dropped),
-    /// giving it the permission rules and hooks of its folder.
-    fn install(&mut self, agent: Agent, cx: &mut Context<Self>) {
-        self.forget_popup_files();
+    /// Hands an event to the conversation it came from: the open one, or a
+    /// parked one, swapped in just for it.
+    fn dispatch(&mut self, token: u64, ev: AgentEvent, cx: &mut Context<Self>) {
+        if token == self.token {
+            return self.on_event(ev, true, cx);
+        }
+        let Some(at) = self.parked.iter().position(|c| c.token == token) else {
+            return;
+        };
+        let mut c = self.parked.swap_remove(at);
+        self.swap_conv(&mut c);
+        self.on_event(ev, false, cx);
+        self.swap_conv(&mut c);
+        self.parked.push(c);
+    }
+
+    /// The parked conversation of a session, if it was left working.
+    pub(crate) fn parked(&self, id: &str) -> Option<&Conv> {
+        self.parked.iter().find(|c| c.session_id == id)
+    }
+
+    /// Starts a fresh conversation (new folder or "New" button), in `cwd` or
+    /// the open one's folder.
+    fn reset(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
+        let cwd = cwd.unwrap_or_else(|| self.cwd.clone());
+        let mcp = self.mcp_for(&cwd);
+        let mut agent = Agent::new(self.provider.clone(), cwd);
+        agent.set_mode(self.mode);
+        self.install(agent, self.provider.clone(), mcp, cx);
+    }
+
+    /// The MCP servers for `cwd`: the open conversation's or a parked one's
+    /// if they run there, else new ones.
+    fn mcp_for(&self, cwd: &std::path::Path) -> Option<Arc<Mcp>> {
+        std::iter::once(&self.mcp)
+            .chain(self.parked.iter().map(|c| &c.mcp))
+            .flatten()
+            .find(|m| m.cwd() == cwd)
+            .cloned()
+            .or_else(|| Mcp::start(&self.rt, &self.config.mcp_servers, cwd))
+    }
+
+    /// Opens a new agent in place of the open conversation, giving it the
+    /// permission rules and hooks of its folder. The conversation left is
+    /// parked if it still works, else cancelled and dropped.
+    fn install(
+        &mut self,
+        agent: Agent,
+        provider: ProviderConfig,
+        mcp: Option<Arc<Mcp>>,
+        cx: &mut Context<Self>,
+    ) {
         let (permissions, rules_error) = load_permissions(&agent.cwd);
         let (hooks, hooks_error) = load_hooks(&agent.cwd);
         let agent = agent
+            .with_mcp(mcp.clone())
             .with_web_search(self.config.web_search.clone())
             .with_memory(self.config.memory)
             .with_permissions(permissions)
             .with_hooks(hooks);
-        self.session.cancel();
-        self.session_id = agent.session_id.clone();
-        self.mode = agent.mode;
-        self.usage = agent.usage;
-        self.context_tokens = agent.context_tokens;
-        self.context_breakdown = Default::default();
-        self.todos = agent.todos().to_vec();
-        self.items = items_from_history(&agent.history, &agent.checkpoint_marks(), &agent.cwd, cx);
-        self.expanded_groups.clear();
-        self.turn_started = None;
-        self.rewind_menu = None;
-        self.items
-            .extend(rules_error.into_iter().chain(hooks_error).map(Item::Error));
-        let (session, events) = Self::start_session(&self.rt, agent, cx);
-        self.session = session;
-        self._events = events;
-        self.running = false;
-        self.queued.clear();
-        self.pending.clear();
-        self.questions = None;
-        // Its buttons would answer the old session.
-        self.plan = None;
+        let mut items =
+            items_from_history(&agent.history, &agent.checkpoint_marks(), &agent.cwd, cx);
+        items.extend(rules_error.into_iter().chain(hooks_error).map(Item::Error));
+        self.next_token += 1;
+        let token = self.next_token;
+        let (session_id, cwd, mode) = (agent.session_id.clone(), agent.cwd.clone(), agent.mode);
+        let (todos, usage, context_tokens) =
+            (agent.todos().to_vec(), agent.usage, agent.context_tokens);
+        let (session, events) = Self::start_session(&self.rt, agent, token, cx);
+        let mut conv = Conv {
+            token,
+            session,
+            events,
+            session_id,
+            provider,
+            cwd,
+            mcp,
+            mode,
+            items,
+            todos,
+            usage,
+            turn_started: None,
+            expanded_groups: Default::default(),
+            context_tokens,
+            context_breakdown: Default::default(),
+            running: false,
+            pending: VecDeque::new(),
+            rewind_menu: None,
+            restore_input: None,
+            queued: Vec::new(),
+            questions: None,
+            plan: None,
+            card_row: 0,
+            focus_permission: false,
+        };
+        self.swap_conv(&mut conv);
+        self.leave(conv);
+        self.after_switch(cx);
+    }
+
+    /// Parks the conversation just left if it still works; else ends it.
+    fn leave(&mut self, old: Conv) {
+        if old.busy() {
+            self.parked.push(old);
+        } else {
+            old.session.cancel();
+        }
+    }
+
+    /// What follows opening another conversation.
+    fn after_switch(&mut self, cx: &mut Context<Self>) {
+        self.forget_popup_files();
+        self.focus_permission =
+            !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
         self.renaming = None;
         self.settings = None;
         self.side.changes.clear();
@@ -432,7 +588,12 @@ impl AgentexApp {
     }
 
     fn open_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.running {
+        // Left while it worked: it comes back as it is now.
+        if let Some(at) = self.parked.iter().position(|c| c.session_id == id) {
+            let mut c = self.parked.remove(at);
+            self.swap_conv(&mut c);
+            self.leave(c);
+            self.after_switch(cx);
             return;
         }
         let saved = match Session::load(id) {
@@ -445,10 +606,8 @@ impl AgentexApp {
         };
         // Keep the session's provider and model if that provider still exists.
         let provider = slash::resumed_provider(&self.config, &saved, &self.provider);
-        self.provider = provider.clone();
-        self.cwd = saved.cwd.clone();
-        let mcp = self.mcp_for_cwd();
-        self.install(Agent::resume(saved, provider).with_mcp(mcp), cx);
+        let mcp = self.mcp_for(&saved.cwd);
+        self.install(Agent::resume(saved, provider.clone()), provider, mcp, cx);
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -569,7 +728,7 @@ impl AgentexApp {
         if self.attachments.is_empty() {
             if matches!(text.as_str(), "/new" | "/clear") {
                 self.input.update(cx, |s, cx| s.set_value("", window, cx));
-                self.reset(cx);
+                self.reset(None, cx);
                 return;
             }
             if matches!(command, "/resume" | "/continue") {
@@ -643,6 +802,9 @@ impl AgentexApp {
             text,
             images: attached.into_iter().map(|a| a.source).collect(),
         }));
+        // A new task shows in the sidebar at once, so it can be left and
+        // gone back to while it works.
+        self.refresh_sessions();
         self.scroll.scroll_to_bottom();
         cx.notify();
     }
@@ -724,8 +886,11 @@ impl AgentexApp {
         max - offset <= px(FOLLOW_SLACK)
     }
 
-    fn on_event(&mut self, ev: AgentEvent, cx: &mut Context<Self>) {
-        let follow = self.at_bottom();
+    /// Applies an event to the open conversation's state. `open` is false for
+    /// a parked one swapped in: the view on screen is another's, so it keeps
+    /// its scroll, composer and side pane.
+    fn on_event(&mut self, ev: AgentEvent, open: bool, cx: &mut Context<Self>) {
+        let follow = open && self.at_bottom();
         match ev {
             AgentEvent::TurnStarted => {
                 self.running = true;
@@ -765,7 +930,7 @@ impl AgentexApp {
                     }
                 }
                 let typed = self.input.read(cx).value().trim().to_string();
-                if !typed.is_empty() {
+                if open && !typed.is_empty() {
                     texts.push(typed);
                 }
                 self.restore_input = Some(texts.join("\n\n"));
@@ -936,7 +1101,9 @@ impl AgentexApp {
                 self.todos = todos;
                 self.rewind_menu = None;
                 self.restore_input = prompt;
-                self.scroll.scroll_to_bottom();
+                if open {
+                    self.scroll.scroll_to_bottom();
+                }
             }
             AgentEvent::Question {
                 questions, reply, ..
@@ -1028,7 +1195,7 @@ impl AgentexApp {
                 }
                 // The session was saved (and maybe titled).
                 self.refresh_sessions();
-                if self.side.open && self.side.tab == side::SideTab::Review {
+                if open && self.side.open && self.side.tab == side::SideTab::Review {
                     self.refresh_review(cx);
                 }
                 // Drop only the prompts nobody waits for any more (a cancelled
@@ -1240,8 +1407,7 @@ impl AgentexApp {
             {
                 launch::remember_folder(&dir);
                 let _ = this.update(cx, |this, cx| {
-                    this.cwd = dir;
-                    this.reset(cx);
+                    this.reset(Some(dir), cx);
                 });
             }
         })
