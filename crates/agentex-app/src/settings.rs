@@ -58,7 +58,7 @@ impl Section {
 
     pub fn label(self) -> &'static str {
         match self {
-            Section::Providers => "Providers & models",
+            Section::Providers => "Model settings",
             Section::Permissions => "Permissions",
             Section::Mcp => "MCP servers",
             Section::Plugins => "Plugins",
@@ -918,7 +918,11 @@ impl Render for SettingsView {
                 .child(
                     v_flex()
                         .w_full()
-                        .max_w(px(760.))
+                        .max_w(px(if section == Section::Providers {
+                            1000.
+                        } else {
+                            760.
+                        }))
                         .mx_auto()
                         .px_8()
                         .py_6()
@@ -958,12 +962,15 @@ impl Render for SettingsView {
                                                 }),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .text_color(p.muted)
-                                        .child(section.description()),
-                                ),
+                                // The providers page writes its own, beside its buttons.
+                                .when(section != Section::Providers, |d| {
+                                    d.child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(p.muted)
+                                            .child(section.description()),
+                                    )
+                                }),
                         )
                         .child(body),
                 ),
