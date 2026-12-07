@@ -1,6 +1,6 @@
 //! ZCode's palette and measures, in dark and light.
 
-use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::{ActiveTheme, theme::Theme};
 use gpui_kit::{App, Hsla, Pixels, hsla, px, rgb};
 
 /// Sidebar width when the app opens, and the range it can be dragged in.
@@ -20,19 +20,25 @@ pub const CONTENT_WIDTH: Pixels = px(860.);
 pub struct Palette {
     /// Behind everything: the sidebar shows it.
     pub window: Hsla,
-    /// The main panel.
+    /// The main panel (ZCode's `background`).
     pub panel: Hsla,
-    /// Cards on the panel: the composer, user messages.
+    /// Cards on the panel: the composer, prompts, menus (ZCode's `card`).
     pub raised: Hsla,
+    /// The user's messages (ZCode's `user-message-bubble`).
+    pub bubble: Hsla,
+    /// A faint fill for boxes inside the transcript, like tool output.
+    pub surface: Hsla,
     pub border: Hsla,
+    /// A hovered or focused field's border, and the focus ring.
+    pub border_hover: Hsla,
     /// A hovered row.
     pub hover: Hsla,
     /// The selected row.
     pub selected: Hsla,
     pub text: Hsla,
-    /// Secondary text: verbs in tool rows, times.
+    /// Secondary text: verbs in tool rows, times (ZCode's `foreground-subtle`).
     pub muted: Hsla,
-    /// Hints and section labels.
+    /// Hints and section labels (ZCode's `foreground-subtlest`).
     pub faint: Hsla,
     /// The "Full access" mode, as ZCode shows it.
     pub warning: Hsla,
@@ -40,48 +46,123 @@ pub struct Palette {
     pub success: Hsla,
     /// Errors and deny rules.
     pub danger: Hsla,
+    /// Primary buttons: white on dark, black on light.
+    pub primary: Hsla,
+    pub primary_text: Hsla,
 }
 
 fn white(a: f32) -> Hsla {
     hsla(0., 0., 1., a)
 }
 
-fn black(a: f32) -> Hsla {
-    hsla(0., 0., 0., a)
+/// ZCode's light-theme ink, `#0d0d0d`, at alpha `a`.
+fn ink(a: f32) -> Hsla {
+    let mut c: Hsla = rgb(0x0d0d0d).into();
+    c.a = a;
+    c
 }
 
+fn with_alpha(color: u32, a: f32) -> Hsla {
+    let mut c: Hsla = rgb(color).into();
+    c.a = a;
+    c
+}
+
+/// ZCode's `theme-zai-dark` and `theme-zai-light` tokens.
 pub fn palette(cx: &App) -> Palette {
-    if cx.theme().is_dark() {
+    palette_for(cx.theme().is_dark())
+}
+
+pub fn palette_for(dark: bool) -> Palette {
+    if dark {
         Palette {
             window: rgb(0x262626).into(),
             panel: rgb(0x161616).into(),
             raised: rgb(0x2b2b2b).into(),
+            bubble: white(0.08),
+            surface: white(0.05),
             border: white(0.1),
-            hover: white(0.06),
+            border_hover: white(0.15),
+            hover: white(0.05),
             selected: white(0.1),
             text: rgb(0xf5f5f5).into(),
-            muted: white(0.6),
-            faint: white(0.35),
-            warning: rgb(0xf59e0b).into(),
-            success: rgb(0x22c55e).into(),
-            danger: rgb(0xef4444).into(),
+            muted: with_alpha(0xd4d4d4, 0.6),
+            faint: with_alpha(0xd4d4d4, 0.3),
+            warning: rgb(0xff8a30).into(),
+            success: rgb(0x46bf72).into(),
+            danger: rgb(0xff5c5c).into(),
+            primary: rgb(0xffffff).into(),
+            primary_text: rgb(0x000000).into(),
         }
     } else {
         Palette {
-            window: rgb(0xebebeb).into(),
-            panel: rgb(0xffffff).into(),
-            raised: rgb(0xf4f4f4).into(),
-            border: black(0.1),
-            hover: black(0.04),
-            selected: black(0.07),
+            window: rgb(0xf0f0f0).into(),
+            panel: rgb(0xf8f8f8).into(),
+            raised: rgb(0xffffff).into(),
+            bubble: ink(0.05),
+            surface: ink(0.03),
+            border: ink(0.1),
+            border_hover: ink(0.15),
+            hover: ink(0.04),
+            selected: ink(0.06),
             text: rgb(0x171717).into(),
-            muted: black(0.6),
-            faint: black(0.4),
-            warning: rgb(0xd97706).into(),
-            success: rgb(0x16a34a).into(),
-            danger: rgb(0xdc2626).into(),
+            muted: with_alpha(0x171717, 0.7),
+            faint: with_alpha(0x171717, 0.4),
+            warning: rgb(0xe07b00).into(),
+            success: rgb(0x1e8a3e).into(),
+            danger: rgb(0xe03131).into(),
+            primary: rgb(0x000000).into(),
+            primary_text: rgb(0xffffff).into(),
         }
     }
+}
+
+/// Gives the component library ZCode's colors and type scale, so inputs,
+/// menus, buttons, switches and lists match the app's own surfaces. Run it
+/// after every light/dark switch: switching reloads the library's colors.
+pub fn apply_component_theme(cx: &mut App) {
+    let p = palette(cx);
+    let dark = cx.theme().is_dark();
+    // The type scale stays on the 16px rem: `text_sm` is ZCode's 14px body.
+    Theme::update(cx, |t| {
+        let c = &mut t.colors;
+        c.background = p.panel;
+        c.foreground = p.text;
+        c.border = p.border;
+        c.input = p.border;
+        c.ring = p.border_hover;
+        c.caret = p.text;
+        c.popover = p.raised;
+        c.popover_foreground = p.text;
+        c.muted = p.hover;
+        c.muted_foreground = p.muted;
+        c.accent = p.selected;
+        c.accent_foreground = p.text;
+        c.secondary = p.hover;
+        c.secondary_hover = p.selected;
+        c.secondary_active = p.selected;
+        c.secondary_foreground = p.text;
+        c.list_hover = p.hover;
+        c.list_active = p.selected;
+        c.list_active_border = gpui_kit::transparent_black();
+        c.primary = p.primary;
+        c.primary_foreground = p.primary_text;
+        c.primary_hover = p.primary.opacity(0.9);
+        c.primary_active = p.primary.opacity(0.8);
+        c.button_primary = p.primary;
+        c.button_primary_foreground = p.primary_text;
+        c.button_primary_hover = p.primary.opacity(0.9);
+        c.button_primary_active = p.primary.opacity(0.8);
+        c.danger = p.danger;
+        c.success = p.success;
+        c.warning = p.warning;
+        c.switch = if dark { white(0.2) } else { ink(0.15) };
+        c.selection = if dark {
+            hsla(213. / 360., 0.9, 0.6, 0.35)
+        } else {
+            hsla(213. / 360., 0.9, 0.55, 0.25)
+        };
+    });
 }
 
 /// "now", "5m", "3h", "2d", "4w": ZCode's sidebar times.

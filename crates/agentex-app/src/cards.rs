@@ -302,8 +302,8 @@ impl AgentexApp {
                             Button::new(("unqueue", id as usize))
                                 .ghost()
                                 .xsmall()
-                                .label("Edit")
-                                .tooltip("Take it back into the composer")
+                                .icon(Lucide::Pencil)
+                                .tooltip("Edit: take it back into the composer")
                                 .on_click(cx.listener(move |this, _, _, cx| this.unqueue(id, cx))),
                         )
                 })),
