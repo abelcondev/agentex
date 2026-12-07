@@ -4542,8 +4542,10 @@ for line in sys.stdin:
     answer = json.loads(sys.stdin.readline())["response"]["response"]
     ok = answer["behavior"] == "allow"
     out({"type": "user", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_result", "tool_use_id": "t%d" % turns, "content": "ran" if ok else answer["message"], "is_error": not ok}]}})
+    # Before the result: agentex reads it as soon as the turn ends.
+    with open("turns.txt", "w") as f:
+        f.write(str(turns))
     out({"type": "result", "subtype": "success", "is_error": False, "result": "done", "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 90}})
-    open("turns.txt", "w").write(str(turns))
 "#;
 
 #[tokio::test]
@@ -4650,6 +4652,9 @@ const FAKE_CLAUDE_INTERACTIVE: &str = r#"#!/usr/bin/env python3
 import json, sys
 def out(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def save(name, text):
+    with open(name, "w") as f:
+        f.write(text)
 def ask(rid, tool, inp):
     out({"type": "control_request", "request_id": rid, "request": {"subtype": "can_use_tool", "tool_name": tool, "input": inp, "tool_use_id": "u-" + rid}})
     return json.loads(sys.stdin.readline())["response"]["response"]
@@ -4663,20 +4668,20 @@ for line in sys.stdin:
     text = m["message"]["content"][-1]["text"]
     out({"type": "system", "subtype": "init", "session_id": "cc-2", "permissionMode": "default"})
     if text.startswith("/compact"):
-        open("compact.txt", "w").write(text)
+        save("compact.txt", text)
         out({"type": "system", "subtype": "compact_boundary", "compact_metadata": {"trigger": "manual", "pre_tokens": 2000, "post_tokens": 300}})
         out({"type": "result", "subtype": "success", "is_error": False, "usage": {}})
         continue
     out({"type": "rate_limit_event", "rate_limit_info": {"status": "allowed_warning", "rateLimitType": "five_hour", "utilization": 0.9}})
     q = {"questions": [{"question": "Which color?", "header": "Color", "multiSelect": False, "options": [{"label": "Red", "description": ""}, {"label": "Blue", "description": ""}]}]}
     a = ask("q1", "AskUserQuestion", q)
-    open("answer.txt", "w").write(json.dumps(a))
+    save("answer.txt", json.dumps(a))
     a = ask("e1", "EnterPlanMode", {})
     out({"type": "system", "subtype": "status", "status": None, "permissionMode": "plan"})
     a = ask("x1", "ExitPlanMode", {"plan": "1. paint it"})
-    open("plan1.txt", "w").write(json.dumps(a))
+    save("plan1.txt", json.dumps(a))
     a = ask("x2", "ExitPlanMode", {"plan": "1. paint it red"})
-    open("plan2.txt", "w").write(json.dumps(a))
+    save("plan2.txt", json.dumps(a))
     out({"type": "system", "subtype": "status", "status": None, "permissionMode": "acceptEdits"})
     out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_use", "id": "task1", "name": "Task", "input": {"description": "look around", "prompt": "find it"}}]}})
     out({"type": "assistant", "parent_tool_use_id": "task1", "message": {"content": [{"type": "tool_use", "id": "sub1", "name": "Read", "input": {"file_path": "a.txt"}}]}})
