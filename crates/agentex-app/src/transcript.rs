@@ -732,7 +732,7 @@ impl AgentexApp {
                         .px_4()
                         .py_2p5()
                         .rounded(px(18.))
-                        .bg(p.raised)
+                        .bg(p.bubble)
                         .child(text.clone()),
                 )
             })
@@ -802,6 +802,7 @@ impl AgentexApp {
                         Button::new("rewind-fork")
                             .outline()
                             .small()
+                            .icon(Lucide::GitFork)
                             .label("Fork from here")
                             .tooltip("Go on in a new session from before this prompt; this one is kept as it is")
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -954,7 +955,7 @@ fn output_box(text: &str, error: bool, p: &Palette, cx: &App) -> impl IntoElemen
         .w_full()
         .p_2()
         .rounded_lg()
-        .bg(p.raised)
+        .bg(p.surface)
         .text_xs()
         .font_family(cx.theme().mono_font_family.clone())
         .text_color(if error { cx.theme().danger } else { p.muted })

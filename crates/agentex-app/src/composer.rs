@@ -539,13 +539,22 @@ impl AgentexApp {
         let can_send =
             !self.input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
         let send = if self.running && !can_send {
-            Button::new("stop")
-                .icon(Icon::new(IconName::Square).size_3())
-                .rounded(ButtonRounded::Size(px(16.)))
-                .with_size(px(32.))
-                .primary()
-                .tooltip("Stop (Esc)")
+            // ZCode's stop: a small filled square in the round button.
+            div()
+                .id("stop")
+                .size(px(32.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(p.primary)
+                .hover(|d| d.opacity(0.9))
+                .child(div().size(px(10.)).rounded(px(2.)).bg(p.primary_text))
+                .tooltip(|window, cx| Tooltip::new("Stop (Esc)").build(window, cx))
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                .into_any_element()
         } else {
             Button::new("send")
                 .icon(IconName::ArrowUp)
@@ -559,6 +568,7 @@ impl AgentexApp {
                     "Send (Enter)"
                 })
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+                .into_any_element()
         };
         h_flex()
             .gap_1()
@@ -573,6 +583,10 @@ impl AgentexApp {
                     Button::new("followup")
                         .ghost()
                         .xsmall()
+                        .icon(match self.followup {
+                            Followup::Queue => Lucide::ListTodo,
+                            Followup::Guide => Lucide::CornerDownRight,
+                        })
                         .label(match self.followup {
                             Followup::Queue => "Queue",
                             Followup::Guide => "Guide",

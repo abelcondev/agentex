@@ -35,6 +35,14 @@ pub(crate) enum SideTab {
 impl SideTab {
     const ALL: [SideTab; 3] = [SideTab::Review, SideTab::Files, SideTab::Tasks];
 
+    fn icon(self) -> Lucide {
+        match self {
+            Self::Review => Lucide::GitCompare,
+            Self::Files => Lucide::FolderClosed,
+            Self::Tasks => Lucide::ListTodo,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Review => "Review",
@@ -362,6 +370,7 @@ impl AgentexApp {
                         Button::new(("side-tab", t as usize))
                             .ghost()
                             .small()
+                            .icon(t.icon())
                             .label(if count > 0 {
                                 format!("{} {count}", t.label())
                             } else {
@@ -682,9 +691,10 @@ impl AgentexApp {
                                 .when(t.running, |row| {
                                     row.child(
                                         Button::new(("stop-task", i))
-                                            .outline()
+                                            .ghost()
                                             .xsmall()
-                                            .label("Stop")
+                                            .icon(Icon::new(IconName::Square).size_3())
+                                            .tooltip("Stop")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.session.stop_task(&stop_id);

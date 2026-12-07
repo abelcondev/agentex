@@ -7,7 +7,7 @@ use agentex_core::{
     provider,
 };
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Sizable,
+    ActiveTheme, Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState},
@@ -17,6 +17,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+use crate::icons::Lucide;
 
 type ModelSelect = SelectState<SearchableVec<String>>;
 
@@ -348,7 +350,8 @@ impl ProvidersPage {
                     Button::new("new-provider")
                         .ghost()
                         .small()
-                        .label("+ New provider")
+                        .icon(IconName::Plus)
+                        .label("New provider")
                         .on_click(cx.listener(|this, _, window, cx| this.load(None, window, cx))),
                 ),
             )
@@ -485,6 +488,7 @@ impl ProvidersPage {
                         Button::new("fetch-models")
                             .outline()
                             .small()
+                            .icon(IconName::RefreshCw)
                             .label("Fetch models")
                             .disabled(matches!(self.models_state, Models::Loading))
                             .on_click(
@@ -514,6 +518,7 @@ impl ProvidersPage {
                             Button::new("remove-provider")
                                 .ghost()
                                 .small()
+                                .icon(Lucide::Trash)
                                 .label(remove_label)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.remove(window, cx)),

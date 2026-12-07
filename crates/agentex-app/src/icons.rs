@@ -40,7 +40,9 @@ icon_assets!(
         Server,
         Puzzle,
         Webhook,
-        Monitor
+        Monitor,
+        GitCompare,
+        CornerDownRight
     ]
 );
 

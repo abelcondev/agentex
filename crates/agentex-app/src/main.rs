@@ -132,6 +132,7 @@ fn apply_appearance(look: Appearance, window: &mut Window, cx: &mut App) {
         Appearance::Light => Theme::change(ThemeMode::Light, Some(window), cx),
         Appearance::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
     }
+    style::apply_component_theme(cx);
     window.refresh();
 }
 
@@ -1586,7 +1587,8 @@ fn main() {
                 window
                     .observe_window_appearance(|window, cx| {
                         if cx.global::<Look>().0 == Appearance::System {
-                            Theme::sync_system_appearance(Some(window), cx)
+                            Theme::sync_system_appearance(Some(window), cx);
+                            style::apply_component_theme(cx);
                         }
                     })
                     .detach();
