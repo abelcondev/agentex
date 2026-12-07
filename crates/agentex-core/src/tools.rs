@@ -407,7 +407,7 @@ pub(crate) fn finish(result: Result<String>) -> ToolOutput {
             images: Vec::new(),
         },
         Err(e) => ToolOutput {
-            content: format!("Error: {e:#}"),
+            content: cap(format!("Error: {e:#}")),
             is_error: true,
             images: Vec::new(),
         },
@@ -497,7 +497,7 @@ fn read_text(input: &Value, path: &Path) -> Result<String> {
     }
     if total == 0 {
         out = "(empty file)".into();
-    } else if offset - 1 + limit < total {
+    } else if (offset - 1).saturating_add(limit) < total {
         out.push_str(&format!("… [{total} lines total; use offset to read more]"));
     }
     Ok(out)
@@ -735,6 +735,30 @@ mod tests {
             &mut |_| {},
         )
         .await
+    }
+
+    #[test]
+    fn error_results_are_capped() {
+        let o = finish(Err(anyhow!("{}", "e".repeat(MAX_OUTPUT_CHARS * 2))));
+        assert!(o.is_error);
+        assert!(o.content.chars().count() < MAX_OUTPUT_CHARS + 100);
+        assert!(o.content.ends_with("[output truncated]"));
+    }
+
+    #[tokio::test]
+    async fn read_with_huge_offset_and_limit_does_not_overflow() {
+        let dir = std::env::temp_dir().join(format!("agentex-read-huge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("f.txt"), "a\nb\n").unwrap();
+        let o = run(
+            "read",
+            serde_json::json!({ "path": "f.txt", "offset": 2, "limit": u64::MAX }),
+            &dir,
+            &mut ToolState::default(),
+        )
+        .await;
+        assert!(!o.is_error, "{}", o.content);
+        assert!(o.content.contains("\tb"), "{}", o.content);
     }
 
     #[test]
