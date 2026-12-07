@@ -2,7 +2,7 @@
 //! and save it to `~/.config/agentex/config.toml`, the key to the Keychain.
 
 use agentex_core::{
-    Config, ProviderConfig,
+    Config, ProviderConfig, claude_code,
     config::{self, ApiKind, keychain},
     provider,
 };
@@ -54,6 +54,9 @@ pub struct ProvidersPage {
     models_state: Models,
     /// Bumped on every fetch so a slow, outdated answer is ignored.
     fetch_gen: u64,
+    /// Claude Code's install and login status; `None` while checking.
+    engine_status: Option<claude_code::Status>,
+    status_gen: u64,
     message: Option<(String, bool)>,
     _subscriptions: Vec<Subscription>,
 }
@@ -112,6 +115,8 @@ impl ProvidersPage {
             models,
             models_state: Models::Idle,
             fetch_gen: 0,
+            engine_status: None,
+            status_gen: 0,
             message: None,
             _subscriptions: vec![sub],
         };
@@ -155,6 +160,78 @@ impl ProvidersPage {
         if self.editing.is_some() {
             self.fetch_models(window, cx);
         }
+        if self.api == ApiKind::ClaudeCode {
+            self.check_status(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Picks the API kind; a subscription engine gets its executable and
+    /// default model when the form has none.
+    fn set_api(&mut self, kind: ApiKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.api = kind;
+        if kind == ApiKind::ClaudeCode {
+            let empty =
+                |s: &Entity<InputState>, cx: &Context<Self>| s.read(cx).value().trim().is_empty();
+            if empty(&self.base_url, cx) {
+                self.base_url
+                    .update(cx, |s, cx| s.set_value("claude", window, cx));
+            }
+            if empty(&self.model, cx) {
+                self.model
+                    .update(cx, |s, cx| s.set_value("default", window, cx));
+            }
+            self.check_status(window, cx);
+            self.fetch_models(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Asks the `claude` CLI whether it is installed and signed in.
+    fn check_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.status_gen += 1;
+        let generation = self.status_gen;
+        self.engine_status = None;
+        let base_url = self.base_url.read(cx).value().to_string();
+        let job = self
+            .rt
+            .spawn(async move { claude_code::status(&base_url).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let status = job.await.unwrap_or_default();
+            let _ = this.update(cx, |this, cx| {
+                if this.status_gen == generation {
+                    this.engine_status = Some(status);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Runs `claude auth <action>` in a Terminal window: the CLI's own,
+    /// interactive sign-in; agentex never sees the credentials.
+    fn run_auth(&mut self, action: &str, cx: &mut Context<Self>) {
+        let base_url = self.base_url.read(cx).value().to_string();
+        let program = claude_code::program(&base_url);
+        let command = format!("{} auth {action}", shell_quote(program));
+        let script = format!(
+            "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
+            command.replace('\\', "\\\\").replace('"', "\\\"")
+        );
+        let result = std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .status();
+        self.message = Some(match result {
+            Ok(s) if s.success() => (
+                format!("Opened Terminal with `{command}`; press Refresh when it is done."),
+                false,
+            ),
+            _ => (
+                format!("Could not open Terminal; run `{command}` yourself."),
+                true,
+            ),
+        });
         cx.notify();
     }
 
@@ -294,57 +371,40 @@ impl ProvidersPage {
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (subscriptions, apis): (Vec<_>, Vec<_>) = self
+            .config
+            .providers
+            .values()
+            .enumerate()
+            .partition(|(_, p)| p.is_subscription());
+        let rows = |list: Vec<(usize, &ProviderConfig)>, cx: &mut Context<Self>| {
+            list.into_iter()
+                .map(|(ix, p)| self.render_row(ix, p, cx))
+                .collect::<Vec<_>>()
+        };
+        let api_rows = rows(apis, cx);
+        let subscription_rows = rows(subscriptions, cx);
         let theme = cx.theme();
+        let heading = |text: &'static str| {
+            div()
+                .px_3()
+                .pt_2()
+                .pb_1()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
         v_flex()
             .w(px(220.))
             .flex_none()
             .gap_0p5()
-            .children(self.config.providers.values().enumerate().map(|(ix, p)| {
-                let name = p.name.clone();
-                let selected = self.editing.as_deref() == Some(&p.name);
-                let tag = if !self.config.in_file.contains(&p.name) {
-                    "built-in"
-                } else if config::is_preset(&p.name) {
-                    "edited"
-                } else {
-                    "custom"
-                };
-                v_flex()
-                    .id(("provider", ix))
-                    .px_3()
-                    .py_1p5()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(theme.secondary))
-                    .hover(|d| d.bg(theme.muted))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_sm()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(p.name.clone()),
-                            )
-                            .when(p.name == self.current, |d| {
-                                d.child(div().text_xs().text_color(theme.success).child("in use"))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(format!("{tag} · {}", p.model)),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.load(Some(name.clone()), window, cx)
-                    }))
-            }))
+            .child(heading("API keys"))
+            .children(api_rows)
+            .when(!subscription_rows.is_empty(), |d| {
+                d.child(heading("Subscriptions"))
+                    .children(subscription_rows)
+            })
             .child(
                 div().pt_2().child(
                     Button::new("new-provider")
@@ -357,7 +417,62 @@ impl ProvidersPage {
             )
     }
 
+    fn render_row(&self, ix: usize, p: &ProviderConfig, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        {
+            let name = p.name.clone();
+            let selected = self.editing.as_deref() == Some(&p.name);
+            let tag = if !self.config.in_file.contains(&p.name) {
+                "built-in"
+            } else if config::is_preset(&p.name) {
+                "edited"
+            } else {
+                "custom"
+            };
+            v_flex()
+                .id(("provider", ix))
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .when(selected, |d| d.bg(theme.secondary))
+                .hover(|d| d.bg(theme.muted))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_sm()
+                        .child(
+                            div()
+                                .flex_1()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(p.name.clone()),
+                        )
+                        .when(p.name == self.current, |d| {
+                            d.child(div().text_xs().text_color(theme.success).child("in use"))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(format!("{tag} · {}", p.model)),
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| {
+                        this.load(Some(name.clone()), window, cx)
+                    }),
+                )
+                .into_any_element()
+        }
+    }
+
     fn render_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let subscription = self.api == ApiKind::ClaudeCode;
+        let account = subscription.then(|| self.render_account(cx));
         let theme = cx.theme();
         let field = |label: &'static str, hint: Option<String>, control: AnyElement| {
             v_flex()
@@ -374,10 +489,7 @@ impl ProvidersPage {
             } else {
                 b.outline()
             };
-            b.on_click(cx.listener(move |this, _, _, cx| {
-                this.api = kind;
-                cx.notify();
-            }))
+            b.on_click(cx.listener(move |this, _, window, cx| this.set_api(kind, window, cx)))
         };
         let models_hint = match &self.models_state {
             Models::Idle => None,
@@ -438,6 +550,7 @@ impl ProvidersPage {
                 "API",
                 None,
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(api_button(
                         "api-openai",
@@ -451,39 +564,52 @@ impl ProvidersPage {
                     ))
                     .child(api_button(
                         "api-claude-code",
-                        "Claude Code (subscription)",
+                        "Claude Code",
                         ApiKind::ClaudeCode,
                     ))
                     .into_any_element(),
             ))
             .child(field(
-                "Base URL",
+                if subscription {
+                    "Executable"
+                } else {
+                    "Base URL"
+                },
                 url_hint,
                 Input::new(&self.base_url).small().into_any_element(),
             ))
-            .child(field(
-                "API key",
-                Some("Stored in the macOS Keychain, never in the config file.".into()),
-                Input::new(&self.key)
-                    .small()
-                    .mask_toggle()
-                    .into_any_element(),
-            ))
-            .child(field(
-                "Key environment variables",
-                Some("Checked before the Keychain.".into()),
-                Input::new(&self.key_env).small().into_any_element(),
-            ))
+            .children(account.map(|a| field("Account", None, a)))
+            .when(!subscription, |d| {
+                d.child(field(
+                    "API key",
+                    Some("Stored in the macOS Keychain, never in the config file.".into()),
+                    Input::new(&self.key)
+                        .small()
+                        .mask_toggle()
+                        .into_any_element(),
+                ))
+                .child(field(
+                    "Key environment variables",
+                    Some("Checked before the Keychain.".into()),
+                    Input::new(&self.key_env).small().into_any_element(),
+                ))
+            })
             .child(field(
                 "Model",
                 models_hint,
                 h_flex()
                     .w_full()
+                    .flex_wrap()
                     .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.model).small()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(120.))
+                            .child(Input::new(&self.model).small()),
+                    )
                     .when(loaded, |d| {
                         d.child(
-                            div().w(px(240.)).child(
+                            div().w(px(180.)).flex_none().child(
                                 Select::new(&self.models)
                                     .small()
                                     .placeholder("Pick a model")
@@ -534,6 +660,83 @@ impl ProvidersPage {
                         )
                     }),
             )
+    }
+}
+
+impl ProvidersPage {
+    /// Claude Code's install and login status, with Sign in / Sign out.
+    fn render_account(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (text, ok) = match &self.engine_status {
+            None => ("Checking Claude Code…".to_string(), true),
+            Some(s) => (s.summary(), s.logged_in),
+        };
+        let installed = self
+            .engine_status
+            .as_ref()
+            .is_some_and(|s| s.version.is_some());
+        let logged_in = self.engine_status.as_ref().is_some_and(|s| s.logged_in);
+        v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(if ok { theme.foreground } else { theme.warning })
+                    .child(text),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .when(installed && !logged_in, |d| {
+                        d.child(
+                            Button::new("claude-sign-in")
+                                .primary()
+                                .small()
+                                .label("Sign in")
+                                .on_click(cx.listener(|this, _, _, cx| this.run_auth("login", cx))),
+                        )
+                    })
+                    .when(logged_in, |d| {
+                        d.child(
+                            Button::new("claude-sign-out")
+                                .outline()
+                                .small()
+                                .label("Sign out")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.run_auth("logout", cx)),
+                                ),
+                        )
+                    })
+                    .child(
+                        Button::new("claude-refresh")
+                            .ghost()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("Refresh")
+                            .disabled(self.engine_status.is_none())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.check_status(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Signing in runs Claude Code's own `claude auth login` in Terminal; agentex never sees your credentials."),
+            )
+            .into_any_element()
+    }
+}
+
+/// `s` quoted for a POSIX shell.
+fn shell_quote(s: &str) -> String {
+    if s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\\''"))
     }
 }
 

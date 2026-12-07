@@ -494,10 +494,26 @@ pub enum Credential {
 }
 
 impl ProviderConfig {
+    /// Whether it runs on a subscription engine (Claude Code), which signs
+    /// in on its own, rather than an API with a key.
+    pub fn is_subscription(&self) -> bool {
+        self.api == ApiKind::ClaudeCode
+    }
+
+    /// The models to offer for it: an engine's own list, else the
+    /// configured model.
+    pub fn offered_models(&self) -> Vec<String> {
+        match self.api {
+            ApiKind::ClaudeCode => crate::claude_code::MODELS.map(String::from).to_vec(),
+            _ => vec![self.model.clone()],
+        }
+    }
+
     /// Whether a key could come from somewhere, without running a command
-    /// or reading the Keychain.
+    /// or reading the Keychain. A subscription needs none.
     pub fn has_key_source(&self) -> bool {
-        self.api_key.as_ref().is_some_and(|k| !k.trim().is_empty())
+        self.is_subscription()
+            || self.api_key.as_ref().is_some_and(|k| !k.trim().is_empty())
             || self.keychain
             || self.api_key_cmd.is_some()
             || self

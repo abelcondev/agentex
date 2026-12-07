@@ -85,7 +85,7 @@ impl Section {
     fn description(self) -> &'static str {
         match self {
             Section::Providers => {
-                "The model APIs agentex talks to. Keys are kept in the macOS Keychain."
+                "The model APIs agentex talks to, with keys kept in the macOS Keychain, and the subscriptions it runs through their own CLI."
             }
             Section::Permissions => {
                 "How much agentex may do without asking, and the rules that allow, ask or deny tool calls."
