@@ -268,7 +268,7 @@ pub struct Agent {
     pub cwd: PathBuf,
     pub mode: Mode,
     /// The mode an approved plan goes back to; set when plan mode starts.
-    pre_plan_mode: Mode,
+    pub(crate) pre_plan_mode: Mode,
     pub history: Vec<Message>,
     pub usage: Usage,
     /// Prompt size of the last request; drives compaction.
@@ -3110,18 +3110,26 @@ impl SessionHandle {
                 }
             }
             while let Some(cmd) = cmd_rx.recv().await {
-                // Claude Code keeps its own conversation: agentex can't
-                // compact, fork or rewind it.
-                if agent.provider.api == crate::config::ApiKind::ClaudeCode
-                    && matches!(
-                        cmd,
-                        Command::Compact(_) | Command::Fork(_) | Command::Rewind { .. }
-                    )
-                {
-                    let _ = ev_tx.send(AgentEvent::Error(
-                        "Not available in Claude Code sessions yet.".into(),
-                    ));
-                    continue;
+                // Claude Code keeps its own conversation: it compacts it
+                // itself, and agentex can't fork or rewind it.
+                if agent.provider.api == crate::config::ApiKind::ClaudeCode {
+                    match &cmd {
+                        Command::Fork(_) | Command::Rewind { .. } => {
+                            let _ = ev_tx.send(AgentEvent::Error(
+                                "Fork and rewind are not available in Claude Code sessions.".into(),
+                            ));
+                            continue;
+                        }
+                        Command::Compact(instructions) => {
+                            let token = CancellationToken::new();
+                            *slot.lock().unwrap() = token.clone();
+                            agent
+                                .compact_claude_code(instructions.as_deref(), &ev_tx, &token)
+                                .await;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 match cmd {
                     Command::Prompt(p) => run(&mut agent, Some(p), &queue, &slot, &ev_tx).await,

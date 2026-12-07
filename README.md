@@ -396,9 +396,12 @@ credentials; it drives the CLI over its stream-json protocol, so Claude Code
 runs the agent loop and its own tools while agentex shows the transcript,
 diffs and permission cards. `model = "default"` keeps Claude Code's own
 choice; `base_url` is the executable (`claude`). Sessions resume Claude's
-conversation (`--resume`). Compact, fork and rewind are not available in
-these sessions yet; agentex's hooks, skills and memory don't apply (Claude
-Code's own do).
+conversation (`--resume`). Claude's questions and plans use agentex's
+question and plan cards (an approved plan goes back to the mode from before
+plan mode), a subagent's tool calls show under its row, `/compact` runs
+Claude Code's own compaction, and nearing a usage limit shows a notice. Fork
+and rewind are not available in these sessions; agentex's hooks, skills and
+memory don't apply (Claude Code's own do).
 
 ```sh
 agentex --provider claude-code --model sonnet
