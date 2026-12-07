@@ -1,8 +1,14 @@
 //! agentex desktop app: a minimal GPUI front end for agentex-core.
 
+mod cards;
+mod composer;
+mod icons;
 mod launch;
 mod settings;
+mod sidebar;
 mod snapshot;
+mod style;
+mod transcript;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -24,24 +30,28 @@ use agentex_core::{
     slash,
     tools::{self, Todo},
 };
-use gpui_kit::assets::Assets;
 use gpui_kit::component::{
-    ActiveTheme, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Sizable,
     attachment::{Attachment, AttachmentGroup, AttachmentMedia},
     button::{Button, ButtonVariants},
     diff::{Diff, DiffFile, DiffState},
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    menu::{DropdownMenu, PopupMenuItem},
     scroll::ScrollableElement,
     text::{TextView, TextViewState},
     theme::Theme,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use tokio::sync::oneshot;
 
+use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
+use composer::{Attached, Queued};
 use settings::{SettingsEvent, SettingsPanel};
+use transcript::{DiffView, Item, MAX_LIVE_BYTES, first_lines, items_from_history, preview};
 
 actions!(
     agentex,
@@ -55,7 +65,10 @@ actions!(
         AllowProject,
         Deny,
         SkipQuestions,
-        KeepPlanning
+        KeepPlanning,
+        ToggleSidebar,
+        GoBack,
+        GoForward
     ]
 );
 
@@ -104,6 +117,9 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", CycleMode, Some("Composer > Input")),
         KeyBinding::new("cmd-n", NewSession, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-o", OpenFolder, Some(APP_CONTEXT)),
+        KeyBinding::new("cmd-b", ToggleSidebar, Some(APP_CONTEXT)),
+        KeyBinding::new("cmd-[", GoBack, Some(APP_CONTEXT)),
+        KeyBinding::new("cmd-]", GoForward, Some(APP_CONTEXT)),
         KeyBinding::new("enter", Allow, Some(PERMISSION_CONTEXT)),
         KeyBinding::new("a", AllowAlways, Some(PERMISSION_CONTEXT)),
         KeyBinding::new("p", AllowProject, Some(PERMISSION_CONTEXT)),
@@ -111,186 +127,6 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", SkipQuestions, Some(QUESTION_CONTEXT)),
         KeyBinding::new("escape", KeepPlanning, Some(PLAN_CONTEXT)),
     ]);
-}
-
-enum Item {
-    User {
-        text: SharedString,
-        images: Vec<Arc<Image>>,
-        /// The checkpoint this prompt started, if it can be rewound to.
-        checkpoint: Option<u32>,
-    },
-    Assistant(Entity<TextViewState>),
-    Thinking(String),
-    Tool {
-        id: String,
-        name: String,
-        summary: String,
-        /// For write/edit: what the call changes.
-        diff: Option<DiffView>,
-        /// For an agent call: its agent type's color.
-        color: Option<String>,
-        output: Option<(String, bool)>,
-        /// Output streamed while the call runs; cleared when it ends.
-        live: String,
-        expanded: bool,
-    },
-    Error(String),
-    Notice(String),
-}
-
-/// An image waiting in the composer to go with the next prompt.
-struct Attached {
-    source: ImageSource,
-    preview: Arc<Image>,
-    /// File name, or "Pasted image".
-    name: SharedString,
-}
-
-/// A message sent while a turn runs, waiting to go to the model.
-struct Queued {
-    id: u64,
-    text: String,
-    /// Kept to show it once sent, or to give it back if it is dropped.
-    attachments: Vec<Attached>,
-    mode: Followup,
-}
-
-/// How an image shows in the app.
-fn preview(source: &ImageSource) -> Option<Arc<Image>> {
-    let format = ImageFormat::from_mime_type(source.media_type())?;
-    Some(Arc::new(Image::from_bytes(format, source.bytes().ok()?)))
-}
-
-struct PendingPermission {
-    tool: String,
-    summary: String,
-    diff: Option<DiffView>,
-    allow_always: bool,
-    /// Rules "always allow in this project" saves; empty when not offered.
-    project_rules: Vec<String>,
-    /// Description of the subagent asking; `None` for the main agent.
-    subagent: Option<String>,
-    reply: PermissionReply,
-}
-
-/// The permission card asks about a tool call, or whether to trust the
-/// project's hooks (Allow trusts them, Deny leaves them off).
-enum PermissionReply {
-    Tool(oneshot::Sender<Decision>),
-    HookTrust(oneshot::Sender<bool>),
-}
-
-impl PermissionReply {
-    /// Whether whoever asked stopped waiting (its turn was cancelled).
-    fn is_closed(&self) -> bool {
-        match self {
-            Self::Tool(r) => r.is_closed(),
-            Self::HookTrust(r) => r.is_closed(),
-        }
-    }
-}
-
-/// Questions from ask_user_question waiting for answers.
-struct PendingQuestions {
-    questions: Vec<Question>,
-    /// Indexes of the picked options, per question.
-    picked: Vec<Vec<usize>>,
-    /// The typed "Other" answer, per question (empty until first rendered).
-    other: Vec<Entity<InputState>>,
-    reply: oneshot::Sender<Answers>,
-}
-
-impl PendingQuestions {
-    /// One answer per question: the picked labels and the typed answer,
-    /// joined with ", "; `None` when there is neither.
-    fn answers(&self, cx: &App) -> Answers {
-        self.questions
-            .iter()
-            .zip(&self.picked)
-            .zip(&self.other)
-            .map(|((q, picked), other)| {
-                let mut parts: Vec<String> =
-                    picked.iter().map(|&i| q.options[i].label.clone()).collect();
-                let typed = other.read(cx).value().trim().to_string();
-                if !typed.is_empty() {
-                    parts.push(typed);
-                }
-                (!parts.is_empty()).then(|| parts.join(", "))
-            })
-            .collect()
-    }
-}
-
-/// A plan from exit_plan_mode waiting for approval.
-struct PendingPlan {
-    plan: Entity<TextViewState>,
-    /// What to change, for "Keep planning" (made in render, which has the
-    /// window).
-    feedback: Option<Entity<InputState>>,
-    reply: oneshot::Sender<PlanReply>,
-}
-
-/// A parsed unified diff, ready to render.
-struct DiffView {
-    state: Entity<DiffState>,
-    /// Approximate rendered rows, to size the (self-scrolling) diff element.
-    rows: usize,
-    added: usize,
-    removed: usize,
-    /// Off for diffs rebuilt from saved calls, whose line numbers are relative.
-    line_numbers: bool,
-}
-
-/// Streamed output kept per running call; only its end is shown.
-const MAX_LIVE_BYTES: usize = 16 * 1024;
-/// Lines of streamed output shown under a running call.
-const LIVE_LINES: usize = 12;
-
-/// Rows shown before a diff scrolls inside its own box.
-const MAX_DIFF_ROWS: usize = 24;
-
-impl DiffView {
-    /// `None` for an empty or unparsable patch.
-    fn new(patch: &str, line_numbers: bool, cx: &mut App) -> Option<Self> {
-        let files = DiffFile::parse(patch).ok()?;
-        let file = files.first()?;
-        if !file.has_changes() {
-            return None;
-        }
-        let (added, removed) = (file.additions(), file.deletions());
-        // The two ---/+++ lines stand in for the file header row.
-        let rows = patch.lines().count();
-        let state = cx.new(|cx| DiffState::new(files, cx));
-        Some(Self {
-            state,
-            rows,
-            added,
-            removed,
-            line_numbers,
-        })
-    }
-
-    fn render(&self, cx: &App) -> impl IntoElement + use<> {
-        let row = cx.theme().mono_font_size * 1.6;
-        div()
-            .w_full()
-            .h(row * self.rows.min(MAX_DIFF_ROWS) as f32 + px(12.))
-            .rounded_md()
-            .overflow_hidden()
-            .border_1()
-            .border_color(cx.theme().border)
-            .child(
-                Diff::new(&self.state)
-                    .line_number(self.line_numbers)
-                    .sticky_header(false)
-                    .size_full(),
-            )
-    }
-
-    fn stats(&self) -> String {
-        format!("+{} −{}", self.added, self.removed)
-    }
 }
 
 struct AgentexApp {
@@ -303,8 +139,21 @@ struct AgentexApp {
     mode: Mode,
     session: SessionHandle,
     session_id: String,
-    /// Past sessions for this folder, shown instead of the transcript when `Some`.
-    past: Option<Vec<SessionMeta>>,
+    /// Every saved session, for the sidebar; re-read when one changes.
+    sessions: Vec<SessionMeta>,
+    sidebar_open: bool,
+    sidebar_width: Pixels,
+    /// Projects whose sessions the sidebar hides.
+    collapsed_projects: std::collections::HashSet<PathBuf>,
+    /// The task search field, while it is open.
+    sidebar_search: Option<Entity<InputState>>,
+    /// The session being renamed in the sidebar, and its name field.
+    renaming: Option<(String, Entity<InputState>)>,
+    /// Sessions to go back and forward to, most recent last.
+    nav_back: Vec<String>,
+    nav_forward: Vec<String>,
+    /// A press on an empty part of a top row: moving now moves the window.
+    window_drag: bool,
     /// Provider settings, shown instead of the transcript when `Some`.
     settings: Option<Entity<SettingsPanel>>,
     items: Vec<Item>,
@@ -387,7 +236,15 @@ impl AgentexApp {
             mode: Mode::Default,
             session,
             session_id,
-            past: None,
+            sessions: session::list(None),
+            sidebar_open: true,
+            sidebar_width: style::SIDEBAR_WIDTH,
+            collapsed_projects: Default::default(),
+            sidebar_search: None,
+            renaming: None,
+            nav_back: Vec::new(),
+            nav_forward: Vec::new(),
+            window_drag: false,
             settings: None,
             items: rules_error
                 .into_iter()
@@ -481,18 +338,10 @@ impl AgentexApp {
         self.questions = None;
         // Its buttons would answer the old session.
         self.plan = None;
-        self.past = None;
+        self.renaming = None;
         self.settings = None;
+        self.refresh_sessions();
         self.scroll.scroll_to_bottom();
-        cx.notify();
-    }
-
-    fn toggle_history(&mut self, cx: &mut Context<Self>) {
-        self.settings = None;
-        self.past = match self.past {
-            Some(_) => None,
-            None => Some(session::list(Some(&self.cwd))),
-        };
         cx.notify();
     }
 
@@ -503,7 +352,6 @@ impl AgentexApp {
         let saved = match Session::load(id) {
             Ok(s) => s,
             Err(e) => {
-                self.past = None;
                 self.items.push(Item::Error(format!("{e:#}")));
                 cx.notify();
                 return;
@@ -646,7 +494,11 @@ impl AgentexApp {
                         match target {
                             slash::ResumeTarget::Pick => {
                                 self.settings = None;
-                                self.past = Some(session::list(Some(&self.cwd)));
+                                self.sidebar_open = true;
+                                self.refresh_sessions();
+                                self.items.push(Item::Notice(
+                                    "Pick a task in the sidebar to resume it".into(),
+                                ));
                                 cx.notify();
                             }
                             slash::ResumeTarget::Id(id) => self.open_session(&id, cx),
@@ -774,29 +626,6 @@ impl AgentexApp {
             });
         }
         self.input.update(cx, |s, cx| s.focus(window, cx));
-    }
-
-    fn render_attachments(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.attachments.is_empty() {
-            return None;
-        }
-        Some(
-            AttachmentGroup::new("attachments").children(self.attachments.iter().enumerate().map(
-                |(i, a)| {
-                    Attachment::new()
-                        .id(("attachment", i))
-                        .small()
-                        .tooltip(a.name.clone())
-                        .media(AttachmentMedia::new().src(a.preview.clone()))
-                        .on_remove(cx.listener(move |this, _, _, cx| {
-                            if i < this.attachments.len() {
-                                this.attachments.remove(i);
-                            }
-                            cx.notify();
-                        }))
-                },
-            )),
-        )
     }
 
     /// Whether the transcript is scrolled to (or near) its end.
@@ -986,6 +815,7 @@ impl AgentexApp {
                 ..
             } => {
                 self.session_id = session_id;
+                self.refresh_sessions();
                 self.items = items_from_history(&history, &marks, &self.cwd, cx);
                 self.items.push(Item::Notice(report));
                 self.todos = todos;
@@ -1059,6 +889,8 @@ impl AgentexApp {
             ))),
             AgentEvent::TurnEnded => {
                 self.running = false;
+                // The session was saved (and maybe titled).
+                self.refresh_sessions();
                 // Drop only the prompts nobody waits for any more (a cancelled
                 // turn's): a background agent may still be waiting on one, and
                 // dropping its reply would deny it unanswered.
@@ -1178,55 +1010,6 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// The messages waiting while the agent works.
-    fn render_queued(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.queued.is_empty() {
-            return None;
-        }
-        Some(
-            v_flex()
-                .w_full()
-                .gap_1()
-                .text_sm()
-                .children(self.queued.iter().map(|q| {
-                    let id = q.id;
-                    let label = match q.mode {
-                        Followup::Queue => "Queued · next turn",
-                        Followup::Guide => "Guide · this turn",
-                    };
-                    let mut text = q.text.lines().next().unwrap_or("").to_string();
-                    if !q.attachments.is_empty() {
-                        text.push_str(&format!(" (+{} image)", q.attachments.len()));
-                    }
-                    h_flex()
-                        .id(("queued", id as usize))
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(cx.theme().border)
-                        .bg(cx.theme().muted)
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(label),
-                        )
-                        .child(div().flex_1().min_w_0().truncate().child(text))
-                        .child(
-                            Button::new(("unqueue", id as usize))
-                                .ghost()
-                                .xsmall()
-                                .label("Edit")
-                                .tooltip("Take it back into the composer")
-                                .on_click(cx.listener(move |this, _, _, cx| this.unqueue(id, cx))),
-                        )
-                })),
-        )
-    }
-
     fn cycle_mode(&mut self, cx: &mut Context<Self>) {
         self.mode = self.mode.next();
         self.session.send(Command::SetMode(self.mode));
@@ -1234,7 +1017,6 @@ impl AgentexApp {
     }
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.past = None;
         if self.settings.take().is_none() {
             let config = Config::load().unwrap_or_else(|_| self.config.clone());
             let current = self.provider.name.clone();
@@ -1277,628 +1059,112 @@ impl AgentexApp {
         .detach();
     }
 
+    /// The current session's title, as the sidebar lists it.
+    fn session_title(&self) -> String {
+        self.sessions
+            .iter()
+            .find(|s| s.id == self.session_id)
+            .map(sidebar::title_of)
+            .unwrap_or_else(|| "New task".into())
+    }
+
+    /// The main panel's top row: the session's folder and title, its menu.
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let folder = self
-            .cwd
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.cwd.display().to_string());
-        h_flex()
-            .w_full()
-            .px_4()
-            .py_2()
-            .gap_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                Button::new("folder")
-                    .ghost()
-                    .small()
-                    .label(folder)
-                    .tooltip(format!("{} — Open folder (⌘O)", self.cwd.display()))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("provider")
-                    .ghost()
-                    .small()
-                    .label(if self.settings.is_some() {
-                        "Close settings".to_string()
-                    } else {
-                        match &self.provider.effort {
-                            Some(e) => {
-                                format!("{} · {} · {e}", self.provider.name, self.provider.model)
-                            }
-                            None => format!("{} · {}", self.provider.name, self.provider.model),
-                        }
-                    })
-                    .tooltip("Provider and model settings")
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_settings(window, cx))),
-            )
-            .child(
-                Button::new("mode")
-                    .outline()
-                    .small()
-                    .label(self.mode.label())
-                    .tooltip("Permission mode (Shift+Tab)")
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_mode(cx))),
-            )
-            .child(
-                Button::new("history")
-                    .ghost()
-                    .small()
-                    .label(if self.past.is_some() {
-                        "Close history"
-                    } else {
-                        "History"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
-            )
-            .child(
-                Button::new("new")
-                    .ghost()
-                    .small()
-                    .label("New")
-                    .tooltip("New session (⌘N)")
-                    .on_click(cx.listener(|this, _, _, cx| this.reset(cx))),
-            )
-    }
-
-    fn render_item(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        match item {
-            Item::User {
-                text,
-                images,
-                checkpoint,
-            } => {
-                let group = SharedString::from(format!("user-{ix}"));
-                let id = checkpoint.filter(|_| !self.running);
-                let menu = id.filter(|id| self.rewind_menu == Some(*id));
-                v_flex()
-                    .w_full()
-                    .items_end()
-                    .gap_1()
-                    .group(group.clone())
-                    .when(!images.is_empty(), |col| {
-                        col.child(h_flex().gap_2().flex_wrap().justify_end().children(
-                            images.iter().map(|image| {
-                                img(image.clone())
-                                    .max_w(px(240.))
-                                    .max_h(px(180.))
-                                    .rounded_lg()
-                                    .object_fit(ObjectFit::Contain)
-                            }),
-                        ))
-                    })
-                    .when(!text.is_empty(), |col| {
-                        col.child(
-                            div()
-                                .max_w(relative(0.8))
-                                .px_3()
-                                .py_2()
-                                .rounded_lg()
-                                .bg(theme.secondary)
-                                .child(text.clone()),
-                        )
-                    })
-                    .when_some(id.filter(|_| menu.is_none()), |col, id| {
-                        col.child(
-                            div()
-                                .invisible()
-                                .group_hover(group.clone(), |s| s.visible())
-                                .child(
-                                    Button::new(("rewind", ix))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Rewind")
-                                        .tooltip("Go back to before this message")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.rewind_menu = Some(id);
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                    })
-                    .when_some(menu, |col, id| col.child(self.render_rewind_menu(id, cx)))
-                    .into_any_element()
-            }
-            Item::Assistant(state) => TextView::new(state).selectable(true).into_any_element(),
-            Item::Thinking(text) => div()
-                .text_sm()
-                .italic()
-                .text_color(theme.muted_foreground)
-                .pl_3()
-                .border_l_2()
-                .border_color(theme.border)
-                .child(last_lines(text, 3))
-                .into_any_element(),
-            Item::Tool {
-                name,
-                summary,
-                diff,
-                color: agent_color,
-                output,
-                live,
-                expanded,
-                ..
-            } => {
-                let (dot, color) = match output {
-                    None => ("○", theme.muted_foreground),
-                    Some((_, false)) => ("●", theme.success),
-                    Some((_, true)) => ("●", theme.danger),
-                };
-                let mut col = v_flex().w_full().gap_1().child(
-                    h_flex()
-                        .id(("tool", ix))
-                        .gap_2()
-                        .cursor_pointer()
-                        .text_sm()
-                        .child(div().text_color(color).child(dot))
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .when_some(agent_color.as_deref().and_then(type_color), |d, c| {
-                                    d.text_color(c)
-                                })
-                                .child(name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_color(theme.muted_foreground)
-                                .child(summary.clone()),
-                        )
-                        .children(diff.as_ref().map(|d| {
-                            div()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(d.stats())
-                        }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(Item::Tool { expanded, .. }) = this.items.get_mut(ix) {
-                                *expanded = !*expanded;
-                                cx.notify();
-                            }
-                        })),
-                );
-                if let (Some(d), true) = (diff, *expanded) {
-                    col = col.child(div().ml_4().child(d.render(cx)));
-                }
-                // A running command shows the end of its output as it comes.
-                if output.is_none() && !live.trim().is_empty() {
-                    col = col.child(
-                        div()
-                            .ml_4()
-                            .p_2()
-                            .rounded_md()
-                            .bg(theme.muted)
-                            .text_xs()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_color(theme.muted_foreground)
-                            .child(last_lines(live, LIVE_LINES)),
-                    );
-                }
-                // A successful write/edit's diff says more than its one-line result.
-                let show_output = diff.is_none() || output.as_ref().is_some_and(|(_, e)| *e);
-                if let (Some((content, is_error)), true, true) = (output, *expanded, show_output) {
-                    col = col.child(
-                        div()
-                            .ml_4()
-                            .p_2()
-                            .rounded_md()
-                            .bg(theme.muted)
-                            .text_xs()
-                            .font_family(theme.mono_font_family.clone())
-                            .when(*is_error, |d| d.text_color(theme.danger))
-                            .child(first_lines(content, 40)),
-                    );
-                }
-                col.into_any_element()
-            }
-            Item::Error(e) => div()
-                .text_sm()
-                .text_color(theme.danger)
-                .child(e.clone())
-                .into_any_element(),
-            // A one-line notice is centered; a listing (/help, /model
-            // list) reads better left-aligned.
-            Item::Notice(n) => div()
-                .w_full()
-                .when(!n.contains('\n'), |d| d.text_center())
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(n.clone())
-                .into_any_element(),
-        }
-    }
-
-    /// The rewind choices under a prompt.
-    fn render_rewind_menu(&self, id: u32, cx: &mut Context<Self>) -> impl IntoElement {
-        let choice = |label: &'static str, scope: Scope, primary: bool| {
-            Button::new(label)
-                .when(primary, |b| b.primary())
-                .when(!primary, |b| b.outline())
-                .small()
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.rewind_menu = None;
-                    this.session.send(Command::Rewind { id, scope });
-                    cx.notify();
-                }))
+        let p = style::palette(cx);
+        let renaming = self
+            .renaming
+            .as_ref()
+            .filter(|(id, _)| *id == self.session_id && self.settings.is_none())
+            .map(|(_, input)| input.clone());
+        let title = if self.settings.is_some() {
+            "Settings".to_string()
+        } else {
+            self.session_title()
         };
-        v_flex()
-            .items_end()
-            .gap_1()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(choice("Restore code and conversation", Scope::Both, true))
-                    .child(choice("Conversation only", Scope::Conversation, false))
-                    .child(choice("Code only", Scope::Code, false))
-                    .child(
-                        Button::new("rewind-fork")
-                            .outline()
-                            .small()
-                            .label("Fork from here")
-                            .tooltip("Go on in a new session from before this prompt; this one is kept as it is")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.rewind_menu = None;
-                                this.session.send(Command::Fork(Some(id)));
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("rewind-cancel")
-                            .ghost()
-                            .small()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.rewind_menu = None;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Files changed by shell commands and MCP tools are not restored."),
-            )
-    }
-
-    fn render_history(&self, past: &[SessionMeta], cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        if past.is_empty() {
-            return div()
-                .pt_24()
-                .text_center()
-                .text_color(theme.muted_foreground)
-                .child(format!("No saved sessions for {}", self.cwd.display()))
-                .into_any_element();
-        }
-        v_flex()
-            .w_full()
-            .gap_1()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .pb_2()
-                    .child("Sessions in this folder"),
-            )
-            .children(past.iter().enumerate().map(|(ix, m)| {
-                let id = m.id.clone();
-                let current = m.id == self.session_id;
-                let title = if m.title.is_empty() {
-                    "(untitled)".to_string()
-                } else {
-                    m.title.clone()
-                };
-                v_flex()
-                    .id(("session", ix))
-                    .w_full()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .when(current, |d| d.bg(theme.secondary))
-                    .hover(|d| d.bg(theme.muted))
-                    .child(
-                        div()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(title),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(format!(
-                                "{} · {} · {}",
-                                session::ago(m.updated_at),
-                                m.model,
-                                m.id
-                            )),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_session(&id, cx)))
-            }))
-            .into_any_element()
-    }
-
-    fn render_permission(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let p = self.pending.front()?;
-        let (title, allow, deny) = match p.reply {
-            PermissionReply::HookTrust(_) => (
-                "This project's .agentex/config.toml runs these hooks. Trust them?".to_string(),
-                "Trust",
-                "Don’t trust",
-            ),
-            PermissionReply::Tool(_) => (
-                match &p.subagent {
-                    Some(a) => format!("Allow {}? (subagent: {a})", p.tool),
-                    None => format!("Allow {}?", p.tool),
-                },
-                "Allow",
-                "Deny",
-            ),
-        };
-        Some(
-            v_flex()
-                .key_context(PERMISSION_CONTEXT)
-                .track_focus(&self.permission_focus)
-                .w_full()
-                .gap_2()
-                .p_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(cx.theme().warning)
-                .child(div().text_sm().child(title))
-                .map(|card| match &p.diff {
-                    Some(d) => card.child(d.render(cx)),
-                    None => card.child(
-                        div()
-                            .text_xs()
-                            .font_family(cx.theme().mono_font_family.clone())
-                            .text_color(cx.theme().muted_foreground)
-                            .child(first_lines(&p.summary, 12)),
-                    ),
-                })
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("allow")
-                                .primary()
-                                .small()
-                                .label(allow)
-                                .tooltip("Enter")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.respond(Decision::Allow, window, cx)
-                                })),
-                        )
-                        .when(p.allow_always, |row| {
-                            row.child(
-                                Button::new("always")
-                                    .outline()
-                                    .small()
-                                    .label(format!("Allow {} this session", p.tool))
-                                    .tooltip("A")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.respond(Decision::AllowAlways, window, cx)
-                                    })),
-                            )
-                        })
-                        .when(!p.project_rules.is_empty(), |row| {
-                            row.child(
-                                Button::new("project")
-                                    .outline()
-                                    .small()
-                                    .label("Always allow in this project")
-                                    .tooltip("P")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.respond(Decision::AllowProject, window, cx)
-                                    })),
-                            )
-                        })
-                        .child(
-                            Button::new("deny")
-                                .ghost()
-                                .small()
-                                .label(deny)
-                                .tooltip("Esc")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.respond(Decision::Deny, window, cx)
-                                })),
-                        ),
+        let this = cx.entity().downgrade();
+        let saved = self.sessions.iter().any(|s| s.id == self.session_id);
+        let (id, cwd) = (self.session_id.clone(), self.cwd.clone());
+        let running = self.running;
+        let menu = Button::new("session-menu")
+            .ghost()
+            .small()
+            .icon(IconName::Ellipsis)
+            .dropdown_menu(move |menu, _, _| {
+                let (rename, fork) = (this.clone(), this.clone());
+                let (rename_id, fork_id, copy_id) = (id.clone(), id.clone(), id.clone());
+                let cwd = cwd.clone();
+                menu.item(
+                    PopupMenuItem::new("Rename")
+                        .icon(icons::Lucide::Pencil)
+                        .disabled(!saved)
+                        .on_click(move |_, window, cx| {
+                            let _ = rename.update(cx, |this, cx| {
+                                this.start_rename(rename_id.clone(), window, cx)
+                            });
+                        }),
                 )
-                .when(!p.project_rules.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!(
-                                "\u{201c}Always allow in this project\u{201d} adds {} to .agentex/config.toml",
-                                p.project_rules.join(", ")
-                            )),
-                    )
+                .item(
+                    PopupMenuItem::new("Fork")
+                        .icon(icons::Lucide::GitFork)
+                        .disabled(!saved || running)
+                        .on_click(move |_, _, cx| {
+                            let _ = fork.update(cx, |this, cx| this.fork_session(&fork_id, cx));
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Open in Finder")
+                        .icon(IconName::FolderOpen)
+                        .on_click(move |_, _, cx| cx.open_with_system(&cwd)),
+                )
+                .item(
+                    PopupMenuItem::new("Copy session ID")
+                        .icon(IconName::Copy)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()))
+                        }),
+                )
+            });
+        self.drag_area(
+            h_flex()
+                .id("session-header")
+                .h(style::HEADER_HEIGHT)
+                .flex_none()
+                .px_4()
+                .gap_2()
+                .border_b_1()
+                .border_color(p.border),
+            cx,
+        )
+        .when(!self.sidebar_open, |row| {
+            row.pl(style::TRAFFIC_LIGHTS).child(
+                sidebar::icon_button("show-sidebar", IconName::PanelLeft, "Toggle sidebar (⌘B)")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+            )
+        })
+        .child(
+            div()
+                .id("header-folder")
+                .flex_none()
+                .text_color(p.muted)
+                .child(Icon::new(IconName::Folder).small())
+                .tooltip({
+                    let path = self.cwd.display().to_string();
+                    move |window, cx| Tooltip::new(path.clone()).build(window, cx)
                 }),
         )
-    }
-
-    fn render_questions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let p = self.questions.as_ref()?;
-        let lone_single = p.questions.len() == 1 && !p.questions[0].multi_select;
-        Some(
-            v_flex()
-                .key_context(QUESTION_CONTEXT)
-                .track_focus(&self.permission_focus)
-                .w_full()
-                .gap_3()
-                .p_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(cx.theme().info)
-                .children(p.questions.iter().enumerate().map(|(qi, q)| {
-                    v_flex()
-                        .gap_1p5()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .px_1p5()
-                                        .rounded_sm()
-                                        .bg(cx.theme().secondary)
-                                        .text_xs()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(q.header.clone()),
-                                )
-                                .child(div().text_sm().child(q.question.clone()))
-                                .when(q.multi_select, |row| {
-                                    row.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child("(pick any)"),
-                                    )
-                                }),
-                        )
-                        .child(h_flex().gap_2().flex_wrap().children(
-                            q.options.iter().enumerate().map(|(oi, o)| {
-                                let button = Button::new(("option", qi * 8 + oi))
-                                    .small()
-                                    .label(o.label.clone())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.pick(qi, oi, window, cx)
-                                    }));
-                                let button = if p.picked[qi].contains(&oi) {
-                                    button.primary()
-                                } else {
-                                    button.outline()
-                                };
-                                if o.description.is_empty() {
-                                    button
-                                } else {
-                                    button.tooltip(o.description.clone())
-                                }
-                            }),
-                        ))
-                        .child(Input::new(&p.other[qi]).small())
-                }))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("submit-answers")
-                                .primary()
-                                .small()
-                                .label(if lone_single {
-                                    "Send answer"
-                                } else {
-                                    "Send answers"
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.answer_questions(true, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("skip-questions")
-                                .ghost()
-                                .small()
-                                .label("Skip")
-                                .tooltip("Esc")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.answer_questions(false, window, cx)
-                                })),
-                        ),
-                ),
-        )
-    }
-
-    fn render_plan(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let p = self.plan.as_ref()?;
-        Some(
-            v_flex()
-                .key_context(PLAN_CONTEXT)
-                .track_focus(&self.permission_focus)
-                .w_full()
-                .gap_2()
-                .p_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(cx.theme().info)
-                .child(
-                    div()
-                        .text_sm()
-                        .child("Approve this plan and start implementing?"),
-                )
-                .child(
-                    div()
-                        .id("plan")
-                        .max_h(px(320.))
-                        .overflow_y_scroll()
-                        .px_2()
-                        .rounded_md()
-                        .bg(cx.theme().secondary)
-                        .child(TextView::new(&p.plan).selectable(true)),
-                )
-                .children(p.feedback.as_ref().map(|f| Input::new(f).small()))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("approve-plan")
-                                .primary()
-                                .small()
-                                .label("Approve")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.answer_plan(true, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("keep-planning")
-                                .ghost()
-                                .small()
-                                .label("Keep planning")
-                                .tooltip("Esc")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.answer_plan(false, window, cx)
-                                })),
-                        ),
-                ),
-        )
-    }
-
-    fn render_todos(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.todos.is_empty() || self.todos.iter().all(|t| t.status == "completed") {
-            return None;
-        }
-        Some(
-            v_flex()
-                .w_full()
-                .gap_0p5()
-                .text_xs()
-                .children(self.todos.iter().map(|t| {
-                    let (mark, color) = match t.status.as_str() {
-                        "completed" => ("✔", cx.theme().muted_foreground),
-                        "in_progress" => ("▶", cx.theme().foreground),
-                        _ => ("○", cx.theme().muted_foreground),
-                    };
-                    h_flex()
-                        .gap_1()
-                        .text_color(color)
-                        .child(div().w_4().flex_none().text_center().child(mark))
-                        .child(t.content.clone())
-                })),
-        )
+        .map(|row| match renaming {
+            Some(input) => row.child(div().w(px(320.)).child(Input::new(&input).small())),
+            None => row.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            ),
+        })
+        .when(self.settings.is_none(), |row| row.child(menu))
+        .child(div().flex_1())
     }
 }
 
@@ -1935,32 +1201,36 @@ impl Render for AgentexApp {
         {
             window.focus(&self.permission_focus, cx);
         }
-        let history = match &self.settings {
-            Some(panel) => Some(panel.clone().into_any_element()),
-            None => self.past.as_ref().map(|p| self.render_history(p, cx)),
+        let p = style::palette(cx);
+        let main: AnyElement = match &self.settings {
+            Some(panel) => div()
+                .id("settings")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(style::CONTENT_WIDTH)
+                        .mx_auto()
+                        .px_6()
+                        .py_4()
+                        .child(panel.clone()),
+                )
+                .into_any_element(),
+            None => self.render_conversation(window, cx).into_any_element(),
         };
-        let items: Vec<AnyElement> = if history.is_some() {
-            Vec::new()
-        } else {
-            self.items
-                .iter()
-                .enumerate()
-                .map(|(ix, item)| self.render_item(ix, item, cx))
-                .collect()
-        };
-        let empty = items.is_empty() && history.is_none();
-        let status = if self.running { "Working…" } else { "" };
-        let usage = format!(
-            "{} in · {} cached · {} out",
-            self.usage.input_tokens, self.usage.cache_read_tokens, self.usage.output_tokens
-        );
+        let sidebar = self.sidebar_open.then(|| self.render_sidebar(window, cx));
 
-        v_flex()
+        h_flex()
             .key_context(APP_CONTEXT)
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
             .on_action(cx.listener(|this, _: &CycleMode, _, cx| this.cycle_mode(cx)))
-            .on_action(cx.listener(|this, _: &NewSession, _, cx| this.reset(cx)))
+            .on_action(cx.listener(|this, _: &NewSession, _, cx| this.new_task_in(None, cx)))
             .on_action(cx.listener(|this, _: &OpenFolder, _, cx| this.open_folder(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(cx)))
+            .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_forward(cx)))
             .on_action(
                 cx.listener(|this, _: &Allow, window, cx| {
                     this.respond(Decision::Allow, window, cx)
@@ -1991,240 +1261,38 @@ impl Render for AgentexApp {
                     this.answer_plan(false, window, cx)
                 }),
             )
+            .on_drag_move(
+                cx.listener(|this, ev: &DragMoveEvent<sidebar::SidebarResize>, _, cx| {
+                    let x = f32::from(ev.event.position.x);
+                    this.sidebar_width = px(x.clamp(style::SIDEBAR_MIN, style::SIDEBAR_MAX));
+                    cx.notify();
+                }),
+            )
             .size_full()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .child(self.render_header(cx))
+            .bg(p.window)
+            .text_color(p.text)
+            .children(sidebar)
             .child(
                 div()
-                    .id("transcript")
                     .flex_1()
-                    .w_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .vertical_scrollbar(&self.scroll)
+                    .min_w_0()
+                    .h_full()
+                    .py(style::PANEL_INSET)
+                    .pr(style::PANEL_INSET)
+                    .when(!self.sidebar_open, |d| d.pl(style::PANEL_INSET))
                     .child(
                         v_flex()
-                            .w_full()
-                            .max_w(px(860.))
-                            .mx_auto()
-                            .px_6()
-                            .py_4()
-                            .gap_3()
-                            .when(empty, |d| {
-                                d.child(
-                                    div()
-                                        .pt_24()
-                                        .text_center()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(format!(
-                                            "What should we build in {}?",
-                                            self.cwd.display()
-                                        )),
-                                )
-                            })
-                            .children(history)
-                            .children(items),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(860.))
-                    .mx_auto()
-                    .px_6()
-                    .pb_4()
-                    .gap_2()
-                    .children(self.render_todos(cx))
-                    .children(self.render_permission(cx))
-                    .children(self.render_questions(cx))
-                    .children(self.render_plan(cx))
-                    .children(self.render_queued(cx))
-                    .child({
-                        let this = cx.entity().downgrade();
-                        v_flex()
-                            .key_context(COMPOSER_CONTEXT)
-                            .gap_2()
-                            .rounded_lg()
-                            .drag_over::<ExternalPaths>(|style, _, _, cx| {
-                                style.bg(cx.theme().drop_target)
-                            })
-                            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                                this.drop_paths(paths, window, cx)
-                            }))
-                            .children(self.render_attachments(cx))
-                            .child(Textarea::new(&self.input).on_paste(move |item, _, cx| {
-                                this.update(cx, |this, cx| this.paste(item, cx))
-                                    .unwrap_or(false)
-                            }))
-                    })
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(status)
-                            .child(div().flex_1())
-                            .child(
-                                Button::new("followup")
-                                    .ghost()
-                                    .xsmall()
-                                    .label(match self.followup {
-                                        Followup::Queue => "While working: queue",
-                                        Followup::Guide => "While working: guide",
-                                    })
-                                    .tooltip(match self.followup {
-                                        Followup::Queue => {
-                                            "Messages sent while the agent works wait for the next turn. Click to guide the running turn instead."
-                                        }
-                                        Followup::Guide => {
-                                            "Messages sent while the agent works join the running turn. Click to queue them instead."
-                                        }
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| this.toggle_followup(cx))),
-                            )
-                            .child(usage)
-                            .child(if self.running {
-                                Button::new("stop")
-                                    .danger()
-                                    .small()
-                                    .label("Stop")
-                                    .tooltip("Esc")
-                                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                            } else {
-                                Button::new("send")
-                                    .primary()
-                                    .small()
-                                    .label("Send")
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.submit(window, cx)),
-                                    )
-                            }),
+                            .size_full()
+                            .bg(p.panel)
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(p.border)
+                            .overflow_hidden()
+                            .child(self.render_header(cx))
+                            .child(main),
                     ),
             )
     }
-}
-
-/// The color of an agent type's `color` name.
-fn type_color(name: &str) -> Option<gpui::Hsla> {
-    let hex = match name {
-        "red" => 0xef4444,
-        "blue" => 0x3b82f6,
-        "green" => 0x22c55e,
-        "yellow" => 0xeab308,
-        "purple" => 0xa855f7,
-        "orange" => 0xf97316,
-        "pink" => 0xec4899,
-        "cyan" => 0x06b6d4,
-        _ => return None,
-    };
-    Some(gpui::rgb(hex).into())
-}
-
-/// Rebuilds transcript items from a saved history.
-/// The transcript of `history`; `marks` are the `(message index, checkpoint
-/// id)` of the prompts it can be rewound to.
-fn items_from_history(
-    history: &[Message],
-    marks: &[(usize, u32)],
-    cwd: &std::path::Path,
-    cx: &mut Context<AgentexApp>,
-) -> Vec<Item> {
-    let mut items = Vec::new();
-    for (i, m) in history.iter().enumerate() {
-        let checkpoint = marks.iter().find(|(m, _)| *m == i).map(|(_, id)| *id);
-        // Where this message's prompt went, for the images that follow it.
-        let mut user_item: Option<usize> = None;
-        for b in &m.content {
-            match (m.role, b) {
-                (Role::User, Block::Text { text }) if text.starts_with(compact::SUMMARY_MARKER) => {
-                    items.push(Item::Notice("Earlier conversation was summarized".into()))
-                }
-                (Role::User, Block::Text { text }) if session::is_hidden(text) => {}
-                (Role::User, Block::Text { text }) => {
-                    user_item = Some(items.len());
-                    let text = followup::unwrap_guide(text).unwrap_or(text);
-                    items.push(Item::User {
-                        text: text.to_string().into(),
-                        images: Vec::new(),
-                        checkpoint,
-                    })
-                }
-                (Role::User, Block::Image { source }) => {
-                    let ix = *user_item.get_or_insert_with(|| {
-                        items.push(Item::User {
-                            text: SharedString::default(),
-                            images: Vec::new(),
-                            checkpoint,
-                        });
-                        items.len() - 1
-                    });
-                    if let (Some(Item::User { images, .. }), Some(p)) =
-                        (items.get_mut(ix), preview(source))
-                    {
-                        images.push(p);
-                    }
-                }
-                (Role::Assistant, Block::Text { text }) => {
-                    let state = cx.new(|cx| TextViewState::markdown(text, cx));
-                    items.push(Item::Assistant(state));
-                }
-                (Role::Assistant, Block::Thinking { thinking, .. })
-                    if !thinking.trim().is_empty() =>
-                {
-                    items.push(Item::Thinking(thinking.clone()))
-                }
-                (_, Block::ToolUse { id, name, input }) => items.push(Item::Tool {
-                    id: id.clone(),
-                    name: name.clone(),
-                    summary: tools::summarize_in(name, input, cwd),
-                    color: (name == tools::AGENT_TOOL)
-                        .then(|| agentex_core::subagents::color(cwd, input))
-                        .flatten(),
-                    // The file has changed since; rebuild from the call's arguments.
-                    diff: diff::from_input(name, input).and_then(|d| DiffView::new(&d, false, cx)),
-                    output: None,
-                    live: String::new(),
-                    expanded: false,
-                }),
-                (
-                    _,
-                    Block::ToolResult {
-                        tool_use_id,
-                        content,
-                        is_error,
-                        ..
-                    },
-                ) => {
-                    for item in items.iter_mut().rev() {
-                        if let Item::Tool { id, output, .. } = item
-                            && id == tool_use_id
-                        {
-                            let content = agentex_core::agent::unframe_handback(content);
-                            *output = Some((content, *is_error));
-                            break;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    items
-}
-
-fn first_lines(s: &str, n: usize) -> String {
-    let lines: Vec<&str> = s.lines().collect();
-    let mut out = lines.iter().take(n).copied().collect::<Vec<_>>().join("\n");
-    if lines.len() > n {
-        out.push_str(&format!("\n… {} more lines", lines.len() - n));
-    }
-    out
-}
-
-fn last_lines(s: &str, n: usize) -> String {
-    let lines: Vec<&str> = s.trim().lines().collect();
-    lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
 fn main() {
@@ -2245,24 +1313,34 @@ fn main() {
     launch::remember_folder(&cwd);
     snapshot::start_from_env();
 
-    gpui_kit::application().with_assets(Assets).run(move |cx| {
-        gpui_kit::init(cx);
-        bind_keys(cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(980.), px(760.)), cx)),
-            ..Default::default()
-        };
-        gpui_kit::open_window(options, cx, move |window, cx| {
-            Theme::sync_system_appearance(Some(window), cx);
-            window
-                .observe_window_appearance(|window, cx| {
-                    Theme::sync_system_appearance(Some(window), cx)
-                })
-                .detach();
-            cx.new(|cx| AgentexApp::new(handle, cwd, initial_prompt, window, cx))
-        })
-        .expect("failed to open window");
-        cx.activate(true);
-    });
+    gpui_kit::application()
+        .with_assets(icons::AppAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            bind_keys(cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::centered(None, size(px(1180.), px(780.)), cx)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("agentex".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(18.), px(18.))),
+                }),
+                // The top rows move the window themselves (see `drag_area`).
+                app_owns_titlebar_drag: true,
+                window_min_size: Some(size(px(720.), px(480.))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                Theme::sync_system_appearance(Some(window), cx);
+                window
+                    .observe_window_appearance(|window, cx| {
+                        Theme::sync_system_appearance(Some(window), cx)
+                    })
+                    .detach();
+                cx.new(|cx| AgentexApp::new(handle, cwd, initial_prompt, window, cx))
+            })
+            .expect("failed to open window");
+            cx.activate(true);
+        });
     drop(rt);
 }
