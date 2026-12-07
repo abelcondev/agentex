@@ -946,7 +946,7 @@ pub(crate) fn fork(parent: &Session, at: &str) -> Result<Session> {
     Ok(Session {
         id: session::new_id(),
         cwd: parent.cwd.clone(),
-        title: session::title_from(&history),
+        title: session::derived_title(&history, &parent.title),
         custom_title: None,
         provider: parent.provider.clone(),
         model: parent.model.clone(),
@@ -962,6 +962,7 @@ pub(crate) fn fork(parent: &Session, at: &str) -> Result<Session> {
             .cloned()
             .collect(),
         rewind_notices: vec![session::fork_notice_at(&parent.id, at)],
+        todos: Vec::new(),
         history,
     })
 }
@@ -1038,6 +1039,7 @@ mod tests {
             ],
             checkpoints: Vec::new(),
             rewind_notices: Vec::new(),
+            todos: Vec::new(),
         }
     }
 

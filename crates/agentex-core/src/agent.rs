@@ -287,6 +287,8 @@ pub struct Agent {
     checkpoints: Vec<Checkpoint>,
     /// Rewind notices for the model, sent with the next prompt.
     rewind_notices: Vec<String>,
+    /// The title before the first compaction removed the first prompt.
+    compacted_title: String,
     http: reqwest::Client,
     /// Held while a permission prompt is open, so parallel subagents ask
     /// one at a time.
@@ -358,6 +360,7 @@ impl Agent {
             pending_context: Vec::new(),
             checkpoints: Vec::new(),
             rewind_notices: Vec::new(),
+            compacted_title: String::new(),
             // No overall timeout: a long response may stream for minutes. A
             // stalled connection fails the read and the request is retried.
             http: reqwest::Client::builder()
@@ -423,7 +426,12 @@ impl Agent {
         agent.mode = session.mode;
         agent.pre_plan_mode = session.pre_plan_mode.unwrap_or(Mode::Default);
         agent.usage = session.usage;
-        agent.state.todos = last_todos(&session.history);
+        agent.state.todos = if session.todos.is_empty() {
+            last_todos(&session.history)
+        } else {
+            session.todos
+        };
+        agent.compacted_title = session.title;
         agent.history = session.history;
         agent.checkpoints = session.checkpoints;
         agent.rewind_notices = session.rewind_notices;
@@ -452,6 +460,7 @@ impl Agent {
         self.pending_context.clear();
         self.checkpoints.clear();
         self.rewind_notices.clear();
+        self.compacted_title.clear();
         self.subagents.reset();
     }
 
@@ -459,10 +468,7 @@ impl Agent {
         Session {
             id: self.session_id.clone(),
             cwd: self.cwd.clone(),
-            title: self
-                .title
-                .clone()
-                .unwrap_or_else(|| session::title_from(&self.history)),
+            title: self.title.clone().unwrap_or_else(|| self.derived_title()),
             custom_title: self.title.clone(),
             provider: self.provider.name.clone(),
             model: self.provider.model.clone(),
@@ -474,7 +480,13 @@ impl Agent {
             history: self.history.clone(),
             checkpoints: self.checkpoints.clone(),
             rewind_notices: self.rewind_notices.clone(),
+            todos: self.state.todos.clone(),
         }
+    }
+
+    /// The title from the first prompt, kept across compaction.
+    fn derived_title(&self) -> String {
+        session::derived_title(&self.history, &self.compacted_title)
     }
 
     /// Saves the session; empty conversations are not written.
@@ -1471,10 +1483,7 @@ impl Agent {
         };
         match name {
             control::LIST => {
-                let title = self
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| session::title_from(&self.history));
+                let title = self.title.clone().unwrap_or_else(|| self.derived_title());
                 control::list(&self.control, &self.cwd, (&own, &title), input)
             }
             control::READ => control::read(&self.control, &self.cwd, &own, input),
@@ -2170,6 +2179,9 @@ impl Agent {
                 // As in ZCode: an approved plan outlives compaction.
                 if let Some(text) = crate::plan::reference(&self.cwd, &self.session_id) {
                     c.history[0].content.push(Block::Text { text });
+                }
+                if !session::is_compacted(&self.history) {
+                    self.compacted_title = session::title_from(&self.history);
                 }
                 self.history = c.history;
                 checkpoint::remap(&mut self.checkpoints, &c.new_index);
