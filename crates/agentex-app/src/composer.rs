@@ -117,19 +117,6 @@ pub(crate) fn greeting(hour: u32) -> &'static str {
     }
 }
 
-/// "33,028": a token count with thousands separators.
-pub(crate) fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
 impl AgentexApp {
     /// Opens a file picker; images are attached, other files typed in.
     pub(crate) fn pick_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -785,12 +772,12 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
                             .text_color(p.text)
                             .child("Session tokens"),
                     )
-                    .child(row("Input".into(), thousands(u.input_tokens)))
-                    .child(row("Cache read".into(), thousands(u.cache_read_tokens)))
-                    .child(row("Output".into(), thousands(u.output_tokens)))
+                    .child(row("Input".into(), compact(u.input_tokens)))
+                    .child(row("Cache read".into(), compact(u.cache_read_tokens)))
+                    .child(row("Output".into(), compact(u.output_tokens)))
                     .child(row(
                         "Total".into(),
-                        thousands(u.input_tokens + u.cache_read_tokens + u.output_tokens),
+                        compact(u.input_tokens + u.cache_read_tokens + u.output_tokens),
                     )),
             )
         })
@@ -808,9 +795,10 @@ fn compact(n: u64) -> String {
         let s = format!("{v:.1}");
         format!("{}{unit}", s.strip_suffix(".0").unwrap_or(&s))
     };
+    // 999_950 would round to "1000K": from there on it is "1M".
     match n {
         0..1_000 => n.to_string(),
-        1_000..1_000_000 => short(n as f64 / 1e3, "K"),
+        1_000..999_950 => short(n as f64 / 1e3, "K"),
         _ => short(n as f64 / 1e6, "M"),
     }
 }
@@ -828,7 +816,7 @@ fn capitalize(s: &str) -> String {
 mod tests {
     use std::path::Path;
 
-    use super::{capitalize, compact, git_branch, greeting, percent, thousands};
+    use super::{capitalize, compact, git_branch, greeting, percent};
 
     #[test]
     fn short_counts_and_percents() {
@@ -836,16 +824,11 @@ mod tests {
         assert_eq!(compact(91_600), "91.6K");
         assert_eq!(compact(128_000), "128K");
         assert_eq!(compact(1_000_000), "1M");
+        assert_eq!(compact(10_000), "10K");
+        assert_eq!(compact(999_999), "1M");
+        assert_eq!(compact(1_808_277), "1.8M");
         assert_eq!(percent(0.0916), "9.2%");
         assert_eq!(percent(0.5), "50%");
-    }
-
-    #[test]
-    fn thousands_separators() {
-        assert_eq!(thousands(0), "0");
-        assert_eq!(thousands(999), "999");
-        assert_eq!(thousands(33_028), "33,028");
-        assert_eq!(thousands(1_000_000), "1,000,000");
     }
 
     #[test]
