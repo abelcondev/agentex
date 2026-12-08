@@ -46,6 +46,8 @@ pub struct Palette {
     pub success: Hsla,
     /// Errors and deny rules.
     pub danger: Hsla,
+    /// A task that ended while the user looked elsewhere (ZCode's sky brand).
+    pub info: Hsla,
     /// Primary buttons: white on dark, black on light.
     pub primary: Hsla,
     pub primary_text: Hsla,
@@ -91,6 +93,7 @@ pub fn palette_for(dark: bool) -> Palette {
             warning: rgb(0xff8a30).into(),
             success: rgb(0x46bf72).into(),
             danger: rgb(0xff5c5c).into(),
+            info: rgb(0x38bdf8).into(),
             primary: rgb(0xffffff).into(),
             primary_text: rgb(0x000000).into(),
         }
@@ -111,6 +114,7 @@ pub fn palette_for(dark: bool) -> Palette {
             warning: rgb(0xe07b00).into(),
             success: rgb(0x1e8a3e).into(),
             danger: rgb(0xe03131).into(),
+            info: rgb(0x0ea5e9).into(),
             primary: rgb(0x000000).into(),
             primary_text: rgb(0xffffff).into(),
         }

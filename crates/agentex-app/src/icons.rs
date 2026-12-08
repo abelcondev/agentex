@@ -46,7 +46,11 @@ icon_assets!(
         GitCompare,
         CornerDownRight,
         Download,
-        CircleArrowUp
+        CircleArrowUp,
+        Bell,
+        BellOff,
+        BellRing,
+        Volume2
     ]
 );
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use agentex_core::{
     Config, Mode, ProviderConfig,
-    config::{self, Appearance},
+    config::{self, Appearance, Sounds},
     hooks::{Hook, Hooks},
     mcp::{Mcp, ServerConfig, ServerState},
     memory,
@@ -21,6 +21,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState},
+    menu::{DropdownMenu, PopupMenuItem},
     switch::Switch,
     v_flex,
 };
@@ -29,6 +30,7 @@ use gpui_kit::*;
 
 use crate::composer::{MODE_MENU, mode_info};
 use crate::icons::Lucide;
+use crate::notify;
 use crate::providers::{ProvidersEvent, ProvidersPage};
 use crate::style::{self, Palette};
 use crate::update::{self, State, Updater};
@@ -42,12 +44,13 @@ pub enum Section {
     Skills,
     Hooks,
     Memory,
+    Notifications,
     Appearance,
     About,
 }
 
 impl Section {
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 10] = [
         Section::Providers,
         Section::Permissions,
         Section::Mcp,
@@ -55,6 +58,7 @@ impl Section {
         Section::Skills,
         Section::Hooks,
         Section::Memory,
+        Section::Notifications,
         Section::Appearance,
         Section::About,
     ];
@@ -68,6 +72,7 @@ impl Section {
             Section::Skills => "Skills",
             Section::Hooks => "Hooks",
             Section::Memory => "Memory",
+            Section::Notifications => "Notifications",
             Section::Appearance => "Appearance",
             Section::About => "About",
         }
@@ -82,6 +87,7 @@ impl Section {
             Section::Skills => Lucide::Sparkles,
             Section::Hooks => Lucide::Webhook,
             Section::Memory => Lucide::Brain,
+            Section::Notifications => Lucide::Bell,
             Section::Appearance => Lucide::Palette,
             Section::About => Lucide::Info,
         })
@@ -104,6 +110,9 @@ impl Section {
             Section::Memory => {
                 "Facts the agent saves about this project and loads into every session."
             }
+            Section::Notifications => {
+                "Sounds for tasks that finish, fail or need your approval while you look elsewhere."
+            }
             Section::Appearance => "How agentex looks.",
             Section::About => "The version you run, and updates from agentex's GitHub releases.",
         }
@@ -118,6 +127,7 @@ pub enum SettingsEvent {
     Permissions(Permissions),
     Appearance(Appearance),
     Memory(bool),
+    Sounds(Sounds),
     /// Install the downloaded update.
     RestartToUpdate,
 }
@@ -174,6 +184,9 @@ pub struct SettingsView {
     pub mode: Mode,
     appearance: Appearance,
     memory_on: bool,
+    sounds: Sounds,
+    /// The macOS system sounds, to pick from.
+    system_sounds: Vec<String>,
     mcp: Option<Arc<Mcp>>,
     /// MCP servers of the config file, shown when none is running.
     mcp_config: Vec<(String, ServerConfig)>,
@@ -206,6 +219,7 @@ impl SettingsView {
     ) -> Self {
         let appearance = config.appearance;
         let memory_on = config.memory;
+        let sounds = config.sounds.clone();
         let mcp_config = config
             .mcp_servers
             .iter()
@@ -226,6 +240,8 @@ impl SettingsView {
             mode,
             appearance,
             memory_on,
+            sounds,
+            system_sounds: notify::system_sounds(),
             mcp,
             mcp_config,
             providers,
@@ -326,6 +342,18 @@ impl SettingsView {
                 self.memory_on = on;
                 self.message = Some(("Applies to new sessions.".into(), false));
                 cx.emit(SettingsEvent::Memory(on));
+            }
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+        cx.notify();
+    }
+
+    fn set_sounds(&mut self, sounds: Sounds, cx: &mut Context<Self>) {
+        match Config::save_sounds(&sounds) {
+            Ok(()) => {
+                self.sounds = sounds.clone();
+                self.message = None;
+                cx.emit(SettingsEvent::Sounds(sounds));
             }
             Err(e) => self.message = Some((format!("{e:#}"), true)),
         }
@@ -852,6 +880,129 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn render_notifications(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.sounds.enabled;
+        let cues = [
+            (
+                notify::Cue::Done,
+                "Task finished",
+                "A turn ended while you looked at another task or app.",
+            ),
+            (
+                notify::Cue::Attention,
+                "Needs your approval",
+                "A permission, question or plan waits for you.",
+            ),
+            (
+                notify::Cue::Failed,
+                "Task failed",
+                "A turn ended with an error.",
+            ),
+        ];
+        card(p)
+            .child(
+                row("sounds-switch-row", 0, p)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .child(div().text_sm().child("Play sounds"))
+                            .child(div().text_xs().text_color(p.muted).child(
+                                "The bell next to the sidebar toggle lists these tasks either way.",
+                            )),
+                    )
+                    .child(
+                        Switch::new("sounds-switch")
+                            .checked(on)
+                            .small()
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                let sounds = Sounds {
+                                    enabled: *checked,
+                                    ..this.sounds.clone()
+                                };
+                                this.set_sounds(sounds, cx)
+                            })),
+                    ),
+            )
+            .children(
+                cues.into_iter()
+                    .enumerate()
+                    .map(|(ix, (cue, title, hint))| {
+                        let current = cue_sound(&self.sounds, cue).to_string();
+                        let names = self.system_sounds.clone();
+                        let this = cx.entity().downgrade();
+                        let picked = current.clone();
+                        let preview = notify::resolve(&current);
+                        row(("sound-row", ix), ix + 1, p)
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .child(div().text_sm().child(title))
+                                    .child(div().text_xs().text_color(p.muted).child(hint)),
+                            )
+                            .child(
+                                Button::new(("sound-preview", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Lucide::Volume2)
+                                    .tooltip("Play")
+                                    .disabled(!on || preview.is_none())
+                                    .on_click(move |_, _, _| {
+                                        if let Some(path) = &preview {
+                                            notify::play_file(path);
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new(("sound-pick", ix))
+                                    .outline()
+                                    .small()
+                                    .w(px(132.))
+                                    .label(if current.eq_ignore_ascii_case("none") {
+                                        "None".to_string()
+                                    } else {
+                                        sound_label(&current)
+                                    })
+                                    .dropdown_caret(true)
+                                    .disabled(!on)
+                                    .dropdown_menu(move |menu, _, _| {
+                                        let mut menu =
+                                            menu.min_w(px(180.)).max_h(px(320.)).scrollable(true);
+                                        for name in
+                                            std::iter::once("None".to_string()).chain(names.clone())
+                                        {
+                                            let this = this.clone();
+                                            let value = if name == "None" {
+                                                "none".to_string()
+                                            } else {
+                                                name.clone()
+                                            };
+                                            let checked = value.eq_ignore_ascii_case(&picked);
+                                            menu = menu.item(
+                                                PopupMenuItem::new(name).checked(checked).on_click(
+                                                    move |_, _, cx| {
+                                                        if let Some(path) = notify::resolve(&value)
+                                                        {
+                                                            notify::play_file(&path);
+                                                        }
+                                                        let value = value.clone();
+                                                        let _ = this.update(cx, |this, cx| {
+                                                            let mut sounds = this.sounds.clone();
+                                                            *cue_sound_mut(&mut sounds, cue) =
+                                                                value;
+                                                            this.set_sounds(sounds, cx)
+                                                        });
+                                                    },
+                                                ),
+                                            );
+                                        }
+                                        menu
+                                    }),
+                            )
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_appearance(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         card(p)
             .child(
@@ -1065,6 +1216,7 @@ impl Render for SettingsView {
             Section::Skills => self.render_skills(&p),
             Section::Hooks => self.render_hooks(&p),
             Section::Memory => self.render_memory(&p, cx),
+            Section::Notifications => self.render_notifications(&p, cx),
             Section::Appearance => self.render_appearance(&p, cx),
             Section::About => self.render_about(&p, cx),
         };
@@ -1173,6 +1325,31 @@ fn hook_source(hook: &Hook) -> &'static str {
 }
 
 /// A bordered list of rows.
+/// The sound setting `cue` plays.
+fn cue_sound(sounds: &Sounds, cue: notify::Cue) -> &str {
+    match cue {
+        notify::Cue::Done => &sounds.done,
+        notify::Cue::Failed => &sounds.failed,
+        notify::Cue::Attention => &sounds.attention,
+    }
+}
+
+fn cue_sound_mut(sounds: &mut Sounds, cue: notify::Cue) -> &mut String {
+    match cue {
+        notify::Cue::Done => &mut sounds.done,
+        notify::Cue::Failed => &mut sounds.failed,
+        notify::Cue::Attention => &mut sounds.attention,
+    }
+}
+
+/// A sound setting as shown: a system sound's name, or a file's name.
+fn sound_label(value: &str) -> String {
+    Path::new(value)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| value.to_string())
+}
+
 fn card(p: &Palette) -> Div {
     v_flex()
         .w_full()

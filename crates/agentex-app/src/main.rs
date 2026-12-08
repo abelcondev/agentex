@@ -1,10 +1,12 @@
 //! agentex desktop app: a minimal GPUI front end for agentex-core.
 
+mod bell;
 mod cards;
 mod composer;
 mod icons;
 mod issues;
 mod launch;
+mod notify;
 mod popup;
 mod providers;
 mod settings;
@@ -242,6 +244,8 @@ struct AgentexApp {
     focus_permission: bool,
     /// The highlighted option of the card on top.
     card_row: usize,
+    /// Whether the running turn hit an error, for its notice.
+    turn_failed: bool,
     /// Whether the todo panel shows the whole list.
     todos_open: bool,
     input: Entity<TextareaState>,
@@ -255,6 +259,13 @@ struct AgentexApp {
     parked: Vec<Conv>,
     /// Finds and installs new releases; Settings › About shares it.
     updater: Entity<update::Updater>,
+    /// Finished turns the user wasn't looking at, behind the bell.
+    inbox: notify::Inbox,
+    sounds: notify::Player,
+    /// Whether the bell's popover is open.
+    bell_open: bool,
+    /// Whether the window is the active one, so the user can see it.
+    window_active: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -285,6 +296,7 @@ struct Conv {
     plan: Option<PendingPlan>,
     card_row: usize,
     focus_permission: bool,
+    turn_failed: bool,
 }
 
 impl Conv {
@@ -353,6 +365,12 @@ impl AgentexApp {
             cx.new(|cx| update::Updater::new(rt, auto, cx))
         };
         let updater_sub = cx.observe(&updater, |_, _, cx| cx.notify());
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            if this.window_active {
+                this.mark_open_read(cx);
+            }
+        });
         let mut this = Self {
             rt,
             config,
@@ -397,6 +415,7 @@ impl AgentexApp {
             permission_focus: cx.focus_handle(),
             focus_permission: false,
             card_row: 0,
+            turn_failed: false,
             todos_open: false,
             popup: None,
             popup_data: Default::default(),
@@ -407,7 +426,11 @@ impl AgentexApp {
             events,
             parked: Vec::new(),
             updater,
-            _subscriptions: vec![subscription, updater_sub],
+            inbox: Default::default(),
+            sounds: Default::default(),
+            bell_open: false,
+            window_active: true,
+            _subscriptions: vec![subscription, updater_sub, activation],
         };
         if let Some(prompt) = initial_prompt {
             this.input
@@ -466,7 +489,8 @@ impl AgentexApp {
             questions,
             plan,
             card_row,
-            focus_permission
+            focus_permission,
+            turn_failed
         );
     }
 
@@ -564,6 +588,7 @@ impl AgentexApp {
             plan: None,
             card_row: 0,
             focus_permission: false,
+            turn_failed: false,
         };
         self.swap_conv(&mut conv);
         self.leave(conv);
@@ -581,6 +606,7 @@ impl AgentexApp {
 
     /// What follows opening another conversation.
     fn after_switch(&mut self, cx: &mut Context<Self>) {
+        self.inbox.mark_read(&self.session_id);
         self.forget_popup_files();
         self.focus_permission =
             !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
@@ -904,9 +930,17 @@ impl AgentexApp {
     /// its scroll, composer and side pane.
     fn on_event(&mut self, ev: AgentEvent, open: bool, cx: &mut Context<Self>) {
         let follow = open && self.at_bottom();
+        let asks = matches!(
+            ev,
+            AgentEvent::PermissionRequest { .. }
+                | AgentEvent::HookReview { .. }
+                | AgentEvent::Question { .. }
+                | AgentEvent::PlanApproval { .. }
+        );
         match ev {
             AgentEvent::TurnStarted => {
                 self.running = true;
+                self.turn_failed = false;
                 self.turn_started
                     .get_or_insert_with(std::time::Instant::now);
             }
@@ -1187,12 +1221,16 @@ impl AgentexApp {
                         .collect::<String>()
                 )));
             }
-            AgentEvent::Error(e) => self.items.push(Item::Error(e)),
+            AgentEvent::Error(e) => {
+                self.turn_failed |= self.running;
+                self.items.push(Item::Error(e));
+            }
             AgentEvent::Compacted { summarized, kept } => self.items.push(Item::Notice(format!(
                 "Context compacted: {summarized} earlier messages summarized, {kept} kept"
             ))),
             AgentEvent::TurnEnded => {
                 self.running = false;
+                self.turn_ended_unseen(open);
                 // The turn may have added or removed files.
                 self.forget_popup_files();
                 // The turn's prompt shows how long it worked.
@@ -1223,10 +1261,43 @@ impl AgentexApp {
                 }
             }
         }
+        if asks && !self.seen(open) {
+            self.sounds
+                .play(&self.config.sounds, notify::Cue::Attention);
+        }
         if follow {
             self.scroll.scroll_to_bottom();
         }
         cx.notify();
+    }
+
+    /// Whether the user sees the conversation an event is for: it's the open
+    /// one, shown (not Settings), in the active window.
+    fn seen(&self, open: bool) -> bool {
+        open && self.window_active && self.settings.is_none()
+    }
+
+    /// A turn ended: if the user didn't see it, it goes in the inbox and
+    /// sounds.
+    fn turn_ended_unseen(&mut self, open: bool) {
+        if self.seen(open) {
+            return;
+        }
+        let outcome = if self.turn_failed {
+            notify::Outcome::Failed
+        } else {
+            notify::Outcome::Done
+        };
+        self.inbox
+            .push(&self.session_id, outcome, session::now_ms());
+        self.sounds.play(&self.config.sounds, outcome.into());
+    }
+
+    /// The open conversation is in view again: its notice is read.
+    fn mark_open_read(&mut self, cx: &mut Context<Self>) {
+        if self.settings.is_none() && self.inbox.mark_read(&self.session_id) {
+            cx.notify();
+        }
     }
 
     fn respond(&mut self, decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
@@ -1400,12 +1471,15 @@ impl AgentexApp {
                         apply_appearance(*look, window, cx);
                     }
                     SettingsEvent::Memory(on) => this.config.memory = *on,
+                    SettingsEvent::Sounds(s) => this.config.sounds = s.clone(),
                     SettingsEvent::RestartToUpdate => this.restart_to_update(window, cx),
                 }
                 cx.notify();
             });
             self._subscriptions.push(sub);
             self.settings = Some(view);
+        } else {
+            self.inbox.mark_read(&self.session_id);
         }
         cx.notify();
     }
@@ -1554,10 +1628,16 @@ impl AgentexApp {
             cx,
         )
         .when(!self.sidebar_open, |row| {
-            row.pl(style::TRAFFIC_LIGHTS).child(
-                sidebar::icon_button("show-sidebar", IconName::PanelLeft, "Toggle sidebar (⌘B)")
+            row.pl(style::TRAFFIC_LIGHTS)
+                .child(
+                    sidebar::icon_button(
+                        "show-sidebar",
+                        IconName::PanelLeft,
+                        "Toggle sidebar (⌘B)",
+                    )
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-            )
+                )
+                .child(self.render_bell("header-bell", cx))
         })
         .child(
             div()

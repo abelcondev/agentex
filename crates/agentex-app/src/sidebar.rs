@@ -26,12 +26,54 @@ impl Render for NoDragImage {
     }
 }
 
-/// A session at work, shown in its row instead of its age.
-#[derive(Clone, Copy, PartialEq)]
-enum Live {
-    Running,
+/// What a session's row shows instead of its age. The order is urgency:
+/// a collapsed project shows its most urgent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Status {
     /// A permission, question or plan card waits for the user.
     Waiting,
+    Running,
+    /// The last turn failed, and the user hasn't seen it.
+    Failed,
+    /// The last turn ended, and the user hasn't seen it.
+    Done,
+}
+
+impl Status {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Status::Waiting => "Needs your approval",
+            Status::Running => "Working",
+            Status::Failed => "Failed",
+            Status::Done => "Finished",
+        }
+    }
+}
+
+/// The mark for `status`: an orange spinner while it works, a pulsing
+/// orange dot while it waits, a red or blue dot when it ended unseen.
+pub(crate) fn status_mark(status: Status, id: impl Into<ElementId>, p: &Palette) -> AnyElement {
+    let dot = |color| div().size(px(7.)).rounded_full().bg(color);
+    let mark = match status {
+        Status::Running => Spinner::new().xsmall().color(p.warning).into_any_element(),
+        Status::Waiting => dot(p.warning)
+            .with_animation(
+                id,
+                Animation::new(std::time::Duration::from_millis(1400))
+                    .repeat()
+                    .with_easing(pulsating_between(0.3, 1.)),
+                |d, delta| d.opacity(delta),
+            )
+            .into_any_element(),
+        Status::Failed => dot(p.danger).into_any_element(),
+        Status::Done => dot(p.info).into_any_element(),
+    };
+    h_flex()
+        .size(px(14.))
+        .flex_none()
+        .justify_center()
+        .child(mark)
+        .into_any_element()
 }
 
 /// A project in the task list: a folder and its sessions, newest first.
@@ -137,23 +179,25 @@ impl AgentexApp {
         self.sessions = unsaved;
     }
 
-    /// Whether a session works, or waits on the user, open or parked.
-    fn live(&self, id: &str) -> Option<Live> {
-        let (running, waiting) = if id == self.session_id {
+    /// Whether a session works or waits on the user, open or parked, or
+    /// ended without the user seeing it.
+    pub(crate) fn status(&self, id: &str) -> Option<Status> {
+        let live = if id == self.session_id {
             let waiting =
                 !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
-            (self.running, waiting)
+            Some((self.running, waiting))
         } else {
-            let c = self.parked(id)?;
-            (c.running, c.waiting())
+            self.parked(id).map(|c| (c.running, c.waiting()))
         };
-        if waiting {
-            Some(Live::Waiting)
-        } else if running {
-            Some(Live::Running)
-        } else {
-            None
+        match live {
+            Some((_, true)) => return Some(Status::Waiting),
+            Some((true, _)) => return Some(Status::Running),
+            _ => {}
         }
+        self.inbox.unread(id).map(|o| match o {
+            notify::Outcome::Done => Status::Done,
+            notify::Outcome::Failed => Status::Failed,
+        })
     }
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -176,6 +220,15 @@ impl AgentexApp {
         }
         self.nav_forward.clear();
         self.open_session(id, cx);
+    }
+
+    /// Opens a session picked in the sidebar or the bell, closing Settings.
+    pub(crate) fn open_from_list(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.settings.take().is_some() {
+            self.inbox.mark_read(&self.session_id);
+            cx.notify();
+        }
+        self.go_to_session(id, cx)
     }
 
     /// A new session in `cwd`, remembering the current one for Back.
@@ -300,6 +353,7 @@ impl AgentexApp {
         }
         self.nav_back.retain(|s| s != id);
         self.nav_forward.retain(|s| s != id);
+        self.inbox.forget(id);
         if id == self.session_id {
             self.reset(None, cx);
         }
@@ -374,6 +428,7 @@ impl AgentexApp {
                         icon_button("toggle-sidebar", IconName::PanelLeft, "Toggle sidebar (⌘B)")
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
                     )
+                    .child(self.render_bell("bell", cx))
                     .child(
                         icon_button("back", IconName::ArrowLeft, "Go back (⌘[)")
                             .disabled(self.nav_back.is_empty())
@@ -581,6 +636,18 @@ impl AgentexApp {
                             .truncate()
                             .child(folder_name(&project.cwd)),
                     )
+                    .children(
+                        collapsed
+                            .then(|| {
+                                project
+                                    .sessions
+                                    .iter()
+                                    .filter_map(|m| self.status(&m.id))
+                                    .min()
+                            })
+                            .flatten()
+                            .map(|s| status_mark(s, ("project-pulse", ix), p)),
+                    )
                     .child(
                         div().invisible().group_hover(group, |s| s.visible()).child(
                             icon_button(("project-new", ix), IconName::Plus, "New task")
@@ -625,6 +692,8 @@ impl AgentexApp {
     ) -> AnyElement {
         let id = meta.id.clone();
         let selected = meta.id == self.session_id && self.settings.is_none();
+        let status = self.status(&meta.id);
+        let unread = matches!(status, Some(Status::Done | Status::Failed));
         let group = SharedString::from(format!("session-{}", meta.id));
         if let Some((_, input)) = self.renaming.as_ref().filter(|(r, _)| *r == meta.id) {
             return div()
@@ -682,6 +751,7 @@ impl AgentexApp {
                     .min_w_0()
                     .truncate()
                     .text_sm()
+                    .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(title_of(meta)),
             )
             .child(
@@ -690,11 +760,20 @@ impl AgentexApp {
                     .text_xs()
                     .text_color(p.faint)
                     .group_hover(group.clone(), |s| s.invisible())
-                    .map(|d| match self.live(&meta.id) {
-                        Some(Live::Running) => d.child(Spinner::new().xsmall().color(p.faint)),
-                        Some(Live::Waiting) => {
-                            d.child(div().size(px(7.)).rounded_full().bg(p.warning))
-                        }
+                    .map(|d| match status {
+                        Some(s) => d.child(
+                            div()
+                                .id(SharedString::from(format!("status-{}", meta.id)))
+                                .child(status_mark(
+                                    s,
+                                    SharedString::from(format!("pulse-{}", meta.id)),
+                                    p,
+                                ))
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(s.label())
+                                        .build(window, cx)
+                                }),
+                        ),
                         None => d.child(style::short_ago(meta.updated_at)),
                     }),
             )
@@ -707,13 +786,7 @@ impl AgentexApp {
                     .child(menu),
             )
             .relative()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if this.settings.is_some() {
-                    this.settings = None;
-                    cx.notify();
-                }
-                this.go_to_session(&id, cx)
-            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_from_list(&id, cx)))
             .into_any_element()
     }
 }

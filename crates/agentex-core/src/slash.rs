@@ -568,6 +568,7 @@ mod tests {
             memory: true,
             appearance: Default::default(),
             check_updates: true,
+            sounds: Default::default(),
         }
     }
 
