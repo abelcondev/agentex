@@ -1,7 +1,7 @@
 //! The side pane on the right of the conversation, toggled from the
 //! header or with ⌘J: Review (the files the session changed, with their
-//! diffs), Files (the project tree and a preview) and Tasks (background
-//! shells, agents and workflow runs).
+//! diffs), Files (the project tree and a preview), Tasks (background
+//! shells, agents and workflow runs) and Terminal (the user's shell).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,6 +13,7 @@ use agentex_core::tasks::{TaskInfo, TaskKind};
 use super::*;
 use crate::icons::Lucide;
 use crate::style::Palette;
+use crate::terminal;
 
 /// Width when the pane first opens, and the range it can be dragged in.
 pub(crate) const SIDE_WIDTH: Pixels = px(420.);
@@ -30,16 +31,23 @@ pub(crate) enum SideTab {
     Review,
     Files,
     Tasks,
+    Terminal,
 }
 
 impl SideTab {
-    const ALL: [SideTab; 3] = [SideTab::Review, SideTab::Files, SideTab::Tasks];
+    const ALL: [SideTab; 4] = [
+        SideTab::Review,
+        SideTab::Files,
+        SideTab::Tasks,
+        SideTab::Terminal,
+    ];
 
     fn icon(self) -> Lucide {
         match self {
             Self::Review => Lucide::GitCompare,
             Self::Files => Lucide::FolderClosed,
             Self::Tasks => Lucide::ListTodo,
+            Self::Terminal => Lucide::Terminal,
         }
     }
 
@@ -48,6 +56,7 @@ impl SideTab {
             Self::Review => "Review",
             Self::Files => "Files",
             Self::Tasks => "Tasks",
+            Self::Terminal => "Terminal",
         }
     }
 }
@@ -87,6 +96,8 @@ pub(crate) struct SidePane {
     pub(crate) open_tasks: HashSet<String>,
     /// Refreshes Tasks while it shows.
     pub(crate) _poll: Option<Task<()>>,
+    /// The shells, one per project; they keep running on other tabs.
+    pub(crate) terminals: terminal::Terminals,
 }
 
 impl Default for SidePane {
@@ -106,6 +117,7 @@ impl Default for SidePane {
             tasks: Vec::new(),
             open_tasks: HashSet::new(),
             _poll: None,
+            terminals: Default::default(),
         }
     }
 }
@@ -226,6 +238,9 @@ impl AgentexApp {
             SideTab::Review => self.refresh_review(cx),
             SideTab::Files => self.load_tree(false, cx),
             SideTab::Tasks => self.poll_tasks(cx),
+            SideTab::Terminal => {
+                self.side.terminals.get(&self.cwd, cx);
+            }
         }
         cx.notify();
     }
@@ -324,6 +339,25 @@ impl AgentexApp {
         self.show_side_tab(SideTab::Files, cx);
     }
 
+    /// Ctrl+`: opens Terminal, or closes the pane when it shows.
+    pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.side.open && self.side.tab == SideTab::Terminal {
+            self.toggle_side(cx);
+        } else {
+            self.focus_terminal(window, cx);
+        }
+    }
+
+    /// Opens Terminal and types into it.
+    pub(crate) fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.side.tab != SideTab::Terminal || !self.side.open {
+            self.show_side_tab(SideTab::Terminal, cx);
+        }
+        let term = self.side.terminals.get(&self.cwd, cx);
+        let focus = term.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+    }
+
     pub(crate) fn resize_side(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
         let right = window.viewport_size().width - style::PANEL_INSET;
         let width = f32::from(right - x).clamp(SIDE_MIN, SIDE_MAX);
@@ -339,6 +373,7 @@ impl AgentexApp {
             SideTab::Review => self.render_review(&p, cx).into_any_element(),
             SideTab::Files => self.render_files(&p, cx).into_any_element(),
             SideTab::Tasks => self.render_tasks(&p, cx).into_any_element(),
+            SideTab::Terminal => self.side.terminals.get(&self.cwd, cx).into_any_element(),
         };
         let expanded = self.side.expanded;
         v_flex()
@@ -365,7 +400,7 @@ impl AgentexApp {
                         let count = match t {
                             SideTab::Review => self.side.changes.len(),
                             SideTab::Tasks => self.side.tasks.iter().filter(|t| t.running).count(),
-                            SideTab::Files => 0,
+                            SideTab::Files | SideTab::Terminal => 0,
                         };
                         Button::new(("side-tab", t as usize))
                             .ghost()
@@ -377,7 +412,12 @@ impl AgentexApp {
                                 t.label().to_string()
                             })
                             .when(t == tab, |b| b.bg(p.selected))
-                            .on_click(cx.listener(move |this, _, _, cx| this.show_side_tab(t, cx)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.show_side_tab(t, cx);
+                                if t == SideTab::Terminal {
+                                    this.focus_terminal(window, cx);
+                                }
+                            }))
                     }))
                     .child(div().flex_1())
                     .child(
