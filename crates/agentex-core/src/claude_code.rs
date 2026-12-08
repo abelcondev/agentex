@@ -37,10 +37,11 @@ use crate::tools::Todo;
 /// choice; the others are the CLI's aliases for the latest of each family.
 pub const MODELS: [&str; 4] = ["default", "opus", "sonnet", "haiku"];
 
-/// How long Claude Code may stay silent after a `result` before the prompt
-/// is taken as answered although it was never echoed (see
-/// [`Agent::claude_read_turn`]); a queued prompt's turn starts at once.
-const QUIET_AFTER_RESULT: Duration = Duration::from_secs(3);
+/// For a CLI whose `result`s do not say which prompts they answer
+/// (`user_message_uuids`): how long it may stay silent after a `result`
+/// before the prompt is taken as answered although it was never echoed. Long,
+/// as it may compact its context before it starts the prompt's turn.
+const SILENT_AFTER_RESULT: Duration = Duration::from_secs(30);
 
 /// How long a cancelled turn may take to stop before the process is killed.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
@@ -177,14 +178,21 @@ pub struct Engine {
     rate_status: String,
     /// The `uuid` of the prompt written, until its turn's `result`.
     awaiting: Option<String>,
-    /// Whether Claude Code took the prompt up (echoed it) yet. Until then a
-    /// `result` is of a turn that was running: it folds the prompt in if it
-    /// is still going (one `result` for both), else the prompt's own turn
-    /// follows.
+    /// Whether Claude Code took the prompt up (echoed it) yet. A `result`
+    /// that names no prompts is, until then, of a turn that was running.
     echoed: bool,
-    /// When a `result` before the echo was skipped, until something else is
-    /// read.
+    /// When a `result` that names no prompts was skipped as not the
+    /// prompt's, until something else is read.
     skipped_at: Option<tokio::time::Instant>,
+    /// Whether a turn's messages were read and its `result` not yet: a turn
+    /// is running.
+    open: bool,
+    /// The turn was cancelled: the next `result` ends it, whose it is.
+    interrupted: bool,
+    /// The interrupt took the prompt back: it never runs.
+    taken_back: bool,
+    /// The id of the interrupt request, to read its response.
+    interrupt_id: Option<String>,
     /// Whether it echoed any prompt yet: one that never does (an older
     /// CLI) has every `result` taken as the prompt's.
     echo_seen: bool,
@@ -394,6 +402,10 @@ impl Engine {
             awaiting: None,
             echoed: false,
             skipped_at: None,
+            open: false,
+            interrupted: false,
+            taken_back: false,
+            interrupt_id: None,
             echo_seen: false,
         };
         engine.request(json!({ "subtype": "initialize" })).await?;
@@ -412,11 +424,12 @@ impl Engine {
 
     /// Sends a control request; its response is read with the other messages
     /// and ignored.
-    async fn request(&mut self, request: Value) -> Result<()> {
+    async fn request(&mut self, request: Value) -> Result<String> {
         self.next_request += 1;
         let id = format!("agentex-{}", self.next_request);
         self.write(&json!({ "type": "control_request", "request_id": id, "request": request }))
-            .await
+            .await?;
+        Ok(id)
     }
 
     async fn respond(&mut self, request_id: &str, response: Value) -> Result<()> {
@@ -1452,6 +1465,9 @@ impl Agent {
         let uuid = engine.new_uuid();
         engine.awaiting = Some(uuid.clone());
         engine.echoed = false;
+        engine.interrupted = false;
+        engine.taken_back = false;
+        engine.interrupt_id = None;
         engine.write(&user_message(text, images, &uuid)).await?;
         if record {
             self.record_prompt(text, images);
@@ -1565,6 +1581,15 @@ impl Agent {
                 if let Some(done) = self.claude_message(&msg, turn, cancel).await? {
                     return Ok(done && !interrupted);
                 }
+                // The prompt was taken back and no turn runs: no `result`
+                // is coming, there is nothing to wait for.
+                if let Some(e) = self.claude.as_mut()
+                    && e.taken_back
+                    && !e.open
+                {
+                    e.awaiting = None;
+                    return Ok(false);
+                }
                 continue;
             }
             let engine = self.claude.as_mut().expect("started above");
@@ -1578,7 +1603,7 @@ impl Agent {
                     continue;
                 }
                 _ = tokio::time::sleep_until(
-                    engine.skipped_at.unwrap_or_else(tokio::time::Instant::now) + QUIET_AFTER_RESULT
+                    engine.skipped_at.unwrap_or_else(tokio::time::Instant::now) + SILENT_AFTER_RESULT
                 ), if engine.skipped_at.is_some() => {
                     // The prompt's message was not echoed and nothing came
                     // after the result: it was answered, or it never will be.
@@ -1588,19 +1613,15 @@ impl Agent {
                 }
                 _ = cancel.cancelled(), if !interrupted => {
                     interrupted = true;
+                    engine.interrupted = true;
                     deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
-                    engine.request(json!({ "subtype": "interrupt" })).await?;
-                    // A prompt still queued behind a running turn would run
-                    // after the interrupt: take it back.
-                    if let Some(uuid) = engine.awaiting.clone()
-                        && !engine.echoed
-                    {
-                        engine
-                            .request(json!({ "subtype": "cancel_async_message", "message_uuid": uuid }))
-                            .await?;
-                    }
-                    // The next `result` ends the turn, whose it is.
-                    engine.echoed = true;
+                    // One step: the running turn stops and a prompt still
+                    // queued behind it is taken back, so it cannot run
+                    // after the interrupt.
+                    let id = engine
+                        .request(json!({ "subtype": "interrupt", "cancel_queued": true }))
+                        .await?;
+                    engine.interrupt_id = Some(id);
                     continue;
                 }
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
@@ -1653,8 +1674,40 @@ impl Agent {
         let tx = turn.tx;
         // Subagents' own messages stay inside their tool row.
         let nested = !msg["parent_tool_use_id"].is_null();
+        if !nested && let Some(e) = self.claude.as_mut() {
+            if msg["type"] == "result" {
+                e.open = false;
+            } else if Self::opens_turn(msg) {
+                e.open = true;
+            }
+        }
         match msg["type"].as_str().unwrap_or("") {
             "system" if self.claude_state.background.message(msg) => {}
+            "control_response" => {
+                let r = &msg["response"];
+                if let Some(e) = self.claude.as_mut()
+                    && e.interrupt_id.as_deref() == r["request_id"].as_str()
+                    && r["request_id"].is_string()
+                    && let Some(uuid) = e.awaiting.clone()
+                {
+                    let cancelled = &r["response"]["cancelled"];
+                    if let Some(list) = cancelled.as_array() {
+                        e.taken_back = list.iter().any(|u| u.as_str() == Some(&uuid));
+                    } else if !e.echoed {
+                        // An older CLI: the interrupt leaves queued prompts.
+                        e.request(json!({
+                            "subtype": "cancel_async_message",
+                            "message_uuid": uuid,
+                        }))
+                        .await?;
+                    }
+                } else if let Some(e) = self.claude.as_mut()
+                    && r["response"]["cancelled"] == true
+                    && e.interrupted
+                {
+                    e.taken_back = true;
+                }
+            }
             "system" if msg["subtype"] == "init" => {
                 if let Some(id) = msg["session_id"].as_str()
                     && self.engine_session.as_deref() != Some(id)
@@ -1915,15 +1968,24 @@ impl Agent {
                 if !self.claude_state.background.running() {
                     self.claude_state.background.told();
                 }
-                // Before the prompt's echo it is a turn Claude Code was
-                // running that ends, not the prompt's. If nothing follows
-                // (a message it never echoes), the turn ends in
-                // [`Self::claude_read_turn`].
+                // Whose `result` it is: the one that lists the prompt's
+                // `uuid`, else (a CLI that lists none) the first after the
+                // echo, or after the interrupt.
                 if let Some(e) = self.claude.as_mut()
-                    && e.awaiting.is_some()
+                    && let Some(awaiting) = e.awaiting.clone()
                 {
-                    if !e.echoed && e.echo_seen {
-                        e.skipped_at = Some(tokio::time::Instant::now());
+                    let ours = match msg["user_message_uuids"].as_array() {
+                        Some(list) => {
+                            e.interrupted || list.iter().any(|u| u.as_str() == Some(&awaiting))
+                        }
+                        None => e.echoed || !e.echo_seen || e.interrupted,
+                    };
+                    if !ours {
+                        // Nothing may follow it (a message never echoed):
+                        // [`Self::claude_read_turn`] ends the turn then.
+                        if msg["user_message_uuids"].is_null() {
+                            e.skipped_at = Some(tokio::time::Instant::now());
+                        }
                         return Ok(None);
                     }
                     e.awaiting = None;
