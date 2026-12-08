@@ -12,7 +12,7 @@ jobs:
   macos-app:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The app compares its own version with the latest release's tag, so
       # they must agree or it would offer the same update forever.
       - name: Check the tag matches Cargo.toml
@@ -26,7 +26,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build agentex.app
         run: scripts/bundle-macos.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: agentex-macos-arm64
           path: |

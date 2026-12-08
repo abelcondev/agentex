@@ -17,7 +17,7 @@ jobs:
     # macOS: gpui (agentex-app) needs Metal and the macOS SDK.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # rustup reads rust-toolchain.toml; add clippy and rustfmt to that toolchain.
       - name: Toolchain
         run: rustup show active-toolchain && rustup component add clippy rustfmt
