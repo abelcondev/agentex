@@ -451,7 +451,14 @@ question and plan cards (an approved plan goes back to the mode from before
 plan mode), a subagent's tool calls show under its row, `/compact` runs
 Claude Code's own compaction, and nearing a usage limit shows a notice. Fork
 and rewind are not available in these sessions; agentex's hooks, skills and
-memory don't apply (Claude Code's own do).
+memory don't apply.
+
+Claude Code starts clean: none of your Claude Code settings files are read
+(`--setting-sources ""`), so your Claude Code plugins, hooks, permission
+rules and MCP servers stay out; the only MCP servers it gets are agentex's
+(`[mcp_servers]` and the enabled plugins', with `--strict-mcp-config`). Your
+login, its built-in tools and the project's CLAUDE.md still apply. Your
+Claude Code setup is untouched outside agentex.
 
 ```sh
 agentex --provider claude-code --model sonnet

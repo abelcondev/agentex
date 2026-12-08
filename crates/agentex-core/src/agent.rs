@@ -284,7 +284,7 @@ pub struct Agent {
     specs: Vec<ToolSpec>,
     /// web_search's API when the provider has no native search.
     search_api: Option<SearchApi>,
-    mcp: Option<Arc<Mcp>>,
+    pub(crate) mcp: Option<Arc<Mcp>>,
     hooks: Hooks,
     /// SessionStart's source for the next turn (startup, resume, clear);
     /// `None` once its hooks ran.
@@ -2578,7 +2578,7 @@ pub(crate) struct ChildTemplate {
     permissions: Permissions,
     specs: Vec<ToolSpec>,
     search_api: Option<SearchApi>,
-    mcp: Option<Arc<Mcp>>,
+    pub(crate) mcp: Option<Arc<Mcp>>,
     http: reqwest::Client,
     ask_lock: Arc<tokio::sync::Mutex<()>>,
     memory_enabled: bool,
