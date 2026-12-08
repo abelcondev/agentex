@@ -50,7 +50,8 @@ icon_assets!(
         Bell,
         BellOff,
         BellRing,
-        Volume2
+        Volume2,
+        Users
     ]
 );
 

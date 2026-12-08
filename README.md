@@ -134,6 +134,12 @@ model = "deepseek/deepseek-flash"
 effort = "low"
 ```
 
+In the app, Settings › Agents sets them: the orchestrator (the provider,
+model and effort new sessions start on), the explorer (`Explore`), the
+implementer (`general-purpose`), the reviewer and the consultant, then the
+custom and plugin agents of the project, each with a model (or Inherit) and
+an effort.
+
 Unset, a subagent runs on the model its agent file names, else on the
 session's. A Claude alias (`opus`, `sonnet`, `haiku`) or model id in an
 agent file, on a provider that can't take it, runs on the session's model
