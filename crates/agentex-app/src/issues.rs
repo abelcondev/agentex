@@ -1,7 +1,8 @@
 //! The side pane's Issues tab: the project's GitHub issues, read through
 //! the user's own `gh` (so agentex keeps no GitHub token), 20 per page.
 //! Where the repository has GitHub's issue statuses (Backlog, Todo, In
-//! progress…) the tab shows them, filters by them and can change them.
+//! progress…) the tab shows them and filters by them; it leaves changing
+//! them to the agent's workflow.
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -105,8 +106,6 @@ pub(crate) struct Issue {
     pub(crate) state_reason: Option<String>,
     #[serde(default)]
     pub(crate) status: Option<StatusRef>,
-    #[serde(default)]
-    pub(crate) viewer_can_set_status: bool,
 }
 
 impl Issue {
@@ -246,7 +245,7 @@ pub(crate) fn search_query(
 /// which repositories without them don't know.
 fn page_query(status: bool) -> String {
     let status = if status {
-        "viewerCanSetStatus status { id name category { key state } }"
+        "status { id name category { key state } }"
     } else {
         ""
     };
@@ -675,49 +674,6 @@ impl AgentexApp {
         self.fetch_issues(page, cx);
     }
 
-    /// Moves an issue to `status`, then reads the page again (the issue
-    /// may leave it).
-    fn set_issue_status(&mut self, number: u64, status: Status, cx: &mut Context<Self>) {
-        let is = &mut self.side.issues;
-        let Some(issue) = is.list.iter_mut().find(|i| i.number == number) else {
-            return;
-        };
-        let id = issue.id.clone();
-        let new = StatusRef {
-            id: status.id.clone(),
-            name: status.name.clone(),
-            category: status.category.clone(),
-        };
-        issue.status = Some(new.clone());
-        if let Some(o) = is.opened.as_mut().filter(|o| o.number == number) {
-            o.issue.status = Some(new);
-        }
-        let a = args(&[
-            "api",
-            "graphql",
-            "-f",
-            "query=mutation($i: ID!, $s: ID!) { setIssueStatus(input: { issueId: $i, statusId: $s }) { clientMutationId } }",
-            "-f",
-            &format!("i={id}"),
-            "-f",
-            &format!("s={}", status.id),
-        ]);
-        let dir = self.cwd.clone();
-        let task = cx.background_executor().spawn(async move { gh(&dir, &a) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |this, cx| {
-                let page = this.side.issues.page;
-                this.fetch_issues(page, cx);
-                if let Err(e) = result {
-                    this.side.issues.error = Some(format!("Could not change the status: {e}"));
-                }
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
     /// Shows `issue` in a dialog, reading its body and comments.
     fn open_issue(&mut self, issue: Issue, window: &mut Window, cx: &mut Context<Self>) {
         let number = issue.number;
@@ -876,62 +832,6 @@ impl AgentexApp {
                             PopupMenuItem::element(move |_, cx| status_item(mark, &name, cx))
                                 .checked(current.as_deref() == Some(s.name.as_str()))
                                 .on_click(pick(Some(s.name.clone()))),
-                        );
-                    }
-                    menu
-                }),
-        )
-    }
-
-    /// The menu to move `issue` to another status.
-    fn render_status_menu(
-        &self,
-        i: usize,
-        issue: &Issue,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement + use<>> {
-        let statuses = self.side.issues.statuses().to_vec();
-        if statuses.is_empty() || !issue.viewer_can_set_status {
-            return None;
-        }
-        let current = issue.status.clone();
-        let mark = issue_mark(issue, &statuses);
-        let name = current
-            .as_ref()
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| "No status".into());
-        let number = issue.number;
-        let this = cx.entity().downgrade();
-        Some(
-            Button::new(("issue-status", i))
-                .outline()
-                .small()
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .child(div().child(MarkView(mark)))
-                        .child(name),
-                )
-                .dropdown_caret(true)
-                .dropdown_menu(move |menu, _, _| {
-                    let mut menu = menu.check_side(Side::Right).min_w(px(200.));
-                    let mut closed_label = false;
-                    // A duplicate needs the issue it duplicates: GitHub asks for it.
-                    for s in statuses.iter().filter(|s| s.category.key != "duplicate") {
-                        if !s.is_open() && !closed_label {
-                            menu = menu.separator().label("Close issue as");
-                            closed_label = true;
-                        }
-                        let mark = status_mark(&s.category.key, &s.id, &statuses);
-                        let (name, status, this) = (s.name.clone(), s.clone(), this.clone());
-                        menu = menu.item(
-                            PopupMenuItem::element(move |_, cx| status_item(mark, &name, cx))
-                                .checked(current.as_ref().is_some_and(|c| c.id == s.id))
-                                .on_click(move |_, _, cx| {
-                                    let _ = this.update(cx, |this, cx| {
-                                        this.set_issue_status(number, status.clone(), cx)
-                                    });
-                                }),
                         );
                     }
                     menu
@@ -1233,15 +1133,30 @@ impl AgentexApp {
             );
         let url = issue.url.clone();
         let work = issue.clone();
+        // The status only shows: the agent moves it as it works.
+        let status = issue.status.as_ref().map(|s| {
+            h_flex()
+                .h(px(36.))
+                .px_3()
+                .gap_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(p.border)
+                .text_sm()
+                .text_color(p.muted)
+                .child(MarkView(issue_mark(&issue, &statuses)))
+                .child(s.name.clone())
+        });
         let footer = h_flex()
             .w_full()
             .gap_2()
-            .children(self.render_status_menu(0, &issue, cx))
+            .children(status)
             .child(div().flex_1())
             .child(
                 Button::new("issue-web")
                     .ghost()
-                    .small()
+                    .h(px(36.))
+                    .px_3()
                     .icon(IconName::ExternalLink)
                     .label("Open on GitHub")
                     .on_click(move |_, _, cx| cx.open_url(&url)),
@@ -1249,7 +1164,8 @@ impl AgentexApp {
             .child(
                 Button::new("issue-work")
                     .primary()
-                    .small()
+                    .h(px(36.))
+                    .px_4()
                     .icon(Lucide::Sparkles)
                     .label("Work on this")
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -1312,7 +1228,6 @@ mod tests {
             state: "OPEN".into(),
             state_reason: None,
             status: None,
-            viewer_can_set_status: false,
         }
     }
 
@@ -1356,7 +1271,7 @@ mod tests {
         let json = br#"{"data":{"search":{"issueCount":65,
             "pageInfo":{"endCursor":"Y3Vy","hasNextPage":true},
             "nodes":[{"id":"I_1","number":142,"title":"Tab","url":"u","updatedAt":"2026-12-07T20:54:08Z",
-              "state":"OPEN","stateReason":null,"viewerCanSetStatus":true,
+              "state":"OPEN","stateReason":null,
               "status":{"id":"IS_kgAI","name":"In review","category":{"key":"started","state":"OPEN"}},
               "labels":{"nodes":[{"name":"P2","color":"fbca04"}]}},{}]}}}"#;
         let page = parse_page(json).unwrap();
