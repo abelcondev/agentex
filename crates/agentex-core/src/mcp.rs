@@ -116,6 +116,11 @@ impl Mcp {
         &self.cwd
     }
 
+    /// The servers it runs: the config's and the enabled plugins'.
+    pub fn configs(&self) -> &BTreeMap<String, ServerConfig> {
+        &self.configs
+    }
+
     /// Waits until every server has started or failed.
     async fn ready(&self) -> &Ready {
         self.ready

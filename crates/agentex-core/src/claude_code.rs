@@ -11,6 +11,7 @@
 //! started again with `--resume <id>` when the model or effort changes, and
 //! when a saved session is reopened.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
@@ -25,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use crate::agent::{Agent, AgentEvent, Decision, Mode};
 use crate::ask::Answers;
 use crate::image::ImageSource;
+use crate::mcp::ServerConfig;
 use crate::message::{Block, Message, Role, Usage};
 use crate::plan::PlanReply;
 use crate::tools::Todo;
@@ -198,6 +200,32 @@ pub struct Options {
     pub append_prompt: Option<String>,
     /// The only built-in tools it gets (`--tools`); `None` for all.
     pub tools: Option<Vec<String>>,
+    /// agentex's MCP servers (the config's and the plugins'), the only ones
+    /// it runs.
+    pub mcp_servers: BTreeMap<String, ServerConfig>,
+}
+
+/// The `--mcp-config` JSON of `servers`. Names keep letters, digits, `-` and
+/// `_` (`plugin:kit:db` → `plugin_kit_db`), as Claude Code takes them.
+pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>) -> Value {
+    let mut out = serde_json::Map::new();
+    for (name, s) in servers {
+        let name: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        out.insert(
+            name,
+            json!({ "type": "stdio", "command": s.command, "args": s.args, "env": s.env }),
+        );
+    }
+    json!({ "mcpServers": out })
 }
 
 /// Claude Code's name for agentex tool `name`, for the ones both have.
@@ -216,7 +244,10 @@ pub fn claude_tool(name: &str) -> Option<&'static str> {
     })
 }
 
-/// The command line `claude` is started with.
+/// The command line `claude` is started with. Claude Code starts clean: no
+/// settings files (so none of the user's plugins, hooks, permission rules
+/// or MCP servers), and only the MCP servers agentex passes. Its login and
+/// built-in tools stay, and so does the project's CLAUDE.md.
 pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
@@ -230,9 +261,14 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
         "stdio",
         "--permission-mode",
         mode_flag(mode),
+        "--setting-sources",
+        "",
+        "--strict-mcp-config",
+        "--mcp-config",
     ]
     .map(String::from)
     .into();
+    args.push(mcp_config(&options.mcp_servers).to_string());
     let model = options.model.trim();
     if !model.is_empty() && model != "default" {
         args.extend(["--model".into(), model.into()]);
@@ -632,6 +668,11 @@ impl Agent {
         Options {
             model: self.provider.model.clone(),
             effort: self.provider.effort.clone(),
+            mcp_servers: self
+                .mcp
+                .as_ref()
+                .map(|m| m.configs().clone())
+                .unwrap_or_default(),
             ..self.claude_subagent.clone()
         }
     }
@@ -1130,11 +1171,26 @@ mod tests {
         assert!(!a.iter().any(|x| x.starts_with("--tools")));
         assert!(!a.contains(&"--append-system-prompt".to_string()));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
+        // Clean: no settings files, only agentex's MCP servers.
+        assert!(a.windows(2).any(|w| w == ["--setting-sources", ""]));
+        assert!(a.contains(&"--strict-mcp-config".to_string()));
+        assert!(
+            a.windows(2)
+                .any(|w| w == ["--mcp-config", r#"{"mcpServers":{}}"#])
+        );
         let options = Options {
             model: "opus".into(),
             effort: Some("high".into()),
             append_prompt: Some("You review code.".into()),
             tools: Some(vec!["Read".into(), "Grep".into()]),
+            mcp_servers: BTreeMap::from([(
+                "plugin:kit:db".to_string(),
+                ServerConfig {
+                    command: "db-mcp".into(),
+                    args: vec!["--ro".into()],
+                    env: BTreeMap::new(),
+                },
+            )]),
         };
         let a = args(&options, Mode::Bypass, Some("abc"));
         assert!(a.windows(2).any(|w| w == ["--model", "opus"]));
@@ -1144,6 +1200,12 @@ mod tests {
                 .any(|w| w == ["--append-system-prompt", "You review code."])
         );
         assert!(a.contains(&"--tools=Read,Grep".to_string()));
+        let at = a.iter().position(|x| x == "--mcp-config").unwrap();
+        let config: Value = serde_json::from_str(&a[at + 1]).unwrap();
+        assert_eq!(
+            config["mcpServers"]["plugin_kit_db"],
+            json!({ "type": "stdio", "command": "db-mcp", "args": ["--ro"], "env": {} })
+        );
         assert!(
             a.windows(2)
                 .any(|w| w == ["--permission-mode", "bypassPermissions"])
