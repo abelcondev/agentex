@@ -1,7 +1,8 @@
 //! The side pane on the right of the conversation, toggled from the
 //! header or with ⌘J: Review (the files the session changed, with their
 //! diffs), Files (the project tree and a preview), Tasks (background
-//! shells, agents and workflow runs) and Terminal (the user's shell).
+//! shells, agents and workflow runs), Issues (the project's GitHub issues)
+//! and Terminal (the user's shell).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use agentex_core::tasks::{TaskInfo, TaskKind};
 use super::*;
 use crate::icons::Lucide;
 use crate::style::Palette;
-use crate::terminal;
+use crate::{issues, terminal};
 
 /// Width when the pane first opens, and the range it can be dragged in.
 pub(crate) const SIDE_WIDTH: Pixels = px(420.);
@@ -31,14 +32,16 @@ pub(crate) enum SideTab {
     Review,
     Files,
     Tasks,
+    Issues,
     Terminal,
 }
 
 impl SideTab {
-    const ALL: [SideTab; 4] = [
+    const ALL: [SideTab; 5] = [
         SideTab::Review,
         SideTab::Files,
         SideTab::Tasks,
+        SideTab::Issues,
         SideTab::Terminal,
     ];
 
@@ -47,6 +50,7 @@ impl SideTab {
             Self::Review => Lucide::GitCompare,
             Self::Files => Lucide::FolderClosed,
             Self::Tasks => Lucide::ListTodo,
+            Self::Issues => Lucide::CircleDot,
             Self::Terminal => Lucide::Terminal,
         }
     }
@@ -56,6 +60,7 @@ impl SideTab {
             Self::Review => "Review",
             Self::Files => "Files",
             Self::Tasks => "Tasks",
+            Self::Issues => "Issues",
             Self::Terminal => "Terminal",
         }
     }
@@ -96,6 +101,7 @@ pub(crate) struct SidePane {
     pub(crate) open_tasks: HashSet<String>,
     /// Refreshes Tasks while it shows.
     pub(crate) _poll: Option<Task<()>>,
+    pub(crate) issues: issues::Issues,
     /// The shells, one per project; they keep running on other tabs.
     pub(crate) terminals: terminal::Terminals,
 }
@@ -117,6 +123,7 @@ impl Default for SidePane {
             tasks: Vec::new(),
             open_tasks: HashSet::new(),
             _poll: None,
+            issues: Default::default(),
             terminals: Default::default(),
         }
     }
@@ -238,6 +245,7 @@ impl AgentexApp {
             SideTab::Review => self.refresh_review(cx),
             SideTab::Files => self.load_tree(false, cx),
             SideTab::Tasks => self.poll_tasks(cx),
+            SideTab::Issues => self.load_issues(false, cx),
             SideTab::Terminal => {
                 self.side.terminals.get(&self.cwd, cx);
             }
@@ -366,16 +374,23 @@ impl AgentexApp {
     }
 
     /// The pane: its tab bar, then the tab.
-    pub(crate) fn render_side(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_side(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = style::palette(cx);
         let tab = self.side.tab;
         let body = match tab {
             SideTab::Review => self.render_review(&p, cx).into_any_element(),
             SideTab::Files => self.render_files(&p, cx).into_any_element(),
             SideTab::Tasks => self.render_tasks(&p, cx).into_any_element(),
+            SideTab::Issues => self.render_issues(&p, window, cx).into_any_element(),
             SideTab::Terminal => self.side.terminals.get(&self.cwd, cx).into_any_element(),
         };
         let expanded = self.side.expanded;
+        // Room for every tab's name next to its icon.
+        let wide = expanded || self.side.width >= px(560.);
         v_flex()
             .h_full()
             .min_w_0()
@@ -400,17 +415,23 @@ impl AgentexApp {
                         let count = match t {
                             SideTab::Review => self.side.changes.len(),
                             SideTab::Tasks => self.side.tasks.iter().filter(|t| t.running).count(),
-                            SideTab::Files | SideTab::Terminal => 0,
+                            SideTab::Files | SideTab::Issues | SideTab::Terminal => 0,
                         };
                         Button::new(("side-tab", t as usize))
                             .ghost()
                             .small()
                             .icon(t.icon())
-                            .label(if count > 0 {
-                                format!("{} {count}", t.label())
-                            } else {
-                                t.label().to_string()
+                            .map(|b| {
+                                // Narrow: only the open tab says its name.
+                                let name = t == tab || wide;
+                                match (name, count) {
+                                    (true, 0) => b.label(t.label()),
+                                    (true, n) => b.label(format!("{} {n}", t.label())),
+                                    (false, 0) => b,
+                                    (false, n) => b.label(n.to_string()),
+                                }
                             })
+                            .when(t != tab && !wide, |b| b.tooltip(t.label()))
                             .when(t == tab, |b| b.bg(p.selected))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.show_side_tab(t, cx);

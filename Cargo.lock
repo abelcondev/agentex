@@ -198,6 +198,8 @@ dependencies = [
  "anyhow",
  "chrono",
  "gpui-kit",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

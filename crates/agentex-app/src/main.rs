@@ -3,6 +3,7 @@
 mod cards;
 mod composer;
 mod icons;
+mod issues;
 mod launch;
 mod popup;
 mod providers;
@@ -1637,7 +1638,7 @@ impl Render for AgentexApp {
                                 }),
                         )
                     })
-                    .child(self.render_side(cx))
+                    .child(self.render_side(window, cx))
                     .into_any_element()
             }
             None => self.render_conversation(window, cx).into_any_element(),
