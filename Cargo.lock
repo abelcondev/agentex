@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "agentex-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agentex-core",
  "alacritty_terminal",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "agentex-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "agentex-core",
  "anyhow",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "agentex-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
