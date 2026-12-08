@@ -366,11 +366,18 @@ pub fn is_preset(name: &str) -> bool {
     presets().iter().any(|p| p.name == name)
 }
 
+/// `~/.config/agentex`, or `AGENTEX_CONFIG_DIR` when set (tests use it to
+/// keep the user's config out).
 pub fn config_dir() -> PathBuf {
-    dirs::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config")
-        .join("agentex")
+    std::env::var_os("AGENTEX_CONFIG_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".config")
+                .join("agentex")
+        })
 }
 
 impl Config {
