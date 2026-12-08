@@ -7,7 +7,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use gpui_kit::component::{Side, progress::ProgressCircle};
+use gpui_kit::component::{Side, WindowExt as _, dialog::Dialog, progress::ProgressCircle};
 use serde::Deserialize;
 
 use super::*;
@@ -143,9 +143,11 @@ struct Detail {
     comments: Vec<Comment>,
 }
 
-/// An expanded issue: its text for the composer and the rendered view.
+/// The issue shown in the dialog: its text for the composer and the
+/// rendered view.
 pub(crate) struct Opened {
     pub(crate) number: u64,
+    pub(crate) issue: Issue,
     /// None while loading.
     pub(crate) body: Option<String>,
     pub(crate) comments: usize,
@@ -633,6 +635,11 @@ impl AgentexApp {
                         is.page = page;
                         is.total = f.page.total;
                         is.list = f.page.issues;
+                        if let Some(o) = &mut is.opened
+                            && let Some(i) = is.list.iter().find(|i| i.number == o.number)
+                        {
+                            o.issue = i.clone();
+                        }
                         is.cursors.resize(page + 1, None);
                         is.cursors.push(f.page.next);
                     }
@@ -676,11 +683,15 @@ impl AgentexApp {
             return;
         };
         let id = issue.id.clone();
-        issue.status = Some(StatusRef {
+        let new = StatusRef {
             id: status.id.clone(),
             name: status.name.clone(),
             category: status.category.clone(),
-        });
+        };
+        issue.status = Some(new.clone());
+        if let Some(o) = is.opened.as_mut().filter(|o| o.number == number) {
+            o.issue.status = Some(new);
+        }
         let a = args(&[
             "api",
             "graphql",
@@ -707,16 +718,12 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// Expands `number`, or folds it when it shows.
-    fn toggle_issue(&mut self, number: u64, cx: &mut Context<Self>) {
-        let is = &mut self.side.issues;
-        if is.opened.as_ref().is_some_and(|o| o.number == number) {
-            is.opened = None;
-            cx.notify();
-            return;
-        }
-        is.opened = Some(Opened {
+    /// Shows `issue` in a dialog, reading its body and comments.
+    fn open_issue(&mut self, issue: Issue, window: &mut Window, cx: &mut Context<Self>) {
+        let number = issue.number;
+        self.side.issues.opened = Some(Opened {
             number,
+            issue,
             body: None,
             comments: 0,
             view: None,
@@ -762,6 +769,11 @@ impl AgentexApp {
             });
         })
         .detach();
+        let this = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            this.update(cx, |this, cx| this.issue_dialog(dialog, window, cx))
+                .unwrap_or_else(|_| Dialog::new(cx))
+        });
         cx.notify();
     }
 
@@ -778,6 +790,7 @@ impl AgentexApp {
             opened.and_then(|o| o.body.as_deref()),
             opened.map_or(0, |o| o.comments),
         );
+        window.close_dialog(cx);
         self.input.update(cx, |s, cx| {
             s.set_value(text, window, cx);
             s.focus(window, cx);
@@ -1008,8 +1021,7 @@ impl AgentexApp {
             .iter()
             .enumerate()
             .map(|(i, issue)| {
-                let open = is.opened.as_ref().filter(|o| o.number == issue.number);
-                let number = issue.number;
+                let open = issue.clone();
                 let chips = issue.labels().iter().enumerate().map(|(j, l)| {
                     let name = l.name.clone();
                     h_flex()
@@ -1036,11 +1048,7 @@ impl AgentexApp {
                         )
                         .child(l.name.clone())
                 });
-                let mut meta = format!("#{}", issue.number);
-                if let Some(s) = &issue.status {
-                    meta.push_str(&format!(" · {}", s.name));
-                }
-                meta.push_str(&format!(" · {}", age(&issue.updated_at, now)));
+                let meta = issue_meta(issue, now);
                 let head = h_flex()
                     .id(("issue", i))
                     .items_start()
@@ -1049,8 +1057,10 @@ impl AgentexApp {
                     .py_1p5()
                     .rounded(px(8.))
                     .cursor_pointer()
-                    .when(open.is_none(), |r| r.hover(|r| r.bg(p.hover)))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_issue(number, cx)))
+                    .hover(|r| r.bg(p.hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_issue(open.clone(), window, cx)
+                    }))
                     .child(
                         div()
                             .pt(px(3.))
@@ -1072,60 +1082,7 @@ impl AgentexApp {
                                     .children(chips),
                             ),
                     );
-                let Some(o) = open else {
-                    return head.into_any_element();
-                };
-                let work = issue.clone();
-                let url = issue.url.clone();
-                let actions = h_flex()
-                    // Under the title, past the mark.
-                    .pl(px(30.))
-                    .pr_2()
-                    .pb_2()
-                    .gap_1()
-                    .children(self.render_status_menu(i, issue, cx))
-                    .child(div().flex_1())
-                    .child(
-                        Button::new(("issue-web", i))
-                            .ghost()
-                            .small()
-                            .icon(IconName::ExternalLink)
-                            .tooltip("Open on GitHub")
-                            .on_click(move |_, _, cx| cx.open_url(&url)),
-                    )
-                    .child(
-                        Button::new(("issue-work", i))
-                            .primary()
-                            .small()
-                            .icon(Lucide::Sparkles)
-                            .label("Work on this")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.work_on_issue(&work, window, cx)
-                            })),
-                    );
-                let body = div()
-                    .px_4()
-                    .py_3()
-                    .border_t_1()
-                    .border_color(p.border)
-                    .child(match &o.view {
-                        Some(view) => TextView::new(view).selectable(true).into_any_element(),
-                        None => div()
-                            .text_xs()
-                            .text_color(p.faint)
-                            .child("Loading…")
-                            .into_any_element(),
-                    });
-                v_flex()
-                    .my_1()
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.surface)
-                    .child(head)
-                    .child(actions)
-                    .child(body)
-                    .into_any_element()
+                head.into_any_element()
             })
             .collect();
 
@@ -1204,6 +1161,117 @@ impl AgentexApp {
                 .children(pager),
         )
     }
+}
+
+impl AgentexApp {
+    /// The open issue's dialog: title and labels, the body and comments,
+    /// and its status and actions at the bottom.
+    fn issue_dialog(&mut self, dialog: Dialog, _: &mut Window, cx: &mut Context<Self>) -> Dialog {
+        let Some(o) = &self.side.issues.opened else {
+            return dialog;
+        };
+        let p = style::palette(cx);
+        let issue = o.issue.clone();
+        let statuses = self.side.issues.statuses().to_vec();
+        let body = match &o.view {
+            Some(view) => TextView::new(view).selectable(true).into_any_element(),
+            None => div()
+                .py_4()
+                .text_sm()
+                .text_color(p.faint)
+                .child("Loading…")
+                .into_any_element(),
+        };
+        let chips = issue.labels().iter().map(|l| {
+            h_flex()
+                .gap_1()
+                .px_1p5()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(label_color(&l.color).unwrap_or(p.faint)),
+                )
+                .child(l.name.clone())
+        });
+        let title = v_flex()
+            .gap_1p5()
+            .pb_3()
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .pt(px(5.))
+                            .child(MarkView(issue_mark(&issue, &statuses))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(issue.title.clone()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .pl(px(22.))
+                    .flex_wrap()
+                    .gap_1()
+                    .text_xs()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(p.faint)
+                    .child(issue_meta(&issue, chrono::Utc::now()))
+                    .children(chips),
+            );
+        let url = issue.url.clone();
+        let work = issue.clone();
+        let footer = h_flex()
+            .w_full()
+            .gap_2()
+            .children(self.render_status_menu(0, &issue, cx))
+            .child(div().flex_1())
+            .child(
+                Button::new("issue-web")
+                    .ghost()
+                    .small()
+                    .icon(IconName::ExternalLink)
+                    .label("Open on GitHub")
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            )
+            .child(
+                Button::new("issue-work")
+                    .primary()
+                    .small()
+                    .icon(Lucide::Sparkles)
+                    .label("Work on this")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.work_on_issue(&work, window, cx)
+                    })),
+            );
+        dialog
+            .width(px(760.))
+            .title(title)
+            .child(div().text_sm().child(body))
+            .footer(footer)
+    }
+}
+
+/// "#142 · In review · 3m".
+fn issue_meta(issue: &Issue, now: chrono::DateTime<chrono::Utc>) -> String {
+    let mut meta = format!("#{}", issue.number);
+    if let Some(s) = &issue.status {
+        meta.push_str(&format!(" · {}", s.name));
+    }
+    meta.push_str(&format!(" · {}", age(&issue.updated_at, now)));
+    meta
 }
 
 /// A status in a menu: its mark and name.

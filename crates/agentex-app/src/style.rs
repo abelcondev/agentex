@@ -157,6 +157,8 @@ pub fn apply_component_theme(cx: &mut App) {
         c.success = p.success;
         c.warning = p.warning;
         c.switch = if dark { white(0.2) } else { ink(0.15) };
+        // Dims the window behind a dialog.
+        c.overlay = hsla(0., 0., 0., if dark { 0.5 } else { 0.25 });
         c.selection = if dark {
             hsla(213. / 360., 0.9, 0.6, 0.35)
         } else {
