@@ -7,7 +7,7 @@ use gpui_kit::component::popover::Popover;
 use super::*;
 use crate::icons::Lucide;
 use crate::notify::Outcome;
-use crate::sidebar::{Status, folder_name, status_mark, title_of};
+use crate::sidebar::{Status, folder_name, title_of};
 use crate::style::{self, Palette};
 
 /// A row of the popover.
@@ -160,41 +160,55 @@ impl AgentexApp {
         let label = |text: &'static str| {
             div()
                 .px_2()
-                .pt_2()
+                .pt_3()
                 .pb_1()
                 .text_xs()
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(p.faint)
                 .child(text)
         };
+        let count = waiting.len() + unread;
         v_flex()
-            .w(px(340.))
+            .w(px(360.))
             .child(
                 h_flex()
-                    .px_2()
-                    .pb_1()
-                    .gap_2()
+                    .pl_2()
+                    .gap_1()
                     .child(
                         div()
-                            .flex_1()
                             .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child("Notifications"),
                     )
+                    .when(count > 0, |d| {
+                        d.child(
+                            div()
+                                .px_1p5()
+                                .rounded_full()
+                                .bg(p.hover)
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child(count.to_string()),
+                        )
+                    })
+                    .child(div().flex_1())
                     .when(unread > 0, |d| {
                         d.child(
-                            Button::new("bell-read-all")
-                                .ghost()
-                                .xsmall()
-                                .label("Mark all as read")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.inbox.mark_all_read();
-                                    cx.notify();
-                                })),
+                            sidebar::icon_button(
+                                "bell-read-all",
+                                IconName::Check,
+                                "Mark all as read",
+                            )
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inbox.mark_all_read();
+                                cx.notify();
+                            })),
                         )
                     })
                     .when(!recent.is_empty(), |d| {
                         d.child(
-                            sidebar::icon_button("bell-clear", Lucide::Trash, "Clear")
+                            sidebar::icon_button("bell-clear", Lucide::Trash, "Clear finished")
                                 .xsmall()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.inbox.clear();
@@ -206,18 +220,31 @@ impl AgentexApp {
             .when(empty, |d| {
                 d.child(
                     v_flex()
-                        .py_6()
+                        .py_8()
                         .gap_2()
                         .items_center()
-                        .text_color(p.faint)
-                        .child(Icon::new(Lucide::BellOff).small())
-                        .child(div().text_sm().child("Nothing needs you right now")),
+                        .child(
+                            h_flex()
+                                .size(px(36.))
+                                .rounded_full()
+                                .bg(p.hover)
+                                .justify_center()
+                                .text_color(p.muted)
+                                .child(Icon::new(Lucide::BellOff).small()),
+                        )
+                        .child(div().text_sm().child("You're all caught up"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.muted)
+                                .child("Tasks that finish or need you show up here."),
+                        ),
                 )
             })
             .child(
                 v_flex()
                     .id("bell-list")
-                    .max_h(px(420.))
+                    .max_h(px(440.))
                     .overflow_y_scroll()
                     .when(!waiting.is_empty(), |d| {
                         d.child(label("Needs you")).children(
@@ -249,48 +276,84 @@ impl AgentexApp {
     ) -> AnyElement {
         let id = e.session_id.clone();
         let fresh = !e.read;
+        let (icon, color): (Icon, Hsla) = match e.status {
+            Status::Waiting => (Icon::new(Lucide::Hand), p.warning),
+            Status::Failed => (Icon::new(IconName::CircleX), p.danger),
+            _ => (Icon::new(IconName::CircleCheck), p.success),
+        };
+        let tile = h_flex()
+            .flex_none()
+            .size(px(28.))
+            .rounded_lg()
+            .justify_center()
+            .bg(color.opacity(0.14))
+            .text_color(color)
+            .when(!fresh, |d| d.opacity(0.55))
+            .child(icon.small());
         h_flex()
             .id((kind, ix))
             .px_2()
-            .py_1p5()
-            .gap_2()
-            .items_start()
+            .py_2()
+            .gap_2p5()
             .rounded_lg()
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
-            .child(div().pt(px(3.)).child(if fresh {
-                status_mark(e.status, SharedString::from(format!("{kind}-{ix}")), p)
-            } else {
-                // Read: just a placeholder of the same width.
-                div().size(px(14.)).flex_none().into_any_element()
-            }))
+            .child(tile)
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
+                    .gap_0p5()
                     .child(
-                        div()
-                            .truncate()
-                            .text_sm()
-                            .text_color(if fresh { p.text } else { p.muted })
-                            .when(fresh, |d| d.font_weight(FontWeight::MEDIUM))
-                            .child(e.title),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(if fresh { p.text } else { p.muted })
+                                    .when(fresh, |d| d.font_weight(FontWeight::MEDIUM))
+                                    .child(e.title),
+                            )
+                            .children(e.at.map(|at| {
+                                div()
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(p.faint)
+                                    .child(style::short_ago(at))
+                            })),
                     )
                     .child(
-                        div()
-                            .truncate()
+                        h_flex()
+                            .gap_1()
                             .text_xs()
-                            .text_color(p.muted)
-                            .child(format!("{} · {}", e.project, e.what)),
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(if fresh { color } else { p.muted })
+                                    .child(e.what),
+                            )
+                            .child(div().text_color(p.faint).child("·"))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(p.muted)
+                                    .child(e.project),
+                            ),
                     ),
             )
-            .children(e.at.map(|at| {
+            .child(
                 div()
                     .flex_none()
-                    .text_xs()
-                    .text_color(p.faint)
-                    .child(style::short_ago(at))
-            }))
+                    .size(px(7.))
+                    .rounded_full()
+                    // Waiting rows need no "new" mark: they wait until answered.
+                    .when(fresh && e.at.is_some(), |d| d.bg(p.info)),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.bell_open = false;
                 this.open_from_list(&id, cx);
