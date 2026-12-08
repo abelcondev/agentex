@@ -1628,16 +1628,10 @@ impl AgentexApp {
             cx,
         )
         .when(!self.sidebar_open, |row| {
-            row.pl(style::TRAFFIC_LIGHTS)
-                .child(
-                    sidebar::icon_button(
-                        "show-sidebar",
-                        IconName::PanelLeft,
-                        "Toggle sidebar (⌘B)",
-                    )
+            row.pl(style::TRAFFIC_LIGHTS).child(
+                sidebar::icon_button("show-sidebar", IconName::PanelLeft, "Toggle sidebar (⌘B)")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
-                )
-                .child(self.render_bell("header-bell", cx))
+            )
         })
         .child(
             div()
@@ -1669,6 +1663,7 @@ impl AgentexApp {
         })
         .when(self.settings.is_none(), |row| row.child(menu))
         .child(div().flex_1())
+        .child(self.render_bell("bell", cx))
         .when(self.settings.is_none(), |row| {
             row.child(
                 sidebar::icon_button(

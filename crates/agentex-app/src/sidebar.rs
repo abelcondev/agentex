@@ -428,7 +428,6 @@ impl AgentexApp {
                         icon_button("toggle-sidebar", IconName::PanelLeft, "Toggle sidebar (⌘B)")
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
                     )
-                    .child(self.render_bell("bell", cx))
                     .child(
                         icon_button("back", IconName::ArrowLeft, "Go back (⌘[)")
                             .disabled(self.nav_back.is_empty())

@@ -906,9 +906,11 @@ impl SettingsView {
                         v_flex()
                             .flex_1()
                             .child(div().text_sm().child("Play sounds"))
-                            .child(div().text_xs().text_color(p.muted).child(
-                                "The bell next to the sidebar toggle lists these tasks either way.",
-                            )),
+                            .child(
+                                div().text_xs().text_color(p.muted).child(
+                                    "The bell at the top right lists these tasks either way.",
+                                ),
+                            ),
                     )
                     .child(
                         Switch::new("sounds-switch")

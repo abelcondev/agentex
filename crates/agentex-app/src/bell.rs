@@ -1,4 +1,4 @@
-//! The bell next to the sidebar toggle: how many tasks need the user, and a
+//! The bell in the header, left of the side pane toggle: how many tasks need the user, and a
 //! popover listing them, the ones waiting on a card first, then the turns
 //! that ended unseen. A click opens the task.
 
@@ -131,7 +131,7 @@ impl AgentexApp {
             .relative()
             .child(
                 Popover::new(id)
-                    .anchor(Anchor::TopLeft)
+                    .anchor(Anchor::TopRight)
                     .open(self.bell_open)
                     .on_open_change(cx.listener(|this, open: &bool, _, cx| {
                         this.bell_open = *open;
