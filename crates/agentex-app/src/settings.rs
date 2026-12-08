@@ -205,6 +205,10 @@ pub struct SettingsView {
     /// MCP servers of the config file, shown when none is running.
     mcp_config: Vec<(String, ServerConfig)>,
     providers: Entity<ProvidersPage>,
+    /// The models each API provider lists, for the Agents section's pickers
+    /// (fetched when it opens).
+    listed: std::collections::BTreeMap<String, Vec<String>>,
+    rt: tokio::runtime::Handle,
     updater: Entity<Updater>,
     rule_input: Entity<InputState>,
     rule_scope: Scope,
@@ -239,7 +243,7 @@ impl SettingsView {
             .iter()
             .map(|(n, c)| (n.clone(), c.clone()))
             .collect();
-        let providers = cx.new(|cx| ProvidersPage::new(rt, config, current, window, cx));
+        let providers = cx.new(|cx| ProvidersPage::new(rt.clone(), config, current, window, cx));
         let sub = cx.subscribe(&providers, |_, _, ev: &ProvidersEvent, cx| match ev {
             ProvidersEvent::Use(p) => cx.emit(SettingsEvent::Use(p.clone())),
         });
@@ -259,6 +263,8 @@ impl SettingsView {
             mcp,
             mcp_config,
             providers,
+            listed: Default::default(),
+            rt,
             updater,
             rule_input,
             rule_scope: Scope::User,
@@ -278,7 +284,39 @@ impl SettingsView {
         self.section = section;
         self.message = None;
         self.reload();
+        if section == Section::Agents {
+            self.fetch_agent_models(cx);
+        }
         cx.notify();
+    }
+
+    /// Asks each API provider with a key for its models, as Model settings
+    /// does, so every one of them can be picked for an agent.
+    fn fetch_agent_models(&mut self, cx: &mut Context<Self>) {
+        let Ok(config) = &self.data.config else {
+            return;
+        };
+        for p in config.providers.values() {
+            if p.is_subscription() || !p.has_key_source() {
+                continue;
+            }
+            let p = p.clone();
+            let name = p.name.clone();
+            let job = self
+                .rt
+                .spawn(async move { agentex_core::provider::list_models(&p).await });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(ids)) = job.await
+                    && !ids.is_empty()
+                {
+                    let _ = this.update(cx, |this, cx| {
+                        this.listed.insert(name, ids);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     fn rules_path(&self, scope: Scope) -> PathBuf {
@@ -962,14 +1000,24 @@ impl SettingsView {
                     .into_any_element();
             }
         };
-        // Every model of every provider, as `provider/model`.
+        // Every model of every provider, as `provider/model`: what its API
+        // lists, else what it offers (its configured model, or an engine's
+        // own list).
         let models: Vec<String> = config
             .providers
             .values()
             .flat_map(|p| {
-                p.offered_models()
-                    .into_iter()
-                    .map(move |m| format!("{}/{m}", p.name))
+                let mut ids = p.offered_models();
+                if let Some(listed) = self.listed.get(&p.name) {
+                    ids.extend(
+                        listed
+                            .iter()
+                            .filter(|m| !ids.contains(m))
+                            .cloned()
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                ids.into_iter().map(move |m| format!("{}/{m}", p.name))
             })
             .collect();
         let default = config.providers.get(&config.default).cloned();
