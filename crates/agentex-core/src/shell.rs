@@ -2,7 +2,7 @@
 //! line, or in the background, where output is buffered until the model reads
 //! it with `bash_output`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +25,23 @@ const MAX_FOREGROUND_BYTES: usize = 128 << 10;
 const MAX_NOTIFY_BYTES: usize = 6 << 10;
 /// A partial line this long is streamed without waiting for its newline.
 const MAX_PENDING_BYTES: usize = 4096;
+
+/// Process groups of the background shells running now, in any session of
+/// this process, so a program can end them all before it exits (see
+/// [`kill_background_shells`]): `exit` and signals skip the destructors that
+/// would stop them.
+static LIVE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+/// Kills every background shell still running, with what it started. For a
+/// program about to exit; the shells' own tasks may not get to run again.
+pub fn kill_background_shells() {
+    #[cfg(unix)]
+    for pid in std::mem::take(&mut *LIVE.lock().unwrap()) {
+        // SAFETY: plain syscall; pid leads the process group of a shell
+        // that was still running when it was listed.
+        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+    }
+}
 
 fn spawn(command: &str, cwd: &std::path::Path) -> Result<(Child, ChildStdout)> {
     let mut cmd = tokio::process::Command::new("bash");
@@ -292,6 +309,10 @@ impl Shells {
         let output = Arc::new(Mutex::new(OutputBuf::default()));
         let stop = CancellationToken::new();
         let (out, token) = (output.clone(), stop.clone());
+        let pid = child.id();
+        if let Some(pid) = pid {
+            LIVE.lock().unwrap().insert(pid);
+        }
         let (shells, name) = (Arc::downgrade(&self.0), id.clone());
         let cmd = command.to_string();
         tokio::spawn(async move {
@@ -325,6 +346,9 @@ impl Shells {
                 }
             };
             lines.finish(&mut push);
+            if let Some(pid) = pid {
+                LIVE.lock().unwrap().remove(&pid);
+            }
             // Nobody to tell once the shells are gone.
             let Some(shells) = shells.upgrade() else {
                 return;

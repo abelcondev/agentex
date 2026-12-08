@@ -123,8 +123,10 @@ impl Input {
 
 #[tokio::main]
 async fn main() {
+    end_on_termination();
     let result = run().await;
     let _ = std::io::stdout().flush();
+    agentex_core::shell::kill_background_shells();
     // Exit here rather than return: dropping the runtime would wait for the
     // stdin read still blocked in its thread (after Ctrl+C at the prompt).
     std::process::exit(match result {
@@ -134,6 +136,25 @@ async fn main() {
             1
         }
     });
+}
+
+/// SIGTERM and SIGHUP end the process the way Ctrl+C does, and take the
+/// background shells with it: they run in their own process groups, so
+/// nothing else would stop them.
+fn end_on_termination() {
+    #[cfg(unix)]
+    for (kind, code) in [
+        (tokio::signal::unix::SignalKind::terminate(), 143),
+        (tokio::signal::unix::SignalKind::hangup(), 129),
+    ] {
+        if let Ok(mut signal) = tokio::signal::unix::signal(kind) {
+            tokio::spawn(async move {
+                signal.recv().await;
+                agentex_core::shell::kill_background_shells();
+                std::process::exit(code);
+            });
+        }
+    }
 }
 
 async fn run() -> Result<()> {
@@ -404,7 +425,14 @@ async fn run() -> Result<()> {
         )
         .await?;
         if one_shot_mode {
-            finish_background(&session, &mut events, &mut stdin).await?;
+            if finish_background(&session, &mut events, &mut stdin).await? {
+                // Ctrl+C: what still ran is stopped (main kills the shells).
+                println!("\n{RED}[cancelled]{RESET}");
+                session.cancel();
+                let _ = std::io::stdout().flush();
+                agentex_core::shell::kill_background_shells();
+                std::process::exit(130);
+            }
             break;
         }
     }
@@ -413,35 +441,36 @@ async fn run() -> Result<()> {
 
 /// Background agents and shells report in turns of their own: shows them
 /// until the session is idle with nothing left to report, waiting for the
-/// ones still running (as `claude -p` does). Checking between
+/// ones still running (as `claude -p` does). Returns true on Ctrl+C. Checking between
 /// turns isn't enough: the loop takes the notifications and starts their
 /// turn without a pause, so the queue looks empty while that turn runs.
 async fn finish_background(
     session: &SessionHandle,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
     stdin: &mut Input,
-) -> Result<()> {
+) -> Result<bool> {
     loop {
         // Read before draining: events are sent before the loop goes idle.
         let idle = !session.working();
         if let Ok(ev) = events.try_recv() {
             show_events(Some(ev), session, events, stdin, None).await?;
-        } else if !idle {
+        } else if idle && !session.background_busy() && !session.shells_running() {
+            return Ok(false);
+        } else {
+            // Working, or a background agent or shell still runs: its end
+            // starts a turn. Ctrl+C gives up on all of it.
             tokio::select! {
                 ev = events.recv() => match ev {
                     Some(ev) => show_events(Some(ev), session, events, stdin, None).await?,
-                    None => return Ok(()),
+                    None => return Ok(false),
                 },
-                _ = session.idle() => {}
+                _ = session.idle(), if !idle => {}
+                r = stdin.read(false) => {
+                    if matches!(r?, Read::Interrupt) {
+                        return Ok(true);
+                    }
+                }
             }
-        } else if session.background_busy() || session.shells_running() {
-            // A background agent or shell still runs: its end starts a turn.
-            let Some(ev) = events.recv().await else {
-                return Ok(());
-            };
-            show_events(Some(ev), session, events, stdin, None).await?;
-        } else {
-            return Ok(());
         }
     }
 }
