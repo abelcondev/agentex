@@ -10,13 +10,19 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdout};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::agent::Command;
 
 /// Output kept per background shell; older output is dropped first.
 const MAX_BACKGROUND_BYTES: usize = 1 << 20;
 /// Foreground output kept for the result: more than the 30k-char tool cap
 /// even at 4 bytes a char; the rest is still streamed, but only counted.
 const MAX_FOREGROUND_BYTES: usize = 128 << 10;
+/// Output tail a finished shell's notification carries; `bash_output` still
+/// reads the rest.
+const MAX_NOTIFY_BYTES: usize = 6 << 10;
 /// A partial line this long is streamed without waiting for its newline.
 const MAX_PENDING_BYTES: usize = 4096;
 
@@ -48,12 +54,73 @@ async fn kill(child: &mut Child) {
     let _ = child.kill().await;
 }
 
-fn describe_exit(status: ExitStatus) -> String {
-    match status.code() {
-        Some(0) => "exited with code 0".into(),
-        Some(c) => format!("exit code {c}"),
-        None => "killed by a signal".into(),
+/// How a background shell ended.
+enum Outcome {
+    Code(i32),
+    Signal,
+    /// Stopped from the UI.
+    Killed,
+    /// Waiting for it failed.
+    Failed(String),
+}
+
+impl Outcome {
+    fn of(status: ExitStatus) -> Self {
+        status.code().map_or(Self::Signal, Self::Code)
     }
+
+    /// The status `bash_output` and the task list show.
+    fn describe(&self) -> String {
+        match self {
+            Self::Code(0) => "exited with code 0".into(),
+            Self::Code(c) => format!("exit code {c}"),
+            Self::Signal => "killed by a signal".into(),
+            Self::Killed => "killed".into(),
+            Self::Failed(e) => format!("failed: {e}"),
+        }
+    }
+
+    /// The `<status>` of its notification, and the end of its summary.
+    fn status(&self) -> (&'static str, String) {
+        match self {
+            Self::Code(0) => ("completed", "completed (exit code 0)".into()),
+            Self::Code(c) => ("failed", format!("failed with exit code {c}")),
+            Self::Signal => ("failed", "failed (killed by a signal)".into()),
+            Self::Killed => ("killed", "was stopped".into()),
+            Self::Failed(e) => ("failed", format!("failed: {e}")),
+        }
+    }
+}
+
+/// What the model is told when a background shell ends: ZCode's summary
+/// wording and the tail of its output.
+fn notification(id: &str, command: &str, outcome: &Outcome, buf: &OutputBuf) -> String {
+    use crate::subagents::escape;
+    let (status, ending) = outcome.status();
+    let tail = crate::tasks::tail(&buf.text, MAX_NOTIFY_BYTES);
+    let omitted = buf.start + buf.text.len() - tail.len();
+    let mut result = String::new();
+    if omitted > 0 {
+        result.push_str(&format!("[{omitted} earlier bytes of output omitted]\n"));
+    }
+    result.push_str(if tail.trim().is_empty() {
+        "(no output)"
+    } else {
+        tail.trim_end()
+    });
+    [
+        crate::subagents::NOTIFICATION.to_string(),
+        format!("<task-id>{}</task-id>", escape(id)),
+        format!("<status>{status}</status>"),
+        format!(
+            "<summary>{}</summary>",
+            escape(&format!("Background command \"{command}\" {ending}"))
+        ),
+        "<note>Read the output not shown here with bash_output; the shell stays known until you read it.</note>".into(),
+        format!("<result>{}</result>", escape(&result)),
+        "</task-notification>".into(),
+    ]
+    .join("\n")
 }
 
 /// Splits streamed bytes into whole lines for `on_output`.
@@ -125,7 +192,7 @@ pub async fn run(
             }
             status = child.wait(), if !open => {
                 let status = status?;
-                break if status.success() { String::new() } else { format!("[{}]", describe_exit(status)) };
+                break if status.success() { String::new() } else { format!("[{}]", Outcome::of(status).describe()) };
             }
         }
     };
@@ -201,7 +268,14 @@ pub struct Shells(Arc<Mutex<ShellsState>>);
 #[derive(Default)]
 struct ShellsState {
     next: u32,
+    /// Shells not read to their end or killed by the model, ended or not.
     running: BTreeMap<String, Background>,
+    /// Notifications of shells that ended, by shell id, for the main agent.
+    done: Vec<(String, String)>,
+    /// Wakes the session loop, so a notification that arrives while no turn
+    /// runs starts one. Only the main agent's shells have it: a subagent's
+    /// end with it, and nobody could be told.
+    wake: Option<mpsc::WeakUnboundedSender<Command>>,
 }
 
 impl Shells {
@@ -214,17 +288,19 @@ impl Shells {
         let output = Arc::new(Mutex::new(OutputBuf::default()));
         let stop = CancellationToken::new();
         let (out, token) = (output.clone(), stop.clone());
+        let (shells, name) = (Arc::downgrade(&self.0), id.clone());
+        let cmd = command.to_string();
         tokio::spawn(async move {
             let mut lines = LineSplitter {
                 pending: Vec::new(),
             };
             let mut push = |s: &str| out.lock().unwrap().push(s);
             let mut chunk = [0u8; 8192];
-            let exit = loop {
+            let outcome = loop {
                 tokio::select! {
                     _ = token.cancelled() => {
                         kill(&mut child).await;
-                        break "killed".to_string();
+                        break Outcome::Killed;
                     }
                     n = stdout.read(&mut chunk) => match n {
                         Ok(n) if n > 0 => lines.push(&chunk[..n], &mut push),
@@ -232,20 +308,39 @@ impl Shells {
                             let status = tokio::select! {
                                 _ = token.cancelled() => {
                                     kill(&mut child).await;
-                                    break "killed".to_string();
+                                    break Outcome::Killed;
                                 }
                                 s = child.wait() => s,
                             };
                             break match status {
-                                Ok(s) => describe_exit(s),
-                                Err(e) => format!("failed: {e}"),
+                                Ok(s) => Outcome::of(s),
+                                Err(e) => Outcome::Failed(e.to_string()),
                             };
                         }
                     }
                 }
             };
             lines.finish(&mut push);
-            out.lock().unwrap().exit = Some(exit);
+            // Nobody to tell once the shells are gone.
+            let Some(shells) = shells.upgrade() else {
+                return;
+            };
+            let wake = {
+                let mut state = shells.lock().unwrap();
+                let mut buf = out.lock().unwrap();
+                buf.exit = Some(outcome.describe());
+                // Gone from `running` means the model read it to the end or
+                // killed it, or the session cleared it: no news to bring.
+                if !state.running.contains_key(&name) || state.wake.is_none() {
+                    return;
+                }
+                let text = notification(&name, &cmd, &outcome, &buf);
+                state.done.push((name.clone(), text));
+                state.wake.as_ref().and_then(|w| w.upgrade())
+            };
+            if let Some(w) = wake {
+                let _ = w.send(Command::RunPending);
+            }
         });
         state.running.insert(
             id.clone(),
@@ -285,8 +380,10 @@ impl Shells {
         match exit {
             Some(e) => {
                 out.push_str(&format!("[{id} {e}]"));
-                // Finished and fully read: forget it.
+                // Finished and fully read: forget it, and the news of it
+                // the model has just read.
                 state.running.remove(id);
+                state.done.retain(|(done, _)| done != id);
             }
             None => out.push_str(&format!("[{id} still running]")),
         }
@@ -299,6 +396,7 @@ impl Shells {
             bail!("no background shell '{id}'{}", state.list_hint());
         };
         let done = shell.output.lock().unwrap().exit.is_some();
+        state.done.retain(|(done, _)| done != id);
         Ok(if done {
             format!("{id} had already finished: {}", shell.command)
         } else {
@@ -306,9 +404,27 @@ impl Shells {
         })
     }
 
-    /// Kills every background shell and forgets them.
+    /// Kills every background shell and forgets them, and their news.
     pub fn kill_all(&self) {
-        self.0.lock().unwrap().running.clear();
+        let mut state = self.0.lock().unwrap();
+        state.running.clear();
+        state.done.clear();
+    }
+
+    /// Lets the session loop be woken when a shell ends; see [`Self::take_finished`].
+    pub fn set_wake(&self, wake: mpsc::WeakUnboundedSender<Command>) {
+        self.0.lock().unwrap().wake = Some(wake);
+    }
+
+    /// The notifications of the shells that ended since the last call.
+    pub fn take_finished(&self) -> Vec<String> {
+        let done = std::mem::take(&mut self.0.lock().unwrap().done);
+        done.into_iter().map(|(_, text)| text).collect()
+    }
+
+    /// Whether a shell ended and the model has not been told.
+    pub fn has_finished(&self) -> bool {
+        !self.0.lock().unwrap().done.is_empty()
     }
 
     /// The background shells, oldest first, with their latest output.
@@ -509,6 +625,112 @@ mod tests {
         assert!(!shells.stop(&id));
         shells.kill_all();
         assert!(shells.tasks().is_empty());
+    }
+
+    /// A shell wired like the main agent's: its notifications wake `rx`.
+    fn waking() -> (
+        Shells,
+        mpsc::UnboundedSender<Command>,
+        mpsc::UnboundedReceiver<Command>,
+    ) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let shells = Shells::default();
+        shells.set_wake(tx.downgrade());
+        (shells, tx, rx)
+    }
+
+    #[tokio::test]
+    async fn ended_shell_notifies_once_and_wakes() {
+        let dir = std::env::temp_dir();
+        let (shells, _tx, mut rx) = waking();
+        let id = shells.start("echo hi; exit 3", &dir).unwrap();
+        let cmd = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert!(matches!(cmd, Ok(Some(Command::RunPending))));
+        assert!(shells.has_finished());
+        let done = shells.take_finished();
+        assert_eq!(done.len(), 1);
+        let text = &done[0];
+        assert!(text.starts_with("<task-notification>"), "{text}");
+        assert!(text.contains(&format!("<task-id>{id}</task-id>")), "{text}");
+        assert!(text.contains("<status>failed</status>"), "{text}");
+        assert!(
+            text.contains("Background command \"echo hi; exit 3\" failed with exit code 3"),
+            "{text}"
+        );
+        assert!(text.contains("<result>hi</result>"), "{text}");
+        assert!(!shells.has_finished());
+        // Still readable: the notification doesn't mark its output read.
+        assert!(shells.read(&id).unwrap().contains("hi"));
+    }
+
+    #[tokio::test]
+    async fn read_or_killed_shells_are_not_notified() {
+        let dir = std::env::temp_dir();
+        let (shells, _tx, mut rx) = waking();
+        // Ended, notified, then read to the end before the model took it.
+        let id = shells.start("echo hi", &dir).unwrap();
+        assert!(rx.recv().await.is_some());
+        assert!(shells.read(&id).unwrap().contains("exited with code 0"));
+        assert!(!shells.has_finished());
+        // Killed by the model.
+        let id = shells.start("sleep 30", &dir).unwrap();
+        shells.kill(&id).unwrap();
+        // Cleared with the session.
+        shells.start("sleep 30", &dir).unwrap();
+        shells.kill_all();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!shells.has_finished() && rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn stopped_shell_notifies_as_killed() {
+        let dir = std::env::temp_dir();
+        let (shells, _tx, mut rx) = waking();
+        let id = shells.start("echo up; sleep 30", &dir).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(shells.stop(&id));
+        assert!(rx.recv().await.is_some());
+        let text = shells.take_finished().remove(0);
+        assert!(text.contains("<status>killed</status>"), "{text}");
+        assert!(text.contains("\" was stopped"), "{text}");
+        assert!(text.contains("up"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn shells_without_a_session_say_nothing() {
+        // A subagent's shells have no wake: nobody could be told.
+        let shells = Shells::default();
+        shells.start("echo hi", &std::env::temp_dir()).unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!shells.has_finished());
+    }
+
+    #[test]
+    fn notification_keeps_the_tail_of_long_output() {
+        let mut buf = OutputBuf::default();
+        buf.push(&format!("{}end", "x".repeat(MAX_NOTIFY_BYTES * 2)));
+        let text = notification("shell_1", "make <all>", &Outcome::Code(0), &buf);
+        // The buffer is twice the cap plus "end"; the cap's worth stays.
+        let omitted = MAX_NOTIFY_BYTES + 3;
+        assert!(
+            text.contains(&format!("[{omitted} earlier bytes")),
+            "{}",
+            &text[..300]
+        );
+        assert!(text.contains("make &lt;all&gt;"));
+        assert!(
+            text.contains("xend</result>"),
+            "{}",
+            &text[text.len() - 100..]
+        );
+        assert!(text.len() < MAX_NOTIFY_BYTES + 600);
+    }
+
+    #[test]
+    fn outcomes_use_zcodes_wording() {
+        assert_eq!(Outcome::Code(0).status().1, "completed (exit code 0)");
+        assert_eq!(Outcome::Code(2).status().1, "failed with exit code 2");
+        assert_eq!(Outcome::Killed.status(), ("killed", "was stopped".into()));
     }
 
     #[tokio::test]
