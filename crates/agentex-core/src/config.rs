@@ -104,6 +104,35 @@ struct FileConfig {
     #[serde(default)]
     appearance: Appearance,
     check_updates: Option<bool>,
+    #[serde(default)]
+    sounds: Sounds,
+}
+
+/// The app's sounds when a task in the background ends or needs the user
+/// (`[sounds]` in the config file). Each sound is a macOS system sound's
+/// name (`Glass`), a path to a sound file, or `none`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sounds {
+    /// Whether the app plays them at all.
+    pub enabled: bool,
+    /// A turn ended.
+    pub done: String,
+    /// A permission, question or plan waits on the user.
+    pub attention: String,
+    /// A turn ended with an error.
+    pub failed: String,
+}
+
+impl Default for Sounds {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            done: "Glass".into(),
+            attention: "Ping".into(),
+            failed: "Basso".into(),
+        }
+    }
 }
 
 /// The app's light or dark look (`appearance` in the config file).
@@ -150,6 +179,8 @@ pub struct Config {
     /// Whether the app looks for new releases by itself
     /// (`check_updates = false` turns it off); the CLI ignores it.
     pub check_updates: bool,
+    /// The app's notification sounds; the CLI ignores them.
+    pub sounds: Sounds,
 }
 
 /// A plain provider: no Anthropic-only extras.
@@ -367,6 +398,7 @@ impl Config {
             memory: file.memory.unwrap_or(true),
             check_updates: file.check_updates.unwrap_or(true),
             appearance: file.appearance,
+            sounds: file.sounds,
         })
     }
 
@@ -392,6 +424,11 @@ impl Config {
         let mut doc = read_doc(&path)?;
         doc["check_updates"] = toml_edit::value(on);
         write_doc(&path, &doc)
+    }
+
+    /// Writes the `[sounds]` table to the config file, keeping the rest.
+    pub fn save_sounds(sounds: &Sounds) -> Result<()> {
+        save_sounds_to(&config_path(), sounds)
     }
 
     /// Writes `appearance = "<look>"` to the config file, keeping the rest.
@@ -547,6 +584,19 @@ fn config_path() -> PathBuf {
     config_dir().join("config.toml")
 }
 
+fn save_sounds_to(path: &Path, sounds: &Sounds) -> Result<()> {
+    let mut doc = read_doc(path)?;
+    if !doc.contains_table("sounds") {
+        doc["sounds"] = toml_edit::table();
+    }
+    let t = &mut doc["sounds"];
+    t["enabled"] = toml_edit::value(sounds.enabled);
+    t["done"] = toml_edit::value(sounds.done.as_str());
+    t["attention"] = toml_edit::value(sounds.attention.as_str());
+    t["failed"] = toml_edit::value(sounds.failed.as_str());
+    write_doc(path, &doc)
+}
+
 pub(crate) fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -667,6 +717,32 @@ mod tests {
             std::env::temp_dir().join(format!("agentex-config-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("config.toml")
+    }
+
+    #[test]
+    fn sounds_default_and_round_trip() {
+        let file: FileConfig = toml::from_str("").unwrap();
+        assert_eq!(file.sounds, Sounds::default());
+        let file: FileConfig = toml::from_str("[sounds]\ndone = \"Hero\"\n").unwrap();
+        assert_eq!(file.sounds.done, "Hero");
+        assert!(file.sounds.enabled);
+        assert_eq!(file.sounds.attention, "Ping");
+
+        let path = tmp("sounds");
+        std::fs::write(&path, "# mine\nmemory = false\n").unwrap();
+        let sounds = Sounds {
+            enabled: false,
+            failed: "none".into(),
+            ..Sounds::default()
+        };
+        save_sounds_to(&path, &sounds).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mine") && text.contains("memory = false"),
+            "{text}"
+        );
+        let file: FileConfig = toml::from_str(&text).unwrap();
+        assert_eq!(file.sounds, sounds);
     }
 
     #[test]
