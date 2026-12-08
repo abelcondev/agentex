@@ -339,6 +339,8 @@ pub struct Agent {
     /// The engine's own id for the conversation (Claude Code's session id),
     /// to resume it.
     pub(crate) engine_session: Option<String>,
+    /// For a subagent on Claude Code: its prompt and tools.
+    pub(crate) claude_subagent: crate::claude_code::Options,
 }
 
 /// What the permission rules and the mode say about a call.
@@ -404,6 +406,7 @@ impl Agent {
             session_tools: true,
             claude: None,
             engine_session: None,
+            claude_subagent: Default::default(),
         }
     }
 
@@ -524,7 +527,8 @@ impl Agent {
 
     /// Saves the session; empty conversations are not written.
     pub fn save(&self) -> anyhow::Result<()> {
-        if self.history.is_empty() {
+        // A subagent shares its parent's session id: its parent saves.
+        if self.history.is_empty() || self.subagent.is_some() {
             return Ok(());
         }
         self.to_session().save()
@@ -2666,26 +2670,84 @@ impl ChildTemplate {
         child.subagent_system = system;
         child.session_context = Some((context, crate::prompt::today()));
         child.subagent = Some(description);
+        if child.provider.api == crate::config::ApiKind::ClaudeCode {
+            // Claude Code's own prompt and tools, narrowed like the profile.
+            child.claude_subagent.append_prompt = profile.prompt.clone();
+            if profile.tools.is_some() || !profile.disallowed.is_empty() {
+                child.claude_subagent.tools = Some(
+                    child
+                        .specs
+                        .iter()
+                        .filter_map(|s| crate::claude_code::claude_tool(&s.name))
+                        .map(String::from)
+                        .collect(),
+                );
+            }
+        }
         child
     }
 
     /// The provider and model a subagent of type `profile` uses.
     pub(crate) fn subagent_provider(&self, profile: &Profile) -> ProviderConfig {
-        let mut p = match &profile.model {
-            None => self.provider.clone(),
-            Some(m) => match crate::config::Config::load() {
-                Ok(config) => crate::slash::resolve(&config, &self.provider, m),
-                Err(_) => ProviderConfig {
-                    model: m.clone(),
-                    ..self.provider.clone()
-                },
-            },
-        };
-        if let Some(e) = &profile.effort {
-            p.effort = Some(e.clone());
-        }
-        p
+        let config = crate::config::Config::load().ok();
+        subagent_provider(config.as_ref(), &self.provider, profile)
     }
+}
+
+/// The provider, model and effort of a subagent of type `profile` whose
+/// parent runs on `parent`: `[agents."<type>"]` in the config, else the
+/// profile's own, else the parent's. A Claude alias (`opus`) or model id on
+/// a provider that can't take it inherits the parent's model: plugins
+/// written for Claude Code name them.
+pub(crate) fn subagent_provider(
+    config: Option<&crate::config::Config>,
+    parent: &ProviderConfig,
+    profile: &Profile,
+) -> ProviderConfig {
+    use crate::config::ApiKind;
+    let set = config.and_then(|c| c.agents.get(&profile.name));
+    let model = set
+        .and_then(|a| a.model.clone())
+        .or_else(|| profile.model.clone());
+    let effort = set
+        .and_then(|a| a.effort.clone())
+        .or_else(|| profile.effort.clone());
+    let model = model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "inherit")
+        .map(String::from);
+    let mut p = match model {
+        None => parent.clone(),
+        Some(m) => {
+            let known = config.is_some_and(|c| {
+                c.providers.contains_key(&m)
+                    || m.split_once('/')
+                        .is_some_and(|(name, _)| c.providers.contains_key(name))
+            });
+            let lower = m.to_ascii_lowercase();
+            let alias = matches!(lower.as_str(), "opus" | "sonnet" | "haiku");
+            let claude_id = lower.starts_with("claude-");
+            let unfit = !known
+                && match parent.api {
+                    ApiKind::ClaudeCode => false,
+                    ApiKind::Anthropic => alias,
+                    ApiKind::Openai => alias || claude_id,
+                };
+            match config {
+                _ if unfit => parent.clone(),
+                Some(c) => crate::slash::resolve(c, parent, &m),
+                None => ProviderConfig {
+                    model: m,
+                    ..parent.clone()
+                },
+            }
+        }
+    };
+    if let Some(e) = effort {
+        p.effort = Some(e);
+    }
+    p
 }
 
 /// What a subagent run gives back.
@@ -2723,9 +2785,16 @@ fn run_subagent(
         let started = Instant::now();
         let (child_tx, mut child_rx) = mpsc::unbounded_channel();
         let run = async move {
-            let system = child.subagent_system.clone();
-            child.history.push(Message::user_text(prompt));
-            child.run_loop(&system, &child_tx, &cancel).await;
+            if child.provider.api == crate::config::ApiKind::ClaudeCode {
+                // Its own `claude` process runs the loop.
+                child
+                    .run_claude_code(prompt, Vec::new(), &child_tx, &cancel)
+                    .await;
+            } else {
+                let system = child.subagent_system.clone();
+                child.history.push(Message::user_text(prompt));
+                child.run_loop(&system, &child_tx, &cancel).await;
+            }
             (child, cancel.is_cancelled())
         };
         let forward = async {
@@ -3281,6 +3350,92 @@ impl SessionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subagent_models_follow_config_then_profile_then_parent() {
+        use crate::config::{AgentModel, ApiKind, Config};
+        let mut config = Config::load().unwrap();
+        config.agents.clear();
+        let deepseek = config.providers["deepseek"].clone();
+        let claude = config.providers["claude-code"].clone();
+        let catalog = subagents::Catalog::built_in();
+        let general = catalog.find(subagents::GENERAL).unwrap().clone();
+
+        // Nothing set: the parent's.
+        let p = subagent_provider(Some(&config), &claude, &general);
+        assert_eq!(
+            (p.name.as_str(), p.model.as_str()),
+            ("claude-code", claude.model.as_str())
+        );
+
+        // The profile's model and effort.
+        let mut custom = general.clone();
+        custom.name = "impl".into();
+        custom.model = Some("deepseek/deepseek-flash".into());
+        custom.effort = Some("low".into());
+        let p = subagent_provider(Some(&config), &claude, &custom);
+        assert_eq!(
+            (p.name.as_str(), p.model.as_str()),
+            ("deepseek", "deepseek-flash")
+        );
+        assert_eq!(p.effort.as_deref(), Some("low"));
+
+        // The config wins, field by field.
+        config.agents.insert(
+            "impl".into(),
+            AgentModel {
+                model: Some("deepseek".into()),
+                effort: None,
+            },
+        );
+        let p = subagent_provider(Some(&config), &claude, &custom);
+        assert_eq!(
+            (p.name.as_str(), p.model.as_str()),
+            ("deepseek", deepseek.model.as_str())
+        );
+        assert_eq!(p.effort.as_deref(), Some("low"));
+        config.agents.insert(
+            subagents::GENERAL.into(),
+            AgentModel {
+                model: Some("claude-code/opus".into()),
+                effort: Some("medium".into()),
+            },
+        );
+        let p = subagent_provider(Some(&config), &deepseek, &general);
+        assert_eq!(p.api, ApiKind::ClaudeCode);
+        assert_eq!(
+            (p.model.as_str(), p.effort.as_deref()),
+            ("opus", Some("medium"))
+        );
+    }
+
+    #[test]
+    fn claude_aliases_inherit_where_they_cant_run() {
+        let config = crate::config::Config::load().unwrap();
+        let deepseek = config.providers["deepseek"].clone();
+        let claude = config.providers["claude-code"].clone();
+        let mut profile = subagents::Catalog::built_in()
+            .find(subagents::REVIEWER)
+            .unwrap()
+            .clone();
+        profile.name = "plugin:verifier".into();
+        for m in ["opus", "Sonnet", "claude-opus-5-5"] {
+            profile.model = Some(m.into());
+            let p = subagent_provider(Some(&config), &deepseek, &profile);
+            assert_eq!(
+                (p.name.as_str(), p.model.as_str()),
+                ("deepseek", deepseek.model.as_str()),
+                "{m}"
+            );
+        }
+        profile.model = Some("opus".into());
+        let p = subagent_provider(Some(&config), &claude, &profile);
+        assert_eq!((p.name.as_str(), p.model.as_str()), ("claude-code", "opus"));
+        // Any other name is the parent provider's model.
+        profile.model = Some("deepseek-flash".into());
+        let p = subagent_provider(Some(&config), &deepseek, &profile);
+        assert_eq!(p.model, "deepseek-flash");
+    }
 
     #[test]
     fn handback_frame_round_trips() {

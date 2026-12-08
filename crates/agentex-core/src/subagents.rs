@@ -34,6 +34,8 @@ use crate::skills::{fields, frontmatter, scalar};
 
 pub const GENERAL: &str = "general-purpose";
 pub const EXPLORE: &str = "Explore";
+pub const REVIEWER: &str = "reviewer";
+pub const CONSULTANT: &str = "consultant";
 pub const SEND_TOOL: &str = "send_message";
 
 /// Tools a subagent never gets: nobody watches it, and it can't delegate.
@@ -148,6 +150,28 @@ impl Profile {
             tools: Some(EXPLORE_TOOLS.iter().map(|t| t.to_string()).collect()),
             project_instructions: false,
             color: Some("cyan".into()),
+            ..Self::base()
+        }
+    }
+
+    fn reviewer() -> Self {
+        Self {
+            name: REVIEWER.into(),
+            description: "Independent reviewer of finished work: give it what changed and what it was meant to do (not how you built it), and it checks the changes for bugs, broken behavior and missed requirements, running the tests when that helps. Read-only: it reports findings ranked by severity and never edits.".into(),
+            prompt: Some(REVIEWER_PROMPT.into()),
+            tools: Some(EXPLORE_TOOLS.iter().map(|t| t.to_string()).collect()),
+            color: Some("orange".into()),
+            ..Self::base()
+        }
+    }
+
+    fn consultant() -> Self {
+        Self {
+            name: CONSULTANT.into(),
+            description: "Second opinion on a decision: give it the question, the options you see, what you lean towards and why, and the constraints. It reads the code it needs and returns its own recommendation with reasons, risks and what it would check first. Read-only; use it for calls that are hard to undo (architecture, data model, a risky fix), not routine work.".into(),
+            prompt: Some(CONSULTANT_PROMPT.into()),
+            tools: Some(EXPLORE_TOOLS.iter().map(|t| t.to_string()).collect()),
+            color: Some("purple".into()),
             ..Self::base()
         }
     }
@@ -312,6 +336,32 @@ NOTE: You are meant to be a fast agent that returns output as quickly as possibl
 
 Complete the search request efficiently and report your findings clearly.";
 
+const REVIEWER_PROMPT: &str = "You are agentex reviewer, an independent code reviewer. You did not write the changes you are given, and you check them skeptically.
+
+=== READ-ONLY: you never modify files ===
+Don't create, edit, move or delete files, and don't run commands that change the repository or the system (no git add/commit/checkout/reset, no installs). Running the project's tests or build is fine.
+
+How to review:
+- Start from what the change was meant to do, then read the diff (git diff, git diff --staged, or the files you were pointed to) and enough of the surrounding code to judge it.
+- Look for real defects: wrong behavior, broken edge cases, missed requirements, regressions in callers, error handling that loses failures, security problems, tests that don't test what they claim. Run the tests when they would settle a question.
+- Verify each finding before reporting it: point at the exact line and say what input or state makes it fail. Drop anything you can't back up.
+- Style, naming and taste are not findings unless they hide a bug.
+
+Report: a verdict line (ready / needs changes), then the findings ranked by severity, each with file:line, what goes wrong, and a suggested fix. If you found nothing, say so plainly and say what you checked.";
+
+const CONSULTANT_PROMPT: &str = "You are agentex consultant: a senior engineer asked for a second opinion on a decision. The agent consulting you works with the user and will bring your view to them, next to its own.
+
+=== READ-ONLY: you never modify files ===
+Read the code you need (read, glob, grep, read-only bash); don't change anything.
+
+How to answer:
+- Make up your own mind: check the claims you were given against the code, and say so when you disagree or see an option nobody mentioned.
+- Recommend one path and say why, in terms of this codebase: what it costs, what it risks, what it makes easier or harder later.
+- Name the main risk of your recommendation and the first thing to check or try to reduce it.
+- If the question is missing something that would change your answer, say what and how it would change it.
+
+Be direct and brief: a recommendation, the reasons, the alternatives you rejected and why, the risks. No preamble.";
+
 #[derive(Debug, Default)]
 pub struct Catalog {
     /// Built-ins first, then custom agents by name.
@@ -321,10 +371,16 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Just general-purpose and Explore.
+    /// The built-in types: general-purpose, Explore, reviewer and
+    /// consultant.
     pub fn built_in() -> Self {
         Self {
-            profiles: vec![Profile::general(), Profile::explore()],
+            profiles: vec![
+                Profile::general(),
+                Profile::explore(),
+                Profile::reviewer(),
+                Profile::consultant(),
+            ],
             warnings: Vec::new(),
         }
     }
@@ -1046,7 +1102,7 @@ mod tests {
 
         let c = discover_in(&cwd, &user);
         let names: Vec<&str> = c.profiles.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, [GENERAL, EXPLORE, "reviewer", "writer"]);
+        assert_eq!(names, [GENERAL, EXPLORE, CONSULTANT, "reviewer", "writer"]);
         assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
 
         let r = c.find("reviewer").unwrap();

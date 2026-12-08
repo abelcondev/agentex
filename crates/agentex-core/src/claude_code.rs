@@ -157,8 +157,7 @@ pub struct Engine {
     /// The tail of what the process wrote to stderr, for error messages.
     stderr: std::sync::Arc<std::sync::Mutex<String>>,
     /// What it was started with; a change starts it again.
-    model: String,
-    effort: Option<String>,
+    options: Options,
     /// The permission mode it runs in now.
     mode: Mode,
     next_request: u64,
@@ -188,8 +187,37 @@ fn parse_mode(flag: &str) -> Option<Mode> {
     })
 }
 
+/// What a `claude` process is started with, besides its mode and the
+/// conversation it resumes. A change starts it again.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Options {
+    /// `default` (or empty) leaves Claude Code's own choice.
+    pub model: String,
+    pub effort: Option<String>,
+    /// Added to Claude Code's system prompt: a subagent's own prompt.
+    pub append_prompt: Option<String>,
+    /// The only built-in tools it gets (`--tools`); `None` for all.
+    pub tools: Option<Vec<String>>,
+}
+
+/// Claude Code's name for agentex tool `name`, for the ones both have.
+pub fn claude_tool(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "bash" => "Bash",
+        "read" => "Read",
+        "write" => "Write",
+        "edit" => "Edit",
+        "glob" => "Glob",
+        "grep" => "Grep",
+        "web_fetch" => "WebFetch",
+        crate::search::TOOL => "WebSearch",
+        "todo_write" => "TodoWrite",
+        _ => return None,
+    })
+}
+
 /// The command line `claude` is started with.
-pub fn args(model: &str, effort: Option<&str>, mode: Mode, resume: Option<&str>) -> Vec<String> {
+pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -205,11 +233,23 @@ pub fn args(model: &str, effort: Option<&str>, mode: Mode, resume: Option<&str>)
     ]
     .map(String::from)
     .into();
+    let model = options.model.trim();
     if !model.is_empty() && model != "default" {
         args.extend(["--model".into(), model.into()]);
     }
-    if let Some(e) = effort {
-        args.extend(["--effort".into(), e.into()]);
+    if let Some(e) = &options.effort {
+        args.extend(["--effort".into(), e.clone()]);
+    }
+    if let Some(p) = options
+        .append_prompt
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+    {
+        args.extend(["--append-system-prompt".into(), p.into()]);
+    }
+    if let Some(tools) = &options.tools {
+        // An empty value means no built-in tools.
+        args.push(format!("--tools={}", tools.join(",")));
     }
     if let Some(id) = resume {
         args.extend(["--resume".into(), id.into()]);
@@ -223,14 +263,13 @@ impl Engine {
     async fn start(
         program: &str,
         cwd: &Path,
-        model: &str,
-        effort: Option<&str>,
+        options: Options,
         mode: Mode,
         resume: Option<&str>,
     ) -> Result<Self> {
         let program = self::program(program);
         let mut child = tokio::process::Command::new(program)
-            .args(args(model, effort, mode, resume))
+            .args(args(&options, mode, resume))
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -264,8 +303,7 @@ impl Engine {
             stdin,
             lines: BufReader::new(stdout).lines(),
             stderr,
-            model: model.into(),
-            effort: effort.map(String::from),
+            options,
             mode,
             next_request: 0,
             rate_status: "allowed".into(),
@@ -589,14 +627,19 @@ impl Agent {
         ok && !cancel.is_cancelled()
     }
 
+    /// What its `claude` process is started with now.
+    fn claude_options(&self) -> Options {
+        Options {
+            model: self.provider.model.clone(),
+            effort: self.provider.effort.clone(),
+            ..self.claude_subagent.clone()
+        }
+    }
+
     /// Starts the process if needed, or again if the model or effort changed.
     async fn claude_engine(&mut self) -> Result<&mut Engine> {
-        let model = self.provider.model.clone();
-        let effort = self.provider.effort.clone();
-        let stale = self
-            .claude
-            .as_ref()
-            .is_some_and(|e| e.model != model || e.effort != effort);
+        let options = self.claude_options();
+        let stale = self.claude.as_ref().is_some_and(|e| e.options != options);
         if stale {
             self.claude = None;
         }
@@ -604,8 +647,7 @@ impl Agent {
             let engine = Engine::start(
                 &self.provider.base_url,
                 &self.cwd,
-                &model,
-                effort.as_deref(),
+                options,
                 self.mode,
                 self.engine_session.as_deref(),
             )
@@ -1076,12 +1118,32 @@ mod tests {
 
     #[test]
     fn args_follow_model_effort_mode_and_resume() {
-        let a = args("default", None, Mode::Default, None);
+        let a = args(
+            &Options {
+                model: "default".into(),
+                ..Options::default()
+            },
+            Mode::Default,
+            None,
+        );
         assert!(!a.contains(&"--model".to_string()));
+        assert!(!a.iter().any(|x| x.starts_with("--tools")));
+        assert!(!a.contains(&"--append-system-prompt".to_string()));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
-        let a = args("opus", Some("high"), Mode::Bypass, Some("abc"));
+        let options = Options {
+            model: "opus".into(),
+            effort: Some("high".into()),
+            append_prompt: Some("You review code.".into()),
+            tools: Some(vec!["Read".into(), "Grep".into()]),
+        };
+        let a = args(&options, Mode::Bypass, Some("abc"));
         assert!(a.windows(2).any(|w| w == ["--model", "opus"]));
         assert!(a.windows(2).any(|w| w == ["--effort", "high"]));
+        assert!(
+            a.windows(2)
+                .any(|w| w == ["--append-system-prompt", "You review code."])
+        );
+        assert!(a.contains(&"--tools=Read,Grep".to_string()));
         assert!(
             a.windows(2)
                 .any(|w| w == ["--permission-mode", "bypassPermissions"])

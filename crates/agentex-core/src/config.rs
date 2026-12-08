@@ -106,6 +106,19 @@ struct FileConfig {
     check_updates: Option<bool>,
     #[serde(default)]
     sounds: Sounds,
+    #[serde(default)]
+    agents: BTreeMap<String, AgentModel>,
+}
+
+/// The model and effort of a subagent type (`[agents."<type>"]`), over what
+/// its agent file says. Either may be left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentModel {
+    /// `provider`, `provider/model`, or a model of the session's provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// The app's sounds when a task in the background ends or needs the user
@@ -181,6 +194,8 @@ pub struct Config {
     pub check_updates: bool,
     /// The app's notification sounds; the CLI ignores them.
     pub sounds: Sounds,
+    /// Model and effort per subagent type, by type name (`[agents]`).
+    pub agents: BTreeMap<String, AgentModel>,
 }
 
 /// A plain provider: no Anthropic-only extras.
@@ -399,7 +414,16 @@ impl Config {
             check_updates: file.check_updates.unwrap_or(true),
             appearance: file.appearance,
             sounds: file.sounds,
+            agents: file.agents,
         })
+    }
+
+    /// Writes `[agents."<name>"]`, or removes it when both are `None`.
+    pub fn save_agent(name: &str, agent: &AgentModel) -> Result<()> {
+        let path = config_path();
+        let mut doc = read_doc(&path)?;
+        set_agent(&mut doc, name, agent);
+        write_doc(&path, &doc)
     }
 
     /// Writes `followup = "<mode>"` to the config file, keeping the rest.
@@ -597,6 +621,40 @@ fn save_sounds_to(path: &Path, sounds: &Sounds) -> Result<()> {
     write_doc(path, &doc)
 }
 
+/// Sets `[agents."<name>"]` in `doc`: the fields given, the others removed;
+/// the table goes when neither is set (and `[agents]` when it is empty).
+fn set_agent(doc: &mut toml_edit::DocumentMut, name: &str, agent: &AgentModel) {
+    let clear = agent.model.is_none() && agent.effort.is_none();
+    if !doc.contains_table("agents") {
+        if clear {
+            return;
+        }
+        let mut t = toml_edit::Table::new();
+        t.set_implicit(true);
+        doc["agents"] = toml_edit::Item::Table(t);
+    }
+    let agents = doc["agents"].as_table_mut().expect("a table");
+    if clear {
+        agents.remove(name);
+    } else {
+        if !agents.contains_table(name) {
+            agents[name] = toml_edit::table();
+        }
+        let t = agents[name].as_table_mut().expect("a table");
+        for (key, value) in [("model", &agent.model), ("effort", &agent.effort)] {
+            match value {
+                Some(v) => t[key] = toml_edit::value(v.as_str()),
+                None => {
+                    t.remove(key);
+                }
+            }
+        }
+    }
+    if agents.is_empty() {
+        doc.remove("agents");
+    }
+}
+
 pub(crate) fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
@@ -717,6 +775,41 @@ mod tests {
             std::env::temp_dir().join(format!("agentex-config-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("config.toml")
+    }
+
+    #[test]
+    fn agents_parse_and_save() {
+        let file: FileConfig = toml::from_str(
+            "[agents.general-purpose]\nmodel = \"deepseek/deepseek-v4-pro\"\neffort = \"high\"\n[agents.\"seckert:impl\"]\neffort = \"low\"\n",
+        )
+        .unwrap();
+        let g = &file.agents["general-purpose"];
+        assert_eq!(g.model.as_deref(), Some("deepseek/deepseek-v4-pro"));
+        assert_eq!(g.effort.as_deref(), Some("high"));
+        assert_eq!(file.agents["seckert:impl"].model, None);
+
+        let mut doc: toml_edit::DocumentMut = "# mine\nmemory = false\n".parse().unwrap();
+        let reviewer = AgentModel {
+            model: Some("claude-code/opus".into()),
+            effort: None,
+        };
+        set_agent(&mut doc, "reviewer", &reviewer);
+        set_agent(
+            &mut doc,
+            "seckert:impl",
+            &AgentModel {
+                model: None,
+                effort: Some("low".into()),
+            },
+        );
+        let file: FileConfig = toml::from_str(&doc.to_string()).unwrap();
+        assert_eq!(file.agents["reviewer"], reviewer);
+        assert_eq!(file.agents["seckert:impl"].effort.as_deref(), Some("low"));
+        assert!(doc.to_string().starts_with("# mine\nmemory = false\n"));
+
+        set_agent(&mut doc, "reviewer", &AgentModel::default());
+        set_agent(&mut doc, "seckert:impl", &AgentModel::default());
+        assert_eq!(doc.to_string(), "# mine\nmemory = false\n");
     }
 
     #[test]
