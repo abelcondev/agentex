@@ -422,9 +422,19 @@ pub(crate) fn issue_mark(issue: &Issue, statuses: &[Status]) -> Mark {
     }
 }
 
+/// The color a mark draws in: green while open, purple when done, gray
+/// when closed otherwise.
+fn mark_color(mark: Mark, cx: &App) -> Hsla {
+    match mark {
+        Mark::Done => rgb(DONE).into(),
+        Mark::NotPlanned => style::palette(cx).muted,
+        _ => cx.theme().success,
+    }
+}
+
 fn render_mark(mark: Mark, cx: &App) -> AnyElement {
     let p = style::palette(cx);
-    let green = cx.theme().success;
+    let green = mark_color(Mark::Open, cx);
     let icon = |name: Lucide, color: Hsla| Icon::new(name).small().text_color(color);
     match mark {
         Mark::Open | Mark::Backlog => icon(
@@ -948,7 +958,7 @@ impl AgentexApp {
                         )
                         .child(l.name.clone())
                 });
-                let meta = issue_meta(issue, now);
+                let meta = MetaView(issue.clone(), issue_mark(issue, &statuses), now);
                 let head = h_flex()
                     .id(("issue", i))
                     .items_start()
@@ -977,7 +987,7 @@ impl AgentexApp {
                                     .flex_wrap()
                                     .gap_1()
                                     .text_xs()
-                                    .text_color(p.faint)
+                                    .text_color(p.muted)
                                     .child(meta)
                                     .children(chips),
                             ),
@@ -1118,6 +1128,13 @@ impl AgentexApp {
                             .text_lg()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(issue.title.clone()),
+                    )
+                    // The dialog's own close button would take the focus
+                    // (and its ring) when it opens; this one doesn't.
+                    .child(
+                        sidebar::icon_button("issue-close", IconName::Close, "Close (Esc)")
+                            .tab_stop(false)
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
             )
             .child(
@@ -1127,13 +1144,19 @@ impl AgentexApp {
                     .gap_1()
                     .text_xs()
                     .font_weight(FontWeight::NORMAL)
-                    .text_color(p.faint)
-                    .child(issue_meta(&issue, chrono::Utc::now()))
+                    .text_color(p.muted)
+                    .child(MetaView(
+                        issue.clone(),
+                        issue_mark(&issue, &statuses),
+                        chrono::Utc::now(),
+                    ))
                     .children(chips),
             );
         let url = issue.url.clone();
         let work = issue.clone();
         // The status only shows: the agent moves it as it works.
+        let mark = issue_mark(&issue, &statuses);
+        let color = mark_color(mark, cx);
         let status = issue.status.as_ref().map(|s| {
             h_flex()
                 .h(px(36.))
@@ -1141,10 +1164,11 @@ impl AgentexApp {
                 .gap_2()
                 .rounded(px(8.))
                 .border_1()
-                .border_color(p.border)
+                .border_color(color.opacity(0.35))
+                .bg(color.opacity(0.08))
                 .text_sm()
-                .text_color(p.muted)
-                .child(MarkView(issue_mark(&issue, &statuses)))
+                .text_color(color)
+                .child(MarkView(mark))
                 .child(s.name.clone())
         });
         let footer = h_flex()
@@ -1155,6 +1179,7 @@ impl AgentexApp {
             .child(
                 Button::new("issue-web")
                     .ghost()
+                    .tab_stop(false)
                     .h(px(36.))
                     .px_3()
                     .icon(IconName::ExternalLink)
@@ -1164,6 +1189,7 @@ impl AgentexApp {
             .child(
                 Button::new("issue-work")
                     .primary()
+                    .tab_stop(false)
                     .h(px(36.))
                     .px_4()
                     .icon(Lucide::Sparkles)
@@ -1174,20 +1200,30 @@ impl AgentexApp {
             );
         dialog
             .width(px(760.))
+            .close_button(false)
             .title(title)
             .child(div().text_sm().child(body))
             .footer(footer)
     }
 }
 
-/// "#142 · In review · 3m".
-fn issue_meta(issue: &Issue, now: chrono::DateTime<chrono::Utc>) -> String {
-    let mut meta = format!("#{}", issue.number);
-    if let Some(s) = &issue.status {
-        meta.push_str(&format!(" · {}", s.name));
+/// "#142 · In review · 3m", the status in its mark's color.
+#[derive(IntoElement)]
+struct MetaView(Issue, Mark, chrono::DateTime<chrono::Utc>);
+
+impl RenderOnce for MetaView {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let MetaView(issue, mark, now) = self;
+        h_flex()
+            .gap_1()
+            .child(format!("#{}", issue.number))
+            .when_some(issue.status, |row, s| {
+                row.child("·")
+                    .child(div().text_color(mark_color(mark, cx)).child(s.name))
+            })
+            .child("·")
+            .child(age(&issue.updated_at, now))
     }
-    meta.push_str(&format!(" · {}", age(&issue.updated_at, now)));
-    meta
 }
 
 /// A status in a menu: its mark and name.
