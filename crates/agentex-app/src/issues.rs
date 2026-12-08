@@ -1,0 +1,1419 @@
+//! The side pane's Issues tab: the project's GitHub issues, read through
+//! the user's own `gh` (so agentex keeps no GitHub token), 20 per page.
+//! Where the repository has GitHub's issue statuses (Backlog, Todo, In
+//! progress…) the tab shows them and filters by them; it leaves changing
+//! them to the agent's workflow.
+
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use gpui_kit::component::{Side, WindowExt as _, dialog::Dialog, progress::ProgressCircle};
+use serde::Deserialize;
+
+use super::*;
+use crate::icons::Lucide;
+use crate::style::Palette;
+
+/// Issues per page.
+pub(crate) const PAGE: usize = 20;
+
+const NO_GH: &str = "The GitHub CLI (gh) isn't installed. Install it with `brew install gh`, \
+     then sign in with `gh auth login` in the Terminal tab.";
+
+/// GitHub's color for done issues.
+const DONE: u32 = 0xa371f7;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum IssueState {
+    #[default]
+    Open,
+    Closed,
+}
+
+impl IssueState {
+    fn qualifier(self) -> &'static str {
+        match self {
+            Self::Open => "is:open",
+            Self::Closed => "is:closed",
+        }
+    }
+}
+
+/// One of the repository's issue statuses.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct Status {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) category: Category,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Default)]
+pub(crate) struct Category {
+    /// backlog, planned, started, completed, not_planned or duplicate.
+    pub(crate) key: String,
+    /// OPEN or CLOSED.
+    #[serde(default)]
+    pub(crate) state: String,
+}
+
+impl Status {
+    fn is_open(&self) -> bool {
+        self.category.state != "CLOSED"
+    }
+}
+
+/// An issue's status, as the search returns it.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct StatusRef {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    #[serde(default)]
+    pub(crate) category: Category,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub(crate) struct Label {
+    pub(crate) name: String,
+    /// Hex without '#', as GitHub stores it.
+    #[serde(default)]
+    pub(crate) color: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Default)]
+struct Labels {
+    #[serde(default)]
+    nodes: Vec<Label>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Issue {
+    #[serde(default)]
+    pub(crate) id: String,
+    pub(crate) number: u64,
+    pub(crate) title: String,
+    #[serde(default)]
+    labels: Labels,
+    #[serde(default)]
+    pub(crate) updated_at: String,
+    #[serde(default)]
+    pub(crate) url: String,
+    /// OPEN or CLOSED.
+    #[serde(default)]
+    pub(crate) state: String,
+    #[serde(default)]
+    pub(crate) state_reason: Option<String>,
+    #[serde(default)]
+    pub(crate) status: Option<StatusRef>,
+}
+
+impl Issue {
+    pub(crate) fn labels(&self) -> &[Label] {
+        &self.labels.nodes
+    }
+}
+
+#[derive(Deserialize)]
+struct Author {
+    #[serde(default)]
+    login: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Comment {
+    author: Option<Author>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    created_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Detail {
+    #[serde(default)]
+    body: String,
+    author: Option<Author>,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default)]
+    comments: Vec<Comment>,
+}
+
+/// The issue shown in the dialog: its text for the composer and the
+/// rendered view.
+pub(crate) struct Opened {
+    pub(crate) number: u64,
+    pub(crate) issue: Issue,
+    /// None while loading.
+    pub(crate) body: Option<String>,
+    pub(crate) comments: usize,
+    pub(crate) view: Option<Entity<TextViewState>>,
+}
+
+/// One page of the search.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Page {
+    pub(crate) issues: Vec<Issue>,
+    pub(crate) total: usize,
+    /// Where the next page starts, when there is one.
+    pub(crate) next: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Issues {
+    /// The folder the list was read for, and its GitHub repository.
+    pub(crate) root: Option<PathBuf>,
+    pub(crate) repo: Option<String>,
+    /// The repository's statuses: None until read, empty when it has none.
+    pub(crate) statuses: Option<Vec<Status>>,
+    pub(crate) state: IssueState,
+    /// A status name to filter by.
+    pub(crate) status: Option<String>,
+    pub(crate) label: Option<String>,
+    pub(crate) search: String,
+    /// Zero-based.
+    pub(crate) page: usize,
+    /// Where each page starts: `cursors[p]` for page `p` (page 0 has none).
+    pub(crate) cursors: Vec<Option<String>>,
+    pub(crate) total: usize,
+    pub(crate) list: Vec<Issue>,
+    pub(crate) loading: bool,
+    pub(crate) error: Option<String>,
+    pub(crate) opened: Option<Opened>,
+    pub(crate) search_input: Option<Entity<InputState>>,
+    /// Answers for an older request are dropped.
+    generation: u64,
+}
+
+impl Issues {
+    pub(crate) fn has_next(&self) -> bool {
+        self.cursors.get(self.page + 1).is_some_and(Option::is_some)
+    }
+
+    fn statuses(&self) -> &[Status] {
+        self.statuses.as_deref().unwrap_or_default()
+    }
+}
+
+/// The search for one page of issues.
+#[derive(Clone)]
+struct Request {
+    repo: Option<String>,
+    /// Read the statuses too.
+    statuses: bool,
+    with_status: bool,
+    state: IssueState,
+    status: Option<String>,
+    label: Option<String>,
+    search: String,
+    after: Option<String>,
+}
+
+struct Fetched {
+    repo: String,
+    statuses: Option<Vec<Status>>,
+    page: Page,
+}
+
+/// GitHub search terms for the tab's filters.
+pub(crate) fn search_query(
+    repo: &str,
+    state: IssueState,
+    status: Option<&str>,
+    label: Option<&str>,
+    search: &str,
+) -> String {
+    let mut q = format!("repo:{repo} is:issue {}", state.qualifier());
+    if let Some(status) = status {
+        q.push_str(&format!(" status:\"{status}\""));
+    }
+    if let Some(label) = label {
+        q.push_str(&format!(" label:\"{label}\""));
+    }
+    q.push_str(" sort:created-desc");
+    if !search.trim().is_empty() {
+        q.push(' ');
+        q.push_str(search.trim());
+    }
+    q
+}
+
+/// The GraphQL query for a page; `status` asks for the issue statuses,
+/// which repositories without them don't know.
+fn page_query(status: bool) -> String {
+    let status = if status {
+        "status { id name category { key state } }"
+    } else {
+        ""
+    };
+    format!(
+        "query($q: String!, $first: Int!, $after: String) {{ \
+           search(query: $q, type: ISSUE, first: $first, after: $after) {{ \
+             issueCount pageInfo {{ endCursor hasNextPage }} \
+             nodes {{ ... on Issue {{ id number title url updatedAt state stateReason {status} \
+               labels(first: 10) {{ nodes {{ name color }} }} }} }} }} }}"
+    )
+}
+
+pub(crate) fn parse_page(json: &[u8]) -> Result<Page, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PageInfo {
+        end_cursor: Option<String>,
+        has_next_page: bool,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Search {
+        issue_count: usize,
+        page_info: PageInfo,
+        nodes: Vec<serde_json::Value>,
+    }
+    #[derive(Deserialize)]
+    struct Data {
+        search: Search,
+    }
+    #[derive(Deserialize)]
+    struct Answer {
+        data: Data,
+    }
+    let a: Answer = serde_json::from_slice(json).map_err(unreadable)?;
+    let s = a.data.search;
+    Ok(Page {
+        // Pull requests come back as empty objects; skip them.
+        issues: s
+            .nodes
+            .into_iter()
+            .filter_map(|n| serde_json::from_value(n).ok())
+            .collect(),
+        total: s.issue_count,
+        next: s.page_info.end_cursor.filter(|_| s.page_info.has_next_page),
+    })
+}
+
+pub(crate) fn parse_statuses(json: &[u8]) -> Result<Vec<Status>, String> {
+    let v: serde_json::Value = serde_json::from_slice(json).map_err(unreadable)?;
+    let nodes = v
+        .pointer("/data/repository/planningStatuses/nodes")
+        .cloned()
+        .unwrap_or_default();
+    Ok(serde_json::from_value(nodes).unwrap_or_default())
+}
+
+fn unreadable(e: serde_json::Error) -> String {
+    format!("Could not read gh's answer: {e}")
+}
+
+/// Reads the repository (once), its statuses (once) and a page.
+fn fetch(dir: &Path, req: Request) -> Result<Fetched, String> {
+    let repo = match req.repo {
+        Some(repo) => repo,
+        None => {
+            let out = gh(
+                dir,
+                &args(&[
+                    "repo",
+                    "view",
+                    "--json",
+                    "nameWithOwner",
+                    "-q",
+                    ".nameWithOwner",
+                ]),
+            )?;
+            String::from_utf8_lossy(&out).trim().to_string()
+        }
+    };
+    let (owner, name) = repo.split_once('/').unwrap_or((&repo, ""));
+    let statuses = req.statuses.then(|| {
+        // Repositories (or GitHub servers) without statuses fail this.
+        gh(
+            dir,
+            &args(&[
+                "api",
+                "graphql",
+                "-f",
+                "query=query($o: String!, $n: String!) { repository(owner: $o, name: $n) { \
+                 planningStatuses(first: 50) { nodes { id name category { key state } } } } }",
+                "-f",
+                &format!("o={owner}"),
+                "-f",
+                &format!("n={name}"),
+            ]),
+        )
+        .and_then(|out| parse_statuses(&out))
+        .unwrap_or_default()
+    });
+    let with_status = match &statuses {
+        Some(s) => !s.is_empty(),
+        None => req.with_status,
+    };
+    let q = search_query(
+        &repo,
+        req.state,
+        req.status.as_deref().filter(|_| with_status),
+        req.label.as_deref(),
+        &req.search,
+    );
+    let mut a = args(&["api", "graphql", "-F", &format!("first={PAGE}")]);
+    a.extend(["-f".into(), format!("query={}", page_query(with_status))]);
+    a.extend(["-f".into(), format!("q={q}")]);
+    if let Some(after) = &req.after {
+        a.extend(["-f".into(), format!("after={after}")]);
+    }
+    let page = parse_page(&gh(dir, &a)?)?;
+    Ok(Fetched {
+        repo,
+        statuses,
+        page,
+    })
+}
+
+fn args(a: &[&str]) -> Vec<String> {
+    a.iter().map(|s| s.to_string()).collect()
+}
+
+/// How an issue's state draws.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Mark {
+    Open,
+    Backlog,
+    Planned,
+    /// How far along, 0–100.
+    Started(f32),
+    Done,
+    NotPlanned,
+}
+
+/// The mark for a status, among the repository's `statuses` (the
+/// started ones fill more the later they come).
+pub(crate) fn status_mark(key: &str, id: &str, statuses: &[Status]) -> Mark {
+    match key {
+        "backlog" => Mark::Backlog,
+        "planned" => Mark::Planned,
+        "started" => {
+            let started: Vec<_> = statuses
+                .iter()
+                .filter(|s| s.category.key == "started")
+                .collect();
+            let i = started.iter().position(|s| s.id == id).unwrap_or(0);
+            Mark::Started(if started.len() > 1 {
+                50. + 40. * i as f32 / (started.len() - 1) as f32
+            } else {
+                60.
+            })
+        }
+        "completed" => Mark::Done,
+        "not_planned" | "duplicate" => Mark::NotPlanned,
+        _ => Mark::Open,
+    }
+}
+
+pub(crate) fn issue_mark(issue: &Issue, statuses: &[Status]) -> Mark {
+    if let Some(s) = &issue.status {
+        return status_mark(&s.category.key, &s.id, statuses);
+    }
+    match (issue.state.as_str(), issue.state_reason.as_deref()) {
+        ("CLOSED", Some("NOT_PLANNED" | "DUPLICATE")) => Mark::NotPlanned,
+        ("CLOSED", _) => Mark::Done,
+        _ => Mark::Open,
+    }
+}
+
+/// The color a mark draws in: green while open, purple when done, gray
+/// when closed otherwise.
+fn mark_color(mark: Mark, cx: &App) -> Hsla {
+    match mark {
+        Mark::Done => rgb(DONE).into(),
+        Mark::NotPlanned => style::palette(cx).muted,
+        _ => cx.theme().success,
+    }
+}
+
+fn render_mark(mark: Mark, cx: &App) -> AnyElement {
+    let p = style::palette(cx);
+    let green = mark_color(Mark::Open, cx);
+    let icon = |name: Lucide, color: Hsla| Icon::new(name).small().text_color(color);
+    match mark {
+        Mark::Open | Mark::Backlog => icon(
+            if mark == Mark::Open {
+                Lucide::CircleDot
+            } else {
+                Lucide::CircleDashed
+            },
+            green,
+        )
+        .into_any_element(),
+        Mark::Planned => icon(Lucide::Circle, green).into_any_element(),
+        Mark::Started(v) => div()
+            .size(px(14.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                ProgressCircle::new(SharedString::from(format!("mark-{v}")))
+                    .value(v)
+                    .size(px(13.))
+                    .color(green),
+            )
+            .into_any_element(),
+        Mark::Done => icon(Lucide::CircleCheck, rgb(DONE).into()).into_any_element(),
+        Mark::NotPlanned => icon(Lucide::CircleSlash, p.muted).into_any_element(),
+    }
+}
+
+/// Runs `gh` in `cwd`; the error is what to show the user.
+fn gh(cwd: &Path, args: &[String]) -> Result<Vec<u8>, String> {
+    let out = std::process::Command::new("gh")
+        .args(args)
+        .current_dir(cwd)
+        .env("GH_PROMPT_DISABLED", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output();
+    match out {
+        Err(e) if e.kind() == ErrorKind::NotFound => Err(NO_GH.into()),
+        Err(e) => Err(format!("Could not run gh: {e}")),
+        Ok(o) if !o.status.success() => Err(gh_error(&String::from_utf8_lossy(&o.stderr))),
+        Ok(o) => Ok(o.stdout),
+    }
+}
+
+/// What to show for a failed `gh`: its message, or a hint for the usual causes.
+pub(crate) fn gh_error(stderr: &str) -> String {
+    let text = stderr.trim();
+    let lower = text.to_lowercase();
+    if lower.contains("gh auth login") || lower.contains("not logged") {
+        "gh isn't signed in. Run `gh auth login` in the Terminal tab, then refresh.".into()
+    } else if lower.contains("no git remote") || lower.contains("not a git repository") {
+        "This folder isn't a GitHub repository.".into()
+    } else if text.is_empty() {
+        "gh failed without saying why.".into()
+    } else {
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .take(3)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// The issue's body and comments as one markdown text, and how many
+/// comments it has.
+fn detail_markdown(json: &[u8]) -> Result<(String, String, usize), String> {
+    let d: Detail =
+        serde_json::from_slice(json).map_err(|e| format!("Could not read gh's answer: {e}"))?;
+    let who = |a: &Option<Author>| {
+        a.as_ref()
+            .map(|a| a.login.clone())
+            .filter(|l| !l.is_empty())
+            .unwrap_or_else(|| "ghost".into())
+    };
+    let body = d.body.trim().to_string();
+    let mut md = format!("**{}** · {}\n\n", who(&d.author), day(&d.created_at));
+    md.push_str(if body.is_empty() {
+        "*No description.*"
+    } else {
+        &body
+    });
+    for c in &d.comments {
+        md.push_str(&format!(
+            "\n\n---\n\n**{}** · {}\n\n{}",
+            who(&c.author),
+            day(&c.created_at),
+            c.body.trim()
+        ));
+    }
+    Ok((md, body, d.comments.len()))
+}
+
+/// "Dec 7, 2026" from an RFC 3339 time.
+fn day(at: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(at)
+        .map(|t| t.format("%b %-d, %Y").to_string())
+        .unwrap_or_default()
+}
+
+/// "5m", "3h", "2d", or the day when older than a month.
+pub(crate) fn age(at: &str, now: chrono::DateTime<chrono::Utc>) -> String {
+    let Ok(t) = chrono::DateTime::parse_from_rfc3339(at) else {
+        return String::new();
+    };
+    let secs = (now - t.with_timezone(&chrono::Utc)).num_seconds().max(0);
+    match secs {
+        s if s < 3600 => format!("{}m", (s / 60).max(1)),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s if s < 30 * 86_400 => format!("{}d", s / 86_400),
+        _ => day(at),
+    }
+}
+
+/// A label's GitHub color.
+pub(crate) fn label_color(hex: &str) -> Option<Hsla> {
+    let hex = hex.trim_start_matches('#');
+    (hex.len() == 6)
+        .then(|| u32::from_str_radix(hex, 16).ok())
+        .flatten()
+        .map(|c| rgb(c).into())
+}
+
+/// What "Work on this" puts in the composer.
+pub(crate) fn work_prompt(issue: &Issue, body: Option<&str>, comments: usize) -> String {
+    let mut text = format!("Work on GitHub issue #{}: {}", issue.number, issue.title);
+    match body.filter(|b| !b.is_empty()) {
+        Some(body) => text.push_str(&format!("\n\n{body}")),
+        None => text.push_str(&format!(
+            "\n\nRead it with `gh issue view {}`.",
+            issue.number
+        )),
+    }
+    if comments > 0 {
+        text.push_str(&format!(
+            "\n\nIt has {comments} comment{}: `gh issue view {} --comments`.",
+            if comments == 1 { "" } else { "s" },
+            issue.number
+        ));
+    }
+    text
+}
+
+impl AgentexApp {
+    /// Loads the list unless it was read for this folder (or `again`).
+    pub(crate) fn load_issues(&mut self, again: bool, cx: &mut Context<Self>) {
+        let is = &mut self.side.issues;
+        if is.root.as_deref() != Some(self.cwd.as_path()) {
+            // Another project: start over, keeping what was typed.
+            *is = Issues {
+                search_input: is.search_input.take(),
+                search: std::mem::take(&mut is.search),
+                generation: is.generation,
+                ..Default::default()
+            };
+        } else if !again {
+            return;
+        }
+        self.fetch_issues(0, cx);
+    }
+
+    /// Reads page `page` (one whose start is known).
+    fn fetch_issues(&mut self, page: usize, cx: &mut Context<Self>) {
+        let is = &mut self.side.issues;
+        let after = match page {
+            0 => None,
+            p => match is.cursors.get(p).cloned().flatten() {
+                Some(c) => Some(c),
+                None => return,
+            },
+        };
+        is.generation += 1;
+        is.loading = true;
+        is.error = None;
+        let generation = is.generation;
+        let req = Request {
+            repo: is.repo.clone(),
+            statuses: is.statuses.is_none(),
+            with_status: !is.statuses().is_empty(),
+            state: is.state,
+            status: is.status.clone(),
+            label: is.label.clone(),
+            search: is.search.clone(),
+            after,
+        };
+        let root = self.cwd.clone();
+        let dir = root.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { fetch(&dir, req) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let is = &mut this.side.issues;
+                if is.generation != generation || this.cwd != root {
+                    return;
+                }
+                is.loading = false;
+                is.root = Some(root);
+                match result {
+                    Ok(f) => {
+                        is.repo = Some(f.repo);
+                        if f.statuses.is_some() {
+                            is.statuses = f.statuses;
+                        }
+                        is.page = page;
+                        is.total = f.page.total;
+                        is.list = f.page.issues;
+                        if let Some(o) = &mut is.opened
+                            && let Some(i) = is.list.iter().find(|i| i.number == o.number)
+                        {
+                            o.issue = i.clone();
+                        }
+                        is.cursors.resize(page + 1, None);
+                        is.cursors.push(f.page.next);
+                    }
+                    Err(e) => {
+                        is.list.clear();
+                        is.total = 0;
+                        is.error = Some(e);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Back to the first page with new filters.
+    fn refilter_issues(&mut self, cx: &mut Context<Self>) {
+        self.side.issues.opened = None;
+        self.side.issues.cursors.clear();
+        self.fetch_issues(0, cx);
+    }
+
+    /// Reads the current page again, and the statuses with it.
+    fn refresh_issues(&mut self, cx: &mut Context<Self>) {
+        self.side.issues.statuses = None;
+        let page = self.side.issues.page;
+        self.fetch_issues(page, cx);
+    }
+
+    fn go_to_issue_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.side.issues.opened = None;
+        self.fetch_issues(page, cx);
+    }
+
+    /// Shows `issue` in a dialog, reading its body and comments.
+    fn open_issue(&mut self, issue: Issue, window: &mut Window, cx: &mut Context<Self>) {
+        let number = issue.number;
+        self.side.issues.opened = Some(Opened {
+            number,
+            issue,
+            body: None,
+            comments: 0,
+            view: None,
+        });
+        let args: Vec<String> = [
+            "issue",
+            "view",
+            &number.to_string(),
+            "--json",
+            "body,author,createdAt,comments",
+        ]
+        .map(String::from)
+        .to_vec();
+        let dir = self.cwd.clone();
+        let task = cx
+            .background_executor()
+            .spawn(async move { gh(&dir, &args).and_then(|out| detail_markdown(&out)) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(o) = this
+                    .side
+                    .issues
+                    .opened
+                    .as_mut()
+                    .filter(|o| o.number == number)
+                else {
+                    return;
+                };
+                let md = match result {
+                    Ok((md, body, comments)) => {
+                        o.body = Some(body);
+                        o.comments = comments;
+                        md
+                    }
+                    Err(e) => {
+                        o.body = Some(String::new());
+                        e
+                    }
+                };
+                o.view = Some(cx.new(|cx| TextViewState::markdown(&md, cx)));
+                cx.notify();
+            });
+        })
+        .detach();
+        let this = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            this.update(cx, |this, cx| this.issue_dialog(dialog, window, cx))
+                .unwrap_or_else(|_| Dialog::new(cx))
+        });
+        cx.notify();
+    }
+
+    /// Puts the issue in the composer, ready to send.
+    fn work_on_issue(&mut self, issue: &Issue, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = self
+            .side
+            .issues
+            .opened
+            .as_ref()
+            .filter(|o| o.number == issue.number);
+        let text = work_prompt(
+            issue,
+            opened.and_then(|o| o.body.as_deref()),
+            opened.map_or(0, |o| o.comments),
+        );
+        window.close_dialog(cx);
+        self.input.update(cx, |s, cx| {
+            s.set_value(text, window, cx);
+            s.focus(window, cx);
+        });
+        if self.side.expanded {
+            self.side.expanded = false;
+        }
+        cx.notify();
+    }
+
+    fn issue_search_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(input) = &self.side.issues.search_input {
+            return input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues"));
+        let sub = cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, _, cx| {
+            let value = input.read(cx).value().trim().to_string();
+            let apply = match ev {
+                InputEvent::PressEnter { .. } => true,
+                // Cleared: show everything again.
+                InputEvent::Change => value.is_empty() && !this.side.issues.search.is_empty(),
+                _ => false,
+            };
+            if apply && value != this.side.issues.search {
+                this.side.issues.search = value;
+                this.refilter_issues(cx);
+            }
+        });
+        self._subscriptions.push(sub);
+        self.side.issues.search_input = Some(input.clone());
+        input
+    }
+
+    /// The filter for statuses of the open (or closed) issues.
+    fn render_status_filter(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let is = &self.side.issues;
+        let state = is.state;
+        let statuses: Vec<Status> = is
+            .statuses()
+            .iter()
+            .filter(|s| s.is_open() == (state == IssueState::Open))
+            .cloned()
+            .collect();
+        if statuses.is_empty() {
+            return None;
+        }
+        let current = is.status.clone();
+        let all = statuses.clone();
+        let label = current.clone().unwrap_or_else(|| "All statuses".into());
+        let this = cx.entity().downgrade();
+        Some(
+            Button::new("issue-status-filter")
+                .ghost()
+                .small()
+                .label(label)
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu.check_side(Side::Right).min_w(px(200.));
+                    let pick = |name: Option<String>| {
+                        let this = this.clone();
+                        move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                            let _ = this.update(cx, |this, cx| {
+                                if this.side.issues.status != name {
+                                    this.side.issues.status = name.clone();
+                                    this.refilter_issues(cx);
+                                }
+                            });
+                        }
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new("All statuses")
+                            .checked(current.is_none())
+                            .on_click(pick(None)),
+                    );
+                    for s in &statuses {
+                        let mark = status_mark(&s.category.key, &s.id, &all);
+                        let name = s.name.clone();
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_, cx| status_item(mark, &name, cx))
+                                .checked(current.as_deref() == Some(s.name.as_str()))
+                                .on_click(pick(Some(s.name.clone()))),
+                        );
+                    }
+                    menu
+                }),
+        )
+    }
+
+    pub(crate) fn render_issues(
+        &mut self,
+        p: &Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let search = self.issue_search_input(window, cx);
+        let status_filter = self.render_status_filter(cx);
+        let is = &self.side.issues;
+        let now = chrono::Utc::now();
+        let state = is.state;
+        let statuses = is.statuses().to_vec();
+        let (page, has_next, loading) = (is.page, is.has_next(), is.loading);
+        let first = page * PAGE + 1;
+        let shown = is.list.len();
+
+        let state_button = |s: IssueState, label: &'static str, cx: &mut Context<Self>| {
+            Button::new(("issue-state", s as usize))
+                .ghost()
+                .small()
+                .label(label)
+                .when(s == state, |b| b.bg(p.selected))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let is = &mut this.side.issues;
+                    if is.state != s {
+                        is.state = s;
+                        is.status = None;
+                        this.refilter_issues(cx);
+                    }
+                }))
+        };
+
+        let header = v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(state_button(IssueState::Open, "Open", cx))
+                    .child(state_button(IssueState::Closed, "Closed", cx))
+                    .children(status_filter)
+                    .child(div().flex_1())
+                    .when(loading, |row| {
+                        row.child(div().px_1().text_xs().text_color(p.faint).child("Loading…"))
+                    })
+                    .child(
+                        sidebar::icon_button("issues-refresh", IconName::RefreshCw, "Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_issues(cx))),
+                    ),
+            )
+            .child(
+                Input::new(&search)
+                    .h(px(36.))
+                    .cleanable(true)
+                    .prefix(Icon::new(IconName::Search).small().text_color(p.faint)),
+            )
+            .when_some(is.label.clone(), |col, label| {
+                col.child(
+                    h_flex()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child("Label")
+                        .child(
+                            Button::new("issue-label-clear")
+                                .ghost()
+                                .xsmall()
+                                .label(label)
+                                .icon(IconName::Close)
+                                .tooltip("Show every label")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.side.issues.label = None;
+                                    this.refilter_issues(cx);
+                                })),
+                        ),
+                )
+            });
+
+        let rows: Vec<AnyElement> = is
+            .list
+            .iter()
+            .enumerate()
+            .map(|(i, issue)| {
+                let open = issue.clone();
+                let chips = issue.labels().iter().enumerate().map(|(j, l)| {
+                    let name = l.name.clone();
+                    h_flex()
+                        .id(SharedString::from(format!("issue-label-{i}-{j}")))
+                        .gap_1()
+                        .px_1p5()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(p.border)
+                        .cursor_pointer()
+                        .hover(|c| c.bg(p.hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if this.side.issues.label.as_deref() != Some(&name) {
+                                this.side.issues.label = Some(name.clone());
+                                this.refilter_issues(cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(label_color(&l.color).unwrap_or(p.faint)),
+                        )
+                        .child(l.name.clone())
+                });
+                let meta = MetaView(issue.clone(), issue_mark(issue, &statuses), now);
+                let head = h_flex()
+                    .id(("issue", i))
+                    .items_start()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(8.))
+                    .cursor_pointer()
+                    .hover(|r| r.bg(p.hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_issue(open.clone(), window, cx)
+                    }))
+                    .child(
+                        div()
+                            .pt(px(3.))
+                            .child(MarkView(issue_mark(issue, &statuses))),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().child(issue.title.clone()))
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .text_xs()
+                                    .text_color(p.muted)
+                                    .child(meta)
+                                    .children(chips),
+                            ),
+                    );
+                head.into_any_element()
+            })
+            .collect();
+
+        let empty_note = if let Some(e) = &is.error {
+            Some(
+                h_flex()
+                    .items_start()
+                    .gap_2()
+                    .p_2()
+                    .text_xs()
+                    .text_color(p.muted)
+                    .child(
+                        Icon::new(IconName::CircleAlert)
+                            .small()
+                            .text_color(p.warning),
+                    )
+                    .child(div().flex_1().child(e.clone())),
+            )
+        } else if is.list.is_empty() && !loading && is.root.is_some() {
+            Some(h_flex().p_2().text_xs().text_color(p.muted).child(
+                if is.search.is_empty() && is.label.is_none() && is.status.is_none() {
+                    match state {
+                        IssueState::Open => "No open issues",
+                        IssueState::Closed => "No closed issues",
+                    }
+                } else {
+                    "No issues match"
+                },
+            ))
+        } else {
+            None
+        };
+
+        let pager = (shown > 0).then(|| {
+            h_flex()
+                .pt_2()
+                .gap_1()
+                .text_xs()
+                .text_color(p.faint)
+                .child(format!("{first}–{} of {}", first + shown - 1, is.total))
+                .child(div().flex_1())
+                .when(page > 0 || has_next, |row| {
+                    row.child(
+                        Button::new("issues-prev")
+                            .ghost()
+                            .small()
+                            .icon(IconName::ChevronLeft)
+                            .label("Previous")
+                            .disabled(page == 0 || loading)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.go_to_issue_page(page - 1, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("issues-next")
+                            .ghost()
+                            .small()
+                            .label("Next")
+                            .child(Icon::new(IconName::ChevronRight).small())
+                            .disabled(!has_next || loading)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.go_to_issue_page(page + 1, cx)
+                            })),
+                    )
+                })
+        });
+
+        div().id("issues").size_full().overflow_y_scroll().child(
+            v_flex()
+                .p_3()
+                .gap_0p5()
+                .text_sm()
+                .child(div().pb_2().child(header))
+                .children(empty_note)
+                .children(rows)
+                .children(pager),
+        )
+    }
+}
+
+impl AgentexApp {
+    /// The open issue's dialog: title and labels, the body and comments,
+    /// and its status and actions at the bottom.
+    fn issue_dialog(&mut self, dialog: Dialog, _: &mut Window, cx: &mut Context<Self>) -> Dialog {
+        let Some(o) = &self.side.issues.opened else {
+            return dialog;
+        };
+        let p = style::palette(cx);
+        let issue = o.issue.clone();
+        let statuses = self.side.issues.statuses().to_vec();
+        let body = match &o.view {
+            Some(view) => TextView::new(view).selectable(true).into_any_element(),
+            None => div()
+                .py_4()
+                .text_sm()
+                .text_color(p.faint)
+                .child("Loading…")
+                .into_any_element(),
+        };
+        let chips = issue.labels().iter().map(|l| {
+            h_flex()
+                .gap_1()
+                .px_1p5()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(p.border)
+                .child(
+                    div()
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(label_color(&l.color).unwrap_or(p.faint)),
+                )
+                .child(l.name.clone())
+        });
+        let title = v_flex()
+            .gap_1p5()
+            .pb_3()
+            .border_b_1()
+            .border_color(p.border)
+            .child(
+                h_flex()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        div()
+                            .pt(px(5.))
+                            .child(MarkView(issue_mark(&issue, &statuses))),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(issue.title.clone()),
+                    )
+                    // The dialog's own close button would take the focus
+                    // (and its ring) when it opens; this one doesn't.
+                    .child(
+                        sidebar::icon_button("issue-close", IconName::Close, "Close (Esc)")
+                            .tab_stop(false)
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .pl(px(22.))
+                    .flex_wrap()
+                    .gap_1()
+                    .text_xs()
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(p.muted)
+                    .child(MetaView(
+                        issue.clone(),
+                        issue_mark(&issue, &statuses),
+                        chrono::Utc::now(),
+                    ))
+                    .children(chips),
+            );
+        let url = issue.url.clone();
+        let work = issue.clone();
+        // The status only shows: the agent moves it as it works.
+        let mark = issue_mark(&issue, &statuses);
+        let color = mark_color(mark, cx);
+        let status = issue.status.as_ref().map(|s| {
+            h_flex()
+                .h(px(36.))
+                .px_3()
+                .gap_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(color.opacity(0.35))
+                .bg(color.opacity(0.08))
+                .text_sm()
+                .text_color(color)
+                .child(MarkView(mark))
+                .child(s.name.clone())
+        });
+        let footer = h_flex()
+            .w_full()
+            .gap_2()
+            .children(status)
+            .child(div().flex_1())
+            .child(
+                Button::new("issue-web")
+                    .ghost()
+                    .tab_stop(false)
+                    .h(px(36.))
+                    .px_3()
+                    .icon(IconName::ExternalLink)
+                    .label("Open on GitHub")
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            )
+            .child(
+                Button::new("issue-work")
+                    .primary()
+                    .tab_stop(false)
+                    .h(px(36.))
+                    .px_4()
+                    .icon(Lucide::Sparkles)
+                    .label("Work on this")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.work_on_issue(&work, window, cx)
+                    })),
+            );
+        dialog
+            .width(px(760.))
+            .close_button(false)
+            .title(title)
+            .child(div().text_sm().child(body))
+            .footer(footer)
+    }
+}
+
+/// "#142 · In review · 3m", the status in its mark's color.
+#[derive(IntoElement)]
+struct MetaView(Issue, Mark, chrono::DateTime<chrono::Utc>);
+
+impl RenderOnce for MetaView {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let MetaView(issue, mark, now) = self;
+        h_flex()
+            .gap_1()
+            .child(format!("#{}", issue.number))
+            .when_some(issue.status, |row, s| {
+                row.child("·")
+                    .child(div().text_color(mark_color(mark, cx)).child(s.name))
+            })
+            .child("·")
+            .child(age(&issue.updated_at, now))
+    }
+}
+
+/// A status in a menu: its mark and name.
+fn status_item(mark: Mark, name: &str, cx: &App) -> AnyElement {
+    h_flex()
+        .gap_2()
+        .child(render_mark(mark, cx))
+        .child(name.to_string())
+        .into_any_element()
+}
+
+/// A [`Mark`] as an element, for places without a `cx` at hand.
+#[derive(IntoElement)]
+struct MarkView(Mark);
+
+impl RenderOnce for MarkView {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        render_mark(self.0, cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Category, Issue, IssueState, Mark, Status, StatusRef, age, detail_markdown, gh_error,
+        issue_mark, label_color, page_query, parse_page, parse_statuses, search_query, status_mark,
+        work_prompt,
+    };
+
+    fn issue(n: u64) -> Issue {
+        Issue {
+            id: format!("I_{n}"),
+            number: n,
+            title: format!("Issue {n}"),
+            labels: Default::default(),
+            updated_at: String::new(),
+            url: String::new(),
+            state: "OPEN".into(),
+            state_reason: None,
+            status: None,
+        }
+    }
+
+    fn status(id: &str, name: &str, key: &str, state: &str) -> Status {
+        Status {
+            id: id.into(),
+            name: name.into(),
+            category: Category {
+                key: key.into(),
+                state: state.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn search_query_carries_the_filters() {
+        assert_eq!(
+            search_query("o/r", IssueState::Open, None, None, "  "),
+            "repo:o/r is:issue is:open sort:created-desc"
+        );
+        assert_eq!(
+            search_query(
+                "o/r",
+                IssueState::Closed,
+                Some("Not planned"),
+                Some("P1"),
+                " crash "
+            ),
+            "repo:o/r is:issue is:closed status:\"Not planned\" label:\"P1\" sort:created-desc crash"
+        );
+    }
+
+    #[test]
+    fn only_asks_for_statuses_where_they_exist() {
+        assert!(page_query(true).contains("status { id name"));
+        assert!(!page_query(false).contains("status"));
+    }
+
+    #[test]
+    fn parses_a_page_and_its_cursor() {
+        let json = br#"{"data":{"search":{"issueCount":65,
+            "pageInfo":{"endCursor":"Y3Vy","hasNextPage":true},
+            "nodes":[{"id":"I_1","number":142,"title":"Tab","url":"u","updatedAt":"2026-12-07T20:54:08Z",
+              "state":"OPEN","stateReason":null,
+              "status":{"id":"IS_kgAI","name":"In review","category":{"key":"started","state":"OPEN"}},
+              "labels":{"nodes":[{"name":"P2","color":"fbca04"}]}},{}]}}}"#;
+        let page = parse_page(json).unwrap();
+        assert_eq!(page.total, 65);
+        assert_eq!(page.next.as_deref(), Some("Y3Vy"));
+        assert_eq!(page.issues.len(), 1, "pull requests come back empty");
+        let i = &page.issues[0];
+        assert_eq!(i.labels()[0].name, "P2");
+        assert!(label_color(&i.labels()[0].color).is_some());
+        assert!(label_color("zz").is_none());
+        assert_eq!(i.status.as_ref().unwrap().name, "In review");
+
+        let last = br#"{"data":{"search":{"issueCount":1,
+            "pageInfo":{"endCursor":"Y3Vy","hasNextPage":false},"nodes":[]}}}"#;
+        assert_eq!(parse_page(last).unwrap().next, None);
+    }
+
+    #[test]
+    fn parses_statuses_or_none() {
+        let json = br#"{"data":{"repository":{"planningStatuses":{"nodes":[
+            {"id":"a","name":"Backlog","category":{"key":"backlog","state":"OPEN"}},
+            {"id":"b","name":"Done","category":{"key":"completed","state":"CLOSED"}}]}}}}"#;
+        let s = parse_statuses(json).unwrap();
+        assert_eq!(s.len(), 2);
+        assert!(s[0].is_open() && !s[1].is_open());
+        assert!(
+            parse_statuses(br#"{"data":{"repository":null}}"#)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn marks_follow_github() {
+        let all = [
+            status("p", "In progress", "started", "OPEN"),
+            status("r", "In review", "started", "OPEN"),
+        ];
+        assert_eq!(status_mark("started", "p", &all), Mark::Started(50.));
+        assert_eq!(status_mark("started", "r", &all), Mark::Started(90.));
+        assert_eq!(status_mark("backlog", "x", &all), Mark::Backlog);
+        assert_eq!(status_mark("duplicate", "x", &all), Mark::NotPlanned);
+
+        let mut i = issue(1);
+        assert_eq!(issue_mark(&i, &[]), Mark::Open);
+        i.state = "CLOSED".into();
+        assert_eq!(issue_mark(&i, &[]), Mark::Done);
+        i.state_reason = Some("NOT_PLANNED".into());
+        assert_eq!(issue_mark(&i, &[]), Mark::NotPlanned);
+        i.status = Some(StatusRef {
+            id: "r".into(),
+            name: "In review".into(),
+            category: Category {
+                key: "started".into(),
+                state: "OPEN".into(),
+            },
+        });
+        assert_eq!(issue_mark(&i, &all), Mark::Started(90.));
+    }
+
+    #[test]
+    fn detail_joins_body_and_comments() {
+        let json = br#"{"body":"Steps\n","author":{"login":"ana"},"createdAt":"2026-12-01T10:00:00Z",
+            "comments":[{"author":{"login":"bo"},"body":"Same here","createdAt":"2026-12-02T10:00:00Z"}]}"#;
+        let (md, body, comments) = detail_markdown(json).unwrap();
+        assert_eq!(body, "Steps");
+        assert_eq!(comments, 1);
+        assert!(md.starts_with("**ana** · Dec 1, 2026\n\nSteps"));
+        assert!(md.ends_with("**bo** · Dec 2, 2026\n\nSame here"));
+    }
+
+    #[test]
+    fn ages_read_like_github() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-07T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(age("2026-12-07T11:59:50Z", now), "1m");
+        assert_eq!(age("2026-12-07T09:00:00Z", now), "3h");
+        assert_eq!(age("2026-12-05T12:00:00Z", now), "2d");
+        assert_eq!(age("2026-10-01T12:00:00Z", now), "Oct 1, 2026");
+        assert_eq!(age("junk", now), "");
+    }
+
+    #[test]
+    fn gh_errors_point_at_the_fix() {
+        assert!(
+            gh_error("To get started with GitHub CLI, please run:  gh auth login")
+                .contains("Terminal")
+        );
+        assert_eq!(
+            gh_error("no git remotes found\n"),
+            "This folder isn't a GitHub repository."
+        );
+        assert_eq!(gh_error("HTTP 502\n\nretry\nx\ny"), "HTTP 502\nretry\nx");
+    }
+
+    #[test]
+    fn work_prompt_carries_the_issue() {
+        let i = issue(7);
+        assert_eq!(
+            work_prompt(&i, Some("Fix it"), 2),
+            "Work on GitHub issue #7: Issue 7\n\nFix it\n\nIt has 2 comments: `gh issue view 7 --comments`."
+        );
+        assert_eq!(
+            work_prompt(&i, None, 0),
+            "Work on GitHub issue #7: Issue 7\n\nRead it with `gh issue view 7`."
+        );
+    }
+}

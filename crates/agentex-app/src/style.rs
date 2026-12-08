@@ -86,8 +86,8 @@ pub fn palette_for(dark: bool) -> Palette {
             hover: white(0.05),
             selected: white(0.1),
             text: rgb(0xf5f5f5).into(),
-            muted: with_alpha(0xd4d4d4, 0.6),
-            faint: with_alpha(0xd4d4d4, 0.3),
+            muted: with_alpha(0xd4d4d4, 0.72),
+            faint: with_alpha(0xd4d4d4, 0.48),
             warning: rgb(0xff8a30).into(),
             success: rgb(0x46bf72).into(),
             danger: rgb(0xff5c5c).into(),
@@ -106,8 +106,8 @@ pub fn palette_for(dark: bool) -> Palette {
             hover: ink(0.04),
             selected: ink(0.06),
             text: rgb(0x171717).into(),
-            muted: with_alpha(0x171717, 0.7),
-            faint: with_alpha(0x171717, 0.4),
+            muted: with_alpha(0x171717, 0.78),
+            faint: with_alpha(0x171717, 0.55),
             warning: rgb(0xe07b00).into(),
             success: rgb(0x1e8a3e).into(),
             danger: rgb(0xe03131).into(),
@@ -157,6 +157,8 @@ pub fn apply_component_theme(cx: &mut App) {
         c.success = p.success;
         c.warning = p.warning;
         c.switch = if dark { white(0.2) } else { ink(0.15) };
+        // Dims the window behind a dialog.
+        c.overlay = hsla(0., 0., 0., if dark { 0.5 } else { 0.25 });
         c.selection = if dark {
             hsla(213. / 360., 0.9, 0.6, 0.35)
         } else {

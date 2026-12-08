@@ -37,6 +37,8 @@ icon_assets!(
         ListTodo,
         Circle,
         CircleDot,
+        CircleDashed,
+        CircleSlash,
         Server,
         Puzzle,
         Webhook,
