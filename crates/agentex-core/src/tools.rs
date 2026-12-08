@@ -121,13 +121,13 @@ fn base_specs() -> Vec<ToolSpec> {
         crate::workflow::spec(),
         ToolSpec {
             name: "bash".into(),
-            description: "Run a shell command with bash in the working directory. Use for builds, tests, git and other CLI tools. Output (stdout+stderr) is truncated to 30000 chars. Prefer the read/glob/grep tools over cat/find/grep. For commands that keep running (dev servers, watchers) set run_in_background: it returns a shell id at once; read the output later with bash_output and stop it with kill_shell.".into(),
+            description: "Run a shell command with bash in the working directory. Use for builds, tests, git and other CLI tools. Output (stdout+stderr) is truncated to 30000 chars. Prefer the read/glob/grep tools over cat/find/grep. For commands that keep running (dev servers, watchers) set run_in_background: it returns a shell id at once, and you are notified when it exits (with the end of its output); read the output sooner with bash_output and stop it with kill_shell.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "The command to run." },
                     "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 120, max 600). Ignored with run_in_background." },
-                    "run_in_background": { "type": "boolean", "description": "Start the command and return immediately with a shell id." }
+                    "run_in_background": { "type": "boolean", "description": "Start the command and return immediately with a shell id. You will be notified when it exits." }
                 },
                 "required": ["command"],
                 "additionalProperties": false
@@ -466,7 +466,7 @@ async fn bash(
     if input["run_in_background"].as_bool() == Some(true) {
         let id = state.shells.start(command, cwd)?;
         return Ok(format!(
-            "Started background shell {id}. Read its output with bash_output, stop it with kill_shell."
+            "Started background shell {id}. You will be notified when it exits; read its output sooner with bash_output, stop it with kill_shell."
         ));
     }
     let timeout = input["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 600);

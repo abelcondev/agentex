@@ -797,8 +797,8 @@ impl Agent {
         self.finish_turn(tx, cancel).await
     }
 
-    /// Runs a turn that tells the model about the background agents that
-    /// stopped. Returns false when it failed or was cancelled.
+    /// Runs a turn that tells the model about the background agents and
+    /// shells that ended. Returns false when it failed or was cancelled.
     pub async fn run_notifications(
         &mut self,
         tx: &mpsc::UnboundedSender<AgentEvent>,
@@ -923,8 +923,9 @@ impl Agent {
         }
     }
 
-    /// The notifications of the background agents that stopped, as text for
-    /// the model; their usage and file changes join this agent's.
+    /// The notifications of the background agents that stopped and the
+    /// background shells that ended, as text for the model; the usage and
+    /// file changes of the agents join this agent's.
     pub(crate) fn take_notifications(
         &mut self,
         tx: &mpsc::UnboundedSender<AgentEvent>,
@@ -932,24 +933,37 @@ impl Agent {
         if self.subagent.is_some() {
             return Vec::new();
         }
-        let done = self.subagents.take_finished();
-        if done.is_empty() {
-            return Vec::new();
-        }
         let mut blocks = Vec::new();
-        for f in done {
-            self.usage.add(f.usage);
-            checkpoint::adopt(&mut self.checkpoints, f.files, f.untracked);
-            blocks.push(Block::Text { text: f.text });
+        let done = self.subagents.take_finished();
+        if !done.is_empty() {
+            for f in done {
+                self.usage.add(f.usage);
+                checkpoint::adopt(&mut self.checkpoints, f.files, f.untracked);
+                blocks.push(Block::Text { text: f.text });
+            }
+            let _ = tx.send(AgentEvent::Usage(self.usage));
+            let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
         }
-        let _ = tx.send(AgentEvent::Usage(self.usage));
-        let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
+        blocks.extend(
+            self.state
+                .shells
+                .take_finished()
+                .into_iter()
+                .map(|text| Block::Text { text }),
+        );
         blocks
     }
 
+    /// Whether a notification waits for the model: a background agent or
+    /// shell ended and it has not been told.
+    pub(crate) fn has_notifications(&self) -> bool {
+        self.subagents.has_finished() || self.state.shells.has_finished()
+    }
+
     /// Whether a background agent is running or has a notification waiting.
+    /// Running shells don't count: a dev server may run for the whole session.
     pub fn background_busy(&self) -> bool {
-        self.subagents.busy()
+        self.subagents.busy() || self.state.shells.has_finished()
     }
 
     /// Requests and tool calls until the model stops asking for tools, the
@@ -3133,8 +3147,8 @@ pub enum Command {
     /// Sets the session's title (rename_session).
     Rename(String),
     /// Sends the waiting follow-ups, and the notifications of background
-    /// agents that stopped, if no turn is running (sent by
-    /// [`SessionHandle::follow_up`] and when a background agent stops).
+    /// agents and shells that ended, if no turn is running (sent by
+    /// [`SessionHandle::follow_up`] and when a background task ends).
     RunPending,
 }
 
@@ -3147,6 +3161,24 @@ pub struct SessionHandle {
     inbox: Inbox,
     subagents: Registry,
     shells: crate::shell::Shells,
+    /// Whether the session loop is running turns; see [`Self::working`].
+    working: tokio::sync::watch::Sender<bool>,
+}
+
+/// Marks the session loop as working while it lives.
+struct Working<'a>(&'a tokio::sync::watch::Sender<bool>);
+
+impl<'a> Working<'a> {
+    fn start(flag: &'a tokio::sync::watch::Sender<bool>) -> Self {
+        flag.send_replace(true);
+        Self(flag)
+    }
+}
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
 }
 
 impl SessionHandle {
@@ -3164,6 +3196,9 @@ impl SessionHandle {
         let subagents = agent.subagents.clone();
         subagents.set_wake(cmd_tx.downgrade());
         let shells = agent.state.shells.clone();
+        shells.set_wake(cmd_tx.downgrade());
+        let (working, _) = tokio::sync::watch::channel(false);
+        let flag = working.clone();
         rt.spawn(async move {
             // Runs `first` (if any), then the waiting follow-ups one turn
             // each, and a turn for the background agents that stopped,
@@ -3175,7 +3210,11 @@ impl SessionHandle {
                 queue: &Inbox,
                 slot: &Mutex<CancellationToken>,
                 ev_tx: &mpsc::UnboundedSender<AgentEvent>,
+                working: &tokio::sync::watch::Sender<bool>,
             ) {
+                // Set before anything is taken from a queue, so a waiter
+                // always sees work waiting or the loop working.
+                let _working = Working::start(working);
                 let mut next = first;
                 loop {
                     let prompt = match next.take() {
@@ -3189,7 +3228,7 @@ impl SessionHandle {
                                 });
                                 Some(p.prompt)
                             }
-                            None if agent.subagents.has_finished() => None,
+                            None if agent.has_notifications() => None,
                             None => return,
                         },
                     };
@@ -3231,8 +3270,12 @@ impl SessionHandle {
                     }
                 }
                 match cmd {
-                    Command::Prompt(p) => run(&mut agent, Some(p), &queue, &slot, &ev_tx).await,
-                    Command::RunPending => run(&mut agent, None, &queue, &slot, &ev_tx).await,
+                    Command::Prompt(p) => {
+                        run(&mut agent, Some(p), &queue, &slot, &ev_tx, &flag).await
+                    }
+                    Command::RunPending => {
+                        run(&mut agent, None, &queue, &slot, &ev_tx, &flag).await
+                    }
                     Command::SetMode(m) => agent.set_mode(m),
                     Command::SetProvider(p) => agent.provider = p,
                     Command::SetPermissions(p) => agent.permissions = p,
@@ -3301,6 +3344,7 @@ impl SessionHandle {
                 inbox,
                 subagents,
                 shells,
+                working,
             },
             ev_rx,
         )
@@ -3336,10 +3380,30 @@ impl SessionHandle {
         self.cancel.lock().unwrap().cancel();
     }
 
-    /// Whether a background agent is running, or stopped and not yet told
-    /// to the model: a turn about it is still to come.
+    /// Whether a background agent is running, or an agent or shell ended and
+    /// the model is not yet told: a turn about it is still to come.
     pub fn background_busy(&self) -> bool {
-        self.subagents.busy()
+        self.subagents.busy() || self.shells.has_finished()
+    }
+
+    /// Whether a background shell still runs: when it ends, a turn tells the
+    /// model. Not part of [`Self::background_busy`], which the app uses to
+    /// ask before leaving: a dev server may run for the whole session.
+    pub fn shells_running(&self) -> bool {
+        self.shells.any_running()
+    }
+
+    /// Whether the session loop is running turns (a prompt, follow-ups or
+    /// notifications) or about to: its events may still be coming, even when
+    /// [`Self::background_busy`] is false because the notifications were
+    /// just taken.
+    pub fn working(&self) -> bool {
+        *self.working.borrow()
+    }
+
+    /// Waits until the session loop is not running turns.
+    pub async fn idle(&self) {
+        let _ = self.working.subscribe().wait_for(|w| !*w).await;
     }
 
     /// What runs in the background, oldest first: shells, background

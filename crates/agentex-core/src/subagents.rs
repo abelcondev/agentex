@@ -1014,7 +1014,7 @@ pub(crate) struct Report<'a> {
     pub duration_ms: u128,
 }
 
-const NOTIFICATION: &str = "<task-notification>";
+pub(crate) const NOTIFICATION: &str = "<task-notification>";
 const NOTE: &str = "A task-notification fires each time this agent stops. You can send it another message with send_message and resume it, so the same task-id may notify more than once.";
 
 /// What the model is told when a background agent stops (ZCode's format).

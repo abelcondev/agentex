@@ -1235,7 +1235,7 @@ async fn background_shell_across_tool_calls() {
         [
             "turn_started",
             "call:bash:echo listening; sleep 30 (background)",
-            "ok:Started background shell shell_1. Read its output with bash_output, stop it with kill_shell.",
+            "ok:Started background shell shell_1. You will be notified when it exits; read its output sooner with bash_output, stop it with kill_shell.",
             "call:bash:sleep 0.3",
             "ok:(no output)",
             "call:bash_output:shell_1",
@@ -1245,6 +1245,136 @@ async fn background_shell_across_tool_calls() {
             "text:Stopped.",
             "turn_ended",
         ]
+    );
+}
+
+#[tokio::test]
+async fn background_shell_wakes_the_agent_when_it_ends() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(o_calls_sse(&[(
+            "p1",
+            "bash",
+            r#"{"command": "sleep 1; echo hi", "run_in_background": true}"#,
+        )])),
+        Reply::Sse(o_text_sse("Started it.")),
+        // The notification turn, with no user prompt.
+        Reply::Sse(o_text_sse("It printed hi.")),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("run it".into()));
+    let events = session_events(&mut rx, 2).await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:bash:sleep 1; echo hi (background)",
+            "ok:Started background shell shell_1. You will be notified when it exits; read its output sooner with bash_output, stop it with kill_shell.",
+            "text:Started it.",
+            "turn_ended",
+            "turn_started",
+            "text:It printed hi.",
+            "turn_ended",
+        ]
+    );
+    assert!(!session.background_busy());
+
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 3);
+    let body = reqs[2].text();
+    assert!(body.contains("<task-notification>"), "{body}");
+    assert!(body.contains("<task-id>shell_1</task-id>"));
+    assert!(body.contains("<status>completed</status>"));
+    assert!(body.contains(r#"Background command \"sleep 1; echo hi\" completed (exit code 0)"#));
+    assert!(body.contains("hi"));
+}
+
+/// A UI that waits for the session to settle (`-p` mode) must not see it
+/// idle while the notification turn is still to run or running.
+#[tokio::test]
+async fn session_is_not_idle_during_a_notification_turn() {
+    let dir = TempDir::new();
+    let mock = MockProvider::routed(vec![(
+        "",
+        vec![
+            Routed::Sse(o_calls_sse(&[(
+                "p1",
+                "bash",
+                r#"{"command": "sleep 0.3; echo hi", "run_in_background": true}"#,
+            )])),
+            // The shell ends while this response is still coming.
+            Routed::After(Duration::from_millis(700), o_text_sse("Started it.")),
+            Routed::After(Duration::from_millis(500), o_text_sse("It printed hi.")),
+        ],
+    )])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("run it".into()));
+    session_events(&mut rx, 1).await;
+    // Poll the way a waiting UI would.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.working() || session.background_busy() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("settles");
+    let mut rest = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        rest.extend(describe(&ev));
+    }
+    assert_eq!(
+        rest,
+        ["turn_started", "text:It printed hi.", "turn_ended"],
+        "settled before the notification turn ended"
+    );
+    // `idle` agrees.
+    tokio::time::timeout(Duration::from_secs(1), session.idle())
+        .await
+        .expect("idle");
+}
+
+#[tokio::test]
+async fn background_shell_read_to_the_end_is_not_notified() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        Reply::Sse(o_calls_sse(&[(
+            "p1",
+            "bash",
+            r#"{"command": "echo hi", "run_in_background": true}"#,
+        )])),
+        // It ends while the model waits; the model reads it to the end
+        // before the news could reach it.
+        Reply::Sse(o_calls_sse(&[
+            ("p2", "bash", r#"{"command": "sleep 0.5"}"#),
+            ("p3", "bash_output", r#"{"shell_id": "shell_1"}"#),
+        ])),
+        Reply::Sse(o_text_sse("Done.")),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("run it".into()));
+    let events = session_events(&mut rx, 1).await;
+    assert!(
+        events.contains(&"ok:hi\n[shell_1 exited with code 0]".to_string()),
+        "{events:#?}"
+    );
+    // No turn follows, and nothing is waiting.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(rx.try_recv().is_err());
+    assert!(!session.background_busy());
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 3);
+    assert!(
+        reqs.iter()
+            .all(|r| !r.text().contains("<task-notification>"))
     );
 }
 
