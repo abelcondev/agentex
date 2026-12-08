@@ -404,14 +404,45 @@ async fn run() -> Result<()> {
         )
         .await?;
         if one_shot_mode {
-            // Background agents report in turns of their own: wait for them.
-            while session.background_busy() {
-                run_turn(&session, &mut events, &mut stdin, None).await?;
-            }
+            finish_background(&session, &mut events, &mut stdin).await?;
             break;
         }
     }
     Ok(())
+}
+
+/// Background agents and shells report in turns of their own: shows them
+/// until the session is idle with nothing left to report. Checking between
+/// turns isn't enough: the loop takes the notifications and starts their
+/// turn without a pause, so the queue looks empty while that turn runs.
+async fn finish_background(
+    session: &SessionHandle,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+    stdin: &mut Input,
+) -> Result<()> {
+    loop {
+        // Read before draining: events are sent before the loop goes idle.
+        let idle = !session.working();
+        if let Ok(ev) = events.try_recv() {
+            show_events(Some(ev), session, events, stdin, None).await?;
+        } else if !idle {
+            tokio::select! {
+                ev = events.recv() => match ev {
+                    Some(ev) => show_events(Some(ev), session, events, stdin, None).await?,
+                    None => return Ok(()),
+                },
+                _ = session.idle() => {}
+            }
+        } else if session.background_busy() {
+            // A background agent still runs: its end starts a turn.
+            let Some(ev) = events.recv().await else {
+                return Ok(());
+            };
+            show_events(Some(ev), session, events, stdin, None).await?;
+        } else {
+            return Ok(());
+        }
+    }
 }
 
 /// Gives a new or resumed agent the MCP servers (restarted when its folder

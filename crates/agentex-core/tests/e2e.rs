@@ -1292,6 +1292,53 @@ async fn background_shell_wakes_the_agent_when_it_ends() {
     assert!(body.contains("hi"));
 }
 
+/// A UI that waits for the session to settle (`-p` mode) must not see it
+/// idle while the notification turn is still to run or running.
+#[tokio::test]
+async fn session_is_not_idle_during_a_notification_turn() {
+    let dir = TempDir::new();
+    let mock = MockProvider::routed(vec![(
+        "",
+        vec![
+            Routed::Sse(o_calls_sse(&[(
+                "p1",
+                "bash",
+                r#"{"command": "sleep 0.3; echo hi", "run_in_background": true}"#,
+            )])),
+            // The shell ends while this response is still coming.
+            Routed::After(Duration::from_millis(700), o_text_sse("Started it.")),
+            Routed::After(Duration::from_millis(500), o_text_sse("It printed hi.")),
+        ],
+    )])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("run it".into()));
+    session_events(&mut rx, 1).await;
+    // Poll the way a waiting UI would.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.working() || session.background_busy() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("settles");
+    let mut rest = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        rest.extend(describe(&ev));
+    }
+    assert_eq!(
+        rest,
+        ["turn_started", "text:It printed hi.", "turn_ended"],
+        "settled before the notification turn ended"
+    );
+    // `idle` agrees.
+    tokio::time::timeout(Duration::from_secs(1), session.idle())
+        .await
+        .expect("idle");
+}
+
 #[tokio::test]
 async fn background_shell_read_to_the_end_is_not_notified() {
     let dir = TempDir::new();

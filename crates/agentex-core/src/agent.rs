@@ -3161,6 +3161,24 @@ pub struct SessionHandle {
     inbox: Inbox,
     subagents: Registry,
     shells: crate::shell::Shells,
+    /// Whether the session loop is running turns; see [`Self::working`].
+    working: tokio::sync::watch::Sender<bool>,
+}
+
+/// Marks the session loop as working while it lives.
+struct Working<'a>(&'a tokio::sync::watch::Sender<bool>);
+
+impl<'a> Working<'a> {
+    fn start(flag: &'a tokio::sync::watch::Sender<bool>) -> Self {
+        flag.send_replace(true);
+        Self(flag)
+    }
+}
+
+impl Drop for Working<'_> {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
 }
 
 impl SessionHandle {
@@ -3179,6 +3197,8 @@ impl SessionHandle {
         subagents.set_wake(cmd_tx.downgrade());
         let shells = agent.state.shells.clone();
         shells.set_wake(cmd_tx.downgrade());
+        let (working, _) = tokio::sync::watch::channel(false);
+        let flag = working.clone();
         rt.spawn(async move {
             // Runs `first` (if any), then the waiting follow-ups one turn
             // each, and a turn for the background agents that stopped,
@@ -3190,7 +3210,11 @@ impl SessionHandle {
                 queue: &Inbox,
                 slot: &Mutex<CancellationToken>,
                 ev_tx: &mpsc::UnboundedSender<AgentEvent>,
+                working: &tokio::sync::watch::Sender<bool>,
             ) {
+                // Set before anything is taken from a queue, so a waiter
+                // always sees work waiting or the loop working.
+                let _working = Working::start(working);
                 let mut next = first;
                 loop {
                     let prompt = match next.take() {
@@ -3246,8 +3270,12 @@ impl SessionHandle {
                     }
                 }
                 match cmd {
-                    Command::Prompt(p) => run(&mut agent, Some(p), &queue, &slot, &ev_tx).await,
-                    Command::RunPending => run(&mut agent, None, &queue, &slot, &ev_tx).await,
+                    Command::Prompt(p) => {
+                        run(&mut agent, Some(p), &queue, &slot, &ev_tx, &flag).await
+                    }
+                    Command::RunPending => {
+                        run(&mut agent, None, &queue, &slot, &ev_tx, &flag).await
+                    }
                     Command::SetMode(m) => agent.set_mode(m),
                     Command::SetProvider(p) => agent.provider = p,
                     Command::SetPermissions(p) => agent.permissions = p,
@@ -3316,6 +3344,7 @@ impl SessionHandle {
                 inbox,
                 subagents,
                 shells,
+                working,
             },
             ev_rx,
         )
@@ -3355,6 +3384,19 @@ impl SessionHandle {
     /// the model is not yet told: a turn about it is still to come.
     pub fn background_busy(&self) -> bool {
         self.subagents.busy() || self.shells.has_finished()
+    }
+
+    /// Whether the session loop is running turns (a prompt, follow-ups or
+    /// notifications) or about to: its events may still be coming, even when
+    /// [`Self::background_busy`] is false because the notifications were
+    /// just taken.
+    pub fn working(&self) -> bool {
+        *self.working.borrow()
+    }
+
+    /// Waits until the session loop is not running turns.
+    pub async fn idle(&self) {
+        let _ = self.working.subscribe().wait_for(|w| !*w).await;
     }
 
     /// What runs in the background, oldest first: shells, background

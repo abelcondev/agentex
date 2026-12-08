@@ -97,14 +97,18 @@ impl Outcome {
 fn notification(id: &str, command: &str, outcome: &Outcome, buf: &OutputBuf) -> String {
     use crate::subagents::escape;
     let (status, ending) = outcome.status();
-    let tail = crate::tasks::tail(&buf.text, MAX_NOTIFY_BYTES);
-    let omitted = buf.start + buf.text.len() - tail.len();
+    // Only what the model has not read: the rest it already has.
+    let unread = &buf.text[buf.read.max(buf.start) - buf.start..];
+    let tail = crate::tasks::tail(unread, MAX_NOTIFY_BYTES);
+    let omitted = buf.start.saturating_sub(buf.read) + unread.len() - tail.len();
     let mut result = String::new();
     if omitted > 0 {
-        result.push_str(&format!("[{omitted} earlier bytes of output omitted]\n"));
+        result.push_str(&format!(
+            "[{omitted} earlier unread bytes of output omitted]\n"
+        ));
     }
     result.push_str(if tail.trim().is_empty() {
-        "(no output)"
+        "(no new output)"
     } else {
         tail.trim_end()
     });
@@ -687,13 +691,20 @@ mod tests {
         let dir = std::env::temp_dir();
         let (shells, _tx, mut rx) = waking();
         let id = shells.start("echo up; sleep 30", &dir).unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Its output arrived, so the stop can't beat the echo.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while shells.tasks()[0].output != "up\n" {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("output");
         assert!(shells.stop(&id));
         assert!(rx.recv().await.is_some());
         let text = shells.take_finished().remove(0);
         assert!(text.contains("<status>killed</status>"), "{text}");
         assert!(text.contains("\" was stopped"), "{text}");
-        assert!(text.contains("up"), "{text}");
+        assert!(text.contains("<result>up</result>"), "{text}");
     }
 
     #[tokio::test]
@@ -713,7 +724,7 @@ mod tests {
         // The buffer is twice the cap plus "end"; the cap's worth stays.
         let omitted = MAX_NOTIFY_BYTES + 3;
         assert!(
-            text.contains(&format!("[{omitted} earlier bytes")),
+            text.contains(&format!("[{omitted} earlier unread bytes")),
             "{}",
             &text[..300]
         );
@@ -724,6 +735,19 @@ mod tests {
             &text[text.len() - 100..]
         );
         assert!(text.len() < MAX_NOTIFY_BYTES + 600);
+    }
+
+    #[test]
+    fn notification_skips_what_the_model_read() {
+        let mut buf = OutputBuf::default();
+        buf.push("old\n");
+        buf.take_new();
+        buf.push("new\n");
+        let text = notification("shell_1", "x", &Outcome::Code(0), &buf);
+        assert!(text.contains("<result>new</result>"), "{text}");
+        buf.take_new();
+        let text = notification("shell_1", "x", &Outcome::Code(0), &buf);
+        assert!(text.contains("<result>(no new output)</result>"), "{text}");
     }
 
     #[test]
