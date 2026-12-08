@@ -97,41 +97,63 @@ fn builtin_dir() -> PathBuf {
 
 /// Writes each built-in plugin to `dir/<name>/` unless it is there as it
 /// ships (a changed one is written anew, so no stale file stays); their
-/// folders.
+/// folders. Sessions and threads may discover plugins at the same time: one
+/// thread of a process writes at a time, and a plugin is written to a
+/// folder of its own and then renamed into place, so another process never
+/// sees half of one.
 fn install_builtins(dir: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
+    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     let mut roots = Vec::new();
     for (name, files) in BUILTINS {
         let root = dir.join(name);
-        let current = files
-            .iter()
-            .all(|f| std::fs::read_to_string(root.join(f.path)).is_ok_and(|t| t == f.text));
-        if !current {
-            let written = (|| -> std::io::Result<()> {
-                if root.exists() {
-                    std::fs::remove_dir_all(&root)?;
-                }
-                for f in *files {
-                    let path = root.join(f.path);
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(&path, f.text)?;
-                    #[cfg(unix)]
-                    if f.executable {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-                    }
-                }
-                Ok(())
-            })();
-            if let Err(e) = written {
-                warnings.push(format!("built-in plugin {name}: {}: {e}", root.display()));
-                continue;
-            }
+        let current = |root: &Path| {
+            files
+                .iter()
+                .all(|f| std::fs::read_to_string(root.join(f.path)).is_ok_and(|t| t == f.text))
+        };
+        if !current(&root)
+            && let Err(e) = write_builtin(dir, name, files)
+            && !current(&root)
+        {
+            warnings.push(format!("built-in plugin {name}: {}: {e}", root.display()));
+            continue;
         }
         roots.push(root);
     }
     roots
+}
+
+/// Writes built-in plugin `name` to a scratch folder in `dir`, then puts it
+/// in place of `dir/<name>`.
+fn write_builtin(dir: &Path, name: &str, files: &[File]) -> std::io::Result<()> {
+    let tag = format!("{}-{:?}", std::process::id(), std::thread::current().id())
+        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "");
+    let fresh = dir.join(format!(".{name}.new-{tag}"));
+    let old = dir.join(format!(".{name}.old-{tag}"));
+    let _ = std::fs::remove_dir_all(&fresh);
+    for f in files {
+        let path = fresh.join(f.path);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, f.text)?;
+        #[cfg(unix)]
+        if f.executable {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+        }
+    }
+    let root = dir.join(name);
+    if root.exists() {
+        std::fs::rename(&root, &old)?;
+    }
+    let placed = std::fs::rename(&fresh, &root);
+    let _ = std::fs::remove_dir_all(&old);
+    if placed.is_err() {
+        let _ = std::fs::remove_dir_all(&fresh);
+    }
+    placed
 }
 /// Manifest components ZCode reports but does not run.
 const UNSUPPORTED: &[&str] = &["channels", "lspServers", "outputStyles", "settings"];
@@ -985,6 +1007,31 @@ mod tests {
         );
         let plugins = discover_from(&config, Some(&builtins));
         assert!(plugins.find("chrome-devtools@builtin").unwrap().enabled);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn built_ins_written_by_many_threads_at_once() {
+        let dir = tmp("builtin-race");
+        let config = dir.join("config");
+        let builtins = dir.join("builtin");
+        let runs: Vec<_> = (0..16)
+            .map(|_| {
+                let (config, builtins) = (config.clone(), builtins.clone());
+                std::thread::spawn(move || discover_from(&config, Some(&builtins)))
+            })
+            .collect();
+        for run in runs {
+            let plugins = run.join().unwrap();
+            assert!(plugins.warnings.is_empty(), "{:?}", plugins.warnings);
+            assert!(plugins.find("chrome-devtools@builtin").is_some());
+        }
+        // Only the plugin is left: no scratch folders.
+        let names: Vec<String> = std::fs::read_dir(&builtins)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["chrome-devtools"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
