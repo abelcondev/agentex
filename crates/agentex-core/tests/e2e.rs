@@ -4933,3 +4933,197 @@ async fn claude_code_engine_questions_plans_subagents_and_compact() {
     assert_eq!(agent.history.len(), before);
     assert_eq!(agent.context_tokens, 300);
 }
+
+/// A `claude` with a background task: "start" runs one and answers; half a
+/// second later it ends and Claude Code starts a turn on its own, like the
+/// real CLI. "late" answers and then starts such a turn that is still running
+/// (no `result` yet) when the next prompt is written. Any other prompt is
+/// answered with its text.
+const FAKE_CLAUDE_BACKGROUND: &str = r#"#!/usr/bin/env python3
+import json, sys, threading, time, os
+lock = threading.Lock()
+def out(o):
+    with lock:
+        sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def text(t):
+    out({"type": "stream_event", "parent_tool_use_id": None, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": t}}})
+    out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": t}]}})
+def result():
+    out({"type": "result", "subtype": "success", "is_error": False, "result": "done", "usage": {"input_tokens": 1, "output_tokens": 1}})
+def init():
+    out({"type": "system", "subtype": "init", "session_id": "cc-1"})
+task = {"task_id": "b1", "run_id": "r1", "task_type": "local_bash", "description": "sleep and say hi", "start_time": 1000}
+def ends():
+    time.sleep(0.5)
+    open("b1.output", "w").write("hi from the task\n")
+    out({"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"status": "completed", "end_time": 2000}})
+    out({"type": "system", "subtype": "task_notification", "task_id": "b1", "tool_use_id": "t1", "status": "completed",
+         "output_file": os.path.abspath("b1.output"), "summary": "sleep and say hi"})
+    out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+    init(); text("background done"); result()
+def late():
+    time.sleep(0.2)
+    init(); text("late work")
+    time.sleep(1.0)
+    result()
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "control_request":
+        if m["request"]["subtype"] == "stop_task":
+            open("stopped.txt", "w").write(m["request"]["task_id"])
+        if m["request"]["subtype"] == "interrupt":
+            open("interrupted.txt", "w").write("yes")
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+        continue
+    if m["type"] != "user":
+        continue
+    prompt = m["message"]["content"][-1]["text"]
+    init()
+    if prompt == "start":
+        out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sleep 1; echo hi", "run_in_background": True}}]}})
+        out({"type": "system", "subtype": "background_tasks_changed", "tasks": [task]})
+        out({"type": "system", "subtype": "task_started", "task_id": "b1", "tool_use_id": "t1", "description": "sleep and say hi", "is_backgrounded": True, "task_type": "local_bash"})
+        out({"type": "user", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "started b1"}]}})
+        text("started")
+        result()
+        threading.Thread(target=ends).start()
+    elif prompt == "late":
+        text("late started")
+        result()
+        threading.Thread(target=late).start()
+    else:
+        text("reply:" + prompt)
+        result()
+"#;
+
+fn fake_claude(dir: &TempDir, script: &str) -> Agent {
+    use std::os::unix::fs::PermissionsExt;
+    isolate_sessions();
+    let path = dir.path().join("fake-claude");
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = ProviderConfig::new("cc", ApiKind::ClaudeCode, path.to_str().unwrap(), "opus");
+    Agent::new(cfg, dir.path().to_path_buf())
+}
+
+#[tokio::test]
+async fn claude_code_turns_it_starts_by_itself_run_live() {
+    let dir = TempDir::new();
+    let agent = fake_claude(&dir, FAKE_CLAUDE_BACKGROUND);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("start".into()));
+    // The second turn is nobody's prompt: the task ended.
+    let events = allowed_events(&mut rx, 2).await;
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "call:bash:sleep 1; echo hi (background)",
+            "ok:started b1",
+            "text:started",
+            "turn_ended",
+            "turn_started",
+            "text:background done",
+            "turn_ended",
+        ]
+    );
+    // The Tasks tab has the task, with how it ended and its output.
+    let tasks = session.tasks();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let t = &tasks[0];
+    assert_eq!(t.id, "b1");
+    assert_eq!(t.kind, agentex_core::tasks::TaskKind::Shell);
+    assert_eq!(t.title, "sleep and say hi");
+    assert!(!t.running);
+    assert_eq!(t.status, "completed");
+    assert_eq!(t.started_ms, 1000);
+    assert_eq!(t.output, "hi from the task\n");
+    assert!(!session.stop_task("b1"), "it ended already");
+
+    // The next prompt gets its own answer: nothing is left over.
+    session.send(Command::Prompt("next".into()));
+    let events = allowed_events(&mut rx, 1).await;
+    assert_eq!(events, ["turn_started", "text:reply:next", "turn_ended"]);
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_prompt_during_a_turn_claude_code_started_waits_for_its_result() {
+    let dir = TempDir::new();
+    let mut agent = fake_claude(&dir, FAKE_CLAUDE_BACKGROUND);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assert!(agent.run_turn("late", &tx, &CancellationToken::new()).await);
+    // Its own turn starts (init, text) but does not end for a second.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        agent
+            .run_turn("after", &tx, &CancellationToken::new())
+            .await
+    );
+    drop(tx);
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.extend(describe(&ev));
+    }
+    // The first `result` ended the turn it belongs to, not the prompt's.
+    assert_eq!(
+        events,
+        [
+            "turn_started",
+            "text:late started",
+            "turn_ended",
+            "turn_started",
+            "text:late work",
+            "text:reply:after",
+            "turn_ended",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cancel_interrupts_a_turn_claude_code_started() {
+    let dir = TempDir::new();
+    let agent = fake_claude(&dir, FAKE_CLAUDE_BACKGROUND);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("start".into()));
+    allowed_events(&mut rx, 2).await;
+    session.send(Command::Prompt("late".into()));
+    allowed_events(&mut rx, 1).await;
+    // "late" starts a turn of its own that ends after a second: cancel it.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    session.cancel();
+    let events = allowed_events(&mut rx, 1).await;
+    assert_eq!(events[0], "turn_started", "{events:?}");
+    assert_eq!(events.last().unwrap(), "turn_ended", "{events:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("interrupted.txt")).unwrap(),
+        "yes"
+    );
+}
+
+#[tokio::test]
+async fn stopping_a_claude_code_task_asks_the_process() {
+    let dir = TempDir::new();
+    let agent = fake_claude(&dir, FAKE_CLAUDE_BACKGROUND);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("start".into()));
+    // The first turn is over; the task ends half a second later.
+    let first = allowed_events(&mut rx, 1).await;
+    assert_eq!(first.last().unwrap(), "turn_ended");
+    let tasks = session.tasks();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    assert!(tasks[0].running);
+    assert!(session.stop_task("b1"));
+    assert!(!session.stop_task("nope"));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !dir.path().join("stopped.txt").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stop_task was not sent");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("stopped.txt")).unwrap(),
+        "b1"
+    );
+}
