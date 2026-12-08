@@ -111,7 +111,7 @@ impl Section {
             }
             Section::Mcp => "Model Context Protocol servers whose tools the agent can use.",
             Section::Plugins => {
-                "Local plugins bundle skills, commands, agents, hooks and MCP servers. Changes apply to new sessions."
+                "Plugins bundle skills, commands, agents, hooks and MCP servers. Built-in ones ship with agentex and start off. Changes apply to new sessions."
             }
             Section::Skills => "Instructions the agent loads when a task calls for them.",
             Section::Hooks => "Commands that run on agent events, such as before a tool call.",
@@ -748,56 +748,70 @@ impl SettingsView {
 
     fn render_plugins(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let plugins = &self.data.plugins;
-        let list: AnyElement = if plugins.plugins.is_empty() {
+        let (builtin, installed): (Vec<_>, Vec<_>) = plugins
+            .plugins
+            .iter()
+            .enumerate()
+            .partition(|(_, p)| p.builtin);
+        let list = |items: Vec<(usize, &plugins::Plugin)>, cx: &mut Context<Self>| {
+            card(p).children(items.into_iter().enumerate().map(|(row_ix, (ix, plugin))| {
+                let id = plugin.id.clone();
+                let on = plugin.enabled;
+                row(("plugin", ix), row_ix, p)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                h_flex().gap_2().text_sm().child(plugin.name.clone()).child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.faint)
+                                        .child(format!("v{}", plugin.version)),
+                                ),
+                            )
+                            .children(plugin.description.clone().map(|d| {
+                                div().text_xs().text_color(p.muted).line_clamp(2).child(d)
+                            }))
+                            .when(!plugin.builtin, |d| {
+                                d.child(mono_line(home_relative(&plugin.root), p, &self.mono))
+                            }),
+                    )
+                    .child(
+                        Switch::new(("plugin-switch", ix))
+                            .checked(on)
+                            .small()
+                            .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                this.toggle_plugin(id.clone(), *checked, cx)
+                            })),
+                    )
+            }))
+        };
+        let installed_list: AnyElement = if installed.is_empty() {
             empty(
                 "No plugins. Put a plugin folder in ~/.config/agentex/plugins/ or list it in [plugins] dirs.",
                 p,
             )
             .into_any_element()
         } else {
-            card(p)
-                .children(plugins.plugins.iter().enumerate().map(|(ix, plugin)| {
-                    let id = plugin.id.clone();
-                    let on = plugin.enabled;
-                    row(("plugin", ix), ix, p)
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .child(
-                                    h_flex().gap_2().text_sm().child(plugin.name.clone()).child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(p.faint)
-                                            .child(format!("v{}", plugin.version)),
-                                    ),
-                                )
-                                .children(plugin.description.clone().map(|d| {
-                                    div().text_xs().text_color(p.muted).line_clamp(2).child(d)
-                                }))
-                                .child(mono_line(home_relative(&plugin.root), p, &self.mono)),
-                        )
-                        .child(
-                            Switch::new(("plugin-switch", ix))
-                                .checked(on)
-                                .small()
-                                .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                                    this.toggle_plugin(id.clone(), *checked, cx)
-                                })),
-                        )
-                }))
-                .into_any_element()
+            list(installed, cx).into_any_element()
         };
+        let builtin_list = (!builtin.is_empty()).then(|| list(builtin, cx));
         v_flex()
             .gap_2()
-            .child(subheading("Installed", Some(user_file()), p))
             .children(
                 plugins
                     .warnings
                     .iter()
                     .map(|w| error_text(w, p).into_any_element()),
             )
-            .child(list)
+            .when_some(builtin_list, |d, l| {
+                d.child(subheading("Built-in", None, p))
+                    .child(l)
+                    .child(div().h_2())
+            })
+            .child(subheading("Installed", Some(user_file()), p))
+            .child(installed_list)
             .into_any_element()
     }
 

@@ -726,6 +726,24 @@ each brings; `/plugins disable <id>` and `/plugins enable <id>` (ids are
 `<name>@inline`) save the switch in the config. Changes apply to new
 sessions; a plugin that fails to load is reported when the session starts.
 
+
+#### Built-in plugins
+
+Some plugins ship with agentex. They are written to
+`~/.local/share/agentex/plugins/builtin/<name>/`, named `<name>@builtin`, and
+start off: turn them on in Settings › Plugins (the Built-in group) or with
+`/plugins enable <name>`.
+
+- **chrome-devtools**: [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp)
+  on Chrome for Testing, with a skill for checking web UIs (snapshot first,
+  screenshots to judge looks, console and network for errors). It runs
+  through `npx`, so it needs Node.js 20 or later. Chrome for Testing is used
+  from `~/.cache/chrome-for-testing` (the newest there; `AGENTEX_CFT_DIR`
+  changes the folder) and, when missing, installed there in the background
+  with `@puppeteer/browsers`: the first browser call may fail while it
+  downloads. Each run gets a fresh profile (`--isolated`) at 1440x900, and
+  the server's usage statistics and CrUX lookups are off.
+
 ### Memory
 
 As in ZCode, the agent keeps a persistent file-based memory per project in
