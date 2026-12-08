@@ -4523,7 +4523,7 @@ async fn expert_runs_every_phase_as_a_turn() {
 /// reports it. It records its arguments and how many prompts it got.
 const FAKE_CLAUDE: &str = r#"#!/usr/bin/env python3
 import json, sys
-open("args.txt", "a").write(" ".join(sys.argv[1:]) + "\n")
+open("args.txt", "a").write(" ".join(a.replace("\n", " ") for a in sys.argv[1:]) + "\n")
 def out(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 turns = 0
@@ -4645,7 +4645,8 @@ async fn claude_code_engine_maps_events_and_permissions() {
     drain.await.unwrap();
     let args = std::fs::read_to_string(dir.path().join("args.txt")).unwrap();
     let second = args.lines().nth(1).unwrap();
-    assert!(second.contains("--model sonnet --resume cc-1"), "{second}");
+    assert!(second.contains("--model sonnet "), "{second}");
+    assert!(second.ends_with("--resume cc-1"), "{second}");
 }
 
 /// A `claude` that asks a question, enters plan mode and shows a plan, runs

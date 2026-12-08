@@ -880,6 +880,7 @@ impl Agent {
                 }
                 let (text, skills) =
                     crate::prompt::context_parts(&self.cwd, self.memory.as_deref());
+                let text = format!("\n\n{}{text}", crate::prompt::PARTNER);
                 self.session_context = Some((crate::prompt::wrap_context(&text), today));
                 self.context_skills = skills;
             }
@@ -3441,6 +3442,28 @@ mod tests {
         profile.model = Some("deepseek-flash".into());
         let p = subagent_provider(Some(&config), &deepseek, &profile);
         assert_eq!(p.model, "deepseek-flash");
+    }
+
+    #[test]
+    fn only_the_main_agent_gets_the_partner_section() {
+        let provider = crate::config::ProviderConfig::new(
+            "deepseek",
+            crate::config::ApiKind::Openai,
+            "http://h",
+            "m",
+        );
+        let mut main = Agent::new(provider, std::env::temp_dir());
+        main.main_context();
+        let (context, _) = main.session_context.clone().unwrap();
+        assert!(context.contains(crate::prompt::PARTNER));
+        let general = subagents::Catalog::built_in()
+            .find(subagents::GENERAL)
+            .unwrap()
+            .clone();
+        let child = main.subagent_for("task".into(), general);
+        let (context, _) = child.session_context.clone().unwrap();
+        assert!(!context.contains("engineering partner"));
+        assert!(!crate::prompt::system_prompt().contains("engineering partner"));
     }
 
     #[test]
