@@ -1,0 +1,7 @@
+{
+  "name": "chrome-devtools",
+  "version": "1.0.0",
+  "description": "Drive Chrome for Testing through Chrome DevTools MCP: open and navigate pages, click and type, take snapshots and screenshots, read the console and network, and check the performance of web apps and local dev servers. Installs Chrome for Testing when it is missing.",
+  "author": { "name": "agentex" },
+  "license": "MIT"
+}
