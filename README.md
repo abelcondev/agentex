@@ -460,6 +460,19 @@ rules and MCP servers stay out; the only MCP servers it gets are agentex's
 login, its built-in tools and the project's CLAUDE.md still apply. Your
 Claude Code setup is untouched outside agentex.
 
+Claude orchestrates with agentex's subagents. Its own `Agent` tool is off;
+in its place agentex passes an in-process MCP server, `agentex`, with the
+`agent` and `send_message` tools (an SDK server: its messages travel on the
+same stdin/stdout as the rest, no port or extra process). An `agent` call
+runs like agentex's own: the subagent types are agentex's (built-ins, yours,
+the project's, plugins'), each on the model set for it in
+[`[agents]`](#a-model-and-effort-per-agent), so Claude Opus can orchestrate
+on your subscription while DeepSeek implements. Its tool calls show under
+the call, its permission prompts reach you, several run at once, and a
+background one's notification goes to Claude as the next message. A
+subagent that runs on `claude-code` itself gets its own `claude` process,
+without the bridge.
+
 ```sh
 agentex --provider claude-code --model sonnet
 ```

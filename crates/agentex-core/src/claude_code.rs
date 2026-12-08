@@ -203,11 +203,14 @@ pub struct Options {
     /// agentex's MCP servers (the config's and the plugins'), the only ones
     /// it runs.
     pub mcp_servers: BTreeMap<String, ServerConfig>,
+    /// It gets agentex's subagents through the bridge (see
+    /// [`crate::bridge`]): the main agent, not a subagent.
+    pub bridge: bool,
 }
 
 /// The `--mcp-config` JSON of `servers`. Names keep letters, digits, `-` and
 /// `_` (`plugin:kit:db` → `plugin_kit_db`), as Claude Code takes them.
-pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>) -> Value {
+pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>, bridge: bool) -> Value {
     let mut out = serde_json::Map::new();
     for (name, s) in servers {
         let name: String = name
@@ -224,6 +227,9 @@ pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>) -> Value {
             name,
             json!({ "type": "stdio", "command": s.command, "args": s.args, "env": s.env }),
         );
+    }
+    if bridge {
+        out.insert(crate::bridge::SERVER.into(), crate::bridge::config());
     }
     json!({ "mcpServers": out })
 }
@@ -268,7 +274,14 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
     ]
     .map(String::from)
     .into();
-    args.push(mcp_config(&options.mcp_servers).to_string());
+    args.push(mcp_config(&options.mcp_servers, options.bridge).to_string());
+    args.extend(["--disallowedTools".into(), "Agent".into()]);
+    if options.bridge {
+        args.extend([
+            "--allowedTools".into(),
+            format!("{},{}", crate::bridge::AGENT, crate::bridge::SEND),
+        ]);
+    }
     let model = options.model.trim();
     if !model.is_empty() && model != "default" {
         args.extend(["--model".into(), model.into()]);
@@ -439,10 +452,11 @@ pub fn translate(name: &str, input: &Value) -> (String, Value) {
         "AskUserQuestion" => crate::ask::TOOL,
         "EnterPlanMode" => crate::plan::ENTER_TOOL,
         "ExitPlanMode" => crate::plan::EXIT_TOOL,
-        "Task" | "Agent" => {
+        "Task" | "Agent" | crate::bridge::AGENT => {
             // Its `prompt` would show as the row's summary otherwise.
             crate::tools::AGENT_TOOL
         }
+        crate::bridge::SEND => crate::subagents::SEND_TOOL,
         "BashOutput" => "bash_output",
         "KillShell" | "KillBash" => "kill_shell",
         other => return (other.to_string(), input),
@@ -605,6 +619,24 @@ fn is_tool_results(m: &Message) -> bool {
 /// process: collects the history and sends events.
 struct Turn<'a> {
     tx: &'a mpsc::UnboundedSender<AgentEvent>,
+    /// Where the bridge's subagent runs report when they finish.
+    bridge: mpsc::UnboundedSender<BridgeDone>,
+}
+
+/// A subagent the bridge started.
+enum Launched {
+    /// Its run, to answer the call when it finishes.
+    Foreground(crate::agent::SubagentRun),
+    /// It runs in the background as this agent id.
+    Background(String),
+}
+
+/// A bridge `agent` call that finished: the control request and JSON-RPC id
+/// to answer.
+struct BridgeDone {
+    request_id: String,
+    rpc_id: Value,
+    done: crate::agent::SubagentDone,
 }
 
 impl Agent {
@@ -673,6 +705,7 @@ impl Agent {
                 .as_ref()
                 .map(|m| m.configs().clone())
                 .unwrap_or_default(),
+            bridge: self.subagent.is_none(),
             ..self.claude_subagent.clone()
         }
     }
@@ -706,6 +739,160 @@ impl Agent {
         Ok(engine)
     }
 
+    /// The bridge's tools: agentex's `agent`, listing this project's agent
+    /// types, and `send_message`.
+    fn bridge_tools(&self) -> Vec<crate::provider::ToolSpec> {
+        let catalog = crate::subagents::discover(&self.cwd);
+        vec![
+            catalog.agent_spec(&crate::tools::specs()),
+            crate::subagents::send_spec(),
+        ]
+    }
+
+    /// Answers a message to the bridge: at once, or when the subagent it
+    /// starts finishes (see [`Self::bridge_finished`]).
+    async fn bridge_message(
+        &mut self,
+        request_id: String,
+        message: &Value,
+        turn: &Turn<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let reply = match crate::bridge::handle(message, &self.bridge_tools()) {
+            crate::bridge::Reply::Now(v) => v,
+            crate::bridge::Reply::Call {
+                id,
+                tool,
+                input,
+                tool_use_id,
+            } => {
+                let call_id = tool_use_id.clone().unwrap_or_default();
+                let outcome = if tool == crate::subagents::SEND_TOOL {
+                    self.send_message(&call_id, &input, turn.tx)
+                } else {
+                    match self.bridge_agent(&input, tool_use_id, turn, cancel).await {
+                        Ok(Launched::Foreground(started)) => {
+                            let bridge = turn.bridge.clone();
+                            tokio::spawn(async move {
+                                let done = started.await;
+                                let _ = bridge.send(BridgeDone {
+                                    request_id,
+                                    rpc_id: id,
+                                    done,
+                                });
+                            });
+                            return Ok(());
+                        }
+                        Ok(Launched::Background(agent_id)) => {
+                            Ok(crate::subagents::launched(&agent_id))
+                        }
+                        Err(e) => Err(e),
+                    }
+                };
+                match outcome {
+                    Ok(text) => crate::bridge::result(id, &text, false),
+                    Err(e) => crate::bridge::result(id, &format!("{e:#}"), true),
+                }
+            }
+        };
+        self.claude
+            .as_mut()
+            .expect("running")
+            .respond(&request_id, json!({ "mcp_response": reply }))
+            .await
+    }
+
+    /// Starts the subagent an `agent` call asks for.
+    async fn bridge_agent(
+        &mut self,
+        input: &Value,
+        tool_use_id: Option<String>,
+        turn: &Turn<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Launched> {
+        // Subagents get agentex's MCP tools too.
+        if let Some(mcp) = self.mcp.clone() {
+            mcp.wait().await;
+            self.specs = crate::tools::specs();
+            self.specs.extend(mcp.specs());
+        }
+        let catalog = crate::subagents::discover(&self.cwd);
+        let launch = crate::agent::parse_launch(input, &catalog)?;
+        self.check_mcp_servers(&launch.profile)?;
+        let agent_id = self.subagents.new_id();
+        let child = self.subagent_for(launch.description, launch.profile);
+        if launch.background {
+            let inbox = crate::followup::Inbox::default();
+            self.subagents.running(&agent_id, inbox.clone());
+            crate::agent::spawn_background(
+                self.subagents.clone(),
+                child,
+                launch.prompt,
+                agent_id.clone(),
+                tool_use_id.unwrap_or_default(),
+                inbox,
+                turn.tx.clone(),
+            );
+            return Ok(Launched::Background(agent_id));
+        }
+        Ok(Launched::Foreground(crate::agent::run_subagent(
+            child,
+            launch.prompt,
+            agent_id,
+            tool_use_id,
+            turn.tx.clone(),
+            cancel.clone(),
+        )))
+    }
+
+    /// Answers the `agent` call of a subagent run that finished, and keeps
+    /// the agent for send_message.
+    async fn bridge_finished(
+        &mut self,
+        finished: BridgeDone,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<()> {
+        let BridgeDone {
+            request_id,
+            rpc_id,
+            mut done,
+        } = finished;
+        self.adopt(&mut done.agent);
+        self.subagents.park(&done.id, done.agent);
+        let _ = tx.send(AgentEvent::Usage(self.usage));
+        let reply = crate::bridge::result(rpc_id, &done.content, done.is_error);
+        match self.claude.as_mut() {
+            Some(engine) => {
+                engine
+                    .respond(&request_id, json!({ "mcp_response": reply }))
+                    .await
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Tells Claude Code about the background agents that stopped, in a turn
+    /// of their own; see [`Agent::run_notifications`].
+    pub(crate) async fn claude_code_notifications(
+        &mut self,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let text: Vec<String> = self
+            .take_notifications(tx)
+            .into_iter()
+            .filter_map(|b| match b {
+                Block::Text { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        if text.is_empty() {
+            return true;
+        }
+        self.claude_code(&text.join("\n\n"), &[], true, tx, cancel)
+            .await
+    }
+
     /// Puts the user's prompt in the history.
     fn record_prompt(&mut self, text: &str, images: &[ImageSource]) {
         let mut content: Vec<Block> = images
@@ -732,12 +919,17 @@ impl Agent {
         if record {
             self.record_prompt(text, images);
         }
-        let turn = Turn { tx };
+        let (bridge, mut bridge_done) = mpsc::unbounded_channel();
+        let turn = Turn { tx, bridge };
         let mut interrupted = false;
         let mut deadline: Option<tokio::time::Instant> = None;
         loop {
             let engine = self.claude.as_mut().expect("started above");
             let line = tokio::select! {
+                Some(done) = bridge_done.recv() => {
+                    self.bridge_finished(done, tx).await?;
+                    continue;
+                }
                 _ = cancel.cancelled(), if !interrupted => {
                     interrupted = true;
                     deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
@@ -926,9 +1118,11 @@ impl Agent {
                                 id: id.clone(),
                                 summary: crate::tools::summarize_in(&name, &input, &self.cwd),
                                 diff: crate::diff::for_call(&name, &input, &self.cwd),
+                                color: (name == crate::tools::AGENT_TOOL)
+                                    .then(|| crate::subagents::color(&self.cwd, &input))
+                                    .flatten(),
                                 name: name.clone(),
                                 input: input.clone(),
-                                color: None,
                             });
                             append(
                                 &mut self.history,
@@ -974,6 +1168,11 @@ impl Agent {
                         .as_mut()
                         .expect("running")
                         .respond(&id, response)
+                        .await?;
+                } else if req["subtype"] == "mcp_message"
+                    && req["server_name"] == crate::bridge::SERVER
+                {
+                    self.bridge_message(id, &req["message"], turn, cancel)
                         .await?;
                 } else {
                     self.claude
@@ -1178,6 +1377,9 @@ mod tests {
             a.windows(2)
                 .any(|w| w == ["--mcp-config", r#"{"mcpServers":{}}"#])
         );
+        // Its own Agent tool is always off; no bridge for a subagent.
+        assert!(a.windows(2).any(|w| w == ["--disallowedTools", "Agent"]));
+        assert!(!a.contains(&"--allowedTools".to_string()));
         let options = Options {
             model: "opus".into(),
             effort: Some("high".into()),
@@ -1191,6 +1393,7 @@ mod tests {
                     env: BTreeMap::new(),
                 },
             )]),
+            bridge: true,
         };
         let a = args(&options, Mode::Bypass, Some("abc"));
         assert!(a.windows(2).any(|w| w == ["--model", "opus"]));
@@ -1206,6 +1409,15 @@ mod tests {
             config["mcpServers"]["plugin_kit_db"],
             json!({ "type": "stdio", "command": "db-mcp", "args": ["--ro"], "env": {} })
         );
+        assert_eq!(
+            config["mcpServers"]["agentex"],
+            json!({ "type": "sdk", "name": "agentex" })
+        );
+        assert!(a.windows(2).any(|w| w
+            == [
+                "--allowedTools",
+                "mcp__agentex__agent,mcp__agentex__send_message"
+            ]));
         assert!(
             a.windows(2)
                 .any(|w| w == ["--permission-mode", "bypassPermissions"])

@@ -281,7 +281,7 @@ pub struct Agent {
     always_allow: HashSet<String>,
     /// Allow, deny and ask rules from the config files.
     permissions: Permissions,
-    specs: Vec<ToolSpec>,
+    pub(crate) specs: Vec<ToolSpec>,
     /// web_search's API when the provider has no native search.
     search_api: Option<SearchApi>,
     pub(crate) mcp: Option<Arc<Mcp>>,
@@ -302,7 +302,7 @@ pub struct Agent {
     /// one at a time.
     ask_lock: Arc<tokio::sync::Mutex<()>>,
     /// Set for a subagent: the description its parent gave it.
-    subagent: Option<String>,
+    pub(crate) subagent: Option<String>,
     /// A subagent's system prompt, from its profile.
     subagent_system: String,
     /// The session context sent at the start of the first user message
@@ -322,7 +322,7 @@ pub struct Agent {
     /// the user, and a background subagent's, from send_message).
     pub(crate) inbox: Option<Inbox>,
     /// The session's subagents (main agent only).
-    subagents: Registry,
+    pub(crate) subagents: Registry,
     /// Whether persistent memory is on (`memory` in the config).
     memory_enabled: bool,
     /// This agent's memory directory: the project's for the main agent, its
@@ -804,6 +804,9 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> bool {
+        if self.provider.api == crate::config::ApiKind::ClaudeCode {
+            return self.claude_code_notifications(tx, cancel).await;
+        }
         let _ = tx.send(AgentEvent::TurnStarted);
         let content = self.take_notifications(tx);
         if content.is_empty() {
@@ -921,7 +924,10 @@ impl Agent {
 
     /// The notifications of the background agents that stopped, as text for
     /// the model; their usage and file changes join this agent's.
-    fn take_notifications(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) -> Vec<Block> {
+    pub(crate) fn take_notifications(
+        &mut self,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Vec<Block> {
         if self.subagent.is_some() {
             return Vec::new();
         }
@@ -1548,7 +1554,7 @@ impl Agent {
 
     /// Runs send_message: guides a running background agent, or resumes a
     /// stopped one in the background.
-    fn send_message(
+    pub(crate) fn send_message(
         &mut self,
         call_id: &str,
         input: &Value,
@@ -1724,7 +1730,7 @@ impl Agent {
     }
 
     /// Fails when `profile` names an MCP server that can't be used.
-    fn check_mcp_servers(&self, profile: &Profile) -> anyhow::Result<()> {
+    pub(crate) fn check_mcp_servers(&self, profile: &Profile) -> anyhow::Result<()> {
         for name in profile.mcp_servers.iter().flatten() {
             let problem = match &self.mcp {
                 None => Some(format!("MCP server '{name}' is not configured")),
@@ -1740,7 +1746,7 @@ impl Agent {
     /// A fresh agent for a subagent of type `profile`: its model, mode,
     /// tools and system prompt, and this agent's permissions, hooks and MCP
     /// servers; empty history and tool state.
-    fn subagent_for(&self, description: String, profile: Profile) -> Agent {
+    pub(crate) fn subagent_for(&self, description: String, profile: Profile) -> Agent {
         self.child_template().subagent(description, profile)
     }
 
@@ -1767,7 +1773,7 @@ impl Agent {
     /// Takes over what a finished subagent added: its usage, its file
     /// changes, and the tools and rules the user allowed for the session or
     /// project while it ran. The subagent keeps the rest, so it can go on.
-    fn adopt(&mut self, child: &mut Agent) {
+    pub(crate) fn adopt(&mut self, child: &mut Agent) {
         self.usage.add(std::mem::take(&mut child.usage));
         let (files, untracked) = take_changes(child);
         // Its file changes and untracked calls belong to the parent's turn,
@@ -2576,7 +2582,7 @@ pub(crate) struct ChildTemplate {
     hooks: Hooks,
     always_allow: HashSet<String>,
     permissions: Permissions,
-    specs: Vec<ToolSpec>,
+    pub(crate) specs: Vec<ToolSpec>,
     search_api: Option<SearchApi>,
     pub(crate) mcp: Option<Arc<Mcp>>,
     http: reqwest::Client,
@@ -2751,29 +2757,29 @@ pub(crate) fn subagent_provider(
 }
 
 /// What a subagent run gives back.
-struct SubagentDone {
+pub(crate) struct SubagentDone {
     /// Its agent: for its usage and the permissions granted while it ran,
     /// and to continue it.
-    agent: Agent,
-    id: String,
+    pub(crate) agent: Agent,
+    pub(crate) id: String,
     /// The `agent` call's result: the framed report, how to continue the
     /// agent, and stats.
-    content: String,
-    is_error: bool,
+    pub(crate) content: String,
+    pub(crate) is_error: bool,
     /// The report alone, if it gave one.
     report: Option<String>,
     status: Status,
     tool_uses: usize,
 }
 
-type SubagentRun = Pin<Box<dyn Future<Output = SubagentDone> + Send>>;
+pub(crate) type SubagentRun = Pin<Box<dyn Future<Output = SubagentDone> + Send>>;
 
 /// Runs `child` on `prompt`, after the history it has. With `progress` (the
 /// parent's `agent` call id), its tool calls show up as output lines of that
 /// call. Its permission prompts are passed on; the rest of its transcript
 /// stays out of the parent. Boxed: it runs an agent loop inside an agent
 /// loop.
-fn run_subagent(
+pub(crate) fn run_subagent(
     mut child: Agent,
     prompt: String,
     id: String,
@@ -2878,7 +2884,7 @@ fn run_subagent(
 /// to it meanwhile arrive through `inbox`, and when it stops the registry
 /// gets its notification for the main agent. `call_id` is the call that
 /// started this run (agent or send_message).
-fn spawn_background(
+pub(crate) fn spawn_background(
     registry: Registry,
     child: Agent,
     prompt: String,
@@ -2960,14 +2966,14 @@ fn take_changes(agent: &mut Agent) -> (Vec<checkpoint::FileSnapshot>, Vec<String
 }
 
 /// An `agent` call's arguments.
-struct Launch {
-    description: String,
-    prompt: String,
-    profile: Profile,
-    background: bool,
+pub(crate) struct Launch {
+    pub(crate) description: String,
+    pub(crate) prompt: String,
+    pub(crate) profile: Profile,
+    pub(crate) background: bool,
 }
 
-fn parse_launch(input: &Value, catalog: &subagents::Catalog) -> anyhow::Result<Launch> {
+pub(crate) fn parse_launch(input: &Value, catalog: &subagents::Catalog) -> anyhow::Result<Launch> {
     let prompt = input["prompt"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing or invalid string argument 'prompt'"))?;
