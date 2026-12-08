@@ -13,6 +13,16 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      # The app compares its own version with the latest release's tag, so
+      # they must agree or it would offer the same update forever.
+      - name: Check the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME but Cargo.toml says $version: bump the version first"
+            exit 1
+          fi
       - uses: Swatinem/rust-cache@v2
       - name: Build agentex.app
         run: scripts/bundle-macos.sh

@@ -103,6 +103,7 @@ struct FileConfig {
     memory: Option<bool>,
     #[serde(default)]
     appearance: Appearance,
+    check_updates: Option<bool>,
 }
 
 /// The app's light or dark look (`appearance` in the config file).
@@ -146,6 +147,9 @@ pub struct Config {
     pub memory: bool,
     /// The app's look; the CLI ignores it.
     pub appearance: Appearance,
+    /// Whether the app looks for new releases by itself
+    /// (`check_updates = false` turns it off); the CLI ignores it.
+    pub check_updates: bool,
 }
 
 /// A plain provider: no Anthropic-only extras.
@@ -361,6 +365,7 @@ impl Config {
             web_search: file.web_search.or_else(SearchApi::detect),
             followup: file.followup,
             memory: file.memory.unwrap_or(true),
+            check_updates: file.check_updates.unwrap_or(true),
             appearance: file.appearance,
         })
     }
@@ -378,6 +383,14 @@ impl Config {
         let path = config_path();
         let mut doc = read_doc(&path)?;
         doc["memory"] = toml_edit::value(on);
+        write_doc(&path, &doc)
+    }
+
+    /// Writes `check_updates = <on>` to the config file, keeping the rest.
+    pub fn save_check_updates(on: bool) -> Result<()> {
+        let path = config_path();
+        let mut doc = read_doc(&path)?;
+        doc["check_updates"] = toml_edit::value(on);
         write_doc(&path, &doc)
     }
 

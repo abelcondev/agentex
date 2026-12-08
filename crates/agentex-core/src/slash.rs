@@ -567,6 +567,7 @@ mod tests {
             followup: Default::default(),
             memory: true,
             appearance: Default::default(),
+            check_updates: true,
         }
     }
 

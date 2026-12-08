@@ -14,6 +14,7 @@ mod snapshot;
 mod style;
 mod terminal;
 mod transcript;
+mod update;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -252,6 +253,8 @@ struct AgentexApp {
     /// Conversations left while they worked (or waited on a card): they go
     /// on in the background and come back when opened again.
     parked: Vec<Conv>,
+    /// Finds and installs new releases; Settings › About shares it.
+    updater: Entity<update::Updater>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -345,6 +348,11 @@ impl AgentexApp {
         let session_id = agent.session_id.clone();
         let (session, events) = Self::start_session(&rt, agent, 1, cx);
         let followup = config.followup;
+        let updater = {
+            let (rt, auto) = (rt.clone(), config.check_updates);
+            cx.new(|cx| update::Updater::new(rt, auto, cx))
+        };
+        let updater_sub = cx.observe(&updater, |_, _, cx| cx.notify());
         let mut this = Self {
             rt,
             config,
@@ -398,7 +406,8 @@ impl AgentexApp {
             next_token: 1,
             events,
             parked: Vec::new(),
-            _subscriptions: vec![subscription],
+            updater,
+            _subscriptions: vec![subscription, updater_sub],
         };
         if let Some(prompt) = initial_prompt {
             this.input
@@ -1369,8 +1378,10 @@ impl AgentexApp {
             let current = self.provider.name.clone();
             let rt = self.rt.clone();
             let (cwd, mode, mcp) = (self.cwd.clone(), self.mode, self.mcp.clone());
-            let view =
-                cx.new(|cx| SettingsView::new(rt, config, current, cwd, mode, mcp, window, cx));
+            let updater = self.updater.clone();
+            let view = cx.new(|cx| {
+                SettingsView::new(rt, config, current, cwd, mode, mcp, updater, window, cx)
+            });
             let sub = cx.subscribe_in(&view, window, |this, _, ev: &SettingsEvent, window, cx| {
                 match ev {
                     SettingsEvent::Use(p) => {
@@ -1389,6 +1400,7 @@ impl AgentexApp {
                         apply_appearance(*look, window, cx);
                     }
                     SettingsEvent::Memory(on) => this.config.memory = *on,
+                    SettingsEvent::RestartToUpdate => this.restart_to_update(window, cx),
                 }
                 cx.notify();
             });
@@ -1396,6 +1408,52 @@ impl AgentexApp {
             self.settings = Some(view);
         }
         cx.notify();
+    }
+
+    /// Installs the downloaded update, after asking when a task would be cut
+    /// short.
+    fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let busy = self.running
+            || !self.pending.is_empty()
+            || self.questions.is_some()
+            || self.plan.is_some()
+            || self.session.background_busy()
+            || self.parked.iter().any(Conv::busy);
+        let updater = self.updater.clone();
+        if !busy {
+            updater.update(cx, |u, cx| u.restart(cx));
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "Restart to update?",
+            Some("A task is still working or waiting for you; restarting stops it."),
+            &["Restart", "Cancel"],
+            cx,
+        );
+        cx.spawn(async move |_, cx| {
+            if answer.await == Ok(0) {
+                updater.update(cx, |u, cx| u.restart(cx));
+            }
+        })
+        .detach();
+    }
+
+    /// The sidebar's update row: download, or restart once downloaded; a
+    /// failed download shows its error in Settings › About.
+    fn update_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.updater.read(cx).state {
+            update::State::Ready { .. } => self.restart_to_update(window, cx),
+            update::State::Failed { .. } => {
+                if self.settings.is_none() {
+                    self.toggle_settings(window, cx);
+                }
+                if let Some(s) = &self.settings {
+                    s.update(cx, |s, cx| s.show(settings::Section::About, cx));
+                }
+            }
+            _ => self.updater.update(cx, |u, cx| u.download(cx)),
+        }
     }
 
     fn open_folder(&mut self, cx: &mut Context<Self>) {

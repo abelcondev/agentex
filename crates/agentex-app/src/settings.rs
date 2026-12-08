@@ -17,7 +17,7 @@ use agentex_core::{
     skills::{self, Catalog},
 };
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState},
@@ -31,6 +31,7 @@ use crate::composer::{MODE_MENU, mode_info};
 use crate::icons::Lucide;
 use crate::providers::{ProvidersEvent, ProvidersPage};
 use crate::style::{self, Palette};
+use crate::update::{self, State, Updater};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -42,10 +43,11 @@ pub enum Section {
     Hooks,
     Memory,
     Appearance,
+    About,
 }
 
 impl Section {
-    pub const ALL: [Section; 8] = [
+    pub const ALL: [Section; 9] = [
         Section::Providers,
         Section::Permissions,
         Section::Mcp,
@@ -54,6 +56,7 @@ impl Section {
         Section::Hooks,
         Section::Memory,
         Section::Appearance,
+        Section::About,
     ];
 
     pub fn label(self) -> &'static str {
@@ -66,6 +69,7 @@ impl Section {
             Section::Hooks => "Hooks",
             Section::Memory => "Memory",
             Section::Appearance => "Appearance",
+            Section::About => "About",
         }
     }
 
@@ -79,6 +83,7 @@ impl Section {
             Section::Hooks => Lucide::Webhook,
             Section::Memory => Lucide::Brain,
             Section::Appearance => Lucide::Palette,
+            Section::About => Lucide::Info,
         })
     }
 
@@ -100,6 +105,7 @@ impl Section {
                 "Facts the agent saves about this project and loads into every session."
             }
             Section::Appearance => "How agentex looks.",
+            Section::About => "The version you run, and updates from agentex's GitHub releases.",
         }
     }
 }
@@ -112,6 +118,8 @@ pub enum SettingsEvent {
     Permissions(Permissions),
     Appearance(Appearance),
     Memory(bool),
+    /// Install the downloaded update.
+    RestartToUpdate,
 }
 
 /// Where a permission rule is saved.
@@ -170,6 +178,7 @@ pub struct SettingsView {
     /// MCP servers of the config file, shown when none is running.
     mcp_config: Vec<(String, ServerConfig)>,
     providers: Entity<ProvidersPage>,
+    updater: Entity<Updater>,
     rule_input: Entity<InputState>,
     rule_scope: Scope,
     data: Data,
@@ -191,6 +200,7 @@ impl SettingsView {
         cwd: PathBuf,
         mode: Mode,
         mcp: Option<Arc<Mcp>>,
+        updater: Entity<Updater>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -205,6 +215,7 @@ impl SettingsView {
         let sub = cx.subscribe(&providers, |_, _, ev: &ProvidersEvent, cx| match ev {
             ProvidersEvent::Use(p) => cx.emit(SettingsEvent::Use(p.clone())),
         });
+        let updater_sub = cx.observe(&updater, |_, _, cx| cx.notify());
         let rule_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Rule, like bash(git status:*) or read(.env)")
         });
@@ -218,12 +229,13 @@ impl SettingsView {
             mcp,
             mcp_config,
             providers,
+            updater,
             rule_input,
             rule_scope: Scope::User,
             data: Data::load(&cwd_for_data),
             message: None,
             mono: SharedString::default(),
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, updater_sub],
         }
     }
 
@@ -891,6 +903,153 @@ impl SettingsView {
             )
             .into_any_element()
     }
+
+    fn set_auto_update(&mut self, on: bool, cx: &mut Context<Self>) {
+        let result = self.updater.update(cx, |u, cx| u.set_auto(on, cx));
+        self.message = result.err().map(|e| (format!("{e:#}"), true));
+        cx.notify();
+    }
+
+    fn render_about(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let updater = self.updater.read(cx);
+        let installable = Updater::installable();
+        let checked = updater
+            .checked_at
+            .map(|t| format!("Last checked at {}.", t.format("%H:%M")));
+        // What the last check found, and the button that goes on from there.
+        let (status, error, action): (String, bool, Option<Button>) = match &updater.state {
+            State::Idle => (
+                checked.unwrap_or_else(|| "Not checked yet.".into()),
+                false,
+                None,
+            ),
+            State::Checking => ("Checking…".into(), false, None),
+            State::UpToDate => (
+                format!(
+                    "You have the latest version. {}",
+                    checked.unwrap_or_default()
+                ),
+                false,
+                None,
+            ),
+            State::Available(r) => (
+                format!("agentex {} is available.", r.version),
+                false,
+                Some(
+                    Button::new("update-download")
+                        .primary()
+                        .small()
+                        .label(if installable { "Update" } else { "Download" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.updater.update(cx, |u, cx| u.download(cx))
+                        })),
+                ),
+            ),
+            State::Downloading { release, got } => {
+                let got = got.load(std::sync::atomic::Ordering::Relaxed);
+                let total = release.asset.as_ref().map_or(0, |a| a.size);
+                let size = if total > 0 {
+                    format!("{} of {}", update::megabytes(got), update::megabytes(total))
+                } else {
+                    update::megabytes(got)
+                };
+                (
+                    format!("Downloading agentex {}… {size}", release.version),
+                    false,
+                    None,
+                )
+            }
+            State::Ready { release, .. } => (
+                format!(
+                    "agentex {} is ready. Restart to install it.",
+                    release.version
+                ),
+                false,
+                Some(
+                    Button::new("update-restart")
+                        .primary()
+                        .small()
+                        .label("Restart to update")
+                        .on_click(
+                            cx.listener(|_, _, _, cx| cx.emit(SettingsEvent::RestartToUpdate)),
+                        ),
+                ),
+            ),
+            State::Failed { error, release } => (
+                error.clone(),
+                true,
+                release.as_ref().map(|_| {
+                    Button::new("update-retry")
+                        .outline()
+                        .small()
+                        .label("Try again")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.updater.update(cx, |u, cx| u.download(cx))
+                        }))
+                }),
+            ),
+        };
+        let busy = matches!(
+            updater.state,
+            State::Checking | State::Downloading { .. } | State::Ready { .. }
+        );
+        let page = updater.offered().map(|r| r.page.clone());
+        let auto = updater.auto;
+
+        let version = row("about-version", 0, p)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(format!("agentex {}", Updater::current())),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if error { p.danger } else { p.muted })
+                            .child(status),
+                    ),
+            )
+            .children(page.map(|url| {
+                Button::new("update-notes")
+                    .ghost()
+                    .small()
+                    .label("What's new")
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+            }))
+            .children(action)
+            .child(
+                Button::new("update-check")
+                    .outline()
+                    .small()
+                    .label("Check for updates")
+                    .disabled(busy)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.updater.update(cx, |u, cx| u.check(true, cx))
+                    })),
+            );
+        let auto_row = row("about-auto", 1, p)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .child(div().text_sm().child("Check for updates automatically"))
+                    .child(div().text_xs().text_color(p.muted).child(if installable {
+                        "At launch and every few hours; nothing installs until you restart."
+                    } else {
+                        "Only agentex.app checks by itself; this copy isn't one."
+                    })),
+            )
+            .child(
+                Switch::new("about-auto-switch")
+                    .checked(auto)
+                    .small()
+                    .on_click(cx.listener(|this, on: &bool, _, cx| this.set_auto_update(*on, cx))),
+            );
+        card(p).child(version).child(auto_row).into_any_element()
+    }
 }
 
 impl Render for SettingsView {
@@ -907,6 +1066,7 @@ impl Render for SettingsView {
             Section::Hooks => self.render_hooks(&p),
             Section::Memory => self.render_memory(&p, cx),
             Section::Appearance => self.render_appearance(&p, cx),
+            Section::About => self.render_about(&p, cx),
         };
         h_flex().size_full().child(self.render_nav(&p, cx)).child(
             div()
