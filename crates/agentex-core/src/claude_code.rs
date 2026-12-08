@@ -697,7 +697,7 @@ impl Agent {
 
     /// What its `claude` process is started with now.
     fn claude_options(&self) -> Options {
-        Options {
+        let mut options = Options {
             model: self.provider.model.clone(),
             effort: self.provider.effort.clone(),
             mcp_servers: self
@@ -707,7 +707,11 @@ impl Agent {
                 .unwrap_or_default(),
             bridge: self.subagent.is_none(),
             ..self.claude_subagent.clone()
+        };
+        if self.subagent.is_none() {
+            options.append_prompt = Some(crate::prompt::PARTNER.to_string());
         }
+        options
     }
 
     /// Starts the process if needed, or again if the model or effort changed.
@@ -1355,6 +1359,28 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_main_agent_is_a_partner_and_gets_the_bridge() {
+        let provider = crate::config::ProviderConfig::new(
+            "claude-code",
+            crate::config::ApiKind::ClaudeCode,
+            "claude",
+            "opus",
+        );
+        let main = Agent::new(provider, std::env::temp_dir());
+        let o = main.claude_options();
+        assert_eq!(o.append_prompt.as_deref(), Some(crate::prompt::PARTNER));
+        assert!(o.bridge);
+        let catalog = crate::subagents::Catalog::built_in();
+        let reviewer = catalog.find(crate::subagents::REVIEWER).unwrap().clone();
+        let child = main.subagent_for("review".into(), reviewer);
+        let o = child.claude_options();
+        assert!(!o.bridge);
+        let prompt = o.append_prompt.unwrap();
+        assert!(prompt.contains("reviewer") && !prompt.contains("partner"));
+        assert!(o.tools.unwrap().contains(&"Read".to_string()));
+    }
 
     #[test]
     fn args_follow_model_effort_mode_and_resume() {

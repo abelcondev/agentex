@@ -141,6 +141,20 @@ instead: plugins written for Claude Code name them. A subagent on
 `claude-code` runs on a `claude` process of its own, with its agent file's
 prompt added to Claude Code's and its tools narrowed to the ones both have.
 
+#### The orchestrator is a partner
+
+The main agent (with any provider, Claude Code included) is told to work as
+the user's engineering partner, not only an executor: before changing
+anything it checks the request against its goal and says so when there is a
+better way or a problem, recommends a path with its reasons before
+non-trivial work, lays out real trade-offs and lets you decide, and just
+does small, clear requests. Once you agree it delegates implementation,
+asks `consultant` for a second opinion on hard calls and has `reviewer`
+check finished work. Subagents don't get this: they report to the main
+agent. It is part of the session context (and of Claude Code's system
+prompt), not a setting. How well a model follows it varies: Claude does;
+DeepSeek often goes straight to the change.
+
 Every `agent` result carries the agent's id. `send_message` (`to`,
 `message`) continues an agent that stopped, with its context, in the
 background (a notification follows), or adds a message to a running
