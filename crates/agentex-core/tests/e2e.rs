@@ -4946,12 +4946,18 @@ async fn claude_code_engine_questions_plans_subagents_and_compact() {
 ///  - "soon" answers, then reports an ended task and starts its turn only
 ///    0.6 s later: a prompt written between is in the queue when it starts.
 ///  - "ask" answers, then asks for a permission outside any turn.
+///  - "kill" runs a task that is killed half a second later: no turn follows.
+///  - "quiet" is answered without echoing the prompt (a local command).
+///
+/// An interrupt ends the turn it runs, and `cancel_async_message` takes a
+/// queued prompt back.
 ///
 /// Any other prompt is answered with its text.
 const FAKE_CLAUDE_BACKGROUND: &str = r#"#!/usr/bin/env python3
 import json, sys, threading, time, os
+open("starts.txt", "a").write("start\n")
 lock = threading.Lock()
-state = {"busy": False, "fold": False, "queue": []}
+state = {"busy": False, "fold": False, "interrupt": False, "queue": []}
 def out(o):
     with lock:
         sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
@@ -4974,9 +4980,21 @@ task = {"task_id": "b1", "run_id": "r1", "task_type": "local_bash", "description
 def prompt_of(m):
     return m["message"]["content"][-1]["text"]
 def answer(m):
-    init(); echo(m)
     p = prompt_of(m)
-    if p == "start":
+    if p == "quiet":
+        init(); text("quiet answer"); result()
+        return
+    init(); echo(m)
+    if p == "kill":
+        out({"type": "system", "subtype": "task_started", "task_id": "k1", "description": "server", "task_type": "local_bash"})
+        text("kill started"); result()
+        def killed():
+            time.sleep(0.5)
+            out({"type": "system", "subtype": "task_updated", "task_id": "k1", "patch": {"status": "killed"}})
+            out({"type": "system", "subtype": "task_notification", "task_id": "k1", "status": "stopped", "summary": "server"})
+            out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+        threading.Thread(target=killed).start()
+    elif p == "start":
         out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "sleep 1; echo hi", "run_in_background": True}}]}})
         out({"type": "system", "subtype": "background_tasks_changed", "tasks": [task]})
         out({"type": "system", "subtype": "task_started", "task_id": "b1", "tool_use_id": "t1", "description": "sleep and say hi", "is_backgrounded": True, "task_type": "local_bash"})
@@ -5007,9 +5025,16 @@ def own_turn(t, window, fold=False, claimed=False):
     """A turn Claude Code starts by itself; prompts written meanwhile wait."""
     state["busy"] = True; state["fold"] = fold
     init(); text(t)
-    time.sleep(window)
+    for _ in range(int(window * 20)):
+        time.sleep(0.05)
+        if state["interrupt"]:
+            break
     state["busy"] = False
-    result()
+    if state["interrupt"]:
+        state["interrupt"] = False
+        out({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "", "usage": {}})
+    else:
+        result()
     while state["queue"]:
         answer(state["queue"].pop(0))
 for line in sys.stdin:
@@ -5020,9 +5045,17 @@ for line in sys.stdin:
     if m["type"] == "control_request":
         if m["request"]["subtype"] == "stop_task":
             open("stopped.txt", "w").write(m["request"]["task_id"])
+        reply = {}
         if m["request"]["subtype"] == "interrupt":
             open("interrupted.txt", "w").write("yes")
-        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+            state["interrupt"] = state["busy"]
+        if m["request"]["subtype"] == "cancel_async_message":
+            uuid = m["request"]["message_uuid"]
+            queued = [q for q in state["queue"] if q["uuid"] == uuid]
+            state["queue"] = [q for q in state["queue"] if q["uuid"] != uuid]
+            open("cancelled.txt", "w").write(uuid)
+            reply = {"cancelled": bool(queued), "message_uuid": uuid}
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": reply}})
         continue
     if m["type"] != "user":
         continue
@@ -5135,6 +5168,119 @@ async fn a_prompt_after_a_task_ended_but_before_its_turn_started_waits_for_it() 
     let turns = prompts_around_its_own_turn("soon", 300).await;
     assert_eq!(turns[1], ["text:soon work", "text:reply:after"]);
     assert_eq!(turns[2], ["text:reply:again"]);
+}
+
+#[tokio::test]
+async fn a_prompt_claude_code_never_echoes_still_ends() {
+    let dir = TempDir::new();
+    let mut agent = fake_claude(&dir, FAKE_CLAUDE_BACKGROUND);
+    for (prompt, want) in [
+        ("hello", "text:reply:hello"),
+        // A local command: no echo, though earlier prompts were echoed.
+        ("quiet", "text:quiet answer"),
+        ("again", "text:reply:again"),
+    ] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let ok = tokio::time::timeout(
+            Duration::from_secs(15),
+            agent.run_turn(prompt, &tx, &CancellationToken::new()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{prompt}: the turn hangs"));
+        assert!(ok);
+        drop(tx);
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.extend(describe(&ev));
+        }
+        assert_eq!(events, ["turn_started", want, "turn_ended"], "{prompt}");
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_prompt_takes_it_back() {
+    let dir = TempDir::new();
+    let mut agent = fake_claude(&dir, FAKE_CLAUDE_BACKGROUND);
+    let (tx, _rx) = mpsc::unbounded_channel();
+    assert!(agent.run_turn("late", &tx, &CancellationToken::new()).await);
+    // Its own turn runs from 0.2 s to 1.2 s; the prompt waits behind it
+    // and is cancelled before Claude Code takes it up.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let cancel = CancellationToken::new();
+    let later = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        later.cancel();
+    });
+    assert!(!agent.run_turn("victim", &tx, &cancel).await);
+    drop(tx);
+    assert!(dir.path().join("cancelled.txt").exists());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // It does not run afterwards: the next prompt's turn has its own answer.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assert!(
+        agent
+            .run_turn("again", &tx, &CancellationToken::new())
+            .await
+    );
+    drop(tx);
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.extend(describe(&ev));
+    }
+    assert_eq!(events, ["turn_started", "text:reply:again", "turn_ended"]);
+}
+
+#[tokio::test]
+async fn waiters_are_woken_when_a_task_ends_without_a_turn() {
+    let dir = TempDir::new();
+    let agent = fake_claude(&dir, FAKE_CLAUDE_BACKGROUND);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("kill".into()));
+    allowed_events(&mut rx, 1).await;
+    let mut changes = session.background_changes();
+    assert!(session.background_busy());
+    // It is killed half a second later and no turn follows: `-p` must hear
+    // that it can stop waiting.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while session.background_busy() {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("nobody was woken");
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_model_change_waits_for_the_tasks_and_says_so() {
+    let dir = TempDir::new();
+    let agent = fake_claude(&dir, FAKE_CLAUDE_BACKGROUND);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("start".into()));
+    // The turn, and the one Claude Code starts when the task ends.
+    let first = allowed_events(&mut rx, 1).await;
+    assert_eq!(first.last().unwrap(), "turn_ended");
+    let (reply, current) = tokio::sync::oneshot::channel();
+    session.send(Command::Current(reply));
+    let (_, mut provider) = current.await.unwrap();
+    provider.model = "sonnet".into();
+    session.send(Command::SetProvider(provider));
+    session.send(Command::Prompt("next".into()));
+    let events = allowed_events(&mut rx, 2).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("notice:The model or effort change applies")),
+        "{events:?}"
+    );
+    let starts = || std::fs::read_to_string(dir.path().join("starts.txt")).unwrap();
+    assert_eq!(starts().lines().count(), 1, "restarted under its task");
+    // The task is over: the next prompt switches, without another notice.
+    session.send(Command::Prompt("again".into()));
+    let events = allowed_events(&mut rx, 1).await;
+    assert_eq!(events, ["turn_started", "text:reply:again", "turn_ended"]);
+    assert_eq!(starts().lines().count(), 2);
 }
 
 #[tokio::test]

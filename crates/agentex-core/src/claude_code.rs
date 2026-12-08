@@ -37,6 +37,11 @@ use crate::tools::Todo;
 /// choice; the others are the CLI's aliases for the latest of each family.
 pub const MODELS: [&str; 4] = ["default", "opus", "sonnet", "haiku"];
 
+/// How long Claude Code may stay silent after a `result` before the prompt
+/// is taken as answered although it was never echoed (see
+/// [`Agent::claude_read_turn`]); a queued prompt's turn starts at once.
+const QUIET_AFTER_RESULT: Duration = Duration::from_secs(3);
+
 /// How long a cancelled turn may take to stop before the process is killed.
 const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
 
@@ -177,6 +182,9 @@ pub struct Engine {
     /// is still going (one `result` for both), else the prompt's own turn
     /// follows.
     echoed: bool,
+    /// When a `result` before the echo was skipped, until something else is
+    /// read.
+    skipped_at: Option<tokio::time::Instant>,
     /// Whether it echoed any prompt yet: one that never does (an older
     /// CLI) has every `result` taken as the prompt's.
     echo_seen: bool,
@@ -385,6 +393,7 @@ impl Engine {
             rate_status: "allowed".into(),
             awaiting: None,
             echoed: false,
+            skipped_at: None,
             echo_seen: false,
         };
         engine.request(json!({ "subtype": "initialize" })).await?;
@@ -476,6 +485,9 @@ pub(crate) struct Background {
     state: Arc<Mutex<BackgroundState>>,
     /// Ids to stop, taken by the session (the process is its own).
     stop: mpsc::UnboundedSender<String>,
+    /// Counts the changes of what [`Self::busy`] depends on, for those who
+    /// wait for it to turn false (`-p`).
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 /// The session's end of [`Background`]: the stop requests.
@@ -524,6 +536,7 @@ impl Background {
             Self {
                 state: Arc::default(),
                 stop,
+                changes: tokio::sync::watch::channel(0).0,
             },
             BackgroundStops(rx),
         )
@@ -561,9 +574,25 @@ impl Background {
             || state.ended_at.is_some_and(|t| t.elapsed() < NOTIFY_WAIT)
     }
 
-    /// A turn started: it tells the model what ended, if anything did.
-    fn turn_began(&self) {
-        self.state.lock().unwrap().ended_at = None;
+    /// Wakes the waiters: what [`Self::busy`] depends on changed.
+    fn bump(&self) {
+        self.changes.send_modify(|n| *n += 1);
+    }
+
+    /// A receiver that sees every change from now on: take it before
+    /// reading [`Self::busy`], and none is missed. [`Self::busy`] can also
+    /// turn false by time passing; that is a change too.
+    pub(crate) fn watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    /// The model was told what ended (Claude Code's turn about it ran, or a
+    /// `result` came with nothing running): no turn is waited for.
+    fn told(&self) {
+        let was = self.state.lock().unwrap().ended_at.take();
+        if was.is_some() {
+            self.bump();
+        }
     }
 
     /// Asks the session to stop running task `id`; false if there is none.
@@ -581,6 +610,7 @@ impl Background {
     /// Forgets the tasks: the process they ran in is gone.
     fn clear(&self) {
         *self.state.lock().unwrap() = BackgroundState::default();
+        self.bump();
     }
 
     /// Changes task `id`, added if new, and forgets the oldest ended ones
@@ -607,12 +637,14 @@ impl Background {
             });
         f(&mut state.tasks[i].info);
         let ended = state.tasks.iter().filter(|t| !t.info.running).count();
-        let mut drop = ended.saturating_sub(KEEP_ENDED);
+        let mut excess = ended.saturating_sub(KEEP_ENDED);
         state.tasks.retain(|t| {
-            let forget = drop > 0 && !t.info.running;
-            drop -= forget as usize;
+            let forget = excess > 0 && !t.info.running;
+            excess -= forget as usize;
             !forget
         });
+        drop(state);
+        self.bump();
     }
 
     /// Takes in a `system` message about tasks; false if it is another.
@@ -666,6 +698,15 @@ impl Background {
                 });
                 if status.as_deref() != Some("stopped") {
                     self.state.lock().unwrap().ended_at = Some(std::time::Instant::now());
+                    // The wait for its turn ends by itself: wake the waiters
+                    // then.
+                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                        let this = self.clone();
+                        rt.spawn(async move {
+                            tokio::time::sleep(NOTIFY_WAIT + Duration::from_millis(100)).await;
+                            this.bump();
+                        });
+                    }
                 }
             }
             // The running ones: what is missing from it ended.
@@ -694,6 +735,7 @@ impl Background {
                         t.info.status = "ended".into();
                     }
                 }
+                self.bump();
             }
         }
         true
@@ -813,6 +855,14 @@ pub(crate) struct ClaudeState {
     pub(crate) background: Background,
     stops: BackgroundStops,
     todos: TaskTodos,
+    /// Counts the processes started: a request of one that ended has no
+    /// process to be answered on.
+    generation: u64,
+    /// Whether a model or effort change waits for the tasks to end, and the
+    /// user was told.
+    restart_told: bool,
+    /// Whether the last prompt found a model or effort change waiting.
+    deferred: bool,
     /// Where the bridge's subagent runs report; read by the turn running,
     /// or between turns (a background one can end any time).
     bridge: mpsc::UnboundedSender<BridgeDone>,
@@ -827,6 +877,9 @@ impl Default for ClaudeState {
             background,
             stops,
             todos: TaskTodos::default(),
+            generation: 0,
+            restart_told: false,
+            deferred: false,
             bridge,
             bridge_done,
         }
@@ -1077,6 +1130,8 @@ pub(crate) struct BridgeDone {
     request_id: String,
     rpc_id: Value,
     done: crate::agent::SubagentDone,
+    /// The process whose request it answers.
+    generation: u64,
 }
 
 impl Agent {
@@ -1168,12 +1223,14 @@ impl Agent {
     /// Starts the process if needed, or again if the model or effort changed.
     async fn claude_engine(&mut self) -> Result<&mut Engine> {
         let options = self.claude_options();
-        // A restart ends its background tasks: it waits until they are done.
-        let stale = self.claude.as_ref().is_some_and(|e| e.options != options)
-            && !self.claude_state.background.running();
+        // A restart ends its background tasks: it waits until they are done
+        // (and the turn about them is over).
+        let changed = self.claude.as_ref().is_some_and(|e| e.options != options);
+        let stale = changed && !self.claude_state.background.busy();
         if stale {
             self.claude = None;
         }
+        self.claude_state.deferred = changed && !stale;
         if self.claude.is_none() {
             let engine = Engine::start(
                 &self.provider.base_url,
@@ -1185,6 +1242,7 @@ impl Agent {
             .await?;
             // The tasks of the process before ran in it.
             self.claude_state.background.clear();
+            self.claude_state.generation += 1;
             self.claude = Some(engine);
         }
         let mode = self.mode;
@@ -1232,12 +1290,14 @@ impl Agent {
                     match self.bridge_agent(&input, tool_use_id, turn, cancel).await {
                         Ok(Launched::Foreground(started)) => {
                             let bridge = turn.bridge.clone();
+                            let generation = self.claude_state.generation;
                             tokio::spawn(async move {
                                 let done = started.await;
                                 let _ = bridge.send(BridgeDone {
                                     request_id,
                                     rpc_id: id,
                                     done,
+                                    generation,
                                 });
                             });
                             return Ok(());
@@ -1315,18 +1375,20 @@ impl Agent {
             request_id,
             rpc_id,
             mut done,
+            generation,
         } = finished;
         self.adopt(&mut done.agent);
         self.subagents.park(&done.id, done.agent);
         let _ = tx.send(AgentEvent::Usage(self.usage));
         let reply = crate::bridge::result(rpc_id, &done.content, done.is_error);
         match self.claude.as_mut() {
-            Some(engine) => {
+            // Not the process that asked: it is gone with its requests.
+            Some(engine) if generation == self.claude_state.generation => {
                 engine
                     .respond(&request_id, json!({ "mcp_response": reply }))
                     .await
             }
-            None => Ok(()),
+            _ => Ok(()),
         }
     }
 
@@ -1373,7 +1435,17 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
-        let engine = self.claude_engine().await?;
+        self.claude_engine().await?;
+        if !self.claude_state.deferred {
+            self.claude_state.restart_told = false;
+        } else if !self.claude_state.restart_told {
+            self.claude_state.restart_told = true;
+            let _ = tx.send(AgentEvent::Notice(
+                "The model or effort change applies when Claude Code's background tasks end; stop them in Tasks to switch now."
+                    .into(),
+            ));
+        }
+        let engine = self.claude.as_mut().expect("started above");
         // What Claude Code wrote since the last turn was read (a turn of its
         // own that is running, say) is read as part of this one: its
         // `result` is not this turn's, the one after the prompt's echo is.
@@ -1471,6 +1543,8 @@ impl Agent {
                 }
             };
         }
+        // The turn tells the model what ended.
+        self.claude_state.background.told();
         let _ = tx.send(AgentEvent::TurnStarted);
         let result = self.claude_read_turn(Some(msg), &turn, cancel).await;
         self.claude_turn_end(result, tx, cancel)
@@ -1503,12 +1577,30 @@ impl Agent {
                     engine.request(json!({ "subtype": "stop_task", "task_id": id })).await?;
                     continue;
                 }
+                _ = tokio::time::sleep_until(
+                    engine.skipped_at.unwrap_or_else(tokio::time::Instant::now) + QUIET_AFTER_RESULT
+                ), if engine.skipped_at.is_some() => {
+                    // The prompt's message was not echoed and nothing came
+                    // after the result: it was answered, or it never will be.
+                    engine.skipped_at = None;
+                    engine.awaiting = None;
+                    return Ok(!interrupted);
+                }
                 _ = cancel.cancelled(), if !interrupted => {
                     interrupted = true;
-                    // The next `result` ends the turn, whose it is.
-                    engine.echoed = true;
                     deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
                     engine.request(json!({ "subtype": "interrupt" })).await?;
+                    // A prompt still queued behind a running turn would run
+                    // after the interrupt: take it back.
+                    if let Some(uuid) = engine.awaiting.clone()
+                        && !engine.echoed
+                    {
+                        engine
+                            .request(json!({ "subtype": "cancel_async_message", "message_uuid": uuid }))
+                            .await?;
+                    }
+                    // The next `result` ends the turn, whose it is.
+                    engine.echoed = true;
                     continue;
                 }
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
@@ -1541,6 +1633,9 @@ impl Agent {
                     return Err(anyhow!(msg));
                 }
             };
+            if let Some(e) = self.claude.as_mut() {
+                e.skipped_at = None;
+            }
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -1558,9 +1653,6 @@ impl Agent {
         let tx = turn.tx;
         // Subagents' own messages stay inside their tool row.
         let nested = !msg["parent_tool_use_id"].is_null();
-        if !nested && Self::opens_turn(msg) {
-            self.claude_state.background.turn_began();
-        }
         match msg["type"].as_str().unwrap_or("") {
             "system" if self.claude_state.background.message(msg) => {}
             "system" if msg["subtype"] == "init" => {
@@ -1819,15 +1911,23 @@ impl Agent {
                     };
                     let _ = tx.send(AgentEvent::Error(text));
                 }
+                // Nothing runs: what ended was told in the turn that ended.
+                if !self.claude_state.background.running() {
+                    self.claude_state.background.told();
+                }
                 // Before the prompt's echo it is a turn Claude Code was
-                // running that ends, not the prompt's.
+                // running that ends, not the prompt's. If nothing follows
+                // (a message it never echoes), the turn ends in
+                // [`Self::claude_read_turn`].
                 if let Some(e) = self.claude.as_mut()
                     && e.awaiting.is_some()
                 {
                     if !e.echoed && e.echo_seen {
+                        e.skipped_at = Some(tokio::time::Instant::now());
                         return Ok(None);
                     }
                     e.awaiting = None;
+                    e.skipped_at = None;
                 }
                 return Ok(Some(!failed));
             }
@@ -2294,7 +2394,7 @@ mod tests {
             "task_id": "b1", "status": "completed" }));
         assert!(!bg.running());
         assert!(bg.busy());
-        bg.turn_began();
+        bg.told();
         assert!(!bg.busy());
         // One the user stopped starts no turn.
         bg.message(
@@ -2521,5 +2621,35 @@ mod tests {
             json!({})
         ));
         assert_eq!(todos[0].status, "completed");
+    }
+
+    #[test]
+    fn waiters_wake_when_the_busy_state_changes() {
+        let (bg, _stops) = Background::new();
+        let mut rx = bg.watch();
+        assert!(!rx.has_changed().unwrap());
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_started", "task_id": "b1",
+            "task_type": "local_bash" }),
+        );
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+        // Ended with no turn to follow, and gone from the list: all changes.
+        bg.message(&json!({ "type": "system", "subtype": "task_notification",
+            "task_id": "b1", "status": "stopped" }));
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+        bg.message(&json!({ "type": "system", "subtype": "task_notification",
+            "task_id": "b2", "status": "completed" }));
+        rx.borrow_and_update();
+        bg.told();
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+        // Told again: nothing changed.
+        bg.told();
+        assert!(!rx.has_changed().unwrap());
+        // The process is gone.
+        bg.clear();
+        assert!(rx.has_changed().unwrap());
     }
 }

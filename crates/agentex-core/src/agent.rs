@@ -3418,6 +3418,14 @@ impl SessionHandle {
         self.subagents.busy() || self.shells.has_finished() || self.claude_tasks.busy()
     }
 
+    /// Changes when a Claude Code task starts, ends or is told to the model,
+    /// and when the time its turn is waited for runs out: wakes who waits
+    /// for [`Self::background_busy`] to turn false without any event. Take
+    /// it before reading `background_busy`, so no change is missed.
+    pub fn background_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.claude_tasks.watch()
+    }
+
     /// Whether a background shell still runs: when it ends, a turn tells the
     /// model. Not part of [`Self::background_busy`], which the app uses to
     /// ask before leaving: a dev server may run for the whole session.
