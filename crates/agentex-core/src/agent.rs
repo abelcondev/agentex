@@ -2696,7 +2696,10 @@ impl ChildTemplate {
 
     /// The provider and model a subagent of type `profile` uses.
     pub(crate) fn subagent_provider(&self, profile: &Profile) -> ProviderConfig {
-        let config = crate::config::Config::load().ok();
+        // Unit tests leave the user's config out.
+        let config = (!cfg!(test))
+            .then(crate::config::Config::load)
+            .and_then(Result::ok);
         subagent_provider(config.as_ref(), &self.provider, profile)
     }
 }

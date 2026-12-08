@@ -368,9 +368,15 @@ fn isolate_sessions() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let dir = std::env::temp_dir().join(format!("agentex-e2e-data-{}", std::process::id()));
+        // The user's config (models per agent, plugins, providers) stays out.
+        let config =
+            std::env::temp_dir().join(format!("agentex-e2e-config-{}", std::process::id()));
         // SAFETY: runs once, first thing in every test, before any test reads
         // the environment.
-        unsafe { std::env::set_var("AGENTEX_DATA_DIR", dir) };
+        unsafe {
+            std::env::set_var("AGENTEX_DATA_DIR", dir);
+            std::env::set_var("AGENTEX_CONFIG_DIR", config);
+        }
     });
 }
 
