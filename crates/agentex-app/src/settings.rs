@@ -1,6 +1,6 @@
 //! The settings view, like ZCode's: a list of sections on the left and the
-//! chosen one on the right. Providers, permission rules, plugins, memory and
-//! appearance can be changed here; MCP servers, skills and hooks are listed,
+//! chosen one on the right. Providers, the model of each agent, permission
+//! rules, plugins, memory and appearance can be changed here; MCP servers, skills and hooks are listed,
 //! with a way to open the file that defines them.
 
 use std::path::{Path, PathBuf};
@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use agentex_core::{
     Config, Mode, ProviderConfig,
-    config::{self, Appearance, Sounds},
+    config::{self, AgentModel, Appearance, Sounds},
     hooks::{Hook, Hooks},
     mcp::{Mcp, ServerConfig, ServerState},
     memory,
     permissions::{self, Behavior, Permissions, Rule, Saved},
     plugins::{self, Plugins},
     skills::{self, Catalog},
+    subagents::{self, Profile, Source},
 };
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
@@ -38,6 +39,7 @@ use crate::update::{self, State, Updater};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Providers,
+    Agents,
     Permissions,
     Mcp,
     Plugins,
@@ -50,8 +52,9 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 10] = [
+    pub const ALL: [Section; 11] = [
         Section::Providers,
+        Section::Agents,
         Section::Permissions,
         Section::Mcp,
         Section::Plugins,
@@ -66,6 +69,7 @@ impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Section::Providers => "Model settings",
+            Section::Agents => "Agents",
             Section::Permissions => "Permissions",
             Section::Mcp => "MCP servers",
             Section::Plugins => "Plugins",
@@ -81,6 +85,7 @@ impl Section {
     fn icon(self) -> Icon {
         Icon::new(match self {
             Section::Providers => Lucide::Bot,
+            Section::Agents => Lucide::Users,
             Section::Permissions => Lucide::Shield,
             Section::Mcp => Lucide::Server,
             Section::Plugins => Lucide::Puzzle,
@@ -97,6 +102,9 @@ impl Section {
         match self {
             Section::Providers => {
                 "The model APIs agentex talks to, with keys kept in the macOS Keychain, and the subscriptions it runs through their own CLI."
+            }
+            Section::Agents => {
+                "The model and reasoning effort of each agent: the orchestrator you talk to, and the subagents it delegates to."
             }
             Section::Permissions => {
                 "How much agentex may do without asking, and the rules that allow, ask or deny tool calls."
@@ -148,6 +156,10 @@ struct Data {
     skills: Catalog,
     hooks: Result<Hooks, String>,
     memory_files: Vec<String>,
+    /// The config file as it is now, for the agents' models.
+    config: Result<Config, String>,
+    /// The subagent types of the project.
+    agent_types: Vec<Profile>,
 }
 
 impl Data {
@@ -173,6 +185,8 @@ impl Data {
             skills: skills::discover(cwd),
             hooks: Hooks::load(cwd).map_err(|e| format!("{e:#}")),
             memory_files,
+            config: Config::load().map_err(|e| format!("{e:#}")),
+            agent_types: subagents::discover(cwd).profiles,
         }
     }
 }
@@ -345,6 +359,63 @@ impl SettingsView {
             }
             Err(e) => self.message = Some((format!("{e:#}"), true)),
         }
+        cx.notify();
+    }
+
+    /// Saves the model and effort of subagent type `name`.
+    fn set_agent(&mut self, name: String, agent: AgentModel, cx: &mut Context<Self>) {
+        self.message = Some(match Config::save_agent(&name, &agent) {
+            Ok(()) => (
+                format!("Saved {name}. It applies to the next agent launched."),
+                false,
+            ),
+            Err(e) => (format!("{e:#}"), true),
+        });
+        self.reload();
+        cx.notify();
+    }
+
+    /// Makes `provider/model` the orchestrator's: the default for new
+    /// sessions.
+    fn set_orchestrator(&mut self, value: String, cx: &mut Context<Self>) {
+        let result = self
+            .data
+            .config
+            .as_ref()
+            .map_err(|e| anyhow::anyhow!("{e}"))
+            .and_then(|config| {
+                let (name, model) = value.split_once('/').unwrap_or((&value, ""));
+                let mut p = config
+                    .providers
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("unknown provider '{name}'"))?;
+                if !model.is_empty() {
+                    p.model = model.to_string();
+                }
+                Config::save_selection(&p)
+            });
+        self.message = Some(match result {
+            Ok(()) => (
+                format!("New sessions start on {value}. The composer switches the current one."),
+                false,
+            ),
+            Err(e) => (format!("{e:#}"), true),
+        });
+        self.reload();
+        cx.notify();
+    }
+
+    fn set_orchestrator_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
+        let result = match &self.data.config {
+            Ok(config) => Config::save_effort(&config.default, effort.as_deref()),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        };
+        self.message = match result {
+            Ok(()) => None,
+            Err(e) => Some((format!("{e:#}"), true)),
+        };
+        self.reload();
         cx.notify();
     }
 
@@ -880,6 +951,204 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn render_agents(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let config = match &self.data.config {
+            Ok(c) => c.clone(),
+            Err(e) => {
+                return div()
+                    .text_sm()
+                    .text_color(p.danger)
+                    .child(e.clone())
+                    .into_any_element();
+            }
+        };
+        // Every model of every provider, as `provider/model`.
+        let models: Vec<String> = config
+            .providers
+            .values()
+            .flat_map(|p| {
+                p.offered_models()
+                    .into_iter()
+                    .map(move |m| format!("{}/{m}", p.name))
+            })
+            .collect();
+        let default = config.providers.get(&config.default).cloned();
+        let provider_of = |value: Option<&str>| {
+            value
+                .and_then(|v| config.providers.get(v.split('/').next().unwrap_or(v)))
+                .or(default.as_ref())
+                .cloned()
+        };
+
+        // The orchestrator: the default provider, model and effort.
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if let Some(d) = &default {
+            let current = format!("{}/{}", d.name, d.model);
+            let options: Vec<(String, bool)> =
+                models.iter().map(|m| (m.clone(), *m == current)).collect();
+            let values = models.clone();
+            let model = picker(
+                "agent-model-orchestrator",
+                current.clone(),
+                options,
+                move |this: &mut Self, ix, cx| this.set_orchestrator(values[ix].clone(), cx),
+                cx,
+            );
+            let efforts: Vec<Option<String>> = std::iter::once(None)
+                .chain(d.efforts().iter().map(|e| Some(e.to_string())))
+                .collect();
+            let effort = picker(
+                "agent-effort-orchestrator",
+                effort_label(d.effort.as_deref(), "Default"),
+                efforts
+                    .iter()
+                    .map(|e| (effort_label(e.as_deref(), "Default"), *e == d.effort))
+                    .collect(),
+                move |this: &mut Self, ix, cx| {
+                    this.set_orchestrator_effort(efforts[ix].clone(), cx)
+                },
+                cx,
+            );
+            rows.push(
+                agent_row(
+                    "orchestrator",
+                    0,
+                    "Orchestrator",
+                    "Talks with you and delegates; new sessions start on it.",
+                    model,
+                    effort,
+                    p,
+                )
+                .into_any_element(),
+            );
+        }
+
+        let roles = [
+            (
+                subagents::EXPLORE,
+                "Explorer",
+                "Searches the code; read-only.",
+            ),
+            (
+                subagents::GENERAL,
+                "Implementer",
+                "Implements what you agree on.",
+            ),
+            (
+                subagents::REVIEWER,
+                "Reviewer",
+                "Checks finished work; read-only.",
+            ),
+            (
+                subagents::CONSULTANT,
+                "Consultant",
+                "A second opinion on hard calls.",
+            ),
+        ];
+        let custom = self
+            .data
+            .agent_types
+            .iter()
+            .filter(|t| t.source != Source::BuiltIn);
+        let types: Vec<(String, String, String, Option<String>)> = roles
+            .iter()
+            .map(|(name, title, hint)| {
+                let file = self
+                    .data
+                    .agent_types
+                    .iter()
+                    .find(|t| t.name == *name)
+                    .and_then(|t| t.model.clone());
+                (name.to_string(), title.to_string(), hint.to_string(), file)
+            })
+            .chain(custom.map(|t| {
+                let hint = t.description.lines().next().unwrap_or("").to_string();
+                (t.name.clone(), t.name.clone(), hint, t.model.clone())
+            }))
+            .collect();
+        // A custom agent that replaces a built-in shows once, as its role.
+        let mut seen = std::collections::HashSet::new();
+        for (name, title, hint, file_model) in types {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let ix = rows.len();
+            let set = config.agents.get(&name).cloned().unwrap_or_default();
+            let label = match (&set.model, &file_model) {
+                (Some(m), _) => m.clone(),
+                (None, Some(m)) => format!("{m} (agent file)"),
+                (None, None) => "Inherit".to_string(),
+            };
+            let values: Vec<Option<String>> = std::iter::once(None)
+                .chain(models.iter().cloned().map(Some))
+                .collect();
+            let options = values
+                .iter()
+                .map(|v| match v {
+                    None => ("Inherit".to_string(), set.model.is_none()),
+                    Some(m) => (m.clone(), set.model.as_ref() == Some(m)),
+                })
+                .collect();
+            let (n, s) = (name.clone(), set.clone());
+            let model = picker(
+                ("agent-model", ix),
+                label,
+                options,
+                move |this: &mut Self, i, cx| {
+                    let agent = AgentModel {
+                        model: values[i].clone(),
+                        ..s.clone()
+                    };
+                    this.set_agent(n.clone(), agent, cx)
+                },
+                cx,
+            );
+            let efforts: Vec<Option<String>> = std::iter::once(None)
+                .chain(
+                    provider_of(set.model.as_deref().or(file_model.as_deref()))
+                        .map(|p| p.efforts().iter().map(|e| Some(e.to_string())).collect())
+                        .unwrap_or_else(Vec::new),
+                )
+                .collect();
+            let (n, s) = (name.clone(), set.clone());
+            let effort = picker(
+                ("agent-effort", ix),
+                effort_label(set.effort.as_deref(), "Inherit"),
+                efforts
+                    .iter()
+                    .map(|e| (effort_label(e.as_deref(), "Inherit"), *e == set.effort))
+                    .collect(),
+                move |this: &mut Self, i, cx| {
+                    let agent = AgentModel {
+                        effort: efforts[i].clone(),
+                        ..s.clone()
+                    };
+                    this.set_agent(n.clone(), agent, cx)
+                },
+                cx,
+            );
+            rows.push(
+                agent_row(
+                    SharedString::from(format!("agent-{name}")),
+                    ix,
+                    title,
+                    hint,
+                    model,
+                    effort,
+                    p,
+                )
+                .into_any_element(),
+            );
+        }
+        v_flex()
+            .gap_2()
+            .child(card(p).children(rows))
+            .child(div().text_xs().text_color(p.muted).child(
+                "Inherit runs a subagent on its agent file's model, else on the session's. Saved in [agents] of ~/.config/agentex/config.toml; a change applies to the next agent launched.",
+            ))
+            .into_any_element()
+    }
+
     fn render_notifications(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let on = self.sounds.enabled;
         let cues = [
@@ -1212,6 +1481,7 @@ impl Render for SettingsView {
         let section = self.section;
         let body = match section {
             Section::Providers => self.providers.clone().into_any_element(),
+            Section::Agents => self.render_agents(&p, cx),
             Section::Permissions => self.render_permissions(&p, cx),
             Section::Mcp => self.render_mcp(&p),
             Section::Plugins => self.render_plugins(&p, cx),
@@ -1350,6 +1620,79 @@ fn sound_label(value: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| value.to_string())
+}
+
+/// An effort for a picker: `fallback` when unset.
+fn effort_label(effort: Option<&str>, fallback: &str) -> String {
+    match effort {
+        Some(e) => {
+            let mut c = e.chars();
+            c.next()
+                .map(|f| f.to_uppercase().chain(c).collect())
+                .unwrap_or_default()
+        }
+        None => fallback.to_string(),
+    }
+}
+
+/// A dropdown of `options` (label, checked); `on_pick` gets the index.
+fn picker(
+    id: impl Into<ElementId>,
+    label: String,
+    options: Vec<(String, bool)>,
+    on_pick: impl Fn(&mut SettingsView, usize, &mut Context<SettingsView>) + 'static,
+    cx: &mut Context<SettingsView>,
+) -> AnyElement {
+    let this = cx.entity().downgrade();
+    let on_pick = std::rc::Rc::new(on_pick);
+    Button::new(id)
+        .outline()
+        .small()
+        .w_full()
+        .label(label)
+        .dropdown_caret(true)
+        .dropdown_menu(move |menu, _, _| {
+            let mut menu = menu.min_w(px(220.)).max_h(px(360.)).scrollable(true);
+            for (ix, (name, checked)) in options.iter().enumerate() {
+                let this = this.clone();
+                let on_pick = on_pick.clone();
+                menu = menu.item(PopupMenuItem::new(name.clone()).checked(*checked).on_click(
+                    move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| on_pick(this, ix, cx));
+                    },
+                ));
+            }
+            menu
+        })
+        .into_any_element()
+}
+
+/// A row of the Agents section: the agent, then its model and effort.
+fn agent_row(
+    id: impl Into<ElementId>,
+    ix: usize,
+    title: impl Into<SharedString>,
+    hint: impl Into<SharedString>,
+    model: AnyElement,
+    effort: AnyElement,
+    p: &Palette,
+) -> Stateful<Div> {
+    row(id, ix, p)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(div().text_sm().child(title.into()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .truncate()
+                        .child(hint.into()),
+                ),
+        )
+        .child(div().w(px(240.)).child(model))
+        .child(div().w(px(104.)).child(effort))
 }
 
 fn card(p: &Palette) -> Div {
