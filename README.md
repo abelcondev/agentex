@@ -369,6 +369,22 @@ Privacy & Security and click **Open Anyway** (or run
 `xattr -dr com.apple.quarantine /Applications/agentex.app`). Pushing a `v*` tag
 builds the dmg and the zip on GitHub Actions and attaches them to a release.
 
+To release, bump `version` in the root `Cargo.toml` (and run `cargo check` so
+`Cargo.lock` follows), merge, then push the matching tag, e.g. `v0.2.0`; the
+release workflow fails if the tag and `Cargo.toml` disagree.
+
+**Updates.** The app checks GitHub for the latest release at launch and every
+six hours (`check_updates = false` in `config.toml`, or the switch in
+Settings › About, turns that off; **Check for updates** there checks now).
+When there is a newer version the sidebar offers **Update to X.Y.Z**: it
+downloads the release's zip for this Mac, checks the bundle's signature,
+identifier and version, and **Restart to update** swaps it for the running
+`agentex.app` and opens the new one. The app's folder must be writable, and it
+must not run from the translocated copy macOS makes of a fresh download (move
+it to Applications first). With ad-hoc signing, macOS may ask once per update
+to let the new build read its Keychain items. `AGENTEX_UPDATE_FEED=<url>`
+points the check at another latest-release JSON, for testing.
+
 Launched from Finder or the Dock, the app opens the folder used last time (else
 your home folder; ⌘O picks another) and loads your login shell's environment
 (`$SHELL -l -i`), so `PATH` and API keys exported in `~/.zshrc` work just as in

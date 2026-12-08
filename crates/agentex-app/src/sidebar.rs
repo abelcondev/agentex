@@ -459,11 +459,12 @@ impl AgentexApp {
                     ),
             )
             .child(
-                h_flex()
+                v_flex()
                     .px_2()
                     .py_2()
                     .border_t_1()
                     .border_color(p.border)
+                    .children(self.render_update_row(&p, cx))
                     .child(
                         nav_row("settings", IconName::Settings, "Settings", &p)
                             .when(self.settings.is_some(), |r| r.bg(p.selected))
@@ -484,6 +485,50 @@ impl AgentexApp {
                     .cursor_col_resize()
                     .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| NoDragImage)),
             )
+    }
+
+    /// Offers a newer release found by the updater: download it, then
+    /// restart to install it.
+    fn render_update_row(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let updater = self.updater.read(cx);
+        let release = updater.offered()?;
+        let (label, color) = match &updater.state {
+            update::State::Downloading { got, .. } => (
+                format!(
+                    "Downloading {}… {}",
+                    release.version,
+                    update::megabytes(got.load(std::sync::atomic::Ordering::Relaxed))
+                ),
+                p.muted,
+            ),
+            update::State::Ready { .. } => ("Restart to update".to_string(), p.success),
+            update::State::Failed { .. } => ("Update failed".to_string(), p.danger),
+            _ => (format!("Update to {}", release.version), p.success),
+        };
+        Some(
+            h_flex()
+                .id("update")
+                .w_full()
+                .h(px(34.))
+                .px_2()
+                .gap_2()
+                .rounded_lg()
+                .cursor_pointer()
+                .hover(|d| d.bg(p.hover))
+                .child(Icon::new(Lucide::CircleArrowUp).small().text_color(color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(color)
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(label),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.update_clicked(window, cx))),
+        )
     }
 
     fn toggle_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {

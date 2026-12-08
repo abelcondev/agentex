@@ -44,7 +44,9 @@ icon_assets!(
         Webhook,
         Monitor,
         GitCompare,
-        CornerDownRight
+        CornerDownRight,
+        Download,
+        CircleArrowUp
     ]
 );
 
