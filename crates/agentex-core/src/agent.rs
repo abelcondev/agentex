@@ -3261,11 +3261,12 @@ impl SessionHandle {
                     },
                     // Claude Code writes between turns: news of its tasks,
                     // and the turns it starts by itself.
-                    line = agent.claude_idle() => {
-                        if let Some(line) = line {
+                    idle = agent.claude_idle() => {
+                        if let Some(idle) = idle {
+                            let _working = Working::start(&flag);
                             let token = CancellationToken::new();
                             *slot.lock().unwrap() = token.clone();
-                            if !agent.claude_unprompted(&line, &ev_tx, &token).await {
+                            if !agent.claude_unprompted(idle, &ev_tx, &token).await {
                                 let dropped = queue.take_all();
                                 if !dropped.is_empty() {
                                     let _ = ev_tx.send(AgentEvent::FollowupsDropped(dropped));
@@ -3409,9 +3410,12 @@ impl SessionHandle {
     }
 
     /// Whether a background agent is running, or an agent or shell ended and
-    /// the model is not yet told: a turn about it is still to come.
+    /// the model is not yet told: a turn about it is still to come. In a
+    /// Claude Code session also whether one of its background tasks runs
+    /// (or ended a moment ago): they live in its process, so leaving the
+    /// session ends them, and `claude -p` waits for them too.
     pub fn background_busy(&self) -> bool {
-        self.subagents.busy() || self.shells.has_finished()
+        self.subagents.busy() || self.shells.has_finished() || self.claude_tasks.busy()
     }
 
     /// Whether a background shell still runs: when it ends, a turn tells the
