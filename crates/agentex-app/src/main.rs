@@ -11,6 +11,7 @@ mod side;
 mod sidebar;
 mod snapshot;
 mod style;
+mod terminal;
 mod transcript;
 
 use std::collections::VecDeque;
@@ -72,6 +73,7 @@ actions!(
         KeepPlanning,
         ToggleSidebar,
         ToggleSidePane,
+        ToggleTerminal,
         GoBack,
         GoForward,
         PopupUp,
@@ -146,6 +148,7 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-o", OpenFolder, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-b", ToggleSidebar, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-j", ToggleSidePane, Some(APP_CONTEXT)),
+        KeyBinding::new("ctrl-`", ToggleTerminal, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-[", GoBack, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-]", GoForward, Some(APP_CONTEXT)),
         // Digits, arrows and Enter on a card: AgentexApp::card_key.
@@ -1649,6 +1652,11 @@ impl Render for AgentexApp {
             .on_action(cx.listener(|this, _: &OpenFolder, _, cx| this.open_folder(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidePane, _, cx| this.toggle_side(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleTerminal, window, cx| {
+                    this.toggle_terminal(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_forward(cx)))
             .on_action(cx.listener(|this, _: &PopupUp, _, cx| this.move_popup(-1, cx)))
@@ -1745,6 +1753,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             bind_keys(cx);
+            terminal::bind_keys(cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1180.), px(780.)), cx)),
                 titlebar: Some(TitlebarOptions {
