@@ -412,7 +412,8 @@ async fn run() -> Result<()> {
 }
 
 /// Background agents and shells report in turns of their own: shows them
-/// until the session is idle with nothing left to report. Checking between
+/// until the session is idle with nothing left to report, waiting for the
+/// ones still running (as `claude -p` does). Checking between
 /// turns isn't enough: the loop takes the notifications and starts their
 /// turn without a pause, so the queue looks empty while that turn runs.
 async fn finish_background(
@@ -433,8 +434,8 @@ async fn finish_background(
                 },
                 _ = session.idle() => {}
             }
-        } else if session.background_busy() {
-            // A background agent still runs: its end starts a turn.
+        } else if session.background_busy() || session.shells_running() {
+            // A background agent or shell still runs: its end starts a turn.
             let Some(ev) = events.recv().await else {
                 return Ok(());
             };

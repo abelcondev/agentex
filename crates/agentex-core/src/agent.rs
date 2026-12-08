@@ -3386,6 +3386,13 @@ impl SessionHandle {
         self.subagents.busy() || self.shells.has_finished()
     }
 
+    /// Whether a background shell still runs: when it ends, a turn tells the
+    /// model. Not part of [`Self::background_busy`], which the app uses to
+    /// ask before leaving: a dev server may run for the whole session.
+    pub fn shells_running(&self) -> bool {
+        self.shells.any_running()
+    }
+
     /// Whether the session loop is running turns (a prompt, follow-ups or
     /// notifications) or about to: its events may still be coming, even when
     /// [`Self::background_busy`] is false because the notifications were

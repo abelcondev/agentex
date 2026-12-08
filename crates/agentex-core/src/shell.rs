@@ -426,6 +426,15 @@ impl Shells {
         done.into_iter().map(|(_, text)| text).collect()
     }
 
+    /// Whether a shell is still running: its end will start a turn.
+    pub fn any_running(&self) -> bool {
+        let state = self.0.lock().unwrap();
+        state
+            .running
+            .values()
+            .any(|s| s.output.lock().unwrap().exit.is_none())
+    }
+
     /// Whether a shell ended and the model has not been told.
     pub fn has_finished(&self) -> bool {
         !self.0.lock().unwrap().done.is_empty()
