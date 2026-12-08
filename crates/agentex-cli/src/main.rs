@@ -450,6 +450,9 @@ async fn finish_background(
     stdin: &mut Input,
 ) -> Result<bool> {
     loop {
+        // Before reading the state: a Claude Code task that ends without a
+        // turn changes it with no event.
+        let mut changes = session.background_changes();
         // Read before draining: events are sent before the loop goes idle.
         let idle = !session.working();
         if let Ok(ev) = events.try_recv() {
@@ -465,6 +468,7 @@ async fn finish_background(
                     None => return Ok(false),
                 },
                 _ = session.idle(), if !idle => {}
+                _ = changes.changed() => {}
                 r = stdin.read(false) => {
                     if matches!(r?, Read::Interrupt) {
                         return Ok(true);

@@ -1,6 +1,6 @@
 //! What runs in the background of a session, for a UI to list and stop:
 //! shells started with `run_in_background`, background subagents and
-//! workflow runs. See [`crate::SessionHandle::tasks`].
+//! workflow runs, and the background tasks of Claude Code itself. See [`crate::SessionHandle::tasks`].
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskKind {
@@ -30,7 +30,7 @@ pub struct TaskInfo {
     pub status: String,
     /// Unix milliseconds.
     pub started_ms: u64,
-    /// The latest output (shells only), at most [`MAX_TASK_OUTPUT`] bytes.
+    /// The latest output (shells only; Claude Code's once they end), at most [`MAX_TASK_OUTPUT`] bytes.
     pub output: String,
 }
 

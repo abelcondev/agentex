@@ -341,6 +341,9 @@ pub struct Agent {
     pub(crate) engine_session: Option<String>,
     /// For a subagent on Claude Code: its prompt and tools.
     pub(crate) claude_subagent: crate::claude_code::Options,
+    /// What it keeps of Claude Code besides the process: its background
+    /// tasks and todos.
+    pub(crate) claude_state: crate::claude_code::ClaudeState,
 }
 
 /// What the permission rules and the mode say about a call.
@@ -407,6 +410,7 @@ impl Agent {
             claude: None,
             engine_session: None,
             claude_subagent: Default::default(),
+            claude_state: Default::default(),
         }
     }
 
@@ -3163,6 +3167,7 @@ pub struct SessionHandle {
     shells: crate::shell::Shells,
     /// Whether the session loop is running turns; see [`Self::working`].
     working: tokio::sync::watch::Sender<bool>,
+    claude_tasks: crate::claude_code::Background,
 }
 
 /// Marks the session loop as working while it lives.
@@ -3199,6 +3204,7 @@ impl SessionHandle {
         shells.set_wake(cmd_tx.downgrade());
         let (working, _) = tokio::sync::watch::channel(false);
         let flag = working.clone();
+        let claude_tasks = agent.claude_state.background.clone();
         rt.spawn(async move {
             // Runs `first` (if any), then the waiting follow-ups one turn
             // each, and a turn for the background agents that stopped,
@@ -3247,7 +3253,29 @@ impl SessionHandle {
                     }
                 }
             }
-            while let Some(cmd) = cmd_rx.recv().await {
+            loop {
+                let cmd = tokio::select! {
+                    cmd = cmd_rx.recv() => match cmd {
+                        Some(cmd) => cmd,
+                        None => break,
+                    },
+                    // Claude Code writes between turns: news of its tasks,
+                    // and the turns it starts by itself.
+                    idle = agent.claude_idle() => {
+                        if let Some(idle) = idle {
+                            let _working = Working::start(&flag);
+                            let token = CancellationToken::new();
+                            *slot.lock().unwrap() = token.clone();
+                            if !agent.claude_unprompted(idle, &ev_tx, &token).await {
+                                let dropped = queue.take_all();
+                                if !dropped.is_empty() {
+                                    let _ = ev_tx.send(AgentEvent::FollowupsDropped(dropped));
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                };
                 // Claude Code keeps its own conversation: it compacts it
                 // itself, and agentex can't fork or rewind it.
                 if agent.provider.api == crate::config::ApiKind::ClaudeCode {
@@ -3345,6 +3373,7 @@ impl SessionHandle {
                 subagents,
                 shells,
                 working,
+                claude_tasks,
             },
             ev_rx,
         )
@@ -3381,9 +3410,20 @@ impl SessionHandle {
     }
 
     /// Whether a background agent is running, or an agent or shell ended and
-    /// the model is not yet told: a turn about it is still to come.
+    /// the model is not yet told: a turn about it is still to come. In a
+    /// Claude Code session also whether one of its background tasks runs
+    /// (or ended a moment ago): they live in its process, so leaving the
+    /// session ends them, and `claude -p` waits for them too.
     pub fn background_busy(&self) -> bool {
-        self.subagents.busy() || self.shells.has_finished()
+        self.subagents.busy() || self.shells.has_finished() || self.claude_tasks.busy()
+    }
+
+    /// Changes when a Claude Code task starts, ends or is told to the model,
+    /// and when the time its turn is waited for runs out: wakes who waits
+    /// for [`Self::background_busy`] to turn false without any event. Take
+    /// it before reading `background_busy`, so no change is missed.
+    pub fn background_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.claude_tasks.watch()
     }
 
     /// Whether a background shell still runs: when it ends, a turn tells the
@@ -3407,17 +3447,20 @@ impl SessionHandle {
     }
 
     /// What runs in the background, oldest first: shells, background
-    /// agents and workflow runs, including those that ended.
+    /// agents and workflow runs, including those that ended, and Claude
+    /// Code's own tasks in its sessions.
     pub fn tasks(&self) -> Vec<crate::tasks::TaskInfo> {
         let mut tasks = self.shells.tasks();
         tasks.extend(self.subagents.tasks());
+        tasks.extend(self.claude_tasks.list());
         tasks.sort_by_key(|t| t.started_ms);
         tasks
     }
 
-    /// Stops background task `id`; false if it isn't running.
+    /// Stops background task `id`; false if it isn't running. A Claude Code
+    /// task is stopped by its process, and ends a moment later.
     pub fn stop_task(&self, id: &str) -> bool {
-        self.shells.stop(id) || self.subagents.stop_task(id)
+        self.shells.stop(id) || self.subagents.stop_task(id) || self.claude_tasks.stop(id)
     }
 }
 
