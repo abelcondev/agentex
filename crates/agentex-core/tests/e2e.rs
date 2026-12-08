@@ -2827,7 +2827,7 @@ async fn subagent_types_built_in_and_custom() {
         .collect();
     assert_eq!(reports, ["explored", "reviewed"]);
     assert!(events.contains(
-        &"error:Error: Unknown agent type: nope. Available agent types: general-purpose, Explore, reviewer"
+        &"error:Error: Unknown agent type: nope. Available agent types: general-purpose, Explore, consultant, reviewer"
             .to_string()
     ));
 

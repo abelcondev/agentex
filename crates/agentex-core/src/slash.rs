@@ -569,6 +569,7 @@ mod tests {
             appearance: Default::default(),
             check_updates: true,
             sounds: Default::default(),
+            agents: Default::default(),
         }
     }
 

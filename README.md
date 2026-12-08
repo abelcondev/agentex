@@ -50,6 +50,11 @@ As in ZCode, `subagent_type` picks the kind of agent:
 - `Explore`: a read-only search agent (`bash`, `read`, `glob`, `grep`,
   `web_fetch`, `web_search`, `todo_write`) with a prompt of its own and no
   AGENTS.md;
+- `reviewer`: an independent, read-only reviewer of finished work (the same
+  tools as Explore): it checks the changes against what they were meant to
+  do and reports verified findings by severity, never editing;
+- `consultant`: a read-only second opinion on a decision: it returns its own
+  recommendation, the reasons, the rejected alternatives and the risks;
 - custom agents: Markdown files in `~/.config/agentex/agents/` (yours) or
   `.agentex/agents/` in the working directory (the project's, which win over
   yours; both win over a built-in of the same name). The body is the system
@@ -107,6 +112,34 @@ next tool results if a turn is running, otherwise in a turn of its own (the
 CLI shows it at its prompt; `-p` waits for background agents before
 exiting). Its permission prompts still reach you. `/new` and closing the
 session stop background agents.
+
+#### A model and effort per agent
+
+`[agents."<type>"]` in the config file sets the model and effort of a
+subagent type, over what its agent file says; either may be left out. Keys
+are type names: the built-ins, your and the project's agents, and plugin
+agents (`<plugin>:<agent>`). `model` is a provider (its configured model),
+`provider/model`, or a model of the session's provider:
+
+```toml
+[agents.general-purpose]          # the implementer
+model = "deepseek/deepseek-v4-pro"
+effort = "high"
+
+[agents.reviewer]
+model = "claude-code/opus"
+
+[agents.Explore]
+model = "deepseek/deepseek-flash"
+effort = "low"
+```
+
+Unset, a subagent runs on the model its agent file names, else on the
+session's. A Claude alias (`opus`, `sonnet`, `haiku`) or model id in an
+agent file, on a provider that can't take it, runs on the session's model
+instead: plugins written for Claude Code name them. A subagent on
+`claude-code` runs on a `claude` process of its own, with its agent file's
+prompt added to Claude Code's and its tools narrowed to the ones both have.
 
 Every `agent` result carries the agent's id. `send_message` (`to`,
 `message`) continues an agent that stopped, with its context, in the
