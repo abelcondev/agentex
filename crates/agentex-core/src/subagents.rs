@@ -937,6 +937,9 @@ pub(crate) fn partial(max_turns: usize) -> String {
     )
 }
 
+/// Before the text a failed agent wrote before it failed.
+pub(crate) const FAILED_PARTIAL: &str = "Everything below is PARTIAL output the agent wrote before it failed. It did NOT finish its task \u{2014} do not trust claims of work done; check, or continue it with send_message.";
+
 /// The line after a finished agent's report.
 pub(crate) fn continuation(id: &str) -> String {
     format!("agentId: {id} (use send_message with to: '{id}' to continue this agent)")

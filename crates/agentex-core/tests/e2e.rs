@@ -2750,6 +2750,53 @@ async fn subagent_runs_with_its_own_context() {
 }
 
 #[tokio::test]
+async fn subagent_whose_request_fails_is_reported_failed() {
+    // #169: text it wrote before the failure is not a report.
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[(
+            "p1",
+            "agent",
+            r#"{"description": "ship it", "prompt": "Commit and open the PR."}"#,
+        )]),
+        // It announces the work and runs a tool...
+        Reply::Sse(openai(
+            [
+                vec![o_text("Checks pass. Committing and opening the PR now.")],
+                vec![o_call(0, Some(("s1", "read")), r#"{"path": "a.txt"}"#)],
+                o_finish("tool_calls", 10, 10),
+            ]
+            .concat(),
+        )),
+        // ...and its next request fails for good.
+        Reply::Sse(openai(vec![json!({
+            "error": { "code": "invalid_request_error", "message": "boom" }
+        })])),
+        o_reply_text("The subagent failed; I'll resume it."),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_agent, events) = run_turn(agent, "ship it", no_permissions).await;
+
+    let result = events
+        .iter()
+        .find(|e| e.starts_with("ok:") || e.starts_with("error:"))
+        .unwrap_or_else(|| panic!("no agent result: {events:#?}"));
+    assert!(
+        result.starts_with("error:Error: the subagent failed: "),
+        "{result}"
+    );
+    assert!(result.contains("boom"), "{result}");
+    assert!(result.contains("PARTIAL output"), "{result}");
+    assert!(
+        result.contains("Committing and opening the PR now."),
+        "{result}"
+    );
+    assert!(result.contains("send_message"), "{result}");
+}
+
+#[tokio::test]
 async fn subagent_permission_prompts_are_labelled_and_shared() {
     let dir = TempDir::new();
     let mock = MockProvider::start(vec![
