@@ -807,7 +807,10 @@ impl Registry {
 
     /// Records that task `id` ended, saying how.
     pub fn end_task(&self, id: &str, status: &str) {
-        let mut s = self.0.lock().unwrap();
+        // ForegroundGuard calls this from Drop while unwinding. Recovering the
+        // state is safe here (the update is idempotent) and avoids aborting the
+        // process with a second panic when the registry mutex is poisoned.
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = s.tasks.iter_mut().find(|t| t.info.id == id) {
             t.info.running = false;
             t.info.status = status.to_string();
@@ -1455,6 +1458,25 @@ mod tests {
         assert_eq!(r.call_of("agent_2").as_deref(), Some("call_9"));
         r.reset();
         assert_eq!(r.call_of("agent_2"), None);
+    }
+
+    #[test]
+    fn ending_a_task_recovers_a_poisoned_registry() {
+        let r = Registry::default();
+        r.start_agent("agent_1", "review", "reviewer", "opus");
+        let panicking = r.clone();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _state = panicking.0.lock().unwrap();
+            panic!("poison the registry");
+        }));
+        assert!(panicked.is_err());
+        assert!(r.0.is_poisoned());
+
+        // This is the ForegroundGuard Drop path: it must not panic again.
+        r.end_task("agent_1", "failed");
+        let state = r.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!state.tasks[0].info.running);
+        assert_eq!(state.tasks[0].info.status, "failed");
     }
 
     #[test]

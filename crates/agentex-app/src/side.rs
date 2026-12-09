@@ -88,8 +88,9 @@ pub(crate) struct SidePane {
     /// Fills the main panel, hiding the conversation.
     pub(crate) expanded: bool,
     pub(crate) changes: Vec<Change>,
-    /// A changed-file request is in flight; tab switches must not queue more.
-    changes_pending: bool,
+    /// The session whose changed-file request is in flight; requests for the
+    /// same session are coalesced, but a conversation switch must not block.
+    changes_pending: Option<String>,
     /// Changed files whose diff is open.
     pub(crate) open_changes: HashSet<String>,
     /// The project's files, as children per folder ("" is the root).
@@ -127,7 +128,7 @@ impl Default for SidePane {
             width: SIDE_WIDTH,
             expanded: false,
             changes: Vec::new(),
-            changes_pending: false,
+            changes_pending: None,
             open_changes: HashSet::new(),
             tree: BTreeMap::new(),
             tree_root: None,
@@ -304,6 +305,10 @@ fn running_task_count(tasks: &[TaskInfo]) -> usize {
     tasks.iter().filter(|t| t.running).count()
 }
 
+fn grouped_task_count(groups: &[Group]) -> usize {
+    groups.iter().map(|g| 1 + g.children.len()).sum()
+}
+
 /// One status indicator: the kind icon tinted by outcome, or a spinner while
 /// the task runs.
 fn task_icon(t: &TaskInfo, p: &Palette) -> AnyElement {
@@ -330,6 +335,24 @@ fn task_icon(t: &TaskInfo, p: &Palette) -> AnyElement {
         .justify_center()
         .child(mark)
         .into_any_element()
+}
+
+/// Starts a changed-file request unless this session already has one. Only the
+/// newest request is tracked: a stale reply must never clear another
+/// conversation's pending request.
+fn begin_changes_request(pending: &mut Option<String>, session_id: &str) -> bool {
+    if pending.as_deref() == Some(session_id) {
+        return false;
+    }
+    *pending = Some(session_id.to_string());
+    true
+}
+
+/// Clears a request's pending state, but only if no newer request replaced it.
+fn finish_changes_request(pending: &mut Option<String>, session_id: &str) {
+    if pending.as_deref() == Some(session_id) {
+        *pending = None;
+    }
 }
 
 impl AgentexApp {
@@ -371,15 +394,14 @@ impl AgentexApp {
     /// Asks the session for the files it changed. Only a visible Review tab
     /// reads and diffs them; every other tab needs just the paths for its badge.
     pub(crate) fn refresh_review(&mut self, cx: &mut Context<Self>) {
-        if self.side.changes_pending {
+        let session_id = self.session_id.clone();
+        if !begin_changes_request(&mut self.side.changes_pending, &session_id) {
             return;
         }
-        self.side.changes_pending = true;
         let with_diffs = self.side.open && self.side.tab == SideTab::Review;
         let cwd = self.cwd.clone();
         let (reply, rx) = oneshot::channel();
         self.session.send(Command::Changes(reply));
-        let session_id = self.session_id.clone();
         cx.spawn(async move |this, cx| {
             let files = rx.await;
             let computed = files.ok().map(|files| {
@@ -391,10 +413,18 @@ impl AgentexApp {
                 None => None,
             };
             let _ = this.update(cx, |this, cx| {
+                finish_changes_request(&mut this.side.changes_pending, &session_id);
                 if this.session_id != session_id {
+                    // The old session's answer may be the event that frees a
+                    // visible Review for the current one to load.
+                    if this.side.changes_pending.is_none()
+                        && this.side.open
+                        && this.side.tab == SideTab::Review
+                    {
+                        this.refresh_review(cx);
+                    }
                     return;
                 }
-                this.side.changes_pending = false;
                 let Some(computed) = computed else { return };
                 // Review may have been hidden while the patches were computed.
                 // Keep only their paths then, rather than building unused views.
@@ -988,7 +1018,9 @@ impl AgentexApp {
             }
         }
         if !failed.is_empty() {
-            list = list.child(header("Failed", failed.len()).when(sections > 0, |h| h.mt_2()));
+            list = list.child(
+                header("Failed", grouped_task_count(&failed)).when(sections > 0, |h| h.mt_2()),
+            );
             sections += 1;
             for g in &failed {
                 for (depth, i) in
@@ -1000,7 +1032,8 @@ impl AgentexApp {
             }
         }
         if !done.is_empty() {
-            list = list.child(header("Done", done.len()).when(sections > 0, |h| h.mt_2()));
+            list = list
+                .child(header("Done", grouped_task_count(&done)).when(sections > 0, |h| h.mt_2()));
             for g in &done[..shown_done] {
                 for (depth, i) in
                     std::iter::once((0, g.root)).chain(g.children.iter().map(|&c| (1, c)))
@@ -1268,6 +1301,25 @@ mod tests {
     }
 
     #[test]
+    fn changes_requests_are_per_session_and_stale_replies_do_not_clear_newer_ones() {
+        let mut pending = None;
+        assert!(super::begin_changes_request(&mut pending, "one"));
+        assert!(!super::begin_changes_request(&mut pending, "one"));
+        assert_eq!(pending.as_deref(), Some("one"));
+
+        // Switching conversations does not wait for the old session's turn.
+        assert!(super::begin_changes_request(&mut pending, "two"));
+        assert_eq!(pending.as_deref(), Some("two"));
+        super::finish_changes_request(&mut pending, "one");
+        assert_eq!(pending.as_deref(), Some("two"));
+
+        // Either a reply or a dropped reply channel releases its own request.
+        super::finish_changes_request(&mut pending, "two");
+        assert_eq!(pending, None);
+        assert!(super::begin_changes_request(&mut pending, "two"));
+    }
+
+    #[test]
     fn groups_put_running_first_and_children_under_their_agent() {
         let mut old = task("old", TaskKind::Agent, false, None);
         old.ended_ms = 3000;
@@ -1311,6 +1363,8 @@ mod tests {
         assert_eq!(failed.iter().map(|g| g.root).collect::<Vec<_>>(), [2, 1]);
         assert_eq!(failed[0].children, [3]);
         assert_eq!(done.iter().map(|g| g.root).collect::<Vec<_>>(), [0]);
+        assert_eq!(super::grouped_task_count(&failed), 3);
+        assert_eq!(super::grouped_task_count(&done), 1);
     }
 
     #[test]

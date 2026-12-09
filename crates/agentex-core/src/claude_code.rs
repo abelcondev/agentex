@@ -754,8 +754,16 @@ impl Background {
     /// Changes task `id`, added if new, and forgets the oldest ended ones
     /// beyond [`KEEP_ENDED`]. Frames from an older run are ignored. A newer
     /// run starts the task's time and output afresh; an absent id does not
-    /// order the frame, preserving compatibility with older CLIs.
-    fn with(&self, id: &str, run_id: Option<&str>, f: impl FnOnce(&mut BackgroundTask)) -> bool {
+    /// order the frame, preserving compatibility with older CLIs. Once a run
+    /// has ended, only a frame that would revive it is rejected: its final
+    /// notification and metadata patches still belong to that run.
+    fn with(
+        &self,
+        id: &str,
+        run_id: Option<&str>,
+        revives: bool,
+        f: impl FnOnce(&mut BackgroundTask, bool),
+    ) -> bool {
         let mut state = self.state.lock().unwrap();
         let i = state
             .tasks
@@ -775,19 +783,17 @@ impl Background {
                 state.tasks.len() - 1
             });
         let task = &mut state.tasks[i];
-        if run_id.is_some()
-            && task.run_id.is_some()
-            && (run_id < task.run_id.as_deref()
-                || (run_id == task.run_id.as_deref() && !task.info.running))
-        {
+        if Self::rejects(task, run_id, revives) {
             return false;
         }
+        let ended_same_run =
+            run_id.is_some() && run_id == task.run_id.as_deref() && !task.info.running;
         if run_id > task.run_id.as_deref() {
             task.run_id = run_id.map(String::from);
             task.info.started_ms = now_ms();
             task.info.output.clear();
         }
-        f(task);
+        f(task, ended_same_run);
         let info = &mut state.tasks[i].info;
         info.ended_ms = if info.running {
             0
@@ -808,15 +814,25 @@ impl Background {
         true
     }
 
-    /// Whether this frame predates the run already recorded for its task.
-    fn older_run(&self, id: &str, run_id: Option<&str>) -> bool {
+    /// Whether a known task rejects this frame as an older run, or as an
+    /// attempt to revive its current run after that run already ended.
+    fn rejects(task: &BackgroundTask, run_id: Option<&str>, revives: bool) -> bool {
+        run_id.is_some()
+            && task.run_id.is_some()
+            && (run_id < task.run_id.as_deref()
+                || (run_id == task.run_id.as_deref() && !task.info.running && revives))
+    }
+
+    /// Checks acceptance before a caller consumes metadata associated with a
+    /// frame. [`Self::with`] checks again while applying it.
+    fn applies(&self, id: &str, run_id: Option<&str>, revives: bool) -> bool {
         self.state
             .lock()
             .unwrap()
             .tasks
             .iter()
             .find(|t| t.info.id == id)
-            .is_some_and(|t| run_id.is_some() && run_id < t.run_id.as_deref())
+            .is_none_or(|t| !Self::rejects(t, run_id, revives))
     }
 
     /// Takes in a `system` message about tasks; false if it is another.
@@ -834,7 +850,16 @@ impl Background {
         if subtype != "background_tasks_changed" && id.is_empty() {
             return true;
         }
-        if subtype != "background_tasks_changed" && self.older_run(id, msg["run_id"].as_str()) {
+        let revives = match subtype {
+            "task_started" => true,
+            "task_updated" => {
+                matches!(msg["patch"]["status"].as_str(), Some("running" | "pending"))
+            }
+            _ => false,
+        };
+        if subtype != "background_tasks_changed"
+            && !self.applies(id, msg["run_id"].as_str(), revives)
+        {
             return true;
         }
         let file = |v: &Value| text(&v["output_file"]).map(PathBuf::from);
@@ -851,7 +876,7 @@ impl Background {
                     };
                     (by_call(&mut state.commands), by_call(&mut state.nested))
                 };
-                self.with(id, msg["run_id"].as_str(), |t| {
+                self.with(id, msg["run_id"].as_str(), true, |t, _| {
                     t.info.kind = task_kind(msg["task_type"].as_str().unwrap_or(""));
                     if let Some(d) = text(&msg["description"]) {
                         t.info.title = d;
@@ -889,30 +914,35 @@ impl Background {
             // waits for the turn about it.
             "task_updated" => {
                 let mut ended = false;
-                let changed = self.with(id, msg["run_id"].as_str(), |t| {
-                    let patch = &msg["patch"];
-                    if let Some(description) = text(&patch["description"]) {
-                        t.info.title = description;
-                    }
-                    if let Some(f) = file(patch).or_else(|| file(msg)) {
-                        t.output_file = Some(f);
-                    }
-                    if let Some(status) = text(&patch["status"]) {
-                        let was = t.info.running;
-                        t.info.running = matches!(status.as_str(), "running" | "pending");
-                        ended = was && !t.info.running && !is_stop(&status);
-                        if t.info.running && !was {
-                            // Resumed.
-                            t.info.started_ms = now_ms();
-                            t.info.output.clear();
+                let changed =
+                    self.with(id, msg["run_id"].as_str(), revives, |t, ended_same_run| {
+                        let patch = &msg["patch"];
+                        if let Some(description) = text(&patch["description"]) {
+                            t.info.title = description;
                         }
-                        t.info.status = if t.info.running {
-                            String::new()
-                        } else {
-                            status
-                        };
-                    }
-                });
+                        if let Some(f) = file(patch).or_else(|| file(msg)) {
+                            t.output_file = Some(f);
+                        }
+                        if let Some(status) = text(&patch["status"]) {
+                            // A notification is the final word on an ended run's
+                            // status. Other patches may still merge its metadata.
+                            if !ended_same_run {
+                                let was = t.info.running;
+                                t.info.running = matches!(status.as_str(), "running" | "pending");
+                                ended = was && !t.info.running && !is_stop(&status);
+                                if t.info.running && !was {
+                                    // Resumed.
+                                    t.info.started_ms = now_ms();
+                                    t.info.output.clear();
+                                }
+                                t.info.status = if t.info.running {
+                                    String::new()
+                                } else {
+                                    status
+                                };
+                            }
+                        }
+                    });
                 if ended && changed {
                     self.ended();
                 }
@@ -924,7 +954,7 @@ impl Background {
                 let status = text(&msg["status"]);
                 let path = file(msg);
                 let output = path.as_deref().map(read_tail);
-                let changed = self.with(id, msg["run_id"].as_str(), |t| {
+                let changed = self.with(id, msg["run_id"].as_str(), false, |t, _| {
                     if t.info.title.is_empty() {
                         t.info.title = text(&msg["summary"]).unwrap_or_default();
                     }
@@ -951,7 +981,7 @@ impl Background {
                     if id.is_empty() {
                         continue;
                     }
-                    self.with(id, l["run_id"].as_str(), |t| {
+                    self.with(id, l["run_id"].as_str(), true, |t, _| {
                         // The kind and title a `task_started` gave win.
                         if t.info.title.is_empty() {
                             t.info.kind = task_kind(l["task_type"].as_str().unwrap_or(""));
@@ -2708,6 +2738,60 @@ mod tests {
     }
 
     #[test]
+    fn same_run_notification_still_merges_after_the_ending_patch() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentex-bg-notification-{}-{}",
+            std::process::id(),
+            crate::session::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a1.output");
+        std::fs::write(&file, "final output\n").unwrap();
+        let (bg, _stops) = Background::new();
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_started", "task_id": "a1",
+                "run_id": "r", "task_type": "local_bash" }),
+        );
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_updated", "task_id": "a1",
+                "run_id": "r", "patch": { "status": "completed" } }),
+        );
+        bg.message(&json!({ "type": "system", "subtype": "task_notification",
+            "task_id": "a1", "run_id": "r", "status": "completed",
+            "output_file": file, "summary": "Installed everything" }));
+
+        let state = bg.state.lock().unwrap();
+        let task = &state.tasks[0];
+        assert_eq!(
+            task.output_file.as_deref(),
+            Some(dir.join("a1.output").as_path())
+        );
+        assert_eq!(task.info.output, "final output\n");
+        assert_eq!(task.info.title, "Installed everything");
+        assert_eq!(task.info.status, "completed");
+        assert!(!task.info.running);
+        drop(state);
+
+        // Non-reviving patches are harmless, but neither a status patch nor a
+        // list entry may put this already-ended run back into Running.
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_updated", "task_id": "a1",
+                "run_id": "r", "patch": { "warning": "output was truncated" } }),
+        );
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_updated", "task_id": "a1",
+                "run_id": "r", "patch": { "status": "running" } }),
+        );
+        bg.message(
+            &json!({ "type": "system", "subtype": "background_tasks_changed",
+                "tasks": [{ "task_id": "a1", "run_id": "r" }] }),
+        );
+        assert!(!bg.list()[0].running);
+        assert_eq!(bg.list()[0].status, "completed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn task_start_consumes_calls_and_evicts_only_the_oldest() {
         let (bg, _stops) = Background::new();
         for n in 0..KEEP_CALLS {
@@ -2760,6 +2844,29 @@ mod tests {
             "run_id": "run_2", "tool_use_id": "stale_call", "task_type": "local_bash" }),
         );
         assert_eq!(bg.list()[0].command, "echo current");
+
+        // An equal-run start is rejected after the run ends too, before it can
+        // consume a call map entry belonging to a future run.
+        bg.message(&json!({ "type": "system", "subtype": "task_notification",
+            "task_id": "b1", "run_id": "run_2", "status": "completed" }));
+        bg.note_call(
+            "same_run_call",
+            "Bash",
+            &json!({ "command": "echo future" }),
+            None,
+        );
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_started", "task_id": "b1",
+            "run_id": "run_2", "tool_use_id": "same_run_call", "task_type": "local_bash" }),
+        );
+        assert!(!bg.list()[0].running);
+        assert!(
+            bg.state
+                .lock()
+                .unwrap()
+                .commands
+                .contains_key("same_run_call")
+        );
     }
 
     #[test]
