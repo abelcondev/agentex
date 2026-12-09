@@ -79,16 +79,25 @@ macro_rules! file {
 }
 
 /// The plugins that ship with agentex, by name.
-const BUILTINS: &[(&str, &[File])] = &[(
-    "chrome-devtools",
-    &[
-        file!("chrome-devtools", ".claude-plugin/plugin.json"),
-        file!("chrome-devtools", ".mcp.json"),
-        file!("chrome-devtools", "scripts/start.sh", true),
-        file!("chrome-devtools", "scripts/chrome.sh", true),
-        file!("chrome-devtools", "skills/verify-web-ui/SKILL.md"),
-    ],
-)];
+const BUILTINS: &[(&str, &[File])] = &[
+    (
+        "chrome-devtools",
+        &[
+            file!("chrome-devtools", ".claude-plugin/plugin.json"),
+            file!("chrome-devtools", ".mcp.json"),
+            file!("chrome-devtools", "scripts/start.sh", true),
+            file!("chrome-devtools", "scripts/chrome.sh", true),
+            file!("chrome-devtools", "skills/verify-web-ui/SKILL.md"),
+        ],
+    ),
+    (
+        "agent-browser",
+        &[
+            file!("agent-browser", ".claude-plugin/plugin.json"),
+            file!("agent-browser", "skills/browse-web-app/SKILL.md"),
+        ],
+    ),
+];
 
 /// Where the built-in plugins are written.
 fn builtin_dir() -> PathBuf {
@@ -972,11 +981,25 @@ mod tests {
         let dir = tmp("builtin");
         let config = dir.join("config");
         let builtins = dir.join("builtin");
+        // A user plugin that sorts before both built-ins by name.
+        write(
+            &config.join("plugins/aaa-user/.claude-plugin/plugin.json"),
+            r#"{"name":"aaa-user"}"#,
+        );
         let plugins = discover_from(&config, Some(&builtins));
         let p = plugins.find("chrome-devtools").unwrap();
         assert_eq!(p.id, "chrome-devtools@builtin");
         assert!(p.builtin && !p.enabled);
-        assert_eq!(plugins.plugins[0].id, p.id, "built-ins come first");
+        let ids: Vec<_> = plugins.plugins.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "agent-browser@builtin",
+                "chrome-devtools@builtin",
+                "aaa-user@inline"
+            ],
+            "built-ins come first, then the others"
+        );
         let start = builtins.join("chrome-devtools/scripts/start.sh");
         #[cfg(unix)]
         {
@@ -999,6 +1022,16 @@ mod tests {
                 .contains("chrome-devtools-mcp")
         );
         assert!(!builtins.join("chrome-devtools/stale.txt").exists());
+
+        // The browser CLI plugin is a skill only: no server, off by default.
+        let ab = plugins.find("agent-browser").unwrap();
+        assert!(ab.builtin && !ab.enabled);
+        assert!(ab.mcp_servers(&dir, &mut Vec::new()).is_empty());
+        assert!(
+            builtins
+                .join("agent-browser/skills/browse-web-app/SKILL.md")
+                .exists()
+        );
 
         // Turned on in the config.
         write(
@@ -1025,13 +1058,15 @@ mod tests {
             let plugins = run.join().unwrap();
             assert!(plugins.warnings.is_empty(), "{:?}", plugins.warnings);
             assert!(plugins.find("chrome-devtools@builtin").is_some());
+            assert!(plugins.find("agent-browser@builtin").is_some());
         }
-        // Only the plugin is left: no scratch folders.
-        let names: Vec<String> = std::fs::read_dir(&builtins)
+        // Only the plugins are left: no scratch folders.
+        let mut names: Vec<String> = std::fs::read_dir(&builtins)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["chrome-devtools"]);
+        names.sort();
+        assert_eq!(names, ["agent-browser", "chrome-devtools"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

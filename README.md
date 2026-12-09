@@ -743,6 +743,14 @@ start off: turn them on in Settings › Plugins (the Built-in group) or with
   with `@puppeteer/browsers`: the first browser call may fail while it
   downloads. Each run gets a fresh profile (`--isolated`) at 1440x900, and
   the server's usage statistics and CrUX lookups are off.
+- **agent-browser**: a skill for driving a web app through a real browser
+  with the [agent-browser](https://agent-browser.dev/) CLI (log in, fill
+  forms, click through flows, screenshots). It has no MCP server: the agent
+  runs the CLI through bash, so the CLI must be installed
+  (`brew install agent-browser`); agentex does not install it. Compact
+  snapshots and several steps per bash call make it cheaper than
+  chrome-devtools for flows; use chrome-devtools for debugging (console,
+  network, performance, Lighthouse).
 
 ### Memory
 
