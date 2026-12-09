@@ -2813,17 +2813,19 @@ pub(crate) fn run_subagent(
         let started = Instant::now();
         let (child_tx, mut child_rx) = mpsc::unbounded_channel();
         let run = async move {
-            if child.provider.api == crate::config::ApiKind::ClaudeCode {
+            // Whether the turn ran to its end: false when a request failed
+            // or the engine died, whatever text it wrote before.
+            let ok = if child.provider.api == crate::config::ApiKind::ClaudeCode {
                 // Its own `claude` process runs the loop.
                 child
                     .run_claude_code(prompt, Vec::new(), &child_tx, &cancel)
-                    .await;
+                    .await
             } else {
                 let system = child.subagent_system.clone();
                 child.history.push(Message::user_text(prompt));
-                child.run_loop(&system, &child_tx, &cancel).await;
-            }
-            (child, cancel.is_cancelled())
+                child.run_loop(&system, &child_tx, &cancel).await
+            };
+            (child, ok, cancel.is_cancelled())
         };
         let forward = async {
             let mut tool_uses = 0;
@@ -2855,7 +2857,7 @@ pub(crate) fn run_subagent(
             }
             (tool_uses, last_error)
         };
-        let ((child, cancelled), (tool_uses, last_error)) = tokio::join!(run, forward);
+        let ((child, ok, cancelled), (tool_uses, last_error)) = tokio::join!(run, forward);
         let report = final_text(&child.history);
         let stats = format!(
             "[subagent: {tool_uses} tool use{}, {:.1}s]",
@@ -2872,17 +2874,29 @@ pub(crate) fn run_subagent(
             )),
             (false, r) => r,
         };
+        // The run's own outcome decides, not the last error: errors that
+        // don't end the turn (an MCP server, saving the session) are not a
+        // failure.
         let (result, status) = if cancelled {
             (Err(anyhow::anyhow!("Cancelled by user.")), Status::Killed)
+        } else if !ok {
+            let e = last_error.unwrap_or_else(|| "its turn ended before it finished".into());
+            // What it wrote before is no report: it may announce work it
+            // never did.
+            let partial = report
+                .as_deref()
+                .map(|r| format!("\n\n{}\n{}", subagents::FAILED_PARTIAL, handback(r)))
+                .unwrap_or_default();
+            (
+                Err(anyhow::anyhow!(
+                    "the subagent failed: {e}{partial}\n{next}\n{stats}"
+                )),
+                Status::Failed,
+            )
         } else if let Some(report) = &report {
             (
                 Ok(format!("{}\n{next}\n{stats}", handback(report))),
                 Status::Completed,
-            )
-        } else if let Some(e) = last_error {
-            (
-                Err(anyhow::anyhow!("the subagent failed: {e}\n{next}\n{stats}")),
-                Status::Failed,
             )
         } else {
             let empty = handback("(Subagent completed but returned no output.)");
