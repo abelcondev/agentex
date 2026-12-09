@@ -1,7 +1,7 @@
 //! The conversation: its items and how each one renders.
 
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::{Icon, spinner::Spinner};
 
@@ -41,6 +41,8 @@ pub(crate) enum Item {
         output: Option<(String, bool)>,
         /// Output streamed while the call runs; cleared when it ends.
         live: String,
+        /// When the call started: how long a follow-up waits for it.
+        started: Instant,
         expanded: bool,
     },
     Error(String),
@@ -148,6 +150,7 @@ pub(crate) fn apply(
                 color: color.clone(),
                 output: None,
                 live: String::new(),
+                started: Instant::now(),
                 expanded: false,
             })
         }
@@ -1163,6 +1166,7 @@ pub(crate) fn items_from_history(
                     diff: diff::from_input(name, input).and_then(|d| DiffView::new(&d, false, cx)),
                     output: None,
                     live: String::new(),
+                    started: Instant::now(),
                     expanded: false,
                 }),
                 (
