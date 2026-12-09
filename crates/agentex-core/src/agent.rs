@@ -1262,6 +1262,7 @@ impl Agent {
             }
             let agent_id = self.subagents.new_id();
             let child = self.subagent_for(launch.description, launch.profile);
+            list_claude_tasks(&self.subagents, &agent_id, &child);
             if launch.background {
                 let inbox = Inbox::default();
                 self.subagents.running(&agent_id, inbox.clone());
@@ -1318,7 +1319,7 @@ impl Agent {
                 let child = template.workflow_child(&req);
                 let tx = tx.clone();
                 Box::pin(async move {
-                    let id = format!("workflow_agent_{n}");
+                    let id = format!("{WORKFLOW_AGENT}{n}");
                     let mut done =
                         run_subagent(child, req.prompt, id, req.progress, tx, cancel).await;
                     let (files, untracked) = take_changes(&mut done.agent);
@@ -2778,6 +2779,93 @@ pub(crate) fn subagent_provider(
     p
 }
 
+/// Keeps a Claude Code subagent going while its background tasks run: the
+/// turn Claude Code starts when one ends is run and read here. Stops when
+/// nothing is left to wait for, the run is cancelled, or a message reaches
+/// the inbox (the caller resumes the agent with it). Returns whether the
+/// turns ran to their end, and the text of the last unprompted turn.
+async fn claude_tasks_finish(
+    child: &mut Agent,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    cancel: &CancellationToken,
+) -> (bool, Option<String>) {
+    let inbox = child.inbox.clone();
+    let mut ok = true;
+    let mut last = None;
+    if child.claude_state.background.running() {
+        let _ = tx.send(AgentEvent::Notice(
+            "Waiting for its background tasks to finish".into(),
+        ));
+    }
+    while ok && !cancel.is_cancelled() && child.claude_state.background.busy() {
+        // Before busy is read again: it can also turn false by time.
+        let mut changes = child.claude_state.background.watch();
+        if !child.claude_state.background.busy() {
+            break;
+        }
+        if inbox.as_ref().is_some_and(|i| !i.is_empty()) {
+            break;
+        }
+        let pushed = async {
+            match &inbox {
+                Some(i) => i.pushed().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            idle = child.claude_idle() => {
+                let Some(idle) = idle else {
+                    // It crashed before it saw what it waited for.
+                    let _ = tx.send(AgentEvent::Error(
+                        "Claude Code stopped while its background tasks ran".into(),
+                    ));
+                    ok = false;
+                    break;
+                };
+                let mark = history_mark(&child.history);
+                ok = child.claude_unprompted(idle, tx, cancel).await;
+                if let Some(text) = text_since(&child.history, mark) {
+                    last = Some(text);
+                }
+            }
+            _ = changes.changed() => {}
+            // Checked above: a permit left by a message taken earlier only
+            // loops once more.
+            _ = pushed => {}
+        }
+    }
+    (ok, last)
+}
+
+/// Where a history ends: its length, and the length of its last message.
+fn history_mark(history: &[Message]) -> (usize, usize) {
+    (history.len(), history.last().map_or(0, |m| m.content.len()))
+}
+
+/// The text added to `history` since `mark`: a turn's blocks may have joined
+/// the message the mark was taken in.
+fn text_since(history: &[Message], mark: (usize, usize)) -> Option<String> {
+    let (len, blocks) = mark;
+    let mut text = Vec::new();
+    for (i, m) in history.iter().enumerate().skip(len.saturating_sub(1)) {
+        if m.role != Role::Assistant {
+            continue;
+        }
+        let skip = if i + 1 == len { blocks } else { 0 };
+        for b in m.content.iter().skip(skip) {
+            if let Block::Text { text: t } = b {
+                text.push(t.as_str());
+            }
+        }
+    }
+    let text = text.join("\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// The id prefix of a workflow's children.
+const WORKFLOW_AGENT: &str = "workflow_agent_";
+
 /// What a subagent run gives back.
 pub(crate) struct SubagentDone {
     /// Its agent: for its usage and the permissions granted while it ran,
@@ -2812,20 +2900,36 @@ pub(crate) fn run_subagent(
     Box::pin(async move {
         let started = Instant::now();
         let (child_tx, mut child_rx) = mpsc::unbounded_channel();
+        // A workflow's children don't wait for their tasks: nothing lists
+        // them, so nobody could stop them.
+        let waits = !id.starts_with(WORKFLOW_AGENT);
         let run = async move {
+            // The text of the turn Claude Code started by itself, if one ran.
+            let mut last_turn = None;
             // Whether the turn ran to its end: false when a request failed
             // or the engine died, whatever text it wrote before.
             let ok = if child.provider.api == crate::config::ApiKind::ClaudeCode {
                 // Its own `claude` process runs the loop.
-                child
+                let mut ok = child
                     .run_claude_code(prompt, Vec::new(), &child_tx, &cancel)
-                    .await
+                    .await;
+                if ok && waits {
+                    let (done, last) = claude_tasks_finish(&mut child, &child_tx, &cancel).await;
+                    last_turn = last;
+                    ok = done;
+                }
+                // Stopped, or failed with tasks still running: they end with
+                // it, not unseen in a process nobody reads.
+                if cancel.is_cancelled() || (!ok && child.claude_state.background.running()) {
+                    child.claude_stop_process();
+                }
+                ok
             } else {
                 let system = child.subagent_system.clone();
                 child.history.push(Message::user_text(prompt));
                 child.run_loop(&system, &child_tx, &cancel).await
             };
-            (child, ok, cancel.is_cancelled())
+            (child, ok, cancel.is_cancelled(), last_turn)
         };
         let forward = async {
             let mut tool_uses = 0;
@@ -2857,8 +2961,9 @@ pub(crate) fn run_subagent(
             }
             (tool_uses, last_error)
         };
-        let ((child, ok, cancelled), (tool_uses, last_error)) = tokio::join!(run, forward);
-        let report = final_text(&child.history);
+        let ((child, ok, cancelled, last_turn), (tool_uses, last_error)) =
+            tokio::join!(run, forward);
+        let report = last_turn.or_else(|| final_text(&child.history));
         let stats = format!(
             "[subagent: {tool_uses} tool use{}, {:.1}s]",
             if tool_uses == 1 { "" } else { "s" },
@@ -2916,6 +3021,15 @@ pub(crate) fn run_subagent(
     })
 }
 
+/// Lists the background tasks of subagent `id` in the Tasks list, if it
+/// runs on Claude Code.
+pub(crate) fn list_claude_tasks(registry: &Registry, id: &str, child: &Agent) {
+    if child.provider.api == crate::config::ApiKind::ClaudeCode {
+        let title = child.subagent.as_deref().unwrap_or("subagent");
+        registry.claude_tasks(id, title, child.claude_state.background.clone());
+    }
+}
+
 /// Runs `child` on `prompt` in the background as agent `id`: messages sent
 /// to it meanwhile arrive through `inbox`, and when it stops the registry
 /// gets its notification for the main agent. `call_id` is the call that
@@ -2931,6 +3045,7 @@ pub(crate) fn spawn_background(
 ) {
     let description = child.subagent.clone().unwrap_or_else(|| "subagent".into());
     let cancel = registry.start_task(&id, crate::tasks::TaskKind::Agent, &description);
+    list_claude_tasks(&registry, &id, &child);
     tokio::spawn(async move {
         let started = Instant::now();
         let mut child = child;
@@ -3468,7 +3583,7 @@ impl SessionHandle {
         tasks.extend(self.subagents.tasks());
         tasks.extend(self.claude_tasks.list());
         tasks.sort_by_key(|t| t.started_ms);
-        tasks
+        crate::tasks::nest(tasks)
     }
 
     /// Stops background task `id`; false if it isn't running. A Claude Code
@@ -3481,6 +3596,35 @@ impl SessionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assistant(texts: &[&str]) -> Message {
+        Message {
+            role: Role::Assistant,
+            content: texts
+                .iter()
+                .map(|t| Block::Text { text: (*t).into() })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn text_since_a_mark_leaves_out_what_came_before() {
+        let mut history = vec![Message::user_text("go"), assistant(&["first"])];
+        let mark = history_mark(&history);
+        assert_eq!(text_since(&history, mark), None);
+        // The next turn's blocks join the message the mark was taken in.
+        history[1].content.push(Block::Text {
+            text: "second".into(),
+        });
+        assert_eq!(text_since(&history, mark).as_deref(), Some("second"));
+        // Or start messages of their own.
+        history.push(Message::user_text("more"));
+        history.push(assistant(&["third", "fourth"]));
+        assert_eq!(
+            text_since(&history, mark).as_deref(),
+            Some("second\nthird\nfourth")
+        );
+    }
 
     #[test]
     fn subagent_models_follow_config_then_profile_then_parent() {

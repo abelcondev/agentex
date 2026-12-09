@@ -651,6 +651,9 @@ struct State {
     workflows: HashMap<String, CancellationToken>,
     /// Background agents and workflow runs, running or ended, for a UI.
     tasks: Vec<Task>,
+    /// The background tasks of Claude Code subagents: agent id, description
+    /// and the tasks themselves.
+    claude: Vec<(String, String, crate::claude_code::Background)>,
 }
 
 struct Task {
@@ -679,6 +682,15 @@ impl Registry {
         s.done.clear();
         s.workflows.clear();
         s.tasks.clear();
+        s.claude.clear();
+    }
+
+    /// Lists the background tasks of Claude Code subagent `id` (described
+    /// as `title`) under it; replaces what `id` had.
+    pub fn claude_tasks(&self, id: &str, title: &str, background: crate::claude_code::Background) {
+        let mut s = self.0.lock().unwrap();
+        s.claude.retain(|(i, _, _)| i != id);
+        s.claude.push((id.into(), title.into(), background));
     }
 
     /// Records a run of background agent `id` (or workflow run `id`)
@@ -699,6 +711,7 @@ impl Registry {
             status: String::new(),
             started_ms: crate::session::now_ms(),
             output: String::new(),
+            parent: None,
         };
         let task = Task {
             info,
@@ -729,7 +742,17 @@ impl Registry {
     /// The background agents and workflow runs, oldest first.
     pub fn tasks(&self) -> Vec<crate::tasks::TaskInfo> {
         let s = self.0.lock().unwrap();
-        s.tasks.iter().map(|t| t.info.clone()).collect()
+        let mut tasks: Vec<_> = s.tasks.iter().map(|t| t.info.clone()).collect();
+        for (id, title, background) in &s.claude {
+            tasks.extend(background.list().into_iter().map(|mut t| {
+                t.parent = Some(crate::tasks::TaskParent {
+                    id: id.clone(),
+                    title: title.clone(),
+                });
+                t
+            }));
+        }
+        tasks
     }
 
     /// Stops task `id`; false if it isn't running.
@@ -740,7 +763,7 @@ impl Registry {
                 t.stop.cancel();
                 true
             }
-            None => false,
+            None => s.claude.iter().any(|(_, _, b)| b.stop(id)),
         }
     }
 
@@ -1063,6 +1086,30 @@ pub(crate) fn wrap_guide(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_claude_subagents_tasks_are_listed_under_it_and_stoppable() {
+        let registry = Registry::default();
+        let (background, mut stops) = crate::claude_code::Background::new();
+        registry.claude_tasks("agent_1", "watch CI", background.clone());
+        background.feed(
+            &serde_json::json!({ "type": "system", "subtype": "task_started",
+            "task_id": "b1", "description": "gh run watch", "task_type": "local_bash" }),
+        );
+        let tasks = registry.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "b1");
+        let parent = tasks[0].parent.as_ref().unwrap();
+        assert_eq!(
+            (parent.id.as_str(), parent.title.as_str()),
+            ("agent_1", "watch CI")
+        );
+        assert!(registry.stop_task("b1"));
+        assert!(stops.0.try_recv().is_ok());
+        assert!(!registry.stop_task("nope"));
+        registry.reset();
+        assert!(registry.tasks().is_empty());
+    }
 
     fn temp() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

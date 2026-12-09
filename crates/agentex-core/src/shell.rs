@@ -481,6 +481,7 @@ impl Shells {
                     started_ms: shell.started_ms,
                     output: crate::tasks::tail(&buf.text, crate::tasks::MAX_TASK_OUTPUT)
                         .to_string(),
+                    parent: None,
                 }
             })
             .collect()

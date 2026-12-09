@@ -709,8 +709,20 @@ impl AgentexApp {
                         TaskKind::Agent => Lucide::Sparkles,
                         TaskKind::Workflow => Lucide::GitBranch,
                     };
+                    // Under its agent's row, or says whose it is.
+                    let nested = t
+                        .parent
+                        .as_ref()
+                        .is_some_and(|q| self.side.tasks.iter().any(|o| o.id == q.id));
+                    let owner = t
+                        .parent
+                        .as_ref()
+                        .filter(|_| !nested)
+                        .map(|q| format!(" · in \u{201c}{}\u{201d}", q.title))
+                        .unwrap_or_default();
                     v_flex()
                         .gap_1()
+                        .when(nested, |col| col.pl_6())
                         .child(
                             h_flex()
                                 .id(("task", i))
@@ -744,7 +756,7 @@ impl AgentexApp {
                                                 .child(t.title.clone()),
                                         )
                                         .child(div().text_xs().text_color(p.faint).child(format!(
-                                            "{} · {}",
+                                            "{} · {}{owner}",
                                             t.kind.label(),
                                             task_status(t)
                                         ))),
