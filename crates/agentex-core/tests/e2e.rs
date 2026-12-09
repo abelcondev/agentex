@@ -4072,6 +4072,62 @@ async fn cancel_gives_back_waiting_messages() {
 }
 
 #[tokio::test]
+async fn interrupt_and_send_runs_the_waiting_message_now() {
+    let dir = TempDir::new();
+    let mut replies = bash_call_then("Done.");
+    for text in ["Sent right away.", "Sent after."] {
+        replies.push(Reply::Sse(anthropic(
+            [a_start(10), a_text(0, &[text]), a_stop("end_turn", 5)].concat(),
+        )));
+    }
+    let mock = MockProvider::start(replies).await;
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let events = run_session(agent, "first", 3, |s| {
+        let later = s.follow_up("leave it".into(), Followup::Queue);
+        let now = s.follow_up("send me now".into(), Followup::Guide);
+        assert!(s.interrupt_and_send(now.id), "it is still waiting");
+        assert!(
+            !s.interrupt_and_send(later.id + 100),
+            "an unknown message is not sent"
+        );
+        // The chosen message goes first; the rest keeps its order.
+        assert_eq!(
+            s.pending().iter().map(|p| p.id).collect::<Vec<_>>(),
+            [now.id, later.id]
+        );
+    })
+    .await;
+    // The cancelled turn gave nothing back, and the message the user chose
+    // went first, as a turn of its own (a guide included).
+    assert!(
+        !events.iter().any(|e| e.starts_with("dropped")),
+        "{events:?}"
+    );
+    let sent = |text: &str| {
+        events
+            .iter()
+            .position(|e| e == &format!("dequeued:{text}"))
+            .unwrap_or_else(|| panic!("{text} was not sent: {events:?}"))
+    };
+    assert!(sent("send me now") < sent("leave it"), "{events:?}");
+    assert_eq!(
+        events.iter().filter(|e| e.as_str() == "turn_ended").count(),
+        3
+    );
+    assert!(
+        events.contains(&"text:Sent right away.".to_string()),
+        "{events:?}"
+    );
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 3);
+    let msgs = reqs[1].body["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.last().unwrap(),
+        &json!({ "role": "user", "content": [{ "type": "text", "text": "send me now" }] })
+    );
+}
+
+#[tokio::test]
 async fn manual_compact_passes_instructions_to_the_summary() {
     let dir = TempDir::new();
     let mock = MockProvider::start(vec![Reply::Sse(openai(

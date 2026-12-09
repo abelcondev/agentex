@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -3579,6 +3580,9 @@ pub struct SessionHandle {
     inbox: Inbox,
     subagents: Registry,
     shells: crate::shell::Shells,
+    /// Set by [`Self::interrupt_and_send`]: the turn being cancelled must
+    /// keep the waiting messages instead of giving them back.
+    send_now: Arc<AtomicBool>,
     /// Whether the session loop is running turns; see [`Self::working`].
     working: tokio::sync::watch::Sender<bool>,
     claude_tasks: crate::claude_code::Background,
@@ -3610,6 +3614,8 @@ impl SessionHandle {
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
         let cancel = Arc::new(Mutex::new(CancellationToken::new()));
         let slot = cancel.clone();
+        let send_now = Arc::new(AtomicBool::new(false));
+        let keep = send_now.clone();
         let inbox = Inbox::default();
         agent.inbox = Some(inbox.clone());
         let queue = inbox.clone();
@@ -3628,12 +3634,13 @@ impl SessionHandle {
             // Runs `first` (if any), then the waiting follow-ups one turn
             // each, and a turn for the background agents that stopped,
             // until one fails or is cancelled: then the follow-ups left are
-            // dropped and given back.
+            // dropped and given back, unless the user asked to send now.
             async fn run(
                 agent: &mut Agent,
                 first: Option<Prompt>,
                 queue: &Inbox,
                 slot: &Mutex<CancellationToken>,
+                send_now: &AtomicBool,
                 ev_tx: &mpsc::UnboundedSender<AgentEvent>,
                 working: &tokio::sync::watch::Sender<bool>,
             ) {
@@ -3642,6 +3649,10 @@ impl SessionHandle {
                 let _working = Working::start(working);
                 let mut next = first;
                 loop {
+                    // Asks for the next message to run right after a
+                    // cancelled turn; stale before a turn, so only an
+                    // interrupt of that turn counts.
+                    send_now.store(false, Ordering::SeqCst);
                     let prompt = match next.take() {
                         Some(p) => Some(p),
                         None => match queue.pop() {
@@ -3664,6 +3675,11 @@ impl SessionHandle {
                         None => agent.run_notifications(ev_tx, &token).await,
                     };
                     if !ok {
+                        // Interrupt and send now: the user asked for what
+                        // waits next, so keep it instead of giving it back.
+                        if token.is_cancelled() && send_now.swap(false, Ordering::SeqCst) {
+                            continue;
+                        }
                         let dropped = queue.take_all();
                         if !dropped.is_empty() {
                             let _ = ev_tx.send(AgentEvent::FollowupsDropped(dropped));
@@ -3718,10 +3734,10 @@ impl SessionHandle {
                 }
                 match cmd {
                     Command::Prompt(p) => {
-                        run(&mut agent, Some(p), &queue, &slot, &ev_tx, &flag).await
+                        run(&mut agent, Some(p), &queue, &slot, &keep, &ev_tx, &flag).await
                     }
                     Command::RunPending => {
-                        run(&mut agent, None, &queue, &slot, &ev_tx, &flag).await
+                        run(&mut agent, None, &queue, &slot, &keep, &ev_tx, &flag).await
                     }
                     Command::SetMode(m) => agent.set_mode(m),
                     Command::SetProvider(p) => agent.provider = p,
@@ -3788,6 +3804,7 @@ impl SessionHandle {
             Self {
                 cmd: cmd_tx,
                 cancel,
+                send_now,
                 inbox,
                 subagents,
                 shells,
@@ -3825,8 +3842,27 @@ impl SessionHandle {
         self.inbox.list()
     }
 
+    /// Stops the running turn. The messages waiting are given back with
+    /// [`AgentEvent::FollowupsDropped`]; use [`Self::interrupt_and_send`]
+    /// to send one of them instead.
     pub fn cancel(&self) {
         self.cancel.lock().unwrap().cancel();
+    }
+
+    /// Stops the running turn and sends waiting message `id` as a new turn,
+    /// before the other waiting messages. False if it is no longer waiting
+    /// (it was sent or given back already).
+    pub fn interrupt_and_send(&self, id: u64) -> bool {
+        if !self.inbox.promote(id) {
+            return false;
+        }
+        // Before the turn ends, so the loop keeps what waits.
+        self.send_now.store(true, Ordering::SeqCst);
+        self.cancel();
+        // For a loop that is not in a turn (Claude Code between turns), or
+        // that ends before it sees the flag.
+        let _ = self.cmd.send(Command::RunPending);
+        true
     }
 
     /// Whether a background agent is running, or an agent or shell ended and
