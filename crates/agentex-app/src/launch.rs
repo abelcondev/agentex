@@ -108,6 +108,73 @@ pub fn remember_folder(dir: &Path) {
     }
 }
 
+fn hidden_folders_file() -> PathBuf {
+    session::data_dir().join("hidden-folders")
+}
+
+/// The folders listed in `file`, one path per line.
+fn read_hidden(file: &Path) -> Vec<PathBuf> {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn write_hidden(file: &Path, dirs: &[PathBuf]) {
+    let text = dirs
+        .iter()
+        .map(|d| d.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let saved = file
+        .parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::write(file, text));
+    if let Err(e) = saved {
+        eprintln!("could not save the hidden folders: {e}");
+    }
+}
+
+/// Adds `dir` to the folders in `file`; the list as it is now.
+fn hide_in(file: &Path, dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = read_hidden(file);
+    if !dirs.iter().any(|d| d == dir) {
+        dirs.push(dir.to_path_buf());
+        write_hidden(file, &dirs);
+    }
+    dirs
+}
+
+/// Takes `dir` out of the folders in `file`; the list as it is now.
+fn unhide_in(file: &Path, dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = read_hidden(file);
+    let before = dirs.len();
+    dirs.retain(|d| d != dir);
+    if dirs.len() != before {
+        write_hidden(file, &dirs);
+    }
+    dirs
+}
+
+/// The folders the task list leaves out.
+pub fn hidden_folders() -> Vec<PathBuf> {
+    read_hidden(&hidden_folders_file())
+}
+
+/// Leaves `dir` out of the task list, keeping its tasks; the list as it is
+/// now.
+pub fn hide_folder(dir: &Path) -> Vec<PathBuf> {
+    hide_in(&hidden_folders_file(), dir)
+}
+
+/// Puts `dir` back in the task list; the list as it is now.
+pub fn unhide_folder(dir: &Path) -> Vec<PathBuf> {
+    unhide_in(&hidden_folders_file(), dir)
+}
+
 /// The folder to open: the command-line argument, else the working directory
 /// unless it is `/` (as when launched from Finder), else the last folder, else
 /// `home`.
@@ -156,5 +223,43 @@ mod tests {
             initial_folder(None, p("/cwd"), p("/home")),
             PathBuf::from("/cwd")
         );
+    }
+
+    #[test]
+    fn hidden_folders_are_saved_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("agentex-hidden-{}", session::new_id()));
+        let file = dir.join("hidden-folders");
+        let _ = std::fs::remove_dir_all(&dir);
+        // Nothing saved yet: nothing hidden.
+        assert!(read_hidden(&file).is_empty());
+        assert_eq!(
+            hide_in(&file, Path::new("/w/one")),
+            vec![PathBuf::from("/w/one")]
+        );
+        // Hiding it again changes nothing.
+        assert_eq!(
+            hide_in(&file, Path::new("/w/one")),
+            vec![PathBuf::from("/w/one")]
+        );
+        assert_eq!(
+            hide_in(&file, Path::new("/w/two")),
+            vec![PathBuf::from("/w/one"), PathBuf::from("/w/two")]
+        );
+        // It is the file that holds them, not this process.
+        assert_eq!(
+            read_hidden(&file),
+            vec![PathBuf::from("/w/one"), PathBuf::from("/w/two")]
+        );
+        assert_eq!(
+            unhide_in(&file, Path::new("/w/one")),
+            vec![PathBuf::from("/w/two")]
+        );
+        // Unhiding what isn't hidden changes nothing.
+        assert_eq!(
+            unhide_in(&file, Path::new("/w/one")),
+            vec![PathBuf::from("/w/two")]
+        );
+        assert_eq!(read_hidden(&file), vec![PathBuf::from("/w/two")]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

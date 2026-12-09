@@ -351,10 +351,11 @@ impl AgentexApp {
     fn render_project_strip(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let current = self.cwd.clone();
-        let folders: Vec<PathBuf> = sidebar::projects(&self.sessions, &self.cwd, "")
-            .into_iter()
-            .map(|p| p.cwd)
-            .collect();
+        let folders: Vec<PathBuf> =
+            sidebar::projects(&self.sessions, &self.cwd, "", &self.hidden_folders)
+                .into_iter()
+                .map(|p| p.cwd)
+                .collect();
         let picker = Button::new("project-picker")
             .ghost()
             .small()
