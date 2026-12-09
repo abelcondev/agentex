@@ -1646,7 +1646,7 @@ impl AgentexApp {
                     } else {
                         IconName::PanelRightOpen
                     },
-                    "Review, files and tasks (⌘J)",
+                    "Tasks, review and files (⌘J)",
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))),
             )
