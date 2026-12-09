@@ -209,12 +209,13 @@ fn option_row(
                 .gap_x_3()
                 .child(
                     div()
+                        .min_w_0()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.text)
                         .child(label.into()),
                 )
                 .when(!description.is_empty(), |row| {
-                    row.child(div().text_color(p.muted).child(description))
+                    row.child(div().min_w_0().text_color(p.muted).child(description))
                 }),
         )
 }
@@ -242,7 +243,7 @@ fn hint(text: &'static str, p: &Palette) -> Div {
                 .text_color(p.text)
                 .flex_none(),
         )
-        .child(div().min_w_0().truncate().child(text))
+        .child(div().flex_1().min_w_0().child(text))
 }
 
 /// The card's header: a muted title, then the subagent asking, if one is.
@@ -600,10 +601,11 @@ impl AgentexApp {
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
                                 .when(!q.header.is_empty(), |row| row.child(badge(&q.header, &p)))
-                                .child(q.question.clone())
+                                .child(div().min_w_0().child(q.question.clone()))
                                 .when(q.multi_select, |row| {
                                     row.child(
                                         div()
+                                            .min_w_0()
                                             .text_xs()
                                             .font_weight(FontWeight::NORMAL)
                                             .text_color(p.muted)
@@ -628,6 +630,7 @@ impl AgentexApp {
                                     .rounded(px(12.))
                                     .cursor_pointer()
                                     .text_sm()
+                                    .items_start()
                                     .map(|r| {
                                         if picked {
                                             r.bg(p.selected)
@@ -646,12 +649,14 @@ impl AgentexApp {
                                             .gap_x_3()
                                             .child(
                                                 div()
+                                                    .min_w_0()
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .child(o.label.clone()),
                                             )
                                             .when(!o.description.is_empty(), |r| {
                                                 r.child(
                                                     div()
+                                                        .min_w_0()
                                                         .text_color(p.muted)
                                                         .child(o.description.clone()),
                                                 )
@@ -666,6 +671,7 @@ impl AgentexApp {
                                     picked || oi == row,
                                     &p,
                                 )
+                                .items_start()
                             };
                             row_el.on_click(cx.listener(move |this, _, window, cx| {
                                 this.card_row = oi;
@@ -681,6 +687,7 @@ impl AgentexApp {
                                 .py_1()
                                 .rounded(px(12.))
                                 .text_sm()
+                                .items_start()
                                 .map(|r| {
                                     if typed {
                                         r.bg(p.selected)
