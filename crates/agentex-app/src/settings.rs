@@ -34,6 +34,7 @@ use crate::composer::{MODE_MENU, mode_info};
 use crate::icons::Lucide;
 use crate::notify;
 use crate::providers::{ProvidersEvent, ProvidersPage, display_name};
+use crate::sidebar::folder_name;
 use crate::style::{self, Palette};
 use crate::update::{self, State, Updater};
 
@@ -52,21 +53,44 @@ pub enum Section {
     About,
 }
 
-impl Section {
-    pub const ALL: [Section; 11] = [
-        Section::Providers,
-        Section::Agents,
-        Section::Permissions,
-        Section::Mcp,
-        Section::Plugins,
-        Section::Skills,
-        Section::Hooks,
-        Section::Memory,
-        Section::Notifications,
-        Section::Appearance,
-        Section::About,
-    ];
+/// The groups the sections are listed under in the sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    Agents,
+    Code,
+    App,
+}
 
+impl Group {
+    const ALL: [Group; 3] = [Group::Agents, Group::Code, Group::App];
+
+    fn label(self) -> &'static str {
+        match self {
+            Group::Agents => "Agents",
+            Group::Code => "Code",
+            Group::App => "App",
+        }
+    }
+
+    /// Its sections, top to bottom. Hooks sit with permissions because both
+    /// are read from the project's config and describe what it may run.
+    fn sections(self) -> &'static [Section] {
+        match self {
+            Group::Agents => &[
+                Section::Providers,
+                Section::Agents,
+                Section::Skills,
+                Section::Memory,
+                Section::Mcp,
+                Section::Plugins,
+            ],
+            Group::Code => &[Section::Permissions, Section::Hooks],
+            Group::App => &[Section::Appearance, Section::Notifications, Section::About],
+        }
+    }
+}
+
+impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Section::Providers => "Model settings",
@@ -126,6 +150,18 @@ impl Section {
             Section::About => "The version you run, and updates from agentex's GitHub releases.",
         }
     }
+
+    /// Whether its settings can be saved per project, in both the user's
+    /// config file and the project's `.agentex/config.toml`.
+    fn supports_scope(self) -> bool {
+        matches!(self, Section::Permissions | Section::Hooks)
+    }
+
+    /// Whether its selector goes in the shared page header. Hooks has room
+    /// there; Permissions puts it with the rules, after its session-only Mode.
+    fn scope_in_header(self) -> bool {
+        self.supports_scope() && matches!(self, Section::Hooks)
+    }
 }
 
 pub enum SettingsEvent {
@@ -141,7 +177,8 @@ pub enum SettingsEvent {
     RestartToUpdate,
 }
 
-/// Where a permission rule is saved.
+/// Where a setting that can be stored per project is read from and saved to:
+/// the user's config file, or the project's `.agentex/config.toml`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Scope {
     User,
@@ -208,7 +245,7 @@ pub struct SettingsView {
     providers: Entity<ProvidersPage>,
     updater: Entity<Updater>,
     rule_input: Entity<InputState>,
-    rule_scope: Scope,
+    scope: Scope,
     data: Data,
     /// The last change's outcome: text and whether it failed.
     message: Option<(String, bool)>,
@@ -262,7 +299,7 @@ impl SettingsView {
             providers,
             updater,
             rule_input,
-            rule_scope: Scope::User,
+            scope: Scope::User,
             data: Data::load(&cwd_for_data),
             message: None,
             mono: SharedString::default(),
@@ -288,7 +325,8 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn rules_path(&self, scope: Scope) -> PathBuf {
+    /// The config file a scope's settings live in.
+    fn scope_path(&self, scope: Scope) -> PathBuf {
         match scope {
             Scope::User => user_file(),
             Scope::Project => permissions::project_file(&self.cwd),
@@ -321,7 +359,7 @@ impl SettingsView {
                 return;
             }
         };
-        let path = self.rules_path(self.rule_scope);
+        let path = self.scope_path(self.scope);
         let result = permissions::add_rules(&path, behavior, std::slice::from_ref(&rule));
         if result.is_ok() {
             self.rule_input
@@ -338,7 +376,7 @@ impl SettingsView {
         text: String,
         cx: &mut Context<Self>,
     ) {
-        let result = permissions::remove_rule(&self.rules_path(scope), behavior, &text);
+        let result = permissions::remove_rule(&self.scope_path(scope), behavior, &text);
         self.rules_changed(result, format!("Removed {text}"), cx);
     }
 
@@ -459,37 +497,124 @@ impl SettingsView {
             .gap_0p5()
             .border_r_1()
             .border_color(p.border)
-            .children(Section::ALL.into_iter().enumerate().map(|(ix, s)| {
-                let selected = s == self.section;
-                h_flex()
-                    .id(("settings-section", ix))
+            .children(Group::ALL.into_iter().enumerate().map(|(gix, group)| {
+                v_flex()
                     .w_full()
-                    .h(px(32.))
-                    .px_2()
-                    .gap_2()
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .text_sm()
-                    .when(selected, |d| d.bg(p.selected))
-                    .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
-                    .child(
-                        s.icon()
-                            .small()
-                            .text_color(if selected { p.text } else { p.muted }),
-                    )
+                    .when(gix > 0, |d| d.pt_4())
                     .child(
                         div()
-                            .flex_1()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(s.label()),
+                            .px_2()
+                            .pb_1()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.muted)
+                            .child(group.label()),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.show(s, cx)))
+                    .children(group.sections().iter().map(|s| {
+                        let s = *s;
+                        let selected = s == self.section;
+                        h_flex()
+                            .id(("settings-section", s as usize))
+                            .w_full()
+                            .h(px(32.))
+                            .px_2()
+                            .gap_2()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .text_sm()
+                            .when(selected, |d| d.bg(p.selected))
+                            .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+                            .child(s.icon().small().text_color(if selected {
+                                p.text
+                            } else {
+                                p.muted
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(s.label()),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| this.show(s, cx)))
+                    }))
             }))
     }
 
+    /// What the scope selector shows: all projects, or the open one by name.
+    fn scope_label(&self) -> SharedString {
+        match self.scope {
+            Scope::User => "All projects".into(),
+            Scope::Project => folder_name(&self.cwd).into(),
+        }
+    }
+
+    fn set_scope(&mut self, scope: Scope, cx: &mut Context<Self>) {
+        self.scope = scope;
+        self.message = None;
+        cx.notify();
+    }
+
+    /// Which projects the section's settings apply to. Only the sections
+    /// whose settings are stored per project show it.
+    fn render_scope_selector(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.scope;
+        let project = folder_name(&self.cwd);
+        let user_path = home_relative(&user_file());
+        let project_path = format!("{project}/.agentex/config.toml");
+        let this = cx.entity().downgrade();
+        let faint = p.faint;
+        h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child("Applying settings for"),
+            )
+            .child(
+                Button::new("settings-scope")
+                    .outline()
+                    .small()
+                    .label(self.scope_label())
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        let mut menu = menu.min_w(px(260.));
+                        for (scope, title, detail) in [
+                            (Scope::User, "All projects", user_path.clone()),
+                            (Scope::Project, "This project", project_path.clone()),
+                        ] {
+                            let this = this.clone();
+                            let checked = scope == selected;
+                            menu = menu.item(
+                                PopupMenuItem::element(move |_, _| {
+                                    v_flex()
+                                        .w_full()
+                                        .py_0p5()
+                                        .child(div().text_sm().truncate().child(title))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(faint)
+                                                .truncate()
+                                                .child(detail.clone()),
+                                        )
+                                })
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    let _ = this.update(cx, |this, cx| this.set_scope(scope, cx));
+                                }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .into_any_element()
+    }
+
     fn render_permissions(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let scope = self.scope;
         let modes = card(p).children(MODE_MENU.into_iter().enumerate().map(|(ix, m)| {
             let (title, text, icon) = mode_info(m);
             let selected = m == self.mode;
@@ -514,17 +639,6 @@ impl SettingsView {
                 }))
         }));
 
-        let scope_button = |id: &'static str, label: &'static str, scope: Scope| {
-            Button::new(id)
-                .ghost()
-                .small()
-                .label(label)
-                .when(self.rule_scope == scope, |b| b.bg(p.selected))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.rule_scope = scope;
-                    cx.notify();
-                }))
-        };
         let add_button = |behavior: Behavior| {
             Button::new(("add-rule", behavior as usize))
                 .outline()
@@ -538,90 +652,100 @@ impl SettingsView {
                     cx.listener(move |this, _, window, cx| this.add_rule(behavior, window, cx)),
                 )
         };
-        let add = v_flex()
+        let add = h_flex()
             .gap_2()
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(div().text_xs().text_color(p.muted).mr_1().child("Save to"))
-                    .child(scope_button("scope-user", "All projects", Scope::User))
-                    .child(scope_button(
-                        "scope-project",
-                        "This project",
-                        Scope::Project,
-                    )),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(Input::new(&self.rule_input).small()))
-                    .children(Behavior::ALL.map(add_button)),
-            );
+            .child(div().flex_1().child(Input::new(&self.rule_input).small()))
+            .children(Behavior::ALL.map(add_button));
 
-        let lists = [
-            (
-                Scope::User,
-                "All projects",
-                user_file(),
-                &self.data.user_rules,
+        let rules = match scope {
+            Scope::User => &self.data.user_rules,
+            Scope::Project => &self.data.project_rules,
+        };
+        let body: AnyElement = match rules {
+            Err(e) => error_text(e, p).into_any_element(),
+            Ok(saved) if Behavior::ALL.iter().all(|b| saved.list(*b).is_empty()) => {
+                empty("No saved rules.", p).into_any_element()
+            }
+            Ok(saved) => card(p)
+                .children(
+                    Behavior::ALL
+                        .into_iter()
+                        .flat_map(|b| saved.list(b).iter().map(move |text| (b, text)))
+                        .enumerate()
+                        .map(|(ix, (b, text))| {
+                            let t = text.clone();
+                            row(SharedString::from(format!("rule-{scope:?}-{ix}")), ix, p)
+                                .child(behavior_tag(b, p))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .font_family(self.mono.clone())
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(text.clone()),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "remove-rule-{scope:?}-{ix}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Lucide::Trash)
+                                    .tooltip("Remove")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_rule(scope, b, t.clone(), cx)
+                                    })),
+                                )
+                        }),
+                )
+                .into_any_element(),
+        };
+
+        let other_scope = match scope {
+            Scope::User => Scope::Project,
+            Scope::Project => Scope::User,
+        };
+        let other_rules = match other_scope {
+            Scope::User => &self.data.user_rules,
+            Scope::Project => &self.data.project_rules,
+        };
+        let (note, note_color) = match other_rules {
+            Err(_) => (
+                match other_scope {
+                    Scope::User => "Rules for all projects couldn't be read.",
+                    Scope::Project => "This project's rules couldn't be read.",
+                }
+                .to_string(),
+                p.warning,
             ),
-            (
-                Scope::Project,
-                "This project",
-                permissions::project_file(&self.cwd),
-                &self.data.project_rules,
-            ),
-        ]
-        .into_iter()
-        .map(|(scope, title, path, rules)| {
-            let body: AnyElement =
-                match rules {
-                    Err(e) => error_text(e, p).into_any_element(),
-                    Ok(saved) if Behavior::ALL.iter().all(|b| saved.list(*b).is_empty()) => {
-                        empty("No saved rules.", p).into_any_element()
+            Ok(saved) => {
+                let n = saved_rule_count(saved);
+                let note = match (scope, n) {
+                    (Scope::User, 0) => "No rules in this project yet.".to_string(),
+                    (Scope::User, 1) => {
+                        "+1 rule in this project also applies (deny wins)".to_string()
                     }
-                    Ok(saved) => card(p)
-                        .children(
-                            Behavior::ALL
-                                .into_iter()
-                                .flat_map(|b| saved.list(b).iter().map(move |text| (b, text)))
-                                .enumerate()
-                                .map(|(ix, (b, text))| {
-                                    let t = text.clone();
-                                    row(SharedString::from(format!("rule-{scope:?}-{ix}")), ix, p)
-                                        .child(behavior_tag(b, p))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_sm()
-                                                .font_family(self.mono.clone())
-                                                .overflow_hidden()
-                                                .text_ellipsis()
-                                                .whitespace_nowrap()
-                                                .child(text.clone()),
-                                        )
-                                        .child(
-                                            Button::new(SharedString::from(format!(
-                                                "remove-rule-{scope:?}-{ix}"
-                                            )))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Lucide::Trash)
-                                            .tooltip("Remove")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.remove_rule(scope, b, t.clone(), cx)
-                                            })),
-                                        )
-                                }),
-                        )
-                        .into_any_element(),
+                    (Scope::User, n) => {
+                        format!("+{n} rules in this project also apply (deny wins)")
+                    }
+                    (Scope::Project, 0) => "No rules for all projects yet.".to_string(),
+                    (Scope::Project, 1) => "1 rule for all projects also applies.".to_string(),
+                    (Scope::Project, n) => format!("{n} rules for all projects also apply."),
                 };
-            v_flex()
-                .gap_2()
-                .child(subheading(title, Some(path), p))
-                .child(body)
-        });
+                (note, p.muted)
+            }
+        };
+        let scope_note = div()
+            .id("permissions-other-scope")
+            .text_xs()
+            .text_color(note_color)
+            .cursor_pointer()
+            .hover(|d| d.underline())
+            .child(note)
+            .on_click(cx.listener(move |this, _, _, cx| this.set_scope(other_scope, cx)));
 
         v_flex()
             .gap_6()
@@ -629,8 +753,15 @@ impl SettingsView {
                 v_flex()
                     .gap_2()
                     .child(subheading("Mode", None, p))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.faint)
+                            .child("This session only."),
+                    )
                     .child(modes),
             )
+            .child(self.render_scope_selector(p, cx))
             .child(
                 v_flex()
                     .gap_2()
@@ -642,7 +773,21 @@ impl SettingsView {
                          Deny wins over ask, ask over allow.",
                     )),
             )
-            .children(lists)
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(subheading(
+                        if scope == Scope::User {
+                            "All projects"
+                        } else {
+                            "This project"
+                        },
+                        Some(self.scope_path(scope)),
+                        p,
+                    ))
+                    .child(body)
+                    .child(scope_note),
+            )
             .into_any_element()
     }
 
@@ -831,64 +976,118 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn render_hooks(&self, p: &Palette) -> AnyElement {
+    fn render_hooks(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let scope = self.scope;
         let body: AnyElement = match &self.data.hooks {
             Err(e) => error_text(e, p).into_any_element(),
-            Ok(h) if h.active().is_empty() && h.untrusted().is_empty() => empty(
-                "No hooks. Add them to the config file under [hooks], as in Claude Code.",
-                p,
-            )
-            .into_any_element(),
             Ok(h) => {
-                let rows = h
-                    .active()
-                    .iter()
-                    .map(|hook| (hook, hook_source(hook), true))
-                    .chain(h.untrusted().iter().map(|hook| (hook, "project", false)));
-                card(p)
-                    .children(rows.enumerate().map(|(ix, (hook, source, trusted))| {
-                        row(("hook", ix), ix, p)
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .text_sm()
-                                            .child(hook.event.name())
-                                            .children(
-                                                hook.matcher
-                                                    .as_ref()
-                                                    .filter(|m| !m.is_empty() && *m != "*")
-                                                    .map(|m| {
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(p.muted)
-                                                            .child(m.clone())
-                                                    }),
-                                            ),
-                                    )
-                                    .child(mono_line(hook.command.clone(), p, &self.mono)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if trusted { p.muted } else { p.warning })
-                                    .child(if trusted {
-                                        source.to_string()
-                                    } else {
-                                        "project · not trusted yet".to_string()
-                                    }),
-                            )
-                    }))
+                let rows: Vec<(&Hook, &'static str, bool)> = match scope {
+                    Scope::User => h
+                        .active()
+                        .iter()
+                        .filter(|hook| !hook.project)
+                        .map(|hook| (hook, hook_source(hook), true))
+                        .collect(),
+                    Scope::Project => h
+                        .active()
+                        .iter()
+                        .filter(|hook| hook.project)
+                        .map(|hook| (hook, "project", true))
+                        .chain(h.untrusted().iter().map(|hook| (hook, "project", false)))
+                        .collect(),
+                };
+                if rows.is_empty() {
+                    empty(
+                        match scope {
+                            Scope::User => {
+                                "No hooks for all projects. Add them to the config file under [hooks], as in Claude Code."
+                            }
+                            Scope::Project => {
+                                "No hooks for this project. Add them to .agentex/config.toml under [hooks]."
+                            }
+                        },
+                        p,
+                    )
                     .into_any_element()
+                } else {
+                    card(p)
+                        .children(rows.into_iter().enumerate().map(
+                            |(ix, (hook, source, trusted))| {
+                                row(("hook", ix), ix, p)
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .text_sm()
+                                                    .child(hook.event.name())
+                                                    .children(
+                                                        hook.matcher
+                                                            .as_ref()
+                                                            .filter(|m| !m.is_empty() && *m != "*")
+                                                            .map(|m| {
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(p.muted)
+                                                                    .child(m.clone())
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(mono_line(hook.command.clone(), p, &self.mono)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if trusted { p.muted } else { p.warning })
+                                            .child(if trusted {
+                                                source.to_string()
+                                            } else {
+                                                "not trusted yet".to_string()
+                                            }),
+                                    )
+                            },
+                        ))
+                        .into_any_element()
+                }
             }
         };
+        let untrusted = match (&self.data.hooks, scope) {
+            (Ok(h), Scope::User) => h.untrusted().len(),
+            _ => 0,
+        };
+        let untrusted_note = (untrusted > 0).then(|| {
+            let (noun, verb) = if untrusted == 1 {
+                ("hook", "isn't")
+            } else {
+                ("hooks", "aren't")
+            };
+            div()
+                .id("hooks-untrusted")
+                .text_xs()
+                .text_color(p.warning)
+                .cursor_pointer()
+                .hover(|d| d.underline())
+                .child(format!(
+                    "{untrusted} project {noun} {verb} trusted yet — see This project"
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.set_scope(Scope::Project, cx)))
+                .into_any_element()
+        });
         v_flex()
             .gap_2()
-            .child(subheading("Configured", Some(user_file()), p))
+            .child(subheading(
+                if scope == Scope::User {
+                    "All projects"
+                } else {
+                    "This project"
+                },
+                Some(self.scope_path(scope)),
+                p,
+            ))
             .child(body)
+            .children(untrusted_note)
             .child(div().text_xs().text_color(p.faint).child(
                 "Project hooks come from .agentex/config.toml and run once you trust them at the start of a session.",
             ))
@@ -1585,12 +1784,18 @@ impl Render for SettingsView {
             Section::Mcp => self.render_mcp(&p),
             Section::Plugins => self.render_plugins(&p, cx),
             Section::Skills => self.render_skills(&p),
-            Section::Hooks => self.render_hooks(&p),
+            Section::Hooks => self.render_hooks(&p, cx),
             Section::Memory => self.render_memory(&p, cx),
             Section::Notifications => self.render_notifications(&p, cx),
             Section::Appearance => self.render_appearance(&p, cx),
             Section::About => self.render_about(&p, cx),
         };
+        let scope = section.scope_in_header().then(|| {
+            div()
+                .pt_2()
+                .child(self.render_scope_selector(&p, cx))
+                .into_any_element()
+        });
         h_flex().size_full().child(self.render_nav(&p, cx)).child(
             div()
                 .id("settings-content")
@@ -1653,12 +1858,18 @@ impl Render for SettingsView {
                                             .text_color(p.muted)
                                             .child(section.description()),
                                     )
-                                }),
+                                })
+                                .children(scope),
                         )
                         .child(body),
                 ),
         )
     }
+}
+
+/// How many rules a config file holds, across the three behaviors.
+fn saved_rule_count(saved: &Saved) -> usize {
+    Behavior::ALL.iter().map(|b| saved.list(*b).len()).sum()
 }
 
 /// The user's config file.
