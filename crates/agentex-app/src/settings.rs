@@ -12,6 +12,7 @@ use agentex_core::{
     hooks::{Hook, Hooks},
     mcp::{Mcp, ServerConfig, ServerState},
     memory,
+    model_name::{format_model_id, model_display_name},
     permissions::{self, Behavior, Permissions, Rule, Saved},
     plugins::{self, Plugins},
     skills::{self, Catalog},
@@ -32,7 +33,7 @@ use gpui_kit::*;
 use crate::composer::{MODE_MENU, mode_info};
 use crate::icons::Lucide;
 use crate::notify;
-use crate::providers::{ProvidersEvent, ProvidersPage};
+use crate::providers::{ProvidersEvent, ProvidersPage, display_name};
 use crate::style::{self, Palette};
 use crate::update::{self, State, Updater};
 
@@ -205,10 +206,6 @@ pub struct SettingsView {
     /// MCP servers of the config file, shown when none is running.
     mcp_config: Vec<(String, ServerConfig)>,
     providers: Entity<ProvidersPage>,
-    /// The models each API provider lists, for the Agents section's pickers
-    /// (fetched when it opens).
-    listed: std::collections::BTreeMap<String, Vec<String>>,
-    rt: tokio::runtime::Handle,
     updater: Entity<Updater>,
     rule_input: Entity<InputState>,
     rule_scope: Scope,
@@ -263,8 +260,6 @@ impl SettingsView {
             mcp,
             mcp_config,
             providers,
-            listed: Default::default(),
-            rt,
             updater,
             rule_input,
             rule_scope: Scope::User,
@@ -275,48 +270,22 @@ impl SettingsView {
         }
     }
 
-    /// Re-reads everything the sections list from disk.
-    fn reload(&mut self) {
+    /// Re-reads everything the sections list from disk, and hands the
+    /// providers page the config it now has.
+    fn reload(&mut self, cx: &mut Context<Self>) {
         self.data = Data::load(&self.cwd);
+        if let Ok(config) = &self.data.config {
+            let config = config.clone();
+            self.providers
+                .update(cx, |page, cx| page.set_config(config, cx));
+        }
     }
 
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         self.message = None;
-        self.reload();
-        if section == Section::Agents {
-            self.fetch_agent_models(cx);
-        }
+        self.reload(cx);
         cx.notify();
-    }
-
-    /// Asks each API provider with a key for its models, as Model settings
-    /// does, so every one of them can be picked for an agent.
-    fn fetch_agent_models(&mut self, cx: &mut Context<Self>) {
-        let Ok(config) = &self.data.config else {
-            return;
-        };
-        for p in config.providers.values() {
-            if p.is_subscription() || !p.has_key_source() {
-                continue;
-            }
-            let p = p.clone();
-            let name = p.name.clone();
-            let job = self
-                .rt
-                .spawn(async move { agentex_core::provider::list_models(&p).await });
-            cx.spawn(async move |this, cx| {
-                if let Ok(Ok(ids)) = job.await
-                    && !ids.is_empty()
-                {
-                    let _ = this.update(cx, |this, cx| {
-                        this.listed.insert(name, ids);
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
     }
 
     fn rules_path(&self, scope: Scope) -> PathBuf {
@@ -328,7 +297,7 @@ impl SettingsView {
 
     /// Reloads the rules after a change and hands them to the session.
     fn rules_changed(&mut self, result: anyhow::Result<()>, ok: String, cx: &mut Context<Self>) {
-        self.reload();
+        self.reload(cx);
         match result.and_then(|()| Permissions::load(&self.cwd)) {
             Ok(p) => {
                 self.message = Some((ok, false));
@@ -384,7 +353,7 @@ impl SettingsView {
             ),
             Err(e) => (format!("{e:#}"), true),
         });
-        self.reload();
+        self.reload(cx);
         cx.notify();
     }
 
@@ -409,7 +378,7 @@ impl SettingsView {
             ),
             Err(e) => (format!("{e:#}"), true),
         });
-        self.reload();
+        self.reload(cx);
         cx.notify();
     }
 
@@ -440,7 +409,7 @@ impl SettingsView {
             ),
             Err(e) => (format!("{e:#}"), true),
         });
-        self.reload();
+        self.reload(cx);
         cx.notify();
     }
 
@@ -453,7 +422,7 @@ impl SettingsView {
             Ok(()) => None,
             Err(e) => Some((format!("{e:#}"), true)),
         };
-        self.reload();
+        self.reload(cx);
         cx.notify();
     }
 
@@ -1014,24 +983,17 @@ impl SettingsView {
                     .into_any_element();
             }
         };
-        // Every model of every provider, as `provider/model`: what its API
-        // lists, else what it offers (its configured model, or an engine's
-        // own list).
-        let models: Vec<String> = config
+        // Every model enabled for a provider, as `provider/model`, with the
+        // name to show for it and its raw id.
+        let models: Vec<(String, String, String)> = config
             .providers
             .values()
             .flat_map(|p| {
-                let mut ids = p.offered_models();
-                if let Some(listed) = self.listed.get(&p.name) {
-                    ids.extend(
-                        listed
-                            .iter()
-                            .filter(|m| !ids.contains(m))
-                            .cloned()
-                            .collect::<Vec<_>>(),
-                    );
-                }
-                ids.into_iter().map(move |m| format!("{}/{m}", p.name))
+                p.offered_models().into_iter().map(move |m| {
+                    let label =
+                        format!("{} · {}", model_display_name(p, &m), display_name(&p.name));
+                    (format!("{}/{m}", p.name), label, m)
+                })
             })
             .collect();
         let default = config.providers.get(&config.default).cloned();
@@ -1041,17 +1003,50 @@ impl SettingsView {
                 .or(default.as_ref())
                 .cloned()
         };
+        // A `provider/model` that is not enabled anywhere (a model turned
+        // off since, or a provider that is gone): its name, by the provider
+        // it names or, without one, by the id alone.
+        let off_list = |value: &str| -> (String, String) {
+            let (name, id) = value.split_once('/').unwrap_or((&config.default, value));
+            let label = config
+                .providers
+                .get(name)
+                .map_or_else(|| format_model_id(id), |p| model_display_name(p, id));
+            (format!("{label} · {}", display_name(name)), id.to_string())
+        };
 
         // The orchestrator: the default provider, model and effort.
         let mut rows: Vec<AnyElement> = Vec::new();
         if let Some(d) = &default {
             let current = format!("{}/{}", d.name, d.model);
-            let options: Vec<(String, bool)> =
-                models.iter().map(|m| (m.clone(), *m == current)).collect();
-            let values = models.clone();
+            // The orchestrator's own model, when it is not enabled: shown
+            // checked, so what new sessions start on stays visible.
+            let unlisted =
+                (!models.iter().any(|(value, _, _)| *value == current)).then(|| off_list(&current));
+            let label = models
+                .iter()
+                .find(|(value, _, _)| *value == current)
+                .map_or_else(
+                    || {
+                        unlisted
+                            .as_ref()
+                            .map_or_else(|| current.clone(), |(l, _)| l.clone())
+                    },
+                    |(_, label, _)| label.clone(),
+                );
+            let options: Vec<(String, String, bool)> = models
+                .iter()
+                .map(|(value, label, id)| (label.clone(), id.clone(), *value == current))
+                .chain(unlisted.iter().map(|(l, id)| (l.clone(), id.clone(), true)))
+                .collect();
+            let values: Vec<String> = models
+                .iter()
+                .map(|(value, _, _)| value.clone())
+                .chain(unlisted.iter().map(|_| current.clone()))
+                .collect();
             let model = picker(
                 "agent-model-orchestrator",
-                current.clone(),
+                label,
                 options,
                 move |this: &mut Self, ix, cx| this.set_orchestrator(values[ix].clone(), cx),
                 cx,
@@ -1064,7 +1059,13 @@ impl SettingsView {
                 effort_label(d.effort.as_deref(), "Default"),
                 efforts
                     .iter()
-                    .map(|e| (effort_label(e.as_deref(), "Default"), *e == d.effort))
+                    .map(|e| {
+                        (
+                            effort_label(e.as_deref(), "Default"),
+                            String::new(),
+                            *e == d.effort,
+                        )
+                    })
                     .collect(),
                 move |this: &mut Self, ix, cx| {
                     this.set_orchestrator_effort(efforts[ix].clone(), cx)
@@ -1136,19 +1137,49 @@ impl SettingsView {
             }
             let ix = rows.len();
             let set = config.agents.get(&name).cloned().unwrap_or_default();
+            // A model the agent is set to that is not enabled anywhere:
+            // shown checked, by the name it would have, so the choice in
+            // force is visible and can be changed.
+            let unlisted = set
+                .model
+                .as_ref()
+                .filter(|m| !models.iter().any(|(value, _, _)| value == *m))
+                .map(|m| off_list(m));
             let label = match (&set.model, &file_model) {
-                (Some(m), _) => m.clone(),
+                (Some(m), _) => models.iter().find(|(value, _, _)| value == m).map_or_else(
+                    || {
+                        unlisted
+                            .as_ref()
+                            .map_or_else(|| m.clone(), |(l, _)| l.clone())
+                    },
+                    |(_, label, _)| label.clone(),
+                ),
                 (None, Some(m)) => format!("{m} (agent file)"),
                 (None, None) => "Inherit".to_string(),
             };
             let values: Vec<Option<String>> = std::iter::once(None)
-                .chain(models.iter().cloned().map(Some))
+                .chain(models.iter().map(|(value, _, _)| Some(value.clone())))
+                .chain(
+                    set.model
+                        .iter()
+                        .filter(|_| unlisted.is_some())
+                        .cloned()
+                        .map(Some),
+                )
                 .collect();
-            let options = values
+            let options: Vec<(String, String, bool)> = values
                 .iter()
                 .map(|v| match v {
-                    None => ("Inherit".to_string(), set.model.is_none()),
-                    Some(m) => (m.clone(), set.model.as_ref() == Some(m)),
+                    None => ("Inherit".to_string(), String::new(), set.model.is_none()),
+                    Some(m) => match models.iter().find(|(value, _, _)| value == m) {
+                        Some((_, label, id)) => {
+                            (label.clone(), id.clone(), set.model.as_ref() == Some(m))
+                        }
+                        None => {
+                            let (label, id) = off_list(m);
+                            (label, id, set.model.as_ref() == Some(m))
+                        }
+                    },
                 })
                 .collect();
             let (n, s) = (name.clone(), set.clone());
@@ -1178,7 +1209,13 @@ impl SettingsView {
                 effort_label(set.effort.as_deref(), "Inherit"),
                 efforts
                     .iter()
-                    .map(|e| (effort_label(e.as_deref(), "Inherit"), *e == set.effort))
+                    .map(|e| {
+                        (
+                            effort_label(e.as_deref(), "Inherit"),
+                            String::new(),
+                            *e == set.effort,
+                        )
+                    })
                     .collect(),
                 move |this: &mut Self, i, cx| {
                     let agent = AgentModel {
@@ -1697,11 +1734,13 @@ fn effort_label(effort: Option<&str>, fallback: &str) -> String {
     }
 }
 
-/// A dropdown of `options` (label, checked); `on_pick` gets the index.
+/// A dropdown of `options` (`title`, `detail`, `checked`): the detail (the
+/// raw model id, say) shows under the title when there is one; `on_pick`
+/// gets the index.
 fn picker(
     id: impl Into<ElementId>,
     label: String,
-    options: Vec<(String, bool)>,
+    options: Vec<(String, String, bool)>,
     on_pick: impl Fn(&mut SettingsView, usize, &mut Context<SettingsView>) + 'static,
     cx: &mut Context<SettingsView>,
 ) -> AnyElement {
@@ -1713,16 +1752,34 @@ fn picker(
         .w_full()
         .label(label)
         .dropdown_caret(true)
-        .dropdown_menu(move |menu, _, _| {
+        .dropdown_menu(move |menu, _, cx| {
+            let faint = style::palette(cx).faint;
             let mut menu = menu.min_w(px(220.)).max_h(px(360.)).scrollable(true);
-            for (ix, (name, checked)) in options.iter().enumerate() {
+            for (ix, (title, detail, checked)) in options.iter().enumerate() {
                 let this = this.clone();
                 let on_pick = on_pick.clone();
-                menu = menu.item(PopupMenuItem::new(name.clone()).checked(*checked).on_click(
-                    move |_, _, cx| {
+                let (title, detail) = (title.clone(), detail.clone());
+                menu = menu.item(
+                    PopupMenuItem::element(move |_, _| {
+                        v_flex()
+                            .w_full()
+                            .py_0p5()
+                            .child(div().text_sm().truncate().child(title.clone()))
+                            .when(!detail.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(faint)
+                                        .truncate()
+                                        .child(detail.clone()),
+                                )
+                            })
+                    })
+                    .checked(*checked)
+                    .on_click(move |_, _, cx| {
                         let _ = this.update(cx, |this, cx| on_pick(this, ix, cx));
-                    },
-                ));
+                    }),
+                );
             }
             menu
         })

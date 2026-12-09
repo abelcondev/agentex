@@ -16,6 +16,7 @@ pub mod mcp;
 pub mod memory;
 pub mod mention;
 pub mod message;
+pub mod model_name;
 pub mod permissions;
 pub mod plan;
 pub mod plugins;

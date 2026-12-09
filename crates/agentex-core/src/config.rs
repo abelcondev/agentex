@@ -23,13 +23,49 @@ pub enum ApiKind {
     ClaudeCode,
 }
 
+/// One model of a provider: `id` as its API knows it (what requests send),
+/// and the `name` to show for it, when the provider listed one or the user
+/// set one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelEntry {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ModelEntry {
+    pub fn new(id: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            name: None,
+        }
+    }
+
+    /// An entry with a display name; `None` when the name is blank.
+    pub fn named(id: &str, name: Option<&str>) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderConfig {
     #[serde(skip)]
     pub name: String,
     pub api: ApiKind,
     pub base_url: String,
+    /// The provider's default model; one of [`Self::enabled_models`].
     pub model: String,
+    /// The models enabled for this provider, in the order they are offered;
+    /// see [`Self::enabled_models`]. Empty in a config file written before
+    /// there was a list, which then offers `model` alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<ModelEntry>,
     /// Environment variables tried in order for the API key.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub api_key_env: Vec<String>,
@@ -214,6 +250,7 @@ impl ProviderConfig {
             api,
             base_url: base_url.into(),
             model: model.into(),
+            models: Vec::new(),
             api_key_env: Vec::new(),
             keychain: false,
             api_key_cmd: None,
@@ -406,6 +443,9 @@ impl Config {
             p.name = name.clone();
             providers.insert(name, p);
         }
+        for p in providers.values_mut() {
+            p.normalize_models();
+        }
         let default = std::env::var("AGENTEX_PROVIDER")
             .ok()
             .or(file.default)
@@ -472,9 +512,12 @@ impl Config {
 
     /// Writes `p` to the config file as `[providers.<name>]`, replacing any
     /// entry of that name, and makes it the default when `make_default`.
-    /// The rest of the file, comments included, is kept.
+    /// The rest of the file, comments included, is kept. A default model
+    /// that is not enabled becomes the first enabled one (see
+    /// [`Unlisted::Coerce`]): this is the provider form's save, where the
+    /// user picks from the enabled list.
     pub fn save_provider(p: &ProviderConfig, make_default: bool) -> Result<()> {
-        save_provider_to(&config_path(), p, make_default)
+        save_provider_to(&config_path(), p, make_default, Unlisted::Coerce)
     }
 
     /// Saves `effort` as provider `name`'s reasoning effort, keeping its
@@ -486,7 +529,7 @@ impl Config {
             .cloned()
             .ok_or_else(|| anyhow!("unknown provider '{name}'"))?;
         p.effort = effort.map(str::to_string);
-        save_provider_to(&config_path(), &p, false)
+        save_provider_to(&config_path(), &p, false, Unlisted::Keep)
     }
 
     /// Makes `p` (with its model) the default for new sessions: writes
@@ -502,7 +545,9 @@ impl Config {
             doc["default"] = toml_edit::value(p.name.as_str());
             write_doc(&path, &doc)
         } else {
-            save_provider_to(&path, p, true)
+            // `/model provider/other-id` may name a model the list does not
+            // have: it is kept and enabled, not replaced.
+            save_provider_to(&path, p, true, Unlisted::Keep)
         }
     }
 
@@ -511,6 +556,12 @@ impl Config {
     pub fn remove_provider(name: &str) -> Result<()> {
         remove_provider_from(&config_path(), name)?;
         keychain::delete(name)
+    }
+
+    /// Whether `default` names a provider that exists: without one, a
+    /// provider that is saved becomes the default for new sessions.
+    pub fn has_default(&self) -> bool {
+        self.providers.contains_key(&self.default)
     }
 
     /// Looks up a provider; `AGENTEX_MODEL` overrides its model.
@@ -542,13 +593,52 @@ impl ProviderConfig {
         self.api == ApiKind::ClaudeCode
     }
 
-    /// The models to offer for it: an engine's own list, else the
-    /// configured model.
-    pub fn offered_models(&self) -> Vec<String> {
-        match self.api {
-            ApiKind::ClaudeCode => crate::claude_code::MODELS.map(String::from).to_vec(),
-            _ => vec![self.model.clone()],
+    /// The models enabled for this provider, in order. A provider with no
+    /// list (a config file written before there was one) offers its default
+    /// model alone; an engine offers its own aliases.
+    pub fn enabled_models(&self) -> Vec<ModelEntry> {
+        if !self.models.is_empty() {
+            return self.models.clone();
         }
+        if self.api == ApiKind::ClaudeCode {
+            return crate::claude_code::MODELS
+                .iter()
+                .map(|id| ModelEntry::new(id))
+                .collect();
+        }
+        if self.model.trim().is_empty() {
+            return Vec::new();
+        }
+        vec![ModelEntry::new(&self.model)]
+    }
+
+    /// Whether `id` is enabled for this provider.
+    pub fn has_model(&self, id: &str) -> bool {
+        self.enabled_models().iter().any(|m| m.id == id)
+    }
+
+    /// Drops blank and repeated entries from the enabled list.
+    pub fn clean_models(&mut self) {
+        let mut seen = BTreeSet::new();
+        self.models
+            .retain(|m| !m.id.trim().is_empty() && seen.insert(m.id.clone()));
+    }
+
+    /// Makes the default model agree with the enabled list: blank and
+    /// repeated entries go, and a default that is not enabled becomes the
+    /// first enabled model. The list itself is left to
+    /// [`Self::enabled_models`], so a provider that has none stays without.
+    pub fn normalize_models(&mut self) {
+        self.clean_models();
+        if !self.models.is_empty() && !self.models.iter().any(|m| m.id == self.model) {
+            self.model = self.models[0].id.clone();
+        }
+    }
+
+    /// The models to offer for it: the ones the user enabled (see
+    /// [`Self::enabled_models`]).
+    pub fn offered_models(&self) -> Vec<String> {
+        self.enabled_models().into_iter().map(|m| m.id).collect()
     }
 
     /// Whether a key could come from somewhere, without running a command
@@ -682,13 +772,47 @@ pub(crate) fn write_doc(path: &Path, doc: &toml_edit::DocumentMut) -> Result<()>
     std::fs::rename(&tmp, path).with_context(|| format!("writing {}", path.display()))
 }
 
-fn save_provider_to(path: &Path, p: &ProviderConfig, make_default: bool) -> Result<()> {
+/// What a save does with a default model that is not among the enabled
+/// ones. A provider without a list is never touched: it offers its model
+/// alone (or an engine's aliases), which is what it always did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unlisted {
+    /// Make the first enabled model the default: the provider form, where
+    /// the user picks from the enabled list.
+    Coerce,
+    /// Keep the model and enable it: a `/model` or effort switch, which
+    /// may name a model the list does not have.
+    Keep,
+}
+
+fn save_provider_to(
+    path: &Path,
+    p: &ProviderConfig,
+    make_default: bool,
+    unlisted: Unlisted,
+) -> Result<()> {
     if p.name.trim().is_empty() {
         bail!("the provider needs a name");
     }
-    if p.base_url.trim().is_empty() || p.model.trim().is_empty() {
-        bail!("the provider needs a base URL and a model");
+    if p.base_url.trim().is_empty() {
+        bail!("the provider needs a base URL");
     }
+    let mut p = p.clone();
+    p.clean_models();
+    if p.models.is_empty() {
+        // No list: the model is what the provider offers.
+        if p.model.trim().is_empty() {
+            bail!("the provider needs at least one enabled model");
+        }
+    } else {
+        let listed = p.models.iter().any(|m| m.id == p.model);
+        match (listed, unlisted) {
+            (true, _) => {}
+            (false, Unlisted::Coerce) => p.model = p.models[0].id.clone(),
+            (false, Unlisted::Keep) => p.models.push(ModelEntry::new(&p.model)),
+        }
+    }
+    let p = &p;
     let mut doc = read_doc(path)?;
     let entry: toml_edit::DocumentMut = toml::to_string(p)?.parse()?;
     let mut table = entry.as_table().clone();
@@ -903,11 +1027,11 @@ mod tests {
         .unwrap();
         let mut p = ProviderConfig::new("zai", ApiKind::Anthropic, "u", "new");
         p.api_key_env = vec!["ZAI_API_KEY".into()];
-        save_provider_to(&path, &p, false).unwrap();
+        save_provider_to(&path, &p, false, Unlisted::Coerce).unwrap();
         let mut local = ProviderConfig::new("local", ApiKind::Openai, "http://localhost:1/v1", "m");
         local.keychain = true;
         local.api_key = Some("secret".into());
-        save_provider_to(&path, &local, true).unwrap();
+        save_provider_to(&path, &local, true, Unlisted::Coerce).unwrap();
 
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(
@@ -938,7 +1062,7 @@ mod tests {
         let path = tmp("create");
         let _ = std::fs::remove_file(&path);
         let p = ProviderConfig::new("x", ApiKind::Openai, "http://h", "m");
-        save_provider_to(&path, &p, true).unwrap();
+        save_provider_to(&path, &p, true, Unlisted::Coerce).unwrap();
         let file: FileConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(file.default.as_deref(), Some("x"));
         assert_eq!(file.providers["x"].base_url, "http://h");
@@ -950,5 +1074,182 @@ mod tests {
         assert!(p.credential().is_err());
         p.api_key = Some(" k ".into());
         assert!(matches!(p.credential().unwrap(), Credential::ApiKey(k) if k == "k"));
+    }
+
+    #[test]
+    fn models_round_trip() {
+        let path = tmp("models");
+        let _ = std::fs::remove_file(&path);
+        let mut p = ProviderConfig::new("x", ApiKind::Openai, "http://h", "b");
+        p.models = vec![
+            ModelEntry::named("b", Some(" B model ")),
+            ModelEntry::new("a"),
+            ModelEntry::named("c", Some("  ")),
+            ModelEntry::new("a"),
+            ModelEntry::new(" "),
+        ];
+        save_provider_to(&path, &p, false, Unlisted::Coerce).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file: FileConfig = toml::from_str(&text).unwrap();
+        let saved = &file.providers["x"];
+        assert_eq!(
+            saved.models,
+            [
+                ModelEntry::named("b", Some("B model")),
+                ModelEntry::new("a"),
+                ModelEntry::new("c"),
+            ],
+            "{text}"
+        );
+        assert_eq!(saved.model, "b", "the default stays the configured one");
+        assert_eq!(saved.offered_models(), ["b", "a", "c"]);
+        assert!(saved.has_model("c") && !saved.has_model("z"));
+
+        // A default that is not enabled becomes the first enabled model.
+        p.model = "gone".into();
+        save_provider_to(&path, &p, false, Unlisted::Coerce).unwrap();
+        let file: FileConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file.providers["x"].model, "b");
+
+        // Nothing enabled: no provider.
+        let mut empty = ProviderConfig::new("y", ApiKind::Openai, "http://h", "");
+        empty.models = vec![ModelEntry::new(" ")];
+        assert_eq!(
+            save_provider_to(&path, &empty, false, Unlisted::Coerce)
+                .unwrap_err()
+                .to_string(),
+            "the provider needs at least one enabled model"
+        );
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("providers.y")
+        );
+    }
+
+    #[test]
+    fn a_config_without_models_offers_its_model() {
+        let p: ProviderConfig =
+            toml::from_str("api = \"openai\"\nbase_url = \"u\"\nmodel = \"m\"\n").unwrap();
+        assert!(p.models.is_empty());
+        assert_eq!(p.enabled_models(), [ModelEntry::new("m")]);
+        assert_eq!(p.offered_models(), ["m"]);
+
+        // An engine without a list offers its own aliases.
+        let mut p: ProviderConfig =
+            toml::from_str("api = \"claude-code\"\nbase_url = \"claude\"\nmodel = \"opus\"\n")
+                .unwrap();
+        p.name = "claude-code".into();
+        assert_eq!(p.offered_models(), crate::claude_code::MODELS);
+
+        // Saving such a provider leaves the file without a list.
+        let path = tmp("legacy");
+        let _ = std::fs::remove_file(&path);
+        save_provider_to(&path, &p, false, Unlisted::Coerce).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("models"), "{text}");
+        assert_eq!(
+            toml::from_str::<FileConfig>(&text).unwrap().providers["claude-code"].model,
+            "opus"
+        );
+    }
+
+    #[test]
+    fn saving_a_provider_leaves_the_orchestrator_alone() {
+        let path = tmp("orchestrator");
+        std::fs::write(
+            &path,
+            "default = \"zai\"\n\n[providers.zai]\napi = \"anthropic\"\nbase_url = \"u\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let p = ProviderConfig::new("new", ApiKind::Openai, "http://h", "m");
+
+        // A default provider exists: saving another one keeps it.
+        save_provider_to(&path, &p, false, Unlisted::Coerce).unwrap();
+        let file: FileConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file.default.as_deref(), Some("zai"));
+        assert!(file.providers.contains_key("new"));
+
+        // None exists: the saved provider becomes the default.
+        save_provider_to(&path, &p, true, Unlisted::Coerce).unwrap();
+        let file: FileConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file.default.as_deref(), Some("new"));
+
+        let config = |default: &str| Config {
+            default: default.into(),
+            providers: [(
+                "zai".to_string(),
+                ProviderConfig::new("zai", ApiKind::Anthropic, "u", "m"),
+            )]
+            .into_iter()
+            .collect(),
+            in_file: BTreeSet::new(),
+            mcp_servers: BTreeMap::new(),
+            web_search: None,
+            followup: Default::default(),
+            memory: true,
+            appearance: Default::default(),
+            check_updates: true,
+            sounds: Default::default(),
+            agents: Default::default(),
+        };
+        assert!(config("zai").has_default());
+        assert!(!config("gone").has_default());
+    }
+
+    #[test]
+    fn a_switch_keeps_and_enables_an_unlisted_model() {
+        // What `/model x/other-id` saves: `save_selection`'s write.
+        let path = tmp("unlisted");
+        let _ = std::fs::remove_file(&path);
+        let mut p = ProviderConfig::new("x", ApiKind::Openai, "http://h", "a");
+        p.models = vec![ModelEntry::new("a"), ModelEntry::named("b", Some("B"))];
+        p.model = "other-id".into();
+        save_provider_to(&path, &p, true, Unlisted::Keep).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file: FileConfig = toml::from_str(&text).unwrap();
+        let saved = &file.providers["x"];
+        assert_eq!(
+            saved.model, "other-id",
+            "the selected model is kept: {text}"
+        );
+        assert_eq!(
+            saved.models,
+            [
+                ModelEntry::new("a"),
+                ModelEntry::named("b", Some("B")),
+                ModelEntry::new("other-id"),
+            ],
+            "it is enabled, not replaced: {text}"
+        );
+        assert_eq!(file.default.as_deref(), Some("x"));
+
+        // The form's save still takes the first enabled model instead.
+        save_provider_to(&path, &p, false, Unlisted::Coerce).unwrap();
+        let file: FileConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file.providers["x"].model, "a");
+    }
+
+    #[test]
+    fn a_provider_without_a_list_keeps_its_model() {
+        // What `/effort` (and an Agents effort change) saves for a legacy
+        // provider: an engine's full model id is not one of its aliases, and
+        // must not become one.
+        let path = tmp("no-list");
+        let _ = std::fs::remove_file(&path);
+        let mut p: ProviderConfig = toml::from_str(
+            "api = \"claude-code\"\nbase_url = \"claude\"\nmodel = \"claude-opus-4-5\"\n",
+        )
+        .unwrap();
+        p.name = "claude-code".into();
+        p.effort = Some("high".into());
+        for unlisted in [Unlisted::Keep, Unlisted::Coerce] {
+            save_provider_to(&path, &p, false, unlisted).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let saved = &toml::from_str::<FileConfig>(&text).unwrap().providers["claude-code"];
+            assert_eq!(saved.model, "claude-opus-4-5", "{text}");
+            assert!(saved.models.is_empty(), "{text}");
+            assert_eq!(saved.effort.as_deref(), Some("high"));
+        }
     }
 }

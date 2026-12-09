@@ -5,7 +5,8 @@
 
 use agentex_core::{
     Config, ProviderConfig, claude_code,
-    config::{self, ApiKind, keychain},
+    config::{self, ApiKind, ModelEntry, keychain},
+    model_name::model_display_name,
     provider,
 };
 use gpui_kit::component::{
@@ -13,6 +14,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputState},
+    switch::Switch,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -22,15 +24,27 @@ use crate::icons::Lucide;
 use crate::style::{self, Palette};
 
 pub enum ProvidersEvent {
-    /// The provider was saved: switch to it.
+    /// The provider was saved and became the default: switch to it.
     Use(ProviderConfig),
 }
 
 enum Models {
     Idle,
     Loading,
-    Loaded(Vec<String>),
+    Loaded,
     Failed(String),
+}
+
+/// A model the form knows about: one the provider lists (or that was added
+/// by hand), and whether the user enables it for agentex.
+#[derive(Clone)]
+struct FormModel {
+    id: String,
+    /// The name the user set.
+    name: Option<String>,
+    /// The name the provider listed it under.
+    listed: Option<String>,
+    enabled: bool,
 }
 
 /// What the right-hand pane shows.
@@ -43,7 +57,7 @@ enum Pane {
 pub struct ProvidersPage {
     rt: tokio::runtime::Handle,
     config: Config,
-    /// Provider in use by the session.
+    /// The session's provider; it falls back to the default when removed.
     current: String,
     /// Provider whose settings fill the form; `None` for a new one.
     editing: Option<String>,
@@ -54,10 +68,17 @@ pub struct ProvidersPage {
     api: ApiKind,
     name: Entity<InputState>,
     base_url: Entity<InputState>,
-    model: Entity<InputState>,
     key: Entity<InputState>,
+    /// The models to offer, enabled ones included.
+    models: Vec<FormModel>,
+    /// The model new chats start on; one of `models`.
+    default_model: String,
     /// The "Add model" field, open when `Some`.
     custom_model: Option<Entity<InputState>>,
+    /// The model whose name is being edited: its id and the field.
+    renaming: Option<(String, Entity<InputState>)>,
+    /// Narrows a long model list by id or name.
+    model_filter: Entity<InputState>,
     models_state: Models,
     /// Bumped on every fetch so a slow, outdated answer is ignored.
     fetch_gen: u64,
@@ -69,8 +90,11 @@ pub struct ProvidersPage {
 
 impl EventEmitter<ProvidersEvent> for ProvidersPage {}
 
+/// Lists longer than this get a filter field.
+const FILTER_FROM: usize = 8;
+
 /// How a provider is shown: built-ins by their brand name.
-fn display_name(name: &str) -> String {
+pub(crate) fn display_name(name: &str) -> String {
     match name {
         "deepseek" => "DeepSeek".into(),
         "claude-code" => "Claude Code".into(),
@@ -99,8 +123,9 @@ impl ProvidersPage {
         };
         let name = input("my-provider", window, cx);
         let base_url = input("https://api.example.com/v1", window, cx);
-        let model = input("model id", window, cx);
         let key = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let model_filter = input("Filter models", window, cx);
+        cx.observe(&model_filter, |_, _, cx| cx.notify()).detach();
         let base = config
             .providers
             .get(&current)
@@ -116,9 +141,12 @@ impl ProvidersPage {
             base,
             name,
             base_url,
-            model,
             key,
+            models: Vec::new(),
+            default_model: String::new(),
             custom_model: None,
+            renaming: None,
+            model_filter,
             models_state: Models::Idle,
             fetch_gen: 0,
             engine_status: None,
@@ -161,8 +189,8 @@ impl ProvidersPage {
         };
         set(&self.name, p.name.clone(), window, cx);
         set(&self.base_url, p.base_url.clone(), window, cx);
-        set(&self.model, p.model.clone(), window, cx);
         set(&self.key, String::new(), window, cx);
+        set(&self.model_filter, String::new(), window, cx);
         let hint = if p.keychain {
             "Saved in the Keychain (type to replace)"
         } else {
@@ -170,17 +198,33 @@ impl ProvidersPage {
         };
         self.key
             .update(cx, |s, cx| s.set_placeholder(hint, window, cx));
+        self.models = p
+            .enabled_models()
+            .into_iter()
+            .map(|m| FormModel {
+                id: m.id,
+                name: m.name,
+                listed: None,
+                enabled: true,
+            })
+            .collect();
+        self.default_model = p.model.clone();
         self.base = p;
         self.message = None;
         self.custom_model = None;
+        self.renaming = None;
         self.models_state = Models::Idle;
         self.fetch_gen += 1;
-        if self.editing.is_some() {
-            self.fetch_models(window, cx);
-        }
         if self.api == ApiKind::ClaudeCode {
             self.check_status(window, cx);
         }
+        cx.notify();
+    }
+
+    /// Takes a freshly loaded config (after the orchestrator changed in
+    /// Settings › Agents, say), so the list shows what is in use now.
+    pub fn set_config(&mut self, config: Config, cx: &mut Context<Self>) {
+        self.config = config;
         cx.notify();
     }
 
@@ -257,7 +301,13 @@ impl ProvidersPage {
         p.name = text(&self.name);
         p.api = self.api;
         p.base_url = text(&self.base_url);
-        p.model = text(&self.model);
+        p.model = self.default_model.clone();
+        p.models = self
+            .models
+            .iter()
+            .filter(|m| m.enabled)
+            .map(|m| ModelEntry::named(&m.id, self.saved_name(m)))
+            .collect();
         let key = text(&self.key);
         p.api_key = (!key.is_empty()).then_some(key);
         p
@@ -265,7 +315,7 @@ impl ProvidersPage {
 
     fn fetch_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let p = self.form_provider(cx);
-        if p.base_url.is_empty() {
+        if p.base_url.is_empty() && p.api != ApiKind::ClaudeCode {
             self.models_state = Models::Failed("set a base URL first".into());
             cx.notify();
             return;
@@ -288,7 +338,10 @@ impl ProvidersPage {
                     return;
                 }
                 this.models_state = match result {
-                    Ok(ids) if !ids.is_empty() => Models::Loaded(ids),
+                    Ok(listed) if !listed.is_empty() => {
+                        this.merge_models(listed);
+                        Models::Loaded
+                    }
                     Ok(_) => Models::Failed("the provider listed no models".into()),
                     Err(e) => Models::Failed(format!("{e:#}")),
                 };
@@ -299,6 +352,37 @@ impl ProvidersPage {
         cx.notify();
     }
 
+    /// Adds what the provider lists to the form's models: the ones already
+    /// known keep their place, their names and whether they are enabled; a
+    /// new one comes last, disabled, with the name the provider gave it.
+    fn merge_models(&mut self, listed: Vec<ModelEntry>) {
+        for m in listed {
+            if let Some(known) = self.models.iter_mut().find(|k| k.id == m.id) {
+                if known.listed.is_none() {
+                    known.listed = m.name;
+                }
+            } else {
+                self.models.push(FormModel {
+                    id: m.id,
+                    name: None,
+                    listed: m.name,
+                    enabled: false,
+                });
+            }
+        }
+    }
+
+    /// The name to keep for a model: the user's, and for an API the one the
+    /// provider listed it under. An engine's listed names are not kept: they
+    /// would freeze and outrank the names Claude Code itself gives.
+    fn saved_name<'a>(&self, m: &'a FormModel) -> Option<&'a str> {
+        if self.api == ApiKind::ClaudeCode {
+            m.name.as_deref()
+        } else {
+            m.name.as_deref().or(m.listed.as_deref())
+        }
+    }
+
     /// Re-checks what the open provider offers: its models, and the login
     /// for a subscription.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -306,8 +390,39 @@ impl ProvidersPage {
         self.check_status(window, cx);
     }
 
-    fn pick_model(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.model.update(cx, |s, cx| s.set_value(id, window, cx));
+    /// Enables or disables a model for agentex; the default moves to the
+    /// first enabled model when it was the one turned off.
+    fn toggle_model(&mut self, id: &str, on: bool, cx: &mut Context<Self>) {
+        if let Some(m) = self.models.iter_mut().find(|m| m.id == id) {
+            m.enabled = on;
+        }
+        self.ensure_default();
+        cx.notify();
+    }
+
+    /// Keeps the default on an enabled model: the first one, when it is
+    /// not (or none is enabled, when it is empty).
+    fn ensure_default(&mut self) {
+        let enabled = |m: &FormModel| m.enabled;
+        if !self
+            .models
+            .iter()
+            .any(|m| enabled(m) && m.id == self.default_model)
+        {
+            self.default_model = self
+                .models
+                .iter()
+                .find(|m| enabled(m))
+                .map_or_else(String::new, |m| m.id.clone());
+        }
+    }
+
+    /// Makes a model the one new chats start on, and enables it.
+    fn pick_model(&mut self, id: String, cx: &mut Context<Self>) {
+        if let Some(m) = self.models.iter_mut().find(|m| m.id == id) {
+            m.enabled = true;
+        }
+        self.default_model = id;
         cx.notify();
     }
 
@@ -318,27 +433,66 @@ impl ProvidersPage {
         cx.notify();
     }
 
-    fn add_custom_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Adds a model by hand and enables it; it becomes the default when
+    /// there is none.
+    fn add_custom_model(&mut self, cx: &mut Context<Self>) {
         let Some(state) = self.custom_model.take() else {
             return;
         };
         let id = state.read(cx).value().trim().to_string();
         if !id.is_empty() {
-            self.pick_model(id, window, cx);
+            self.merge_models(vec![ModelEntry::new(&id)]);
+            if let Some(m) = self.models.iter_mut().find(|m| m.id == id) {
+                m.enabled = true;
+            }
+            self.ensure_default();
         }
         cx.notify();
     }
 
-    /// Saves the form to the config file (and the key to the Keychain),
-    /// makes it the default and switches the session to it.
+    /// Opens the field that renames a model.
+    fn open_rename(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self
+            .models
+            .iter()
+            .find(|m| m.id == id)
+            .and_then(|m| self.saved_name(m))
+            .unwrap_or_default()
+            .to_string();
+        let state = cx.new(|cx| InputState::new(window, cx).placeholder("display name"));
+        state.update(cx, |s, cx| s.set_value(current, window, cx));
+        state.update(cx, |s, cx| s.focus(window, cx));
+        self.renaming = Some((id, state));
+        cx.notify();
+    }
+
+    /// Keeps the name typed for a model; an empty one shows the id again.
+    fn finish_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((id, state)) = self.renaming.take() else {
+            return;
+        };
+        let name = state.read(cx).value().trim().to_string();
+        if let Some(m) = self.models.iter_mut().find(|m| m.id == id) {
+            m.name = (!name.is_empty()).then_some(name);
+        }
+        cx.notify();
+    }
+
+    /// Saves the form to the config file (and the key to the Keychain).
+    /// The orchestrator (the config's `default`) is left alone; only when
+    /// there is none does the saved provider become it and the session
+    /// switch to it.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A name still being typed counts.
+        self.finish_rename(cx);
         let mut p = self.form_provider(cx);
+        let make_default = !self.config.has_default();
         let result = (|| -> anyhow::Result<()> {
             if p.name.is_empty() {
                 anyhow::bail!("the provider needs a name");
             }
-            if p.model.is_empty() {
-                anyhow::bail!("pick a model first");
+            if p.models.is_empty() {
+                anyhow::bail!("enable at least one model");
             }
             if let Some(key) = p.api_key.take() {
                 keychain::set(&p.name, &key)?;
@@ -351,7 +505,7 @@ impl ProvidersPage {
                     None => p.keychain = false,
                 }
             }
-            Config::save_provider(&p, true)?;
+            Config::save_provider(&p, make_default)?;
             self.config = Config::load()?;
             Ok(())
         })();
@@ -361,17 +515,29 @@ impl ProvidersPage {
             return;
         }
         let saved = self.config.providers.get(&p.name).cloned().unwrap_or(p);
-        self.current = saved.name.clone();
         self.load(Some(saved.name.clone()), window, cx);
-        self.message = Some((
-            format!(
-                "Saved; new chats use {} · {}",
-                display_name(&saved.name),
-                saved.model
-            ),
-            false,
-        ));
-        cx.emit(ProvidersEvent::Use(saved));
+        if make_default {
+            // No provider was the default: the session has none to run on.
+            self.current = saved.name.clone();
+            self.message = Some((
+                format!(
+                    "Saved; new chats use {} · {}",
+                    display_name(&saved.name),
+                    saved.model
+                ),
+                false,
+            ));
+            cx.emit(ProvidersEvent::Use(saved));
+        } else {
+            self.message = Some((
+                format!(
+                    "Saved {}. The orchestrator stays {}; change it in Settings › Agents.",
+                    display_name(&saved.name),
+                    display_name(&self.config.default)
+                ),
+                false,
+            ));
+        }
         cx.notify();
     }
 
@@ -508,7 +674,7 @@ impl ProvidersPage {
                             .whitespace_nowrap()
                             .child(display_name(&p.name)),
                     )
-                    .when(p.name == self.current, |d| {
+                    .when(p.name == self.config.default, |d| {
                         d.child(div().text_xs().text_color(pal.faint).child("In use"))
                     }),
             )
@@ -646,7 +812,7 @@ impl ProvidersPage {
                     .child(title),
             )
             .when(
-                self.editing.as_deref() == Some(self.current.as_str()),
+                self.editing.as_deref() == Some(self.config.default.as_str()),
                 |d| d.child(chip("In use", pal)),
             )
             .when(removable, |d| {
@@ -747,7 +913,7 @@ impl ProvidersPage {
                 .child(
                     Button::new("save-provider")
                         .primary()
-                        .label("Save and use")
+                        .label("Save")
                         .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                 )
                 .children(self.message.as_ref().map(|(m, err)| {
@@ -762,17 +928,22 @@ impl ProvidersPage {
         body.into_any_element()
     }
 
-    /// The models to pick from, the chosen one marked as the default.
+    /// The name to show for a model of the form: the one set or fetched
+    /// here, else what the core makes of the id.
+    fn model_name(&self, m: &FormModel) -> String {
+        let mut p = self.base.clone();
+        p.api = self.api;
+        p.models = self
+            .saved_name(m)
+            .map(|n| vec![ModelEntry::named(&m.id, Some(n))])
+            .unwrap_or_default();
+        model_display_name(&p, &m.id)
+    }
+
+    /// The models agentex offers for this provider: every model the
+    /// provider lists (or that was added by hand) with a switch to include
+    /// it, the default one marked, and its name editable.
     fn render_models(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let chosen = self.model.read(cx).value().trim().to_string();
-        let mut ids = match &self.models_state {
-            Models::Loaded(ids) => ids.clone(),
-            _ if self.api == ApiKind::ClaudeCode => claude_code::MODELS.map(String::from).to_vec(),
-            _ => Vec::new(),
-        };
-        if !chosen.is_empty() && !ids.contains(&chosen) {
-            ids.insert(0, chosen.clone());
-        }
         let status = match &self.models_state {
             Models::Loading => Some("Loading models…".to_string()),
             Models::Failed(e) => Some(format!(
@@ -787,41 +958,131 @@ impl ProvidersPage {
             _ => None,
         };
         let mono = cx.theme().mono_font_family.clone();
-        let rows: Vec<AnyElement> = ids
-            .into_iter()
-            .enumerate()
-            .map(|(ix, id)| {
-                let selected = id == chosen;
-                let pick = id.clone();
-                h_flex()
-                    .id(("model", ix))
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .when(ix > 0, |d| d.border_t_1().border_color(pal.border))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(pal.hover))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_family(mono.clone())
-                            .text_sm()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .child(id),
-                    )
-                    .when(selected, |d| {
-                        d.child(chip("Default", pal))
-                            .child(Icon::new(IconName::Check).small().text_color(pal.success))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.pick_model(pick.clone(), window, cx)
-                    }))
-                    .into_any_element()
-            })
-            .collect();
+        // A filter only once the list is long; the list itself grows with
+        // the page, since a scroll area nested in the scrolling page fights
+        // it for the wheel.
+        let filterable = self.models.len() > FILTER_FROM;
+        let query = if filterable {
+            self.model_filter.read(cx).value().trim().to_lowercase()
+        } else {
+            String::new()
+        };
+        let rows: Vec<AnyElement> =
+            self.models
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    query.is_empty()
+                        || m.id.to_lowercase().contains(&query)
+                        || self.model_name(m).to_lowercase().contains(&query)
+                })
+                .enumerate()
+                .map(|(shown, (ix, m))| {
+                    let id = m.id.clone();
+                    let is_default = m.enabled && m.id == self.default_model;
+                    let renaming = self
+                        .renaming
+                        .as_ref()
+                        .filter(|(renamed, _)| *renamed == m.id)
+                        .map(|(_, state)| state.clone());
+                    let name = if renaming.is_some() {
+                        String::new()
+                    } else {
+                        self.model_name(m)
+                    };
+                    let pick = id.clone();
+                    let rename = id.clone();
+                    let toggle = id.clone();
+                    h_flex()
+                        .id(("model", ix))
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .when(shown > 0, |d| d.border_t_1().border_color(pal.border))
+                        .hover(|d| d.bg(pal.hover))
+                        .child(
+                            Switch::new(("model-switch", ix))
+                                .checked(m.enabled)
+                                .small()
+                                .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                    this.toggle_model(&toggle, *on, cx)
+                                })),
+                        )
+                        .child(match &renaming {
+                            Some(state) => div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(state).small())
+                                .into_any_element(),
+                            // Only the name is clickable: the switch and the
+                            // buttons beside it handle their own clicks.
+                            None => v_flex()
+                                .id(("model-name", ix))
+                                .flex_1()
+                                .min_w_0()
+                                .cursor_pointer()
+                                .hover(|d| d.underline())
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(mono.clone())
+                                        .text_xs()
+                                        .text_color(pal.faint)
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(m.id.clone()),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pick_model(pick.clone(), cx)
+                                }))
+                                .into_any_element(),
+                        })
+                        .when(is_default, |d| {
+                            d.child(chip("Default", pal))
+                                .child(Icon::new(IconName::Check).small().text_color(pal.success))
+                        })
+                        .when(renaming.is_some(), |d| {
+                            d.child(
+                                Button::new(("rename-model-ok", ix))
+                                    .small()
+                                    .primary()
+                                    .label("Done")
+                                    .on_click(cx.listener(|this, _, _, cx| this.finish_rename(cx))),
+                            )
+                            .child(
+                                Button::new(("rename-model-cancel", ix))
+                                    .small()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.renaming = None;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(renaming.is_none() && m.enabled, |d| {
+                            d.child(
+                                Button::new(("rename-model", ix))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Lucide::Pencil)
+                                    .tooltip("Rename")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_rename(rename.clone(), window, cx)
+                                    })),
+                            )
+                        })
+                        .into_any_element()
+                })
+                .collect();
         let adding = self.custom_model.as_ref().map(|state| {
             h_flex()
                 .gap_2()
@@ -831,9 +1092,7 @@ impl ProvidersPage {
                         .small()
                         .primary()
                         .label("Add")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.add_custom_model(window, cx)),
-                        ),
+                        .on_click(cx.listener(|this, _, _, cx| this.add_custom_model(cx))),
                 )
                 .child(
                     Button::new("add-model-cancel")
@@ -850,28 +1109,52 @@ impl ProvidersPage {
             .gap_1p5()
             .child(
                 h_flex()
-                    .child(div().text_sm().text_color(pal.muted).child("Model list"))
+                    .gap_2()
+                    .child(div().text_sm().text_color(pal.muted).child("Models"))
                     .child(div().flex_1())
-                    .when(self.api != ApiKind::ClaudeCode, |d| {
-                        d.child(
-                            Button::new("add-model")
-                                .ghost()
-                                .small()
-                                .icon(IconName::Plus)
-                                .label("Add model")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_custom_model(window, cx)
-                                })),
-                        )
-                    }),
+                    .child(
+                        Button::new("add-model")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Plus)
+                            .label("Add model")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_custom_model(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("fetch-models")
+                            .outline()
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .label("Fetch models")
+                            .disabled(matches!(self.models_state, Models::Loading))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.fetch_models(window, cx)
+                            })),
+                    ),
             )
             .children(adding)
+            .when(filterable, |d| {
+                d.child(
+                    Input::new(&self.model_filter)
+                        .small()
+                        .prefix(Icon::new(IconName::Search).small()),
+                )
+            })
+            .when(filterable && rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_sm()
+                        .text_color(pal.faint)
+                        .px_3()
+                        .py_2()
+                        .child("No model matches the filter."),
+                )
+            })
             .when(!rows.is_empty(), |d| {
                 d.child(
                     v_flex()
-                        .id("model-list")
-                        .max_h(px(320.))
-                        .overflow_y_scroll()
                         .rounded_lg()
                         .border_1()
                         .border_color(pal.border)
@@ -883,7 +1166,7 @@ impl ProvidersPage {
                     .text_xs()
                     .text_color(pal.faint)
                     .child(status.unwrap_or_else(|| {
-                        "Click a model to make it the default; switch any time from the chat's model menu.".into()
+                        "Fetch the models the provider serves and switch on the ones agentex may use; click one to make it the default, and switch any time from the chat's model menu.".into()
                     })),
             )
             .into_any_element()
