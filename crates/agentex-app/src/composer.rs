@@ -83,30 +83,7 @@ pub(crate) const MODE_MENU: [Mode; 4] =
 /// The branch checked out in the repository holding `cwd`, or the short
 /// commit when HEAD is detached; `None` outside a repository.
 pub(crate) fn git_branch(cwd: &Path) -> Option<String> {
-    let mut dir = Some(cwd);
-    while let Some(d) = dir {
-        let git = d.join(".git");
-        let git_dir = if git.is_dir() {
-            Some(git)
-        } else if git.is_file() {
-            // A worktree or submodule: "gitdir: <path>".
-            let text = std::fs::read_to_string(&git).ok()?;
-            let path = text.strip_prefix("gitdir:")?.trim();
-            Some(d.join(path))
-        } else {
-            None
-        };
-        if let Some(git_dir) = git_dir {
-            let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-            let head = head.trim();
-            return Some(match head.strip_prefix("ref: refs/heads/") {
-                Some(branch) => branch.to_string(),
-                None => head.chars().take(7).collect(),
-            });
-        }
-        dir = d.parent();
-    }
-    None
+    crate::worktree::repository(cwd).map(|repo| repo.branch)
 }
 
 /// The home screen's greeting for the hour of day.

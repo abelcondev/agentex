@@ -18,6 +18,7 @@ mod style;
 mod terminal;
 mod transcript;
 mod update;
+mod worktree;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -49,7 +50,9 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu, PopupMenuItem},
+    popover::Popover,
     scroll::ScrollableElement,
+    spinner::Spinner,
     text::{TextView, TextViewState},
     theme::{Theme, ThemeMode},
     tooltip::Tooltip,
@@ -59,6 +62,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use tokio::sync::oneshot;
 
+use crate::style::Palette;
 use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
 use composer::{Attached, Queued};
 use settings::{SettingsEvent, SettingsView};
@@ -199,6 +203,15 @@ struct AgentexApp {
     /// Folders the task list leaves out, as saved; a folder comes back when
     /// it is opened or a task is made in it.
     hidden_folders: Vec<PathBuf>,
+    /// Filesystem-derived linked-worktree grouping; no git per render.
+    worktrees: worktree::WorktreeMap,
+    /// The header's read-only branch popover, while open.
+    git_menu: Option<Entity<InputState>>,
+    git_menu_open: bool,
+    git_snapshot: Option<worktree::GitSnapshot>,
+    git_loading: bool,
+    git_request: u64,
+    git_cwd: Option<PathBuf>,
     /// Tasks deleted while their agent still worked: a cancelled turn saves
     /// the session when it ends, so the file goes once it has, and the task
     /// stays out of the list meanwhile.
@@ -412,6 +425,13 @@ impl AgentexApp {
             sidebar_width: style::SIDEBAR_WIDTH,
             collapsed_projects: Default::default(),
             hidden_folders,
+            worktrees: Default::default(),
+            git_menu: None,
+            git_menu_open: false,
+            git_snapshot: None,
+            git_loading: false,
+            git_request: 0,
+            git_cwd: None,
             deleting: Default::default(),
             sidebar_search: None,
             renaming: None,
@@ -465,6 +485,7 @@ impl AgentexApp {
             window_active: true,
             _subscriptions: vec![subscription, updater_sub, activation],
         };
+        this.refresh_sessions();
         if let Some(prompt) = initial_prompt {
             this.input
                 .update(cx, |s, cx| s.set_value(prompt, window, cx));
@@ -702,6 +723,9 @@ impl AgentexApp {
             !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
         self.renaming = None;
         self.settings = None;
+        self.git_menu_open = false;
+        self.git_snapshot = None;
+        self.git_loading = false;
         self.side.changes.clear();
         self.side.open_changes.clear();
         if self.side.tree_root.as_deref() != Some(self.cwd.as_path()) {
@@ -1565,6 +1589,227 @@ impl AgentexApp {
             .unwrap_or_else(|| "New task".into())
     }
 
+    /// Refreshes the header's read-only git list in the background. Requests
+    /// are versioned so a late reply cannot replace a newer folder's list.
+    fn refresh_git_menu(&mut self, cx: &mut Context<Self>) {
+        self.git_request += 1;
+        let request = self.git_request;
+        let cwd = self.cwd.clone();
+        self.git_cwd = Some(cwd.clone());
+        self.git_loading = true;
+        let task = cx
+            .background_executor()
+            .spawn(async move { (cwd.clone(), crate::worktree::snapshot(&cwd)) });
+        cx.spawn(async move |this, cx| {
+            let (cwd, snapshot) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.git_request != request || this.cwd != cwd {
+                    return;
+                }
+                this.git_loading = false;
+                this.git_snapshot = Some(snapshot);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_git_menu(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let filter = self
+            .git_menu
+            .as_ref()
+            .map(|input| input.read(cx).value().to_lowercase())
+            .unwrap_or_default();
+        let matches = |text: &str| filter.is_empty() || text.to_lowercase().contains(&filter);
+        let snapshot = self.git_snapshot.as_ref();
+        let worktrees = snapshot.map_or(&[][..], |s| s.worktrees.as_slice());
+        let branches = snapshot.map_or(&[][..], |s| s.branches.as_slice());
+        let show_search = worktrees.len().saturating_add(branches.len()) > 8;
+        let body = v_flex()
+            .w(px(420.))
+            .max_h(px(420.))
+            .p_2()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Icon::new(icons::Lucide::GitBranch).small())
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Branches & worktrees"),
+                    )
+                    .when(self.git_loading, |d| d.child(Spinner::new().xsmall())),
+            )
+            .when(show_search, |d| {
+                d.children(
+                    self.git_menu
+                        .as_ref()
+                        .map(|input| Input::new(input).small()),
+                )
+            })
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(p.faint)
+                    .child("Read only — no branches or worktrees will be changed"),
+            );
+        let section = |title: &'static str| {
+            div()
+                .px_2()
+                .pt_2()
+                .pb_1()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.faint)
+                .child(title)
+        };
+        let current = snapshot.map(|s| s.current.as_str()).unwrap_or("unknown");
+        let mut body = body.child(section("Current branch")).child(
+            h_flex()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .rounded_md()
+                .bg(p.selected)
+                .when(matches(current), |d| {
+                    d.child(div().flex_1().text_sm().child(format!("⑂ {current}")))
+                        .when(snapshot.is_some_and(|s| s.dirty), |d| {
+                            d.child(
+                                div()
+                                    .id("dirty-dot")
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(p.warning)
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Uncommitted changes").build(window, cx)
+                                    }),
+                            )
+                        })
+                })
+                .when(!matches(current), |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(p.faint)
+                            .child("No matches"),
+                    )
+                }),
+        );
+        body = body.child(section("Worktrees"));
+        let worktrees = worktrees.iter().filter(|w| {
+            matches(&w.path.display().to_string()) || w.branch.as_deref().is_some_and(matches)
+        });
+        for (ix, wt) in worktrees.enumerate() {
+            let branch = wt.branch.as_deref().unwrap_or("(detached)");
+            let path = wt.path.display().to_string();
+            body = body.child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .rounded_md()
+                    .when(wt.current, |d| d.bg(p.selected))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(div().text_sm().child(format!("⑂ {branch}")))
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(p.hover)
+                                            .text_xs()
+                                            .text_color(p.faint)
+                                            .child("worktree"),
+                                    )
+                                    .when(wt.current, |d| {
+                                        d.child(
+                                            div().text_xs().text_color(p.faint).child("this task"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.faint)
+                                    .truncate()
+                                    .child(path.clone()),
+                            ),
+                    )
+                    .child(
+                        sidebar::icon_button(
+                            SharedString::from(format!("copy-worktree-{}", ix)),
+                            IconName::Copy,
+                            "Copy path",
+                        )
+                        .xsmall()
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+                        }),
+                    )
+                    .child(
+                        sidebar::icon_button(
+                            SharedString::from(format!("reveal-worktree-{}", ix)),
+                            IconName::FolderOpen,
+                            "Reveal in Finder",
+                        )
+                        .xsmall()
+                        .on_click({
+                            let path = wt.path.clone();
+                            move |_, _, cx| cx.open_with_system(&path)
+                        }),
+                    ),
+            );
+        }
+        body = body.child(section("Local branches"));
+        let mut any = false;
+        for branch in branches.iter().filter(|b| matches(b)) {
+            any = true;
+            body = body.child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .when(*branch == current, |d| d.text_color(p.faint))
+                    .child(Icon::new(icons::Lucide::GitBranch).xsmall())
+                    .child(div().flex_1().text_sm().child(branch.clone()))
+                    .when(*branch == current, |d| {
+                        d.child(div().text_xs().text_color(p.faint).child("current"))
+                    }),
+            );
+        }
+        if !any {
+            body = body.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_sm()
+                    .text_color(p.faint)
+                    .child("No matching local branches"),
+            );
+        }
+        if let Some(error) = snapshot.and_then(|s| s.error.as_deref()) {
+            body = body.child(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .text_color(p.danger)
+                    .child(error.to_string()),
+            );
+        }
+        div().child(body).into_any_element()
+    }
+
     /// The main panel's top row: the session's folder and title, its menu.
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = style::palette(cx);
@@ -1622,6 +1867,49 @@ impl AgentexApp {
                         }),
                 )
             });
+        let branch = worktree::repository(&self.cwd).map(|repo| repo.branch);
+        let git_button = branch.map(|branch| {
+            Button::new("header-git")
+                .ghost()
+                .small()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Icon::new(icons::Lucide::GitBranch).xsmall())
+                        .child(div().text_xs().child(format!("⑂ {branch}")))
+                        .when(self.git_snapshot.as_ref().is_some_and(|s| s.dirty), |d| {
+                            d.child(div().size(px(6.)).rounded_full().bg(p.warning))
+                        }),
+                )
+                .tooltip("Branches and worktrees (read only)")
+        });
+        let git_popover = git_button.map(|button| {
+            div().relative().child(
+                Popover::new("header-git-menu")
+                    .anchor(Anchor::TopRight)
+                    .open(self.git_menu_open)
+                    .on_open_change(cx.listener(|this, open: &bool, window, cx| {
+                        this.git_menu_open = *open;
+                        if *open {
+                            this.git_menu = None;
+                            this.git_menu.get_or_insert_with(|| {
+                                let input = cx.new(|cx| {
+                                    InputState::new(window, cx)
+                                        .placeholder("Filter branches and paths")
+                                });
+                                input.update(cx, |s, cx| s.focus(window, cx));
+                                let sub =
+                                    cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify());
+                                this._subscriptions.push(sub);
+                                input
+                            });
+                            this.refresh_git_menu(cx);
+                        }
+                    }))
+                    .trigger(button)
+                    .child(self.render_git_menu(&p, cx)),
+            )
+        });
         self.drag_area(
             h_flex()
                 .id("session-header")
@@ -1667,7 +1955,9 @@ impl AgentexApp {
                     .child(title),
             ),
         })
-        .when(self.settings.is_none(), |row| row.child(menu))
+        .when(self.settings.is_none(), |row| {
+            row.child(menu).children(git_popover)
+        })
         .child(div().flex_1())
         .child(self.render_bell("bell", cx))
         .when(self.settings.is_none(), |row| {

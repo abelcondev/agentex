@@ -104,43 +104,73 @@ pub(crate) fn projects<'a>(
     hidden: &[PathBuf],
     new_task: Option<&'a SessionMeta>,
 ) -> Vec<Project<'a>> {
+    projects_with_worktrees(
+        sessions,
+        current,
+        filter,
+        hidden,
+        new_task,
+        &Default::default(),
+    )
+}
+
+/// Sidebar grouping with linked worktrees filed under their main repository.
+/// The mapping is filesystem-derived and cached by the app, not recomputed
+/// during rendering.
+pub(crate) fn projects_with_worktrees<'a>(
+    sessions: &'a [SessionMeta],
+    current: &Path,
+    filter: &str,
+    hidden: &[PathBuf],
+    new_task: Option<&'a SessionMeta>,
+    worktrees: &crate::worktree::WorktreeMap,
+) -> Vec<Project<'a>> {
+    let project_cwd = |cwd: &Path| {
+        worktrees
+            .linked(cwd)
+            .map(|w| w.main_cwd.clone())
+            .unwrap_or_else(|| cwd.to_path_buf())
+    };
+    let is_hidden = |cwd: &Path| {
+        let project = project_cwd(cwd);
+        hidden.contains(&cwd.to_path_buf()) || hidden.contains(&project)
+    };
     let filter = filter.trim().to_lowercase();
     let mut out: Vec<Project<'a>> = Vec::new();
     if filter.is_empty()
         && let Some(meta) = new_task
         && !sessions.iter().any(|s| s.id == meta.id)
-        && !hidden.iter().any(|d| d == &meta.cwd)
+        && !is_hidden(&meta.cwd)
     {
         out.push(Project {
-            cwd: meta.cwd.clone(),
+            cwd: project_cwd(&meta.cwd),
             sessions: vec![meta],
             placeholder: Some(0),
         });
     }
     for s in sessions {
-        if hidden.contains(&s.cwd) {
+        if is_hidden(&s.cwd) {
             continue;
         }
         if !filter.is_empty() && !s.title.to_lowercase().contains(&filter) {
             continue;
         }
-        match out.iter_mut().find(|p| p.cwd == s.cwd) {
+        let cwd = project_cwd(&s.cwd);
+        match out.iter_mut().find(|p| p.cwd == cwd) {
             Some(p) => p.sessions.push(s),
             None => out.push(Project {
-                cwd: s.cwd.clone(),
+                cwd,
                 sessions: vec![s],
                 placeholder: None,
             }),
         }
     }
-    if filter.is_empty()
-        && !hidden.iter().any(|d| d == current)
-        && !out.iter().any(|p| p.cwd == current)
-    {
+    let current_project = project_cwd(current);
+    if filter.is_empty() && !is_hidden(current) && !out.iter().any(|p| p.cwd == current_project) {
         out.insert(
             0,
             Project {
-                cwd: current.to_path_buf(),
+                cwd: current_project,
                 sessions: Vec::new(),
                 placeholder: None,
             },
@@ -231,6 +261,12 @@ impl AgentexApp {
         }
         unsaved.append(&mut list);
         self.sessions = unsaved;
+        self.worktrees.refresh(
+            self.sessions
+                .iter()
+                .map(|s| s.cwd.clone())
+                .chain([self.cwd.clone()]),
+        );
     }
 
     /// Whether a session works or waits on the user, open or parked, or
@@ -668,12 +704,13 @@ impl AgentexApp {
             .map(|s| s.read(cx).value().to_string())
             .unwrap_or_default();
         let placeholder = self.new_task_placeholder();
-        let projects = projects(
+        let projects = projects_with_worktrees(
             &self.sessions,
             &self.cwd,
             &filter,
             &self.hidden_folders,
             placeholder.as_ref(),
+            &self.worktrees,
         );
         let controls = self.drag_area(
             h_flex()
@@ -1031,6 +1068,28 @@ impl AgentexApp {
             .child(
                 h_flex()
                     .flex_none()
+                    .gap_1()
+                    .text_xs()
+                    .text_color(p.faint)
+                    .children(self.worktrees.linked(&meta.cwd).map(|w| {
+                        let label =
+                            format!("⑂ {}{}", w.branch, if w.exists { "" } else { " (removed)" });
+                        div()
+                            .when(!w.exists, |d| d.opacity(0.55).line_through())
+                            .child(label)
+                            .id(SharedString::from(format!("worktree-label-{}", meta.id)))
+                            .tooltip({
+                                let path = meta.cwd.display().to_string();
+                                move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(path.clone())
+                                        .build(window, cx)
+                                }
+                            })
+                    })),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
                     .text_xs()
                     .text_color(p.faint)
                     .group_hover(group.clone(), |s| s.invisible())
@@ -1127,7 +1186,8 @@ mod tests {
 
     use agentex_core::session::SessionMeta;
 
-    use super::{folder_name, projects, projects_for_picker, title_of};
+    use super::{folder_name, projects, projects_for_picker, projects_with_worktrees, title_of};
+    use crate::worktree::WorktreeMap;
 
     fn meta(id: &str, cwd: &str, title: &str) -> SessionMeta {
         SessionMeta {
@@ -1279,5 +1339,82 @@ mod tests {
         assert_eq!(got[0].sessions.len(), 1);
         assert_eq!(got[0].sessions[0].id, "new");
         assert_eq!(got[0].placeholder, None);
+    }
+
+    fn worktree_map(main: &str, wt: &str) -> WorktreeMap {
+        let mut map = WorktreeMap::default();
+        map.refresh([PathBuf::from(main), PathBuf::from(wt)]);
+        map
+    }
+
+    #[test]
+    fn worktree_sessions_group_under_the_main_project() {
+        let dir = std::env::temp_dir().join(format!("agentex-sidebar-test-{}", std::process::id()));
+        let main = dir.join("main");
+        let wt = dir.join("feature");
+        std::fs::create_dir_all(main.join(".git/worktrees/feature")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../main/.git/worktrees/feature\n").unwrap();
+        std::fs::write(main.join(".git/worktrees/feature/commondir"), "../..\n").unwrap();
+        std::fs::write(
+            main.join(".git/worktrees/feature/HEAD"),
+            "ref: refs/heads/fix-200\n",
+        )
+        .unwrap();
+        let sessions = [
+            meta("a", main.to_str().unwrap(), "main task"),
+            meta("b", wt.to_str().unwrap(), "worktree task"),
+        ];
+        let map = worktree_map(main.to_str().unwrap(), wt.to_str().unwrap());
+        let got = projects_with_worktrees(&sessions, &main, "", &[], None, &map);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].cwd, main);
+        assert_eq!(got[0].sessions.len(), 2);
+        assert_eq!(got[0].sessions[1].id, "b");
+        assert_eq!(map.linked(&wt).unwrap().branch, "fix-200");
+
+        // Removing the folder keeps its cached grouping, but marks it gone.
+        std::fs::remove_dir_all(&wt).unwrap();
+        assert_eq!(map.linked(&wt).unwrap().main_cwd, main);
+        assert!(!map.linked(&wt).unwrap().exists);
+        let got = projects_with_worktrees(&sessions, &main, "", &[], None, &map);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].sessions.len(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worktree_grouping_respects_hidden_folders_and_new_task() {
+        let dir =
+            std::env::temp_dir().join(format!("agentex-sidebar-hidden-{}", std::process::id()));
+        let main = dir.join("main");
+        let wt = dir.join("feature");
+        std::fs::create_dir_all(main.join(".git/worktrees/feature")).unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: ../main/.git/worktrees/feature\n").unwrap();
+        std::fs::write(main.join(".git/worktrees/feature/commondir"), "../..\n").unwrap();
+        std::fs::write(
+            main.join(".git/worktrees/feature/HEAD"),
+            "ref: refs/heads/side\n",
+        )
+        .unwrap();
+        let map = worktree_map(main.to_str().unwrap(), wt.to_str().unwrap());
+        let new_task = meta("new", wt.to_str().unwrap(), "");
+        let got = projects_with_worktrees(&[], &main, "", &[], Some(&new_task), &map);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].cwd, main);
+        assert_eq!(got[0].placeholder, Some(0));
+        assert!(
+            projects_with_worktrees(
+                &[],
+                &main,
+                "",
+                std::slice::from_ref(&main),
+                Some(&new_task),
+                &map
+            )
+            .is_empty()
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
