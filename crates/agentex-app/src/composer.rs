@@ -352,7 +352,7 @@ impl AgentexApp {
         let this = cx.entity().downgrade();
         let current = self.cwd.clone();
         let folders: Vec<PathBuf> =
-            sidebar::projects(&self.sessions, &self.cwd, "", &self.hidden_folders)
+            sidebar::projects_for_picker(&self.sessions, &self.cwd, &self.hidden_folders)
                 .into_iter()
                 .map(|p| p.cwd)
                 .collect();

@@ -129,6 +129,23 @@ pub(crate) fn projects<'a>(
     out
 }
 
+/// `projects` for the home-screen project picker. Unlike the sidebar, the
+/// folder currently open is always listed — even if it was removed from the
+/// task list — so the picker still shows the active project. Other hidden
+/// folders stay hidden.
+pub(crate) fn projects_for_picker<'a>(
+    sessions: &'a [SessionMeta],
+    current: &Path,
+    hidden: &[PathBuf],
+) -> Vec<Project<'a>> {
+    let hidden: Vec<PathBuf> = hidden
+        .iter()
+        .filter(|dir| dir.as_path() != current)
+        .cloned()
+        .collect();
+    projects(sessions, current, "", &hidden)
+}
+
 /// The folder's name, or its whole path when it has none (`/`).
 pub(crate) fn folder_name(cwd: &Path) -> String {
     cwd.file_name()
@@ -448,6 +465,7 @@ impl AgentexApp {
         // The open conversation goes last: what replaces it is a new task.
         let open_id = self.session_id.clone();
         let open = self.cwd == cwd || ids.contains(&open_id);
+        let mut failures = Vec::new();
         for id in &ids {
             if *id == open_id {
                 continue;
@@ -461,8 +479,7 @@ impl AgentexApp {
                 }
                 None => {
                     if let Err(e) = session::remove(id) {
-                        self.items
-                            .push(Item::Error(format!("could not delete the task: {e:#}")));
+                        failures.push(format!("could not delete the task: {e:#}"));
                     }
                 }
             }
@@ -482,6 +499,11 @@ impl AgentexApp {
                 .map(|at| self.parked.remove(at).session);
             self.remove_when_idle(parked.unwrap_or(old_session), open_id.clone(), cx);
             self.forget_task(&open_id);
+        }
+        // `reset` above replaces the open conversation's items; report the
+        // failures on the new conversation instead of losing them.
+        if !failures.is_empty() {
+            self.items.push(Item::Error(failures.join("\n")));
         }
         self.refresh_sessions();
         cx.notify();
@@ -510,7 +532,11 @@ impl AgentexApp {
         self.deleting.insert(id.clone());
         session.cancel();
         cx.spawn(async move |this, cx| {
-            session.idle().await;
+            let idle =
+                tokio::time::timeout(std::time::Duration::from_secs(30), session.idle()).await;
+            if idle.is_err() {
+                eprintln!("session {id} did not go idle within 30s; deleting its file anyway");
+            }
             // Ending the session loop ends its background agents too.
             drop(session);
             let _ = session::remove(&id);
@@ -783,6 +809,7 @@ impl AgentexApp {
         // One menu, opened from the ⋯ button or by right-clicking the row.
         let this = cx.entity().downgrade();
         let menu_cwd = project.cwd.clone();
+        let has_tasks = !project.sessions.is_empty();
         let menu: ProjectMenu = Rc::new(move |menu, _, _| {
             let (hide, delete) = (this.clone(), this.clone());
             let (a, b) = (menu_cwd.clone(), menu_cwd.clone());
@@ -798,6 +825,7 @@ impl AgentexApp {
                 PopupMenuItem::new("Delete all tasks…")
                     .icon(Lucide::Trash)
                     .danger()
+                    .disabled(!has_tasks)
                     .on_click(move |_, window, cx| {
                         let _ = delete
                             .update(cx, |this, cx| this.confirm_delete_project(&b, window, cx));
@@ -1024,7 +1052,7 @@ mod tests {
 
     use agentex_core::session::SessionMeta;
 
-    use super::{folder_name, projects, title_of};
+    use super::{folder_name, projects, projects_for_picker, title_of};
 
     fn meta(id: &str, cwd: &str, title: &str) -> SessionMeta {
         SessionMeta {
@@ -1095,6 +1123,18 @@ mod tests {
         let hidden = [PathBuf::from("/w/one")];
         let got = projects(&sessions, Path::new("/w/one"), "", &hidden);
         assert!(got.is_empty());
+    }
+
+    #[test]
+    fn picker_keeps_the_hidden_current_folder_but_not_other_hidden_folders() {
+        let sessions = [
+            meta("a", "/w/other", "hidden elsewhere"),
+            meta("b", "/w/current", "open task"),
+        ];
+        let hidden = [PathBuf::from("/w/current"), PathBuf::from("/w/other")];
+        let got = projects_for_picker(&sessions, Path::new("/w/current"), &hidden);
+        assert!(got.iter().any(|p| p.cwd == Path::new("/w/current")));
+        assert!(!got.iter().any(|p| p.cwd == Path::new("/w/other")));
     }
 
     #[test]

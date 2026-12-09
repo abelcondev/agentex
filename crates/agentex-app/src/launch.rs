@@ -1,7 +1,7 @@
 //! Startup concerns of a bundled app: Finder starts it in `/` with launchd's
 //! bare environment, so the folder and the shell environment are restored here.
 
-use std::io::Read;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -112,45 +112,98 @@ fn hidden_folders_file() -> PathBuf {
     session::data_dir().join("hidden-folders")
 }
 
-/// The folders listed in `file`, one path per line.
-fn read_hidden(file: &Path) -> Vec<PathBuf> {
-    std::fs::read_to_string(file)
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
-        .collect()
-}
-
-fn write_hidden(file: &Path, dirs: &[PathBuf]) {
-    let text = dirs
-        .iter()
-        .map(|d| d.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let saved = file
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| std::fs::write(file, text));
-    if let Err(e) = saved {
-        eprintln!("could not save the hidden folders: {e}");
+/// Whether `dir` can be stored one path per line and read back unchanged.
+fn path_round_trips(dir: &Path) -> bool {
+    match dir.to_str() {
+        Some(text) => !text.is_empty() && !text.contains('\n') && !text.contains('\r'),
+        None => false,
     }
 }
 
-/// Adds `dir` to the folders in `file`; the list as it is now.
+/// The folders listed in `file`, one path per line. A missing file is empty;
+/// any other read error (including a file that is not UTF-8) is returned.
+fn read_hidden(file: &Path) -> io::Result<Vec<PathBuf>> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(text
+        .lines()
+        .map(PathBuf::from)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect())
+}
+
+/// Writes `dirs` to `file` atomically: into a temporary file in the same
+/// directory, then over `file` with a rename. Paths that cannot round-trip
+/// through the one-per-line format are dropped with a log message instead of
+/// being written lossily.
+fn write_hidden(file: &Path, dirs: &[PathBuf]) {
+    let mut text = String::new();
+    for dir in dirs {
+        if !path_round_trips(dir) {
+            eprintln!("not saving hidden folder {dir:?}: its path can't be stored one per line");
+            continue;
+        }
+        // `path_round_trips` just checked this.
+        text.push_str(dir.to_str().expect("validated UTF-8 path"));
+        text.push('\n');
+    }
+    let parent = file.parent().unwrap_or_else(|| Path::new("."));
+    if let Err(e) = std::fs::create_dir_all(parent) {
+        eprintln!("could not save the hidden folders: {e}");
+        return;
+    }
+    let tmp = parent.join(format!(
+        ".hidden-folders.{}.{}.tmp",
+        std::process::id(),
+        session::new_id()
+    ));
+    let saved = (|| -> io::Result<()> {
+        let mut tmp_file = std::fs::File::create(&tmp)?;
+        tmp_file.write_all(text.as_bytes())?;
+        tmp_file.sync_all()?;
+        std::fs::rename(&tmp, file)
+    })();
+    if let Err(e) = saved {
+        eprintln!("could not save the hidden folders: {e}");
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Adds `dir` to the folders in `file`; the list as it is now. A failed read
+/// other than a missing file leaves the file untouched, and a path that
+/// cannot round-trip through the file format is refused.
 fn hide_in(file: &Path, dir: &Path) -> Vec<PathBuf> {
-    let mut dirs = read_hidden(file);
+    let mut dirs = match read_hidden(file) {
+        Ok(dirs) => dirs,
+        Err(e) => {
+            eprintln!("could not read the hidden folders: {e}");
+            return Vec::new();
+        }
+    };
     if !dirs.iter().any(|d| d == dir) {
-        dirs.push(dir.to_path_buf());
-        write_hidden(file, &dirs);
+        if !path_round_trips(dir) {
+            eprintln!("not hiding {dir:?}: its path can't be stored one per line");
+        } else {
+            dirs.push(dir.to_path_buf());
+            write_hidden(file, &dirs);
+        }
     }
     dirs
 }
 
-/// Takes `dir` out of the folders in `file`; the list as it is now.
+/// Takes `dir` out of the folders in `file`; the list as it is now. A failed
+/// read other than a missing file leaves the file untouched.
 fn unhide_in(file: &Path, dir: &Path) -> Vec<PathBuf> {
-    let mut dirs = read_hidden(file);
+    let mut dirs = match read_hidden(file) {
+        Ok(dirs) => dirs,
+        Err(e) => {
+            eprintln!("could not read the hidden folders: {e}");
+            return Vec::new();
+        }
+    };
     let before = dirs.len();
     dirs.retain(|d| d != dir);
     if dirs.len() != before {
@@ -161,7 +214,13 @@ fn unhide_in(file: &Path, dir: &Path) -> Vec<PathBuf> {
 
 /// The folders the task list leaves out.
 pub fn hidden_folders() -> Vec<PathBuf> {
-    read_hidden(&hidden_folders_file())
+    match read_hidden(&hidden_folders_file()) {
+        Ok(dirs) => dirs,
+        Err(e) => {
+            eprintln!("could not read the hidden folders: {e}");
+            Vec::new()
+        }
+    }
 }
 
 /// Leaves `dir` out of the task list, keeping its tasks; the list as it is
@@ -231,7 +290,7 @@ mod tests {
         let file = dir.join("hidden-folders");
         let _ = std::fs::remove_dir_all(&dir);
         // Nothing saved yet: nothing hidden.
-        assert!(read_hidden(&file).is_empty());
+        assert_eq!(read_hidden(&file).unwrap(), Vec::<PathBuf>::new());
         assert_eq!(
             hide_in(&file, Path::new("/w/one")),
             vec![PathBuf::from("/w/one")]
@@ -247,7 +306,7 @@ mod tests {
         );
         // It is the file that holds them, not this process.
         assert_eq!(
-            read_hidden(&file),
+            read_hidden(&file).unwrap(),
             vec![PathBuf::from("/w/one"), PathBuf::from("/w/two")]
         );
         assert_eq!(
@@ -259,7 +318,50 @@ mod tests {
             unhide_in(&file, Path::new("/w/one")),
             vec![PathBuf::from("/w/two")]
         );
-        assert_eq!(read_hidden(&file), vec![PathBuf::from("/w/two")]);
+        assert_eq!(read_hidden(&file).unwrap(), vec![PathBuf::from("/w/two")]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hidden_file_read_error_does_not_clobber() {
+        let dir = std::env::temp_dir().join(format!("agentex-hidden-{}", session::new_id()));
+        let file = dir.join("hidden-folders");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = b"/w/one\n/w/two\n\xff";
+        std::fs::write(&file, before).unwrap();
+        assert!(read_hidden(&file).is_err());
+        assert_eq!(hide_in(&file, Path::new("/w/three")), Vec::<PathBuf>::new());
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hidden_file_preserves_whitespace_and_refuses_line_breaks() {
+        let dir = std::env::temp_dir().join(format!("agentex-hidden-{}", session::new_id()));
+        let file = dir.join("hidden-folders");
+        let _ = std::fs::remove_dir_all(&dir);
+        let spaced = PathBuf::from("/w/ one ");
+        assert_eq!(hide_in(&file, &spaced), vec![spaced.clone()]);
+        assert_eq!(read_hidden(&file).unwrap(), vec![spaced.clone()]);
+        // A newline would split one path into two, so it is not hidden.
+        assert_eq!(hide_in(&file, Path::new("/w/two\n/three")), vec![spaced]);
+        assert_eq!(read_hidden(&file).unwrap(), vec![PathBuf::from("/w/ one ")]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_are_not_hidden() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = std::env::temp_dir().join(format!("agentex-hidden-{}", session::new_id()));
+        let file = dir.join("hidden-folders");
+        let _ = std::fs::remove_dir_all(&dir);
+        let bad = PathBuf::from(OsString::from_vec(b"/w/\xff".to_vec()));
+        assert_eq!(hide_in(&file, &bad), Vec::<PathBuf>::new());
+        assert_eq!(read_hidden(&file).unwrap(), Vec::<PathBuf>::new());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
