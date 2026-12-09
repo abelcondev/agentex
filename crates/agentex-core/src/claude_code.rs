@@ -12,7 +12,7 @@
 //! when a saved session is reopened.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -472,8 +472,18 @@ impl Engine {
 /// A background task of Claude Code (its own `run_in_background` shells and
 /// agents, not agentex's), as its `system` messages describe it. The tasks of
 /// its subagents (the bridge's runs) are not shown.
+#[derive(Default)]
 struct BackgroundTask {
     info: TaskInfo,
+    /// The tool call that started it.
+    call: Option<String>,
+    /// The call of the subagent whose tool call started it.
+    parent_call: Option<String>,
+    /// Where Claude Code writes its output: read for the Tasks list.
+    output_file: Option<PathBuf>,
+    /// A subagent running in the foreground: no `task_*` message ends it,
+    /// the result of its call does.
+    foreground: bool,
 }
 
 /// The tasks Claude Code keeps, of the ones that ended.
@@ -488,7 +498,15 @@ struct BackgroundState {
     /// When a task last ended with no turn started since: Claude Code tells
     /// the model in a turn of its own a moment later.
     ended_at: Option<std::time::Instant>,
+    /// The `command` of each Bash call, by call id, for the shell a
+    /// `task_started` names only by description.
+    commands: HashMap<String, String>,
+    /// The subagent call each nested tool call ran under.
+    nested: HashMap<String, String>,
 }
+
+/// Calls remembered in [`BackgroundState`]; the oldest half goes beyond it.
+const KEEP_CALLS: usize = 512;
 
 /// Claude Code's background tasks, for [`crate::SessionHandle::tasks`]: the
 /// engine updates them from the process's messages, and a UI reads them from
@@ -565,29 +583,134 @@ impl Background {
 
     /// The tasks, oldest first, without their output (see [`Self::output`]).
     pub(crate) fn list(&self) -> Vec<TaskInfo> {
-        let mut tasks: Vec<_> = self
-            .state
-            .lock()
-            .unwrap()
+        let state = self.state.lock().unwrap();
+        let mut tasks: Vec<_> = state
             .tasks
             .iter()
-            .map(|t| TaskInfo {
-                output: String::new(),
-                ..t.info.clone()
+            .map(|t| {
+                let parent = t.parent_call.as_ref().and_then(|call| {
+                    state
+                        .tasks
+                        .iter()
+                        .find(|p| p.call.as_ref() == Some(call))
+                        .map(|p| crate::tasks::TaskParent {
+                            id: p.info.id.clone(),
+                            title: p.info.title.clone(),
+                        })
+                });
+                TaskInfo {
+                    output: String::new(),
+                    parent,
+                    ..t.info.clone()
+                }
             })
             .collect();
         tasks.sort_by_key(|t| t.started_ms);
         tasks
     }
 
-    /// The output of task `id`, once it has some.
+    /// The output of task `id`: what its end left, else what its output
+    /// file has now (also while it runs). `None` for a task not listed.
     pub(crate) fn output(&self, id: &str) -> Option<String> {
-        let state = self.state.lock().unwrap();
-        state
+        let (kept, file, running) = {
+            let state = self.state.lock().unwrap();
+            let t = state.tasks.iter().find(|t| t.info.id == id)?;
+            (t.info.output.clone(), t.output_file.clone(), t.info.running)
+        };
+        if !kept.is_empty() {
+            return Some(kept);
+        }
+        let read = file.map(|f| read_tail(&f)).unwrap_or_default();
+        if !read.is_empty() && !running {
+            let mut state = self.state.lock().unwrap();
+            if let Some(t) = state.tasks.iter_mut().find(|t| t.info.id == id) {
+                t.info.output = read.clone();
+            }
+        }
+        Some(read)
+    }
+
+    /// A tool call of the model (`parent` is the subagent call it runs
+    /// under, if it does): Bash commands name the shells they start, and
+    /// a foreground subagent is a task from its call to its result.
+    pub(crate) fn note_call(&self, id: &str, raw_name: &str, input: &Value, parent: Option<&str>) {
+        let mut state = self.state.lock().unwrap();
+        if state.commands.len() + state.nested.len() > KEEP_CALLS {
+            state.commands.clear();
+            state.nested.clear();
+        }
+        if let Some(parent) = parent {
+            state.nested.insert(id.to_string(), parent.to_string());
+        }
+        if raw_name == "Bash"
+            && let Some(command) = input["command"].as_str()
+        {
+            state.commands.insert(id.to_string(), command.to_string());
+        }
+        let agent = matches!(raw_name, "Agent" | "Task");
+        if agent && input["run_in_background"].as_bool() != Some(true) {
+            let text = |k: &str| input[k].as_str().unwrap_or("").to_string();
+            if state.tasks.iter().any(|t| t.call.as_deref() == Some(id)) {
+                return;
+            }
+            let parent_call = parent.map(String::from);
+            state.tasks.push(BackgroundTask {
+                info: TaskInfo {
+                    id: id.to_string(),
+                    kind: TaskKind::Agent,
+                    title: text("description"),
+                    running: true,
+                    started_ms: now_ms(),
+                    agent_type: text("subagent_type"),
+                    model: text("model"),
+                    ..Default::default()
+                },
+                call: Some(id.to_string()),
+                parent_call,
+                foreground: true,
+                ..Default::default()
+            });
+            drop(state);
+            self.bump();
+        }
+    }
+
+    /// The turn ended: the foreground subagents still listed as running
+    /// were stopped (or failed with it).
+    pub(crate) fn end_foreground(&self, failed: bool) {
+        let mut state = self.state.lock().unwrap();
+        let mut changed = false;
+        for t in state
             .tasks
-            .iter()
-            .find(|t| t.info.id == id)
-            .map(|t| t.info.output.clone())
+            .iter_mut()
+            .filter(|t| t.foreground && t.info.running)
+        {
+            t.info.running = false;
+            t.info.ended_ms = now_ms();
+            t.info.status = if failed { "failed" } else { "stopped" }.into();
+            changed = true;
+        }
+        drop(state);
+        if changed {
+            self.bump();
+        }
+    }
+
+    /// The result of tool call `id` came: a foreground subagent ended.
+    pub(crate) fn call_result(&self, id: &str, is_error: bool) {
+        let mut state = self.state.lock().unwrap();
+        let Some(t) = state
+            .tasks
+            .iter_mut()
+            .find(|t| t.foreground && t.info.running && t.call.as_deref() == Some(id))
+        else {
+            return;
+        };
+        t.info.running = false;
+        t.info.ended_ms = now_ms();
+        t.info.status = if is_error { "failed" } else { "completed" }.into();
+        drop(state);
+        self.bump();
     }
 
     /// Has `signal` bumped with every change of the list (the first one set
@@ -679,7 +802,7 @@ impl Background {
 
     /// Changes task `id`, added if new, and forgets the oldest ended ones
     /// beyond [`KEEP_ENDED`].
-    fn with(&self, id: &str, f: impl FnOnce(&mut TaskInfo)) {
+    fn with(&self, id: &str, f: impl FnOnce(&mut BackgroundTask)) {
         let mut state = self.state.lock().unwrap();
         let i = state
             .tasks
@@ -689,18 +812,23 @@ impl Background {
                 state.tasks.push(BackgroundTask {
                     info: TaskInfo {
                         id: id.to_string(),
-                        kind: TaskKind::Shell,
-                        title: String::new(),
                         running: true,
-                        status: String::new(),
                         started_ms: now_ms(),
-                        output: String::new(),
-                        parent: None,
+                        ..Default::default()
                     },
+                    ..Default::default()
                 });
                 state.tasks.len() - 1
             });
-        f(&mut state.tasks[i].info);
+        f(&mut state.tasks[i]);
+        let info = &mut state.tasks[i].info;
+        info.ended_ms = if info.running {
+            0
+        } else if info.ended_ms == 0 {
+            now_ms()
+        } else {
+            info.ended_ms
+        };
         let ended = state.tasks.iter().filter(|t| !t.info.running).count();
         let mut excess = ended.saturating_sub(KEEP_ENDED);
         state.tasks.retain(|t| {
@@ -727,12 +855,63 @@ impl Background {
         if subtype != "background_tasks_changed" && id.is_empty() {
             return true;
         }
+        let file = |v: &Value| text(&v["output_file"]).map(PathBuf::from);
         match subtype {
-            "task_started" => self.with(id, |t| {
-                t.kind = task_kind(msg["task_type"].as_str().unwrap_or(""));
-                t.title = text(&msg["description"]).unwrap_or_default();
-                t.running = true;
-            }),
+            "task_started" => {
+                let call = text(&msg["tool_use_id"]);
+                {
+                    // The foreground subagent a `tool_use` already listed
+                    // is this task: it keeps its row, under the task's id.
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(call) = &call
+                        && state.tasks.iter().all(|t| t.info.id != id)
+                        && let Some(t) = state
+                            .tasks
+                            .iter_mut()
+                            .find(|t| t.foreground && t.call.as_ref() == Some(call))
+                    {
+                        t.info.id = id.to_string();
+                    }
+                }
+                let (command, parent_call) = {
+                    let state = self.state.lock().unwrap();
+                    let by_call =
+                        |m: &HashMap<String, String>| call.as_ref().and_then(|c| m.get(c)).cloned();
+                    (by_call(&state.commands), by_call(&state.nested))
+                };
+                self.with(id, |t| {
+                    t.info.kind = task_kind(msg["task_type"].as_str().unwrap_or(""));
+                    if let Some(d) = text(&msg["description"]) {
+                        t.info.title = d;
+                    }
+                    // Started again (an agent that was sent a message): it
+                    // runs anew.
+                    if !t.info.running {
+                        t.info.running = true;
+                        t.info.status.clear();
+                        t.info.output.clear();
+                        t.info.started_ms = now_ms();
+                    }
+                    if let Some(c) = command.filter(|c| *c != t.info.title) {
+                        t.info.command = c;
+                    }
+                    if t.call.is_none() {
+                        t.call = call;
+                    }
+                    if t.parent_call.is_none() {
+                        t.parent_call = parent_call;
+                    }
+                    if let Some(f) = file(msg) {
+                        t.output_file = Some(f);
+                    }
+                    if let Some(a) = text(&msg["subagent_type"]) {
+                        t.info.agent_type = a;
+                    }
+                    if let Some(m) = text(&msg["model"]) {
+                        t.info.model = m;
+                    }
+                });
+            }
             // The patch has what changed: how it ended, when. It comes
             // before the task's `task_notification`, so an end already
             // waits for the turn about it.
@@ -741,34 +920,51 @@ impl Background {
                 self.with(id, |t| {
                     let patch = &msg["patch"];
                     if let Some(description) = text(&patch["description"]) {
-                        t.title = description;
+                        t.info.title = description;
+                    }
+                    if let Some(f) = file(patch).or_else(|| file(msg)) {
+                        t.output_file = Some(f);
                     }
                     if let Some(status) = text(&patch["status"]) {
-                        let was = t.running;
-                        t.running = matches!(status.as_str(), "running" | "pending");
-                        ended = was && !t.running && !is_stop(&status);
-                        t.status = if t.running { String::new() } else { status };
+                        let was = t.info.running;
+                        t.info.running = matches!(status.as_str(), "running" | "pending");
+                        ended = was && !t.info.running && !is_stop(&status);
+                        if t.info.running && !was {
+                            // Resumed.
+                            t.info.started_ms = now_ms();
+                            t.info.output.clear();
+                        }
+                        t.info.status = if t.info.running {
+                            String::new()
+                        } else {
+                            status
+                        };
                     }
                 });
                 if ended {
                     self.ended();
                 }
             }
-            // It ended: its output is read once, here. The model is told in
-            // a turn Claude Code starts, unless the user stopped the task.
+            // It ended: its output is read once, here (and again from its
+            // file if that was not complete yet). The model is told in a
+            // turn Claude Code starts, unless the user stopped the task.
             "task_notification" => {
                 let status = text(&msg["status"]);
-                let output = text(&msg["output_file"]).map(|f| read_tail(Path::new(&f)));
+                let path = file(msg);
+                let output = path.as_deref().map(read_tail);
                 self.with(id, |t| {
-                    if t.title.is_empty() {
-                        t.title = text(&msg["summary"]).unwrap_or_default();
+                    if t.info.title.is_empty() {
+                        t.info.title = text(&msg["summary"]).unwrap_or_default();
                     }
                     if let Some(status) = &status {
-                        t.running = false;
-                        t.status = status.clone();
+                        t.info.running = false;
+                        t.info.status = status.clone();
+                    }
+                    if path.is_some() {
+                        t.output_file = path;
                     }
                     if let Some(output) = output {
-                        t.output = output;
+                        t.info.output = output;
                     }
                 });
                 if !status.as_deref().is_some_and(is_stop) {
@@ -785,19 +981,30 @@ impl Background {
                     }
                     self.with(id, |t| {
                         // The kind and title a `task_started` gave win.
-                        if t.title.is_empty() {
-                            t.kind = task_kind(l["task_type"].as_str().unwrap_or(""));
-                            t.title = text(&l["description"]).unwrap_or_default();
+                        if t.info.title.is_empty() {
+                            t.info.kind = task_kind(l["task_type"].as_str().unwrap_or(""));
+                            t.info.title = text(&l["description"]).unwrap_or_default();
                         }
                         if let Some(start) = l["start_time"].as_u64() {
-                            t.started_ms = start;
+                            t.info.started_ms = start;
+                        }
+                        if let Some(f) = file(l) {
+                            t.output_file = Some(f);
+                        }
+                        // Listed, so it runs: an agent that was sent a
+                        // message after it ended is working again.
+                        if !t.info.running {
+                            t.info.running = true;
+                            t.info.status.clear();
+                            t.info.output.clear();
                         }
                     });
                 }
                 for t in self.state.lock().unwrap().tasks.iter_mut() {
                     let listed = listed.iter().any(|l| l["task_id"] == t.info.id.as_str());
-                    if t.info.running && !listed {
+                    if t.info.running && !listed && !t.foreground {
                         t.info.running = false;
+                        t.info.ended_ms = now_ms();
                         t.info.status = "ended".into();
                     }
                 }
@@ -1829,6 +2036,14 @@ impl Agent {
                 let parent = msg["parent_tool_use_id"].as_str().unwrap_or("").to_string();
                 for b in msg["message"]["content"].as_array().into_iter().flatten() {
                     if b["type"] == "tool_use" {
+                        if let Some(id) = b["id"].as_str() {
+                            self.claude_state.background.note_call(
+                                id,
+                                b["name"].as_str().unwrap_or(""),
+                                &b["input"],
+                                Some(&parent),
+                            );
+                        }
                         let (name, input) =
                             translate(b["name"].as_str().unwrap_or(""), &b["input"]);
                         let summary = crate::tools::summarize_in(&name, &input, &self.cwd);
@@ -1894,6 +2109,12 @@ impl Agent {
                         }
                         Some("tool_use") => {
                             let id = b["id"].as_str().unwrap_or("").to_string();
+                            self.claude_state.background.note_call(
+                                &id,
+                                b["name"].as_str().unwrap_or(""),
+                                &b["input"],
+                                None,
+                            );
                             let (name, input) =
                                 translate(b["name"].as_str().unwrap_or(""), &b["input"]);
                             if name == "todo_write"
@@ -1940,6 +2161,7 @@ impl Agent {
                     let id = b["tool_use_id"].as_str().unwrap_or("").to_string();
                     let content = result_text(&b["content"]);
                     let is_error = b["is_error"].as_bool().unwrap_or(false);
+                    self.claude_state.background.call_result(&id, is_error);
                     if self.claude_state.todos.result(
                         &mut self.state.todos,
                         &id,
@@ -2029,6 +2251,9 @@ impl Agent {
                     };
                     let _ = tx.send(AgentEvent::Error(text));
                 }
+                // A subagent still running in the foreground when the turn
+                // ended was interrupted.
+                self.claude_state.background.end_foreground(failed);
                 // Nothing runs: what ended was told in the turn that ended.
                 if !self.claude_state.background.running() {
                     self.claude_state.background.told();
@@ -2406,6 +2631,158 @@ mod tests {
             result_text(&json!([{ "type": "text", "text": "a" }, { "type": "text", "text": "b" }])),
             "a\nb"
         );
+    }
+
+    #[test]
+    fn a_foreground_subagent_is_a_task_with_its_shells_nested() {
+        let (bg, _stops) = Background::new();
+        bg.note_call(
+            "toolu_a",
+            "Agent",
+            &json!({ "description": "Review the PR", "subagent_type": "reviewer",
+                     "prompt": "x" }),
+            None,
+        );
+        // Its own Bash call starts a shell, named by description.
+        bg.note_call(
+            "toolu_b",
+            "Bash",
+            &json!({ "command": "sleep 99 && echo hi", "run_in_background": true }),
+            Some("toolu_a"),
+        );
+        assert!(
+            bg.message(&json!({ "type": "system", "subtype": "task_started",
+            "task_id": "sh1", "tool_use_id": "toolu_b", "description": "Wait for CI",
+            "task_type": "local_bash" }))
+        );
+        // Claude Code may announce the foreground agent too: same row.
+        assert!(
+            bg.message(&json!({ "type": "system", "subtype": "task_started",
+            "task_id": "ag1", "tool_use_id": "toolu_a", "description": "Review the PR",
+            "task_type": "local_agent" }))
+        );
+        let tasks = bg.list();
+        assert_eq!(tasks.len(), 2, "{tasks:?}");
+        let agent = tasks.iter().find(|t| t.kind == TaskKind::Agent).unwrap();
+        assert!(agent.running);
+        assert_eq!(
+            (agent.id.as_str(), agent.agent_type.as_str()),
+            ("ag1", "reviewer")
+        );
+        let shell = tasks.iter().find(|t| t.kind == TaskKind::Shell).unwrap();
+        assert_eq!(shell.title, "Wait for CI");
+        assert_eq!(shell.command, "sleep 99 && echo hi");
+        assert_eq!(shell.parent.as_ref().map(|p| p.id.as_str()), Some("ag1"));
+        // A list of the running background tasks doesn't end it.
+        bg.message(
+            &json!({ "type": "system", "subtype": "background_tasks_changed",
+            "tasks": [{ "task_id": "sh1", "task_type": "local_bash" }] }),
+        );
+        assert!(bg.list().iter().all(|t| t.running));
+        // Its result ends it.
+        bg.call_result("toolu_a", false);
+        let agent = bg.list().into_iter().find(|t| t.id == "ag1").unwrap();
+        assert!(!agent.running && agent.status == "completed");
+    }
+
+    #[test]
+    fn a_foreground_subagent_without_task_messages_is_listed_and_fails_with_its_call() {
+        let (bg, _stops) = Background::new();
+        bg.note_call("t1", "Task", &json!({ "description": "look" }), None);
+        // A background agent is the process's `task_started`, not a call.
+        bg.note_call(
+            "t2",
+            "Agent",
+            &json!({ "description": "bg", "run_in_background": true }),
+            None,
+        );
+        let tasks = bg.list();
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].running && tasks[0].kind == TaskKind::Agent && tasks[0].title == "look");
+        bg.call_result("t1", true);
+        let t = &bg.list()[0];
+        assert!(!t.running && t.failed());
+        // An interrupted turn ends the ones still running.
+        bg.note_call("t3", "Agent", &json!({ "description": "again" }), None);
+        bg.end_foreground(false);
+        assert!(bg.list().iter().all(|t| !t.running));
+    }
+
+    #[test]
+    fn a_resumed_agent_runs_again() {
+        let (bg, _stops) = Background::new();
+        let started = |id: &str| {
+            json!({ "type": "system", "subtype": "task_started", "task_id": id,
+            "description": "Implement it", "task_type": "local_agent" })
+        };
+        let end = |id: &str| {
+            json!({ "type": "system", "subtype": "task_notification", "task_id": id,
+            "status": "completed" })
+        };
+        // The same task id starts again.
+        bg.message(&started("a1"));
+        bg.message(&end("a1"));
+        assert!(!bg.list()[0].running && bg.list()[0].status == "completed");
+        bg.message(&started("a1"));
+        let t = &bg.list()[0];
+        assert!(t.running && t.status.is_empty());
+        // Or a patch says it runs.
+        bg.message(&end("a1"));
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_updated", "task_id": "a1",
+            "patch": { "status": "running" } }),
+        );
+        assert!(bg.list()[0].running && bg.list()[0].status.is_empty());
+        // Or the list of running tasks has it.
+        bg.message(&end("a1"));
+        bg.message(
+            &json!({ "type": "system", "subtype": "background_tasks_changed",
+            "tasks": [{ "task_id": "a1", "task_type": "local_agent" }] }),
+        );
+        assert!(bg.list()[0].running && bg.list()[0].status.is_empty());
+        assert!(bg.running());
+    }
+
+    #[test]
+    fn an_ended_shells_output_comes_from_its_file_even_if_it_was_late() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentex-bg-output-{}-{}",
+            std::process::id(),
+            crate::session::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("b1.output");
+        let (bg, _stops) = Background::new();
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_started", "task_id": "b1",
+            "description": "install", "task_type": "local_bash",
+            "output_file": file.to_str().unwrap() }),
+        );
+        // It ends before the file has what it printed, and the notification
+        // names no file.
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_updated", "task_id": "b1",
+            "patch": { "status": "completed" } }),
+        );
+        bg.message(&json!({ "type": "system", "subtype": "task_notification",
+            "task_id": "b1", "status": "completed" }));
+        assert_eq!(bg.output("b1").as_deref(), Some(""), "nothing printed");
+        std::fs::write(&file, "installed 3 packages\n").unwrap();
+        assert_eq!(bg.output("b1").as_deref(), Some("installed 3 packages\n"));
+        // Read, it is kept.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(bg.output("b1").as_deref(), Some("installed 3 packages\n"));
+        assert_eq!(bg.output("nope"), None);
+        // A notification that does name the file reads it at the end.
+        std::fs::write(&file, "done\n").unwrap();
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_started", "task_id": "b2",
+            "task_type": "local_bash" }),
+        );
+        bg.message(&json!({ "type": "system", "subtype": "task_notification",
+            "task_id": "b2", "status": "completed", "output_file": file.to_str().unwrap() }));
+        assert_eq!(bg.output("b2").as_deref(), Some("done\n"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

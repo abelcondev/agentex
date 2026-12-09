@@ -891,8 +891,10 @@ impl AgentexApp {
                 if let (Some(d), true) = (diff, *expanded) {
                     col = col.child(d.render(cx));
                 }
-                // A running command shows the end of its output as it comes.
-                if output.is_none() && !live.trim().is_empty() {
+                // A running command shows the end of its output as it comes;
+                // a subagent's own commands are its view's to show, not the
+                // chat's.
+                if output.is_none() && !live.trim().is_empty() && name != tools::AGENT_TOOL {
                     col = col.child(output_box(&last_lines(live, LIVE_LINES), false, &p, cx));
                 }
                 // A successful write/edit's diff says more than its one-line result.

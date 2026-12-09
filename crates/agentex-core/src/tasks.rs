@@ -2,8 +2,9 @@
 //! shells started with `run_in_background`, background subagents and
 //! workflow runs, and the background tasks of Claude Code itself. See [`crate::SessionHandle::tasks`].
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TaskKind {
+    #[default]
     Shell,
     Agent,
     Workflow,
@@ -19,7 +20,7 @@ impl TaskKind {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TaskInfo {
     pub id: String,
     pub kind: TaskKind,
@@ -30,12 +31,43 @@ pub struct TaskInfo {
     pub status: String,
     /// Unix milliseconds.
     pub started_ms: u64,
+    /// Unix milliseconds it ended at; 0 while it runs or when unknown.
+    pub ended_ms: u64,
     /// Always empty in lists: read a task's output, at most
     /// [`MAX_TASK_OUTPUT`] bytes, with [`crate::SessionHandle::task_output`].
     pub output: String,
     /// The subagent this task runs under (a Claude Code subagent's own
     /// background task); `None` for the session's own.
     pub parent: Option<TaskParent>,
+    /// A shell's raw command when `title` is its description; empty when the
+    /// title already is the command.
+    pub command: String,
+    /// An agent's type (`reviewer`, `general-purpose`…); empty if unknown.
+    pub agent_type: String,
+    /// The model an agent runs on; empty if unknown.
+    pub model: String,
+}
+
+impl TaskInfo {
+    /// Whether it ended badly: a failed agent, a shell that exited non-zero.
+    pub fn failed(&self) -> bool {
+        if self.running {
+            return false;
+        }
+        let s = self.status.as_str();
+        s.starts_with("fail")
+            || s.starts_with("error")
+            || s.strip_prefix("exit ")
+                .is_some_and(|c| c.trim() != "0" && c.trim() != "code 0")
+    }
+
+    /// Whether the user stopped it.
+    pub fn stopped(&self) -> bool {
+        !self.running
+            && ["stopped", "killed", "was stopped", "cancel"]
+                .iter()
+                .any(|w| self.status.starts_with(w))
+    }
 }
 
 /// The agent a task belongs to.
@@ -133,13 +165,11 @@ mod tests {
             kind: TaskKind::Shell,
             title: id.into(),
             running: true,
-            status: String::new(),
-            started_ms: 0,
-            output: String::new(),
             parent: parent.map(|p| TaskParent {
                 id: p.into(),
                 title: p.into(),
             }),
+            ..TaskInfo::default()
         }
     }
 
@@ -156,6 +186,19 @@ mod tests {
         let ids: Vec<_> = nest(tasks).into_iter().map(|t| t.id).collect();
         // The orphan keeps its place relative to the roots.
         assert_eq!(ids, ["a1", "sh1", "sh2", "b", "sh3", "orphan"]);
+    }
+
+    #[test]
+    fn failed_and_stopped_read_the_status() {
+        let ended = |status: &str| TaskInfo {
+            running: false,
+            status: status.into(),
+            ..TaskInfo::default()
+        };
+        assert!(ended("failed").failed() && ended("exit 2").failed());
+        assert!(!ended("exit 0").failed() && !ended("completed").failed());
+        assert!(ended("killed").stopped() && ended("was stopped").stopped());
+        assert!(!task("a", None).failed() && !task("a", None).stopped());
     }
 
     #[test]

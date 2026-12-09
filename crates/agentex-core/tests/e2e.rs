@@ -5748,6 +5748,14 @@ async fn subagent_events_are_forwarded_wrapped() {
         e,
         AgentEvent::Subagent { event, .. } if matches!(**event, AgentEvent::Usage(_))
     )));
+    // A foreground agent is a task too: listed, and ended with how it did.
+    let tasks = session.tasks();
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let t = &tasks[0];
+    assert_eq!((t.id.as_str(), t.title.as_str()), (id.as_str(), "find foo"));
+    assert_eq!(t.kind, agentex_core::tasks::TaskKind::Agent);
+    assert!(!t.running && t.status == "finished" && t.ended_ms >= t.started_ms);
+    assert_eq!(t.agent_type, "general-purpose");
 }
 
 #[tokio::test]
