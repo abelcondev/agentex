@@ -91,7 +91,7 @@ impl Outcome {
         match self {
             Self::Code(0) => "exited with code 0".into(),
             Self::Code(c) => format!("exit code {c}"),
-            Self::Signal => "killed by a signal".into(),
+            Self::Signal => "failed (killed by a signal)".into(),
             Self::Killed => "killed".into(),
             Self::Failed(e) => format!("failed: {e}"),
         }
@@ -895,6 +895,12 @@ mod tests {
         assert_eq!(Outcome::Code(0).status().1, "completed (exit code 0)");
         assert_eq!(Outcome::Code(2).status().1, "failed with exit code 2");
         assert_eq!(Outcome::Killed.status(), ("killed", "was stopped".into()));
+        let signal = crate::tasks::TaskInfo {
+            status: Outcome::Signal.describe(),
+            ..Default::default()
+        };
+        assert!(signal.failed() && !signal.stopped());
+        assert_eq!(Outcome::Signal.status().0, "failed");
     }
 
     #[tokio::test]

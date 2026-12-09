@@ -3016,6 +3016,38 @@ fn dropped_notice(
     });
 }
 
+/// Ends a foreground task if unwinding prevents its normal completion.
+struct ForegroundGuard {
+    registry: Registry,
+    id: String,
+    watcher: tokio::task::JoinHandle<()>,
+    armed: bool,
+}
+
+impl ForegroundGuard {
+    fn new(registry: Registry, id: String, watcher: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            registry,
+            id,
+            watcher,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ForegroundGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.end_task(&self.id, "failed");
+            self.watcher.abort();
+        }
+    }
+}
+
 /// Runs `child` on `prompt` in the foreground as agent `id`, for the
 /// parent's `agent` call `call_id`, then parks it, so send_message can
 /// continue it, even while parallel agents still run.
@@ -3049,6 +3081,7 @@ pub(crate) fn run_foreground(
                 }
             })
         };
+        let mut guard = ForegroundGuard::new(registry.clone(), id.clone(), watcher);
         let mut done = run_subagent(
             child,
             prompt,
@@ -3059,15 +3092,17 @@ pub(crate) fn run_foreground(
             cancel.clone(),
         )
         .await;
-        watcher.abort();
+        guard.watcher.abort();
         registry.end_task(&id, done.status.verb());
         let adopted = take_adoption(&mut done.agent);
         registry.park(&id, done.agent);
-        ForegroundDone {
+        let done = ForegroundDone {
             content: done.content,
             is_error: done.is_error,
             adopted,
-        }
+        };
+        guard.disarm();
+        done
     })
 }
 
@@ -4012,6 +4047,23 @@ mod tests {
         let (context, _) = child.session_context.clone().unwrap();
         assert!(!context.contains("engineering partner"));
         assert!(!crate::prompt::system_prompt().contains("engineering partner"));
+    }
+
+    #[tokio::test]
+    async fn foreground_panic_fails_the_task_and_aborts_its_watcher() {
+        let registry = Registry::default();
+        registry.start_agent("agent_1", "review", "reviewer", "opus");
+        let watcher = tokio::spawn(std::future::pending::<()>());
+        let abort = watcher.abort_handle();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = ForegroundGuard::new(registry.clone(), "agent_1".into(), watcher);
+            panic!("foreground run failed");
+        }));
+        assert!(panicked.is_err());
+        tokio::task::yield_now().await;
+        assert!(abort.is_finished());
+        let task = &registry.tasks()[0];
+        assert!(!task.running && task.status == "failed" && task.failed());
     }
 
     #[test]

@@ -852,11 +852,23 @@ impl Registry {
     /// The output of a subagent's task `id`: a shell's, or a Claude Code
     /// task's.
     pub fn task_output(&self, id: &str) -> Option<String> {
-        let s = self.0.lock().unwrap();
-        if let Some((shells, shell)) = Self::shell_of(&s, id) {
-            return shells.output(shell);
+        enum Output {
+            Shell(crate::shell::Shells, String),
+            Claude(Vec<crate::claude_code::Background>),
         }
-        s.claude.iter().find_map(|(_, _, b)| b.output(id))
+        let output = {
+            let s = self.0.lock().unwrap();
+            if let Some((shells, shell)) = Self::shell_of(&s, id) {
+                Output::Shell(shells.clone(), shell.to_string())
+            } else {
+                Output::Claude(s.claude.iter().map(|(_, _, b)| b.clone()).collect())
+            }
+        };
+        // File reads can block; never hold the registry lock across them.
+        match output {
+            Output::Shell(shells, shell) => shells.output(&shell),
+            Output::Claude(claude) => claude.iter().find_map(|b| b.output(id)),
+        }
     }
 
     /// Stops task `id`; false if it isn't running.
