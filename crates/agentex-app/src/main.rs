@@ -210,8 +210,10 @@ struct AgentexApp {
     git_menu_open: bool,
     git_snapshot: Option<worktree::GitSnapshot>,
     git_loading: bool,
-    git_request: u64,
     git_cwd: Option<PathBuf>,
+    git_header: Option<(PathBuf, worktree::GitHeader)>,
+    git_header_pending: bool,
+    git_menu_pending: bool,
     /// Tasks deleted while their agent still worked: a cancelled turn saves
     /// the session when it ends, so the file goes once it has, and the task
     /// stays out of the list meanwhile.
@@ -368,7 +370,10 @@ impl AgentexApp {
         // The folder the app starts in is in use, so it is listed even if it
         // was removed from the list before.
         let mut hidden_folders = launch::hidden_folders();
-        if hidden_folders.contains(&cwd) {
+        if hidden_folders
+            .iter()
+            .any(|dir| worktree::path_key(dir) == worktree::path_key(&cwd))
+        {
             hidden_folders = launch::unhide_folder(&cwd);
         }
         let input = cx.new(|cx| {
@@ -432,8 +437,10 @@ impl AgentexApp {
             git_menu_open: false,
             git_snapshot: None,
             git_loading: false,
-            git_request: 0,
             git_cwd: None,
+            git_header: None,
+            git_header_pending: false,
+            git_menu_pending: false,
             deleting: Default::default(),
             sidebar_search: None,
             renaming: None,
@@ -488,6 +495,11 @@ impl AgentexApp {
             window_active: true,
             _subscriptions: vec![subscription, updater_sub, activation],
         };
+        let git_menu =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter branches and paths"));
+        let sub = cx.subscribe(&git_menu, |_, _, _: &InputEvent, cx| cx.notify());
+        this._subscriptions.push(sub);
+        this.git_menu = Some(git_menu);
         this.refresh_sessions();
         if let Some(prompt) = initial_prompt {
             this.input
@@ -614,7 +626,7 @@ impl AgentexApp {
         std::iter::once(&self.mcp)
             .chain(self.parked.iter().map(|c| &c.mcp))
             .flatten()
-            .find(|m| m.cwd() == cwd)
+            .find(|m| worktree::path_key(m.cwd()) == worktree::path_key(cwd))
             .cloned()
             .or_else(|| Mcp::start(&self.rt, &self.config.mcp_servers, cwd))
     }
@@ -728,7 +740,8 @@ impl AgentexApp {
         self.settings = None;
         self.git_menu_open = false;
         self.git_snapshot = None;
-        self.git_loading = false;
+        self.git_header = None;
+        self.refresh_git_header(cx);
         self.side.changes.clear();
         self.side.open_changes.clear();
         if self.side.tree_root.as_deref() != Some(self.cwd.as_path()) {
@@ -1277,6 +1290,9 @@ impl AgentexApp {
                 self.forget_popup_files();
                 // The session was saved (and maybe titled).
                 self.refresh_sessions();
+                if open {
+                    self.refresh_git_header(cx);
+                }
                 if open && self.side.open {
                     self.refresh_review(cx);
                 }
@@ -1630,30 +1646,57 @@ impl AgentexApp {
             .unwrap_or_else(|| "New task".into())
     }
 
-    /// Refreshes the header's read-only git list in the background. Requests
-    /// are versioned so a late reply cannot replace a newer folder's list.
-    fn refresh_git_menu(&mut self, cx: &mut Context<Self>) {
-        self.git_request += 1;
-        let request = self.git_request;
+    /// One git snapshot at a time. Repeated opens or turn completions coalesce
+    /// into a single follow-up for the current folder.
+    fn refresh_git_snapshot(&mut self, full: bool, cx: &mut Context<Self>) {
+        if full {
+            self.git_menu_pending = true;
+        } else {
+            self.git_header_pending = true;
+        }
+        if self.git_loading {
+            return;
+        }
+        self.git_loading = true;
+        let menu = std::mem::take(&mut self.git_menu_pending);
+        let _ = std::mem::take(&mut self.git_header_pending);
         let cwd = self.cwd.clone();
         self.git_cwd = Some(cwd.clone());
-        self.git_loading = true;
-        let task = cx
-            .background_executor()
-            .spawn(async move { (cwd.clone(), crate::worktree::snapshot(&cwd)) });
+        let task = cx.background_executor().spawn(async move {
+            let snapshot = menu.then(|| crate::worktree::snapshot(&cwd));
+            let header = crate::worktree::header(&cwd);
+            (cwd, snapshot, header)
+        });
         cx.spawn(async move |this, cx| {
-            let (cwd, snapshot) = task.await;
+            let (cwd, snapshot, header) = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.git_request != request || this.cwd != cwd {
-                    return;
-                }
                 this.git_loading = false;
-                this.git_snapshot = Some(snapshot);
+                if this.cwd == cwd {
+                    if let Some(snapshot) = snapshot {
+                        this.git_snapshot = Some(snapshot);
+                    }
+                    if let Some(header) = header {
+                        this.git_header = Some((cwd.clone(), header));
+                    }
+                }
                 cx.notify();
+                let full = std::mem::take(&mut this.git_menu_pending);
+                let header = std::mem::take(&mut this.git_header_pending);
+                if full || header {
+                    this.refresh_git_snapshot(full, cx);
+                }
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn refresh_git_header(&mut self, cx: &mut Context<Self>) {
+        self.refresh_git_snapshot(false, cx);
+    }
+
+    fn refresh_git_menu(&mut self, cx: &mut Context<Self>) {
+        self.refresh_git_snapshot(true, cx);
     }
 
     fn render_git_menu(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
@@ -1908,8 +1951,12 @@ impl AgentexApp {
                         }),
                 )
             });
-        let branch = worktree::repository(&self.cwd).map(|repo| repo.branch);
-        let git_button = branch.map(|branch| {
+        let header = self
+            .git_header
+            .as_ref()
+            .filter(|(cwd, _)| cwd == &self.cwd)
+            .map(|(_, h)| h);
+        let git_button = header.map(|_| {
             Button::new("header-git")
                 .ghost()
                 .small()
@@ -1917,8 +1964,8 @@ impl AgentexApp {
                     h_flex()
                         .gap_1()
                         .child(Icon::new(icons::Lucide::GitBranch).xsmall())
-                        .child(div().text_xs().child(format!("⑂ {branch}")))
-                        .when(self.git_snapshot.as_ref().is_some_and(|s| s.dirty), |d| {
+                        .child(div().text_xs().child("⑂"))
+                        .when(header.is_some_and(|h| h.dirty), |d| {
                             d.child(div().size(px(6.)).rounded_full().bg(p.warning))
                         }),
                 )
@@ -1932,18 +1979,12 @@ impl AgentexApp {
                     .on_open_change(cx.listener(|this, open: &bool, window, cx| {
                         this.git_menu_open = *open;
                         if *open {
-                            this.git_menu = None;
-                            this.git_menu.get_or_insert_with(|| {
-                                let input = cx.new(|cx| {
-                                    InputState::new(window, cx)
-                                        .placeholder("Filter branches and paths")
+                            if let Some(input) = &this.git_menu {
+                                input.update(cx, |input, cx| {
+                                    input.set_value(String::new(), window, cx);
+                                    input.focus(window, cx);
                                 });
-                                input.update(cx, |s, cx| s.focus(window, cx));
-                                let sub =
-                                    cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify());
-                                this._subscriptions.push(sub);
-                                input
-                            });
+                            }
                             this.refresh_git_menu(cx);
                         }
                     }))

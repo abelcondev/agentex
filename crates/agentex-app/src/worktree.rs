@@ -1,9 +1,11 @@
 //! Read-only git metadata used by the header and sidebar. No command here
 //! changes the repository.
 
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 /// A repository discovered by walking up from a task's folder.
 pub(crate) struct Repository {
@@ -13,32 +15,107 @@ pub(crate) struct Repository {
 }
 
 /// A linked worktree, resolved without running git.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LinkedWorktree {
     pub(crate) main_cwd: PathBuf,
     pub(crate) branch: String,
     pub(crate) exists: bool,
 }
 
-/// Filesystem-derived worktree information, cached by the app per cwd.
+/// Canonicalize existing paths for identity; retain a lexical fallback for
+/// removed folders and platforms where canonicalization fails.
+pub(crate) fn path_key(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| {
+        // /var and /private/var are the same folder on macOS. Canonicalize
+        // the nearest surviving parent so removing a folder does not change
+        // the identity of its persisted mapping.
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            let parent = std::fs::canonicalize(parent).unwrap_or_else(|_| path_key(parent));
+            parent.join(name)
+        } else {
+            normalize(path.to_path_buf())
+        }
+    })
+}
+
 #[derive(Default)]
-pub(crate) struct WorktreeMap(HashMap<PathBuf, Option<LinkedWorktree>>);
+pub(crate) struct WorktreeMap(HashMap<PathBuf, LinkedWorktree>);
 
 impl WorktreeMap {
     pub(crate) fn linked(&self, cwd: &Path) -> Option<LinkedWorktree> {
-        let mut linked = self.0.get(cwd)?.clone()?;
-        // The mapping stays cached if the folder disappears, but its row
-        // should say so. This is one metadata check, never a git command.
+        let mut linked = self.0.get(&path_key(cwd))?.clone();
         linked.exists = cwd.is_dir();
         Some(linked)
     }
 
-    /// Refreshes only folders not seen before. A removed folder keeps its
-    /// last known grouping for the lifetime of the app.
+    /// Loads the persistent fallback, rechecks visible folders (including
+    /// their current branch), and retains removed folders' last grouping.
     pub(crate) fn refresh(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
+        self.refresh_at(folders, Self::file());
+    }
+
+    fn refresh_at(&mut self, folders: impl IntoIterator<Item = PathBuf>, file: PathBuf) {
+        if self.0.is_empty() {
+            self.load(&file);
+        }
+        let mut changed = false;
         for cwd in folders {
-            if !self.0.contains_key(&cwd) {
-                self.0.insert(cwd.clone(), linked_worktree(&cwd));
+            let key = path_key(&cwd);
+            if let Some(current) = linked_worktree(&cwd) {
+                if self.0.get(&key) != Some(&current) {
+                    self.0.insert(key, current);
+                    changed = true;
+                }
+            } else if cwd.is_dir() {
+                // A folder that used to be linked may now be an ordinary
+                // checkout. Misses are never cached permanently.
+                changed |= self.0.remove(&key).is_some();
+            }
+        }
+        if changed {
+            self.save(&file);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn refresh_at_for_test(
+        &mut self,
+        folders: impl IntoIterator<Item = PathBuf>,
+        file: PathBuf,
+    ) {
+        self.refresh_at(folders, file);
+    }
+
+    fn file() -> PathBuf {
+        agentex_core::session::data_dir().join("worktrees.json")
+    }
+
+    fn load(&mut self, file: &Path) {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            return;
+        };
+        let Ok(saved) = serde_json::from_str::<HashMap<PathBuf, LinkedWorktree>>(&text) else {
+            return;
+        };
+        self.0 = saved
+            .iter()
+            .map(|(cwd, linked)| {
+                let mut linked = linked.clone();
+                linked.exists = cwd.is_dir();
+                (path_key(cwd), linked)
+            })
+            .collect();
+    }
+
+    fn save(&self, path: &Path) {
+        let Ok(text) = serde_json::to_string(&self.0) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, text).is_ok() {
+                let _ = std::fs::rename(tmp, path);
             }
         }
     }
@@ -47,23 +124,13 @@ impl WorktreeMap {
 fn head_branch(git_dir: &Path) -> Option<String> {
     let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
     let head = head.trim();
-    if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
-        return Some(branch.to_string());
-    }
-    // Packed refs are common after a fetch in a non-checked-out branch.
     if let Some(name) = head.strip_prefix("ref: ") {
-        let name = name.trim();
-        if let Ok(packed) = std::fs::read_to_string(git_dir.join("packed-refs")) {
-            for line in packed.lines() {
-                let mut fields = line.split_whitespace();
-                if let (Some(oid), Some(packed_name)) = (fields.next(), fields.next())
-                    && oid == head
-                    && packed_name == name
-                {
-                    return packed_name.strip_prefix("refs/heads/").map(str::to_string);
-                }
-            }
-        }
+        return Some(
+            name.strip_prefix("refs/heads/")
+                .or_else(|| name.strip_prefix("refs/remotes/"))
+                .unwrap_or(name)
+                .to_string(),
+        );
     }
     Some(head.chars().take(7).collect())
 }
@@ -120,10 +187,24 @@ pub(crate) fn repository(cwd: &Path) -> Option<Repository> {
 /// so a folder removed later stays grouped where it was.
 pub(crate) fn linked_worktree(cwd: &Path) -> Option<LinkedWorktree> {
     let repo = repository(cwd)?;
-    if repo.common_dir == repo.root.join(".git") {
+    // A submodule and a --separate-git-dir checkout have a gitdir file but no
+    // commondir. Bare repositories have no main working folder to group under.
+    let git_file = std::fs::read_to_string(repo.root.join(".git")).ok()?;
+    let git_dir = normalize(repo.root.join(git_file.strip_prefix("gitdir:")?.trim()));
+    if !git_dir.join("commondir").is_file() {
         return None;
     }
-    let main_cwd = repo.common_dir.parent()?.to_path_buf();
+    if git_dir.parent()?.parent()? != repo.common_dir {
+        return None;
+    }
+    if git_dir.parent()?.file_name()? != "worktrees" {
+        return None;
+    }
+    let main_cwd = if repo.common_dir.file_name().is_some_and(|n| n == ".git") {
+        repo.common_dir.parent()?.to_path_buf()
+    } else {
+        return None;
+    };
     Some(LinkedWorktree {
         main_cwd,
         branch: repo.branch,
@@ -140,6 +221,13 @@ pub(crate) struct GitSnapshot {
     pub(crate) error: Option<String>,
 }
 
+/// The small, frequently refreshed header state.
+#[derive(Default)]
+pub(crate) struct GitHeader {
+    pub(crate) branch: String,
+    pub(crate) dirty: bool,
+}
+
 pub(crate) struct Worktree {
     pub(crate) path: PathBuf,
     pub(crate) branch: Option<String>,
@@ -148,7 +236,7 @@ pub(crate) struct Worktree {
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     let output = Command::new("git")
-        .args(["-C"])
+        .args(["--no-optional-locks", "-C"])
         .arg(cwd)
         .args(args)
         .output()
@@ -160,6 +248,33 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
+/// Runs read-only git with optional locks disabled. The channel bounds a
+/// wedged filesystem or git process without blocking the UI executor.
+fn git_timed(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let cwd = cwd.to_path_buf();
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    std::thread::spawn(move || {
+        let _ = tx.send(git(
+            &cwd,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        ));
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "git timed out after 5 seconds".to_string())?
+}
+
+pub(crate) fn header(cwd: &Path) -> Option<GitHeader> {
+    let repo = repository(cwd)?;
+    let dirty = git_timed(cwd, &["status", "--porcelain", "--untracked-files=no"])
+        .map(|status| !status.trim().is_empty())
+        .unwrap_or(false);
+    Some(GitHeader {
+        branch: repo.branch,
+        dirty,
+    })
+}
+
 /// All commands are read-only and run on a background executor.
 pub(crate) fn snapshot(cwd: &Path) -> GitSnapshot {
     let Some(repo) = repository(cwd) else {
@@ -169,19 +284,20 @@ pub(crate) fn snapshot(cwd: &Path) -> GitSnapshot {
         current: repo.branch,
         ..Default::default()
     };
-    match git(cwd, &["status", "--porcelain", "--untracked-files=no"]) {
+    match git_timed(cwd, &["status", "--porcelain", "--untracked-files=no"]) {
         Ok(status) => out.dirty = !status.trim().is_empty(),
         Err(e) => out.error = Some(e),
     }
-    match git(cwd, &["worktree", "list", "--porcelain"]) {
+    match git_timed(cwd, &["worktree", "list", "--porcelain"]) {
         Ok(text) => {
-            let mut path = None;
+            let mut path: Option<PathBuf> = None;
             let mut branch = None;
             for line in text.lines().chain([""]) {
                 if line.is_empty() {
                     if let Some(path) = path.take() {
                         out.worktrees.push(Worktree {
-                            current: path == cwd || path == repo.root,
+                            current: path_key(&path) == path_key(cwd)
+                                || path_key(&path) == path_key(&repo.root),
                             path,
                             branch: branch.take(),
                         });
@@ -197,8 +313,14 @@ pub(crate) fn snapshot(cwd: &Path) -> GitSnapshot {
         }
         Err(e) => out.error = Some(e),
     }
-    match git(cwd, &["branch", "--format=%(refname:short)"]) {
-        Ok(text) => out.branches = text.lines().map(str::to_string).collect(),
+    match git_timed(cwd, &["branch", "--format=%(refname:short)"]) {
+        Ok(text) => {
+            out.branches = text
+                .lines()
+                .filter(|line| !line.starts_with('('))
+                .map(str::to_string)
+                .collect()
+        }
         Err(e) => out.error = Some(e),
     }
     out
@@ -240,6 +362,112 @@ mod tests {
         assert!(linked_worktree(&dir).is_none());
         assert!(repository(&dir).is_some());
         assert!(repository(Path::new("/definitely-not-an-agentex-repo")).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn submodule_and_separate_git_dir_are_not_linked_worktrees() {
+        let dir = std::env::temp_dir().join(format!("agentex-layouts-{}", std::process::id()));
+        for (name, target) in [("sub", "../modules/sub"), ("separate", "../separate.git")] {
+            let cwd = dir.join(name);
+            let git_dir = dir.join(target);
+            fs::create_dir_all(&cwd).unwrap();
+            fs::create_dir_all(&git_dir).unwrap();
+            fs::write(cwd.join(".git"), format!("gitdir: {target}\n")).unwrap();
+            fs::write(git_dir.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+            assert!(linked_worktree(&cwd).is_none(), "{name}");
+        }
+        // Even a commondir outside <common>/worktrees/<name> is not linked.
+        let common = dir.join("common");
+        fs::create_dir_all(common.join("elsewhere")).unwrap();
+        fs::write(common.join("elsewhere/commondir"), "../..\n").unwrap();
+        fs::write(dir.join("separate/.git"), "gitdir: ../common/elsewhere\n").unwrap();
+        assert!(linked_worktree(&dir.join("separate")).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bare_repository_worktree_has_no_main_folder() {
+        let dir = std::env::temp_dir().join(format!("agentex-bare-{}", std::process::id()));
+        let bare = dir.join("repo.git");
+        let wt = dir.join("work");
+        fs::create_dir_all(bare.join("worktrees/work")).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join(".git"), "gitdir: ../repo.git/worktrees/work\n").unwrap();
+        fs::write(bare.join("worktrees/work/commondir"), "../..\n").unwrap();
+        fs::write(bare.join("worktrees/work/HEAD"), "ref: refs/heads/topic\n").unwrap();
+        assert!(repository(&wt).is_some());
+        assert!(linked_worktree(&wt).is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn repository_reads_head_from_parent_and_git_file() {
+        let dir = std::env::temp_dir().join(format!("agentex-repository-{}", std::process::id()));
+        let sub = dir.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
+        assert_eq!(repository(&sub).unwrap().branch, "feature/x");
+        std::fs::write(dir.join(".git/HEAD"), "0123456789abcdef\n").unwrap();
+        assert_eq!(repository(&dir).unwrap().branch, "0123456");
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(dir.join("gitdirs/wt")).unwrap();
+        std::fs::write(dir.join("gitdirs/wt/HEAD"), "ref: refs/heads/side\n").unwrap();
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", dir.join("gitdirs/wt").display()),
+        )
+        .unwrap();
+        assert_eq!(repository(&wt).unwrap().branch, "side");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(repository(Path::new("/")).is_none());
+    }
+
+    #[test]
+    fn persistent_mapping_survives_removed_worktree() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentex-worktree-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let main = dir.join("main");
+        let wt = dir.join("feature");
+        fs::create_dir_all(main.join(".git/worktrees/feature")).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join(".git"), "gitdir: ../main/.git/worktrees/feature\n").unwrap();
+        fs::write(main.join(".git/worktrees/feature/commondir"), "../..\n").unwrap();
+        fs::write(
+            main.join(".git/worktrees/feature/HEAD"),
+            "ref: refs/heads/fix-200\n",
+        )
+        .unwrap();
+        let file = dir.join("worktrees.json");
+        let mut map = WorktreeMap::default();
+        map.refresh_at_for_test([wt.clone()], file.clone());
+        assert!(file.is_file());
+        fs::remove_dir_all(&wt).unwrap();
+        let mut reloaded = WorktreeMap::default();
+        reloaded.refresh_at_for_test([], file);
+        let linked = reloaded.linked(&wt).unwrap();
+        assert_eq!(linked.branch, "fix-200");
+        assert_eq!(path_key(&linked.main_cwd), path_key(&main));
+        assert!(!linked.exists);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn head_reads_heads_and_remote_refs_without_packed_refs() {
+        let dir = std::env::temp_dir().join(format!("agentex-head-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("HEAD"), "ref: refs/remotes/origin/main\n").unwrap();
+        assert_eq!(head_branch(&dir).as_deref(), Some("origin/main"));
+        fs::write(dir.join("HEAD"), "0123456789abcdef\n").unwrap();
+        assert_eq!(head_branch(&dir).as_deref(), Some("0123456"));
         fs::remove_dir_all(dir).unwrap();
     }
 }

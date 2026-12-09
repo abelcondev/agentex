@@ -97,6 +97,7 @@ pub(crate) struct Project<'a> {
 /// `new_task` is the open conversation's unsaved placeholder row; it goes
 /// first in its project and, like the current-folder fallback, is hidden
 /// while a search filter is active or when its folder is hidden.
+#[cfg(test)]
 pub(crate) fn projects<'a>(
     sessions: &'a [SessionMeta],
     current: &Path,
@@ -128,12 +129,17 @@ pub(crate) fn projects_with_worktrees<'a>(
     let project_cwd = |cwd: &Path| {
         worktrees
             .linked(cwd)
-            .map(|w| w.main_cwd.clone())
-            .unwrap_or_else(|| cwd.to_path_buf())
+            .map(|w| crate::worktree::path_key(&w.main_cwd))
+            .unwrap_or_else(|| crate::worktree::path_key(cwd))
     };
     let is_hidden = |cwd: &Path| {
         let project = project_cwd(cwd);
-        hidden.contains(&cwd.to_path_buf()) || hidden.contains(&project)
+        hidden
+            .iter()
+            .any(|d| crate::worktree::path_key(d) == crate::worktree::path_key(cwd))
+            || hidden
+                .iter()
+                .any(|d| crate::worktree::path_key(d) == project)
     };
     let filter = filter.trim().to_lowercase();
     let mut out: Vec<Project<'a>> = Vec::new();
@@ -156,7 +162,10 @@ pub(crate) fn projects_with_worktrees<'a>(
             continue;
         }
         let cwd = project_cwd(&s.cwd);
-        match out.iter_mut().find(|p| p.cwd == cwd) {
+        match out
+            .iter_mut()
+            .find(|p| crate::worktree::path_key(&p.cwd) == cwd)
+        {
             Some(p) => p.sessions.push(s),
             None => out.push(Project {
                 cwd,
@@ -166,7 +175,12 @@ pub(crate) fn projects_with_worktrees<'a>(
         }
     }
     let current_project = project_cwd(current);
-    if filter.is_empty() && !is_hidden(current) && !out.iter().any(|p| p.cwd == current_project) {
+    if filter.is_empty()
+        && !is_hidden(current)
+        && !out
+            .iter()
+            .any(|p| crate::worktree::path_key(&p.cwd) == current_project)
+    {
         out.insert(
             0,
             Project {
@@ -177,23 +191,6 @@ pub(crate) fn projects_with_worktrees<'a>(
         );
     }
     out
-}
-
-/// `projects` for the home-screen project picker. Unlike the sidebar, the
-/// folder currently open is always listed — even if it was removed from the
-/// task list — so the picker still shows the active project. Other hidden
-/// folders stay hidden.
-pub(crate) fn projects_for_picker<'a>(
-    sessions: &'a [SessionMeta],
-    current: &Path,
-    hidden: &[PathBuf],
-) -> Vec<Project<'a>> {
-    let hidden: Vec<PathBuf> = hidden
-        .iter()
-        .filter(|dir| dir.as_path() != current)
-        .cloned()
-        .collect();
-    projects(sessions, current, "", &hidden, None)
 }
 
 /// The folder's name, or its whole path when it has none (`/`).
@@ -507,7 +504,11 @@ impl AgentexApp {
     /// Takes a folder out of the task list: its tasks and files stay, and it
     /// comes back when it is opened or a task is made in it.
     pub(crate) fn hide_project(&mut self, cwd: &Path, cx: &mut Context<Self>) {
-        if !self.hidden_folders.iter().any(|d| d == cwd) {
+        if !self
+            .hidden_folders
+            .iter()
+            .any(|d| crate::worktree::path_key(d) == crate::worktree::path_key(cwd))
+        {
             self.hidden_folders = launch::hide_folder(cwd);
         }
         self.collapsed_projects.remove(cwd);
@@ -516,10 +517,30 @@ impl AgentexApp {
 
     /// Puts a folder back in the task list, if it was taken out.
     pub(crate) fn unhide_project(&mut self, cwd: &Path, cx: &mut Context<Self>) {
-        if self.hidden_folders.iter().any(|d| d == cwd) {
-            self.hidden_folders = launch::unhide_folder(cwd);
-            cx.notify();
+        let mut targets = vec![cwd.to_path_buf()];
+        if let Some(linked) = self.worktrees.linked(cwd) {
+            targets.push(linked.main_cwd);
         }
+        for target in targets {
+            if let Some(hidden) = self
+                .hidden_folders
+                .iter()
+                .find(|d| crate::worktree::path_key(d) == crate::worktree::path_key(&target))
+                .cloned()
+            {
+                self.hidden_folders = launch::unhide_folder(&hidden);
+            }
+        }
+        cx.notify();
+    }
+
+    fn in_project(&self, cwd: &Path, project: &Path) -> bool {
+        let mapped = self
+            .worktrees
+            .linked(cwd)
+            .map(|w| w.main_cwd)
+            .unwrap_or_else(|| cwd.to_path_buf());
+        crate::worktree::path_key(&mapped) == crate::worktree::path_key(project)
     }
 
     /// Asks before deleting every task in `cwd`.
@@ -529,7 +550,11 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let tasks = self.sessions.iter().filter(|s| s.cwd == cwd).count();
+        let tasks = self
+            .sessions
+            .iter()
+            .filter(|s| self.in_project(&s.cwd, cwd))
+            .count();
         if tasks == 0 {
             return;
         }
@@ -561,19 +586,19 @@ impl AgentexApp {
         let mut ids: Vec<String> = self
             .sessions
             .iter()
-            .filter(|s| s.cwd == cwd)
+            .filter(|s| self.in_project(&s.cwd, cwd))
             .map(|s| s.id.clone())
             .collect();
         // A conversation left working here is a task too, saved or not: it
         // would save itself again when it ends.
         for c in &self.parked {
-            if c.cwd == cwd && !ids.contains(&c.session_id) {
+            if self.in_project(&c.cwd, cwd) && !ids.contains(&c.session_id) {
                 ids.push(c.session_id.clone());
             }
         }
         // The open conversation goes last: what replaces it is a new task.
         let open_id = self.session_id.clone();
-        let open = self.cwd == cwd || ids.contains(&open_id);
+        let open = self.in_project(&self.cwd, cwd) || ids.contains(&open_id);
         let mut failures = Vec::new();
         for id in &ids {
             if *id == open_id {
@@ -1192,7 +1217,7 @@ mod tests {
 
     use agentex_core::session::SessionMeta;
 
-    use super::{folder_name, projects, projects_for_picker, projects_with_worktrees, title_of};
+    use super::{folder_name, projects, projects_with_worktrees, title_of};
     use crate::worktree::WorktreeMap;
 
     fn meta(id: &str, cwd: &str, title: &str) -> SessionMeta {
@@ -1267,18 +1292,6 @@ mod tests {
     }
 
     #[test]
-    fn picker_keeps_the_hidden_current_folder_but_not_other_hidden_folders() {
-        let sessions = [
-            meta("a", "/w/other", "hidden elsewhere"),
-            meta("b", "/w/current", "open task"),
-        ];
-        let hidden = [PathBuf::from("/w/current"), PathBuf::from("/w/other")];
-        let got = projects_for_picker(&sessions, Path::new("/w/current"), &hidden);
-        assert!(got.iter().any(|p| p.cwd == Path::new("/w/current")));
-        assert!(!got.iter().any(|p| p.cwd == Path::new("/w/other")));
-    }
-
-    #[test]
     fn untitled_sessions_read_new_task() {
         assert_eq!(title_of(&meta("a", "/", "  ")), "New task");
         assert_eq!(folder_name(Path::new("/w/one")), "one");
@@ -1349,7 +1362,12 @@ mod tests {
 
     fn worktree_map(main: &str, wt: &str) -> WorktreeMap {
         let mut map = WorktreeMap::default();
-        map.refresh([PathBuf::from(main), PathBuf::from(wt)]);
+        map.refresh_at_for_test(
+            [PathBuf::from(main), PathBuf::from(wt)],
+            std::env::temp_dir()
+                .join(format!("agentex-sidebar-cache-{}", std::process::id()))
+                .join("worktrees.json"),
+        );
         map
     }
 
@@ -1374,14 +1392,17 @@ mod tests {
         let map = worktree_map(main.to_str().unwrap(), wt.to_str().unwrap());
         let got = projects_with_worktrees(&sessions, &main, "", &[], None, &map);
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].cwd, main);
+        assert_eq!(got[0].cwd, crate::worktree::path_key(&main));
         assert_eq!(got[0].sessions.len(), 2);
         assert_eq!(got[0].sessions[1].id, "b");
         assert_eq!(map.linked(&wt).unwrap().branch, "fix-200");
 
         // Removing the folder keeps its cached grouping, but marks it gone.
         std::fs::remove_dir_all(&wt).unwrap();
-        assert_eq!(map.linked(&wt).unwrap().main_cwd, main);
+        assert_eq!(
+            crate::worktree::path_key(&map.linked(&wt).unwrap().main_cwd),
+            crate::worktree::path_key(&main)
+        );
         assert!(!map.linked(&wt).unwrap().exists);
         let got = projects_with_worktrees(&sessions, &main, "", &[], None, &map);
         assert_eq!(got.len(), 1);
@@ -1408,7 +1429,7 @@ mod tests {
         let new_task = meta("new", wt.to_str().unwrap(), "");
         let got = projects_with_worktrees(&[], &main, "", &[], Some(&new_task), &map);
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].cwd, main);
+        assert_eq!(got[0].cwd, crate::worktree::path_key(&main));
         assert_eq!(got[0].placeholder, Some(0));
         assert!(
             projects_with_worktrees(
