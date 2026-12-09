@@ -47,6 +47,187 @@ pub(crate) enum Item {
     Notice(String),
 }
 
+impl Item {
+    /// A prompt as a message the user sent while a turn ran, or to a
+    /// subagent.
+    pub(crate) fn user(text: String, images: Vec<Arc<Image>>) -> Self {
+        Item::User {
+            text: text.into(),
+            images,
+            checkpoint: None,
+            elapsed: None,
+            show_work: false,
+        }
+    }
+}
+
+/// What the turns of a transcript's agent are doing: set by
+/// [`apply`] from its events.
+#[derive(Default)]
+pub(crate) struct Live {
+    pub(crate) running: bool,
+    /// Whether the running turn hit an error, for its notice.
+    pub(crate) failed: bool,
+    /// When the running turn started, for "Worked for …".
+    pub(crate) started: Option<std::time::Instant>,
+    /// Streamed text was kept out of its views (see [`apply`]); they are
+    /// built again from the text before the transcript shows.
+    pub(crate) stale: bool,
+}
+
+/// Applies the events that make a transcript to its `items` and `live`
+/// state: the main conversation's and an opened subagent's go through here,
+/// so they read the same. Other events (cards, usage, rewinds…) are the
+/// caller's. With `lazy` (a transcript nobody looks at) streamed text only
+/// grows the text, not its markdown view, which is not worth redrawing per
+/// token.
+pub(crate) fn apply(
+    items: &mut Vec<Item>,
+    live: &mut Live,
+    ev: &AgentEvent,
+    lazy: bool,
+    cx: &mut App,
+) {
+    match ev {
+        AgentEvent::TurnStarted => {
+            live.running = true;
+            live.failed = false;
+            live.started.get_or_insert_with(std::time::Instant::now);
+        }
+        AgentEvent::TurnEnded => {
+            live.running = false;
+            // The turn's prompt shows how long it worked.
+            if let Some(started) = live.started.take()
+                && let Some(Item::User { elapsed, .. }) = items
+                    .iter_mut()
+                    .rev()
+                    .find(|i| matches!(i, Item::User { .. }))
+                && elapsed.is_none()
+            {
+                *elapsed = Some(started.elapsed());
+            }
+        }
+        AgentEvent::TextDelta(t) => match items.last_mut() {
+            Some(Item::Assistant { view, text }) => {
+                text.push_str(t);
+                if lazy {
+                    live.stale = true;
+                } else {
+                    view.update(cx, |s, cx| s.push_str(t, cx));
+                }
+            }
+            _ => {
+                let view = cx.new(|cx| TextViewState::markdown(t, cx));
+                items.push(Item::Assistant {
+                    view,
+                    text: t.clone(),
+                });
+            }
+        },
+        AgentEvent::ThinkingDelta(t) => match items.last_mut() {
+            Some(Item::Thinking { text, .. }) => text.push_str(t),
+            _ => items.push(Item::Thinking {
+                text: t.clone(),
+                expanded: false,
+            }),
+        },
+        AgentEvent::ToolCall {
+            id,
+            name,
+            summary,
+            diff,
+            color,
+            ..
+        } => {
+            let diff = diff.as_deref().and_then(|d| DiffView::new(d, true, cx));
+            items.push(Item::Tool {
+                id: id.clone(),
+                name: name.clone(),
+                summary: summary.clone(),
+                diff,
+                color: color.clone(),
+                output: None,
+                live: String::new(),
+                expanded: false,
+            })
+        }
+        AgentEvent::ToolOutput { id, text } => {
+            for item in items.iter_mut().rev() {
+                if let Item::Tool { id: tid, live, .. } = item
+                    && tid == id
+                {
+                    live.push_str(text);
+                    if live.len() > MAX_LIVE_BYTES {
+                        let mut cut = live.len() - MAX_LIVE_BYTES;
+                        while !live.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        live.drain(..cut);
+                    }
+                    break;
+                }
+            }
+        }
+        AgentEvent::ToolResult {
+            id,
+            content,
+            is_error,
+        } => {
+            for item in items.iter_mut().rev() {
+                if let Item::Tool {
+                    id: tid,
+                    output,
+                    live,
+                    expanded,
+                    ..
+                } = item
+                    && tid == id
+                {
+                    let content = agentex_core::agent::unframe_handback(content);
+                    *output = Some((content, *is_error));
+                    *live = String::new();
+                    *expanded = *is_error;
+                    break;
+                }
+            }
+        }
+        AgentEvent::Notice(n) => items.push(Item::Notice(n.clone())),
+        AgentEvent::Retrying {
+            attempt,
+            max,
+            delay,
+            reason,
+        } => {
+            // The request starts over; drop what it had streamed.
+            while matches!(
+                items.last(),
+                Some(Item::Assistant { .. } | Item::Thinking { .. })
+            ) {
+                items.pop();
+            }
+            items.push(Item::Notice(format!(
+                "Retrying ({attempt}/{max}) in {:.1}s — {}",
+                delay.as_secs_f32(),
+                reason
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            )));
+        }
+        AgentEvent::Error(e) => {
+            live.failed |= live.running;
+            items.push(Item::Error(e.clone()));
+        }
+        AgentEvent::Compacted { summarized, kept } => items.push(Item::Notice(format!(
+            "Context compacted: {summarized} earlier messages summarized, {kept} kept"
+        ))),
+        _ => {}
+    }
+}
+
 /// How an image shows in the app.
 pub(crate) fn preview(source: &ImageSource) -> Option<Arc<Image>> {
     let format = ImageFormat::from_mime_type(source.media_type())?;
@@ -311,12 +492,12 @@ fn file_icon(path: &str) -> (Lucide, Hsla) {
 impl AgentexApp {
     /// The transcript's rows, laid out ZCode's way.
     pub(crate) fn render_transcript(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let kinds: Vec<Kind> = self.items.iter().map(Item::kind).collect();
-        let mut rows: Vec<AnyElement> = layout(&kinds, self.running)
+        let kinds: Vec<Kind> = self.shown_items().iter().map(Item::kind).collect();
+        let mut rows: Vec<AnyElement> = layout(&kinds, self.shown_running())
             .into_iter()
             .map(|row| self.render_row(row, &kinds, cx))
             .collect();
-        if self.running && !self.tool_in_flight() {
+        if self.shown_running() && !self.tool_in_flight() {
             let p = style::palette(cx);
             rows.push(
                 h_flex()
@@ -333,7 +514,7 @@ impl AgentexApp {
 
     /// Whether a tool call is waiting for its result: its row has a spinner.
     fn tool_in_flight(&self) -> bool {
-        self.items
+        self.shown_items()
             .iter()
             .rev()
             .take_while(|item| !matches!(item, Item::User { .. }))
@@ -342,7 +523,7 @@ impl AgentexApp {
 
     fn render_row(&self, row: Row, kinds: &[Kind], cx: &mut Context<Self>) -> AnyElement {
         match row {
-            Row::Item(ix) => self.render_item(ix, &self.items[ix], cx),
+            Row::Item(ix) => self.render_item(ix, &self.shown_items()[ix], cx),
             Row::Tools(range) => self.render_tool_group(range, cx),
             Row::Work { user, range } => self.render_work(user, range, kinds, cx),
         }
@@ -357,7 +538,7 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = style::palette(cx);
-        let (elapsed, open) = match &self.items[user] {
+        let (elapsed, open) = match &self.shown_items()[user] {
             Item::User {
                 elapsed, show_work, ..
             } => (*elapsed, *show_work),
@@ -398,7 +579,7 @@ impl AgentexApp {
                 .xsmall(),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(Item::User { show_work, .. }) = this.items.get_mut(user) {
+                if let Some(Item::User { show_work, .. }) = this.shown_items_mut().get_mut(user) {
                     *show_work = !*show_work;
                     cx.notify();
                 }
@@ -422,13 +603,18 @@ impl AgentexApp {
     fn render_tool_group(&self, range: Range<usize>, cx: &mut Context<Self>) -> AnyElement {
         let p = style::palette(cx);
         let start = range.start;
-        let live = self.running && range.end == self.items.len();
-        let open = live || self.expanded_groups.contains(&start);
-        let summary = summarize_tools(self.items[range.clone()].iter().filter_map(|i| match i {
+        let items = self.shown_items();
+        let live = self.shown_running() && range.end == items.len();
+        let open = live
+            || match self.views.shown() {
+                Some(v) => v.expanded_groups.contains(&start),
+                None => self.expanded_groups.contains(&start),
+            };
+        let summary = summarize_tools(items[range.clone()].iter().filter_map(|i| match i {
             Item::Tool { name, .. } => Some(name.as_str()),
             _ => None,
         }));
-        let failed = self.items[range.clone()].iter().any(|i| {
+        let failed = items[range.clone()].iter().any(|i| {
             matches!(
                 i,
                 Item::Tool {
@@ -458,8 +644,9 @@ impl AgentexApp {
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.expanded_groups.remove(&start) {
-                            this.expanded_groups.insert(start);
+                        let groups = this.shown_groups_mut();
+                        if !groups.remove(&start) {
+                            groups.insert(start);
                         }
                         cx.notify();
                     })),
@@ -472,7 +659,7 @@ impl AgentexApp {
                         .gap_2()
                         .border_l_1()
                         .border_color(p.border)
-                        .children(range.map(|ix| self.render_item(ix, &self.items[ix], cx))),
+                        .children(range.map(|ix| self.render_item(ix, &items[ix], cx))),
                 )
             })
             .into_any_element()
@@ -491,7 +678,7 @@ impl AgentexApp {
                 let group = SharedString::from(format!("assistant-{ix}"));
                 let copy = text.clone();
                 // Fork from after this answer: before the next prompt.
-                let fork_at = self.items[ix + 1..].iter().find_map(|i| match i {
+                let fork_at = self.shown_items()[ix + 1..].iter().find_map(|i| match i {
                     Item::User { checkpoint, .. } => Some(*checkpoint),
                     _ => None,
                 });
@@ -514,8 +701,12 @@ impl AgentexApp {
                                         ))
                                     }),
                             )
-                            .when(!self.running && fork_at != Some(None), |row| {
-                                row.child(
+                            .when(
+                                self.views.shown().is_none()
+                                    && !self.running
+                                    && fork_at != Some(None),
+                                |row| {
+                                    row.child(
                                     sidebar::icon_button(
                                         ("fork-answer", ix),
                                         Lucide::GitFork,
@@ -529,7 +720,8 @@ impl AgentexApp {
                                         },
                                     )),
                                 )
-                            }),
+                                },
+                            ),
                     )
                     .into_any_element()
             }
@@ -564,13 +756,16 @@ impl AgentexApp {
                     )
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(Item::Thinking { expanded, .. }) = this.items.get_mut(ix) {
+                    if let Some(Item::Thinking { expanded, .. }) =
+                        this.shown_items_mut().get_mut(ix)
+                    {
                         *expanded = !*expanded;
                         cx.notify();
                     }
                 }))
                 .into_any_element(),
             Item::Tool {
+                id: call_id,
                 name,
                 summary,
                 diff,
@@ -584,7 +779,7 @@ impl AgentexApp {
                 let failed = matches!(output, Some((_, true)));
                 let verb_color = if failed { theme.danger } else { p.muted };
                 let file = matches!(name.as_str(), "read" | "write" | "edit");
-                let done = output.is_some() || !self.running;
+                let done = output.is_some() || !self.shown_running();
                 let mut row = h_flex()
                     .id(("tool", ix))
                     .w_full()
@@ -650,12 +845,48 @@ impl AgentexApp {
                 if !done {
                     row = row.child(Spinner::new().xsmall().color(p.faint));
                 }
-                let row = row.on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(Item::Tool { expanded, .. }) = this.items.get_mut(ix) {
+                let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
+                    if let Some(Item::Tool { expanded, .. }) = this.shown_items_mut().get_mut(ix) {
                         *expanded = !*expanded;
                         cx.notify();
                     }
-                }));
+                };
+                // An agent call whose transcript exists opens it; the
+                // chevron at its end shows or hides the report.
+                let opens = (name == tools::AGENT_TOOL)
+                    .then(|| self.agent_of_call(call_id).map(String::from))
+                    .flatten();
+                let row = match opens {
+                    Some(agent) => row
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .id(("tool-chevron", ix))
+                                .flex_none()
+                                .text_color(p.faint)
+                                .hover(|d| d.text_color(p.text))
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Show or hide the report").build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    toggle(this, cx)
+                                }))
+                                .child(
+                                    Icon::new(if *expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .xsmall(),
+                                ),
+                        )
+                        .tooltip(|window, cx| Tooltip::new("Open this agent").build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_agent(&agent, window, cx)
+                        })),
+                    None => row.on_click(cx.listener(move |this, _, _, cx| toggle(this, cx))),
+                };
                 let mut col = v_flex().w_full().gap_1().child(row);
                 if let (Some(d), true) = (diff, *expanded) {
                     col = col.child(d.render(cx));

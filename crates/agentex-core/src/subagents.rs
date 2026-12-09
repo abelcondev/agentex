@@ -654,6 +654,18 @@ struct State {
     /// The background tasks of Claude Code subagents: agent id, description
     /// and the tasks themselves.
     claude: Vec<(String, String, crate::claude_code::Background)>,
+    /// The `agent` call that started each agent, by agent id.
+    calls: HashMap<String, String>,
+    /// Bumped when the task list changes.
+    signal: Option<crate::tasks::Signal>,
+}
+
+impl State {
+    fn bump(&self) {
+        if let Some(s) = &self.signal {
+            s.bump();
+        }
+    }
 }
 
 struct Task {
@@ -673,6 +685,30 @@ impl Registry {
         self.0.lock().unwrap().wake = Some(wake);
     }
 
+    /// Remembers that `call_id` started agent `id`, to tell a UI later.
+    pub fn note_call(&self, id: &str, call_id: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .insert(id.to_string(), call_id.to_string());
+    }
+
+    /// The call that started agent `id`.
+    pub fn call_of(&self, id: &str) -> Option<String> {
+        self.0.lock().unwrap().calls.get(id).cloned()
+    }
+
+    /// Has `signal` bumped whenever the list of tasks changes, here and in
+    /// the background tasks of Claude Code subagents.
+    pub fn set_signal(&self, signal: crate::tasks::Signal) {
+        let mut s = self.0.lock().unwrap();
+        for (_, _, b) in &s.claude {
+            b.set_signal(signal.clone());
+        }
+        s.signal = Some(signal);
+    }
+
     /// Stops the background runs and forgets every subagent.
     pub fn reset(&self) {
         let mut s = self.0.lock().unwrap();
@@ -681,8 +717,10 @@ impl Registry {
         s.slots.clear();
         s.done.clear();
         s.workflows.clear();
+        s.calls.clear();
         s.tasks.clear();
         s.claude.clear();
+        s.bump();
     }
 
     /// Lists the background tasks of Claude Code subagent `id` (described
@@ -690,7 +728,11 @@ impl Registry {
     pub fn claude_tasks(&self, id: &str, title: &str, background: crate::claude_code::Background) {
         let mut s = self.0.lock().unwrap();
         s.claude.retain(|(i, _, _)| i != id);
+        if let Some(signal) = &s.signal {
+            background.set_signal(signal.clone());
+        }
         s.claude.push((id.into(), title.into(), background));
+        s.bump();
     }
 
     /// Records a run of background agent `id` (or workflow run `id`)
@@ -721,21 +763,17 @@ impl Registry {
             Some(t) => *t = task,
             None => s.tasks.push(task),
         }
+        s.bump();
         stop
     }
 
     /// Records that task `id` ended, saying how.
     pub fn end_task(&self, id: &str, status: &str) {
-        if let Some(t) = self
-            .0
-            .lock()
-            .unwrap()
-            .tasks
-            .iter_mut()
-            .find(|t| t.info.id == id)
-        {
+        let mut s = self.0.lock().unwrap();
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.info.id == id) {
             t.info.running = false;
             t.info.status = status.to_string();
+            s.bump();
         }
     }
 
@@ -753,6 +791,12 @@ impl Registry {
             }));
         }
         tasks
+    }
+
+    /// The output of Claude Code subagent task `id`.
+    pub fn task_output(&self, id: &str) -> Option<String> {
+        let s = self.0.lock().unwrap();
+        s.claude.iter().find_map(|(_, _, b)| b.output(id))
     }
 
     /// Stops task `id`; false if it isn't running.
@@ -847,27 +891,27 @@ impl Registry {
         mut agent: crate::Agent,
         killed: bool,
         finished: impl FnOnce(&mut crate::Agent) -> Finished,
-    ) -> Option<(crate::Agent, Vec<Pending>)> {
-        let wake = {
+    ) -> Settled {
+        let (wake, dropped) = {
             let mut s = self.0.lock().unwrap();
             let messages = inbox.take_all();
             if !messages.is_empty() && !killed {
-                return Some((agent, messages));
+                return Settled::More(Box::new(agent), messages);
             }
             if !s.slots.contains_key(id) {
                 // Forgotten by a reset while it ran.
-                return None;
+                return Settled::Done(messages);
             }
             let f = finished(&mut agent);
             agent.inbox = None;
             s.slots.insert(id.to_string(), Slot::Idle(Box::new(agent)));
             s.done.push(f);
-            s.wake.as_ref().and_then(|w| w.upgrade())
+            (s.wake.as_ref().and_then(|w| w.upgrade()), messages)
         };
         if let Some(w) = wake {
             let _ = w.send(Command::RunPending);
         }
-        None
+        Settled::Done(dropped)
     }
 
     pub fn take_finished(&self) -> Vec<Finished> {
@@ -910,6 +954,15 @@ impl Registry {
             }
         }
     }
+}
+
+/// How a background run ended in the registry.
+pub(crate) enum Settled {
+    /// It is parked. The messages that came too late (it was stopped) were
+    /// not delivered.
+    Done(Vec<Pending>),
+    /// Messages came after its last step: it goes on with them.
+    More(Box<crate::Agent>, Vec<Pending>),
 }
 
 pub(crate) enum Reached {
@@ -1011,7 +1064,7 @@ pub(crate) enum Status {
 }
 
 impl Status {
-    fn id(self) -> &'static str {
+    pub(crate) fn id(self) -> &'static str {
         match self {
             Status::Completed => "completed",
             Status::Failed => "failed",
@@ -1305,6 +1358,28 @@ mod tests {
         assert!(text.contains("<summary>Agent \"find &lt;x&gt;\" completed</summary>"));
         assert!(text.contains("<result>a &lt; b &amp;&amp; c</result>"));
         assert!(text.ends_with("</task-notification>"));
+    }
+
+    #[test]
+    fn task_changes_bump_the_signal() {
+        let r = Registry::default();
+        let signal = crate::tasks::Signal::default();
+        let seen = signal.subscribe();
+        r.set_signal(signal);
+        let before = *seen.borrow();
+        r.start_task("agent_1", crate::tasks::TaskKind::Agent, "work");
+        assert!(*seen.borrow() > before, "start");
+        let before = *seen.borrow();
+        r.end_task("agent_1", "finished");
+        assert!(*seen.borrow() > before, "end");
+        let before = *seen.borrow();
+        r.reset();
+        assert!(*seen.borrow() > before, "reset");
+        // Calls are remembered for the views, until a reset.
+        r.note_call("agent_2", "call_9");
+        assert_eq!(r.call_of("agent_2").as_deref(), Some("call_9"));
+        r.reset();
+        assert_eq!(r.call_of("agent_2"), None);
     }
 
     #[test]

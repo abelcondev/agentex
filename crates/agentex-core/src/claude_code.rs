@@ -501,6 +501,8 @@ pub(crate) struct Background {
     /// Counts the changes of what [`Self::busy`] depends on, for those who
     /// wait for it to turn false (`-p`).
     changes: tokio::sync::watch::Sender<u64>,
+    /// The session's task-list signal, bumped with every change here too.
+    signal: Arc<std::sync::OnceLock<crate::tasks::Signal>>,
 }
 
 /// The session's end of [`Background`]: the stop requests.
@@ -555,12 +557,13 @@ impl Background {
                 state: Arc::default(),
                 stop,
                 changes: tokio::sync::watch::channel(0).0,
+                signal: Arc::default(),
             },
             BackgroundStops(rx),
         )
     }
 
-    /// The tasks, oldest first.
+    /// The tasks, oldest first, without their output (see [`Self::output`]).
     pub(crate) fn list(&self) -> Vec<TaskInfo> {
         let mut tasks: Vec<_> = self
             .state
@@ -568,10 +571,29 @@ impl Background {
             .unwrap()
             .tasks
             .iter()
-            .map(|t| t.info.clone())
+            .map(|t| TaskInfo {
+                output: String::new(),
+                ..t.info.clone()
+            })
             .collect();
         tasks.sort_by_key(|t| t.started_ms);
         tasks
+    }
+
+    /// The output of task `id`, once it has some.
+    pub(crate) fn output(&self, id: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .tasks
+            .iter()
+            .find(|t| t.info.id == id)
+            .map(|t| t.info.output.clone())
+    }
+
+    /// Has `signal` bumped with every change of the list (the first one set
+    /// stays).
+    pub(crate) fn set_signal(&self, signal: crate::tasks::Signal) {
+        let _ = self.signal.set(signal);
     }
 
     /// Whether a task runs.
@@ -595,6 +617,9 @@ impl Background {
     /// Wakes the waiters: what [`Self::busy`] depends on changed.
     fn bump(&self) {
         self.changes.send_modify(|n| *n += 1);
+        if let Some(s) = self.signal.get() {
+            s.bump();
+        }
     }
 
     /// A receiver that sees every change from now on: take it before
@@ -1160,7 +1185,7 @@ pub(crate) enum Idle {
 /// A subagent the bridge started.
 enum Launched {
     /// Its run, to answer the call when it finishes.
-    Foreground(crate::agent::SubagentRun),
+    Foreground(crate::agent::ForegroundRun),
     /// It runs in the background as this agent id.
     Background(String),
 }
@@ -1170,7 +1195,7 @@ enum Launched {
 pub(crate) struct BridgeDone {
     request_id: String,
     rpc_id: Value,
-    done: crate::agent::SubagentDone,
+    done: crate::agent::ForegroundDone,
     /// The process whose request it answers.
     generation: u64,
 }
@@ -1385,18 +1410,23 @@ impl Agent {
         if launch.background {
             let inbox = crate::followup::Inbox::default();
             self.subagents.running(&agent_id, inbox.clone());
+            self.subagents
+                .note_call(&agent_id, tool_use_id.as_deref().unwrap_or_default());
             crate::agent::spawn_background(
                 self.subagents.clone(),
                 child,
                 launch.prompt,
                 agent_id.clone(),
-                tool_use_id.unwrap_or_default(),
+                tool_use_id.clone().unwrap_or_default(),
                 inbox,
                 turn.tx.clone(),
             );
             return Ok(Launched::Background(agent_id));
         }
-        Ok(Launched::Foreground(crate::agent::run_subagent(
+        self.subagents
+            .note_call(&agent_id, tool_use_id.as_deref().unwrap_or_default());
+        Ok(Launched::Foreground(crate::agent::run_foreground(
+            self.subagents.clone(),
             child,
             launch.prompt,
             agent_id,
@@ -1416,11 +1446,11 @@ impl Agent {
         let BridgeDone {
             request_id,
             rpc_id,
-            mut done,
+            done,
             generation,
         } = finished;
-        self.adopt(&mut done.agent);
-        self.subagents.park(&done.id, done.agent);
+        // Parked by its run already.
+        self.adopt_parts(done.adopted);
         let _ = tx.send(AgentEvent::Usage(self.usage));
         let reply = crate::bridge::result(rpc_id, &done.content, done.is_error);
         match self.claude.as_mut() {
@@ -2429,7 +2459,8 @@ mod tests {
         let shell = list.iter().find(|t| t.id == "b1").unwrap();
         assert!(!shell.running);
         assert_eq!(shell.status, "stopped");
-        assert_eq!(shell.output, "line 1\nline 2\n");
+        assert!(shell.output.is_empty());
+        assert_eq!(bg.output("b1").unwrap(), "line 1\nline 2\n");
         assert!(list.iter().find(|t| t.id == "a1").unwrap().running);
         assert!(!bg.stop("b1"));
         // One that vanished from the list without a word ended.

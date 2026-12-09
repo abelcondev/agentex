@@ -458,6 +458,10 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         ),
         AgentEvent::Error(e) => format!("failed:{e}"),
         AgentEvent::TurnEnded => "turn_ended".into(),
+        // Tests of the wrapped events look at them themselves.
+        AgentEvent::Subagent { .. }
+        | AgentEvent::SubagentStarted { .. }
+        | AgentEvent::SubagentEnded { .. } => return None,
     })
 }
 
@@ -3244,6 +3248,69 @@ async fn message_to_a_running_background_agent_guides_it() {
 }
 
 #[tokio::test]
+async fn a_message_after_its_last_step_continues_the_run_and_reports_in_order() {
+    let dir = TempDir::new();
+    let child = "You are running as a subagent";
+    let mock = MockProvider::routed(vec![
+        (
+            child,
+            vec![
+                // A last step with no tools: the message waits for the end
+                // and runs as a further turn of the same run.
+                Routed::After(Duration::from_millis(400), o_text_sse("first report")),
+                Routed::Sse(o_text_sse("second report")),
+            ],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "p1",
+                    "agent",
+                    r#"{"description": "bg", "prompt": "Task one.", "run_in_background": true}"#,
+                )])),
+                Routed::Build(Box::new(|body| {
+                    let id = agent_id_in(body);
+                    o_calls_sse(&[(
+                        "p2",
+                        "send_message",
+                        &format!(r#"{{"to": "{id}", "message": "Also task two."}}"#),
+                    )])
+                })),
+                Routed::Sse(o_text_sse("Sent.")),
+                Routed::Sse(o_text_sse("Noted.")),
+            ],
+        ),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("go".into()));
+    let events = session_events(&mut rx, 2).await;
+    assert!(events.contains(&"text:Noted.".to_string()), "{events:#?}");
+
+    let bodies: Vec<String> = mock.requests().iter().map(|r| r.text()).collect();
+    // One notification, for the whole run: the first report, then the
+    // message and its answer.
+    let notified: Vec<&String> = bodies
+        .iter()
+        .filter(|b| !b.contains(child) && b.contains("<task-notification>"))
+        .collect();
+    assert_eq!(notified.len(), 1, "{notified:#?}");
+    let body = notified[0];
+    let at = |needle: &str| {
+        body.find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {body}"))
+    };
+    assert!(
+        at("first report") < at("then messaged") && at("then messaged") < at("second report"),
+        "{body}"
+    );
+    assert!(body.contains("Also task two."), "{body}");
+}
+
+#[tokio::test]
 async fn subagent_frontmatter_limits() {
     let dir = TempDir::new();
     std::fs::write(dir.path().join("AGENTS.md"), "PROJECT RULES\n").unwrap();
@@ -5188,7 +5255,12 @@ async fn claude_code_turns_it_starts_by_itself_run_live() {
     assert!(!t.running);
     assert_eq!(t.status, "completed");
     assert_eq!(t.started_ms, 1000);
-    assert_eq!(t.output, "hi from the task\n");
+    // Lists leave the output out; it is read apart.
+    assert!(t.output.is_empty());
+    assert_eq!(
+        session.task_output("b1").as_deref(),
+        Some("hi from the task\n")
+    );
     assert!(!session.stop_task("b1"), "it ended already");
     assert!(!session.background_busy(), "told in the turn that ran");
 
@@ -5566,4 +5638,153 @@ async fn stopping_a_claude_code_task_asks_the_process() {
         std::fs::read_to_string(dir.path().join("stopped.txt")).unwrap(),
         "b1"
     );
+}
+
+/// The wrapped events of subagents among `events`, as short strings:
+/// `agent_id|call_id|what`.
+fn wrapped(events: &[AgentEvent]) -> Vec<String> {
+    fn what(ev: &AgentEvent) -> String {
+        match ev {
+            AgentEvent::SubagentStarted {
+                description,
+                prompt,
+                background,
+                ..
+            } => format!(
+                "started:{description}:{prompt}:{}",
+                if *background {
+                    "background"
+                } else {
+                    "foreground"
+                }
+            ),
+            AgentEvent::SubagentEnded { status } => format!("ended:{status}"),
+            ev => describe(ev).unwrap_or_else(|| "?".into()),
+        }
+    }
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Subagent {
+                agent_id,
+                call_id,
+                event,
+            } => Some(format!(
+                "{agent_id}|{}|{}",
+                call_id.as_deref().unwrap_or("-"),
+                what(event)
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Receives events until `n` turns ended.
+async fn raw_events(rx: &mut mpsc::UnboundedReceiver<AgentEvent>, n: usize) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    let mut ended = 0;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(ev) = rx.recv().await {
+            let end = matches!(ev, AgentEvent::TurnEnded);
+            events.push(ev);
+            if end {
+                ended += 1;
+                if ended == n {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the turns end");
+    events
+}
+
+#[tokio::test]
+async fn subagent_events_are_forwarded_wrapped() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.txt"), "contents\n").unwrap();
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[(
+            "p1",
+            "agent",
+            r#"{"description": "find foo", "prompt": "Where is foo?"}"#,
+        )]),
+        o_reply_calls(&[("s1", "read", r#"{"path": "a.txt"}"#)]),
+        o_reply_text("foo is in a.txt"),
+        o_reply_text("It's in a.txt."),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("find foo".into()));
+    let events = raw_events(&mut rx, 1).await;
+
+    let w = wrapped(&events);
+    let id = w[0].split('|').next().unwrap().to_string();
+    assert!(id.starts_with("agent_"), "{w:#?}");
+    let expect = [
+        "started:find foo:Where is foo?:foreground",
+        "call:read:a.txt",
+        "ok:     1\tcontents\n",
+        "text:foo is in a.txt",
+        "ended:completed",
+    ];
+    let got: Vec<&str> = w.iter().map(|l| l.splitn(3, '|').nth(2).unwrap()).collect();
+    assert_eq!(got, expect, "{w:#?}");
+    // Every one says which agent and which call.
+    assert!(
+        w.iter().all(|l| l.starts_with(&format!("{id}|p1|"))),
+        "{w:#?}"
+    );
+    // The compact progress line stays on the parent's row, and the
+    // subagent's usage is the user's.
+    let progress = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::ToolOutput { id, text } if id == "p1" && text == "read a.txt\n"))
+        .count();
+    assert_eq!(progress, 1);
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Subagent { event, .. } if matches!(**event, AgentEvent::Usage(_))
+    )));
+}
+
+#[tokio::test]
+async fn task_changes_signal_starts_and_ends() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[(
+            "p1",
+            "bash",
+            r#"{"command": "echo hi; sleep 0.4", "run_in_background": true}"#,
+        )]),
+        o_reply_text("Started."),
+        o_reply_text("Done."),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    let mut changes = session.tasks_changes();
+    assert!(!changes.has_changed().unwrap());
+    session.send(Command::Prompt("go".into()));
+    // The shell starting is a change.
+    tokio::time::timeout(Duration::from_secs(10), changes.changed())
+        .await
+        .expect("a change")
+        .unwrap();
+    let tasks = session.tasks();
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks[0].output.is_empty(), "lists carry no output");
+    // Its end too, and the output is read apart.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.tasks().iter().any(|t| t.running) {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("its end is signalled");
+    assert_eq!(session.task_output(&tasks[0].id).as_deref(), Some("hi\n"));
+    assert_eq!(session.task_output("nope"), None);
+    let _ = raw_events(&mut rx, 2).await;
 }

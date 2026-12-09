@@ -30,7 +30,8 @@ pub struct TaskInfo {
     pub status: String,
     /// Unix milliseconds.
     pub started_ms: u64,
-    /// The latest output (shells only; Claude Code's once they end), at most [`MAX_TASK_OUTPUT`] bytes.
+    /// Always empty in lists: read a task's output, at most
+    /// [`MAX_TASK_OUTPUT`] bytes, with [`crate::SessionHandle::task_output`].
     pub output: String,
     /// The subagent this task runs under (a Claude Code subagent's own
     /// background task); `None` for the session's own.
@@ -65,6 +66,46 @@ pub fn nest(tasks: Vec<TaskInfo>) -> Vec<TaskInfo> {
         out.insert(at, child);
     }
     out
+}
+
+/// Two counters. The first goes up whenever the task list changes: a task
+/// starts, ends, is stopped or is forgotten. The second goes up when a shell
+/// has new output, which a UI needs only for the tasks it shows open. The
+/// shells, the subagents and the Claude Code engines of a session each bump
+/// their end of one signal; see [`crate::SessionHandle::tasks_changes`].
+#[derive(Clone)]
+pub(crate) struct Signal {
+    list: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+    output: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl Default for Signal {
+    fn default() -> Self {
+        Self {
+            list: std::sync::Arc::new(tokio::sync::watch::channel(0).0),
+            output: std::sync::Arc::new(tokio::sync::watch::channel(0).0),
+        }
+    }
+}
+
+impl Signal {
+    /// The list changed.
+    pub(crate) fn bump(&self) {
+        self.list.send_modify(|n| *n += 1);
+    }
+
+    /// Only output changed.
+    pub(crate) fn bump_output(&self) {
+        self.output.send_modify(|n| *n += 1);
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.list.subscribe()
+    }
+
+    pub(crate) fn subscribe_output(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.output.subscribe()
+    }
 }
 
 /// Output a [`TaskInfo`] carries, from the end.

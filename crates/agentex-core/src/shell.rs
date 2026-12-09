@@ -297,6 +297,16 @@ struct ShellsState {
     /// runs starts one. Only the main agent's shells have it: a subagent's
     /// end with it, and nobody could be told.
     wake: Option<mpsc::WeakUnboundedSender<Command>>,
+    /// Bumped when a shell starts, has output, ends or is forgotten.
+    signal: Option<crate::tasks::Signal>,
+}
+
+impl ShellsState {
+    fn bump(&self) {
+        if let Some(s) = &self.signal {
+            s.bump();
+        }
+    }
 }
 
 impl Shells {
@@ -309,6 +319,7 @@ impl Shells {
         let output = Arc::new(Mutex::new(OutputBuf::default()));
         let stop = CancellationToken::new();
         let (out, token) = (output.clone(), stop.clone());
+        let signal = state.signal.clone();
         let pid = child.id();
         if let Some(pid) = pid {
             LIVE.lock().unwrap().insert(pid);
@@ -319,7 +330,12 @@ impl Shells {
             let mut lines = LineSplitter {
                 pending: Vec::new(),
             };
-            let mut push = |s: &str| out.lock().unwrap().push(s);
+            let mut push = |s: &str| {
+                out.lock().unwrap().push(s);
+                if let Some(s) = &signal {
+                    s.bump_output();
+                }
+            };
             let mut chunk = [0u8; 8192];
             let outcome = loop {
                 tokio::select! {
@@ -357,6 +373,7 @@ impl Shells {
                 let mut state = shells.lock().unwrap();
                 let mut buf = out.lock().unwrap();
                 buf.exit = Some(outcome.describe());
+                state.bump();
                 // Gone from `running` means the model read it to the end or
                 // killed it, or the session cleared it: no news to bring.
                 if !state.running.contains_key(&name) || state.wake.is_none() {
@@ -379,6 +396,7 @@ impl Shells {
                 started_ms: crate::session::now_ms(),
             },
         );
+        state.bump();
         Ok(id)
     }
 
@@ -412,6 +430,7 @@ impl Shells {
                 // the model has just read.
                 state.running.remove(id);
                 state.done.retain(|(done, _)| done != id);
+                state.bump();
             }
             None => out.push_str(&format!("[{id} still running]")),
         }
@@ -425,6 +444,7 @@ impl Shells {
         };
         let done = shell.output.lock().unwrap().exit.is_some();
         state.done.retain(|(done, _)| done != id);
+        state.bump();
         Ok(if done {
             format!("{id} had already finished: {}", shell.command)
         } else {
@@ -437,6 +457,12 @@ impl Shells {
         let mut state = self.0.lock().unwrap();
         state.running.clear();
         state.done.clear();
+        state.bump();
+    }
+
+    /// Has `signal` bumped whenever the list of shells changes.
+    pub(crate) fn set_signal(&self, signal: crate::tasks::Signal) {
+        self.0.lock().unwrap().signal = Some(signal);
     }
 
     /// Lets the session loop be woken when a shell ends; see [`Self::take_finished`].
@@ -464,7 +490,8 @@ impl Shells {
         !self.0.lock().unwrap().done.is_empty()
     }
 
-    /// The background shells, oldest first, with their latest output.
+    /// The background shells, oldest first, without their output (see
+    /// [`Self::output`]).
     pub fn tasks(&self) -> Vec<crate::tasks::TaskInfo> {
         let state = self.0.lock().unwrap();
         state
@@ -479,12 +506,19 @@ impl Shells {
                     running: buf.exit.is_none(),
                     status: buf.exit.clone().unwrap_or_default(),
                     started_ms: shell.started_ms,
-                    output: crate::tasks::tail(&buf.text, crate::tasks::MAX_TASK_OUTPUT)
-                        .to_string(),
+                    output: String::new(),
                     parent: None,
                 }
             })
             .collect()
+    }
+
+    /// The latest output of background shell `id`, at most
+    /// [`crate::tasks::MAX_TASK_OUTPUT`] bytes.
+    pub fn output(&self, id: &str) -> Option<String> {
+        let state = self.0.lock().unwrap();
+        let buf = state.running.get(id)?.output.lock().unwrap();
+        Some(crate::tasks::tail(&buf.text, crate::tasks::MAX_TASK_OUTPUT).to_string())
     }
 
     /// Stops background shell `id`, which stays listed as killed until the
@@ -646,15 +680,29 @@ mod tests {
         assert!(shells.kill(&id).unwrap().starts_with("Killed"));
         assert!(shells.kill(&id).is_err());
 
-        // A UI lists it with its output, and stops it.
+        // A UI lists it, reads its output apart, and stops it; each change
+        // bumps its signal.
+        let signal = crate::tasks::Signal::default();
+        let seen = signal.subscribe();
+        let seen_output = signal.subscribe_output();
+        shells.set_signal(signal);
         let id = shells.start("echo hi; sleep 30", &dir).unwrap();
+        let after_start = *seen.borrow();
+        assert!(after_start >= 1);
         tokio::time::sleep(Duration::from_millis(150)).await;
         let tasks = shells.tasks();
         assert_eq!(tasks.len(), 1);
-        assert!(tasks[0].running && tasks[0].output == "hi\n", "{tasks:?}");
+        assert!(tasks[0].running && tasks[0].output.is_empty(), "{tasks:?}");
+        assert_eq!(shells.output(&id).as_deref(), Some("hi\n"));
+        // Its output is not a change of the list (the one more that may come
+        // is the shell killed above, ending).
+        assert!(*seen.borrow() <= after_start + 1, "{}", *seen.borrow());
+        assert!(*seen_output.borrow() >= 1);
         assert_eq!(tasks[0].title, "echo hi; sleep 30");
+        let before = *seen.borrow();
         assert!(shells.stop(&id));
         tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(*seen.borrow() > before, "its end bumps the signal");
         let tasks = shells.tasks();
         assert!(
             !tasks[0].running && tasks[0].status == "killed",
@@ -727,7 +775,7 @@ mod tests {
         let id = shells.start("echo up; sleep 30", &dir).unwrap();
         // Its output arrived, so the stop can't beat the echo.
         tokio::time::timeout(Duration::from_secs(5), async {
-            while shells.tasks()[0].output != "up\n" {
+            while shells.output(&id).as_deref() != Some("up\n") {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
