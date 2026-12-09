@@ -513,16 +513,28 @@ fn model_list(config: &Config, current: &ProviderConfig) -> String {
         config.providers.values().partition(|p| p.is_subscription());
     lines.push("API keys:".into());
     for p in apis {
-        let mark = if p.name == current.name { "*" } else { "-" };
         let note = if p.has_key_source() {
             ""
         } else {
             " — no API key"
         };
-        lines.push(format!(
-            "{mark} {}/{} ({}){note}",
-            p.name, p.model, p.base_url
-        ));
+        for m in p.offered_models() {
+            let mark = if p.name == current.name && m == current.model {
+                "*"
+            } else {
+                "-"
+            };
+            let display = crate::model_name::model_display_name(p, &m);
+            let display = if display == m {
+                String::new()
+            } else {
+                format!(" — {display}")
+            };
+            lines.push(format!(
+                "{mark} {}/{m} ({}){display}{note}",
+                p.name, p.base_url
+            ));
+        }
     }
     if !subscriptions.is_empty() {
         lines.push("Subscriptions (sign in with the engine's own CLI):".into());
@@ -533,7 +545,13 @@ fn model_list(config: &Config, current: &ProviderConfig) -> String {
                 } else {
                     "-"
                 };
-                lines.push(format!("{mark} {}/{m}", p.name));
+                let display = crate::model_name::model_display_name(p, &m);
+                let display = if display == m {
+                    String::new()
+                } else {
+                    format!(" — {display}")
+                };
+                lines.push(format!("{mark} {}/{m}{display}", p.name));
             }
         }
     }

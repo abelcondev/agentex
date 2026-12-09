@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use agentex_core::breakdown::Breakdown;
+use agentex_core::model_name::model_display_name;
 use gpui_kit::component::{
     Side, Sizable as _, button::ButtonRounded, hover_card::HoverCard, progress::ProgressCircle,
 };
@@ -445,29 +446,47 @@ impl AgentexApp {
                     menu
                 }
             });
+        let model_name = model_display_name(&self.provider, &self.provider.model);
         let model_label = match &self.provider.effort {
-            Some(e) => format!("{} {}", self.provider.model, capitalize(e)),
-            None => self.provider.model.clone(),
+            Some(e) => format!("{} {}", model_name, capitalize(e)),
+            None => model_name,
         };
-        // (group, provider, model, what to switch to, current)
-        let mut providers: Vec<(&'static str, String, String, String, bool)> = Vec::new();
+        // (group, provider, model, its display name, what to switch to, current)
+        let mut providers: Vec<(&'static str, String, String, String, String, bool)> = Vec::new();
         for p in self.config.providers.values() {
-            if p.is_subscription() {
-                for m in p.offered_models() {
-                    let current = p.name == self.provider.name && m == self.provider.model;
-                    let target = format!("{}/{m}", p.name);
-                    providers.push(("Subscriptions", p.name.clone(), m, target, current));
-                }
+            let group = if p.is_subscription() {
+                "Subscriptions"
             } else {
-                let current = p.name == self.provider.name;
-                providers.push((
-                    "API keys",
-                    p.name.clone(),
-                    p.model.clone(),
-                    p.name.clone(),
-                    current,
-                ));
+                "API keys"
+            };
+            for m in p.offered_models() {
+                let current = p.name == self.provider.name && m == self.provider.model;
+                let target = format!("{}/{m}", p.name);
+                let display = model_display_name(p, &m);
+                providers.push((group, p.name.clone(), m, display, target, current));
             }
+        }
+        // The session's own model, when it is not one of the enabled ones
+        // (`/model provider/other-id`, or a model since turned off): shown
+        // checked under its provider, so the choice in force is visible.
+        let session = &self.provider;
+        if !providers
+            .iter()
+            .any(|(_, name, model, ..)| *name == session.name && *model == session.model)
+        {
+            let group = if session.is_subscription() {
+                "Subscriptions"
+            } else {
+                "API keys"
+            };
+            providers.push((
+                group,
+                session.name.clone(),
+                session.model.clone(),
+                model_display_name(session, &session.model),
+                format!("{}/{}", session.name, session.model),
+                true,
+            ));
         }
         // API keys first, as Settings lists them.
         providers.sort_by_key(|e| e.0 != "API keys");
@@ -489,7 +508,7 @@ impl AgentexApp {
                         .max_h(px(480.))
                         .scrollable(true);
                     let mut group = "";
-                    for (g, name, model, target, current) in &providers {
+                    for (g, name, model, display, target, current) in &providers {
                         if *g != group {
                             if !group.is_empty() {
                                 menu = menu.separator();
@@ -499,15 +518,22 @@ impl AgentexApp {
                         }
                         let this = this.clone();
                         let (name, model) = (name.clone(), model.clone());
+                        let display = display.clone();
                         let target = target.clone();
                         let current = *current;
                         menu = menu.item(
                             PopupMenuItem::element(move |_, _| {
-                                h_flex()
+                                v_flex()
                                     .w_full()
-                                    .gap_2()
-                                    .child(div().text_sm().child(model.clone()))
-                                    .child(div().text_xs().text_color(faint).child(name.clone()))
+                                    .py_0p5()
+                                    .child(div().text_sm().truncate().child(display.clone()))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(faint)
+                                            .truncate()
+                                            .child(format!("{model} · {name}")),
+                                    )
                             })
                             .checked(current)
                             .on_click(move |_, _, cx| {

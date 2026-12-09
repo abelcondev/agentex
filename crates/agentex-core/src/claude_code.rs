@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
@@ -133,6 +134,180 @@ async fn run_cli(program: &str, args: &[&str]) -> Result<String> {
         return Err(anyhow!("{} {}", out.status, err));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A model Claude Code offers, as its `initialize` response lists them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Model {
+    /// The alias to run with (`opus`).
+    pub value: String,
+    /// What the CLI shows for it (`Opus 5.5`).
+    pub display_name: String,
+    /// The model the alias resolves to (`claude-opus-5-5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved: Option<String>,
+    /// The CLI's one-line description.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// The models the last `claude` told us about, read once per process.
+static MODELS_CACHE: Mutex<Option<Vec<Model>>> = Mutex::new(None);
+
+/// The id of the control request [`list_models`] sends.
+const MODELS_REQUEST: &str = "agentex-models";
+
+/// Where the models of the last `initialize` response are kept, so the UIs
+/// can name them before a session runs.
+fn models_path() -> PathBuf {
+    crate::config::config_dir().join("claude-code-models.json")
+}
+
+/// The models Claude Code offers, with the names it shows for them: what
+/// the last session's (or [`list_models`]'s) `initialize` response listed,
+/// else nothing.
+pub fn models() -> Vec<Model> {
+    let mut cache = MODELS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(models) = cache.as_ref() {
+        return models.clone();
+    }
+    let read: Option<Vec<Model>> = std::fs::read_to_string(models_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok());
+    match read {
+        Some(models) => {
+            *cache = Some(models.clone());
+            models
+        }
+        // Nothing to read (no session has run, or the file is unreadable):
+        // not remembered, so the next answer is still taken.
+        None => Vec::new(),
+    }
+}
+
+/// The name Claude Code shows for `id` (an alias such as `opus`, or the
+/// model one resolves to), when it has told us; see [`models`].
+pub fn model_name(id: &str) -> Option<String> {
+    models()
+        .into_iter()
+        .find(|m| m.value == id || m.resolved.as_deref() == Some(id))
+        .map(|m| m.display_name)
+}
+
+/// Keeps `models` for [`models`] to find, in memory and in
+/// `claude-code-models.json` of the config directory.
+fn remember_models(models: &[Model]) {
+    if models.is_empty() {
+        return;
+    }
+    let mut cache = MODELS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_deref() == Some(models) {
+        return;
+    }
+    if let Ok(text) = serde_json::to_string_pretty(models) {
+        let path = models_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        // Through a temporary file, so a crash never leaves half a list.
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+    *cache = Some(models.to_vec());
+}
+
+/// The models of an `initialize` response.
+fn parse_models(list: &Value) -> Vec<Model> {
+    list.as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|m| {
+                    let value = m["value"].as_str()?;
+                    Some(Model {
+                        value: value.to_string(),
+                        display_name: m["displayName"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|n| !n.is_empty())
+                            .unwrap_or(value)
+                            .to_string(),
+                        resolved: m["resolvedModel"].as_str().map(str::to_string),
+                        description: m["description"].as_str().map(str::to_string),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Asks a throwaway `claude` process which models it offers: the `models`
+/// of its `initialize` response, the same ones a session's engine answers
+/// with. Remembers them for [`models`]; no prompt is sent, so nothing is
+/// billed and no login token is read.
+pub async fn list_models(base_url: &str) -> Result<Vec<Model>> {
+    let program = program(base_url);
+    let options = Options {
+        model: String::new(),
+        effort: None,
+        append_prompt: None,
+        tools: None,
+        mcp_servers: BTreeMap::new(),
+        bridge: false,
+    };
+    // Started like a session's engine, in the working directory it would
+    // run in.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
+    let mut child = tokio::process::Command::new(program)
+        .args(args(&options, Mode::Default, None))
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("could not start `{program}`. {INSTALL_HINT}"))?;
+    let mut stdin = child.stdin.take().context("no stdin")?;
+    let stdout = child.stdout.take().context("no stdout")?;
+    let mut request = json!({
+        "type": "control_request",
+        "request_id": MODELS_REQUEST,
+        "request": { "subtype": "initialize" },
+    })
+    .to_string();
+    request.push('\n');
+    stdin
+        .write_all(request.as_bytes())
+        .await
+        .context("Claude Code stopped")?;
+    stdin.flush().await.context("Claude Code stopped")?;
+    let mut lines = BufReader::new(stdout).lines();
+    let answer = tokio::time::timeout(Duration::from_secs(20), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if msg["type"] == "control_response"
+                && msg["response"]["request_id"].as_str() == Some(MODELS_REQUEST)
+            {
+                return Some(msg["response"]["response"].clone());
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten();
+    let _ = child.kill().await;
+    let response = answer.with_context(|| format!("`{program}` did not answer. {SIGN_IN_HINT}"))?;
+    let models = parse_models(&response["models"]);
+    if models.is_empty() {
+        return Err(anyhow!("`{program}` listed no models"));
+    }
+    remember_models(&models);
+    Ok(models)
 }
 
 /// Asks the `claude` at `base_url` whether it is installed and signed in.
@@ -1959,6 +2134,9 @@ impl Agent {
             "system" if self.claude_state.background.message(msg) => {}
             "control_response" => {
                 let r = &msg["response"];
+                // The `initialize` answer lists the models, with the names
+                // Claude Code shows for them.
+                remember_models(&parse_models(&r["response"]["models"]));
                 if let Some(e) = self.claude.as_mut()
                     && e.interrupt_id.as_deref() == r["request_id"].as_str()
                     && r["request_id"].is_string()
@@ -2412,6 +2590,29 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initialize_models_are_parsed() {
+        let list = json!([
+            { "value": "default", "resolvedModel": "claude-opus-5-5",
+              "displayName": "Default (recommended)", "description": "Opus 5.5" },
+            { "value": "opus", "resolvedModel": "claude-opus-5-5",
+              "displayName": "Opus 5.5", "supportsEffort": true },
+            { "value": "haiku", "displayName": "  " },
+            { "displayName": "no value" },
+        ]);
+        let models = parse_models(&list);
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].value, "default");
+        assert_eq!(models[0].display_name, "Default (recommended)");
+        assert_eq!(models[0].resolved.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(models[0].description.as_deref(), Some("Opus 5.5"));
+        assert_eq!(models[1].display_name, "Opus 5.5");
+        assert_eq!(models[1].description, None);
+        // A model without a name of its own is shown by its alias.
+        assert_eq!(models[2].display_name, "haiku");
+        assert!(parse_models(&json!({ "models": [] })).is_empty());
+    }
 
     #[test]
     fn the_main_agent_is_a_partner_and_gets_the_bridge() {

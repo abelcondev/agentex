@@ -5,21 +5,28 @@ use std::time::Duration;
 use anyhow::{Result, bail};
 use serde_json::Value;
 
-use crate::config::{ApiKind, Credential, ProviderConfig};
+use crate::config::{ApiKind, Credential, ModelEntry, ProviderConfig};
 
 /// Model ids from `GET {base_url}/models` (OpenAI-compatible) or
-/// `GET {base_url}/v1/models` (Anthropic, all pages), sorted. Fails when the
-/// provider has no such endpoint; callers then let the user type a model.
-pub async fn list_models(cfg: &ProviderConfig) -> Result<Vec<String>> {
+/// `GET {base_url}/v1/models` (Anthropic, all pages), sorted, each with the
+/// display name the endpoint gives it (`display_name`, else `name`) when it
+/// has one. Claude Code has no such endpoint: it is asked for its own list
+/// (see [`crate::claude_code::list_models`]). Fails when the provider
+/// cannot be asked; callers then let the user add a model by hand.
+pub async fn list_models(cfg: &ProviderConfig) -> Result<Vec<ModelEntry>> {
     if cfg.api == ApiKind::ClaudeCode {
-        return Ok(crate::claude_code::MODELS.map(String::from).to_vec());
+        let models = crate::claude_code::list_models(&cfg.base_url).await?;
+        return Ok(models
+            .into_iter()
+            .map(|m| ModelEntry::named(&m.value, Some(&m.display_name)))
+            .collect());
     }
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()?;
     let base = cfg.base_url.trim_end_matches('/');
     let credential = cfg.credential()?;
-    let mut ids = Vec::new();
+    let mut models = Vec::new();
     let mut after: Option<String> = None;
     loop {
         let rb = match cfg.api {
@@ -54,10 +61,11 @@ pub async fn list_models(cfg: &ProviderConfig) -> Result<Vec<String>> {
         let Some(data) = page["data"].as_array() else {
             bail!("not a model list: {}", super::truncate(&body, 300));
         };
-        ids.extend(
-            data.iter()
-                .filter_map(|m| m["id"].as_str().map(str::to_string)),
-        );
+        models.extend(data.iter().filter_map(|m| {
+            let id = m["id"].as_str()?;
+            let name = m["display_name"].as_str().or_else(|| m["name"].as_str());
+            Some(ModelEntry::named(id, name))
+        }));
         // Only the Anthropic API pages its list.
         after = match (
             cfg.api,
@@ -70,9 +78,9 @@ pub async fn list_models(cfg: &ProviderConfig) -> Result<Vec<String>> {
             _ => break,
         };
     }
-    ids.sort();
-    ids.dedup();
-    Ok(ids)
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models.dedup_by(|a, b| a.id == b.id);
+    Ok(models)
 }
 
 #[cfg(test)]
@@ -115,12 +123,16 @@ mod tests {
     async fn openai_models() {
         let (url, seen) = server(vec![(
             "200 OK",
-            r#"{"object":"list","data":[{"id":"b"},{"id":"a"}]}"#,
+            r#"{"object":"list","data":[{"id":"b"},{"id":"a","name":"A model"},{"id":"c","name":"  "}]}"#,
         )])
         .await;
         assert_eq!(
             list_models(&cfg(ApiKind::Openai, &url)).await.unwrap(),
-            ["a", "b"]
+            [
+                ModelEntry::named("a", Some("A model")),
+                ModelEntry::new("b"),
+                ModelEntry::new("c"),
+            ]
         );
         let seen = seen.await.unwrap();
         assert!(seen[0].starts_with("GET /models "), "{}", seen[0]);
@@ -132,17 +144,20 @@ mod tests {
         let (url, seen) = server(vec![
             (
                 "200 OK",
-                r#"{"data":[{"id":"claude-a"}],"has_more":true,"last_id":"claude-a"}"#,
+                r#"{"data":[{"id":"claude-a","display_name":"Claude A"}],"has_more":true,"last_id":"claude-a"}"#,
             ),
             (
                 "200 OK",
-                r#"{"data":[{"id":"claude-b"}],"has_more":false,"last_id":"claude-b"}"#,
+                r#"{"data":[{"id":"claude-b","display_name":" "}],"has_more":false,"last_id":"claude-b"}"#,
             ),
         ])
         .await;
         assert_eq!(
             list_models(&cfg(ApiKind::Anthropic, &url)).await.unwrap(),
-            ["claude-a", "claude-b"]
+            [
+                ModelEntry::named("claude-a", Some("Claude A")),
+                ModelEntry::new("claude-b"),
+            ]
         );
         let seen = seen.await.unwrap();
         assert!(
