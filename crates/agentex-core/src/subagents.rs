@@ -18,6 +18,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow, bail};
@@ -617,6 +618,10 @@ fn list_value(front: &str, key: &str) -> Vec<String> {
 /// A subagent that stopped running in the background, waiting to be told
 /// to the main agent.
 pub(crate) struct Finished {
+    /// Whether the run was the user's own (a message from the composer):
+    /// its usage and file changes join the main agent's, but nobody tells
+    /// the model or wakes the session.
+    pub quiet: bool,
     pub text: String,
     pub usage: Usage,
     /// Files its write/edit calls changed, as they were before, and calls
@@ -628,8 +633,10 @@ pub(crate) struct Finished {
 enum Slot {
     /// Stopped: `send_message` continues it.
     Idle(Box<crate::Agent>),
-    /// Running in the background; messages join it through its inbox.
-    Running(Inbox),
+    /// Running; messages join it through its inbox. The flag says whether
+    /// the main agent started the run or sent it a message: only then is
+    /// its end told to the main agent.
+    Running(Inbox, Arc<AtomicBool>),
 }
 
 /// The subagents of a session, shared by the main agent, its background
@@ -654,6 +661,18 @@ struct State {
     /// The background tasks of Claude Code subagents: agent id, description
     /// and the tasks themselves.
     claude: Vec<(String, String, crate::claude_code::Background)>,
+    /// The `agent` call that started each agent, by agent id.
+    calls: HashMap<String, String>,
+    /// Bumped when the task list changes.
+    signal: Option<crate::tasks::Signal>,
+}
+
+impl State {
+    fn bump(&self) {
+        if let Some(s) = &self.signal {
+            s.bump();
+        }
+    }
 }
 
 struct Task {
@@ -673,6 +692,30 @@ impl Registry {
         self.0.lock().unwrap().wake = Some(wake);
     }
 
+    /// Remembers that `call_id` started agent `id`, to tell a UI later.
+    pub fn note_call(&self, id: &str, call_id: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .insert(id.to_string(), call_id.to_string());
+    }
+
+    /// The call that started agent `id`.
+    pub fn call_of(&self, id: &str) -> Option<String> {
+        self.0.lock().unwrap().calls.get(id).cloned()
+    }
+
+    /// Has `signal` bumped whenever the list of tasks changes, here and in
+    /// the background tasks of Claude Code subagents.
+    pub fn set_signal(&self, signal: crate::tasks::Signal) {
+        let mut s = self.0.lock().unwrap();
+        for (_, _, b) in &s.claude {
+            b.set_signal(signal.clone());
+        }
+        s.signal = Some(signal);
+    }
+
     /// Stops the background runs and forgets every subagent.
     pub fn reset(&self) {
         let mut s = self.0.lock().unwrap();
@@ -681,8 +724,10 @@ impl Registry {
         s.slots.clear();
         s.done.clear();
         s.workflows.clear();
+        s.calls.clear();
         s.tasks.clear();
         s.claude.clear();
+        s.bump();
     }
 
     /// Lists the background tasks of Claude Code subagent `id` (described
@@ -690,7 +735,11 @@ impl Registry {
     pub fn claude_tasks(&self, id: &str, title: &str, background: crate::claude_code::Background) {
         let mut s = self.0.lock().unwrap();
         s.claude.retain(|(i, _, _)| i != id);
+        if let Some(signal) = &s.signal {
+            background.set_signal(signal.clone());
+        }
         s.claude.push((id.into(), title.into(), background));
+        s.bump();
     }
 
     /// Records a run of background agent `id` (or workflow run `id`)
@@ -721,21 +770,17 @@ impl Registry {
             Some(t) => *t = task,
             None => s.tasks.push(task),
         }
+        s.bump();
         stop
     }
 
     /// Records that task `id` ended, saying how.
     pub fn end_task(&self, id: &str, status: &str) {
-        if let Some(t) = self
-            .0
-            .lock()
-            .unwrap()
-            .tasks
-            .iter_mut()
-            .find(|t| t.info.id == id)
-        {
+        let mut s = self.0.lock().unwrap();
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.info.id == id) {
             t.info.running = false;
             t.info.status = status.to_string();
+            s.bump();
         }
     }
 
@@ -753,6 +798,12 @@ impl Registry {
             }));
         }
         tasks
+    }
+
+    /// The output of Claude Code subagent task `id`.
+    pub fn task_output(&self, id: &str) -> Option<String> {
+        let s = self.0.lock().unwrap();
+        s.claude.iter().find_map(|(_, _, b)| b.output(id))
     }
 
     /// Stops task `id`; false if it isn't running.
@@ -812,26 +863,42 @@ impl Registry {
         ids
     }
 
-    pub fn park(&self, id: &str, agent: crate::Agent) {
-        self.0
-            .lock()
-            .unwrap()
-            .slots
-            .insert(id.to_string(), Slot::Idle(Box::new(agent)));
+    /// Records agent `id` as running with `inbox`, started by the main agent.
+    pub fn running(&self, id: &str, inbox: Inbox) {
+        self.0.lock().unwrap().slots.insert(
+            id.to_string(),
+            Slot::Running(inbox, Arc::new(AtomicBool::new(true))),
+        );
     }
 
-    pub fn running(&self, id: &str, inbox: Inbox) {
-        self.0
-            .lock()
-            .unwrap()
-            .slots
-            .insert(id.to_string(), Slot::Running(inbox));
+    /// Forgets agent `id` if it is marked running: its run was dropped.
+    pub fn forget(&self, id: &str) {
+        let mut s = self.0.lock().unwrap();
+        if matches!(s.slots.get(id), Some(Slot::Running(..))) {
+            s.slots.remove(id);
+        }
+    }
+
+    /// A foreground run ended (or went on): parks `agent`, unless messages
+    /// reached its inbox meanwhile and it was not stopped; then the agent and
+    /// the messages come back to run them.
+    pub fn settle(&self, id: &str, inbox: &Inbox, agent: crate::Agent, killed: bool) -> Settled {
+        let mut s = self.0.lock().unwrap();
+        let messages = inbox.take_all();
+        if !messages.is_empty() && !killed {
+            return Settled::More(Box::new(agent), messages);
+        }
+        let mut agent = agent;
+        agent.inbox = None;
+        s.slots.insert(id.to_string(), Slot::Idle(Box::new(agent)));
+        Settled::Done(messages)
     }
 
     /// Whether any subagent runs in the background.
     pub fn busy(&self) -> bool {
         let s = self.0.lock().unwrap();
-        s.slots.values().any(|s| matches!(s, Slot::Running(_)))
+        s.slots.values().any(|s| matches!(s, Slot::Running(..)))
+            // Quiet results too, until the session adopts them.
             || !s.done.is_empty()
             || !s.workflows.is_empty()
     }
@@ -847,27 +914,54 @@ impl Registry {
         mut agent: crate::Agent,
         killed: bool,
         finished: impl FnOnce(&mut crate::Agent) -> Finished,
-    ) -> Option<(crate::Agent, Vec<Pending>)> {
-        let wake = {
+    ) -> Settled {
+        let (wake, dropped) = {
             let mut s = self.0.lock().unwrap();
             let messages = inbox.take_all();
             if !messages.is_empty() && !killed {
-                return Some((agent, messages));
+                return Settled::More(Box::new(agent), messages);
             }
             if !s.slots.contains_key(id) {
                 // Forgotten by a reset while it ran.
-                return None;
+                return Settled::Done(messages);
             }
-            let f = finished(&mut agent);
+            let mut f = finished(&mut agent);
             agent.inbox = None;
-            s.slots.insert(id.to_string(), Slot::Idle(Box::new(agent)));
+            let told = matches!(
+                s.slots.insert(id.to_string(), Slot::Idle(Box::new(agent))),
+                Some(Slot::Running(_, asked)) if asked.load(Ordering::SeqCst)
+            );
+            f.quiet = !told;
             s.done.push(f);
-            s.wake.as_ref().and_then(|w| w.upgrade())
+            // Told to the model, or only taken in without a turn.
+            let command = if told {
+                Command::RunPending
+            } else {
+                Command::Adopt
+            };
+            (
+                s.wake
+                    .as_ref()
+                    .and_then(|w| w.upgrade())
+                    .map(|w| (w, command)),
+                messages,
+            )
         };
-        if let Some(w) = wake {
-            let _ = w.send(Command::RunPending);
+        if let Some((w, command)) = wake {
+            let _ = w.send(command);
         }
-        None
+        Settled::Done(dropped)
+    }
+
+    /// Takes the results of the runs the user started: no turn is made
+    /// for them. The others stay.
+    pub fn take_quiet(&self) -> Vec<Finished> {
+        let mut s = self.0.lock().unwrap();
+        let (quiet, told) = std::mem::take(&mut s.done)
+            .into_iter()
+            .partition(|f| f.quiet);
+        s.done = told;
+        quiet
     }
 
     pub fn take_finished(&self) -> Vec<Finished> {
@@ -875,24 +969,30 @@ impl Registry {
     }
 
     pub fn has_finished(&self) -> bool {
-        !self.0.lock().unwrap().done.is_empty()
+        self.0.lock().unwrap().done.iter().any(|f| !f.quiet)
     }
 
     /// Sends `message` to agent `id`: into a running agent's inbox, or, for
     /// a stopped one, takes it out and marks it running with a new inbox;
-    /// the caller runs it on the message.
-    pub fn send(&self, id: &str, message: &str) -> Result<Reached> {
+    /// the caller runs it on the message. `by_main` says the main agent
+    /// sends it (send_message), not the user: only then is the run's end
+    /// told to the main agent.
+    pub fn send(&self, id: &str, message: &str, by_main: bool) -> Result<Reached> {
         let mut s = self.0.lock().unwrap();
         match s.slots.get(id) {
-            Some(Slot::Running(inbox)) => {
+            Some(Slot::Running(inbox, asked)) => {
                 inbox.push(message.into(), Followup::Guide);
+                if by_main {
+                    asked.store(true, Ordering::SeqCst);
+                }
                 Ok(Reached::Running)
             }
             Some(Slot::Idle(_)) => {
                 let inbox = Inbox::default();
-                let Some(Slot::Idle(agent)) =
-                    s.slots.insert(id.to_string(), Slot::Running(inbox.clone()))
-                else {
+                let Some(Slot::Idle(agent)) = s.slots.insert(
+                    id.to_string(),
+                    Slot::Running(inbox.clone(), Arc::new(AtomicBool::new(by_main))),
+                ) else {
                     unreachable!("checked above")
                 };
                 Ok(Reached::Idle(agent, inbox))
@@ -900,6 +1000,9 @@ impl Registry {
             None => {
                 let mut known: Vec<&str> = s.slots.keys().map(String::as_str).collect();
                 known.sort();
+                if s.calls.contains_key(id) {
+                    bail!("agent '{id}' is no longer available in this session")
+                }
                 if known.is_empty() {
                     bail!("no agent '{id}' in this session")
                 }
@@ -910,6 +1013,15 @@ impl Registry {
             }
         }
     }
+}
+
+/// How a run ended in the registry.
+pub(crate) enum Settled {
+    /// It is parked. The messages that came too late (it was stopped) were
+    /// not delivered.
+    Done(Vec<Pending>),
+    /// Messages came after its last step: it goes on with them.
+    More(Box<crate::Agent>, Vec<Pending>),
 }
 
 pub(crate) enum Reached {
@@ -1011,7 +1123,7 @@ pub(crate) enum Status {
 }
 
 impl Status {
-    fn id(self) -> &'static str {
+    pub(crate) fn id(self) -> &'static str {
         match self {
             Status::Completed => "completed",
             Status::Failed => "failed",
@@ -1305,6 +1417,28 @@ mod tests {
         assert!(text.contains("<summary>Agent \"find &lt;x&gt;\" completed</summary>"));
         assert!(text.contains("<result>a &lt; b &amp;&amp; c</result>"));
         assert!(text.ends_with("</task-notification>"));
+    }
+
+    #[test]
+    fn task_changes_bump_the_signal() {
+        let r = Registry::default();
+        let signal = crate::tasks::Signal::default();
+        let seen = signal.subscribe();
+        r.set_signal(signal);
+        let before = *seen.borrow();
+        r.start_task("agent_1", crate::tasks::TaskKind::Agent, "work");
+        assert!(*seen.borrow() > before, "start");
+        let before = *seen.borrow();
+        r.end_task("agent_1", "finished");
+        assert!(*seen.borrow() > before, "end");
+        let before = *seen.borrow();
+        r.reset();
+        assert!(*seen.borrow() > before, "reset");
+        // Calls are remembered for the views, until a reset.
+        r.note_call("agent_2", "call_9");
+        assert_eq!(r.call_of("agent_2").as_deref(), Some("call_9"));
+        r.reset();
+        assert_eq!(r.call_of("agent_2"), None);
     }
 
     #[test]

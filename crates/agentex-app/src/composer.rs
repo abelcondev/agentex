@@ -182,16 +182,21 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let home = self.items.is_empty() && !self.running;
-        let placeholder = if home {
-            "Ask agentex anything, / for commands"
-        } else {
-            "Ask for follow-up changes"
+        let agent = self.shown_agent().map(|v| v.description.clone());
+        let home = agent.is_none() && self.items.is_empty() && !self.running;
+        let placeholder = match &agent {
+            Some(_) if self.views.shown().is_some_and(|v| v.detached) => {
+                agent_view::DETACHED.into()
+            }
+            Some(name) => format!("Message {name}…"),
+            None if home => "Ask agentex anything, / for commands".into(),
+            None => "Ask for follow-up changes".into(),
         };
         if self.placeholder != placeholder {
+            self.input.update(cx, |s, cx| {
+                s.set_placeholder(placeholder.clone(), window, cx)
+            });
             self.placeholder = placeholder;
-            self.input
-                .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
         }
         if home {
             return v_flex()
@@ -222,10 +227,13 @@ impl AgentexApp {
         let rows = self.render_transcript(cx);
         let p = style::palette(cx);
         let at_bottom = self.at_bottom();
+        let scroll = self.shown_scroll().clone();
+        let in_agent = agent.is_some();
         v_flex()
             .flex_1()
             .min_h_0()
             .w_full()
+            .children(self.render_breadcrumb(cx))
             .child(
                 div()
                     .relative()
@@ -237,8 +245,8 @@ impl AgentexApp {
                             .id("transcript")
                             .size_full()
                             .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .vertical_scrollbar(&self.scroll)
+                            .track_scroll(&scroll)
+                            .vertical_scrollbar(&scroll)
                             // Shows or hides the scroll-to-bottom button.
                             .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                             .child(
@@ -269,7 +277,7 @@ impl AgentexApp {
                                         .bg(p.panel)
                                         .tooltip("Scroll to bottom")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.scroll.scroll_to_bottom();
+                                            this.shown_scroll().scroll_to_bottom();
                                             cx.notify();
                                         })),
                                 ),
@@ -284,9 +292,9 @@ impl AgentexApp {
                     .px_6()
                     .pb_4()
                     .gap_2()
-                    .children(self.render_todos(cx))
+                    .children(self.render_todos(cx).filter(|_| !in_agent))
                     .children(self.render_card(cx))
-                    .children(self.render_queued(cx))
+                    .children(self.render_queued(cx).filter(|_| !in_agent))
                     .child(self.render_composer(false, cx)),
             )
             .into_any_element()
@@ -546,7 +554,7 @@ impl AgentexApp {
             .content(move |_, _, cx| context_card(&info, cx));
         let can_send =
             !self.input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
-        let send = if self.running && !can_send {
+        let send = if self.running && !can_send && self.views.shown().is_none() {
             // ZCode's stop: a small filled square in the round button.
             div()
                 .id("stop")

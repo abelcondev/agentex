@@ -99,8 +99,15 @@ pub(crate) struct SidePane {
     pub(crate) tasks: Vec<TaskInfo>,
     /// Tasks whose output is open.
     pub(crate) open_tasks: HashSet<String>,
-    /// Refreshes Tasks while it shows.
+    /// The output of the tasks that are open, read when they change.
+    pub(crate) task_outputs: std::collections::HashMap<String, String>,
+    /// Refreshes Tasks when the session says its tasks changed, while it
+    /// shows.
     pub(crate) _poll: Option<Task<()>>,
+    /// Reads the output of the open tasks now and then.
+    pub(crate) _poll_output: Option<Task<()>>,
+    /// Repaints the elapsed times while a task runs and Tasks shows.
+    pub(crate) _tick: Option<Task<()>>,
     pub(crate) issues: issues::Issues,
     /// The shells, one per project; they keep running on other tabs.
     pub(crate) terminals: terminal::Terminals,
@@ -122,7 +129,10 @@ impl Default for SidePane {
             preview: None,
             tasks: Vec::new(),
             open_tasks: HashSet::new(),
+            task_outputs: Default::default(),
             _poll: None,
+            _poll_output: None,
+            _tick: None,
             issues: Default::default(),
             terminals: Default::default(),
         }
@@ -232,6 +242,8 @@ impl AgentexApp {
             self.show_side_tab(self.side.tab, cx);
         } else {
             self.side._poll = None;
+            self.side._poll_output = None;
+            self.side._tick = None;
         }
         cx.notify();
     }
@@ -241,10 +253,12 @@ impl AgentexApp {
         self.side.open = true;
         self.side.tab = tab;
         self.side._poll = None;
+        self.side._poll_output = None;
+        self.side._tick = None;
         match tab {
             SideTab::Review => self.refresh_review(cx),
             SideTab::Files => self.load_tree(false, cx),
-            SideTab::Tasks => self.poll_tasks(cx),
+            SideTab::Tasks => self.watch_tasks(cx),
             SideTab::Issues => self.load_issues(false, cx),
             SideTab::Terminal => {
                 self.side.terminals.get(&self.cwd, cx);
@@ -297,17 +311,96 @@ impl AgentexApp {
         .detach();
     }
 
-    /// Keeps Tasks current while it shows.
-    fn poll_tasks(&mut self, cx: &mut Context<Self>) {
-        self.side.tasks = self.session.tasks();
+    /// Keeps Tasks current while it shows: the list is read again when the
+    /// session says its tasks changed (a burst counts once), not on a timer.
+    /// New output only matters for the tasks that are open, and is read at
+    /// most once a second.
+    fn watch_tasks(&mut self, cx: &mut Context<Self>) {
+        let mut changes = self.session.tasks_changes();
+        let mut output = self.session.tasks_output_changes();
+        self.refresh_tasks(cx);
         self.side._poll = Some(cx.spawn(async move |this, cx| {
-            loop {
+            while changes.changed().await.is_ok() {
+                // Let a burst of changes gather, and take them all.
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                changes.borrow_and_update();
+                if this.update(cx, |this, cx| this.refresh_tasks(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+        self.side._poll_output = Some(cx.spawn(async move |this, cx| {
+            while output.changed().await.is_ok() {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
+                output.borrow_and_update();
                 let alive = this.update(cx, |this, cx| {
-                    this.side.tasks = this.session.tasks();
-                    cx.notify();
+                    if !this.side.open_tasks.is_empty() {
+                        this.refresh_task_outputs(cx);
+                    }
                 });
                 if alive.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Reads the task list, and the output of the open tasks; redraws only
+    /// if something is different.
+    fn refresh_tasks(&mut self, cx: &mut Context<Self>) {
+        let tasks = self.session.tasks();
+        let changed = tasks != self.side.tasks;
+        self.side.tasks = tasks;
+        self.tick_tasks(cx);
+        if self.refresh_task_outputs_quiet() || changed {
+            cx.notify();
+        }
+    }
+
+    fn refresh_task_outputs(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_task_outputs_quiet() {
+            cx.notify();
+        }
+    }
+
+    /// Reads the output of the open tasks; whether any changed.
+    fn refresh_task_outputs_quiet(&mut self) -> bool {
+        let outputs: std::collections::HashMap<String, String> = self
+            .side
+            .open_tasks
+            .iter()
+            .filter_map(|id| Some((id.clone(), self.session.task_output(id)?)))
+            .collect();
+        let changed = outputs != self.side.task_outputs;
+        self.side.task_outputs = outputs;
+        changed
+    }
+
+    /// While a task runs and Tasks shows, repaints each second so its
+    /// time moves; stops when none does.
+    fn tick_tasks(&mut self, cx: &mut Context<Self>) {
+        let shows = self.side.open && self.side.tab == SideTab::Tasks;
+        let running = self.side.tasks.iter().any(|t| t.running);
+        if !(shows && running) {
+            self.side._tick = None;
+            return;
+        }
+        if self.side._tick.is_some() {
+            return;
+        }
+        self.side._tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let go = this.update(cx, |this, cx| {
+                    let go = this.side.tasks.iter().any(|t| t.running);
+                    if go {
+                        cx.notify();
+                    }
+                    go
+                });
+                if !go.unwrap_or(false) {
                     break;
                 }
             }
@@ -704,6 +797,9 @@ impl AgentexApp {
                 .children(self.side.tasks.iter().enumerate().map(|(i, t)| {
                     let open = self.side.open_tasks.contains(&t.id);
                     let (id, stop_id) = (t.id.clone(), t.id.clone());
+                    // An agent of this session has a transcript to open.
+                    let transcript =
+                        t.kind == TaskKind::Agent && self.views.agents.contains_key(&t.id);
                     let icon = match t.kind {
                         TaskKind::Shell => Lucide::Terminal,
                         TaskKind::Agent => Lucide::Sparkles,
@@ -732,9 +828,24 @@ impl AgentexApp {
                                 .rounded(px(8.))
                                 .cursor_pointer()
                                 .hover(|r| r.bg(p.hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .when(transcript, |row| {
+                                    row.tooltip(|window, cx| {
+                                        Tooltip::new("Open this agent").build(window, cx)
+                                    })
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if transcript {
+                                        return this.open_agent(&id, window, cx);
+                                    }
                                     if !this.side.open_tasks.remove(&id) {
                                         this.side.open_tasks.insert(id.clone());
+                                        this.side.task_outputs.extend(
+                                            this.session
+                                                .task_output(&id)
+                                                .map(|out| (id.clone(), out)),
+                                        );
+                                    } else {
+                                        this.side.task_outputs.remove(&id);
                                     }
                                     cx.notify();
                                 }))
@@ -771,8 +882,7 @@ impl AgentexApp {
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
                                                 this.session.stop_task(&stop_id);
-                                                this.side.tasks = this.session.tasks();
-                                                cx.notify();
+                                                this.refresh_tasks(cx);
                                             })),
                                     )
                                 }),
@@ -790,10 +900,11 @@ impl AgentexApp {
                                     .text_xs()
                                     .font_family(mono.clone())
                                     .text_color(p.muted)
-                                    .child(if t.output.is_empty() {
-                                        "(no output yet)".to_string()
-                                    } else {
-                                        transcript::last_lines(&t.output, 40)
+                                    .child(match self.side.task_outputs.get(&t.id) {
+                                        Some(out) if !out.is_empty() => {
+                                            transcript::last_lines(out, 40)
+                                        }
+                                        _ => "(no output yet)".to_string(),
                                     }),
                             )
                         })

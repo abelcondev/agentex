@@ -458,6 +458,10 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         ),
         AgentEvent::Error(e) => format!("failed:{e}"),
         AgentEvent::TurnEnded => "turn_ended".into(),
+        // Tests of the wrapped events look at them themselves.
+        AgentEvent::Subagent { .. }
+        | AgentEvent::SubagentStarted { .. }
+        | AgentEvent::SubagentEnded { .. } => return None,
     })
 }
 
@@ -5188,7 +5192,12 @@ async fn claude_code_turns_it_starts_by_itself_run_live() {
     assert!(!t.running);
     assert_eq!(t.status, "completed");
     assert_eq!(t.started_ms, 1000);
-    assert_eq!(t.output, "hi from the task\n");
+    // Lists leave the output out; it is read apart.
+    assert!(t.output.is_empty());
+    assert_eq!(
+        session.task_output("b1").as_deref(),
+        Some("hi from the task\n")
+    );
     assert!(!session.stop_task("b1"), "it ended already");
     assert!(!session.background_busy(), "told in the turn that ran");
 
@@ -5566,4 +5575,401 @@ async fn stopping_a_claude_code_task_asks_the_process() {
         std::fs::read_to_string(dir.path().join("stopped.txt")).unwrap(),
         "b1"
     );
+}
+
+/// The wrapped events of subagents among `events`, as short strings:
+/// `agent_id|call_id|what`.
+fn wrapped(events: &[AgentEvent]) -> Vec<String> {
+    fn what(ev: &AgentEvent) -> String {
+        match ev {
+            AgentEvent::SubagentStarted {
+                description,
+                prompt,
+                background,
+                ..
+            } => format!(
+                "started:{description}:{prompt}:{}",
+                if *background {
+                    "background"
+                } else {
+                    "foreground"
+                }
+            ),
+            AgentEvent::SubagentEnded { status } => format!("ended:{status}"),
+            ev => describe(ev).unwrap_or_else(|| "?".into()),
+        }
+    }
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Subagent {
+                agent_id,
+                call_id,
+                event,
+            } => Some(format!(
+                "{agent_id}|{}|{}",
+                call_id.as_deref().unwrap_or("-"),
+                what(event)
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Receives events until `n` turns ended.
+async fn raw_events(rx: &mut mpsc::UnboundedReceiver<AgentEvent>, n: usize) -> Vec<AgentEvent> {
+    let mut events = Vec::new();
+    let mut ended = 0;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(ev) = rx.recv().await {
+            let end = matches!(ev, AgentEvent::TurnEnded);
+            events.push(ev);
+            if end {
+                ended += 1;
+                if ended == n {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("the turns end");
+    events
+}
+
+#[tokio::test]
+async fn subagent_events_are_forwarded_wrapped() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("a.txt"), "contents\n").unwrap();
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[(
+            "p1",
+            "agent",
+            r#"{"description": "find foo", "prompt": "Where is foo?"}"#,
+        )]),
+        o_reply_calls(&[("s1", "read", r#"{"path": "a.txt"}"#)]),
+        o_reply_text("foo is in a.txt"),
+        o_reply_text("It's in a.txt."),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("find foo".into()));
+    let events = raw_events(&mut rx, 1).await;
+
+    let w = wrapped(&events);
+    let id = w[0].split('|').next().unwrap().to_string();
+    assert!(id.starts_with("agent_"), "{w:#?}");
+    let expect = [
+        "started:find foo:Where is foo?:foreground",
+        "call:read:a.txt",
+        "ok:     1\tcontents\n",
+        "text:foo is in a.txt",
+        "ended:completed",
+    ];
+    let got: Vec<&str> = w.iter().map(|l| l.splitn(3, '|').nth(2).unwrap()).collect();
+    assert_eq!(got, expect, "{w:#?}");
+    // Every one says which agent and which call.
+    assert!(
+        w.iter().all(|l| l.starts_with(&format!("{id}|p1|"))),
+        "{w:#?}"
+    );
+    // The compact progress line stays on the parent's row, and the
+    // subagent's usage is the user's.
+    let progress = events
+        .iter()
+        .filter(|e| matches!(e, AgentEvent::ToolOutput { id, text } if id == "p1" && text == "read a.txt\n"))
+        .count();
+    assert_eq!(progress, 1);
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Subagent { event, .. } if matches!(**event, AgentEvent::Usage(_))
+    )));
+}
+
+#[tokio::test]
+async fn message_agent_resumes_an_idle_agent_and_guides_a_running_one() {
+    let dir = TempDir::new();
+    let child = "You are running as a subagent";
+    let mock = MockProvider::routed(vec![
+        (
+            child,
+            vec![
+                Routed::After(Duration::from_millis(200), o_text_sse("first report")),
+                // The resumed run is still going when the second message
+                // comes: it takes it at its next step.
+                Routed::After(
+                    Duration::from_millis(600),
+                    o_calls_sse(&[("s1", "glob", r#"{"pattern": "*.rs"}"#)]),
+                ),
+                Routed::Sse(o_text_sse("second report")),
+            ],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "p1",
+                    "agent",
+                    r#"{"description": "bg", "prompt": "Task one.", "run_in_background": true}"#,
+                )])),
+                Routed::Sse(o_text_sse("Started it.")),
+                // The notifications of the two runs.
+                Routed::Sse(o_text_sse("Heard one.")),
+                Routed::Sse(o_text_sse("Heard two.")),
+            ],
+        ),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    // Unknown agents are an error, not a panic.
+    assert!(session.message_agent("agent_nope", "hi").is_err());
+    session.send(Command::Prompt("go".into()));
+    // The main turn, then the notification turn for the first run.
+    let mut events = raw_events(&mut rx, 2).await;
+    let id = wrapped(&events)[0].split('|').next().unwrap().to_string();
+
+    // It stopped: a message resumes it, while no main turn runs.
+    session.message_agent(&id, "More please.").unwrap();
+    // And while it runs again, the next one joins it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    session.message_agent(&id, "And this.").unwrap();
+    // The user's runs are not told to the main agent: no turn follows, so
+    // wait for the agent's second end.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut ends = 0;
+        while let Some(ev) = rx.recv().await {
+            ends += matches!(&ev, AgentEvent::Subagent { event, .. }
+                if matches!(**event, AgentEvent::SubagentEnded { .. }))
+                as usize;
+            events.push(ev);
+            if ends == 1 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the second run ends");
+    let w = wrapped(&events);
+    let call = |l: &String| l.split('|').nth(1).unwrap().to_string();
+    // Resumed events say the call that started the agent, not a new one.
+    assert!(w.iter().all(|l| call(l) == "p1"), "{w:#?}");
+    let what: Vec<&str> = w.iter().map(|l| l.splitn(3, '|').nth(2).unwrap()).collect();
+    assert_eq!(
+        what,
+        [
+            "started:bg:Task one.:background",
+            "text:first report",
+            "ended:completed",
+            "started:bg:More please.:background",
+            "call:glob:*.rs",
+            "ok:No files found",
+            // Taken at the step after the call.
+            "guided:And this.",
+            "text:second report",
+            "ended:completed",
+        ],
+        "{w:#?}"
+    );
+    let notes: Vec<_> = events
+        .iter()
+        .filter_map(describe)
+        .filter(|e| e.starts_with("text:Heard"))
+        .collect();
+    assert_eq!(notes, ["text:Heard one."]);
+}
+
+#[tokio::test]
+async fn task_changes_signal_starts_and_ends() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[(
+            "p1",
+            "bash",
+            r#"{"command": "echo hi; sleep 0.4", "run_in_background": true}"#,
+        )]),
+        o_reply_text("Started."),
+        o_reply_text("Done."),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    let mut changes = session.tasks_changes();
+    assert!(!changes.has_changed().unwrap());
+    session.send(Command::Prompt("go".into()));
+    // The shell starting is a change.
+    tokio::time::timeout(Duration::from_secs(10), changes.changed())
+        .await
+        .expect("a change")
+        .unwrap();
+    let tasks = session.tasks();
+    assert_eq!(tasks.len(), 1);
+    assert!(tasks[0].output.is_empty(), "lists carry no output");
+    // Its end too, and the output is read apart.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.tasks().iter().any(|t| t.running) {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("its end is signalled");
+    assert_eq!(session.task_output(&tasks[0].id).as_deref(), Some("hi\n"));
+    assert_eq!(session.task_output("nope"), None);
+    let _ = raw_events(&mut rx, 2).await;
+}
+
+#[tokio::test]
+async fn a_run_the_user_started_is_not_told_to_the_main_agent() {
+    let dir = TempDir::new();
+    let child = "You are running as a subagent";
+    let mock = MockProvider::routed(vec![
+        (
+            child,
+            vec![
+                Routed::Sse(o_text_sse("first report")),
+                Routed::Sse(o_text_sse("second report")),
+            ],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "p1",
+                    "agent",
+                    r#"{"description": "bg", "prompt": "Task one.", "run_in_background": true}"#,
+                )])),
+                Routed::Sse(o_text_sse("Started it.")),
+                Routed::Sse(o_text_sse("Heard one.")),
+                // Must not be asked for.
+                Routed::Sse(o_text_sse("Heard two.")),
+            ],
+        ),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("go".into()));
+    let events = raw_events(&mut rx, 2).await;
+    let id = wrapped(&events)[0].split('|').next().unwrap().to_string();
+    assert_eq!(mock.requests().len(), 4);
+    let total = |events: &[AgentEvent]| {
+        events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                AgentEvent::Usage(u) => Some(u.input_tokens),
+                _ => None,
+            })
+            .unwrap_or(0)
+    };
+    let before = total(&events);
+
+    // The user's message resumes it; its end is a notice, no turn.
+    session.message_agent(&id, "More please.").unwrap();
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = rx.recv().await {
+            let done = matches!(&ev, AgentEvent::Notice(n) if n.contains("finished"));
+            seen.push(ev);
+            if done {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the run ends");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    while let Ok(ev) = rx.try_recv() {
+        seen.push(ev);
+    }
+    assert!(
+        wrapped(&seen)
+            .iter()
+            .any(|l| l.ends_with("text:second report"))
+    );
+    assert!(
+        !seen.iter().any(|e| matches!(e, AgentEvent::TurnStarted)),
+        "no turn for the main agent"
+    );
+    // Its usage is taken in without a turn, and nothing is left to adopt.
+    assert!(total(&seen) > before, "usage of the user's run is adopted");
+    assert!(!session.background_busy());
+    assert_eq!(mock.requests().len(), 5, "only the agent's own request");
+    session.idle().await;
+}
+
+#[tokio::test]
+async fn a_message_reaches_a_foreground_agent_while_it_runs() {
+    let dir = TempDir::new();
+    let child = "You are running as a subagent";
+    let mock = MockProvider::routed(vec![
+        (
+            child,
+            vec![
+                Routed::After(Duration::from_millis(600), o_text_sse("first")),
+                Routed::Sse(o_text_sse("second")),
+            ],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "p1",
+                    "agent",
+                    r#"{"description": "fg", "prompt": "Task one."}"#,
+                )])),
+                Routed::Sse(o_text_sse("Parent done.")),
+            ],
+        ),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("go".into()));
+    let mut events = Vec::new();
+    // Wait for the agent to start, then message it.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Some(ev) = rx.recv().await {
+            let started = matches!(&ev, AgentEvent::Subagent { event, .. }
+                if matches!(**event, AgentEvent::SubagentStarted { .. }));
+            events.push(ev);
+            if started {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("it starts");
+    let id = wrapped(&events)[0].split('|').next().unwrap().to_string();
+    session.message_agent(&id, "Also this.").unwrap();
+    events.extend(raw_events(&mut rx, 1).await);
+
+    // Not lost: it joined the run, or ran as a further turn of it, before
+    // the parent got the result.
+    let w = wrapped(&events).join("\n");
+    assert!(
+        w.contains("guided:Also this.") || w.contains("started:fg:Also this.:foreground"),
+        "{w}"
+    );
+    assert!(w.contains("text:second"), "{w}");
+    let result = events
+        .iter()
+        .filter_map(describe)
+        .find(|e| e.starts_with("ok:") && e.contains("second"))
+        .expect("the agent call's result is the last run's report");
+    // Both runs' reports reach the parent: the first, the message, the answer.
+    let at = |needle: &str| {
+        result
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle}: {result}"))
+    };
+    assert!(
+        at("first") < at("Also this.") && at("Also this.") < at("second"),
+        "{result}"
+    );
+    assert_eq!(mock.requests().len(), 4);
+    // Finished: parked, so it can be messaged again.
+    assert!(session.message_agent(&id, "once more").is_ok());
+    session.idle().await;
 }

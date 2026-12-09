@@ -1,5 +1,6 @@
 //! agentex desktop app: a minimal GPUI front end for agentex-core.
 
+mod agent_view;
 mod bell;
 mod cards;
 mod composer;
@@ -61,7 +62,7 @@ use tokio::sync::oneshot;
 use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
 use composer::{Attached, Queued};
 use settings::{SettingsEvent, SettingsView};
-use transcript::{DiffView, Item, MAX_LIVE_BYTES, first_lines, items_from_history, preview};
+use transcript::{DiffView, Item, first_lines, items_from_history, preview};
 
 actions!(
     agentex,
@@ -86,6 +87,9 @@ actions!(
         PopupClose
     ]
 );
+
+/// The conversations whose subagent transcripts are kept after they are left.
+const MAX_SAVED_VIEWS: usize = 10;
 
 /// How far from the end of the transcript, in pixels, still counts as
 /// following it: new output keeps it scrolled to the end.
@@ -215,12 +219,21 @@ struct AgentexApp {
     turn_started: Option<std::time::Instant>,
     /// Tool groups opened by a click, by their first item.
     expanded_groups: std::collections::HashSet<usize>,
+    /// The subagents seen and the one open, if any.
+    views: agent_view::Views,
+    /// The views of conversations left while idle, to come back with them;
+    /// the newest last.
+    saved_views: VecDeque<(String, agent_view::Views)>,
+    /// The one timer that moves an open agent's elapsed time.
+    agent_tick: Option<Task<()>>,
+    /// When Esc last left an agent: another one right after is not a Stop.
+    esc_back: Option<std::time::Instant>,
     /// Tokens the conversation takes in the context window now.
     context_tokens: u64,
     /// What the context holds, by source (none from the Claude Code engine).
     context_breakdown: agentex_core::breakdown::Breakdown,
     /// The composer's placeholder: it differs on the home screen.
-    placeholder: &'static str,
+    placeholder: String,
     running: bool,
     /// Permission requests in arrival order; the first is shown. Background
     /// agents can ask while the main turn does, or after it ended.
@@ -285,6 +298,7 @@ struct Conv {
     usage: Usage,
     turn_started: Option<std::time::Instant>,
     expanded_groups: std::collections::HashSet<usize>,
+    views: agent_view::Views,
     context_tokens: u64,
     context_breakdown: agentex_core::breakdown::Breakdown,
     running: bool,
@@ -402,7 +416,11 @@ impl AgentexApp {
             context_breakdown: Default::default(),
             turn_started: None,
             expanded_groups: Default::default(),
-            placeholder: "",
+            views: Default::default(),
+            saved_views: VecDeque::new(),
+            agent_tick: None,
+            esc_back: None,
+            placeholder: String::new(),
             running: false,
             pending: VecDeque::new(),
             rewind_menu: None,
@@ -479,6 +497,7 @@ impl AgentexApp {
             usage,
             turn_started,
             expanded_groups,
+            views,
             context_tokens,
             context_breakdown,
             running,
@@ -497,6 +516,30 @@ impl AgentexApp {
     /// Hands an event to the conversation it came from: the open one, or a
     /// parked one, swapped in just for it.
     fn dispatch(&mut self, token: u64, ev: AgentEvent, cx: &mut Context<Self>) {
+        // A subagent's events only touch its views: no swap for a parked
+        // conversation, and a redraw only when something shows.
+        if let AgentEvent::Subagent {
+            agent_id,
+            call_id,
+            event,
+        } = ev
+        {
+            let views = if token == self.token {
+                Some(&mut self.views)
+            } else {
+                self.parked
+                    .iter_mut()
+                    .find(|c| c.token == token)
+                    .map(|c| &mut c.views)
+            };
+            if let Some(views) = views
+                && views.on_subagent(agent_id, call_id, None, *event, cx)
+                && token == self.token
+            {
+                cx.notify();
+            }
+            return;
+        }
         if token == self.token {
             return self.on_event(ev, true, cx);
         }
@@ -577,6 +620,7 @@ impl AgentexApp {
             usage,
             turn_started: None,
             expanded_groups: Default::default(),
+            views: Default::default(),
             context_tokens,
             context_breakdown: Default::default(),
             running: false,
@@ -592,6 +636,7 @@ impl AgentexApp {
         };
         self.swap_conv(&mut conv);
         self.leave(conv);
+        self.restore_views();
         self.after_switch(cx);
     }
 
@@ -601,6 +646,33 @@ impl AgentexApp {
             self.parked.push(old);
         } else {
             old.session.cancel();
+            // Its subagents' transcripts wait for the session to come back.
+            if !old.views.agents.is_empty() {
+                self.saved_views.retain(|(id, _)| *id != old.session_id);
+                self.saved_views.push_back((old.session_id, old.views));
+                while self.saved_views.len() > MAX_SAVED_VIEWS {
+                    self.saved_views.pop_front();
+                }
+            }
+        }
+    }
+
+    /// Gives the open conversation the transcripts it had when it was left.
+    /// Its agents are gone (the session started again), so they are only
+    /// to read.
+    fn restore_views(&mut self) {
+        if let Some(at) = self
+            .saved_views
+            .iter()
+            .position(|(id, _)| *id == self.session_id)
+        {
+            let (_, mut views) = self.saved_views.remove(at).expect("found");
+            views.path.clear();
+            views.news = false;
+            for v in views.agents.values_mut() {
+                v.detached = true;
+            }
+            self.views = views;
         }
     }
 
@@ -653,6 +725,21 @@ impl AgentexApp {
         let text = self.input.read(cx).value().trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
             return;
+        }
+        if self.views.shown().is_some() {
+            if !text.starts_with('/') {
+                if !self.attachments.is_empty() {
+                    self.shown_items_mut().push(Item::Error(
+                        "Images can't be sent to a subagent; remove them first".into(),
+                    ));
+                    cx.notify();
+                    return;
+                }
+                return self.message_open_agent(text, window, cx);
+            }
+            // Slash commands are the main conversation's: show it.
+            self.views.path.clear();
+            self.views.news = false;
         }
         // Said here, so the prompt and its images stay in the composer.
         if !self.attachments.is_empty() && !self.provider.supports_images() {
@@ -920,16 +1007,23 @@ impl AgentexApp {
 
     /// Whether the transcript is scrolled to (or near) its end.
     fn at_bottom(&self) -> bool {
-        let max = self.scroll.max_offset().y;
-        let offset = -self.scroll.offset().y;
-        max - offset <= px(FOLLOW_SLACK)
+        agent_view::at_bottom(self.shown_scroll())
     }
 
     /// Applies an event to the open conversation's state. `open` is false for
     /// a parked one swapped in: the view on screen is another's, so it keeps
     /// its scroll, composer and side pane.
     fn on_event(&mut self, ev: AgentEvent, open: bool, cx: &mut Context<Self>) {
-        let follow = open && self.at_bottom();
+        // The main conversation's own scroll, which stays where it was while
+        // an agent shows.
+        let follow = open && agent_view::at_bottom(&self.scroll);
+        if matches!(
+            ev,
+            AgentEvent::TextDelta(_) | AgentEvent::TurnEnded | AgentEvent::Error(_)
+        ) && !self.views.path.is_empty()
+        {
+            self.views.news = true;
+        }
         let asks = matches!(
             ev,
             AgentEvent::PermissionRequest { .. }
@@ -937,13 +1031,21 @@ impl AgentexApp {
                 | AgentEvent::Question { .. }
                 | AgentEvent::PlanApproval { .. }
         );
+        let mut live = transcript::Live {
+            running: self.running,
+            failed: self.turn_failed,
+            started: self.turn_started.take(),
+            stale: false,
+        };
+        transcript::apply(&mut self.items, &mut live, &ev, false, cx);
+        (self.running, self.turn_failed, self.turn_started) =
+            (live.running, live.failed, live.started);
         match ev {
-            AgentEvent::TurnStarted => {
-                self.running = true;
-                self.turn_failed = false;
-                self.turn_started
-                    .get_or_insert_with(std::time::Instant::now);
-            }
+            AgentEvent::TurnStarted => {}
+            // Handled in `dispatch`; the others only inside `Subagent`.
+            AgentEvent::Subagent { .. }
+            | AgentEvent::SubagentStarted { .. }
+            | AgentEvent::SubagentEnded { .. } => {}
             AgentEvent::FollowupSent { id, text, .. } => {
                 let images = match self.queued.iter().position(|q| q.id == id) {
                     Some(at) => self
@@ -955,13 +1057,7 @@ impl AgentexApp {
                         .collect(),
                     None => Vec::new(),
                 };
-                self.items.push(Item::User {
-                    text: text.into(),
-                    images,
-                    checkpoint: None,
-                    elapsed: None,
-                    show_work: false,
-                });
+                self.items.push(Item::user(text, images));
                 self.rewind_menu = None;
             }
             AgentEvent::FollowupsDropped(dropped) => {
@@ -982,85 +1078,15 @@ impl AgentexApp {
                 }
                 self.restore_input = Some(texts.join("\n\n"));
             }
-            AgentEvent::TextDelta(t) => match self.items.last() {
-                Some(Item::Assistant { .. }) => {
-                    if let Some(Item::Assistant { view, text }) = self.items.last_mut() {
-                        text.push_str(&t);
-                        view.update(cx, |s, cx| s.push_str(&t, cx));
-                    }
-                }
-                _ => {
-                    let view = cx.new(|cx| TextViewState::markdown(&t, cx));
-                    self.items.push(Item::Assistant { view, text: t });
-                }
-            },
-            AgentEvent::ThinkingDelta(t) => match self.items.last_mut() {
-                Some(Item::Thinking { text, .. }) => text.push_str(&t),
-                _ => self.items.push(Item::Thinking {
-                    text: t,
-                    expanded: false,
-                }),
-            },
-            AgentEvent::ToolCall {
-                id,
-                name,
-                summary,
-                diff,
-                color,
-                ..
-            } => {
-                let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
-                self.items.push(Item::Tool {
-                    id,
-                    name,
-                    summary,
-                    diff,
-                    color,
-                    output: None,
-                    live: String::new(),
-                    expanded: false,
-                })
-            }
-            AgentEvent::ToolOutput { id, text } => {
-                for item in self.items.iter_mut().rev() {
-                    if let Item::Tool { id: tid, live, .. } = item
-                        && *tid == id
-                    {
-                        live.push_str(&text);
-                        if live.len() > MAX_LIVE_BYTES {
-                            let mut cut = live.len() - MAX_LIVE_BYTES;
-                            while !live.is_char_boundary(cut) {
-                                cut += 1;
-                            }
-                            live.drain(..cut);
-                        }
-                        break;
-                    }
-                }
-            }
-            AgentEvent::ToolResult {
-                id,
-                content,
-                is_error,
-            } => {
-                for item in self.items.iter_mut().rev() {
-                    if let Item::Tool {
-                        id: tid,
-                        output,
-                        live,
-                        expanded,
-                        ..
-                    } = item
-                        && *tid == id
-                    {
-                        let content = agentex_core::agent::unframe_handback(&content);
-                        *output = Some((content, is_error));
-                        *live = String::new();
-                        *expanded = is_error;
-                        break;
-                    }
-                }
-            }
+            AgentEvent::TextDelta(_)
+            | AgentEvent::ThinkingDelta(_)
+            | AgentEvent::ToolCall { .. }
+            | AgentEvent::ToolOutput { .. }
+            | AgentEvent::ToolResult { .. }
+            | AgentEvent::Notice(_)
+            | AgentEvent::Retrying { .. }
+            | AgentEvent::Error(_)
+            | AgentEvent::Compacted { .. } => {}
             AgentEvent::PermissionRequest {
                 tool,
                 summary,
@@ -1106,7 +1132,6 @@ impl AgentexApp {
                 }
                 self.focus_permission = true;
             }
-            AgentEvent::Notice(n) => self.items.push(Item::Notice(n)),
             AgentEvent::Checkpoint { id } => {
                 if let Some(Item::User { checkpoint, .. }) = self
                     .items
@@ -1196,54 +1221,10 @@ impl AgentexApp {
             AgentEvent::Usage(u) => self.usage = u,
             AgentEvent::ContextTokens(t) => self.context_tokens = t,
             AgentEvent::ContextBreakdown(b) => self.context_breakdown = b,
-            AgentEvent::Retrying {
-                attempt,
-                max,
-                delay,
-                reason,
-            } => {
-                // The request starts over; drop what it had streamed.
-                while matches!(
-                    self.items.last(),
-                    Some(Item::Assistant { .. } | Item::Thinking { .. })
-                ) {
-                    self.items.pop();
-                }
-                self.items.push(Item::Notice(format!(
-                    "Retrying ({attempt}/{max}) in {:.1}s — {}",
-                    delay.as_secs_f32(),
-                    reason
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(200)
-                        .collect::<String>()
-                )));
-            }
-            AgentEvent::Error(e) => {
-                self.turn_failed |= self.running;
-                self.items.push(Item::Error(e));
-            }
-            AgentEvent::Compacted { summarized, kept } => self.items.push(Item::Notice(format!(
-                "Context compacted: {summarized} earlier messages summarized, {kept} kept"
-            ))),
             AgentEvent::TurnEnded => {
-                self.running = false;
                 self.turn_ended_unseen(open);
                 // The turn may have added or removed files.
                 self.forget_popup_files();
-                // The turn's prompt shows how long it worked.
-                if let Some(started) = self.turn_started.take()
-                    && let Some(Item::User { elapsed, .. }) = self
-                        .items
-                        .iter_mut()
-                        .rev()
-                        .find(|i| matches!(i, Item::User { .. }))
-                    && elapsed.is_none()
-                {
-                    *elapsed = Some(started.elapsed());
-                }
                 // The session was saved (and maybe titled).
                 self.refresh_sessions();
                 if open && self.side.open && self.side.tab == side::SideTab::Review {
@@ -1280,7 +1261,8 @@ impl AgentexApp {
     /// A turn ended: if the user didn't see it, it goes in the inbox and
     /// sounds.
     fn turn_ended_unseen(&mut self, open: bool) {
-        if self.seen(open) {
+        // Inside an agent's transcript the main conversation is not in view.
+        if self.seen(open) && self.views.path.is_empty() {
             return;
         }
         let outcome = if self.turn_failed {
@@ -1295,7 +1277,10 @@ impl AgentexApp {
 
     /// The open conversation is in view again: its notice is read.
     fn mark_open_read(&mut self, cx: &mut Context<Self>) {
-        if self.settings.is_none() && self.inbox.mark_read(&self.session_id) {
+        if self.settings.is_none()
+            && self.views.path.is_empty()
+            && self.inbox.mark_read(&self.session_id)
+        {
             cx.notify();
         }
     }
@@ -1780,7 +1765,18 @@ impl Render for AgentexApp {
 
         h_flex()
             .key_context(APP_CONTEXT)
-            .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
+            .on_action(cx.listener(|this, _: &Stop, window, cx| {
+                // Esc leaves an open agent; the Stop button stops the turn.
+                if this.views.shown().is_some() {
+                    this.esc_back = Some(std::time::Instant::now());
+                    this.close_agents(0, window, cx)
+                } else if this
+                    .esc_back
+                    .is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(500))
+                {
+                    this.stop(cx)
+                }
+            }))
             .on_action(cx.listener(|this, _: &CycleMode, _, cx| this.cycle_mode(cx)))
             .on_action(cx.listener(|this, _: &NewSession, _, cx| this.new_task_in(None, cx)))
             .on_action(cx.listener(|this, _: &OpenFolder, _, cx| this.open_folder(cx)))
