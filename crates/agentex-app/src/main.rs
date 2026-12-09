@@ -246,6 +246,8 @@ struct AgentexApp {
     saved_views: VecDeque<(String, agent_view::Views)>,
     /// The one timer that moves an open agent's elapsed time.
     agent_tick: Option<Task<()>>,
+    /// The one timer that moves a waiting follow-up's "… (12m)".
+    queued_tick: Option<Task<()>>,
     /// When Esc last left an agent: another one right after is not a Stop.
     esc_back: Option<std::time::Instant>,
     /// Tokens the conversation takes in the context window now.
@@ -454,6 +456,7 @@ impl AgentexApp {
             views: Default::default(),
             saved_views: VecDeque::new(),
             agent_tick: None,
+            queued_tick: None,
             esc_back: None,
             placeholder: "",
             running: false,
@@ -737,6 +740,7 @@ impl AgentexApp {
         }
         self.refresh_sessions();
         self.scroll.scroll_to_bottom();
+        self.tick_queued(cx);
         cx.notify();
     }
 
@@ -885,6 +889,7 @@ impl AgentexApp {
                 attachments,
                 mode: pending.mode,
             });
+            self.tick_queued(cx);
             cx.notify();
             return;
         }
@@ -1437,6 +1442,42 @@ impl AgentexApp {
             self.session.cancel();
             cx.notify();
         }
+    }
+
+    /// Stops the running turn and sends waiting message `id` now, as a turn
+    /// of its own, before the other waiting messages.
+    fn send_now(&mut self, id: u64, cx: &mut Context<Self>) {
+        if !self.session.interrupt_and_send(id) {
+            return; // Already sent.
+        }
+        cx.notify();
+    }
+
+    /// Redraws now and then while a follow-up waits in a running turn, so
+    /// its "waiting for … (12m)" moves: one timer for all of them.
+    fn tick_queued(&mut self, cx: &mut Context<Self>) {
+        if self.queued_tick.is_some() || self.queued.is_empty() || !self.running {
+            return;
+        }
+        self.queued_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(10))
+                    .await;
+                let keep = this.update(cx, |this, cx| {
+                    let keep = this.running && !this.queued.is_empty();
+                    if keep {
+                        cx.notify();
+                    } else {
+                        this.queued_tick = None;
+                    }
+                    keep
+                });
+                if !keep.unwrap_or(false) {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Takes back a message that is waiting, into the composer.

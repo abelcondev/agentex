@@ -47,6 +47,7 @@ icon_assets!(
         CornerDownRight,
         Download,
         CircleArrowUp,
+        Send,
         Bell,
         BellOff,
         BellRing,

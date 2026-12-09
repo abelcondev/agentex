@@ -404,7 +404,7 @@ impl Catalog {
                     "description": { "type": "string", "description": "A short (3-5 word) description of the task." },
                     "prompt": { "type": "string", "description": "The task for the agent to perform." },
                     "subagent_type": { "type": "string", "description": "The type of specialized agent to use for this task (default general-purpose)." },
-                    "run_in_background": { "type": "boolean", "description": "Set to true to run this agent in the background. You will be notified when it completes." }
+                    "run_in_background": { "type": "boolean", "description": "Set to true to run this agent in the background, so your turn does not wait for it. You will be notified when it completes; prefer it unless you need the result to reply." }
                 },
                 "required": ["description", "prompt"],
                 "additionalProperties": false
@@ -422,7 +422,7 @@ When to use: when the task matches an available agent type, when you have indepe
 - Its tool calls follow the same permission rules, and the user may be asked to approve them.
 - Use send_message with the agent's id to continue a previously spawned agent with its context intact; a new agent call starts fresh.
 - Custom agent types are Markdown files in .agentex/agents/ (or ~/.config/agentex/agents/, or a plugin's agents/) whose frontmatter sets name, description, model, effort and tools.
-- run_in_background: true runs the agent asynchronously; you'll be notified when it completes. Never fabricate or predict a pending agent's results: the notification is never something you write yourself; if the user asks before it arrives, say it's still running.";
+- run_in_background: true runs the agent asynchronously; you'll be notified when it completes. Prefer it: a foreground agent blocks your turn, and the user can't reach you until it ends. Wait for the result only when your reply needs it. Never fabricate or predict a pending agent's results: the notification is never something you write yourself; if the user asks before it arrives, say it's still running.";
 
 /// The subagent types for a session in `cwd`.
 pub fn discover(cwd: &Path) -> Catalog {

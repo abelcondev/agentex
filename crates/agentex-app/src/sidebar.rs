@@ -476,20 +476,30 @@ impl AgentexApp {
         if (self.running && id == self.session_id) || self.parked(id).is_some_and(|c| c.running) {
             return;
         }
-        // Waiting on a card, or with background work: that ends too.
+        // Waiting on a card, or with background work: that ends too. Its
+        // file goes once the session loop has ended, so it can't save itself
+        // again (see `remove_when_idle`).
         if let Some(at) = self.parked.iter().position(|c| c.session_id == id) {
-            self.parked.remove(at).session.cancel();
-        }
-        if let Err(e) = session::remove(id) {
+            let session = self.parked.remove(at).session;
+            self.remove_when_idle(session, id.to_string(), cx);
+        } else if id == self.session_id {
+            // What it was doing ends, and a new task takes its place.
+            let old_session = self.session.clone();
+            self.session.close();
+            self.reset(None, cx);
+            let parked = self
+                .parked
+                .iter()
+                .position(|c| c.session_id == id)
+                .map(|at| self.parked.remove(at).session);
+            self.remove_when_idle(parked.unwrap_or(old_session), id.to_string(), cx);
+        } else if let Err(e) = session::remove(id) {
             self.items
                 .push(Item::Error(format!("could not delete the task: {e:#}")));
         }
         self.nav_back.retain(|s| s != id);
         self.nav_forward.retain(|s| s != id);
         self.inbox.forget(id);
-        if id == self.session_id {
-            self.reset(None, cx);
-        }
         self.refresh_sessions();
         cx.notify();
     }
@@ -587,10 +597,10 @@ impl AgentexApp {
         if open {
             // What it was doing ends, and a new task takes its place.
             let old_session = self.session.clone();
-            self.session.cancel();
+            self.session.close();
             self.reset(None, cx);
-            // A cancelled turn saves the session when it ends, which would
-            // bring the task back: its file goes once the agent has.
+            // A closed session saves nothing more, but its loop may still
+            // be ending: its file goes once it has.
             let parked = self
                 .parked
                 .iter()
@@ -624,12 +634,14 @@ impl AgentexApp {
         }
     }
 
-    /// Stops a session's agent and deletes its file once the agent has ended:
-    /// a cancelled turn saves the session when it ends, which would bring the
-    /// task back.
+    /// Closes a session and deletes its file once its loop has ended. A
+    /// closed session saves nothing again (not even a turn that ends after
+    /// the cancellation), so one removal, after the loop is done, is enough.
+    /// The loop also removes the id it holds then, which is how a fork that
+    /// changed it is cleaned up; `id` is the one the app knew it by.
     fn remove_when_idle(&mut self, session: SessionHandle, id: String, cx: &mut Context<Self>) {
         self.deleting.insert(id.clone());
-        session.cancel();
+        session.close();
         cx.spawn(async move |this, cx| {
             let idle =
                 tokio::time::timeout(std::time::Duration::from_secs(30), session.idle()).await;
@@ -638,12 +650,6 @@ impl AgentexApp {
             }
             // Ending the session loop ends its background agents too.
             drop(session);
-            let _ = session::remove(&id);
-            // What it had queued may save the session once more as the loop
-            // ends: take the file out again when it has had time to.
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(500))
-                .await;
             let _ = session::remove(&id);
             let _ = this.update(cx, |this, cx| {
                 this.deleting.remove(&id);
