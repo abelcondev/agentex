@@ -372,10 +372,10 @@ impl AgentexApp {
                         PopupMenuItem::new(sidebar::folder_name(folder))
                             .icon(IconName::Folder)
                             .checked(*folder == current)
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
                                 let _ = this.update(cx, |this, cx| {
                                     if this.cwd != target {
-                                        this.new_task_in(Some(target.clone()), cx)
+                                        this.new_task_in(Some(target.clone()), window, cx)
                                     }
                                 });
                             }),

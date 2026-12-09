@@ -86,19 +86,37 @@ pub(crate) fn status_mark(status: Status, id: impl Into<ElementId>, p: &Palette)
 pub(crate) struct Project<'a> {
     pub(crate) cwd: PathBuf,
     pub(crate) sessions: Vec<&'a SessionMeta>,
+    /// The unsaved "New task" row's index in `sessions`, if any. It is only
+    /// listed while the search filter is empty and it has no session menu.
+    pub(crate) placeholder: Option<usize>,
 }
 
 /// Groups `sessions` by folder, the folder with the newest session first.
 /// `current` is listed even without sessions, so a new project shows up.
 /// Folders in `hidden` are left out: the task list shows no project for them.
+/// `new_task` is the open conversation's unsaved placeholder row; it goes
+/// first in its project and, like the current-folder fallback, is hidden
+/// while a search filter is active or when its folder is hidden.
 pub(crate) fn projects<'a>(
     sessions: &'a [SessionMeta],
     current: &Path,
     filter: &str,
     hidden: &[PathBuf],
+    new_task: Option<&'a SessionMeta>,
 ) -> Vec<Project<'a>> {
     let filter = filter.trim().to_lowercase();
     let mut out: Vec<Project<'a>> = Vec::new();
+    if filter.is_empty()
+        && let Some(meta) = new_task
+        && !sessions.iter().any(|s| s.id == meta.id)
+        && !hidden.iter().any(|d| d == &meta.cwd)
+    {
+        out.push(Project {
+            cwd: meta.cwd.clone(),
+            sessions: vec![meta],
+            placeholder: Some(0),
+        });
+    }
     for s in sessions {
         if hidden.contains(&s.cwd) {
             continue;
@@ -111,6 +129,7 @@ pub(crate) fn projects<'a>(
             None => out.push(Project {
                 cwd: s.cwd.clone(),
                 sessions: vec![s],
+                placeholder: None,
             }),
         }
     }
@@ -123,6 +142,7 @@ pub(crate) fn projects<'a>(
             Project {
                 cwd: current.to_path_buf(),
                 sessions: Vec::new(),
+                placeholder: None,
             },
         );
     }
@@ -143,7 +163,7 @@ pub(crate) fn projects_for_picker<'a>(
         .filter(|dir| dir.as_path() != current)
         .cloned()
         .collect();
-    projects(sessions, current, "", &hidden)
+    projects(sessions, current, "", &hidden, None)
 }
 
 /// The folder's name, or its whole path when it has none (`/`).
@@ -244,6 +264,31 @@ impl AgentexApp {
         self.sessions.iter().any(|s| s.id == id)
     }
 
+    /// Whether the open conversation is a fresh, unsaved task: no prompt sent
+    /// yet and nothing listed for its session id.
+    fn is_empty_new_task(&self) -> bool {
+        !self.running
+            && self.pending.is_empty()
+            && self.questions.is_none()
+            && self.plan.is_none()
+            && !self.items.iter().any(|i| matches!(i, Item::User { .. }))
+            && !self.sessions.iter().any(|s| s.id == self.session_id)
+    }
+
+    /// The sidebar row for the open fresh task, until its first prompt is
+    /// sent and it becomes a real (unsaved, then saved) session row.
+    fn new_task_placeholder(&self) -> Option<SessionMeta> {
+        self.is_empty_new_task().then(|| SessionMeta {
+            id: self.session_id.clone(),
+            cwd: self.cwd.clone(),
+            title: String::new(),
+            provider: self.provider.name.clone(),
+            model: self.provider.model.clone(),
+            created_at: session::now_ms(),
+            updated_at: session::now_ms(),
+        })
+    }
+
     /// Opens a session from the sidebar, remembering the current one for Back.
     pub(crate) fn go_to_session(&mut self, id: &str, cx: &mut Context<Self>) {
         if id == self.session_id {
@@ -266,7 +311,25 @@ impl AgentexApp {
     }
 
     /// A new session in `cwd`, remembering the current one for Back.
-    pub(crate) fn new_task_in(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn new_task_in(
+        &mut self,
+        cwd: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = cwd.clone().unwrap_or_else(|| self.cwd.clone());
+        // An unsaved fresh task is not worth another empty row: keep it and
+        // make sure its project is visible.
+        if self.is_empty_new_task() && target == self.cwd {
+            self.collapsed_projects.remove(&target);
+            self.unhide_project(&target, cx);
+            if self.settings.take().is_some() {
+                self.inbox.mark_read(&self.session_id);
+            }
+            self.input.update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return;
+        }
         if self.is_saved(&self.session_id) {
             self.nav_back.push(self.session_id.clone());
             self.nav_forward.clear();
@@ -604,7 +667,14 @@ impl AgentexApp {
             .as_ref()
             .map(|s| s.read(cx).value().to_string())
             .unwrap_or_default();
-        let projects = projects(&self.sessions, &self.cwd, &filter, &self.hidden_folders);
+        let placeholder = self.new_task_placeholder();
+        let projects = projects(
+            &self.sessions,
+            &self.cwd,
+            &filter,
+            &self.hidden_folders,
+            placeholder.as_ref(),
+        );
         let controls = self.drag_area(
             h_flex()
                 .id("sidebar-controls")
@@ -646,7 +716,9 @@ impl AgentexApp {
                     .child(
                         nav_row("new-task", Lucide::CirclePlus, "New task", &p)
                             .child(div().text_xs().text_color(p.faint).child("⌘N"))
-                            .on_click(cx.listener(|this, _, _, cx| this.new_task_in(None, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.new_task_in(None, window, cx)
+                            })),
                     )
                     .child(
                         nav_row("open-folder", IconName::FolderOpen, "Open folder", &p)
@@ -877,9 +949,9 @@ impl AgentexApp {
                     .child(
                         icon_button(("project-new", ix), IconName::Plus, "New task")
                             .xsmall()
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.new_task_in(Some(new_cwd.clone()), cx)
+                                this.new_task_in(Some(new_cwd.clone()), window, cx)
                             })),
                     ),
             )
@@ -908,12 +980,9 @@ impl AgentexApp {
         v_flex()
             .child(row.context_menu(move |menu, window, cx| row_menu(menu, window, cx)))
             .when(!collapsed, |col| {
-                col.children(
-                    project
-                        .sessions
-                        .iter()
-                        .map(|m| self.render_session_row(m, p, window, cx)),
-                )
+                col.children(project.sessions.iter().enumerate().map(|(ix, m)| {
+                    self.render_session_row(m, Some(ix) == project.placeholder, p, window, cx)
+                }))
             })
             .into_any_element()
     }
@@ -921,6 +990,7 @@ impl AgentexApp {
     fn render_session_row(
         &self,
         meta: &SessionMeta,
+        placeholder: bool,
         p: &Palette,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -938,38 +1008,7 @@ impl AgentexApp {
                 .child(Input::new(input).small())
                 .into_any_element();
         }
-        let this = cx.entity().downgrade();
-        let menu_id = meta.id.clone();
-        let menu =
-            Button::new(SharedString::from(format!("session-menu-{}", meta.id)))
-                .ghost()
-                .xsmall()
-                .icon(IconName::Ellipsis)
-                .dropdown_menu(move |menu, _, _| {
-                    let (rename, fork, delete) = (this.clone(), this.clone(), this.clone());
-                    let (a, b, c) = (menu_id.clone(), menu_id.clone(), menu_id.clone());
-                    menu.item(PopupMenuItem::new("Rename").icon(Lucide::Pencil).on_click(
-                        move |_, window, cx| {
-                            let _ = rename
-                                .update(cx, |this, cx| this.start_rename(a.clone(), window, cx));
-                        },
-                    ))
-                    .item(PopupMenuItem::new("Fork").icon(Lucide::GitFork).on_click(
-                        move |_, _, cx| {
-                            let _ = fork.update(cx, |this, cx| this.fork_session(&b, cx));
-                        },
-                    ))
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Delete")
-                            .icon(Lucide::Trash)
-                            .danger()
-                            .on_click(move |_, _, cx| {
-                                let _ = delete.update(cx, |this, cx| this.delete_session(&c, cx));
-                            }),
-                    )
-                });
-        h_flex()
+        let row = h_flex()
             .id(SharedString::from(format!("session-{}", meta.id)))
             .group(group.clone())
             .h(px(32.))
@@ -1011,8 +1050,43 @@ impl AgentexApp {
                         ),
                         None => d.child(style::short_ago(meta.updated_at)),
                     }),
-            )
-            .child(
+            );
+        let row = if placeholder {
+            // The unsaved new task has no session menu: there is nothing to
+            // rename, fork or delete until its first prompt is sent.
+            row
+        } else {
+            let this = cx.entity().downgrade();
+            let menu_id = meta.id.clone();
+            let menu = Button::new(SharedString::from(format!("session-menu-{}", meta.id)))
+                .ghost()
+                .xsmall()
+                .icon(IconName::Ellipsis)
+                .dropdown_menu(move |menu, _, _| {
+                    let (rename, fork, delete) = (this.clone(), this.clone(), this.clone());
+                    let (a, b, c) = (menu_id.clone(), menu_id.clone(), menu_id.clone());
+                    menu.item(PopupMenuItem::new("Rename").icon(Lucide::Pencil).on_click(
+                        move |_, window, cx| {
+                            let _ = rename
+                                .update(cx, |this, cx| this.start_rename(a.clone(), window, cx));
+                        },
+                    ))
+                    .item(PopupMenuItem::new("Fork").icon(Lucide::GitFork).on_click(
+                        move |_, _, cx| {
+                            let _ = fork.update(cx, |this, cx| this.fork_session(&b, cx));
+                        },
+                    ))
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("Delete")
+                            .icon(Lucide::Trash)
+                            .danger()
+                            .on_click(move |_, _, cx| {
+                                let _ = delete.update(cx, |this, cx| this.delete_session(&c, cx));
+                            }),
+                    )
+                });
+            row.child(
                 div()
                     .absolute()
                     .right_1()
@@ -1020,7 +1094,8 @@ impl AgentexApp {
                     .group_hover(group, |s| s.visible())
                     .child(menu),
             )
-            .relative()
+        };
+        row.relative()
             .on_click(cx.listener(move |this, _, _, cx| this.open_from_list(&id, cx)))
             .into_any_element()
     }
@@ -1073,7 +1148,7 @@ mod tests {
             meta("b", "/w/two", "add docs"),
             meta("c", "/w/one", "refactor"),
         ];
-        let got = projects(&sessions, Path::new("/w/one"), "", &[]);
+        let got = projects(&sessions, Path::new("/w/one"), "", &[], None);
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].cwd, Path::new("/w/one"));
         let ids: Vec<_> = got[0].sessions.iter().map(|s| s.id.as_str()).collect();
@@ -1084,7 +1159,7 @@ mod tests {
     #[test]
     fn the_current_folder_is_listed_without_sessions() {
         let sessions = [meta("a", "/w/one", "x")];
-        let got = projects(&sessions, Path::new("/w/new"), "", &[]);
+        let got = projects(&sessions, Path::new("/w/new"), "", &[], None);
         assert_eq!(got[0].cwd, Path::new("/w/new"));
         assert!(got[0].sessions.is_empty());
         assert_eq!(got.len(), 2);
@@ -1096,7 +1171,7 @@ mod tests {
             meta("a", "/w/one", "Fix Login"),
             meta("b", "/w/two", "docs"),
         ];
-        let got = projects(&sessions, Path::new("/w/new"), "login", &[]);
+        let got = projects(&sessions, Path::new("/w/new"), "login", &[], None);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].sessions[0].id, "a");
     }
@@ -1108,12 +1183,12 @@ mod tests {
             meta("b", "/w/two", "add docs"),
         ];
         let hidden = [PathBuf::from("/w/one")];
-        let got = projects(&sessions, Path::new("/w/new"), "", &hidden);
+        let got = projects(&sessions, Path::new("/w/new"), "", &hidden, None);
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].cwd, Path::new("/w/new"));
         assert_eq!(got[1].cwd, Path::new("/w/two"));
         // Searching doesn't bring a hidden folder back either.
-        let got = projects(&sessions, Path::new("/w/one"), "login", &hidden);
+        let got = projects(&sessions, Path::new("/w/one"), "login", &hidden, None);
         assert!(got.is_empty());
     }
 
@@ -1121,7 +1196,7 @@ mod tests {
     fn hiding_the_current_folder_leaves_it_out() {
         let sessions = [meta("a", "/w/one", "x")];
         let hidden = [PathBuf::from("/w/one")];
-        let got = projects(&sessions, Path::new("/w/one"), "", &hidden);
+        let got = projects(&sessions, Path::new("/w/one"), "", &hidden, None);
         assert!(got.is_empty());
     }
 
@@ -1142,5 +1217,67 @@ mod tests {
         assert_eq!(title_of(&meta("a", "/", "  ")), "New task");
         assert_eq!(folder_name(Path::new("/w/one")), "one");
         assert_eq!(folder_name(Path::new("/")), "/");
+    }
+
+    #[test]
+    fn a_new_task_row_goes_first_in_its_project() {
+        let sessions = [
+            meta("a", "/w/one", "fix login"),
+            meta("b", "/w/two", "add docs"),
+        ];
+        let new_task = meta("new", "/w/one", "");
+        let got = projects(&sessions, Path::new("/w/one"), "", &[], Some(&new_task));
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].cwd, Path::new("/w/one"));
+        assert_eq!(got[0].placeholder, Some(0));
+        let ids: Vec<_> = got[0].sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["new", "a"]);
+        assert_eq!(got[1].cwd, Path::new("/w/two"));
+        assert_eq!(got[1].placeholder, None);
+    }
+
+    #[test]
+    fn a_new_task_row_is_hidden_while_searching() {
+        let sessions = [meta("a", "/w/one", "fix login")];
+        let new_task = meta("new", "/w/one", "");
+        let got = projects(
+            &sessions,
+            Path::new("/w/one"),
+            "login",
+            &[],
+            Some(&new_task),
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].sessions[0].id, "a");
+        assert_eq!(got[0].placeholder, None);
+    }
+
+    #[test]
+    fn a_new_task_row_is_hidden_in_a_hidden_folder() {
+        let new_task = meta("new", "/w/one", "");
+        let hidden = [PathBuf::from("/w/one")];
+        let got = projects(&[], Path::new("/w/one"), "", &hidden, Some(&new_task));
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn a_new_task_row_fills_the_current_project() {
+        let new_task = meta("new", "/w/new", "");
+        let got = projects(&[], Path::new("/w/new"), "", &[], Some(&new_task));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].cwd, Path::new("/w/new"));
+        assert_eq!(got[0].sessions.len(), 1);
+        assert_eq!(got[0].placeholder, Some(0));
+    }
+
+    #[test]
+    fn a_saved_session_is_not_duplicated_by_the_placeholder() {
+        let sessions = [meta("new", "/w/one", "a saved one")];
+        let new_task = meta("new", "/w/one", "");
+        let got = projects(&sessions, Path::new("/w/one"), "", &[], Some(&new_task));
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].sessions.len(), 1);
+        assert_eq!(got[0].sessions[0].id, "new");
+        assert_eq!(got[0].placeholder, None);
     }
 }
