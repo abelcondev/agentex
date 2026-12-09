@@ -91,6 +91,18 @@ impl Inbox {
         Some(s.items.remove(at))
     }
 
+    /// Puts message `id` first, so it is sent before the other waiting
+    /// messages. False if it is no longer waiting.
+    pub(crate) fn promote(&self, id: u64) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let Some(at) = s.items.iter().position(|p| p.id == id) else {
+            return false;
+        };
+        let pending = s.items.remove(at);
+        s.items.insert(0, pending);
+        true
+    }
+
     /// The messages waiting, oldest first.
     pub fn list(&self) -> Vec<Pending> {
         self.0.lock().unwrap().items.clone()
@@ -180,6 +192,23 @@ mod tests {
         assert!(inbox.remove(c.id).is_some());
         assert!(inbox.is_empty());
         assert!(inbox.pop().is_none());
+    }
+
+    #[test]
+    fn promote_moves_a_message_to_the_front() {
+        let inbox = Inbox::default();
+        let a = inbox.push("first".into(), Followup::Queue);
+        let b = inbox.push("later".into(), Followup::Guide);
+        let c = inbox.push("now".into(), Followup::Queue);
+        assert!(inbox.promote(c.id));
+        assert_eq!(
+            inbox.list().iter().map(|p| p.id).collect::<Vec<_>>(),
+            [c.id, a.id, b.id]
+        );
+        assert!(!inbox.promote(99), "not waiting anymore");
+        // Promoting what is already first changes nothing.
+        assert!(inbox.promote(c.id));
+        assert_eq!(inbox.pop().map(|p| p.id), Some(c.id));
     }
 
     #[test]

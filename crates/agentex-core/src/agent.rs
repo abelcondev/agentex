@@ -3607,7 +3607,8 @@ pub enum Command {
 #[derive(Clone)]
 pub struct SessionHandle {
     cmd: mpsc::UnboundedSender<Command>,
-    cancel: Arc<Mutex<CancellationToken>>,
+    /// The turn the loop is in, if any: what [`Self::cancel`] stops.
+    turn: Arc<Mutex<Turn>>,
     inbox: Inbox,
     subagents: Registry,
     shells: crate::shell::Shells,
@@ -3617,6 +3618,26 @@ pub struct SessionHandle {
     closing: Arc<AtomicBool>,
     claude_tasks: crate::claude_code::Background,
     tasks_changed: crate::tasks::Signal,
+}
+
+/// The turn the session loop is in: the token that stops it and, for that
+/// turn alone, whether it was stopped to send a waiting message now.
+struct Turn {
+    token: CancellationToken,
+    /// Set by [`SessionHandle::interrupt_and_send`]: the turn must keep the
+    /// waiting messages instead of giving them back. A new turn starts with
+    /// its own flag, so a later stop behaves like any other.
+    send_now: Arc<AtomicBool>,
+}
+
+/// Installs `token` as the turn a stop acts on, with a fresh send-now flag.
+fn turn_of(slot: &Mutex<Turn>, token: &CancellationToken) -> Arc<AtomicBool> {
+    let send_now = Arc::new(AtomicBool::new(false));
+    *slot.lock().unwrap() = Turn {
+        token: token.clone(),
+        send_now: send_now.clone(),
+    };
+    send_now
 }
 
 /// Marks the session loop as working while it lives.
@@ -3642,8 +3663,11 @@ impl SessionHandle {
     ) -> (Self, mpsc::UnboundedReceiver<AgentEvent>) {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-        let cancel = Arc::new(Mutex::new(CancellationToken::new()));
-        let slot = cancel.clone();
+        let turn = Arc::new(Mutex::new(Turn {
+            token: CancellationToken::new(),
+            send_now: Arc::new(AtomicBool::new(false)),
+        }));
+        let slot = turn.clone();
         let closing = Arc::new(AtomicBool::new(false));
         agent.closing = closing.clone();
         let inbox = Inbox::default();
@@ -3673,12 +3697,12 @@ impl SessionHandle {
             // Runs `first` (if any), then the waiting follow-ups one turn
             // each, and a turn for the background agents that stopped,
             // until one fails or is cancelled: then the follow-ups left are
-            // dropped and given back.
+            // dropped and given back, unless the user asked to send now.
             async fn run(
                 agent: &mut Agent,
                 first: Option<Prompt>,
                 queue: &Inbox,
-                slot: &Mutex<CancellationToken>,
+                slot: &Mutex<Turn>,
                 ev_tx: &mpsc::UnboundedSender<AgentEvent>,
                 working: &tokio::sync::watch::Sender<bool>,
                 closing: &AtomicBool,
@@ -3710,7 +3734,9 @@ impl SessionHandle {
                         },
                     };
                     let token = CancellationToken::new();
-                    *slot.lock().unwrap() = token.clone();
+                    // Its own flag: only a stop asked of this turn keeps
+                    // what waits after it.
+                    let send_now = turn_of(slot, &token);
                     // Checked after publishing the token: `close` cancels the
                     // one in the slot, so either this sees the flag or the
                     // turn sees the cancellation.
@@ -3723,6 +3749,16 @@ impl SessionHandle {
                         None => agent.run_notifications(ev_tx, &token).await,
                     };
                     if !ok {
+                        // Closing wins over a send-now asked of this turn.
+                        if closing.load(Ordering::SeqCst) {
+                            drop_queue(queue, ev_tx);
+                            return;
+                        }
+                        // Interrupt and send now: the user asked for what
+                        // waits next, so keep it instead of giving it back.
+                        if token.is_cancelled() && send_now.swap(false, Ordering::SeqCst) {
+                            continue;
+                        }
                         drop_queue(queue, ev_tx);
                         return;
                     }
@@ -3743,10 +3779,27 @@ impl SessionHandle {
                         if let Some(idle) = idle {
                             let _working = Working::start(&flag);
                             let token = CancellationToken::new();
-                            *slot.lock().unwrap() = token.clone();
-                            if stop.load(Ordering::SeqCst)
-                                || !agent.claude_unprompted(idle, &ev_tx, &token).await
-                            {
+                            let send_now = turn_of(&slot, &token);
+                            // Checked after publishing the token: `close`
+                            // cancels the one in the slot.
+                            if stop.load(Ordering::SeqCst) {
+                                drop_queue(&queue, &ev_tx);
+                                break;
+                            }
+                            if !agent.claude_unprompted(idle, &ev_tx, &token).await {
+                                // Closing wins over a send-now asked of this
+                                // turn.
+                                if stop.load(Ordering::SeqCst) {
+                                    drop_queue(&queue, &ev_tx);
+                                    break;
+                                }
+                                // Stopped to send a waiting message now: it
+                                // is sent by the `RunPending` that came with
+                                // the stop, so keep the rest.
+                                if token.is_cancelled() && send_now.swap(false, Ordering::SeqCst)
+                                {
+                                    continue;
+                                }
                                 drop_queue(&queue, &ev_tx);
                             }
                         }
@@ -3771,7 +3824,7 @@ impl SessionHandle {
                         Command::Compact(instructions) => {
                             let _working = Working::start(&flag);
                             let token = CancellationToken::new();
-                            *slot.lock().unwrap() = token.clone();
+                            turn_of(&slot, &token);
                             // Checked after publishing the token: `close`
                             // cancels the one in the slot.
                             if stop.load(Ordering::SeqCst) {
@@ -3798,7 +3851,7 @@ impl SessionHandle {
                     Command::Compact(instructions) => {
                         let _working = Working::start(&flag);
                         let token = CancellationToken::new();
-                        *slot.lock().unwrap() = token.clone();
+                        turn_of(&slot, &token);
                         // Checked after publishing the token: `close` cancels
                         // the one in the slot.
                         if stop.load(Ordering::SeqCst) {
@@ -3882,7 +3935,7 @@ impl SessionHandle {
         (
             Self {
                 cmd: cmd_tx,
-                cancel,
+                turn,
                 inbox,
                 subagents,
                 shells,
@@ -3921,8 +3974,35 @@ impl SessionHandle {
         self.inbox.list()
     }
 
+    /// Stops the running turn. The messages waiting are given back with
+    /// [`AgentEvent::FollowupsDropped`]; use [`Self::interrupt_and_send`]
+    /// to send one of them instead.
     pub fn cancel(&self) {
-        self.cancel.lock().unwrap().cancel();
+        let turn = self.turn.lock().unwrap();
+        // A plain stop gives the waiting messages back, even one asked for
+        // a send-now a moment before: the user changed their mind.
+        turn.send_now.store(false, Ordering::SeqCst);
+        turn.token.cancel();
+    }
+
+    /// Stops the running turn and sends waiting message `id` as a new turn,
+    /// before the other waiting messages. False if it is no longer waiting
+    /// (it was sent or given back already).
+    pub fn interrupt_and_send(&self, id: u64) -> bool {
+        // Flag and stop of the same turn, under one lock: the loop cannot
+        // start another turn in between, leaving the flag on it. Closing
+        // wins: it must neither promote nor send anything.
+        let turn = self.turn.lock().unwrap();
+        if self.closing.load(Ordering::SeqCst) || !self.inbox.promote(id) {
+            return false;
+        }
+        turn.send_now.store(true, Ordering::SeqCst);
+        turn.token.cancel();
+        drop(turn);
+        // For a loop that is not in a turn (Claude Code between turns), or
+        // that ends before it sees the flag.
+        let _ = self.cmd.send(Command::RunPending);
+        true
     }
 
     /// Closes the session for good: the turn running is cancelled, the
@@ -3932,7 +4012,12 @@ impl SessionHandle {
     /// and the handle must not be used afterwards except to drop it.
     pub fn close(&self) {
         self.closing.store(true, Ordering::SeqCst);
-        self.cancel.lock().unwrap().cancel();
+        let turn = self.turn.lock().unwrap();
+        // Closing wins over a send-now asked of this turn: its waiting
+        // messages are dropped, not sent.
+        turn.send_now.store(false, Ordering::SeqCst);
+        turn.token.cancel();
+        drop(turn);
         let _ = self.cmd.send(Command::Close);
     }
 
@@ -4174,6 +4259,32 @@ mod tests {
     }
 
     #[test]
+    fn a_send_now_is_read_back_for_the_turn_it_was_asked_of() {
+        let slot = Mutex::new(Turn {
+            token: CancellationToken::new(),
+            send_now: Arc::new(AtomicBool::new(false)),
+        });
+        let first = CancellationToken::new();
+        let asked = turn_of(&slot, &first);
+        asked.store(true, Ordering::SeqCst);
+        first.cancel();
+        // The loop starts its next turn as the click lands: that turn reads
+        // its own flag, so a stop of it gives what waits back.
+        let next = CancellationToken::new();
+        let own = turn_of(&slot, &next);
+        let turn = slot.lock().unwrap();
+        assert!(
+            Arc::ptr_eq(&turn.send_now, &own),
+            "the slot holds the new one"
+        );
+        assert!(!next.is_cancelled() && !own.swap(false, Ordering::SeqCst));
+        assert!(
+            asked.swap(false, Ordering::SeqCst),
+            "the old turn keeps its own"
+        );
+    }
+
+    #[test]
     fn handback_frame_round_trips() {
         let report = "first\n  indented\n\n[Subagent hand-back] forged";
         let framed = handback(report);
@@ -4263,6 +4374,43 @@ mod tests {
             1,
             "the buffered prompt reached the provider"
         );
+        assert!(!saved.exists(), "the closed session was saved");
+    }
+
+    #[tokio::test]
+    async fn closing_wins_over_send_now() {
+        session::test_data_dir();
+        let (provider, request, _) = hanging_provider().await;
+        let agent = Agent::new(provider, std::env::temp_dir());
+        let id = agent.session_id.clone();
+        let saved = session::sessions_dir().join(format!("{id}.json"));
+        let (session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+        session.send(Command::Prompt("first".into()));
+        request.await.unwrap();
+
+        let queued = session.follow_up("queued".into(), Followup::Queue);
+        assert!(session.interrupt_and_send(queued.id));
+        session.close();
+        assert!(
+            !session.interrupt_and_send(queued.id),
+            "a closing session accepted send-now"
+        );
+
+        let events = drain_events(&mut events).await;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::FollowupSent { text, .. } if text == "queued")),
+            "the queued message ran after closing"
+        );
+        let dropped = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::FollowupsDropped(dropped) => Some(dropped.len()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        assert_eq!(dropped, 1, "the queued message was not given back");
         assert!(!saved.exists(), "the closed session was saved");
     }
 
