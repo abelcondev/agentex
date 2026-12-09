@@ -577,6 +577,7 @@ impl AgentexApp {
     /// the open one's folder.
     fn reset(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
         let cwd = cwd.unwrap_or_else(|| self.cwd.clone());
+        self.collapsed_projects.remove(&cwd);
         let mcp = self.mcp_for(&cwd);
         let mut agent = Agent::new(self.provider.clone(), cwd);
         agent.set_mode(self.mode);
@@ -1798,7 +1799,9 @@ impl Render for AgentexApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &CycleMode, _, cx| this.cycle_mode(cx)))
-            .on_action(cx.listener(|this, _: &NewSession, _, cx| this.new_task_in(None, cx)))
+            .on_action(
+                cx.listener(|this, _: &NewSession, window, cx| this.new_task_in(None, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &OpenFolder, _, cx| this.open_folder(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidePane, _, cx| this.toggle_side(cx)))
