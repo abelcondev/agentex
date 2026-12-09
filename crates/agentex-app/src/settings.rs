@@ -156,6 +156,12 @@ impl Section {
     fn supports_scope(self) -> bool {
         matches!(self, Section::Permissions | Section::Hooks)
     }
+
+    /// Whether its selector goes in the shared page header. Hooks has room
+    /// there; Permissions puts it with the rules, after its session-only Mode.
+    fn scope_in_header(self) -> bool {
+        self.supports_scope() && matches!(self, Section::Hooks)
+    }
 }
 
 pub enum SettingsEvent {
@@ -560,7 +566,6 @@ impl SettingsView {
         let this = cx.entity().downgrade();
         let faint = p.faint;
         h_flex()
-            .pt_2()
             .gap_2()
             .child(
                 div()
@@ -699,14 +704,64 @@ impl SettingsView {
                 .into_any_element(),
         };
 
+        let other_scope = match scope {
+            Scope::User => Scope::Project,
+            Scope::Project => Scope::User,
+        };
+        let other_rules = match other_scope {
+            Scope::User => &self.data.user_rules,
+            Scope::Project => &self.data.project_rules,
+        };
+        let (note, note_color) = match other_rules {
+            Err(_) => (
+                match other_scope {
+                    Scope::User => "Rules for all projects couldn't be read.",
+                    Scope::Project => "This project's rules couldn't be read.",
+                }
+                .to_string(),
+                p.warning,
+            ),
+            Ok(saved) => {
+                let n = saved_rule_count(saved);
+                let note = match (scope, n) {
+                    (Scope::User, 0) => "No rules in this project yet.".to_string(),
+                    (Scope::User, 1) => {
+                        "+1 rule in this project also applies (deny wins)".to_string()
+                    }
+                    (Scope::User, n) => {
+                        format!("+{n} rules in this project also apply (deny wins)")
+                    }
+                    (Scope::Project, 0) => "No rules for all projects yet.".to_string(),
+                    (Scope::Project, 1) => "1 rule for all projects also applies.".to_string(),
+                    (Scope::Project, n) => format!("{n} rules for all projects also apply."),
+                };
+                (note, p.muted)
+            }
+        };
+        let scope_note = div()
+            .id("permissions-other-scope")
+            .text_xs()
+            .text_color(note_color)
+            .cursor_pointer()
+            .hover(|d| d.underline())
+            .child(note)
+            .on_click(cx.listener(move |this, _, _, cx| this.set_scope(other_scope, cx)));
+
         v_flex()
             .gap_6()
             .child(
                 v_flex()
                     .gap_2()
                     .child(subheading("Mode", None, p))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.faint)
+                            .child("This session only."),
+                    )
                     .child(modes),
             )
+            .child(self.render_scope_selector(p, cx))
             .child(
                 v_flex()
                     .gap_2()
@@ -730,7 +785,8 @@ impl SettingsView {
                         Some(self.scope_path(scope)),
                         p,
                     ))
-                    .child(body),
+                    .child(body)
+                    .child(scope_note),
             )
             .into_any_element()
     }
@@ -920,7 +976,7 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn render_hooks(&self, p: &Palette) -> AnyElement {
+    fn render_hooks(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let scope = self.scope;
         let body: AnyElement = match &self.data.hooks {
             Err(e) => error_text(e, p).into_any_element(),
@@ -997,6 +1053,28 @@ impl SettingsView {
                 }
             }
         };
+        let untrusted = match (&self.data.hooks, scope) {
+            (Ok(h), Scope::User) => h.untrusted().len(),
+            _ => 0,
+        };
+        let untrusted_note = (untrusted > 0).then(|| {
+            let (noun, verb) = if untrusted == 1 {
+                ("hook", "isn't")
+            } else {
+                ("hooks", "aren't")
+            };
+            div()
+                .id("hooks-untrusted")
+                .text_xs()
+                .text_color(p.warning)
+                .cursor_pointer()
+                .hover(|d| d.underline())
+                .child(format!(
+                    "{untrusted} project {noun} {verb} trusted yet — see This project"
+                ))
+                .on_click(cx.listener(|this, _, _, cx| this.set_scope(Scope::Project, cx)))
+                .into_any_element()
+        });
         v_flex()
             .gap_2()
             .child(subheading(
@@ -1009,6 +1087,7 @@ impl SettingsView {
                 p,
             ))
             .child(body)
+            .children(untrusted_note)
             .child(div().text_xs().text_color(p.faint).child(
                 "Project hooks come from .agentex/config.toml and run once you trust them at the start of a session.",
             ))
@@ -1705,15 +1784,18 @@ impl Render for SettingsView {
             Section::Mcp => self.render_mcp(&p),
             Section::Plugins => self.render_plugins(&p, cx),
             Section::Skills => self.render_skills(&p),
-            Section::Hooks => self.render_hooks(&p),
+            Section::Hooks => self.render_hooks(&p, cx),
             Section::Memory => self.render_memory(&p, cx),
             Section::Notifications => self.render_notifications(&p, cx),
             Section::Appearance => self.render_appearance(&p, cx),
             Section::About => self.render_about(&p, cx),
         };
-        let scope = section
-            .supports_scope()
-            .then(|| self.render_scope_selector(&p, cx));
+        let scope = section.scope_in_header().then(|| {
+            div()
+                .pt_2()
+                .child(self.render_scope_selector(&p, cx))
+                .into_any_element()
+        });
         h_flex().size_full().child(self.render_nav(&p, cx)).child(
             div()
                 .id("settings-content")
@@ -1783,6 +1865,11 @@ impl Render for SettingsView {
                 ),
         )
     }
+}
+
+/// How many rules a config file holds, across the three behaviors.
+fn saved_rule_count(saved: &Saved) -> usize {
+    Behavior::ALL.iter().map(|b| saved.list(*b).len()).sum()
 }
 
 /// The user's config file.
