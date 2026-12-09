@@ -88,6 +88,9 @@ pub(crate) struct SidePane {
     /// Fills the main panel, hiding the conversation.
     pub(crate) expanded: bool,
     pub(crate) changes: Vec<Change>,
+    /// The session whose changed-file request is in flight; requests for the
+    /// same session are coalesced, but a conversation switch must not block.
+    changes_pending: Option<String>,
     /// Changed files whose diff is open.
     pub(crate) open_changes: HashSet<String>,
     /// The project's files, as children per folder ("" is the root).
@@ -125,6 +128,7 @@ impl Default for SidePane {
             width: SIDE_WIDTH,
             expanded: false,
             changes: Vec::new(),
+            changes_pending: None,
             open_changes: HashSet::new(),
             tree: BTreeMap::new(),
             tree_root: None,
@@ -256,16 +260,17 @@ pub(crate) struct Group {
     pub(crate) children: Vec<usize>,
 }
 
-/// The list in two groups, Running first and then Done/Failed (newest end
+/// The list in three groups, Running first, then Failed and Done (newest end
 /// first). A root is an agent, or a task whose agent isn't listed; an agent
 /// that ended but still has a running shell stays in Running.
-pub(crate) fn task_groups(tasks: &[TaskInfo]) -> (Vec<Group>, Vec<Group>) {
+pub(crate) fn task_groups(tasks: &[TaskInfo]) -> (Vec<Group>, Vec<Group>, Vec<Group>) {
     let listed = |t: &TaskInfo| {
         t.parent
             .as_ref()
             .is_some_and(|p| tasks.iter().any(|o| o.id == p.id))
     };
     let mut running = Vec::new();
+    let mut failed = Vec::new();
     let mut done = Vec::new();
     for (i, t) in tasks.iter().enumerate().filter(|(_, t)| !listed(t)) {
         let children: Vec<usize> = tasks
@@ -278,6 +283,11 @@ pub(crate) fn task_groups(tasks: &[TaskInfo]) -> (Vec<Group>, Vec<Group>) {
         let group = Group { root: i, children };
         if live {
             running.push(group);
+        } else if std::iter::once(&group.root)
+            .chain(&group.children)
+            .any(|&i| tasks[i].failed())
+        {
+            failed.push(group);
         } else {
             done.push(group);
         }
@@ -286,22 +296,38 @@ pub(crate) fn task_groups(tasks: &[TaskInfo]) -> (Vec<Group>, Vec<Group>) {
         let t = &tasks[g.root];
         t.ended_ms.max(t.started_ms)
     };
+    failed.sort_by_key(|g| std::cmp::Reverse(ended(g)));
     done.sort_by_key(|g| std::cmp::Reverse(ended(g)));
-    (running, done)
+    (running, failed, done)
 }
 
-/// The mark for a task: a spinner while it works, else a dot that says how
-/// it ended.
-fn task_mark(t: &TaskInfo, p: &Palette) -> AnyElement {
-    let dot = |color| div().size(px(7.)).rounded_full().bg(color);
+fn running_task_count(tasks: &[TaskInfo]) -> usize {
+    tasks.iter().filter(|t| t.running).count()
+}
+
+fn grouped_task_count(groups: &[Group]) -> usize {
+    groups.iter().map(|g| 1 + g.children.len()).sum()
+}
+
+/// One status indicator: the kind icon tinted by outcome, or a spinner while
+/// the task runs.
+fn task_icon(t: &TaskInfo, p: &Palette) -> AnyElement {
     let mark = if t.running {
         Spinner::new().xsmall().color(p.warning).into_any_element()
-    } else if t.failed() {
-        dot(p.danger).into_any_element()
-    } else if t.stopped() {
-        dot(p.faint).into_any_element()
     } else {
-        dot(p.success).into_any_element()
+        let icon = match t.kind {
+            TaskKind::Shell => Lucide::Terminal,
+            TaskKind::Agent => Lucide::Sparkles,
+            TaskKind::Workflow => Lucide::GitBranch,
+        };
+        let color = if t.failed() {
+            p.danger
+        } else if t.stopped() {
+            p.faint
+        } else {
+            p.success
+        };
+        Icon::new(icon).small().text_color(color).into_any_element()
     };
     h_flex()
         .size(px(14.))
@@ -309,6 +335,24 @@ fn task_mark(t: &TaskInfo, p: &Palette) -> AnyElement {
         .justify_center()
         .child(mark)
         .into_any_element()
+}
+
+/// Starts a changed-file request unless this session already has one. Only the
+/// newest request is tracked: a stale reply must never clear another
+/// conversation's pending request.
+fn begin_changes_request(pending: &mut Option<String>, session_id: &str) -> bool {
+    if pending.as_deref() == Some(session_id) {
+        return false;
+    }
+    *pending = Some(session_id.to_string());
+    true
+}
+
+/// Clears a request's pending state, but only if no newer request replaced it.
+fn finish_changes_request(pending: &mut Option<String>, session_id: &str) {
+    if pending.as_deref() == Some(session_id) {
+        *pending = None;
+    }
 }
 
 impl AgentexApp {
@@ -347,18 +391,76 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// Asks the session for the files it changed and diffs each against
-    /// what is on disk now. The answer comes when no turn is running.
+    /// Asks the session for the files it changed. Only a visible Review tab
+    /// reads and diffs them; every other tab needs just the paths for its badge.
     pub(crate) fn refresh_review(&mut self, cx: &mut Context<Self>) {
+        let session_id = self.session_id.clone();
+        if !begin_changes_request(&mut self.side.changes_pending, &session_id) {
+            return;
+        }
+        let with_diffs = self.side.open && self.side.tab == SideTab::Review;
+        let cwd = self.cwd.clone();
         let (reply, rx) = oneshot::channel();
         self.session.send(Command::Changes(reply));
-        let session_id = self.session_id.clone();
         cx.spawn(async move |this, cx| {
-            let Ok(files) = rx.await else { return };
+            let files = rx.await;
+            let computed = files.ok().map(|files| {
+                cx.background_executor()
+                    .spawn(async move { changes(&files, &cwd, with_diffs) })
+            });
+            let computed = match computed {
+                Some(task) => Some(task.await),
+                None => None,
+            };
             let _ = this.update(cx, |this, cx| {
-                if this.session_id == session_id {
-                    this.side.changes = changes(&files, &this.cwd, cx);
-                    cx.notify();
+                finish_changes_request(&mut this.side.changes_pending, &session_id);
+                if this.session_id != session_id {
+                    // The old session's answer may be the event that frees a
+                    // visible Review for the current one to load.
+                    if this.side.changes_pending.is_none()
+                        && this.side.open
+                        && this.side.tab == SideTab::Review
+                    {
+                        this.refresh_review(cx);
+                    }
+                    return;
+                }
+                let Some(computed) = computed else { return };
+                // Review may have been hidden while the patches were computed.
+                // Keep only their paths then, rather than building unused views.
+                let build_diffs = with_diffs && this.side.open && this.side.tab == SideTab::Review;
+                this.side.changes = computed
+                    .into_iter()
+                    .map(|change| {
+                        if !build_diffs {
+                            return Change {
+                                path: change.path,
+                                diff: None,
+                                note: String::new(),
+                            };
+                        }
+                        let diff = change
+                            .patch
+                            .as_deref()
+                            .and_then(|patch| DiffView::new(patch, true, cx));
+                        let note = if diff.is_some() {
+                            String::new()
+                        } else if change.note.is_empty() {
+                            "unchanged".into()
+                        } else {
+                            change.note
+                        };
+                        Change {
+                            path: change.path,
+                            diff,
+                            note,
+                        }
+                    })
+                    .collect();
+                cx.notify();
+                // A tab switch during a paths-only refresh still needs diffs.
+                if this.side.open && this.side.tab == SideTab::Review && !build_diffs {
+                    this.refresh_review(cx);
                 }
             });
         })
@@ -587,7 +689,7 @@ impl AgentexApp {
                     .children(SideTab::ALL.map(|t| {
                         let count = match t {
                             SideTab::Review => self.side.changes.len(),
-                            SideTab::Tasks => self.side.tasks.iter().filter(|t| t.running).count(),
+                            SideTab::Tasks => running_task_count(&self.side.tasks),
                             SideTab::Files | SideTab::Issues | SideTab::Terminal => 0,
                         };
                         Button::new(("side-tab", t as usize))
@@ -883,7 +985,7 @@ impl AgentexApp {
                 )
                 .into_any_element();
         }
-        let (running, done) = task_groups(tasks);
+        let (running, failed, done) = task_groups(tasks);
         let hidden = done.len().saturating_sub(DONE_SHOWN);
         let shown_done = if self.side.older_tasks {
             done.len()
@@ -902,8 +1004,10 @@ impl AgentexApp {
         };
         let mut list = v_flex().p_2().gap_0p5().text_sm();
         let mut row_ix = 0;
+        let mut sections = 0;
         if !running.is_empty() {
-            list = list.child(header("Running", running.len()));
+            list = list.child(header("Running", running_task_count(tasks)));
+            sections += 1;
             for g in &running {
                 for (depth, i) in
                     std::iter::once((0, g.root)).chain(g.children.iter().map(|&c| (1, c)))
@@ -913,8 +1017,23 @@ impl AgentexApp {
                 }
             }
         }
+        if !failed.is_empty() {
+            list = list.child(
+                header("Failed", grouped_task_count(&failed)).when(sections > 0, |h| h.mt_2()),
+            );
+            sections += 1;
+            for g in &failed {
+                for (depth, i) in
+                    std::iter::once((0, g.root)).chain(g.children.iter().map(|&c| (1, c)))
+                {
+                    list = list.child(self.task_row(&tasks[i], depth, row_ix, p, cx));
+                    row_ix += 1;
+                }
+            }
+        }
         if !done.is_empty() {
-            list = list.child(header("Done", done.len()).when(!running.is_empty(), |h| h.mt_2()));
+            list = list
+                .child(header("Done", grouped_task_count(&done)).when(sections > 0, |h| h.mt_2()));
             for g in &done[..shown_done] {
                 for (depth, i) in
                     std::iter::once((0, g.root)).chain(g.children.iter().map(|&c| (1, c)))
@@ -964,7 +1083,7 @@ impl AgentexApp {
             .into_any_element()
     }
 
-    /// One task: its mark, icon and title, a line saying what it is, and
+    /// One task: its status/kind icon and title, a line saying what it is, and
     /// how long it ran; a running one has a Stop. `depth` 1 sits under the
     /// agent above it.
     fn task_row(
@@ -981,11 +1100,6 @@ impl AgentexApp {
         // An agent of this session has a transcript to open.
         let transcript = t.kind == TaskKind::Agent && self.views.agents.contains_key(&t.id);
         let expands = t.kind == TaskKind::Shell;
-        let icon = match t.kind {
-            TaskKind::Shell => Lucide::Terminal,
-            TaskKind::Agent => Lucide::Sparkles,
-            TaskKind::Workflow => Lucide::GitBranch,
-        };
         // The line under the title: a shell's command, an agent's type and
         // model.
         let detail: Option<(String, bool)> = match t.kind {
@@ -1025,7 +1139,8 @@ impl AgentexApp {
         };
         let row = h_flex()
             .id(("task", ix))
-            .h(px(40.))
+            .h(px(48.))
+            .py_2()
             .pl(px(8. + 18. * depth as f32))
             .pr_1()
             .gap_2()
@@ -1053,12 +1168,7 @@ impl AgentexApp {
                 }
                 cx.notify();
             }))
-            .child(task_mark(t, p))
-            .child(
-                Icon::new(icon)
-                    .small()
-                    .text_color(if t.running { p.muted } else { p.faint }),
-            )
+            .child(task_icon(t, p))
             .child(
                 v_flex()
                     .flex_1()
@@ -1087,7 +1197,7 @@ impl AgentexApp {
                     Button::new(("stop-task", ix))
                         .ghost()
                         .xsmall()
-                        .icon(Icon::new(IconName::Square).size_3())
+                        .child(div().size(px(10.)).rounded(px(2.)).bg(p.muted))
                         .tooltip("Stop")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
@@ -1129,28 +1239,39 @@ impl AgentexApp {
     }
 }
 
-/// The changed files, diffed against what is on disk now.
-fn changes(files: &[FileSnapshot], cwd: &Path, cx: &mut App) -> Vec<Change> {
+/// A changed path and, when Review was visible, its patch computed off the UI
+/// thread. `DiffView`s are GPUI objects and are built from these afterwards.
+struct ComputedChange {
+    path: String,
+    patch: Option<String>,
+    note: String,
+}
+
+/// The changed files, diffed against what is on disk now only when `with_diffs`.
+fn changes(files: &[FileSnapshot], cwd: &Path, with_diffs: bool) -> Vec<ComputedChange> {
     files
         .iter()
         .map(|f| {
             let path = tools::display_path(cwd, &f.path.to_string_lossy());
-            let now = std::fs::read_to_string(&f.path).unwrap_or_default();
-            let (diff, note) = match &f.before {
+            if !with_diffs {
+                return ComputedChange {
+                    path,
+                    patch: None,
+                    note: String::new(),
+                };
+            }
+            let (patch, note) = match &f.before {
                 Before::Unavailable(why) => (None, format!("not kept: {why}")),
                 before => {
+                    let now = std::fs::read_to_string(&f.path).unwrap_or_default();
                     let old = match before {
                         Before::Content(c) => c.as_str(),
                         _ => "",
                     };
-                    let patch = diff::unified(&path, old, &now);
-                    match DiffView::new(&patch, true, cx) {
-                        Some(d) => (Some(d), String::new()),
-                        None => (None, "unchanged".into()),
-                    }
+                    (Some(diff::unified(&path, old, &now)), String::new())
                 }
             };
-            Change { path, diff, note }
+            ComputedChange { path, patch, note }
         })
         .collect()
 }
@@ -1180,6 +1301,25 @@ mod tests {
     }
 
     #[test]
+    fn changes_requests_are_per_session_and_stale_replies_do_not_clear_newer_ones() {
+        let mut pending = None;
+        assert!(super::begin_changes_request(&mut pending, "one"));
+        assert!(!super::begin_changes_request(&mut pending, "one"));
+        assert_eq!(pending.as_deref(), Some("one"));
+
+        // Switching conversations does not wait for the old session's turn.
+        assert!(super::begin_changes_request(&mut pending, "two"));
+        assert_eq!(pending.as_deref(), Some("two"));
+        super::finish_changes_request(&mut pending, "one");
+        assert_eq!(pending.as_deref(), Some("two"));
+
+        // Either a reply or a dropped reply channel releases its own request.
+        super::finish_changes_request(&mut pending, "two");
+        assert_eq!(pending, None);
+        assert!(super::begin_changes_request(&mut pending, "two"));
+    }
+
+    #[test]
     fn groups_put_running_first_and_children_under_their_agent() {
         let mut old = task("old", TaskKind::Agent, false, None);
         old.ended_ms = 3000;
@@ -1193,13 +1333,38 @@ mod tests {
             task("fin-sh", TaskKind::Shell, true, Some("fin")),
             task("orphan", TaskKind::Shell, false, Some("gone")),
         ];
-        let (running, done) = task_groups(&tasks);
+        let (running, failed, done) = task_groups(&tasks);
         let ids = |gs: &[super::Group]| -> Vec<(usize, Vec<usize>)> {
             gs.iter().map(|g| (g.root, g.children.clone())).collect()
         };
         assert_eq!(ids(&running), [(2, vec![3]), (4, vec![5])]);
+        assert!(failed.is_empty());
         // Newest end first.
         assert_eq!(ids(&done), [(1, vec![]), (0, vec![]), (6, vec![])]);
+        assert_eq!(super::running_task_count(&tasks), 3);
+    }
+
+    #[test]
+    fn failed_groups_are_separate_from_done() {
+        let mut failed = task("failed", TaskKind::Shell, false, None);
+        failed.status = "exit 1".into();
+        let mut failed_agent = task("agent", TaskKind::Agent, false, None);
+        failed_agent.ended_ms = 4000;
+        let mut failed_child = task("child", TaskKind::Shell, false, Some("agent"));
+        failed_child.status = "exit 2".into();
+        let tasks = vec![
+            task("done", TaskKind::Workflow, false, None),
+            failed,
+            failed_agent,
+            failed_child,
+        ];
+        let (running, failed, done) = task_groups(&tasks);
+        assert!(running.is_empty());
+        assert_eq!(failed.iter().map(|g| g.root).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(failed[0].children, [3]);
+        assert_eq!(done.iter().map(|g| g.root).collect::<Vec<_>>(), [0]);
+        assert_eq!(super::grouped_task_count(&failed), 3);
+        assert_eq!(super::grouped_task_count(&done), 1);
     }
 
     #[test]

@@ -11,7 +11,7 @@
 //! started again with `--resume <id>` when the model or effort changes, and
 //! when a saved session is reopened.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -475,15 +475,14 @@ impl Engine {
 #[derive(Default)]
 struct BackgroundTask {
     info: TaskInfo,
-    /// The tool call that started it.
+    /// The Bash call that started it.
     call: Option<String>,
     /// The call of the subagent whose tool call started it.
     parent_call: Option<String>,
+    /// Claude Code run. Its opaque id sorts lexicographically in start order.
+    run_id: Option<String>,
     /// Where Claude Code writes its output: read for the Tasks list.
     output_file: Option<PathBuf>,
-    /// A subagent running in the foreground: no `task_*` message ends it,
-    /// the result of its call does.
-    foreground: bool,
 }
 
 /// The tasks Claude Code keeps, of the ones that ended.
@@ -503,9 +502,11 @@ struct BackgroundState {
     commands: HashMap<String, String>,
     /// The subagent call each nested tool call ran under.
     nested: HashMap<String, String>,
+    /// Insertion order for evicting forgotten calls one at a time.
+    call_order: VecDeque<String>,
 }
 
-/// Calls remembered in [`BackgroundState`]; the oldest half goes beyond it.
+/// Calls remembered in [`BackgroundState`]; entries past it are evicted oldest first.
 const KEEP_CALLS: usize = 512;
 
 /// Claude Code's background tasks, for [`crate::SessionHandle::tasks`]: the
@@ -630,87 +631,37 @@ impl Background {
         Some(read)
     }
 
-    /// A tool call of the model (`parent` is the subagent call it runs
-    /// under, if it does): Bash commands name the shells they start, and
-    /// a foreground subagent is a task from its call to its result.
+    /// A Bash tool call of the model (`parent` is the subagent call it runs
+    /// under, if it does): commands name the shells they start.
     pub(crate) fn note_call(&self, id: &str, raw_name: &str, input: &Value, parent: Option<&str>) {
         let mut state = self.state.lock().unwrap();
-        if state.commands.len() + state.nested.len() > KEEP_CALLS {
-            state.commands.clear();
-            state.nested.clear();
+        if parent.is_none() && raw_name != "Bash" {
+            return;
+        }
+        let command = (raw_name == "Bash")
+            .then(|| input["command"].as_str())
+            .flatten();
+        if parent.is_none() && command.is_none() {
+            return;
+        }
+        let needed = usize::from(command.is_some() && !state.commands.contains_key(id))
+            + usize::from(parent.is_some() && !state.nested.contains_key(id));
+        while state.commands.len() + state.nested.len() + needed > KEEP_CALLS {
+            let Some(oldest) = state.call_order.pop_front() else {
+                break;
+            };
+            state.commands.remove(&oldest);
+            state.nested.remove(&oldest);
+        }
+        if !state.commands.contains_key(id) && !state.nested.contains_key(id) {
+            state.call_order.push_back(id.to_string());
         }
         if let Some(parent) = parent {
             state.nested.insert(id.to_string(), parent.to_string());
         }
-        if raw_name == "Bash"
-            && let Some(command) = input["command"].as_str()
-        {
+        if let Some(command) = command {
             state.commands.insert(id.to_string(), command.to_string());
         }
-        let agent = matches!(raw_name, "Agent" | "Task");
-        if agent && input["run_in_background"].as_bool() != Some(true) {
-            let text = |k: &str| input[k].as_str().unwrap_or("").to_string();
-            if state.tasks.iter().any(|t| t.call.as_deref() == Some(id)) {
-                return;
-            }
-            let parent_call = parent.map(String::from);
-            state.tasks.push(BackgroundTask {
-                info: TaskInfo {
-                    id: id.to_string(),
-                    kind: TaskKind::Agent,
-                    title: text("description"),
-                    running: true,
-                    started_ms: now_ms(),
-                    agent_type: text("subagent_type"),
-                    model: text("model"),
-                    ..Default::default()
-                },
-                call: Some(id.to_string()),
-                parent_call,
-                foreground: true,
-                ..Default::default()
-            });
-            drop(state);
-            self.bump();
-        }
-    }
-
-    /// The turn ended: the foreground subagents still listed as running
-    /// were stopped (or failed with it).
-    pub(crate) fn end_foreground(&self, failed: bool) {
-        let mut state = self.state.lock().unwrap();
-        let mut changed = false;
-        for t in state
-            .tasks
-            .iter_mut()
-            .filter(|t| t.foreground && t.info.running)
-        {
-            t.info.running = false;
-            t.info.ended_ms = now_ms();
-            t.info.status = if failed { "failed" } else { "stopped" }.into();
-            changed = true;
-        }
-        drop(state);
-        if changed {
-            self.bump();
-        }
-    }
-
-    /// The result of tool call `id` came: a foreground subagent ended.
-    pub(crate) fn call_result(&self, id: &str, is_error: bool) {
-        let mut state = self.state.lock().unwrap();
-        let Some(t) = state
-            .tasks
-            .iter_mut()
-            .find(|t| t.foreground && t.info.running && t.call.as_deref() == Some(id))
-        else {
-            return;
-        };
-        t.info.running = false;
-        t.info.ended_ms = now_ms();
-        t.info.status = if is_error { "failed" } else { "completed" }.into();
-        drop(state);
-        self.bump();
     }
 
     /// Has `signal` bumped with every change of the list (the first one set
@@ -801,8 +752,18 @@ impl Background {
     }
 
     /// Changes task `id`, added if new, and forgets the oldest ended ones
-    /// beyond [`KEEP_ENDED`].
-    fn with(&self, id: &str, f: impl FnOnce(&mut BackgroundTask)) {
+    /// beyond [`KEEP_ENDED`]. Frames from an older run are ignored. A newer
+    /// run starts the task's time and output afresh; an absent id does not
+    /// order the frame, preserving compatibility with older CLIs. Once a run
+    /// has ended, only a frame that would revive it is rejected: its final
+    /// notification and metadata patches still belong to that run.
+    fn with(
+        &self,
+        id: &str,
+        run_id: Option<&str>,
+        revives: bool,
+        f: impl FnOnce(&mut BackgroundTask, bool),
+    ) -> bool {
         let mut state = self.state.lock().unwrap();
         let i = state
             .tasks
@@ -816,11 +777,23 @@ impl Background {
                         started_ms: now_ms(),
                         ..Default::default()
                     },
+                    run_id: run_id.map(String::from),
                     ..Default::default()
                 });
                 state.tasks.len() - 1
             });
-        f(&mut state.tasks[i]);
+        let task = &mut state.tasks[i];
+        if Self::rejects(task, run_id, revives) {
+            return false;
+        }
+        let ended_same_run =
+            run_id.is_some() && run_id == task.run_id.as_deref() && !task.info.running;
+        if run_id > task.run_id.as_deref() {
+            task.run_id = run_id.map(String::from);
+            task.info.started_ms = now_ms();
+            task.info.output.clear();
+        }
+        f(task, ended_same_run);
         let info = &mut state.tasks[i].info;
         info.ended_ms = if info.running {
             0
@@ -838,6 +811,28 @@ impl Background {
         });
         drop(state);
         self.bump();
+        true
+    }
+
+    /// Whether a known task rejects this frame as an older run, or as an
+    /// attempt to revive its current run after that run already ended.
+    fn rejects(task: &BackgroundTask, run_id: Option<&str>, revives: bool) -> bool {
+        run_id.is_some()
+            && task.run_id.is_some()
+            && (run_id < task.run_id.as_deref()
+                || (run_id == task.run_id.as_deref() && !task.info.running && revives))
+    }
+
+    /// Checks acceptance before a caller consumes metadata associated with a
+    /// frame. [`Self::with`] checks again while applying it.
+    fn applies(&self, id: &str, run_id: Option<&str>, revives: bool) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .tasks
+            .iter()
+            .find(|t| t.info.id == id)
+            .is_none_or(|t| !Self::rejects(t, run_id, revives))
     }
 
     /// Takes in a `system` message about tasks; false if it is another.
@@ -855,31 +850,33 @@ impl Background {
         if subtype != "background_tasks_changed" && id.is_empty() {
             return true;
         }
+        let revives = match subtype {
+            "task_started" => true,
+            "task_updated" => {
+                matches!(msg["patch"]["status"].as_str(), Some("running" | "pending"))
+            }
+            _ => false,
+        };
+        if subtype != "background_tasks_changed"
+            && !self.applies(id, msg["run_id"].as_str(), revives)
+        {
+            return true;
+        }
         let file = |v: &Value| text(&v["output_file"]).map(PathBuf::from);
         match subtype {
             "task_started" => {
                 let call = text(&msg["tool_use_id"]);
-                {
-                    // The foreground subagent a `tool_use` already listed
-                    // is this task: it keeps its row, under the task's id.
-                    let mut state = self.state.lock().unwrap();
-                    if let Some(call) = &call
-                        && state.tasks.iter().all(|t| t.info.id != id)
-                        && let Some(t) = state
-                            .tasks
-                            .iter_mut()
-                            .find(|t| t.foreground && t.call.as_ref() == Some(call))
-                    {
-                        t.info.id = id.to_string();
-                    }
-                }
                 let (command, parent_call) = {
-                    let state = self.state.lock().unwrap();
-                    let by_call =
-                        |m: &HashMap<String, String>| call.as_ref().and_then(|c| m.get(c)).cloned();
-                    (by_call(&state.commands), by_call(&state.nested))
+                    let mut state = self.state.lock().unwrap();
+                    if let Some(call) = &call {
+                        state.call_order.retain(|queued| queued != call);
+                    }
+                    let by_call = |map: &mut HashMap<String, String>| {
+                        call.as_ref().and_then(|c| map.remove(c))
+                    };
+                    (by_call(&mut state.commands), by_call(&mut state.nested))
                 };
-                self.with(id, |t| {
+                self.with(id, msg["run_id"].as_str(), true, |t, _| {
                     t.info.kind = task_kind(msg["task_type"].as_str().unwrap_or(""));
                     if let Some(d) = text(&msg["description"]) {
                         t.info.title = d;
@@ -917,31 +914,36 @@ impl Background {
             // waits for the turn about it.
             "task_updated" => {
                 let mut ended = false;
-                self.with(id, |t| {
-                    let patch = &msg["patch"];
-                    if let Some(description) = text(&patch["description"]) {
-                        t.info.title = description;
-                    }
-                    if let Some(f) = file(patch).or_else(|| file(msg)) {
-                        t.output_file = Some(f);
-                    }
-                    if let Some(status) = text(&patch["status"]) {
-                        let was = t.info.running;
-                        t.info.running = matches!(status.as_str(), "running" | "pending");
-                        ended = was && !t.info.running && !is_stop(&status);
-                        if t.info.running && !was {
-                            // Resumed.
-                            t.info.started_ms = now_ms();
-                            t.info.output.clear();
+                let changed =
+                    self.with(id, msg["run_id"].as_str(), revives, |t, ended_same_run| {
+                        let patch = &msg["patch"];
+                        if let Some(description) = text(&patch["description"]) {
+                            t.info.title = description;
                         }
-                        t.info.status = if t.info.running {
-                            String::new()
-                        } else {
-                            status
-                        };
-                    }
-                });
-                if ended {
+                        if let Some(f) = file(patch).or_else(|| file(msg)) {
+                            t.output_file = Some(f);
+                        }
+                        if let Some(status) = text(&patch["status"]) {
+                            // A notification is the final word on an ended run's
+                            // status. Other patches may still merge its metadata.
+                            if !ended_same_run {
+                                let was = t.info.running;
+                                t.info.running = matches!(status.as_str(), "running" | "pending");
+                                ended = was && !t.info.running && !is_stop(&status);
+                                if t.info.running && !was {
+                                    // Resumed.
+                                    t.info.started_ms = now_ms();
+                                    t.info.output.clear();
+                                }
+                                t.info.status = if t.info.running {
+                                    String::new()
+                                } else {
+                                    status
+                                };
+                            }
+                        }
+                    });
+                if ended && changed {
                     self.ended();
                 }
             }
@@ -952,7 +954,7 @@ impl Background {
                 let status = text(&msg["status"]);
                 let path = file(msg);
                 let output = path.as_deref().map(read_tail);
-                self.with(id, |t| {
+                let changed = self.with(id, msg["run_id"].as_str(), false, |t, _| {
                     if t.info.title.is_empty() {
                         t.info.title = text(&msg["summary"]).unwrap_or_default();
                     }
@@ -967,7 +969,7 @@ impl Background {
                         t.info.output = output;
                     }
                 });
-                if !status.as_deref().is_some_and(is_stop) {
+                if changed && !status.as_deref().is_some_and(is_stop) {
                     self.ended();
                 }
             }
@@ -979,7 +981,7 @@ impl Background {
                     if id.is_empty() {
                         continue;
                     }
-                    self.with(id, |t| {
+                    self.with(id, l["run_id"].as_str(), true, |t, _| {
                         // The kind and title a `task_started` gave win.
                         if t.info.title.is_empty() {
                             t.info.kind = task_kind(l["task_type"].as_str().unwrap_or(""));
@@ -1002,7 +1004,7 @@ impl Background {
                 }
                 for t in self.state.lock().unwrap().tasks.iter_mut() {
                     let listed = listed.iter().any(|l| l["task_id"] == t.info.id.as_str());
-                    if t.info.running && !listed && !t.foreground {
+                    if t.info.running && !listed {
                         t.info.running = false;
                         t.info.ended_ms = now_ms();
                         t.info.status = "ended".into();
@@ -2161,7 +2163,6 @@ impl Agent {
                     let id = b["tool_use_id"].as_str().unwrap_or("").to_string();
                     let content = result_text(&b["content"]);
                     let is_error = b["is_error"].as_bool().unwrap_or(false);
-                    self.claude_state.background.call_result(&id, is_error);
                     if self.claude_state.todos.result(
                         &mut self.state.todos,
                         &id,
@@ -2251,9 +2252,6 @@ impl Agent {
                     };
                     let _ = tx.send(AgentEvent::Error(text));
                 }
-                // A subagent still running in the foreground when the turn
-                // ended was interrupted.
-                self.claude_state.background.end_foreground(failed);
                 // Nothing runs: what ended was told in the turn that ended.
                 if !self.claude_state.background.running() {
                     self.claude_state.background.told();
@@ -2634,15 +2632,11 @@ mod tests {
     }
 
     #[test]
-    fn a_foreground_subagent_is_a_task_with_its_shells_nested() {
+    fn a_background_agents_shells_are_nested() {
         let (bg, _stops) = Background::new();
-        bg.note_call(
-            "toolu_a",
-            "Agent",
-            &json!({ "description": "Review the PR", "subagent_type": "reviewer",
-                     "prompt": "x" }),
-            None,
-        );
+        bg.message(&json!({ "type": "system", "subtype": "task_started",
+            "task_id": "ag1", "tool_use_id": "toolu_a", "description": "Review the PR",
+            "task_type": "local_agent", "subagent_type": "reviewer" }));
         // Its own Bash call starts a shell, named by description.
         bg.note_call(
             "toolu_b",
@@ -2654,12 +2648,6 @@ mod tests {
             bg.message(&json!({ "type": "system", "subtype": "task_started",
             "task_id": "sh1", "tool_use_id": "toolu_b", "description": "Wait for CI",
             "task_type": "local_bash" }))
-        );
-        // Claude Code may announce the foreground agent too: same row.
-        assert!(
-            bg.message(&json!({ "type": "system", "subtype": "task_started",
-            "task_id": "ag1", "tool_use_id": "toolu_a", "description": "Review the PR",
-            "task_type": "local_agent" }))
         );
         let tasks = bg.list();
         assert_eq!(tasks.len(), 2, "{tasks:?}");
@@ -2673,39 +2661,212 @@ mod tests {
         assert_eq!(shell.title, "Wait for CI");
         assert_eq!(shell.command, "sleep 99 && echo hi");
         assert_eq!(shell.parent.as_ref().map(|p| p.id.as_str()), Some("ag1"));
-        // A list of the running background tasks doesn't end it.
         bg.message(
             &json!({ "type": "system", "subtype": "background_tasks_changed",
-            "tasks": [{ "task_id": "sh1", "task_type": "local_bash" }] }),
+            "tasks": [{ "task_id": "sh1", "task_type": "local_bash" },
+                      { "task_id": "ag1", "task_type": "local_agent" }] }),
         );
         assert!(bg.list().iter().all(|t| t.running));
-        // Its result ends it.
-        bg.call_result("toolu_a", false);
-        let agent = bg.list().into_iter().find(|t| t.id == "ag1").unwrap();
-        assert!(!agent.running && agent.status == "completed");
     }
 
     #[test]
-    fn a_foreground_subagent_without_task_messages_is_listed_and_fails_with_its_call() {
+    fn run_ids_reject_late_frames_and_reset_only_newer_runs() {
         let (bg, _stops) = Background::new();
-        bg.note_call("t1", "Task", &json!({ "description": "look" }), None);
-        // A background agent is the process's `task_started`, not a call.
+        let started = |run: &str| {
+            json!({ "type": "system", "subtype": "task_started", "task_id": "a1",
+                "run_id": run, "description": "Implement it", "task_type": "local_agent" })
+        };
+        let ended = |run: &str| {
+            json!({ "type": "system", "subtype": "task_notification", "task_id": "a1",
+                "run_id": run, "status": "completed" })
+        };
+        bg.message(&started("run_2"));
+        bg.message(&ended("run_2"));
+        {
+            let mut state = bg.state.lock().unwrap();
+            state.tasks[0].info.started_ms = 1;
+            state.tasks[0].info.output = "old output".into();
+        }
+        // Every kind of edge frame from an older run is late.
+        bg.message(&started("run_1"));
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_updated", "task_id": "a1",
+            "run_id": "run_1", "patch": { "status": "failed" } }),
+        );
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_notification", "task_id": "a1",
+            "run_id": "run_1", "status": "failed", "summary": "stale" }),
+        );
+        bg.message(
+            &json!({ "type": "system", "subtype": "background_tasks_changed",
+            "tasks": [{ "task_id": "a1", "run_id": "run_1", "start_time": 2,
+                        "task_type": "local_agent" }] }),
+        );
+        let t = &bg.list()[0];
+        assert!(!t.running && t.status == "completed");
+        assert_eq!(t.started_ms, 1);
+        assert_eq!(bg.output("a1").as_deref(), Some("old output"));
+
+        // A newer run revives the same task and starts output/time afresh.
+        bg.message(&started("run_3"));
+        let t = &bg.list()[0];
+        assert!(t.running && t.status.is_empty());
+        assert_eq!(bg.output("a1").as_deref(), Some(""));
+        assert!(t.started_ms > 1);
+        assert_eq!(
+            bg.state.lock().unwrap().tasks[0].run_id.as_deref(),
+            Some("run_3")
+        );
+        // An equal run applies normally.
+        bg.message(&ended("run_3"));
+        assert!(!bg.list()[0].running);
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_updated", "task_id": "a1",
+            "run_id": "run_3", "patch": { "status": "failed" } }),
+        );
+        assert_eq!(bg.list()[0].status, "completed");
+        // No id retains the legacy resume behaviour and the known run id.
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_started", "task_id": "a1",
+            "description": "Implement it", "task_type": "local_agent" }),
+        );
+        assert!(bg.list()[0].running);
+        assert_eq!(
+            bg.state.lock().unwrap().tasks[0].run_id.as_deref(),
+            Some("run_3")
+        );
+    }
+
+    #[test]
+    fn same_run_notification_still_merges_after_the_ending_patch() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentex-bg-notification-{}-{}",
+            std::process::id(),
+            crate::session::new_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a1.output");
+        std::fs::write(&file, "final output\n").unwrap();
+        let (bg, _stops) = Background::new();
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_started", "task_id": "a1",
+                "run_id": "r", "task_type": "local_bash" }),
+        );
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_updated", "task_id": "a1",
+                "run_id": "r", "patch": { "status": "completed" } }),
+        );
+        bg.message(&json!({ "type": "system", "subtype": "task_notification",
+            "task_id": "a1", "run_id": "r", "status": "completed",
+            "output_file": file, "summary": "Installed everything" }));
+
+        let state = bg.state.lock().unwrap();
+        let task = &state.tasks[0];
+        assert_eq!(
+            task.output_file.as_deref(),
+            Some(dir.join("a1.output").as_path())
+        );
+        assert_eq!(task.info.output, "final output\n");
+        assert_eq!(task.info.title, "Installed everything");
+        assert_eq!(task.info.status, "completed");
+        assert!(!task.info.running);
+        drop(state);
+
+        // Non-reviving patches are harmless, but neither a status patch nor a
+        // list entry may put this already-ended run back into Running.
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_updated", "task_id": "a1",
+                "run_id": "r", "patch": { "warning": "output was truncated" } }),
+        );
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_updated", "task_id": "a1",
+                "run_id": "r", "patch": { "status": "running" } }),
+        );
+        bg.message(
+            &json!({ "type": "system", "subtype": "background_tasks_changed",
+                "tasks": [{ "task_id": "a1", "run_id": "r" }] }),
+        );
+        assert!(!bg.list()[0].running);
+        assert_eq!(bg.list()[0].status, "completed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn task_start_consumes_calls_and_evicts_only_the_oldest() {
+        let (bg, _stops) = Background::new();
+        for n in 0..KEEP_CALLS {
+            bg.note_call(
+                &format!("call_{n}"),
+                "Bash",
+                &json!({ "command": format!("echo {n}") }),
+                None,
+            );
+        }
+        bg.note_call("newest", "Bash", &json!({ "command": "echo new" }), None);
+        {
+            let state = bg.state.lock().unwrap();
+            assert_eq!(state.commands.len(), KEEP_CALLS);
+            assert!(!state.commands.contains_key("call_0"));
+            assert_eq!(
+                state.commands.get("call_1").map(String::as_str),
+                Some("echo 1")
+            );
+            assert_eq!(
+                state.commands.get("newest").map(String::as_str),
+                Some("echo new")
+            );
+        }
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_started", "task_id": "b1",
+            "tool_use_id": "newest", "task_type": "local_bash" }),
+        );
+        assert_eq!(bg.list()[0].command, "echo new");
+        assert!(!bg.state.lock().unwrap().commands.contains_key("newest"));
+
+        // A stale start cannot consume metadata needed by the current run.
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_started", "task_id": "b1",
+            "run_id": "run_2", "task_type": "local_bash" }),
+        );
         bg.note_call(
-            "t2",
-            "Agent",
-            &json!({ "description": "bg", "run_in_background": true }),
+            "stale_call",
+            "Bash",
+            &json!({ "command": "echo current" }),
             None,
         );
-        let tasks = bg.list();
-        assert_eq!(tasks.len(), 1);
-        assert!(tasks[0].running && tasks[0].kind == TaskKind::Agent && tasks[0].title == "look");
-        bg.call_result("t1", true);
-        let t = &bg.list()[0];
-        assert!(!t.running && t.failed());
-        // An interrupted turn ends the ones still running.
-        bg.note_call("t3", "Agent", &json!({ "description": "again" }), None);
-        bg.end_foreground(false);
-        assert!(bg.list().iter().all(|t| !t.running));
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_started", "task_id": "b1",
+            "run_id": "run_1", "tool_use_id": "stale_call", "task_type": "local_bash" }),
+        );
+        assert!(bg.state.lock().unwrap().commands.contains_key("stale_call"));
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_started", "task_id": "b1",
+            "run_id": "run_2", "tool_use_id": "stale_call", "task_type": "local_bash" }),
+        );
+        assert_eq!(bg.list()[0].command, "echo current");
+
+        // An equal-run start is rejected after the run ends too, before it can
+        // consume a call map entry belonging to a future run.
+        bg.message(&json!({ "type": "system", "subtype": "task_notification",
+            "task_id": "b1", "run_id": "run_2", "status": "completed" }));
+        bg.note_call(
+            "same_run_call",
+            "Bash",
+            &json!({ "command": "echo future" }),
+            None,
+        );
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_started", "task_id": "b1",
+            "run_id": "run_2", "tool_use_id": "same_run_call", "task_type": "local_bash" }),
+        );
+        assert!(!bg.list()[0].running);
+        assert!(
+            bg.state
+                .lock()
+                .unwrap()
+                .commands
+                .contains_key("same_run_call")
+        );
     }
 
     #[test]

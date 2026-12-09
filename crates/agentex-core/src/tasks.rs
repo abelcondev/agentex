@@ -55,7 +55,11 @@ impl TaskInfo {
             return false;
         }
         let s = self.status.as_str();
-        s.starts_with("fail")
+        let signal = s
+            .strip_prefix("signal ")
+            .is_some_and(|n| n.trim().parse::<u32>().is_ok());
+        signal
+            || s.starts_with("fail")
             || s.starts_with("error")
             || s.strip_prefix("exit ")
                 .is_some_and(|c| c.trim() != "0" && c.trim() != "code 0")
@@ -64,6 +68,7 @@ impl TaskInfo {
     /// Whether the user stopped it.
     pub fn stopped(&self) -> bool {
         !self.running
+            && !self.failed()
             && ["stopped", "killed", "was stopped", "cancel"]
                 .iter()
                 .any(|w| self.status.starts_with(w))
@@ -196,6 +201,9 @@ mod tests {
             ..TaskInfo::default()
         };
         assert!(ended("failed").failed() && ended("exit 2").failed());
+        assert!(ended("signal 15").failed() && !ended("signal 15").stopped());
+        assert!(ended("failed (killed by a signal)").failed());
+        assert!(!ended("failed (killed by a signal)").stopped());
         assert!(!ended("exit 0").failed() && !ended("completed").failed());
         assert!(ended("killed").stopped() && ended("was stopped").stopped());
         assert!(!task("a", None).failed() && !task("a", None).stopped());
