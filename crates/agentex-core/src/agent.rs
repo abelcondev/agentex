@@ -332,6 +332,8 @@ pub struct Agent {
     pub(crate) subagent: Option<String>,
     /// A subagent's agent type color.
     subagent_color: Option<String>,
+    /// A subagent's agent type (its profile's name).
+    subagent_type: String,
     /// A subagent's system prompt, from its profile.
     subagent_system: String,
     /// The session context sent at the start of the first user message
@@ -425,6 +427,7 @@ impl Agent {
             ask_lock: Arc::default(),
             subagent: None,
             subagent_color: None,
+            subagent_type: String::new(),
             subagent_system: String::new(),
             session_context: None,
             context_skills: 0,
@@ -2736,6 +2739,7 @@ impl ChildTemplate {
         child.session_context = Some((context, crate::prompt::today()));
         child.subagent = Some(description);
         child.subagent_color = profile.color.clone();
+        child.subagent_type = profile.name.clone();
         if child.provider.api == crate::config::ApiKind::ClaudeCode {
             // Claude Code's own prompt and tools, narrowed like the profile.
             child.claude_subagent.append_prompt = profile.prompt.clone();
@@ -3025,6 +3029,26 @@ pub(crate) fn run_foreground(
     cancel: CancellationToken,
 ) -> ForegroundRun {
     Box::pin(async move {
+        // Listed in Tasks while it runs, with a stop button like a
+        // background agent's.
+        let description = child.subagent.clone().unwrap_or_else(|| "subagent".into());
+        let stop = registry.start_agent(
+            &id,
+            &description,
+            &child.subagent_type,
+            &child.provider.model,
+        );
+        registry.agent_shells(&id, &description, child.state.shells.clone());
+        let cancel = cancel.child_token();
+        let watcher = {
+            let (stop, cancel) = (stop.clone(), cancel.clone());
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.cancelled() => cancel.cancel(),
+                    _ = cancel.cancelled() => {}
+                }
+            })
+        };
         let mut done = run_subagent(
             child,
             prompt,
@@ -3032,9 +3056,11 @@ pub(crate) fn run_foreground(
             call_id.clone(),
             call_id,
             tx,
-            cancel,
+            cancel.clone(),
         )
         .await;
+        watcher.abort();
+        registry.end_task(&id, done.status.verb());
         let adopted = take_adoption(&mut done.agent);
         registry.park(&id, done.agent);
         ForegroundDone {
@@ -3244,8 +3270,14 @@ pub(crate) fn spawn_background(
     tx: mpsc::UnboundedSender<AgentEvent>,
 ) {
     let description = child.subagent.clone().unwrap_or_else(|| "subagent".into());
-    let cancel = registry.start_task(&id, crate::tasks::TaskKind::Agent, &description);
+    let cancel = registry.start_agent(
+        &id,
+        &description,
+        &child.subagent_type,
+        &child.provider.model,
+    );
     list_claude_tasks(&registry, &id, &child);
+    registry.agent_shells(&id, &description, child.state.shells.clone());
     // Its events say the call that started the agent, not the message that
     // resumed it.
     let view_call = registry.call_of(&id).unwrap_or_else(|| call_id.clone());

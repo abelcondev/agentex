@@ -1215,7 +1215,7 @@ impl AgentexApp {
                 self.forget_popup_files();
                 // The session was saved (and maybe titled).
                 self.refresh_sessions();
-                if open && self.side.open && self.side.tab == side::SideTab::Review {
+                if open && self.side.open {
                     self.refresh_review(cx);
                 }
                 // Drop only the prompts nobody waits for any more (a cancelled

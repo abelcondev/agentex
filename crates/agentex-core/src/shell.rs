@@ -242,6 +242,8 @@ struct OutputBuf {
     read: usize,
     /// Set once the process has ended.
     exit: Option<String>,
+    /// Unix milliseconds `exit` was set at.
+    ended_ms: u64,
 }
 
 impl OutputBuf {
@@ -269,6 +271,8 @@ impl OutputBuf {
 
 struct Background {
     command: String,
+    /// What the model said it is for; empty if it said nothing.
+    description: String,
     output: Arc<Mutex<OutputBuf>>,
     stop: CancellationToken,
     started_ms: u64,
@@ -312,6 +316,17 @@ impl ShellsState {
 impl Shells {
     /// Starts `command` in the background and returns its id.
     pub fn start(&self, command: &str, cwd: &std::path::Path) -> Result<String> {
+        self.start_described(command, "", cwd)
+    }
+
+    /// Starts `command`, which `description` says what it is for, in the
+    /// background and returns its id.
+    pub fn start_described(
+        &self,
+        command: &str,
+        description: &str,
+        cwd: &std::path::Path,
+    ) -> Result<String> {
         let (mut child, mut stdout) = spawn(command, cwd)?;
         let mut state = self.0.lock().unwrap();
         state.next += 1;
@@ -373,6 +388,7 @@ impl Shells {
                 let mut state = shells.lock().unwrap();
                 let mut buf = out.lock().unwrap();
                 buf.exit = Some(outcome.describe());
+                buf.ended_ms = crate::session::now_ms();
                 state.bump();
                 // Gone from `running` means the model read it to the end or
                 // killed it, or the session cleared it: no news to bring.
@@ -391,6 +407,7 @@ impl Shells {
             id.clone(),
             Background {
                 command: command.to_string(),
+                description: description.trim().to_string(),
                 output,
                 stop,
                 started_ms: crate::session::now_ms(),
@@ -502,12 +519,21 @@ impl Shells {
                 crate::tasks::TaskInfo {
                     id: id.clone(),
                     kind: crate::tasks::TaskKind::Shell,
-                    title: shell.command.clone(),
+                    title: if shell.description.is_empty() {
+                        shell.command.clone()
+                    } else {
+                        shell.description.clone()
+                    },
+                    command: if shell.description.is_empty() {
+                        String::new()
+                    } else {
+                        shell.command.clone()
+                    },
                     running: buf.exit.is_none(),
                     status: buf.exit.clone().unwrap_or_default(),
                     started_ms: shell.started_ms,
-                    output: String::new(),
-                    parent: None,
+                    ended_ms: buf.ended_ms,
+                    ..Default::default()
                 }
             })
             .collect()
@@ -747,6 +773,38 @@ mod tests {
         assert!(!shells.has_finished());
         // Still readable: the notification doesn't mark its output read.
         assert!(shells.read(&id).unwrap().contains("hi"));
+    }
+
+    #[tokio::test]
+    async fn a_finished_shell_lists_its_description_and_keeps_its_output() {
+        let dir = std::env::temp_dir();
+        let shells = Shells::default();
+        let loud = shells
+            .start_described("echo built ok", "Build it", &dir)
+            .unwrap();
+        let quiet = shells.start("true", &dir).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while shells.tasks().iter().any(|t| t.running) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both end");
+        let tasks = shells.tasks();
+        let find = |id: &str| tasks.iter().find(|t| t.id == id).unwrap();
+        // The description is the title, the command comes apart.
+        assert_eq!(
+            (find(&loud).title.as_str(), find(&loud).command.as_str()),
+            ("Build it", "echo built ok")
+        );
+        assert_eq!(
+            (find(&quiet).title.as_str(), find(&quiet).command.as_str()),
+            ("true", "")
+        );
+        // What it printed is still there, and silence is an empty string:
+        // the UI says "No output", not "yet".
+        assert_eq!(shells.output(&loud).as_deref(), Some("built ok\n"));
+        assert_eq!(shells.output(&quiet).as_deref(), Some(""));
     }
 
     #[tokio::test]

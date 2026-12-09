@@ -126,6 +126,7 @@ fn base_specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "The command to run." },
+                    "description": { "type": "string", "description": "A short (5-10 word) description of what the command does, shown in the task list for background commands." },
                     "timeout_secs": { "type": "integer", "description": "Timeout in seconds (default 120, max 600). Ignored with run_in_background." },
                     "run_in_background": { "type": "boolean", "description": "Start the command and return immediately with a shell id. You will be notified when it exits." }
                 },
@@ -464,7 +465,11 @@ async fn bash(
 ) -> Result<String> {
     let command = str_arg(input, "command")?;
     if input["run_in_background"].as_bool() == Some(true) {
-        let id = state.shells.start(command, cwd)?;
+        let id = state.shells.start_described(
+            command,
+            input["description"].as_str().unwrap_or(""),
+            cwd,
+        )?;
         return Ok(format!(
             "Started background shell {id}. You will be notified when it exits; read its output sooner with bash_output, stop it with kill_shell."
         ));

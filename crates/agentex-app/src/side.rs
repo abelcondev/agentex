@@ -12,6 +12,8 @@ use agentex_core::checkpoint::{Before, FileSnapshot};
 use agentex_core::tasks::{TaskInfo, TaskKind};
 
 use super::*;
+use gpui_kit::component::spinner::Spinner;
+
 use crate::icons::Lucide;
 use crate::style::Palette;
 use crate::{issues, terminal};
@@ -29,18 +31,18 @@ const MAX_PREVIEW_BYTES: usize = 256 << 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SideTab {
+    Tasks,
     Review,
     Files,
-    Tasks,
     Issues,
     Terminal,
 }
 
 impl SideTab {
     const ALL: [SideTab; 5] = [
+        SideTab::Tasks,
         SideTab::Review,
         SideTab::Files,
-        SideTab::Tasks,
         SideTab::Issues,
         SideTab::Terminal,
     ];
@@ -97,6 +99,8 @@ pub(crate) struct SidePane {
     /// The file shown in Files, relative to the project, and its view.
     pub(crate) preview: Option<(PathBuf, Entity<TextViewState>)>,
     pub(crate) tasks: Vec<TaskInfo>,
+    /// Whether the older finished tasks are listed too.
+    pub(crate) older_tasks: bool,
     /// Tasks whose output is open.
     pub(crate) open_tasks: HashSet<String>,
     /// The output of the tasks that are open, read when they change.
@@ -117,7 +121,7 @@ impl Default for SidePane {
     fn default() -> Self {
         Self {
             open: false,
-            tab: SideTab::Review,
+            tab: SideTab::Tasks,
             width: SIDE_WIDTH,
             expanded: false,
             changes: Vec::new(),
@@ -128,6 +132,7 @@ impl Default for SidePane {
             open_dirs: HashSet::new(),
             preview: None,
             tasks: Vec::new(),
+            older_tasks: false,
             open_tasks: HashSet::new(),
             task_outputs: Default::default(),
             _poll: None,
@@ -218,21 +223,92 @@ pub(crate) fn fenced(path: &Path, text: &str) -> String {
     format!("{fence}{lang}\n{text}\n{fence}")
 }
 
-/// "Running · 12s", "exit 0 · 3m".
-fn task_status(t: &TaskInfo) -> String {
-    let secs = session::now_ms().saturating_sub(t.started_ms) / 1000;
-    let age = if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m", secs / 60)
-    } else {
-        format!("{}h", secs / 3600)
-    };
-    if t.running {
-        format!("Running · {age}")
-    } else {
-        format!("{} · {age}", t.status)
+/// "45s", "3m", "2h 5m".
+fn span(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3600 => format!("{}m", secs / 60),
+        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
     }
+}
+
+/// How long a task has run, or ran: "3m". A finished one whose end is
+/// unknown says how long ago it started.
+fn task_time(t: &TaskInfo) -> String {
+    let now = session::now_ms();
+    if t.running {
+        span(now.saturating_sub(t.started_ms) / 1000)
+    } else if t.ended_ms >= t.started_ms && t.ended_ms > 0 {
+        span((t.ended_ms - t.started_ms) / 1000)
+    } else {
+        format!("{} ago", style::short_ago(t.started_ms))
+    }
+}
+
+/// Finished tasks (roots) listed before the rest are folded away.
+const DONE_SHOWN: usize = 5;
+
+/// A root row of the Tasks list and the rows nested under it, as indexes
+/// into the task list.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Group {
+    pub(crate) root: usize,
+    pub(crate) children: Vec<usize>,
+}
+
+/// The list in two groups, Running first and then Done/Failed (newest end
+/// first). A root is an agent, or a task whose agent isn't listed; an agent
+/// that ended but still has a running shell stays in Running.
+pub(crate) fn task_groups(tasks: &[TaskInfo]) -> (Vec<Group>, Vec<Group>) {
+    let listed = |t: &TaskInfo| {
+        t.parent
+            .as_ref()
+            .is_some_and(|p| tasks.iter().any(|o| o.id == p.id))
+    };
+    let mut running = Vec::new();
+    let mut done = Vec::new();
+    for (i, t) in tasks.iter().enumerate().filter(|(_, t)| !listed(t)) {
+        let children: Vec<usize> = tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| listed(c) && c.parent.as_ref().is_some_and(|p| p.id == t.id))
+            .map(|(j, _)| j)
+            .collect();
+        let live = t.running || children.iter().any(|&c| tasks[c].running);
+        let group = Group { root: i, children };
+        if live {
+            running.push(group);
+        } else {
+            done.push(group);
+        }
+    }
+    let ended = |g: &Group| {
+        let t = &tasks[g.root];
+        t.ended_ms.max(t.started_ms)
+    };
+    done.sort_by_key(|g| std::cmp::Reverse(ended(g)));
+    (running, done)
+}
+
+/// The mark for a task: a spinner while it works, else a dot that says how
+/// it ended.
+fn task_mark(t: &TaskInfo, p: &Palette) -> AnyElement {
+    let dot = |color| div().size(px(7.)).rounded_full().bg(color);
+    let mark = if t.running {
+        Spinner::new().xsmall().color(p.warning).into_any_element()
+    } else if t.failed() {
+        dot(p.danger).into_any_element()
+    } else if t.stopped() {
+        dot(p.faint).into_any_element()
+    } else {
+        dot(p.success).into_any_element()
+    };
+    h_flex()
+        .size(px(14.))
+        .flex_none()
+        .justify_center()
+        .child(mark)
+        .into_any_element()
 }
 
 impl AgentexApp {
@@ -255,6 +331,10 @@ impl AgentexApp {
         self.side._poll = None;
         self.side._poll_output = None;
         self.side._tick = None;
+        // Review's count shows on every tab.
+        if tab != SideTab::Review && self.side.changes.is_empty() {
+            self.refresh_review(cx);
+        }
         match tab {
             SideTab::Review => self.refresh_review(cx),
             SideTab::Files => self.load_tree(false, cx),
@@ -780,136 +860,272 @@ impl AgentexApp {
     }
 
     fn render_tasks(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let mono = cx.theme().mono_font_family.clone();
-        div().id("tasks").size_full().overflow_y_scroll().child(
-            v_flex()
-                .p_3()
-                .gap_1()
-                .text_sm()
-                .when(self.side.tasks.is_empty(), |list| {
-                    list.child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child("No background shells, agents or workflows in this session"),
-                    )
-                })
-                .children(self.side.tasks.iter().enumerate().map(|(i, t)| {
-                    let open = self.side.open_tasks.contains(&t.id);
-                    let (id, stop_id) = (t.id.clone(), t.id.clone());
-                    // An agent of this session has a transcript to open.
-                    let transcript =
-                        t.kind == TaskKind::Agent && self.views.agents.contains_key(&t.id);
-                    let icon = match t.kind {
-                        TaskKind::Shell => Lucide::Terminal,
-                        TaskKind::Agent => Lucide::Sparkles,
-                        TaskKind::Workflow => Lucide::GitBranch,
-                    };
-                    // Under its agent's row, or says whose it is.
-                    let nested = t
-                        .parent
-                        .as_ref()
-                        .is_some_and(|q| self.side.tasks.iter().any(|o| o.id == q.id));
-                    let owner = t
-                        .parent
-                        .as_ref()
-                        .filter(|_| !nested)
-                        .map(|q| format!(" · in \u{201c}{}\u{201d}", q.title))
-                        .unwrap_or_default();
+        let tasks = &self.side.tasks;
+        if tasks.is_empty() {
+            return div()
+                .id("tasks")
+                .size_full()
+                .child(
                     v_flex()
-                        .gap_1()
-                        .when(nested, |col| col.pl_6())
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .px_6()
+                        .text_center()
+                        .child(Icon::new(Lucide::ListTodo).size_6().text_color(p.faint))
+                        .child(div().text_sm().child("Nothing is running"))
+                        .child(div().text_xs().text_color(p.faint).child(
+                            "Agents and subagents, background shells and workflow runs \
+                             show up here while they work, with the shells an agent \
+                             started nested under it. Finished ones stay for a while.",
+                        )),
+                )
+                .into_any_element();
+        }
+        let (running, done) = task_groups(tasks);
+        let hidden = done.len().saturating_sub(DONE_SHOWN);
+        let shown_done = if self.side.older_tasks {
+            done.len()
+        } else {
+            done.len().min(DONE_SHOWN)
+        };
+        let header = |label: &str, n: usize| {
+            h_flex()
+                .h(px(28.))
+                .px_2()
+                .gap_1p5()
+                .text_xs()
+                .text_color(p.faint)
+                .child(label.to_string())
+                .child(n.to_string())
+        };
+        let mut list = v_flex().p_2().gap_0p5().text_sm();
+        let mut row_ix = 0;
+        if !running.is_empty() {
+            list = list.child(header("Running", running.len()));
+            for g in &running {
+                for (depth, i) in
+                    std::iter::once((0, g.root)).chain(g.children.iter().map(|&c| (1, c)))
+                {
+                    list = list.child(self.task_row(&tasks[i], depth, row_ix, p, cx));
+                    row_ix += 1;
+                }
+            }
+        }
+        if !done.is_empty() {
+            list = list.child(header("Done", done.len()).when(!running.is_empty(), |h| h.mt_2()));
+            for g in &done[..shown_done] {
+                for (depth, i) in
+                    std::iter::once((0, g.root)).chain(g.children.iter().map(|&c| (1, c)))
+                {
+                    list = list.child(self.task_row(&tasks[i], depth, row_ix, p, cx));
+                    row_ix += 1;
+                }
+            }
+            if hidden > 0 {
+                let label = if self.side.older_tasks {
+                    "Hide older".to_string()
+                } else {
+                    format!("Show {hidden} older")
+                };
+                list = list.child(
+                    h_flex()
+                        .id("older-tasks")
+                        .h(px(28.))
+                        .px_2()
+                        .gap_1p5()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .text_xs()
+                        .text_color(p.faint)
+                        .hover(|r| r.bg(p.hover).text_color(p.muted))
                         .child(
-                            h_flex()
-                                .id(("task", i))
-                                .gap_2()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(8.))
-                                .cursor_pointer()
-                                .hover(|r| r.bg(p.hover))
-                                .when(transcript, |row| {
-                                    row.tooltip(|window, cx| {
-                                        Tooltip::new("Open this agent").build(window, cx)
-                                    })
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if transcript {
-                                        return this.open_agent(&id, window, cx);
-                                    }
-                                    if !this.side.open_tasks.remove(&id) {
-                                        this.side.open_tasks.insert(id.clone());
-                                        this.side.task_outputs.extend(
-                                            this.session
-                                                .task_output(&id)
-                                                .map(|out| (id.clone(), out)),
-                                        );
-                                    } else {
-                                        this.side.task_outputs.remove(&id);
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(Icon::new(icon).small().text_color(if t.running {
-                                    p.text
-                                } else {
-                                    p.faint
-                                }))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .when(t.kind == TaskKind::Shell, |d| {
-                                                    d.font_family(mono.clone()).text_xs()
-                                                })
-                                                .child(t.title.clone()),
-                                        )
-                                        .child(div().text_xs().text_color(p.faint).child(format!(
-                                            "{} · {}{owner}",
-                                            t.kind.label(),
-                                            task_status(t)
-                                        ))),
-                                )
-                                .when(t.running, |row| {
-                                    row.child(
-                                        Button::new(("stop-task", i))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::new(IconName::Square).size_3())
-                                            .tooltip("Stop")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.session.stop_task(&stop_id);
-                                                this.refresh_tasks(cx);
-                                            })),
-                                    )
-                                }),
+                            Icon::new(if self.side.older_tasks {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .xsmall(),
                         )
-                        .when(open && t.kind == TaskKind::Shell, |col| {
-                            col.child(
-                                div()
-                                    .id(("task-output", i))
-                                    .max_h(px(320.))
-                                    .overflow_y_scroll()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded(px(8.))
-                                    .bg(p.raised)
-                                    .text_xs()
-                                    .font_family(mono.clone())
-                                    .text_color(p.muted)
-                                    .child(match self.side.task_outputs.get(&t.id) {
-                                        Some(out) if !out.is_empty() => {
-                                            transcript::last_lines(out, 40)
-                                        }
-                                        _ => "(no output yet)".to_string(),
-                                    }),
-                            )
-                        })
-                })),
-        )
+                        .child(label)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.side.older_tasks = !this.side.older_tasks;
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        div()
+            .id("tasks")
+            .size_full()
+            .overflow_y_scroll()
+            .child(list)
+            .into_any_element()
+    }
+
+    /// One task: its mark, icon and title, a line saying what it is, and
+    /// how long it ran; a running one has a Stop. `depth` 1 sits under the
+    /// agent above it.
+    fn task_row(
+        &self,
+        t: &TaskInfo,
+        depth: usize,
+        ix: usize,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mono = cx.theme().mono_font_family.clone();
+        let open = self.side.open_tasks.contains(&t.id);
+        let (id, stop_id) = (t.id.clone(), t.id.clone());
+        // An agent of this session has a transcript to open.
+        let transcript = t.kind == TaskKind::Agent && self.views.agents.contains_key(&t.id);
+        let expands = t.kind == TaskKind::Shell;
+        let icon = match t.kind {
+            TaskKind::Shell => Lucide::Terminal,
+            TaskKind::Agent => Lucide::Sparkles,
+            TaskKind::Workflow => Lucide::GitBranch,
+        };
+        // The line under the title: a shell's command, an agent's type and
+        // model.
+        let detail: Option<(String, bool)> = match t.kind {
+            TaskKind::Shell if !t.command.is_empty() => Some((t.command.clone(), true)),
+            TaskKind::Shell => None,
+            TaskKind::Agent => {
+                let mut bits = Vec::new();
+                if !t.agent_type.is_empty() {
+                    bits.push(t.agent_type.clone());
+                }
+                if !t.model.is_empty() && t.model != self.provider.model {
+                    bits.push(t.model.clone());
+                }
+                (!bits.is_empty()).then(|| (bits.join(" · "), false))
+            }
+            TaskKind::Workflow => Some(("Workflow".into(), false)),
+        };
+        let (label, tone) = if t.running {
+            (task_time(t), p.faint)
+        } else if t.failed() {
+            let what = if t.status.starts_with("exit") {
+                t.status.clone()
+            } else {
+                "Failed".into()
+            };
+            (format!("{what} · {}", task_time(t)), p.danger)
+        } else if t.stopped() {
+            (format!("Stopped · {}", task_time(t)), p.faint)
+        } else {
+            (task_time(t), p.faint)
+        };
+        let shell_title = t.kind == TaskKind::Shell && t.command.is_empty();
+        let title = if t.title.is_empty() {
+            t.kind.label().to_string()
+        } else {
+            t.title.lines().next().unwrap_or("").to_string()
+        };
+        let row = h_flex()
+            .id(("task", ix))
+            .h(px(40.))
+            .pl(px(8. + 18. * depth as f32))
+            .pr_1()
+            .gap_2()
+            .rounded_lg()
+            .cursor_pointer()
+            .hover(|r| r.bg(p.hover))
+            .when(open, |r| r.bg(p.hover))
+            .when(transcript, |row| {
+                row.tooltip(|window, cx| Tooltip::new("Open this agent").build(window, cx))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if transcript {
+                    return this.open_agent(&id, window, cx);
+                }
+                if !expands {
+                    return;
+                }
+                if !this.side.open_tasks.remove(&id) {
+                    this.side.open_tasks.insert(id.clone());
+                    this.side
+                        .task_outputs
+                        .extend(this.session.task_output(&id).map(|out| (id.clone(), out)));
+                } else {
+                    this.side.task_outputs.remove(&id);
+                }
+                cx.notify();
+            }))
+            .child(task_mark(t, p))
+            .child(
+                Icon::new(icon)
+                    .small()
+                    .text_color(if t.running { p.muted } else { p.faint }),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .when(shell_title, |d| d.font_family(mono.clone()).text_xs())
+                            .when(!t.running, |d| d.text_color(p.muted))
+                            .child(title),
+                    )
+                    .when_some(detail, |col, (text, code)| {
+                        col.child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(p.faint)
+                                .when(code, |d| d.font_family(mono.clone()))
+                                .child(text),
+                        )
+                    }),
+            )
+            .child(div().flex_none().text_xs().text_color(tone).child(label))
+            .when(t.running, |row| {
+                row.child(
+                    Button::new(("stop-task", ix))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::new(IconName::Square).size_3())
+                        .tooltip("Stop")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.session.stop_task(&stop_id);
+                            this.refresh_tasks(cx);
+                        })),
+                )
+            });
+        v_flex()
+            .gap_1()
+            .child(row)
+            .when(open && expands, |col| {
+                let out = self.side.task_outputs.get(&t.id);
+                let text = match out {
+                    Some(out) if !out.trim().is_empty() => transcript::last_lines(out, 40),
+                    // Nothing yet is only true while it runs.
+                    _ if t.running => "Waiting for output…".to_string(),
+                    _ => "No output".to_string(),
+                };
+                let empty = out.is_none_or(|o| o.trim().is_empty());
+                col.child(
+                    div().pl(px(8. + 18. * (depth + 1) as f32)).child(
+                        div()
+                            .id(("task-output", ix))
+                            .max_h(px(320.))
+                            .overflow_y_scroll()
+                            .px_3()
+                            .py_2()
+                            .rounded_lg()
+                            .bg(p.surface)
+                            .text_xs()
+                            .font_family(mono)
+                            .text_color(if empty { p.faint } else { p.muted })
+                            .child(text),
+                    ),
+                )
+            })
+            .into_any_element()
     }
 }
 
@@ -944,7 +1160,47 @@ mod tests {
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
-    use super::{build_tree, fenced, visible_rows};
+    use agentex_core::tasks::{TaskInfo, TaskKind, TaskParent};
+
+    use super::{build_tree, fenced, task_groups, visible_rows};
+
+    fn task(id: &str, kind: TaskKind, running: bool, parent: Option<&str>) -> TaskInfo {
+        TaskInfo {
+            id: id.into(),
+            kind,
+            running,
+            started_ms: 1000,
+            ended_ms: if running { 0 } else { 2000 },
+            parent: parent.map(|p| TaskParent {
+                id: p.into(),
+                title: p.into(),
+            }),
+            ..TaskInfo::default()
+        }
+    }
+
+    #[test]
+    fn groups_put_running_first_and_children_under_their_agent() {
+        let mut old = task("old", TaskKind::Agent, false, None);
+        old.ended_ms = 3000;
+        let tasks = vec![
+            task("done-shell", TaskKind::Shell, false, None),
+            old,
+            task("ag", TaskKind::Agent, true, None),
+            task("sh", TaskKind::Shell, true, Some("ag")),
+            // The agent ended, its shell goes on.
+            task("fin", TaskKind::Agent, false, None),
+            task("fin-sh", TaskKind::Shell, true, Some("fin")),
+            task("orphan", TaskKind::Shell, false, Some("gone")),
+        ];
+        let (running, done) = task_groups(&tasks);
+        let ids = |gs: &[super::Group]| -> Vec<(usize, Vec<usize>)> {
+            gs.iter().map(|g| (g.root, g.children.clone())).collect()
+        };
+        assert_eq!(ids(&running), [(2, vec![3]), (4, vec![5])]);
+        // Newest end first.
+        assert_eq!(ids(&done), [(1, vec![]), (0, vec![]), (6, vec![])]);
+    }
 
     #[test]
     fn tree_lists_folders_first_and_opens_on_demand() {

@@ -654,6 +654,9 @@ struct State {
     /// The background tasks of Claude Code subagents: agent id, description
     /// and the tasks themselves.
     claude: Vec<(String, String, crate::claude_code::Background)>,
+    /// The background shells of subagents (their own, apart from the
+    /// session's): agent id, description and the shells.
+    shells: Vec<(String, String, crate::shell::Shells)>,
     /// The `agent` call that started each agent, by agent id.
     calls: HashMap<String, String>,
     /// Bumped when the task list changes.
@@ -706,6 +709,9 @@ impl Registry {
         for (_, _, b) in &s.claude {
             b.set_signal(signal.clone());
         }
+        for (_, _, sh) in &s.shells {
+            sh.set_signal(signal.clone());
+        }
         s.signal = Some(signal);
     }
 
@@ -720,6 +726,20 @@ impl Registry {
         s.calls.clear();
         s.tasks.clear();
         s.claude.clear();
+        s.shells.clear();
+        s.bump();
+    }
+
+    /// Lists the background shells of subagent `id` (described as `title`)
+    /// under it; replaces what `id` had. Their ids are `id:shell_1`…, as
+    /// every agent numbers its shells from 1.
+    pub fn agent_shells(&self, id: &str, title: &str, shells: crate::shell::Shells) {
+        let mut s = self.0.lock().unwrap();
+        s.shells.retain(|(i, _, _)| i != id);
+        if let Some(signal) = &s.signal {
+            shells.set_signal(signal.clone());
+        }
+        s.shells.push((id.into(), title.into(), shells));
         s.bump();
     }
 
@@ -752,8 +772,7 @@ impl Registry {
             running: true,
             status: String::new(),
             started_ms: crate::session::now_ms(),
-            output: String::new(),
-            parent: None,
+            ..Default::default()
         };
         let task = Task {
             info,
@@ -767,12 +786,32 @@ impl Registry {
         stop
     }
 
+    /// Records a run of agent `id` starting, with its type and model for a
+    /// UI; see [`Self::start_task`].
+    pub fn start_agent(
+        &self,
+        id: &str,
+        title: &str,
+        agent_type: &str,
+        model: &str,
+    ) -> CancellationToken {
+        let stop = self.start_task(id, crate::tasks::TaskKind::Agent, title);
+        let mut s = self.0.lock().unwrap();
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.info.id == id) {
+            t.info.agent_type = agent_type.into();
+            t.info.model = model.into();
+        }
+        s.bump();
+        stop
+    }
+
     /// Records that task `id` ended, saying how.
     pub fn end_task(&self, id: &str, status: &str) {
         let mut s = self.0.lock().unwrap();
         if let Some(t) = s.tasks.iter_mut().find(|t| t.info.id == id) {
             t.info.running = false;
             t.info.status = status.to_string();
+            t.info.ended_ms = crate::session::now_ms();
             s.bump();
         }
     }
@@ -790,18 +829,42 @@ impl Registry {
                 t
             }));
         }
+        for (agent, title, shells) in &s.shells {
+            tasks.extend(shells.tasks().into_iter().map(|mut t| {
+                t.id = format!("{agent}:{}", t.id);
+                t.parent = Some(crate::tasks::TaskParent {
+                    id: agent.clone(),
+                    title: title.clone(),
+                });
+                t
+            }));
+        }
         tasks
     }
 
-    /// The output of Claude Code subagent task `id`.
+    /// The agent and shell ids of a subagent shell's task id.
+    fn shell_of<'a>(s: &'a State, id: &'a str) -> Option<(&'a crate::shell::Shells, &'a str)> {
+        let (agent, shell) = id.split_once(':')?;
+        let (_, _, shells) = s.shells.iter().find(|(a, _, _)| a == agent)?;
+        Some((shells, shell))
+    }
+
+    /// The output of a subagent's task `id`: a shell's, or a Claude Code
+    /// task's.
     pub fn task_output(&self, id: &str) -> Option<String> {
         let s = self.0.lock().unwrap();
+        if let Some((shells, shell)) = Self::shell_of(&s, id) {
+            return shells.output(shell);
+        }
         s.claude.iter().find_map(|(_, _, b)| b.output(id))
     }
 
     /// Stops task `id`; false if it isn't running.
     pub fn stop_task(&self, id: &str) -> bool {
         let s = self.0.lock().unwrap();
+        if let Some((shells, shell)) = Self::shell_of(&s, id) {
+            return shells.stop(shell);
+        }
         match s.tasks.iter().find(|t| t.info.id == id && t.info.running) {
             Some(t) => {
                 t.stop.cancel();
@@ -1380,6 +1443,60 @@ mod tests {
         assert_eq!(r.call_of("agent_2").as_deref(), Some("call_9"));
         r.reset();
         assert_eq!(r.call_of("agent_2"), None);
+    }
+
+    #[test]
+    fn an_agent_sent_a_message_runs_again_and_can_be_stopped() {
+        let r = Registry::default();
+        // Foreground or background: the same record.
+        let first = r.start_agent("agent_1", "review", "reviewer", "opus");
+        let t = &r.tasks()[0];
+        assert!(t.running);
+        assert_eq!(
+            (t.agent_type.as_str(), t.model.as_str()),
+            ("reviewer", "opus")
+        );
+        r.end_task("agent_1", "finished");
+        assert!(!r.tasks()[0].running && r.tasks()[0].status == "finished");
+        // send_message resumes it: it is running, with no status.
+        let second = r.start_agent("agent_1", "review", "reviewer", "opus");
+        let t = &r.tasks()[0];
+        assert!(t.running && t.status.is_empty());
+        assert_eq!(r.tasks().len(), 1);
+        assert!(r.stop_task("agent_1"));
+        assert!(second.is_cancelled() && !first.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn a_subagents_shells_are_listed_under_it() {
+        let r = Registry::default();
+        r.start_agent("agent_1", "review", "reviewer", "");
+        let shells = crate::shell::Shells::default();
+        r.agent_shells("agent_1", "review", shells.clone());
+        let dir = std::env::temp_dir();
+        // The session's own shell has the same first id.
+        let own = crate::shell::Shells::default();
+        let own_id = own.start("true", &dir).unwrap();
+        assert_eq!(own_id, "shell_1");
+        let id = shells
+            .start_described("echo hi; sleep 30", "Watch CI", &dir)
+            .unwrap();
+        let tasks = r.tasks();
+        let t = tasks.iter().find(|t| t.title == "Watch CI").unwrap();
+        assert_eq!(t.id, format!("agent_1:{id}"));
+        assert_eq!(t.parent.as_ref().map(|p| p.id.as_str()), Some("agent_1"));
+        assert!(t.running && t.command == "echo hi; sleep 30");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !r.task_output(&t.id).is_some_and(|o| o.contains("hi")) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("its output is read through the agent");
+        assert!(r.stop_task(&t.id));
+        assert_eq!(r.task_output("agent_1:nope"), None);
+        r.reset();
+        assert!(r.tasks().is_empty());
     }
 
     #[test]
