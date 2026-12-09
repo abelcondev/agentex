@@ -981,11 +981,25 @@ mod tests {
         let dir = tmp("builtin");
         let config = dir.join("config");
         let builtins = dir.join("builtin");
+        // A user plugin that sorts before both built-ins by name.
+        write(
+            &config.join("plugins/aaa-user/.claude-plugin/plugin.json"),
+            r#"{"name":"aaa-user"}"#,
+        );
         let plugins = discover_from(&config, Some(&builtins));
         let p = plugins.find("chrome-devtools").unwrap();
         assert_eq!(p.id, "chrome-devtools@builtin");
         assert!(p.builtin && !p.enabled);
-        assert!(plugins.plugins[0].builtin, "built-ins come first");
+        let ids: Vec<_> = plugins.plugins.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "agent-browser@builtin",
+                "chrome-devtools@builtin",
+                "aaa-user@inline"
+            ],
+            "built-ins come first, then the others"
+        );
         let start = builtins.join("chrome-devtools/scripts/start.sh");
         #[cfg(unix)]
         {
