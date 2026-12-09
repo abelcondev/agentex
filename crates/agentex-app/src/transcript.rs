@@ -715,6 +715,11 @@ impl AgentexApp {
                                     .xsmall()
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
+                                            // A task made in this folder: it
+                                            // comes back to the list if it was
+                                            // removed from it.
+                                            let cwd = this.cwd.clone();
+                                            this.unhide_project(&cwd, cx);
                                             this.session.send(Command::Fork(fork_at.flatten()));
                                             cx.notify();
                                         },
@@ -1040,6 +1045,10 @@ impl AgentexApp {
                             .tooltip("Go on in a new session from before this prompt; this one is kept as it is")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.rewind_menu = None;
+                                // A task made in this folder: it comes back
+                                // to the list if it was removed from it.
+                                let cwd = this.cwd.clone();
+                                this.unhide_project(&cwd, cx);
                                 this.session.send(Command::Fork(Some(id)));
                                 cx.notify();
                             })),

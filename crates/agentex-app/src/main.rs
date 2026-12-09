@@ -196,6 +196,13 @@ struct AgentexApp {
     sidebar_width: Pixels,
     /// Projects whose sessions the sidebar hides.
     collapsed_projects: std::collections::HashSet<PathBuf>,
+    /// Folders the task list leaves out, as saved; a folder comes back when
+    /// it is opened or a task is made in it.
+    hidden_folders: Vec<PathBuf>,
+    /// Tasks deleted while their agent still worked: a cancelled turn saves
+    /// the session when it ends, so the file goes once it has, and the task
+    /// stays out of the list meanwhile.
+    deleting: std::collections::HashSet<String>,
     /// The task search field, while it is open.
     sidebar_search: Option<Entity<InputState>>,
     /// The session being renamed in the sidebar, and its name field.
@@ -343,6 +350,12 @@ impl AgentexApp {
             std::process::exit(1)
         });
         let provider = config.provider(None).expect("default provider");
+        // The folder the app starts in is in use, so it is listed even if it
+        // was removed from the list before.
+        let mut hidden_folders = launch::hidden_folders();
+        if hidden_folders.contains(&cwd) {
+            hidden_folders = launch::unhide_folder(&cwd);
+        }
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 10)
@@ -398,6 +411,8 @@ impl AgentexApp {
             sidebar_open: true,
             sidebar_width: style::SIDEBAR_WIDTH,
             collapsed_projects: Default::default(),
+            hidden_folders,
+            deleting: Default::default(),
             sidebar_search: None,
             renaming: None,
             nav_back: Vec::new(),
@@ -603,6 +618,8 @@ impl AgentexApp {
         self.next_token += 1;
         let token = self.next_token;
         let (session_id, cwd, mode) = (agent.session_id.clone(), agent.cwd.clone(), agent.mode);
+        // Opened, or made here: a folder removed from the list comes back.
+        self.unhide_project(&cwd, cx);
         let (todos, usage, context_tokens) =
             (agent.todos().to_vec(), agent.usage, agent.context_tokens);
         let (session, events) = Self::start_session(&self.rt, agent, token, cx);
@@ -702,6 +719,9 @@ impl AgentexApp {
         // Left while it worked: it comes back as it is now.
         if let Some(at) = self.parked.iter().position(|c| c.session_id == id) {
             let mut c = self.parked.remove(at);
+            // Opened again: its folder comes back to the list if it was removed.
+            let cwd = c.cwd.clone();
+            self.unhide_project(&cwd, cx);
             self.swap_conv(&mut c);
             self.leave(c);
             self.after_switch(cx);
@@ -823,6 +843,10 @@ impl AgentexApp {
             }
             self.input.update(cx, |s, cx| s.set_value("", window, cx));
             let attachments = std::mem::take(&mut self.attachments);
+            // More work in this folder: it comes back to the list if it was
+            // removed from it.
+            let cwd = self.cwd.clone();
+            self.unhide_project(&cwd, cx);
             let pending = self.session.follow_up(
                 Prompt {
                     text: text.clone(),
@@ -879,6 +903,10 @@ impl AgentexApp {
                 match id {
                     Ok(id) => {
                         self.input.update(cx, |s, cx| s.set_value("", window, cx));
+                        // A task made in this folder: it comes back to the
+                        // list if it was removed from it.
+                        let cwd = self.cwd.clone();
+                        self.unhide_project(&cwd, cx);
                         self.session.send(Command::Fork(id));
                     }
                     Err(_) => self.items.push(Item::Error(
@@ -902,6 +930,10 @@ impl AgentexApp {
             return;
         }
         let attached = std::mem::take(&mut self.attachments);
+        // A task made in this folder: it comes back to the list if it was
+        // removed from it.
+        let cwd = self.cwd.clone();
+        self.unhide_project(&cwd, cx);
         self.items.push(Item::User {
             text: text.clone().into(),
             images: attached.iter().map(|a| a.preview.clone()).collect(),

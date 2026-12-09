@@ -2,16 +2,22 @@
 //! task list (projects, each with its sessions), and settings at the foot.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui_kit::component::{
-    Icon,
-    menu::{DropdownMenu, PopupMenuItem},
+    Icon, WindowExt,
+    button::ButtonVariant,
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     spinner::Spinner,
 };
 
 use super::*;
 use crate::icons::Lucide;
 use crate::style::{self, Palette};
+
+/// What a project row's menu is built from: one builder, shared by its ⋯
+/// button and by right-clicking the row.
+type ProjectMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// Dragging the sidebar's right edge.
 #[derive(Clone)]
@@ -84,14 +90,19 @@ pub(crate) struct Project<'a> {
 
 /// Groups `sessions` by folder, the folder with the newest session first.
 /// `current` is listed even without sessions, so a new project shows up.
+/// Folders in `hidden` are left out: the task list shows no project for them.
 pub(crate) fn projects<'a>(
     sessions: &'a [SessionMeta],
     current: &Path,
     filter: &str,
+    hidden: &[PathBuf],
 ) -> Vec<Project<'a>> {
     let filter = filter.trim().to_lowercase();
     let mut out: Vec<Project<'a>> = Vec::new();
     for s in sessions {
+        if hidden.contains(&s.cwd) {
+            continue;
+        }
         if !filter.is_empty() && !s.title.to_lowercase().contains(&filter) {
             continue;
         }
@@ -103,7 +114,10 @@ pub(crate) fn projects<'a>(
             }),
         }
     }
-    if filter.is_empty() && !out.iter().any(|p| p.cwd == current) {
+    if filter.is_empty()
+        && !hidden.iter().any(|d| d == current)
+        && !out.iter().any(|p| p.cwd == current)
+    {
         out.insert(
             0,
             Project {
@@ -113,6 +127,23 @@ pub(crate) fn projects<'a>(
         );
     }
     out
+}
+
+/// `projects` for the home-screen project picker. Unlike the sidebar, the
+/// folder currently open is always listed — even if it was removed from the
+/// task list — so the picker still shows the active project. Other hidden
+/// folders stay hidden.
+pub(crate) fn projects_for_picker<'a>(
+    sessions: &'a [SessionMeta],
+    current: &Path,
+    hidden: &[PathBuf],
+) -> Vec<Project<'a>> {
+    let hidden: Vec<PathBuf> = hidden
+        .iter()
+        .filter(|dir| dir.as_path() != current)
+        .cloned()
+        .collect();
+    projects(sessions, current, "", &hidden)
 }
 
 /// The folder's name, or its whole path when it has none (`/`).
@@ -144,6 +175,9 @@ impl AgentexApp {
     /// Re-reads the saved sessions.
     pub(crate) fn refresh_sessions(&mut self) {
         let mut list = session::list(None);
+        // Deleted while its agent still worked: it is gone, though its file
+        // is not yet.
+        list.retain(|m| !self.deleting.contains(&m.id));
         // A task on its first turn isn't saved yet: list it anyway, so it
         // can be gone back to while it works.
         let open =
@@ -361,6 +395,166 @@ impl AgentexApp {
         cx.notify();
     }
 
+    /// Takes a folder out of the task list: its tasks and files stay, and it
+    /// comes back when it is opened or a task is made in it.
+    pub(crate) fn hide_project(&mut self, cwd: &Path, cx: &mut Context<Self>) {
+        if !self.hidden_folders.iter().any(|d| d == cwd) {
+            self.hidden_folders = launch::hide_folder(cwd);
+        }
+        self.collapsed_projects.remove(cwd);
+        cx.notify();
+    }
+
+    /// Puts a folder back in the task list, if it was taken out.
+    pub(crate) fn unhide_project(&mut self, cwd: &Path, cx: &mut Context<Self>) {
+        if self.hidden_folders.iter().any(|d| d == cwd) {
+            self.hidden_folders = launch::unhide_folder(cwd);
+            cx.notify();
+        }
+    }
+
+    /// Asks before deleting every task in `cwd`.
+    pub(crate) fn confirm_delete_project(
+        &mut self,
+        cwd: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tasks = self.sessions.iter().filter(|s| s.cwd == cwd).count();
+        if tasks == 0 {
+            return;
+        }
+        let this = cx.entity().downgrade();
+        let target = cwd.to_path_buf();
+        let (name, count) = (folder_name(cwd), tasks);
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, target) = (this.clone(), target.clone());
+            alert
+                .title(format!("Delete all tasks in {name}?"))
+                .description(format!(
+                    "This deletes {count} {} in this folder, the open one and any still working \
+                     included. The folder and its files stay. This can't be undone.",
+                    if count == 1 { "task" } else { "tasks" }
+                ))
+                .show_cancel(true)
+                .ok_text("Delete all")
+                .ok_variant(ButtonVariant::Danger)
+                .on_ok(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.delete_project_tasks(&target, cx));
+                    true
+                })
+        });
+    }
+
+    /// Deletes every task in `cwd`, the open and the parked ones included;
+    /// the folder and its files stay.
+    pub(crate) fn delete_project_tasks(&mut self, cwd: &Path, cx: &mut Context<Self>) {
+        let mut ids: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| s.cwd == cwd)
+            .map(|s| s.id.clone())
+            .collect();
+        // A conversation left working here is a task too, saved or not: it
+        // would save itself again when it ends.
+        for c in &self.parked {
+            if c.cwd == cwd && !ids.contains(&c.session_id) {
+                ids.push(c.session_id.clone());
+            }
+        }
+        // The open conversation goes last: what replaces it is a new task.
+        let open_id = self.session_id.clone();
+        let open = self.cwd == cwd || ids.contains(&open_id);
+        let mut failures = Vec::new();
+        for id in &ids {
+            if *id == open_id {
+                continue;
+            }
+            match self.parked.iter().position(|c| c.session_id == *id) {
+                // Waiting on a card, working, or with background work: that
+                // ends too.
+                Some(at) => {
+                    let c = self.parked.remove(at);
+                    self.remove_when_idle(c.session, id.clone(), cx);
+                }
+                None => {
+                    if let Err(e) = session::remove(id) {
+                        failures.push(format!("could not delete the task: {e:#}"));
+                    }
+                }
+            }
+            self.forget_task(id);
+        }
+        if open {
+            // What it was doing ends, and a new task takes its place.
+            let old_session = self.session.clone();
+            self.session.cancel();
+            self.reset(None, cx);
+            // A cancelled turn saves the session when it ends, which would
+            // bring the task back: its file goes once the agent has.
+            let parked = self
+                .parked
+                .iter()
+                .position(|c| c.session_id == open_id)
+                .map(|at| self.parked.remove(at).session);
+            self.remove_when_idle(parked.unwrap_or(old_session), open_id.clone(), cx);
+            self.forget_task(&open_id);
+        }
+        // `reset` above replaces the open conversation's items; report the
+        // failures on the new conversation instead of losing them.
+        if !failures.is_empty() {
+            self.items.push(Item::Error(failures.join("\n")));
+        }
+        self.refresh_sessions();
+        cx.notify();
+    }
+
+    /// Drops what remembers a task: Back and Forward, its bell entry, the
+    /// transcripts of its agents, and a rename in progress.
+    fn forget_task(&mut self, id: &str) {
+        self.nav_back.retain(|s| s != id);
+        self.nav_forward.retain(|s| s != id);
+        self.inbox.forget(id);
+        self.saved_views.retain(|(saved, _)| saved != id);
+        if self
+            .renaming
+            .as_ref()
+            .is_some_and(|(renaming, _)| renaming == id)
+        {
+            self.renaming = None;
+        }
+    }
+
+    /// Stops a session's agent and deletes its file once the agent has ended:
+    /// a cancelled turn saves the session when it ends, which would bring the
+    /// task back.
+    fn remove_when_idle(&mut self, session: SessionHandle, id: String, cx: &mut Context<Self>) {
+        self.deleting.insert(id.clone());
+        session.cancel();
+        cx.spawn(async move |this, cx| {
+            let idle =
+                tokio::time::timeout(std::time::Duration::from_secs(30), session.idle()).await;
+            if idle.is_err() {
+                eprintln!("session {id} did not go idle within 30s; deleting its file anyway");
+            }
+            // Ending the session loop ends its background agents too.
+            drop(session);
+            let _ = session::remove(&id);
+            // What it had queued may save the session once more as the loop
+            // ends: take the file out again when it has had time to.
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(500))
+                .await;
+            let _ = session::remove(&id);
+            let _ = this.update(cx, |this, cx| {
+                this.deleting.remove(&id);
+                this.refresh_sessions();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Opens a session and forks it: the copy goes on, the original stays.
     pub(crate) fn fork_session(&mut self, id: &str, cx: &mut Context<Self>) {
         if id != self.session_id {
@@ -369,6 +563,10 @@ impl AgentexApp {
         if self.running || id != self.session_id {
             return;
         }
+        // The copy is a task in this folder: it comes back to the list if it
+        // was removed from it.
+        let cwd = self.cwd.clone();
+        self.unhide_project(&cwd, cx);
         self.session.send(Command::Fork(None));
     }
 
@@ -406,7 +604,7 @@ impl AgentexApp {
             .as_ref()
             .map(|s| s.read(cx).value().to_string())
             .unwrap_or_default();
-        let projects = projects(&self.sessions, &self.cwd, &filter);
+        let projects = projects(&self.sessions, &self.cwd, &filter, &self.hidden_folders);
         let controls = self.drag_area(
             h_flex()
                 .id("sidebar-controls")
@@ -608,69 +806,107 @@ impl AgentexApp {
         let group = SharedString::from(format!("project-{ix}"));
         let toggle_cwd = project.cwd.clone();
         let new_cwd = project.cwd.clone();
-        v_flex()
-            .child(
-                h_flex()
-                    .id(("project", ix))
-                    .group(group.clone())
-                    .h(px(32.))
-                    .px_2()
-                    .gap_2()
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .text_color(p.muted)
-                    .hover(|d| d.bg(p.hover))
-                    .child(
-                        Icon::new(if collapsed {
-                            IconName::Folder
-                        } else {
-                            IconName::FolderOpen
-                        })
-                        .small(),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(folder_name(&project.cwd)),
-                    )
-                    .children(
-                        collapsed
-                            .then(|| {
-                                project
-                                    .sessions
-                                    .iter()
-                                    .filter_map(|m| self.status(&m.id))
-                                    .min()
-                            })
-                            .flatten()
-                            .map(|s| status_mark(s, ("project-pulse", ix), p)),
-                    )
-                    .child(
-                        div().invisible().group_hover(group, |s| s.visible()).child(
-                            icon_button(("project-new", ix), IconName::Plus, "New task")
-                                .xsmall()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.new_task_in(Some(new_cwd.clone()), cx)
-                                })),
-                        ),
-                    )
-                    .tooltip({
-                        let path = project.cwd.display().to_string();
-                        move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(path.clone())
-                                .build(window, cx)
-                        }
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.collapsed_projects.remove(&toggle_cwd) {
-                            this.collapsed_projects.insert(toggle_cwd.clone());
-                        }
-                        cx.notify();
-                    })),
+        // One menu, opened from the ⋯ button or by right-clicking the row.
+        let this = cx.entity().downgrade();
+        let menu_cwd = project.cwd.clone();
+        let has_tasks = !project.sessions.is_empty();
+        let menu: ProjectMenu = Rc::new(move |menu, _, _| {
+            let (hide, delete) = (this.clone(), this.clone());
+            let (a, b) = (menu_cwd.clone(), menu_cwd.clone());
+            menu.item(
+                PopupMenuItem::new("Remove from list")
+                    .icon(Lucide::EyeOff)
+                    .on_click(move |_, _, cx| {
+                        let _ = hide.update(cx, |this, cx| this.hide_project(&a, cx));
+                    }),
             )
+            .separator()
+            .item(
+                PopupMenuItem::new("Delete all tasks…")
+                    .icon(Lucide::Trash)
+                    .danger()
+                    .disabled(!has_tasks)
+                    .on_click(move |_, window, cx| {
+                        let _ = delete
+                            .update(cx, |this, cx| this.confirm_delete_project(&b, window, cx));
+                    }),
+            )
+        });
+        let (button_menu, row_menu) = (menu.clone(), menu);
+        let row = h_flex()
+            .id(("project", ix))
+            .group(group.clone())
+            .h(px(32.))
+            .px_2()
+            .gap_2()
+            .rounded_lg()
+            .cursor_pointer()
+            .text_color(p.muted)
+            .hover(|d| d.bg(p.hover))
+            .child(
+                Icon::new(if collapsed {
+                    IconName::Folder
+                } else {
+                    IconName::FolderOpen
+                })
+                .small(),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(folder_name(&project.cwd)),
+            )
+            .children(
+                collapsed
+                    .then(|| {
+                        project
+                            .sessions
+                            .iter()
+                            .filter_map(|m| self.status(&m.id))
+                            .min()
+                    })
+                    .flatten()
+                    .map(|s| status_mark(s, ("project-pulse", ix), p)),
+            )
+            .child(
+                div()
+                    .invisible()
+                    .group_hover(group.clone(), |s| s.visible())
+                    .child(
+                        icon_button(("project-new", ix), IconName::Plus, "New task")
+                            .xsmall()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.new_task_in(Some(new_cwd.clone()), cx)
+                            })),
+                    ),
+            )
+            .child(
+                div().invisible().group_hover(group, |s| s.visible()).child(
+                    Button::new(("project-menu", ix))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Ellipsis)
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
+                ),
+            )
+            .tooltip({
+                let path = project.cwd.display().to_string();
+                move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(path.clone()).build(window, cx)
+                }
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.collapsed_projects.remove(&toggle_cwd) {
+                    this.collapsed_projects.insert(toggle_cwd.clone());
+                }
+                cx.notify();
+            }));
+        v_flex()
+            .child(row.context_menu(move |menu, window, cx| row_menu(menu, window, cx)))
             .when(!collapsed, |col| {
                 col.children(
                     project
@@ -812,11 +1048,11 @@ fn nav_row(
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use agentex_core::session::SessionMeta;
 
-    use super::{folder_name, projects, title_of};
+    use super::{folder_name, projects, projects_for_picker, title_of};
 
     fn meta(id: &str, cwd: &str, title: &str) -> SessionMeta {
         SessionMeta {
@@ -837,7 +1073,7 @@ mod tests {
             meta("b", "/w/two", "add docs"),
             meta("c", "/w/one", "refactor"),
         ];
-        let got = projects(&sessions, Path::new("/w/one"), "");
+        let got = projects(&sessions, Path::new("/w/one"), "", &[]);
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].cwd, Path::new("/w/one"));
         let ids: Vec<_> = got[0].sessions.iter().map(|s| s.id.as_str()).collect();
@@ -848,7 +1084,7 @@ mod tests {
     #[test]
     fn the_current_folder_is_listed_without_sessions() {
         let sessions = [meta("a", "/w/one", "x")];
-        let got = projects(&sessions, Path::new("/w/new"), "");
+        let got = projects(&sessions, Path::new("/w/new"), "", &[]);
         assert_eq!(got[0].cwd, Path::new("/w/new"));
         assert!(got[0].sessions.is_empty());
         assert_eq!(got.len(), 2);
@@ -860,9 +1096,45 @@ mod tests {
             meta("a", "/w/one", "Fix Login"),
             meta("b", "/w/two", "docs"),
         ];
-        let got = projects(&sessions, Path::new("/w/new"), "login");
+        let got = projects(&sessions, Path::new("/w/new"), "login", &[]);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].sessions[0].id, "a");
+    }
+
+    #[test]
+    fn hidden_folders_are_left_out() {
+        let sessions = [
+            meta("a", "/w/one", "fix login"),
+            meta("b", "/w/two", "add docs"),
+        ];
+        let hidden = [PathBuf::from("/w/one")];
+        let got = projects(&sessions, Path::new("/w/new"), "", &hidden);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].cwd, Path::new("/w/new"));
+        assert_eq!(got[1].cwd, Path::new("/w/two"));
+        // Searching doesn't bring a hidden folder back either.
+        let got = projects(&sessions, Path::new("/w/one"), "login", &hidden);
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn hiding_the_current_folder_leaves_it_out() {
+        let sessions = [meta("a", "/w/one", "x")];
+        let hidden = [PathBuf::from("/w/one")];
+        let got = projects(&sessions, Path::new("/w/one"), "", &hidden);
+        assert!(got.is_empty());
+    }
+
+    #[test]
+    fn picker_keeps_the_hidden_current_folder_but_not_other_hidden_folders() {
+        let sessions = [
+            meta("a", "/w/other", "hidden elsewhere"),
+            meta("b", "/w/current", "open task"),
+        ];
+        let hidden = [PathBuf::from("/w/current"), PathBuf::from("/w/other")];
+        let got = projects_for_picker(&sessions, Path::new("/w/current"), &hidden);
+        assert!(got.iter().any(|p| p.cwd == Path::new("/w/current")));
+        assert!(!got.iter().any(|p| p.cwd == Path::new("/w/other")));
     }
 
     #[test]
