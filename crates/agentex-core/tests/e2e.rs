@@ -4128,6 +4128,69 @@ async fn interrupt_and_send_runs_the_waiting_message_now() {
 }
 
 #[tokio::test]
+async fn a_plain_stop_after_a_send_now_still_gives_the_messages_back() {
+    let dir = TempDir::new();
+    let call = |id: &str, command: &str| {
+        Reply::Sse(anthropic(
+            [
+                a_start(10),
+                a_tool(0, id, "bash", &[&format!(r#"{{"command": "{command}"}}"#)]),
+                a_stop("tool_use", 5),
+            ]
+            .concat(),
+        ))
+    };
+    let mock = MockProvider::start(vec![
+        call("toolu_1", "echo hi"),
+        call("toolu_2", "sleep 100"),
+    ])
+    .await;
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("first".into()));
+    let mut events: Vec<String> = Vec::new();
+    let mut asks = 0;
+    let dropped = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("the session settled")
+            .expect("the session lives");
+        if let AgentEvent::PermissionRequest { reply, .. } = ev {
+            asks += 1;
+            if asks == 1 {
+                // Send "now" right away; "keep" waits for the next turn.
+                session.follow_up("keep".into(), Followup::Queue);
+                let now = session.follow_up("now".into(), Followup::Queue);
+                assert!(session.interrupt_and_send(now.id));
+            } else {
+                // The turn "now" started: a plain stop gives the rest back.
+                session.follow_up("later".into(), Followup::Queue);
+                session.cancel();
+            }
+            let _ = reply.send(Decision::Allow);
+            continue;
+        }
+        let Some(desc) = describe(&ev) else { continue };
+        if let AgentEvent::FollowupsDropped(d) = ev {
+            assert_eq!(d.len(), 2, "{events:?}");
+            break desc;
+        }
+        events.push(desc);
+    };
+    assert!(!events.contains(&"dequeued:keep".to_string()), "{events:?}");
+    assert!(events.contains(&"dequeued:now".to_string()), "{events:?}");
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("dequeued:")).count(),
+        1,
+        "{events:?}"
+    );
+    // The send-now stopped the first turn, not the second: the plain stop
+    // that came later gave what still waited back.
+    assert_eq!(dropped, "dropped:keep|later", "{events:?}");
+    assert_eq!(mock.requests().len(), 2);
+}
+
+#[tokio::test]
 async fn manual_compact_passes_instructions_to_the_summary() {
     let dir = TempDir::new();
     let mock = MockProvider::start(vec![Reply::Sse(openai(
@@ -5325,6 +5388,55 @@ async fn claude_code_turns_it_starts_by_itself_run_live() {
     let events = allowed_events(&mut rx, 1).await;
     assert_eq!(events, ["turn_started", "text:reply:next", "turn_ended"]);
     assert!(rx.try_recv().is_err());
+}
+
+/// Stopping a turn Claude Code started for the user sends the waiting
+/// message as a turn of its own: it is not given back with the rest.
+#[tokio::test]
+async fn send_now_keeps_the_message_that_stops_a_turn_claude_code_started() {
+    let dir = TempDir::new();
+    let agent = fake_claude(&dir, FAKE_CLAUDE_BACKGROUND);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("late".into()));
+    let mut events: Vec<String> = Vec::new();
+    let mut started = 0;
+    let mut ended = 0;
+    let mut asked = false;
+    while ended < 3 {
+        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("the session settled")
+            .expect("the session lives");
+        let desc = describe(&ev);
+        if matches!(ev, AgentEvent::TurnStarted) {
+            started += 1;
+            // The second turn is nobody's prompt: the user asks for one
+            // waiting message while it runs.
+            if started == 2 && !asked {
+                asked = true;
+                let now = session.follow_up("now".into(), Followup::Queue);
+                assert!(session.interrupt_and_send(now.id));
+            }
+        }
+        if let Some(d) = desc {
+            if d == "turn_ended" {
+                ended += 1;
+            }
+            events.push(d);
+        }
+    }
+    assert!(asked, "{events:?}");
+    assert!(
+        !events.iter().any(|e| e.starts_with("dropped")),
+        "{events:?}"
+    );
+    assert_eq!(
+        events.iter().filter(|e| e.starts_with("dequeued")).count(),
+        1,
+        "{events:?}"
+    );
+    assert!(events.contains(&"dequeued:now".to_string()), "{events:?}");
+    assert!(events.contains(&"text:reply:now".to_string()), "{events:?}");
 }
 
 /// Runs `first`, waits `pause`, runs "after" and a last "again" on a fake

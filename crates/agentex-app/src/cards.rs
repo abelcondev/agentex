@@ -5,7 +5,7 @@
 //! numbered options (click, a digit, or arrows/Tab and Enter), a muted
 //! preview of what is asked about, and a keyboard hint over Confirm.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::icons::Lucide;
@@ -331,12 +331,14 @@ fn queued_label(mode: Followup, waiting: Option<&Waiting>) -> String {
 
 impl AgentexApp {
     /// The tool call the running turn is inside, if any: a call that has not
-    /// given its result yet, after the last message the user sent.
+    /// given its result yet, after the last message the user sent. With
+    /// parallel calls, the one running longest: it says what still blocks.
     fn running_tool(&self) -> Option<Waiting<'_>> {
+        let mut running: Option<(&str, &str, Instant)> = None;
         for item in self.items.iter().rev() {
             match item {
                 // An older turn's call, if its result never came.
-                Item::User { .. } => return None,
+                Item::User { .. } => break,
                 Item::Tool {
                     name,
                     summary,
@@ -344,16 +346,22 @@ impl AgentexApp {
                     started,
                     ..
                 } => {
-                    return Some(Waiting {
-                        name,
-                        summary,
-                        elapsed: started.elapsed(),
-                    });
+                    let earlier = match &running {
+                        Some((_, _, at)) => started < at,
+                        None => true,
+                    };
+                    if earlier {
+                        running = Some((name, summary, *started));
+                    }
                 }
                 _ => {}
             }
         }
-        None
+        running.map(|(name, summary, started)| Waiting {
+            name,
+            summary,
+            elapsed: started.elapsed(),
+        })
     }
 
     /// The messages waiting while the agent works.

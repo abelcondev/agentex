@@ -3576,17 +3576,35 @@ pub enum Command {
 #[derive(Clone)]
 pub struct SessionHandle {
     cmd: mpsc::UnboundedSender<Command>,
-    cancel: Arc<Mutex<CancellationToken>>,
+    /// The turn the loop is in, if any: what [`Self::cancel`] stops.
+    turn: Arc<Mutex<Turn>>,
     inbox: Inbox,
     subagents: Registry,
     shells: crate::shell::Shells,
-    /// Set by [`Self::interrupt_and_send`]: the turn being cancelled must
-    /// keep the waiting messages instead of giving them back.
-    send_now: Arc<AtomicBool>,
     /// Whether the session loop is running turns; see [`Self::working`].
     working: tokio::sync::watch::Sender<bool>,
     claude_tasks: crate::claude_code::Background,
     tasks_changed: crate::tasks::Signal,
+}
+
+/// The turn the session loop is in: the token that stops it and, for that
+/// turn alone, whether it was stopped to send a waiting message now.
+struct Turn {
+    token: CancellationToken,
+    /// Set by [`SessionHandle::interrupt_and_send`]: the turn must keep the
+    /// waiting messages instead of giving them back. A new turn starts with
+    /// its own flag, so a later stop behaves like any other.
+    send_now: Arc<AtomicBool>,
+}
+
+/// Installs `token` as the turn a stop acts on, with a fresh send-now flag.
+fn turn_of(slot: &Mutex<Turn>, token: &CancellationToken) -> Arc<AtomicBool> {
+    let send_now = Arc::new(AtomicBool::new(false));
+    *slot.lock().unwrap() = Turn {
+        token: token.clone(),
+        send_now: send_now.clone(),
+    };
+    send_now
 }
 
 /// Marks the session loop as working while it lives.
@@ -3612,10 +3630,11 @@ impl SessionHandle {
     ) -> (Self, mpsc::UnboundedReceiver<AgentEvent>) {
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
         let (ev_tx, ev_rx) = mpsc::unbounded_channel();
-        let cancel = Arc::new(Mutex::new(CancellationToken::new()));
-        let slot = cancel.clone();
-        let send_now = Arc::new(AtomicBool::new(false));
-        let keep = send_now.clone();
+        let turn = Arc::new(Mutex::new(Turn {
+            token: CancellationToken::new(),
+            send_now: Arc::new(AtomicBool::new(false)),
+        }));
+        let slot = turn.clone();
         let inbox = Inbox::default();
         agent.inbox = Some(inbox.clone());
         let queue = inbox.clone();
@@ -3639,8 +3658,7 @@ impl SessionHandle {
                 agent: &mut Agent,
                 first: Option<Prompt>,
                 queue: &Inbox,
-                slot: &Mutex<CancellationToken>,
-                send_now: &AtomicBool,
+                slot: &Mutex<Turn>,
                 ev_tx: &mpsc::UnboundedSender<AgentEvent>,
                 working: &tokio::sync::watch::Sender<bool>,
             ) {
@@ -3649,10 +3667,6 @@ impl SessionHandle {
                 let _working = Working::start(working);
                 let mut next = first;
                 loop {
-                    // Asks for the next message to run right after a
-                    // cancelled turn; stale before a turn, so only an
-                    // interrupt of that turn counts.
-                    send_now.store(false, Ordering::SeqCst);
                     let prompt = match next.take() {
                         Some(p) => Some(p),
                         None => match queue.pop() {
@@ -3669,7 +3683,9 @@ impl SessionHandle {
                         },
                     };
                     let token = CancellationToken::new();
-                    *slot.lock().unwrap() = token.clone();
+                    // Its own flag: only a stop asked of this turn keeps
+                    // what waits after it.
+                    let send_now = turn_of(slot, &token);
                     let ok = match prompt {
                         Some(p) => agent.run_turn(p, ev_tx, &token).await,
                         None => agent.run_notifications(ev_tx, &token).await,
@@ -3700,8 +3716,15 @@ impl SessionHandle {
                         if let Some(idle) = idle {
                             let _working = Working::start(&flag);
                             let token = CancellationToken::new();
-                            *slot.lock().unwrap() = token.clone();
+                            let send_now = turn_of(&slot, &token);
                             if !agent.claude_unprompted(idle, &ev_tx, &token).await {
+                                // Stopped to send a waiting message now: it
+                                // is sent by the `RunPending` that came with
+                                // the stop, so keep the rest.
+                                if token.is_cancelled() && send_now.swap(false, Ordering::SeqCst)
+                                {
+                                    continue;
+                                }
                                 let dropped = queue.take_all();
                                 if !dropped.is_empty() {
                                     let _ = ev_tx.send(AgentEvent::FollowupsDropped(dropped));
@@ -3723,7 +3746,7 @@ impl SessionHandle {
                         }
                         Command::Compact(instructions) => {
                             let token = CancellationToken::new();
-                            *slot.lock().unwrap() = token.clone();
+                            turn_of(&slot, &token);
                             agent
                                 .compact_claude_code(instructions.as_deref(), &ev_tx, &token)
                                 .await;
@@ -3734,17 +3757,17 @@ impl SessionHandle {
                 }
                 match cmd {
                     Command::Prompt(p) => {
-                        run(&mut agent, Some(p), &queue, &slot, &keep, &ev_tx, &flag).await
+                        run(&mut agent, Some(p), &queue, &slot, &ev_tx, &flag).await
                     }
                     Command::RunPending => {
-                        run(&mut agent, None, &queue, &slot, &keep, &ev_tx, &flag).await
+                        run(&mut agent, None, &queue, &slot, &ev_tx, &flag).await
                     }
                     Command::SetMode(m) => agent.set_mode(m),
                     Command::SetProvider(p) => agent.provider = p,
                     Command::SetPermissions(p) => agent.permissions = p,
                     Command::Compact(instructions) => {
                         let token = CancellationToken::new();
-                        *slot.lock().unwrap() = token.clone();
+                        turn_of(&slot, &token);
                         let _ = ev_tx.send(AgentEvent::TurnStarted);
                         let trigger = Trigger::Manual(instructions.as_deref());
                         if !agent.compact(&ev_tx, &token, trigger).await {
@@ -3803,8 +3826,7 @@ impl SessionHandle {
         (
             Self {
                 cmd: cmd_tx,
-                cancel,
-                send_now,
+                turn,
                 inbox,
                 subagents,
                 shells,
@@ -3846,7 +3868,11 @@ impl SessionHandle {
     /// [`AgentEvent::FollowupsDropped`]; use [`Self::interrupt_and_send`]
     /// to send one of them instead.
     pub fn cancel(&self) {
-        self.cancel.lock().unwrap().cancel();
+        let turn = self.turn.lock().unwrap();
+        // A plain stop gives the waiting messages back, even one asked for
+        // a send-now a moment before: the user changed their mind.
+        turn.send_now.store(false, Ordering::SeqCst);
+        turn.token.cancel();
     }
 
     /// Stops the running turn and sends waiting message `id` as a new turn,
@@ -3856,9 +3882,12 @@ impl SessionHandle {
         if !self.inbox.promote(id) {
             return false;
         }
-        // Before the turn ends, so the loop keeps what waits.
-        self.send_now.store(true, Ordering::SeqCst);
-        self.cancel();
+        // Flag and stop of the same turn, under one lock: the loop cannot
+        // start another turn in between, leaving the flag on it.
+        let turn = self.turn.lock().unwrap();
+        turn.send_now.store(true, Ordering::SeqCst);
+        turn.token.cancel();
+        drop(turn);
         // For a loop that is not in a turn (Claude Code between turns), or
         // that ends before it sees the flag.
         let _ = self.cmd.send(Command::RunPending);
@@ -4100,6 +4129,32 @@ mod tests {
         assert!(abort.is_finished());
         let task = &registry.tasks()[0];
         assert!(!task.running && task.status == "failed" && task.failed());
+    }
+
+    #[test]
+    fn a_send_now_is_read_back_for_the_turn_it_was_asked_of() {
+        let slot = Mutex::new(Turn {
+            token: CancellationToken::new(),
+            send_now: Arc::new(AtomicBool::new(false)),
+        });
+        let first = CancellationToken::new();
+        let asked = turn_of(&slot, &first);
+        asked.store(true, Ordering::SeqCst);
+        first.cancel();
+        // The loop starts its next turn as the click lands: that turn reads
+        // its own flag, so a stop of it gives what waits back.
+        let next = CancellationToken::new();
+        let own = turn_of(&slot, &next);
+        let turn = slot.lock().unwrap();
+        assert!(
+            Arc::ptr_eq(&turn.send_now, &own),
+            "the slot holds the new one"
+        );
+        assert!(!next.is_cancelled() && !own.swap(false, Ordering::SeqCst));
+        assert!(
+            asked.swap(false, Ordering::SeqCst),
+            "the old turn keeps its own"
+        );
     }
 
     #[test]
