@@ -278,8 +278,8 @@ pub enum AgentEvent {
         /// Its agent type's color.
         color: Option<String>,
         prompt: String,
-        /// Whether it runs in the background (it can be stopped and
-        /// messaged while it runs).
+        /// Whether it runs in the background (it can be stopped while it
+        /// runs).
         background: bool,
     },
     /// Only inside [`AgentEvent::Subagent`]: the run ended; `status` is
@@ -973,10 +973,7 @@ impl Agent {
             for f in done {
                 self.usage.add(f.usage);
                 checkpoint::adopt(&mut self.checkpoints, f.files, f.untracked);
-                // The user's own runs are not told to the model.
-                if !f.quiet {
-                    blocks.push(Block::Text { text: f.text });
-                }
+                blocks.push(Block::Text { text: f.text });
             }
             let _ = tx.send(AgentEvent::Usage(self.usage));
             let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
@@ -989,22 +986,6 @@ impl Agent {
                 .map(|text| Block::Text { text }),
         );
         blocks
-    }
-
-    /// Takes in what the subagents the user ran left: their usage and file
-    /// changes, as [`Self::take_notifications`] does for the others, but
-    /// with nothing for the model.
-    pub(crate) fn adopt_quiet(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
-        let done = self.subagents.take_quiet();
-        if done.is_empty() {
-            return;
-        }
-        for f in done {
-            self.usage.add(f.usage);
-            checkpoint::adopt(&mut self.checkpoints, f.files, f.untracked);
-        }
-        let _ = tx.send(AgentEvent::Usage(self.usage));
-        let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
     }
 
     /// Whether a notification waits for the model: a background agent or
@@ -1209,8 +1190,8 @@ impl Agent {
             return Vec::new();
         };
         if self.subagent.is_some() {
-            // From the agent that launched it (send_message), or the user
-            // who opened it; a UI that shows its transcript is told.
+            // From the agent that launched it (send_message), not the user;
+            // a UI that shows its transcript is told.
             return inbox
                 .take_guides()
                 .into_iter()
@@ -1336,17 +1317,13 @@ impl Agent {
                 outcomes.push(Some((subagents::launched(&agent_id), false)));
                 continue;
             }
-            // Running agents can be messaged: it joins the run.
-            let inbox = Inbox::default();
-            self.subagents.running(&agent_id, inbox.clone());
             self.subagents.note_call(&agent_id, id);
             runs.push(run_foreground(
                 self.subagents.clone(),
                 child,
                 launch.prompt,
                 agent_id,
-                id.clone(),
-                inbox,
+                Some(id.clone()),
                 tx.clone(),
                 cancel.clone(),
             ));
@@ -1449,7 +1426,6 @@ impl Agent {
             registry.end_workflow(
                 &id,
                 Finished {
-                    quiet: false,
                     text,
                     usage: ended.usage,
                     files: ended.files,
@@ -1648,7 +1624,7 @@ impl Agent {
             anyhow::bail!("unknown tool '{}'", subagents::SEND_TOOL);
         }
         let (to, message) = subagents::parse_send(input)?;
-        match self.subagents.send(&to, &message, true)? {
+        match self.subagents.send(&to, &message)? {
             Reached::Running => Ok(subagents::delivered(&to)),
             Reached::Idle(agent, inbox) => {
                 spawn_background(
@@ -2948,7 +2924,7 @@ pub(crate) struct SubagentDone {
 pub(crate) type SubagentRun = Pin<Box<dyn Future<Output = SubagentDone> + Send>>;
 
 /// What a finished subagent hands its parent: its usage, file changes and
-/// the permissions the user granted while it ran. See [`Agent::adopt`].
+/// the permissions the user granted while it ran. See [`Agent::adopt_parts`].
 #[derive(Default)]
 pub(crate) struct Adopted {
     usage: Usage,
@@ -2980,17 +2956,6 @@ pub(crate) struct ForegroundDone {
 
 pub(crate) type ForegroundRun = Pin<Box<dyn Future<Output = ForegroundDone> + Send>>;
 
-/// Forgets a foreground agent that is dropped mid-run.
-struct Unregister<'a>(&'a Registry, &'a str, bool);
-
-impl Drop for Unregister<'_> {
-    fn drop(&mut self) {
-        if self.2 {
-            self.0.forget(self.1);
-        }
-    }
-}
-
 /// A message, shortened to a line to quote.
 fn quote(text: &str) -> String {
     let line = text.trim().lines().next().unwrap_or("");
@@ -3017,8 +2982,8 @@ fn combine_reports(sections: &[(Option<String>, String)]) -> String {
         .join("\n\n")
 }
 
-/// Tells a UI that messages sent to subagent `id` were not delivered: its
-/// run was stopped first.
+/// Tells a UI that messages the main agent sent (send_message) to
+/// background subagent `id` were not delivered: its run was stopped first.
 fn dropped_notice(
     tx: &mpsc::UnboundedSender<AgentEvent>,
     id: &str,
@@ -3048,93 +3013,34 @@ fn dropped_notice(
 }
 
 /// Runs `child` on `prompt` in the foreground as agent `id`, for the
-/// parent's `agent` call `call_id`. It is registered as running, so messages
-/// (the user's, from its open transcript) join its run through `inbox`;
-/// those left when it ends run as further turns of the same run, and the
-/// parent gets all the reports together. Then it is parked, so send_message
-/// can continue it, even while parallel agents still run.
-#[allow(clippy::too_many_arguments)]
+/// parent's `agent` call `call_id`, then parks it, so send_message can
+/// continue it, even while parallel agents still run.
 pub(crate) fn run_foreground(
     registry: Registry,
     child: Agent,
     prompt: String,
     id: String,
-    call_id: String,
-    inbox: Inbox,
+    call_id: Option<String>,
     tx: mpsc::UnboundedSender<AgentEvent>,
     cancel: CancellationToken,
 ) -> ForegroundRun {
     Box::pin(async move {
-        let started = Instant::now();
-        let mut guard = Unregister(&registry, &id, true);
-        let mut child = child;
-        child.inbox = Some(inbox.clone());
-        let mut prompt = prompt;
-        let mut message = None;
-        let mut sections: Vec<(Option<String>, String)> = Vec::new();
-        let mut tool_uses = 0;
-        let mut adopted = Adopted::default();
-        loop {
-            let mut done = run_subagent(
-                child,
-                prompt,
-                id.clone(),
-                Some(call_id.clone()),
-                Some(call_id.clone()),
-                tx.clone(),
-                cancel.clone(),
-            )
-            .await;
-            tool_uses += done.tool_uses;
-            sections.push((
-                message.take(),
-                match &done.report {
-                    Some(r) if done.status != Status::Killed && !done.is_error => r.clone(),
-                    _ => unframe_handback(&done.content),
-                },
-            ));
-            let more = take_adoption(&mut done.agent);
-            adopted.usage.add(more.usage);
-            adopted.files.extend(more.files);
-            adopted.untracked.extend(more.untracked);
-            adopted.always_allow = more.always_allow;
-            adopted.allow = more.allow;
-            match registry.settle(&id, &inbox, done.agent, done.status == Status::Killed) {
-                Settled::Done(dropped) => {
-                    guard.2 = false;
-                    dropped_notice(&tx, &id, &call_id, &dropped);
-                    let content = if sections.len() == 1 {
-                        done.content
-                    } else {
-                        let stats = format!(
-                            "[subagent: {tool_uses} tool use{}, {:.1}s]",
-                            if tool_uses == 1 { "" } else { "s" },
-                            started.elapsed().as_secs_f32()
-                        );
-                        let all = handback(&combine_reports(&sections));
-                        tools::finish(Ok(format!(
-                            "{all}\n{}\n{stats}",
-                            subagents::continuation(&id)
-                        )))
-                        .content
-                    };
-                    return ForegroundDone {
-                        content,
-                        is_error: done.is_error,
-                        adopted,
-                    };
-                }
-                Settled::More(agent, messages) => {
-                    child = *agent;
-                    child.inbox = Some(inbox.clone());
-                    prompt = messages
-                        .iter()
-                        .map(|m| m.prompt.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    message = Some(prompt.clone());
-                }
-            }
+        let mut done = run_subagent(
+            child,
+            prompt,
+            id.clone(),
+            call_id.clone(),
+            call_id,
+            tx,
+            cancel,
+        )
+        .await;
+        let adopted = take_adoption(&mut done.agent);
+        registry.park(&id, done.agent);
+        ForegroundDone {
+            content: done.content,
+            is_error: done.is_error,
+            adopted,
         }
     })
 }
@@ -3385,7 +3291,6 @@ pub(crate) fn spawn_background(
                     duration_ms: started.elapsed().as_millis(),
                 });
                 Finished {
-                    quiet: false,
                     text,
                     usage,
                     files,
@@ -3596,10 +3501,6 @@ pub enum Command {
     /// agents and shells that ended, if no turn is running (sent by
     /// [`SessionHandle::follow_up`] and when a background task ends).
     RunPending,
-    /// Takes in the results of the subagents the user ran (usage and file
-    /// changes), with no turn: the model is not told about them. Sent when
-    /// such a run ends.
-    Adopt,
 }
 
 /// Runs an [`Agent`] on a tokio runtime and talks to it over channels, so a UI
@@ -3615,11 +3516,6 @@ pub struct SessionHandle {
     working: tokio::sync::watch::Sender<bool>,
     claude_tasks: crate::claude_code::Background,
     tasks_changed: crate::tasks::Signal,
-    /// For [`Self::message_agent`]: where a resumed agent's events go (weak,
-    /// so the event channel still closes with the session loop) and the
-    /// runtime to start it on.
-    events: mpsc::WeakUnboundedSender<AgentEvent>,
-    rt: tokio::runtime::Handle,
 }
 
 /// Marks the session loop as working while it lives.
@@ -3656,7 +3552,6 @@ impl SessionHandle {
         shells.set_wake(cmd_tx.downgrade());
         let (working, _) = tokio::sync::watch::channel(false);
         let flag = working.clone();
-        let events = ev_tx.downgrade();
         let claude_tasks = agent.claude_state.background.clone();
         let signal = crate::tasks::Signal::default();
         shells.set_signal(signal.clone());
@@ -3761,7 +3656,6 @@ impl SessionHandle {
                     Command::RunPending => {
                         run(&mut agent, None, &queue, &slot, &ev_tx, &flag).await
                     }
-                    Command::Adopt => agent.adopt_quiet(&ev_tx),
                     Command::SetMode(m) => agent.set_mode(m),
                     Command::SetProvider(p) => agent.provider = p,
                     Command::SetPermissions(p) => agent.permissions = p,
@@ -3833,8 +3727,6 @@ impl SessionHandle {
                 working,
                 claude_tasks,
                 tasks_changed: signal,
-                events,
-                rt: rt.clone(),
             },
             ev_rx,
         )
@@ -3931,43 +3823,6 @@ impl SessionHandle {
         tasks.extend(self.claude_tasks.list());
         tasks.sort_by_key(|t| t.started_ms);
         crate::tasks::nest(tasks)
-    }
-
-    /// Sends `text` from the user to subagent `agent_id`, like the main
-    /// agent's send_message: an agent that runs, in the foreground or the
-    /// background, takes it at its next step (a Claude Code agent, after
-    /// its turn: it runs as a further turn); one that stopped is resumed in
-    /// the background on it. The main agent is not told about a run the user
-    /// started this way, unless it sends the agent a message meanwhile.
-    /// Works while the main turn runs, as it doesn't go through the session
-    /// loop: the registry is shared, and a resumed run just needs the
-    /// session's event channel. Fails for an unknown agent, or when the
-    /// session is over.
-    pub fn message_agent(&self, agent_id: &str, text: &str) -> anyhow::Result<()> {
-        let Some(events) = self.events.upgrade() else {
-            anyhow::bail!("the session has ended");
-        };
-        match self.subagents.send(agent_id, text, false)? {
-            Reached::Running => Ok(()),
-            Reached::Idle(agent, inbox) => {
-                // Spawned from the UI's thread: needs the runtime.
-                let _rt = self.rt.enter();
-                let call_id = self
-                    .subagents
-                    .call_of(agent_id)
-                    .unwrap_or_else(|| agent_id.to_string());
-                spawn_background(
-                    self.subagents.clone(),
-                    *agent,
-                    text.to_string(),
-                    agent_id.to_string(),
-                    call_id,
-                    inbox,
-                    events,
-                );
-                Ok(())
-            }
-        }
     }
 
     /// The latest output of task `id` (shells, and Claude Code's tasks once

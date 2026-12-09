@@ -182,21 +182,20 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let agent = self.shown_agent().map(|v| v.description.clone());
-        let home = agent.is_none() && self.items.is_empty() && !self.running;
-        let placeholder = match &agent {
-            Some(_) if self.views.shown().is_some_and(|v| v.detached) => {
-                agent_view::DETACHED.into()
-            }
-            Some(name) => format!("Message {name}…"),
-            None if home => "Ask agentex anything, / for commands".into(),
-            None => "Ask for follow-up changes".into(),
+        let in_agent = self.shown_agent().is_some();
+        let home = !in_agent && self.items.is_empty() && !self.running;
+        // Inside an agent too, the composer talks to the main agent.
+        let placeholder = if in_agent {
+            "Message the orchestrator…"
+        } else if home {
+            "Ask agentex anything, / for commands"
+        } else {
+            "Ask for follow-up changes"
         };
         if self.placeholder != placeholder {
-            self.input.update(cx, |s, cx| {
-                s.set_placeholder(placeholder.clone(), window, cx)
-            });
             self.placeholder = placeholder;
+            self.input
+                .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
         }
         if home {
             return v_flex()
@@ -228,7 +227,6 @@ impl AgentexApp {
         let p = style::palette(cx);
         let at_bottom = self.at_bottom();
         let scroll = self.shown_scroll().clone();
-        let in_agent = agent.is_some();
         v_flex()
             .flex_1()
             .min_h_0()

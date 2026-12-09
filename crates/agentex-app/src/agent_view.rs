@@ -9,9 +9,6 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::transcript::{Live, duration_label, type_color};
 
-/// What the composer says of an agent whose session was opened again.
-pub(crate) const DETACHED: &str = "This agent is no longer running in this session";
-
 /// How a subagent's run stands.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AgentStatus {
@@ -61,7 +58,7 @@ pub(crate) struct SubView {
     /// Whether it was opened before: the first time it starts at its end.
     opened: bool,
     /// Its session was opened again after being left: the agent is gone
-    /// from it, so the transcript is only to read.
+    /// from it, so it can't be stopped.
     pub(crate) detached: bool,
 }
 
@@ -206,7 +203,7 @@ impl Views {
                     cx,
                 );
             }
-            // A message the user or the main agent sent it.
+            // A message the main agent sent it.
             AgentEvent::FollowupSent { text, .. } => {
                 view.items.push(Item::user(text.clone(), Vec::new()));
             }
@@ -333,37 +330,6 @@ impl AgentexApp {
     /// The agent a tool call started, if its transcript can be opened.
     pub(crate) fn agent_of_call(&self, call_id: &str) -> Option<&str> {
         self.views.calls.get(call_id).map(String::as_str)
-    }
-
-    /// Sends the composer's text to the open agent.
-    pub(crate) fn message_open_agent(
-        &mut self,
-        text: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(id) = self.views.path.last().cloned() else {
-            return;
-        };
-        if self.views.shown().is_some_and(|v| v.detached) {
-            if let Some(v) = self.views.agents.get_mut(&id) {
-                v.items.push(Item::Error(DETACHED.into()));
-            }
-            cx.notify();
-            return;
-        }
-        self.input.update(cx, |s, cx| s.set_value("", window, cx));
-        if let Err(e) = self.session.message_agent(&id, &text)
-            && let Some(v) = self.views.agents.get_mut(&id)
-        {
-            v.items.push(Item::Error(format!("{e:#}")));
-        }
-        // A resumed agent starts again and shows the message as its prompt;
-        // a running one shows it when it takes it, at its next step.
-        if let Some(v) = self.views.agents.get(&id) {
-            v.scroll.scroll_to_bottom();
-        }
-        cx.notify();
     }
 
     /// The bar over an open agent's transcript: where it is, how it stands,

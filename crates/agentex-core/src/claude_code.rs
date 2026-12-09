@@ -1425,15 +1425,12 @@ impl Agent {
         }
         self.subagents
             .note_call(&agent_id, tool_use_id.as_deref().unwrap_or_default());
-        let inbox = crate::followup::Inbox::default();
-        self.subagents.running(&agent_id, inbox.clone());
         Ok(Launched::Foreground(crate::agent::run_foreground(
             self.subagents.clone(),
             child,
             launch.prompt,
             agent_id,
-            tool_use_id.unwrap_or_default(),
-            inbox,
+            tool_use_id,
             turn.tx.clone(),
             cancel.clone(),
         )))

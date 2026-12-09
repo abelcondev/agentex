@@ -233,7 +233,7 @@ struct AgentexApp {
     /// What the context holds, by source (none from the Claude Code engine).
     context_breakdown: agentex_core::breakdown::Breakdown,
     /// The composer's placeholder: it differs on the home screen.
-    placeholder: String,
+    placeholder: &'static str,
     running: bool,
     /// Permission requests in arrival order; the first is shown. Background
     /// agents can ask while the main turn does, or after it ended.
@@ -420,7 +420,7 @@ impl AgentexApp {
             saved_views: VecDeque::new(),
             agent_tick: None,
             esc_back: None,
-            placeholder: String::new(),
+            placeholder: "",
             running: false,
             pending: VecDeque::new(),
             rewind_menu: None,
@@ -726,21 +726,9 @@ impl AgentexApp {
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
-        if self.views.shown().is_some() {
-            if !text.starts_with('/') {
-                if !self.attachments.is_empty() {
-                    self.shown_items_mut().push(Item::Error(
-                        "Images can't be sent to a subagent; remove them first".into(),
-                    ));
-                    cx.notify();
-                    return;
-                }
-                return self.message_open_agent(text, window, cx);
-            }
-            // Slash commands are the main conversation's: show it.
-            self.views.path.clear();
-            self.views.news = false;
-        }
+        // The composer always talks to the orchestrator: back to the main
+        // conversation, where its reply shows.
+        self.close_agents(0, window, cx);
         // Said here, so the prompt and its images stay in the composer.
         if !self.attachments.is_empty() && !self.provider.supports_images() {
             self.items.push(Item::Error(format!(
