@@ -504,7 +504,7 @@ pub(crate) struct Background {
 }
 
 /// The session's end of [`Background`]: the stop requests.
-pub(crate) struct BackgroundStops(mpsc::UnboundedReceiver<String>);
+pub(crate) struct BackgroundStops(pub(crate) mpsc::UnboundedReceiver<String>);
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -530,6 +530,11 @@ fn read_tail(path: &Path) -> String {
     }
     let text = String::from_utf8_lossy(&bytes);
     crate::tasks::tail(&text, MAX_TASK_OUTPUT).to_string()
+}
+
+/// Whether a task's status says it was stopped (no turn tells the model).
+fn is_stop(status: &str) -> bool {
+    matches!(status, "stopped" | "killed")
 }
 
 /// What a task's `task_type` is to the Tasks list: `local_bash` is a shell,
@@ -620,6 +625,27 @@ impl Background {
         running && self.stop.send(id.to_string()).is_ok()
     }
 
+    /// Feeds a `system` message, as the process would.
+    #[cfg(test)]
+    pub(crate) fn feed(&self, msg: &Value) -> bool {
+        self.message(msg)
+    }
+
+    /// A task ended by itself: Claude Code tells the model in a turn of its
+    /// own a moment later, which is waited for.
+    fn ended(&self) {
+        self.state.lock().unwrap().ended_at = Some(std::time::Instant::now());
+        self.bump();
+        // The wait for its turn ends by itself: wake the waiters then.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let this = self.clone();
+            rt.spawn(async move {
+                tokio::time::sleep(NOTIFY_WAIT + Duration::from_millis(100)).await;
+                this.bump();
+            });
+        }
+    }
+
     /// Forgets the tasks: the process they ran in is gone.
     fn clear(&self) {
         *self.state.lock().unwrap() = BackgroundState::default();
@@ -644,6 +670,7 @@ impl Background {
                         status: String::new(),
                         started_ms: now_ms(),
                         output: String::new(),
+                        parent: None,
                     },
                 });
                 state.tasks.len() - 1
@@ -681,17 +708,27 @@ impl Background {
                 t.title = text(&msg["description"]).unwrap_or_default();
                 t.running = true;
             }),
-            // The patch has what changed: how it ended, when.
-            "task_updated" => self.with(id, |t| {
-                let patch = &msg["patch"];
-                if let Some(description) = text(&patch["description"]) {
-                    t.title = description;
+            // The patch has what changed: how it ended, when. It comes
+            // before the task's `task_notification`, so an end already
+            // waits for the turn about it.
+            "task_updated" => {
+                let mut ended = false;
+                self.with(id, |t| {
+                    let patch = &msg["patch"];
+                    if let Some(description) = text(&patch["description"]) {
+                        t.title = description;
+                    }
+                    if let Some(status) = text(&patch["status"]) {
+                        let was = t.running;
+                        t.running = matches!(status.as_str(), "running" | "pending");
+                        ended = was && !t.running && !is_stop(&status);
+                        t.status = if t.running { String::new() } else { status };
+                    }
+                });
+                if ended {
+                    self.ended();
                 }
-                if let Some(status) = text(&patch["status"]) {
-                    t.running = matches!(status.as_str(), "running" | "pending");
-                    t.status = if t.running { String::new() } else { status };
-                }
-            }),
+            }
             // It ended: its output is read once, here. The model is told in
             // a turn Claude Code starts, unless the user stopped the task.
             "task_notification" => {
@@ -709,17 +746,8 @@ impl Background {
                         t.output = output;
                     }
                 });
-                if status.as_deref() != Some("stopped") {
-                    self.state.lock().unwrap().ended_at = Some(std::time::Instant::now());
-                    // The wait for its turn ends by itself: wake the waiters
-                    // then.
-                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                        let this = self.clone();
-                        rt.spawn(async move {
-                            tokio::time::sleep(NOTIFY_WAIT + Duration::from_millis(100)).await;
-                            this.bump();
-                        });
-                    }
+                if !status.as_deref().is_some_and(is_stop) {
+                    self.ended();
                 }
             }
             // The running ones: what is missing from it ended.
@@ -1353,6 +1381,7 @@ impl Agent {
         self.check_mcp_servers(&launch.profile)?;
         let agent_id = self.subagents.new_id();
         let child = self.subagent_for(launch.description, launch.profile);
+        crate::agent::list_claude_tasks(&self.subagents, &agent_id, &child);
         if launch.background {
             let inbox = crate::followup::Inbox::default();
             self.subagents.running(&agent_id, inbox.clone());
@@ -1518,6 +1547,12 @@ impl Agent {
                 }
             }
         }
+    }
+
+    /// Kills the process and forgets its tasks: the agent is being stopped.
+    pub(crate) fn claude_stop_process(&mut self) {
+        self.claude = None;
+        self.claude_state.background.clear();
     }
 
     /// Handles what [`Self::claude_idle`] returned. Claude Code starts a
@@ -2713,5 +2748,30 @@ mod tests {
         // The process is gone.
         bg.clear();
         assert!(rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn a_task_that_completes_waits_for_its_turn_from_the_patch_on() {
+        let (bg, _stops) = Background::new();
+        bg.message(&json!({ "type": "system", "subtype": "task_started",
+            "task_id": "b1", "task_type": "local_bash" }));
+        // Claude Code sends the patch before the notification: busy must
+        // not turn false in between.
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_updated", "task_id": "b1",
+            "patch": { "status": "completed" } }),
+        );
+        assert!(!bg.running());
+        assert!(bg.busy());
+        bg.told();
+        assert!(!bg.busy());
+        // A stop waits for no turn.
+        bg.message(&json!({ "type": "system", "subtype": "task_started",
+            "task_id": "b2", "task_type": "local_bash" }));
+        bg.message(
+            &json!({ "type": "system", "subtype": "task_updated", "task_id": "b2",
+            "patch": { "status": "killed" } }),
+        );
+        assert!(!bg.busy());
     }
 }

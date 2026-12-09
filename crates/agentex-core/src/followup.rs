@@ -48,7 +48,7 @@ pub struct Pending {
 /// The messages waiting for the session, shared by its
 /// [`crate::SessionHandle`] and the agent's loop.
 #[derive(Clone, Default)]
-pub struct Inbox(Arc<Mutex<State>>);
+pub struct Inbox(Arc<Mutex<State>>, Arc<tokio::sync::Notify>);
 
 #[derive(Default)]
 struct State {
@@ -73,7 +73,15 @@ impl Inbox {
             mode,
         };
         s.items.push(pending.clone());
+        drop(s);
+        self.1.notify_one();
         pending
+    }
+
+    /// Waits for a message to be pushed. A push since the last wait is
+    /// remembered, so check [`Self::is_empty`] first for what came before.
+    pub(crate) async fn pushed(&self) {
+        self.1.notified().await;
     }
 
     /// Takes a message back before it is sent.
@@ -130,6 +138,26 @@ pub fn unwrap_guide(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn push_wakes_a_waiter() {
+        let inbox = Inbox::default();
+        let waiter = {
+            let inbox = inbox.clone();
+            tokio::spawn(async move { inbox.pushed().await })
+        };
+        tokio::task::yield_now().await;
+        inbox.push("hi".into(), Followup::Guide);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("woken")
+            .unwrap();
+        // A push with nobody waiting is remembered.
+        inbox.push("again".into(), Followup::Queue);
+        tokio::time::timeout(std::time::Duration::from_secs(5), inbox.pushed())
+            .await
+            .expect("permit stored");
+    }
 
     #[test]
     fn guides_wrap_and_unwrap() {

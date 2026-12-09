@@ -32,6 +32,39 @@ pub struct TaskInfo {
     pub started_ms: u64,
     /// The latest output (shells only; Claude Code's once they end), at most [`MAX_TASK_OUTPUT`] bytes.
     pub output: String,
+    /// The subagent this task runs under (a Claude Code subagent's own
+    /// background task); `None` for the session's own.
+    pub parent: Option<TaskParent>,
+}
+
+/// The agent a task belongs to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskParent {
+    pub id: String,
+    /// The agent's description.
+    pub title: String,
+}
+
+/// Puts each task that has a parent in the list right after it, after the
+/// parent's earlier children; tasks whose parent isn't listed stay where
+/// they are. `tasks` is in start order.
+pub fn nest(tasks: Vec<TaskInfo>) -> Vec<TaskInfo> {
+    let listed = |t: &TaskInfo| {
+        t.parent
+            .as_ref()
+            .is_some_and(|p| tasks.iter().any(|o| o.id == p.id))
+    };
+    let (children, mut out): (Vec<_>, Vec<_>) = tasks.iter().cloned().partition(listed);
+    for child in children {
+        let parent = child.parent.as_ref().map(|p| p.id.clone());
+        let at = out
+            .iter()
+            .rposition(|t| t.parent.as_ref().map(|p| &p.id) == parent.as_ref())
+            .or_else(|| out.iter().position(|t| Some(&t.id) == parent.as_ref()))
+            .map_or(out.len(), |i| i + 1);
+        out.insert(at, child);
+    }
+    out
 }
 
 /// Output a [`TaskInfo`] carries, from the end.
@@ -51,7 +84,38 @@ pub(crate) fn tail(s: &str, max: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::tail;
+    use super::*;
+
+    fn task(id: &str, parent: Option<&str>) -> TaskInfo {
+        TaskInfo {
+            id: id.into(),
+            kind: TaskKind::Shell,
+            title: id.into(),
+            running: true,
+            status: String::new(),
+            started_ms: 0,
+            output: String::new(),
+            parent: parent.map(|p| TaskParent {
+                id: p.into(),
+                title: p.into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn nest_puts_children_under_their_parent() {
+        let tasks = vec![
+            task("a1", None),
+            task("sh1", Some("a1")),
+            task("b", None),
+            task("sh2", Some("a1")),
+            task("orphan", Some("gone")),
+            task("sh3", Some("b")),
+        ];
+        let ids: Vec<_> = nest(tasks).into_iter().map(|t| t.id).collect();
+        // The orphan keeps its place relative to the roots.
+        assert_eq!(ids, ["a1", "sh1", "sh2", "b", "sh3", "orphan"]);
+    }
 
     #[test]
     fn tail_keeps_the_end_on_a_char_boundary() {
