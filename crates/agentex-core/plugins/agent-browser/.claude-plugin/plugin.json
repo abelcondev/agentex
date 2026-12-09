@@ -1,0 +1,7 @@
+{
+  "name": "agent-browser",
+  "version": "1.0.0",
+  "description": "Drive a real browser from the shell with the agent-browser CLI: open web apps and local dev servers, log in, fill forms, click through flows and take screenshots, with compact snapshots and several steps per bash call. Needs the agent-browser CLI installed.",
+  "author": { "name": "agentex" },
+  "license": "MIT"
+}
