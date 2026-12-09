@@ -376,6 +376,9 @@ pub struct Agent {
     /// What it keeps of Claude Code besides the process: its background
     /// tasks and todos.
     pub(crate) claude_state: crate::claude_code::ClaudeState,
+    /// Set while the session is closing (see [`SessionHandle::close`]): it is
+    /// being deleted, so it must not save itself again.
+    closing: Arc<AtomicBool>,
 }
 
 /// What the permission rules and the mode say about a call.
@@ -445,6 +448,7 @@ impl Agent {
             engine_session: None,
             claude_subagent: Default::default(),
             claude_state: Default::default(),
+            closing: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -563,10 +567,12 @@ impl Agent {
         session::derived_title(&self.history, &self.compacted_title)
     }
 
-    /// Saves the session; empty conversations are not written.
+    /// Saves the session; empty conversations are not written, nor is one
+    /// that is closing (its file is being deleted).
     pub fn save(&self) -> anyhow::Result<()> {
         // A subagent shares its parent's session id: its parent saves.
-        if self.history.is_empty() || self.subagent.is_some() {
+        if self.closing.load(Ordering::SeqCst) || self.history.is_empty() || self.subagent.is_some()
+        {
             return Ok(());
         }
         self.to_session().save()
@@ -650,6 +656,9 @@ impl Agent {
         if self.history.is_empty() {
             anyhow::bail!("nothing to fork yet");
         }
+        if self.closing.load(Ordering::SeqCst) {
+            anyhow::bail!("the session is closing");
+        }
         let pos = id
             .map(|id| checkpoint::find(&self.checkpoints, id, Scope::Conversation))
             .transpose()?;
@@ -679,7 +688,18 @@ impl Agent {
             ),
             None => format!("Forked session {parent} into {}", self.session_id),
         };
+        // A close may have landed while the fork was being made: its file
+        // must not be saved either.
+        if self.closing.load(Ordering::SeqCst) {
+            let _ = session::remove(&self.session_id);
+            anyhow::bail!("the session is closing");
+        }
         self.save()?;
+        // And if it landed while that save ran, take the file out again.
+        if self.closing.load(Ordering::SeqCst) {
+            let _ = session::remove(&self.session_id);
+            anyhow::bail!("the session is closing");
+        }
         Ok(AgentEvent::Forked {
             parent,
             session_id: self.session_id.clone(),
@@ -1721,6 +1741,9 @@ impl Agent {
                 Ok(control::admitted(id, &command, delivery, false))
             }
             control::FORK => {
+                if self.closing.load(Ordering::SeqCst) {
+                    anyhow::bail!("the session is closing");
+                }
                 let id = target()?;
                 let at = control::str_arg(input, "atMessage")?;
                 let parent = if id == own {
@@ -1730,6 +1753,11 @@ impl Agent {
                 };
                 let fork = control::fork(&parent, at)?;
                 fork.save()?;
+                // A close may have landed while the fork was being saved.
+                if self.closing.load(Ordering::SeqCst) {
+                    let _ = session::remove(&fork.id);
+                    anyhow::bail!("the session is closing");
+                }
                 Ok(serde_json::to_string_pretty(&json!({
                     "status": "created",
                     "sessionId": fork.id,
@@ -3569,6 +3597,9 @@ pub enum Command {
     /// agents and shells that ended, if no turn is running (sent by
     /// [`SessionHandle::follow_up`] and when a background task ends).
     RunPending,
+    /// Ends the session loop without saving: what is queued is dropped and
+    /// the turn running is cancelled. Sent by [`SessionHandle::close`].
+    Close,
 }
 
 /// Runs an [`Agent`] on a tokio runtime and talks to it over channels, so a UI
@@ -3583,6 +3614,8 @@ pub struct SessionHandle {
     shells: crate::shell::Shells,
     /// Whether the session loop is running turns; see [`Self::working`].
     working: tokio::sync::watch::Sender<bool>,
+    /// Set by [`Self::close`]: the session is being deleted.
+    closing: Arc<AtomicBool>,
     claude_tasks: crate::claude_code::Background,
     tasks_changed: crate::tasks::Signal,
 }
@@ -3635,6 +3668,8 @@ impl SessionHandle {
             send_now: Arc::new(AtomicBool::new(false)),
         }));
         let slot = turn.clone();
+        let closing = Arc::new(AtomicBool::new(false));
+        agent.closing = closing.clone();
         let inbox = Inbox::default();
         agent.inbox = Some(inbox.clone());
         let queue = inbox.clone();
@@ -3644,12 +3679,21 @@ impl SessionHandle {
         shells.set_wake(cmd_tx.downgrade());
         let (working, _) = tokio::sync::watch::channel(false);
         let flag = working.clone();
+        let stop = closing.clone();
         let claude_tasks = agent.claude_state.background.clone();
         let signal = crate::tasks::Signal::default();
         shells.set_signal(signal.clone());
         subagents.set_signal(signal.clone());
         claude_tasks.set_signal(signal.clone());
         rt.spawn(async move {
+            // Gives back the follow-ups that will not run.
+            fn drop_queue(queue: &Inbox, ev_tx: &mpsc::UnboundedSender<AgentEvent>) {
+                let dropped = queue.take_all();
+                if !dropped.is_empty() {
+                    let _ = ev_tx.send(AgentEvent::FollowupsDropped(dropped));
+                }
+            }
+
             // Runs `first` (if any), then the waiting follow-ups one turn
             // each, and a turn for the background agents that stopped,
             // until one fails or is cancelled: then the follow-ups left are
@@ -3661,12 +3705,19 @@ impl SessionHandle {
                 slot: &Mutex<Turn>,
                 ev_tx: &mpsc::UnboundedSender<AgentEvent>,
                 working: &tokio::sync::watch::Sender<bool>,
+                closing: &AtomicBool,
             ) {
                 // Set before anything is taken from a queue, so a waiter
                 // always sees work waiting or the loop working.
                 let _working = Working::start(working);
                 let mut next = first;
                 loop {
+                    // Closing drops what is still queued, even a turn that
+                    // never started.
+                    if closing.load(Ordering::SeqCst) {
+                        drop_queue(queue, ev_tx);
+                        return;
+                    }
                     let prompt = match next.take() {
                         Some(p) => Some(p),
                         None => match queue.pop() {
@@ -3686,20 +3737,29 @@ impl SessionHandle {
                     // Its own flag: only a stop asked of this turn keeps
                     // what waits after it.
                     let send_now = turn_of(slot, &token);
+                    // Checked after publishing the token: `close` cancels the
+                    // one in the slot, so either this sees the flag or the
+                    // turn sees the cancellation.
+                    if closing.load(Ordering::SeqCst) {
+                        drop_queue(queue, ev_tx);
+                        return;
+                    }
                     let ok = match prompt {
                         Some(p) => agent.run_turn(p, ev_tx, &token).await,
                         None => agent.run_notifications(ev_tx, &token).await,
                     };
                     if !ok {
+                        // Closing wins over a send-now asked of this turn.
+                        if closing.load(Ordering::SeqCst) {
+                            drop_queue(queue, ev_tx);
+                            return;
+                        }
                         // Interrupt and send now: the user asked for what
                         // waits next, so keep it instead of giving it back.
                         if token.is_cancelled() && send_now.swap(false, Ordering::SeqCst) {
                             continue;
                         }
-                        let dropped = queue.take_all();
-                        if !dropped.is_empty() {
-                            let _ = ev_tx.send(AgentEvent::FollowupsDropped(dropped));
-                        }
+                        drop_queue(queue, ev_tx);
                         return;
                     }
                 }
@@ -3713,11 +3773,26 @@ impl SessionHandle {
                     // Claude Code writes between turns: news of its tasks,
                     // and the turns it starts by itself.
                     idle = agent.claude_idle() => {
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
                         if let Some(idle) = idle {
                             let _working = Working::start(&flag);
                             let token = CancellationToken::new();
                             let send_now = turn_of(&slot, &token);
+                            // Checked after publishing the token: `close`
+                            // cancels the one in the slot.
+                            if stop.load(Ordering::SeqCst) {
+                                drop_queue(&queue, &ev_tx);
+                                break;
+                            }
                             if !agent.claude_unprompted(idle, &ev_tx, &token).await {
+                                // Closing wins over a send-now asked of this
+                                // turn.
+                                if stop.load(Ordering::SeqCst) {
+                                    drop_queue(&queue, &ev_tx);
+                                    break;
+                                }
                                 // Stopped to send a waiting message now: it
                                 // is sent by the `RunPending` that came with
                                 // the stop, so keep the rest.
@@ -3725,15 +3800,17 @@ impl SessionHandle {
                                 {
                                     continue;
                                 }
-                                let dropped = queue.take_all();
-                                if !dropped.is_empty() {
-                                    let _ = ev_tx.send(AgentEvent::FollowupsDropped(dropped));
-                                }
+                                drop_queue(&queue, &ev_tx);
                             }
                         }
                         continue;
                     }
                 };
+                // Closing: drop whatever was queued behind the close (a
+                // prompt sent before it) and end without saving.
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
                 // Claude Code keeps its own conversation: it compacts it
                 // itself, and agentex can't fork or rewind it.
                 if agent.provider.api == crate::config::ApiKind::ClaudeCode {
@@ -3745,8 +3822,14 @@ impl SessionHandle {
                             continue;
                         }
                         Command::Compact(instructions) => {
+                            let _working = Working::start(&flag);
                             let token = CancellationToken::new();
                             turn_of(&slot, &token);
+                            // Checked after publishing the token: `close`
+                            // cancels the one in the slot.
+                            if stop.load(Ordering::SeqCst) {
+                                break;
+                            }
                             agent
                                 .compact_claude_code(instructions.as_deref(), &ev_tx, &token)
                                 .await;
@@ -3757,17 +3840,23 @@ impl SessionHandle {
                 }
                 match cmd {
                     Command::Prompt(p) => {
-                        run(&mut agent, Some(p), &queue, &slot, &ev_tx, &flag).await
+                        run(&mut agent, Some(p), &queue, &slot, &ev_tx, &flag, &stop).await
                     }
                     Command::RunPending => {
-                        run(&mut agent, None, &queue, &slot, &ev_tx, &flag).await
+                        run(&mut agent, None, &queue, &slot, &ev_tx, &flag, &stop).await
                     }
                     Command::SetMode(m) => agent.set_mode(m),
                     Command::SetProvider(p) => agent.provider = p,
                     Command::SetPermissions(p) => agent.permissions = p,
                     Command::Compact(instructions) => {
+                        let _working = Working::start(&flag);
                         let token = CancellationToken::new();
                         turn_of(&slot, &token);
+                        // Checked after publishing the token: `close` cancels
+                        // the one in the slot.
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
                         let _ = ev_tx.send(AgentEvent::TurnStarted);
                         let trigger = Trigger::Manual(instructions.as_deref());
                         if !agent.compact(&ev_tx, &token, trigger).await {
@@ -3782,18 +3871,29 @@ impl SessionHandle {
                         let _ = ev_tx.send(AgentEvent::TurnEnded);
                     }
                     Command::Clear => {
+                        let _working = Working::start(&flag);
                         agent.clear();
                         let _ = ev_tx.send(AgentEvent::Usage(agent.usage));
                         let _ = ev_tx.send(AgentEvent::ContextTokens(agent.context_tokens));
                         let _ = ev_tx.send(AgentEvent::ContextBreakdown(Default::default()));
                     }
                     Command::Fork(id) => {
-                        let _ = ev_tx.send(match agent.fork(id) {
-                            Ok(ev) => ev,
-                            Err(e) => AgentEvent::Error(format!("fork failed: {e:#}")),
-                        });
+                        // A fork writes a file and changes the session id, so
+                        // `idle` must wait for it before a close deletes it.
+                        let _working = Working::start(&flag);
+                        match agent.fork(id) {
+                            Ok(ev) => {
+                                let _ = ev_tx.send(ev);
+                            }
+                            Err(_) if agent.closing.load(Ordering::SeqCst) => {}
+                            Err(e) => {
+                                let _ =
+                                    ev_tx.send(AgentEvent::Error(format!("fork failed: {e:#}")));
+                            }
+                        }
                     }
                     Command::Rewind { id, scope } => {
+                        let _working = Working::start(&flag);
                         let _ = ev_tx.send(match agent.rewind(id, scope) {
                             Ok(ev) => ev,
                             Err(e) => AgentEvent::Error(format!("rewind failed: {e:#}")),
@@ -3812,13 +3912,22 @@ impl SessionHandle {
                         let _ = reply.send(agent.session_id.clone());
                     }
                     Command::Rename(title) => {
+                        let _working = Working::start(&flag);
                         agent.title = Some(title);
                         if let Err(e) = agent.save() {
                             let _ = ev_tx
                                 .send(AgentEvent::Error(format!("could not save session: {e:#}")));
                         }
                     }
+                    Command::Close => break,
                 }
+            }
+            // Closing drops the follow-ups too, even if no turn ran. A fork
+            // may have changed the id since the app last saw it, so remove
+            // the one the agent holds now; nothing saves after this point.
+            if stop.load(Ordering::SeqCst) {
+                drop_queue(&queue, &ev_tx);
+                let _ = session::remove(&agent.session_id);
             }
             // The session is over: so are its background agents.
             agent.subagents.reset();
@@ -3831,6 +3940,7 @@ impl SessionHandle {
                 subagents,
                 shells,
                 working,
+                closing,
                 claude_tasks,
                 tasks_changed: signal,
             },
@@ -3879,12 +3989,13 @@ impl SessionHandle {
     /// before the other waiting messages. False if it is no longer waiting
     /// (it was sent or given back already).
     pub fn interrupt_and_send(&self, id: u64) -> bool {
-        if !self.inbox.promote(id) {
+        // Flag and stop of the same turn, under one lock: the loop cannot
+        // start another turn in between, leaving the flag on it. Closing
+        // wins: it must neither promote nor send anything.
+        let turn = self.turn.lock().unwrap();
+        if self.closing.load(Ordering::SeqCst) || !self.inbox.promote(id) {
             return false;
         }
-        // Flag and stop of the same turn, under one lock: the loop cannot
-        // start another turn in between, leaving the flag on it.
-        let turn = self.turn.lock().unwrap();
         turn.send_now.store(true, Ordering::SeqCst);
         turn.token.cancel();
         drop(turn);
@@ -3892,6 +4003,22 @@ impl SessionHandle {
         // that ends before it sees the flag.
         let _ = self.cmd.send(Command::RunPending);
         true
+    }
+
+    /// Closes the session for good: the turn running is cancelled, the
+    /// prompts and follow-ups still queued are dropped, and nothing is saved
+    /// again (a turn that ends after this included). The loop ends, so
+    /// [`Self::idle`] returns; it is meant for deleting the session's file,
+    /// and the handle must not be used afterwards except to drop it.
+    pub fn close(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        let turn = self.turn.lock().unwrap();
+        // Closing wins over a send-now asked of this turn: its waiting
+        // messages are dropped, not sent.
+        turn.send_now.store(false, Ordering::SeqCst);
+        turn.token.cancel();
+        drop(turn);
+        let _ = self.cmd.send(Command::Close);
     }
 
     /// Whether a background agent is running, or an agent or shell ended and
@@ -4166,5 +4293,184 @@ mod tests {
         assert!(framed.lines().skip(1).all(|l| l.starts_with("  ")));
         assert_eq!(unframe_handback(&framed), report);
         assert_eq!(unframe_handback("plain"), "plain");
+    }
+
+    /// A provider that accepts requests and never answers, so a turn hangs
+    /// until it is cancelled. Returns how many requests reached it.
+    async fn hanging_provider() -> (
+        ProviderConfig,
+        tokio::sync::oneshot::Receiver<()>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let (tx, first) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut tx = Some(tx);
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    return;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(());
+                }
+                // Keep it open without responding.
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    drop(socket);
+                });
+            }
+        });
+        let mut provider = ProviderConfig::new(
+            "mock",
+            crate::config::ApiKind::Anthropic,
+            &url,
+            "mock-model",
+        );
+        provider.api_key = Some("test".into());
+        (provider, first, requests)
+    }
+
+    async fn drain_events(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<AgentEvent> {
+        let mut events = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+        })
+        .await
+        .expect("the session loop did not end");
+        events
+    }
+
+    #[tokio::test]
+    async fn closing_drops_a_buffered_prompt_and_saves_nothing() {
+        session::test_data_dir();
+        let (provider, request, requests) = hanging_provider().await;
+        let agent = Agent::new(provider, std::env::temp_dir());
+        let id = agent.session_id.clone();
+        let saved = session::sessions_dir().join(format!("{id}.json"));
+        let (session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+        session.send(Command::Prompt("first".into()));
+        request.await.unwrap();
+        // The first turn is still waiting on the provider, so this one sits
+        // in the session's command channel.
+        session.send(Command::Prompt("second".into()));
+        session.close();
+
+        let events = drain_events(&mut events).await;
+        let started = events
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::TurnStarted))
+            .count();
+        assert_eq!(started, 1, "the buffered prompt ran after closing");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "the buffered prompt reached the provider"
+        );
+        assert!(!saved.exists(), "the closed session was saved");
+    }
+
+    #[tokio::test]
+    async fn closing_wins_over_send_now() {
+        session::test_data_dir();
+        let (provider, request, _) = hanging_provider().await;
+        let agent = Agent::new(provider, std::env::temp_dir());
+        let id = agent.session_id.clone();
+        let saved = session::sessions_dir().join(format!("{id}.json"));
+        let (session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+        session.send(Command::Prompt("first".into()));
+        request.await.unwrap();
+
+        let queued = session.follow_up("queued".into(), Followup::Queue);
+        assert!(session.interrupt_and_send(queued.id));
+        session.close();
+        assert!(
+            !session.interrupt_and_send(queued.id),
+            "a closing session accepted send-now"
+        );
+
+        let events = drain_events(&mut events).await;
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::FollowupSent { text, .. } if text == "queued")),
+            "the queued message ran after closing"
+        );
+        let dropped = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::FollowupsDropped(dropped) => Some(dropped.len()),
+                _ => None,
+            })
+            .unwrap_or(0);
+        assert_eq!(dropped, 1, "the queued message was not given back");
+        assert!(!saved.exists(), "the closed session was saved");
+    }
+
+    #[tokio::test]
+    async fn closing_removes_a_fork_that_finished_first() {
+        session::test_data_dir();
+        let provider = crate::config::ProviderConfig::new(
+            "mock",
+            crate::config::ApiKind::Anthropic,
+            "http://unused",
+            "mock-model",
+        );
+        let mut agent = Agent::new(provider, std::env::temp_dir());
+        agent.history = vec![Message::user_text("go"), assistant(&["first"])];
+        let parent = agent.session_id.clone();
+        agent.save().unwrap();
+        let parent_file = session::sessions_dir().join(format!("{parent}.json"));
+        let (session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+        session.send(Command::Fork(None));
+
+        let fork = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(AgentEvent::Forked { session_id, .. }) => break session_id,
+                    Some(_) => {}
+                    None => panic!("the session ended before the fork"),
+                }
+            }
+        })
+        .await
+        .expect("the fork did not finish");
+        let fork_file = session::sessions_dir().join(format!("{fork}.json"));
+        assert!(fork_file.exists(), "the fork did not save before closing");
+
+        session.close();
+        let _ = drain_events(&mut events).await;
+        assert!(
+            !fork_file.exists(),
+            "the fork file outlived the closed session"
+        );
+        assert!(parent_file.exists(), "closing removed the parent session");
+    }
+
+    #[tokio::test]
+    async fn closing_during_a_turn_prevents_the_save() {
+        session::test_data_dir();
+        let (provider, request, _) = hanging_provider().await;
+        let agent = Agent::new(provider, std::env::temp_dir());
+        let id = agent.session_id.clone();
+        let saved = session::sessions_dir().join(format!("{id}.json"));
+        let (session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+        session.send(Command::Prompt("hello".into()));
+        request.await.unwrap();
+        session.close();
+
+        let events = drain_events(&mut events).await;
+        assert!(
+            events.iter().any(|e| matches!(e, AgentEvent::TurnEnded)),
+            "the cancelled turn did not end"
+        );
+        assert!(!saved.exists(), "the turn that ended after closing saved");
     }
 }
