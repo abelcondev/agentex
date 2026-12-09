@@ -1178,20 +1178,14 @@ impl AgentexApp {
                 self.restore_input = prompt;
             }
             AgentEvent::Forked {
-                parent,
                 session_id,
                 report,
                 prompt,
                 history,
                 marks,
                 todos,
+                ..
             } => {
-                // The fork finished while its task was being deleted: its
-                // file must not outlive the task it came from.
-                if self.deleting.contains(&parent) {
-                    let _ = session::remove(&session_id);
-                    return;
-                }
                 self.session_id = session_id;
                 self.refresh_sessions();
                 self.items = items_from_history(&history, &marks, &self.cwd, cx);

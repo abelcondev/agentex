@@ -601,6 +601,8 @@ impl AgentexApp {
     /// Closes a session and deletes its file once its loop has ended. A
     /// closed session saves nothing again (not even a turn that ends after
     /// the cancellation), so one removal, after the loop is done, is enough.
+    /// The loop also removes the id it holds then, which is how a fork that
+    /// changed it is cleaned up; `id` is the one the app knew it by.
     fn remove_when_idle(&mut self, session: SessionHandle, id: String, cx: &mut Context<Self>) {
         self.deleting.insert(id.clone());
         session.close();

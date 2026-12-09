@@ -1741,6 +1741,9 @@ impl Agent {
                 Ok(control::admitted(id, &command, delivery, false))
             }
             control::FORK => {
+                if self.closing.load(Ordering::SeqCst) {
+                    anyhow::bail!("the session is closing");
+                }
                 let id = target()?;
                 let at = control::str_arg(input, "atMessage")?;
                 let parent = if id == own {
@@ -1750,6 +1753,11 @@ impl Agent {
                 };
                 let fork = control::fork(&parent, at)?;
                 fork.save()?;
+                // A close may have landed while the fork was being saved.
+                if self.closing.load(Ordering::SeqCst) {
+                    let _ = session::remove(&fork.id);
+                    anyhow::bail!("the session is closing");
+                }
                 Ok(serde_json::to_string_pretty(&json!({
                     "status": "created",
                     "sessionId": fork.id,
@@ -3761,8 +3769,14 @@ impl SessionHandle {
                             continue;
                         }
                         Command::Compact(instructions) => {
+                            let _working = Working::start(&flag);
                             let token = CancellationToken::new();
                             *slot.lock().unwrap() = token.clone();
+                            // Checked after publishing the token: `close`
+                            // cancels the one in the slot.
+                            if stop.load(Ordering::SeqCst) {
+                                break;
+                            }
                             agent
                                 .compact_claude_code(instructions.as_deref(), &ev_tx, &token)
                                 .await;
@@ -3782,8 +3796,14 @@ impl SessionHandle {
                     Command::SetProvider(p) => agent.provider = p,
                     Command::SetPermissions(p) => agent.permissions = p,
                     Command::Compact(instructions) => {
+                        let _working = Working::start(&flag);
                         let token = CancellationToken::new();
                         *slot.lock().unwrap() = token.clone();
+                        // Checked after publishing the token: `close` cancels
+                        // the one in the slot.
+                        if stop.load(Ordering::SeqCst) {
+                            break;
+                        }
                         let _ = ev_tx.send(AgentEvent::TurnStarted);
                         let trigger = Trigger::Manual(instructions.as_deref());
                         if !agent.compact(&ev_tx, &token, trigger).await {
@@ -3798,6 +3818,7 @@ impl SessionHandle {
                         let _ = ev_tx.send(AgentEvent::TurnEnded);
                     }
                     Command::Clear => {
+                        let _working = Working::start(&flag);
                         agent.clear();
                         let _ = ev_tx.send(AgentEvent::Usage(agent.usage));
                         let _ = ev_tx.send(AgentEvent::ContextTokens(agent.context_tokens));
@@ -3819,6 +3840,7 @@ impl SessionHandle {
                         }
                     }
                     Command::Rewind { id, scope } => {
+                        let _working = Working::start(&flag);
                         let _ = ev_tx.send(match agent.rewind(id, scope) {
                             Ok(ev) => ev,
                             Err(e) => AgentEvent::Error(format!("rewind failed: {e:#}")),
@@ -3837,6 +3859,7 @@ impl SessionHandle {
                         let _ = reply.send(agent.session_id.clone());
                     }
                     Command::Rename(title) => {
+                        let _working = Working::start(&flag);
                         agent.title = Some(title);
                         if let Err(e) = agent.save() {
                             let _ = ev_tx
@@ -3846,9 +3869,12 @@ impl SessionHandle {
                     Command::Close => break,
                 }
             }
-            // Closing drops the follow-ups too, even if no turn ran.
+            // Closing drops the follow-ups too, even if no turn ran. A fork
+            // may have changed the id since the app last saw it, so remove
+            // the one the agent holds now; nothing saves after this point.
             if stop.load(Ordering::SeqCst) {
                 drop_queue(&queue, &ev_tx);
+                let _ = session::remove(&agent.session_id);
             }
             // The session is over: so are its background agents.
             agent.subagents.reset();
@@ -4238,6 +4264,46 @@ mod tests {
             "the buffered prompt reached the provider"
         );
         assert!(!saved.exists(), "the closed session was saved");
+    }
+
+    #[tokio::test]
+    async fn closing_removes_a_fork_that_finished_first() {
+        session::test_data_dir();
+        let provider = crate::config::ProviderConfig::new(
+            "mock",
+            crate::config::ApiKind::Anthropic,
+            "http://unused",
+            "mock-model",
+        );
+        let mut agent = Agent::new(provider, std::env::temp_dir());
+        agent.history = vec![Message::user_text("go"), assistant(&["first"])];
+        let parent = agent.session_id.clone();
+        agent.save().unwrap();
+        let parent_file = session::sessions_dir().join(format!("{parent}.json"));
+        let (session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+        session.send(Command::Fork(None));
+
+        let fork = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(AgentEvent::Forked { session_id, .. }) => break session_id,
+                    Some(_) => {}
+                    None => panic!("the session ended before the fork"),
+                }
+            }
+        })
+        .await
+        .expect("the fork did not finish");
+        let fork_file = session::sessions_dir().join(format!("{fork}.json"));
+        assert!(fork_file.exists(), "the fork did not save before closing");
+
+        session.close();
+        let _ = drain_events(&mut events).await;
+        assert!(
+            !fork_file.exists(),
+            "the fork file outlived the closed session"
+        );
+        assert!(parent_file.exists(), "closing removed the parent session");
     }
 
     #[tokio::test]
