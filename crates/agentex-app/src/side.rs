@@ -1236,8 +1236,17 @@ impl AgentexApp {
         // The line under the title: a shell's command, an agent's role, type
         // and model, and where a row listed on its own comes from.
         let detail: Option<(String, bool)> = match t.kind {
-            TaskKind::Shell if !t.command.is_empty() => Some((t.command.clone(), true)),
-            TaskKind::Shell => None,
+            TaskKind::Shell => {
+                let mut bits = Vec::new();
+                if let Some(from) = from {
+                    bits.push(format!("from {from}"));
+                }
+                if !t.command.is_empty() {
+                    bits.push(t.command.clone());
+                }
+                // Monospace reads as a command only when it is one.
+                (!bits.is_empty()).then(|| (bits.join(" · "), from.is_none()))
+            }
             TaskKind::Agent => {
                 let mut bits = Vec::new();
                 if let Some(from) = from {
