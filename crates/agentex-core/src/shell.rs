@@ -3,6 +3,9 @@
 //! it with `bash_output`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{BufWriter, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -195,7 +198,41 @@ pub async fn run(
     cancel: &CancellationToken,
     on_output: &mut (dyn FnMut(&str) + Send),
 ) -> Result<String> {
+    run_inner(command, cwd, timeout, cancel, on_output, None).await
+}
+
+/// Like [`run`], but also writes every byte of stdout+stderr (and the final
+/// status line) to `full_output`, before the model-facing capture cap applies.
+pub async fn run_to_file(
+    command: &str,
+    cwd: &std::path::Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    on_output: &mut (dyn FnMut(&str) + Send),
+    full_output: &Path,
+) -> Result<String> {
+    run_inner(command, cwd, timeout, cancel, on_output, Some(full_output)).await
+}
+
+async fn run_inner(
+    command: &str,
+    cwd: &std::path::Path,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    on_output: &mut (dyn FnMut(&str) + Send),
+    full_output: Option<&Path>,
+) -> Result<String> {
     let (mut child, mut stdout) = spawn(command, cwd)?;
+    let mut full_output = match full_output {
+        Some(path) => match File::create(path) {
+            Ok(file) => Some(BufWriter::new(file)),
+            Err(error) => {
+                kill(&mut child).await;
+                return Err(error).context("creating full bash output file");
+            }
+        },
+        None => None,
+    };
     let mut buf = Vec::new();
     let mut omitted = 0usize;
     let mut lines = LineSplitter {
@@ -226,6 +263,10 @@ pub async fn run(
                 let keep = n.min(MAX_FOREGROUND_BYTES.saturating_sub(buf.len()));
                 buf.extend_from_slice(&chunk[..keep]);
                 omitted += n - keep;
+                if let Some(file) = &mut full_output {
+                    file.write_all(&chunk[..n])
+                        .context("writing full bash output file")?;
+                }
                 lines.push(&chunk[..n], on_output);
             }
             status = child.wait(), if !open => {
@@ -235,6 +276,15 @@ pub async fn run(
         }
     };
     lines.finish(on_output);
+    if let Some(file) = &mut full_output {
+        if !ending.is_empty() {
+            file.write_all(b"\n")
+                .context("writing full bash output file")?;
+            file.write_all(ending.as_bytes())
+                .context("writing full bash output file")?;
+        }
+        file.flush().context("flushing full bash output file")?;
+    }
     let mut out = String::from_utf8_lossy(&buf).into_owned();
     if out.trim().is_empty() {
         out = "(no output)".into();
@@ -291,6 +341,8 @@ struct Background {
     /// What the model said it is for; empty if it said nothing.
     description: String,
     output: Arc<Mutex<OutputBuf>>,
+    /// Complete stdout+stderr, independent of the bounded model-facing buffer.
+    full_output: Option<PathBuf>,
     stop: CancellationToken,
     started_ms: u64,
 }
@@ -344,7 +396,30 @@ impl Shells {
         description: &str,
         cwd: &std::path::Path,
     ) -> Result<String> {
+        self.start_described_in(command, description, cwd, None)
+    }
+
+    /// Starts a background command and tees its complete output to `dir`.
+    pub fn start_described_in(
+        &self,
+        command: &str,
+        description: &str,
+        cwd: &std::path::Path,
+        output_dir: Option<&Path>,
+    ) -> Result<String> {
         let (mut child, mut stdout) = spawn(command, cwd)?;
+        let mut full_output = match output_dir {
+            Some(dir) => crate::tools::output_file(dir).ok(),
+            None => None,
+        };
+        let mut transcript = full_output
+            .as_ref()
+            .and_then(|path| File::create(path).ok())
+            .map(BufWriter::new);
+        if transcript.is_none() {
+            // Don't expose a path whose file could not be opened.
+            full_output = None;
+        }
         let mut state = self.0.lock().unwrap();
         state.next += 1;
         let id = format!("shell_{}", state.next);
@@ -364,6 +439,12 @@ impl Shells {
             };
             let mut push = |s: &str| {
                 out.lock().unwrap().push(s);
+                if let Some(file) = &mut transcript {
+                    let _ = file.write_all(s.as_bytes());
+                    // `bash_output` can read this path while the command is
+                    // still running, so don't leave the latest lines buffered.
+                    let _ = file.flush();
+                }
                 if let Some(s) = &signal {
                     s.bump_output();
                 }
@@ -405,6 +486,13 @@ impl Shells {
                 }
             };
             lines.finish(&mut push);
+            if let Some(file) = &mut transcript {
+                if !matches!(outcome, Outcome::Code(0)) {
+                    let _ = file.write_all(format!("\n[{}]\n", outcome.describe()).as_bytes());
+                }
+                let _ = file.flush();
+            }
+            drop(transcript);
             if let Some(pid) = pid {
                 LIVE.lock().unwrap().remove(&pid);
             }
@@ -437,6 +525,7 @@ impl Shells {
                 command: command.to_string(),
                 description: description.trim().to_string(),
                 output,
+                full_output,
                 stop,
                 started_ms: crate::session::now_ms(),
             },
@@ -447,10 +536,16 @@ impl Shells {
 
     /// New output of a background shell since the last read, with its status.
     pub fn read(&self, id: &str) -> Result<String> {
+        self.read_with_file(id).map(|(text, _)| text)
+    }
+
+    /// Like [`read`], plus the complete transcript, when this shell has one.
+    pub fn read_with_file(&self, id: &str) -> Result<(String, Option<PathBuf>)> {
         let mut state = self.0.lock().unwrap();
         let Some(shell) = state.running.get(id) else {
             bail!("no background shell '{id}'{}", state.list_hint());
         };
+        let full_output = shell.full_output.clone();
         let (new, dropped, exit) = {
             let mut buf = shell.output.lock().unwrap();
             let (new, dropped) = buf.take_new();
@@ -479,7 +574,7 @@ impl Shells {
             }
             None => out.push_str(&format!("[{id} still running]")),
         }
-        Ok(out)
+        Ok((out, full_output))
     }
 
     pub fn kill(&self, id: &str) -> Result<String> {
@@ -704,6 +799,28 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert!(!marker.exists(), "child of the killed command kept running");
+    }
+
+    #[tokio::test]
+    async fn full_transcript_exceeds_the_foreground_capture_cap() {
+        let path = std::env::temp_dir().join(format!("agentex-full-output-{}", std::process::id()));
+        let out = run_to_file(
+            "for i in $(seq 1 4000); do echo '0123456789012345678901234567890123456789'; done; echo END; exit 2",
+            &std::env::temp_dir(),
+            Duration::from_secs(10),
+            &CancellationToken::new(),
+            &mut |_| {},
+            &path,
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("bytes of output omitted"));
+        assert!(out.contains("exit code 2"), "{out}");
+        let full = std::fs::read_to_string(&path).unwrap();
+        assert!(full.lines().count() > MAX_FOREGROUND_BYTES / 41);
+        assert!(full.contains("END\n"));
+        assert!(full.lines().last().unwrap().contains("exit code 2"));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

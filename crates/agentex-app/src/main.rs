@@ -2185,6 +2185,16 @@ impl AgentexApp {
     }
 }
 
+/// Keep the conversation wide enough for the composer's fixed icons and
+/// send/stop control. Its labels shrink before the pane is reduced below 180.
+fn side_split(window: f32, sidebar: f32, requested: f32) -> (f32, f32) {
+    const MIN_CONVERSATION: f32 = 270.;
+    const MIN_PANE: f32 = 180.;
+    let available = (window - sidebar - 6.).max(MIN_CONVERSATION + MIN_PANE);
+    let pane = requested.clamp(MIN_PANE, available - MIN_CONVERSATION);
+    (pane, available - pane)
+}
+
 impl Render for AgentexApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(p) = self.questions.as_mut()
@@ -2249,6 +2259,15 @@ impl Render for AgentexApp {
             }
             None if self.side.open => {
                 let expanded = self.side.expanded;
+                let (pane, _) = side_split(
+                    window.bounds().size.width / px(1.),
+                    if self.sidebar_open {
+                        style::SIDEBAR_WIDTH
+                    } else {
+                        px(0.)
+                    } / px(1.),
+                    self.side.width / px(1.),
+                );
                 h_flex()
                     .flex_1()
                     .min_h_0()
@@ -2275,7 +2294,7 @@ impl Render for AgentexApp {
                                 }),
                         )
                     })
-                    .child(self.render_side(window, cx))
+                    .child(self.render_side(window, cx, Some(px(pane))))
                     .into_any_element()
             }
             None => self.render_conversation(window, cx).into_any_element(),
@@ -2441,7 +2460,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentexApp, Item, StatusItem};
+    use super::{AgentexApp, Item, StatusItem, side_split};
     use agentex_core::status::StatusReport;
     use std::path::PathBuf;
 
@@ -2474,5 +2493,25 @@ mod tests {
             panic!("expected status card");
         };
         assert_eq!(card.report.note.as_deref(), Some("Complete"));
+    }
+
+    #[test]
+    fn narrow_window_keeps_the_composer_usable_beside_the_pane() {
+        for width in [720., 800., 900., 1000., 1180.] {
+            let (pane, conversation) = side_split(width, 264., 420.);
+            assert!(conversation >= 270., "{width}: {conversation}");
+            assert!(pane >= 180., "{width}: {pane}");
+            let available = (width - 264. - 6.).max(270. + 180.);
+            assert!(
+                (pane + conversation - available).abs() < 0.01,
+                "{width}: {pane} + {conversation} != {available}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_window_keeps_the_requested_pane_width() {
+        assert_eq!(side_split(1180., 264., 420.), (420., 490.));
+        assert_eq!(side_split(1180., 0., 420.), (420., 754.));
     }
 }

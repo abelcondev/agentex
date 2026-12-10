@@ -907,16 +907,37 @@ impl AgentexApp {
                 if let (Some(d), true) = (diff, *expanded) {
                     col = col.child(d.render(cx));
                 }
-                // A running command shows the end of its output as it comes;
-                // a subagent's own commands are its view's to show, not the
-                // chat's.
+                // Running output keeps streaming. Finished long output is
+                // folded even inside an expanded turn; the model-facing text
+                // already points at the complete file when bash trimmed it.
                 if output.is_none() && !live.trim().is_empty() && name != tools::AGENT_TOOL {
                     col = col.child(output_box(&last_lines(live, LIVE_LINES), false, &p, cx));
                 }
-                // A successful write/edit's diff says more than its one-line result.
                 let show_output = diff.is_none() || failed;
-                if let (Some((content, is_error)), true, true) = (output, *expanded, show_output) {
-                    col = col.child(output_box(&first_lines(content, 40), *is_error, &p, cx));
+                if let (Some((content, is_error)), true, true) = (output, true, show_output) {
+                    let text = if *expanded {
+                        content.clone()
+                    } else {
+                        output_preview(content)
+                    };
+                    col = col.child(output_box(&text, *is_error, &p, cx));
+                    if content.lines().count() > PREVIEW_LINES {
+                        let label = if *expanded { "Show less" } else { "Show all" };
+                        col = col.child(
+                            div()
+                                .id(("tool-output-toggle", ix))
+                                .flex_none()
+                                .text_xs()
+                                .text_color(p.faint)
+                                .hover(|d| d.text_color(p.text))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    toggle(this, cx)
+                                }))
+                                .child(label),
+                        );
+                    }
                 }
                 col.into_any_element()
             }
@@ -1217,6 +1238,21 @@ fn output_box(text: &str, error: bool, p: &Palette, cx: &App) -> impl IntoElemen
         .child(text.to_string())
 }
 
+/// Lines shown for finished tool output until its Show all control is used.
+const PREVIEW_LINES: usize = 8;
+
+/// The folded view of a finished tool result. Keep the end: build summaries,
+/// test results and errors tend to be there.
+pub(crate) fn output_preview(s: &str) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    let shown = last_lines(s, PREVIEW_LINES);
+    if lines.len() <= PREVIEW_LINES {
+        shown
+    } else {
+        format!("… {} earlier lines\n{shown}", lines.len() - PREVIEW_LINES)
+    }
+}
+
 pub(crate) fn first_lines(s: &str, n: usize) -> String {
     let lines: Vec<&str> = s.lines().collect();
     let mut out = lines.iter().take(n).copied().collect::<Vec<_>>().join("\n");
@@ -1235,8 +1271,32 @@ pub(crate) fn last_lines(s: &str, n: usize) -> String {
 mod tests {
     use std::time::Duration;
 
-    use super::{Kind, Row, duration_label, group, layout, summarize_tools, tool_verb};
+    use super::{
+        Kind, PREVIEW_LINES, Row, duration_label, group, layout, output_preview, summarize_tools,
+        tool_verb,
+    };
     use Kind::*;
+
+    #[test]
+    fn finished_output_preview_keeps_about_eight_lines_and_the_end() {
+        let text = (0..100)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let preview = output_preview(&text);
+        assert!(preview.starts_with("… 92 earlier lines\nline 92"));
+        assert_eq!(preview.lines().count(), PREVIEW_LINES + 1);
+        assert!(preview.ends_with("line 99"));
+    }
+
+    #[test]
+    fn short_finished_output_is_not_folded() {
+        assert_eq!(output_preview("one\ntwo\nthree"), "one\ntwo\nthree");
+        assert_eq!(
+            output_preview("last line without newline"),
+            "last line without newline"
+        );
+    }
 
     #[test]
     fn finished_turn_folds_its_work_before_the_answer() {

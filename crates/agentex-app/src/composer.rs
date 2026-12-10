@@ -446,6 +446,7 @@ impl AgentexApp {
                     menu
                 }
             });
+        let mode_menu = shrink_button(mode_menu);
         let model_name = model_display_name(&self.provider, &self.provider.model);
         let model_label = match &self.provider.effort {
             Some(e) => format!("{} {}", model_name, capitalize(e)),
@@ -492,70 +493,73 @@ impl AgentexApp {
         providers.sort_by_key(|e| e.0 != "API keys");
         let efforts = self.provider.efforts();
         let current_effort = self.provider.effort.clone();
-        let model_menu = Button::new("model")
-            .ghost()
-            .small()
-            .label(model_label)
-            .dropdown_caret(true)
-            .tooltip("Model and reasoning effort")
-            .dropdown_menu_with_anchor(Anchor::BottomRight, {
-                let this = this.clone();
-                move |menu, _, cx| {
-                    let faint = style::palette(cx).muted;
-                    let mut menu = menu
-                        .check_side(Side::Right)
-                        .min_w(px(280.))
-                        .max_h(px(480.))
-                        .scrollable(true);
-                    let mut group = "";
-                    for (g, name, model, display, target, current) in &providers {
-                        if *g != group {
-                            if !group.is_empty() {
-                                menu = menu.separator();
+        let model_menu = shrink_button(
+            Button::new("model")
+                .ghost()
+                .small()
+                .label(model_label)
+                .dropdown_caret(true)
+                .tooltip("Model and reasoning effort")
+                .dropdown_menu_with_anchor(Anchor::BottomRight, {
+                    let this = this.clone();
+                    move |menu, _, cx| {
+                        let faint = style::palette(cx).muted;
+                        let mut menu = menu
+                            .check_side(Side::Right)
+                            .min_w(px(280.))
+                            .max_h(px(480.))
+                            .scrollable(true);
+                        let mut group = "";
+                        for (g, name, model, display, target, current) in &providers {
+                            if *g != group {
+                                if !group.is_empty() {
+                                    menu = menu.separator();
+                                }
+                                group = g;
+                                menu = menu.label(*g);
                             }
-                            group = g;
-                            menu = menu.label(*g);
-                        }
-                        let this = this.clone();
-                        let (name, model) = (name.clone(), model.clone());
-                        let display = display.clone();
-                        let target = target.clone();
-                        let current = *current;
-                        menu = menu.item(
-                            PopupMenuItem::element(move |_, _| {
-                                v_flex()
-                                    .w_full()
-                                    .py_0p5()
-                                    .child(div().text_sm().truncate().child(display.clone()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(faint)
-                                            .truncate()
-                                            .child(format!("{model} · {name}")),
-                                    )
-                            })
-                            .checked(current)
-                            .on_click(move |_, _, cx| {
-                                let _ = this.update(cx, |this, cx| this.switch_model(&target, cx));
-                            }),
-                        );
-                    }
-                    menu = menu.separator().label("Effort");
-                    for level in efforts {
-                        let this = this.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(capitalize(level))
-                                .checked(current_effort.as_deref() == Some(*level))
+                            let this = this.clone();
+                            let (name, model) = (name.clone(), model.clone());
+                            let display = display.clone();
+                            let target = target.clone();
+                            let current = *current;
+                            menu = menu.item(
+                                PopupMenuItem::element(move |_, _| {
+                                    v_flex()
+                                        .w_full()
+                                        .py_0p5()
+                                        .child(div().text_sm().truncate().child(display.clone()))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(faint)
+                                                .truncate()
+                                                .child(format!("{model} · {name}")),
+                                        )
+                                })
+                                .checked(current)
                                 .on_click(move |_, _, cx| {
                                     let _ =
-                                        this.update(cx, |this, cx| this.switch_effort(level, cx));
+                                        this.update(cx, |this, cx| this.switch_model(&target, cx));
                                 }),
-                        );
+                            );
+                        }
+                        menu = menu.separator().label("Effort");
+                        for level in efforts {
+                            let this = this.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(capitalize(level))
+                                    .checked(current_effort.as_deref() == Some(*level))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = this
+                                            .update(cx, |this, cx| this.switch_effort(level, cx));
+                                    }),
+                            );
+                        }
+                        menu
                     }
-                    menu
-                }
-            });
+                }),
+        );
         let info = ContextInfo {
             used: self.context_tokens,
             window: self.provider.context_window.max(1),
@@ -611,15 +615,17 @@ impl AgentexApp {
                 .into_any_element()
         };
         h_flex()
+            .w_full()
+            .min_w_0()
             .gap_1()
             .child(
                 sidebar::icon_button("attach", IconName::Plus, "Attach images or files")
                     .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
             )
             .child(mode_menu)
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
             .when(self.running, |row| {
-                row.child(
+                row.child(shrink_button(
                     Button::new("followup")
                         .ghost()
                         .xsmall()
@@ -640,12 +646,27 @@ impl AgentexApp {
                             }
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_followup(cx))),
-                )
+                ))
             })
             .child(ring)
             .child(model_menu)
             .child(send)
     }
+}
+
+/// A Button is intrinsically sized and never shrinks itself. Give its label
+/// the remaining composer width instead: the kit already ellipsizes labels
+/// inside their content row, and the trailing send/stop stays outside this
+/// shrinkable area.
+fn shrink_button(button: impl IntoElement) -> Div {
+    div().flex_shrink(1.).min_w_0().overflow_hidden().child(
+        div()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .overflow_hidden()
+            .child(button),
+    )
 }
 
 /// What the context usage card shows.

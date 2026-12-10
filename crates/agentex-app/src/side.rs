@@ -776,6 +776,7 @@ impl AgentexApp {
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
+        width: Option<Pixels>,
     ) -> impl IntoElement {
         let p = style::palette(cx);
         let tab = self.side.tab;
@@ -787,8 +788,9 @@ impl AgentexApp {
             SideTab::Terminal => self.side.terminals.get(&self.cwd, cx).into_any_element(),
         };
         let expanded = self.side.expanded;
+        let width = width.unwrap_or(self.side.width);
         // Room for every tab's name next to its icon.
-        let wide = expanded || self.side.width >= px(560.);
+        let wide = expanded || width >= px(560.);
         v_flex()
             .h_full()
             .min_w_0()
@@ -796,7 +798,7 @@ impl AgentexApp {
                 if expanded {
                     pane.flex_1()
                 } else {
-                    pane.w(self.side.width).flex_none()
+                    pane.w(width).flex_none()
                 }
             })
             .border_l_1()

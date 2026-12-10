@@ -401,8 +401,8 @@ enum Verdict {
 
 impl Agent {
     pub fn new(provider: ProviderConfig, cwd: PathBuf) -> Self {
+        let session_id = session::new_id();
         Self {
-            session_id: session::new_id(),
             title: None,
             created_at: session::now_ms(),
             provider,
@@ -412,7 +412,7 @@ impl Agent {
             history: Vec::new(),
             usage: Usage::default(),
             context_tokens: 0,
-            state: ToolState::default(),
+            state: ToolState::for_session(&session_id),
             always_allow: HashSet::new(),
             permissions: Permissions::default(),
             specs: tools::specs(),
@@ -436,6 +436,7 @@ impl Agent {
             subagent_color: None,
             subagent_type: String::new(),
             subagent_system: String::new(),
+            session_id,
             session_context: None,
             context_skills: 0,
             max_turns: None,
@@ -492,6 +493,7 @@ impl Agent {
     /// (usually the saved one, unless the caller overrides it).
     pub fn resume(session: Session, provider: ProviderConfig) -> Self {
         let mut agent = Self::new(provider, session.cwd);
+        agent.state = ToolState::for_session(&session.id);
         agent.session_id = session.id;
         agent.title = session.custom_title;
         agent.session_start = Some("resume");
@@ -525,14 +527,14 @@ impl Agent {
     pub fn clear(&mut self) {
         self.history.clear();
         self.session_context = None;
+        self.session_id = session::new_id();
         // The shells handle is shared with the SessionHandle: keep it.
         let shells = std::mem::take(&mut self.state.shells);
         shells.kill_all();
-        self.state = ToolState::default();
+        self.state = ToolState::for_session(&self.session_id);
         self.state.shells = shells;
         self.usage = Usage::default();
         self.context_tokens = 0;
-        self.session_id = session::new_id();
         self.title = None;
         self.created_at = session::now_ms();
         self.session_start = Some("clear");
