@@ -3014,7 +3014,7 @@ async fn subagent_types_built_in_and_custom() {
         .collect();
     assert_eq!(reports, ["explored", "reviewed"]);
     assert!(events.contains(
-        &"error:Error: Unknown agent type: nope. Available agent types: general-purpose, Explore, consultant, reviewer"
+        &"error:Error: Unknown agent type: nope. Available agent types: general-purpose, Explore, reviewer"
             .to_string()
     ));
 
@@ -5860,6 +5860,12 @@ async fn task_changes_signal_starts_and_ends() {
 #[tokio::test]
 async fn parallel_agents_are_all_listed_with_their_state_and_model() {
     let dir = TempDir::new();
+    std::fs::create_dir_all(dir.path().join(".agentex/agents")).unwrap();
+    std::fs::write(
+        dir.path().join(".agentex/agents/advisor.md"),
+        "---\nname: advisor\ndescription: Weighs options\ntools: Read\n---\nYou are agentex advisor.\n",
+    )
+    .unwrap();
     // The parent sends its message to the agent of its choice: the test
     // tells the mock which one once the launch has listed it.
     let to = Arc::new(Mutex::new(String::new()));
@@ -5877,7 +5883,7 @@ async fn parallel_agents_are_all_listed_with_their_state_and_model() {
             vec![Routed::Sse(o_text_sse("reviewed"))],
         ),
         (
-            "agentex consultant",
+            "agentex advisor",
             vec![Routed::After(
                 Duration::from_secs(30),
                 o_text_sse("consulted"),
@@ -5900,7 +5906,7 @@ async fn parallel_agents_are_all_listed_with_their_state_and_model() {
                     (
                         "p3",
                         "agent",
-                        r#"{"description": "ask", "prompt": "Weigh z.", "subagent_type": "consultant", "run_in_background": true}"#,
+                        r#"{"description": "ask", "prompt": "Weigh z.", "subagent_type": "advisor", "run_in_background": true}"#,
                     ),
                 ])),
                 Routed::Sse(o_text_sse("Launched three.")),
@@ -5947,7 +5953,7 @@ async fn parallel_agents_are_all_listed_with_their_state_and_model() {
     assert_eq!(
         described,
         [
-            ("ask", "consultant", "mock-model", true),
+            ("ask", "advisor", "mock-model", true),
             ("look", "Explore", "mock-model", false),
             ("review", "reviewer", "mock-model", false),
         ],

@@ -53,8 +53,6 @@ As in ZCode, `subagent_type` picks the kind of agent:
 - `reviewer`: an independent, read-only reviewer of finished work (the same
   tools as Explore): it checks the changes against what they were meant to
   do and reports verified findings by severity, never editing;
-- `consultant`: a read-only second opinion on a decision: it returns its own
-  recommendation, the reasons, the rejected alternatives and the risks;
 - custom agents: Markdown files in `~/.config/agentex/agents/` (yours) or
   `.agentex/agents/` in the working directory (the project's, which win over
   yours; both win over a built-in of the same name). The body is the system
@@ -136,7 +134,7 @@ effort = "low"
 
 In the app, Settings › Agents sets them: the orchestrator (the provider,
 model and effort new sessions start on), the explorer (`Explore`), the
-implementer (`general-purpose`), the reviewer and the consultant, then the
+implementer (`general-purpose`) and the reviewer, then the
 custom and plugin agents of the project, each with a model (or Inherit) and
 an effort.
 
@@ -154,9 +152,8 @@ the user's engineering partner, not only an executor: before changing
 anything it checks the request against its goal and says so when there is a
 better way or a problem, recommends a path with its reasons before
 non-trivial work, lays out real trade-offs and lets you decide, and just
-does small, clear requests. Once you agree it delegates implementation,
-asks `consultant` for a second opinion on hard calls and has `reviewer`
-check finished work. Subagents don't get this: they report to the main
+does small, clear requests. Once you agree it delegates implementation
+and has `reviewer` check finished work. Subagents don't get this: they report to the main
 agent. It is part of the session context (and of Claude Code's system
 prompt), not a setting. How well a model follows it varies: Claude does;
 DeepSeek often goes straight to the change.

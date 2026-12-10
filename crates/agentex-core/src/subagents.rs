@@ -35,7 +35,6 @@ use crate::skills::{fields, frontmatter, scalar};
 pub const GENERAL: &str = "general-purpose";
 pub const EXPLORE: &str = "Explore";
 pub const REVIEWER: &str = "reviewer";
-pub const CONSULTANT: &str = "consultant";
 pub const SEND_TOOL: &str = "send_message";
 
 /// The role a subagent type plays, as Settings › Agents names it: the
@@ -46,7 +45,6 @@ pub fn role(name: &str) -> &str {
         EXPLORE => "Explorer",
         GENERAL => "Implementer",
         REVIEWER => "Reviewer",
-        CONSULTANT => "Consultant",
         other => other,
     }
 }
@@ -185,17 +183,6 @@ impl Profile {
             prompt: Some(REVIEWER_PROMPT.into()),
             tools: Some(EXPLORE_TOOLS.iter().map(|t| t.to_string()).collect()),
             color: Some("orange".into()),
-            ..Self::base()
-        }
-    }
-
-    fn consultant() -> Self {
-        Self {
-            name: CONSULTANT.into(),
-            description: "Second opinion on a decision: give it the question, the options you see, what you lean towards and why, and the constraints. It reads the code it needs and returns its own recommendation with reasons, risks and what it would check first. Read-only; use it for calls that are hard to undo (architecture, data model, a risky fix), not routine work.".into(),
-            prompt: Some(CONSULTANT_PROMPT.into()),
-            tools: Some(EXPLORE_TOOLS.iter().map(|t| t.to_string()).collect()),
-            color: Some("purple".into()),
             ..Self::base()
         }
     }
@@ -373,19 +360,6 @@ How to review:
 
 Report: a verdict line (ready / needs changes), then the findings ranked by severity, each with file:line, what goes wrong, and a suggested fix. If you found nothing, say so plainly and say what you checked.";
 
-const CONSULTANT_PROMPT: &str = "You are agentex consultant: a senior engineer asked for a second opinion on a decision. The agent consulting you works with the user and will bring your view to them, next to its own.
-
-=== READ-ONLY: you never modify files ===
-Read the code you need (read, glob, grep, read-only bash); don't change anything.
-
-How to answer:
-- Make up your own mind: check the claims you were given against the code, and say so when you disagree or see an option nobody mentioned.
-- Recommend one path and say why, in terms of this codebase: what it costs, what it risks, what it makes easier or harder later.
-- Name the main risk of your recommendation and the first thing to check or try to reduce it.
-- If the question is missing something that would change your answer, say what and how it would change it.
-
-Be direct and brief: a recommendation, the reasons, the alternatives you rejected and why, the risks. No preamble.";
-
 #[derive(Debug, Default)]
 pub struct Catalog {
     /// Built-ins first, then custom agents by name.
@@ -395,15 +369,13 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// The built-in types: general-purpose, Explore, reviewer and
-    /// consultant.
+    /// The built-in types: general-purpose, Explore and reviewer.
     pub fn built_in() -> Self {
         Self {
             profiles: vec![
                 Profile::general(),
                 Profile::explore(),
                 Profile::reviewer(),
-                Profile::consultant(),
             ],
             warnings: Vec::new(),
         }
@@ -1442,7 +1414,7 @@ mod tests {
 
         let c = discover_in(&cwd, &user);
         let names: Vec<&str> = c.profiles.iter().map(|p| p.name.as_str()).collect();
-        assert_eq!(names, [GENERAL, EXPLORE, CONSULTANT, "reviewer", "writer"]);
+        assert_eq!(names, [GENERAL, EXPLORE, "reviewer", "writer"]);
         assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
 
         let r = c.find("reviewer").unwrap();
