@@ -655,6 +655,29 @@ Project hooks run only after a one-time trust prompt; the trust is kept in
 `~/.config/agentex/trusted_hooks.json` per project and per exact hook, so
 changing a hook asks again.
 
+#### Project checks
+
+A project can declare cheap checks (tests, build, lint) in its
+`.agentex/config.toml`:
+
+```toml
+[verify]
+checks = ["cargo test -q", "cargo clippy -q --all-targets -- -D warnings"]
+timeout = 600   # seconds per check (default 600)
+```
+
+When the main agent ends a turn that changed files, agentex runs them in
+order in the project directory. If one fails, its exit status and the end of
+its output (stdout and stderr together) go back to the model and the turn
+goes on; after 3 failing rounds in one turn agentex stops and shows you what
+still fails, and the model is told with your next prompt. A turn that changed
+nothing runs no checks: in a git repository "changed" means `git status`
+(ignored files left out), the listed files' sizes and times, or HEAD moved
+since the turn started; outside git, that write or edit changed a file.
+Checks are project hooks: they run only once you trust them, like the others.
+Keep them fast; the slow end-to-end checks belong in a `verify` skill (see
+[Skills](#skills)).
+
 ### Skills
 
 Skills are packaged instructions in `SKILL.md` files, found as in ZCode:

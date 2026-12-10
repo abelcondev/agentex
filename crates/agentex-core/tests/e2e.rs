@@ -2231,6 +2231,112 @@ async fn stop_hook_makes_the_model_go_on() {
 }
 
 #[tokio::test]
+async fn failing_checks_go_back_to_the_model_for_three_rounds_at_most() {
+    let dir = TempDir::new();
+    let mut replies = turn_replies(&[("write", r#"{"path":"a.txt","content":"v1"}"#)], "done");
+    replies.push(text_reply("fixed"));
+    replies.push(text_reply("fixed now"));
+    replies.push(text_reply("ok"));
+    let mock = MockProvider::start(replies).await;
+    let hooks = Hooks::from_hooks(vec![hook(
+        HookEvent::Check,
+        None,
+        "echo run >> runs.log; echo 'test foo failed'; exit 1",
+    )]);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass).with_hooks(hooks);
+    let (agent, events) = run_turn(agent, "fix it", no_permissions).await;
+    let failing = "notice:Running the project's checks…";
+    let round = |n| {
+        format!(
+            "notice:Checks failed (round {n} of 3): echo run >> runs.log; echo 'test foo failed'; exit 1. The agent goes on to fix them."
+        )
+    };
+    assert_eq!(
+        events[events.len() - 10..events.len() - 1],
+        [
+            "text:done".to_string(),
+            failing.into(),
+            round(1),
+            "text:fixed".into(),
+            failing.into(),
+            round(2),
+            "text:fixed now".into(),
+            failing.into(),
+            events[events.len() - 2].clone(),
+        ]
+    );
+    let gave_up = &events[events.len() - 2];
+    assert!(
+        gave_up.starts_with("failed:The project's checks still fail after 3 rounds")
+            && gave_up.ends_with("test foo failed"),
+        "{gave_up}"
+    );
+    assert_eq!(events.last().unwrap(), "turn_ended");
+    // Three rounds ran; the model saw the first two.
+    let runs = std::fs::read_to_string(dir.path().join("runs.log")).unwrap();
+    assert_eq!(runs.lines().count(), 3);
+    assert_eq!(mock.requests().len(), 4);
+    let fed = user_texts(&mock, 3);
+    assert!(fed[fed.len() - 1].contains("round 2 of 3"), "{fed:?}");
+    assert!(fed[fed.len() - 1].contains("test foo failed"));
+    assert!(fed.iter().any(|t| t.contains("round 1 of 3")));
+    // The model hears about it with the next prompt.
+    let (_, events) = run_turn(agent, "what now?", no_permissions).await;
+    assert_eq!(events, ["turn_started", "text:ok", "turn_ended"]);
+    assert!(
+        user_texts(&mock, 4)
+            .last()
+            .unwrap()
+            .contains("checks still failed after 3 rounds")
+    );
+}
+
+#[tokio::test]
+async fn checks_run_only_after_turns_that_changed_files() {
+    let dir = TempDir::new();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+            .arg(dir.path())
+            .args(args)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(dir.path().join(".gitignore"), "ran\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-qm", "init"]);
+    // Changes from before the turn don't count.
+    std::fs::write(dir.path().join("dirty.txt"), "x").unwrap();
+    let mut replies = turn_replies(&[("read", r#"{"path":"dirty.txt"}"#)], "nothing to change");
+    // A file changed through bash counts.
+    replies.extend(turn_replies(
+        &[("bash", r#"{"command":"echo b > b.txt"}"#)],
+        "done",
+    ));
+    let mock = MockProvider::start(replies).await;
+    let hooks = Hooks::from_hooks(vec![hook(HookEvent::Check, None, "touch ran")]);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass).with_hooks(hooks);
+    let (agent, events) = run_turn(agent, "look", no_permissions).await;
+    assert!(!events.iter().any(|e| e.contains("checks")), "{events:?}");
+    assert!(!dir.path().join("ran").exists());
+    let (_, events) = run_turn(agent, "change", no_permissions).await;
+    assert_eq!(
+        events[events.len() - 4..],
+        [
+            "text:done",
+            "notice:Running the project's checks…",
+            "notice:The project's checks pass.",
+            "turn_ended",
+        ]
+    );
+    assert!(dir.path().join("ran").exists());
+}
+
+#[tokio::test]
 async fn permission_request_hook_answers_for_the_user() {
     let dir = TempDir::new();
     let mock = mock_calls(&[

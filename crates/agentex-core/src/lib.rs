@@ -32,6 +32,7 @@ pub mod status;
 pub mod subagents;
 pub mod tasks;
 pub mod tools;
+pub mod verify;
 pub mod web;
 pub mod workflow;
 

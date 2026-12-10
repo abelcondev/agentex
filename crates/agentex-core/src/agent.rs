@@ -350,6 +350,9 @@ pub struct Agent {
     /// whether the last run stopped at it.
     max_turns: Option<usize>,
     hit_max_turns: bool,
+    /// Whether write or edit changed a file in this turn; tells the project
+    /// checks a turn changed files outside a git repository.
+    turn_edited: bool,
     /// The only skills a subagent may load; `None` for all.
     skill_filter: Option<Vec<String>>,
     /// Messages sent during the turn; guides join it (the main agent's, from
@@ -444,6 +447,7 @@ impl Agent {
             context_skills: 0,
             max_turns: None,
             hit_max_turns: false,
+            turn_edited: false,
             skill_filter: None,
             inbox: None,
             task_model: Arc::default(),
@@ -1045,6 +1049,7 @@ impl Agent {
         let mut system_mode = self.mode;
         let mut requests = 0;
         self.hit_max_turns = false;
+        let mut checks = self.start_checks().await;
         loop {
             if self.max_turns.is_some_and(|max| requests >= max) {
                 self.hit_max_turns = true;
@@ -1162,6 +1167,11 @@ impl Agent {
                         .await
                 {
                     stop_continuations += 1;
+                    continue;
+                }
+                if let Some(c) = &mut checks
+                    && self.checks_continue(c, tx, cancel).await
+                {
                     continue;
                 }
                 break;
@@ -2031,6 +2041,9 @@ impl Agent {
             // Failed before changing anything.
             cp.forget(path);
         }
+        if matches!(name, "write" | "edit") && !o.is_error {
+            self.turn_edited = true;
+        }
         if name == "todo_write" && !o.is_error {
             let _ = tx.send(AgentEvent::Todos(self.state.todos.clone()));
         }
@@ -2181,6 +2194,72 @@ impl Agent {
             out.reason.as_deref().unwrap_or("see its context")
         )));
         self.history.push(Message::user_text(text));
+        true
+    }
+
+    /// What the project checks need at the start of the main agent's turn;
+    /// `None` when none are declared (or for a subagent), so nothing runs.
+    async fn start_checks(&mut self) -> Option<Checks> {
+        self.turn_edited = false;
+        if self.subagent.is_some() || !self.hooks.has_checks() {
+            return None;
+        }
+        Some(Checks {
+            before: crate::verify::fingerprint_async(&self.cwd).await,
+            failed_rounds: 0,
+        })
+    }
+
+    /// When the model ends a turn that changed files, runs the project's
+    /// checks. `true` when one failed and the model goes on with its output,
+    /// after adding it to history; after the last failing round it tells
+    /// the user what still fails and lets the turn end.
+    async fn checks_continue(
+        &mut self,
+        checks: &mut Checks,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        if cancel.is_cancelled() {
+            return false;
+        }
+        let now = crate::verify::fingerprint_async(&self.cwd).await;
+        if !crate::verify::changed(checks.before, now, self.turn_edited) {
+            return false;
+        }
+        let ctx = hooks::Context {
+            session_id: &self.session_id,
+            cwd: &self.cwd,
+            mode: self.mode,
+        };
+        let _ = tx.send(AgentEvent::Notice("Running the project's checks…".into()));
+        let failed = self.hooks.run_checks(&ctx, cancel).await;
+        if cancel.is_cancelled() {
+            return false;
+        }
+        if failed.is_empty() {
+            let _ = tx.send(AgentEvent::Notice("The project's checks pass.".into()));
+            return false;
+        }
+        checks.failed_rounds += 1;
+        if checks.failed_rounds >= crate::verify::MAX_FAILING_ROUNDS {
+            let _ = tx.send(AgentEvent::Error(crate::verify::gave_up(&failed)));
+            self.pending_context
+                .push(crate::verify::gave_up_reminder(&failed));
+            return false;
+        }
+        let names: Vec<&str> = failed.iter().map(|f| f.command.as_str()).collect();
+        let _ = tx.send(AgentEvent::Notice(format!(
+            "Checks failed (round {} of {}): {}. The agent goes on to fix them.",
+            checks.failed_rounds,
+            crate::verify::MAX_FAILING_ROUNDS,
+            names.join("; ")
+        )));
+        self.history
+            .push(Message::user_text(crate::verify::feedback(
+                &failed,
+                checks.failed_rounds,
+            )));
         true
     }
 
@@ -3552,6 +3631,13 @@ fn end_orphan_claude_tasks(agent: &mut Agent) {
     if agent.claude.is_none() || !agent.claude_state.background.busy() {
         agent.claude_state.background.end_running();
     }
+}
+
+/// The project checks' state during one turn of the main agent.
+struct Checks {
+    /// The working tree's fingerprint when the turn started.
+    before: Option<u64>,
+    failed_rounds: usize,
 }
 
 /// Takes the file changes and untracked calls a subagent's checkpoint
