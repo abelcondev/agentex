@@ -160,6 +160,23 @@ Every `agent` result carries the agent's id. `send_message` (`to`,
 background (a notification follows), or adds a message to a running
 background agent's work at its next step.
 
+#### /review
+
+Review runs when you ask for it, not when the model decides: `reviewer` is
+not one of the types the model picks. `/review [what to focus on]` starts one
+read-only reviewer (Explore's tools) in the background on everything that
+differs from the base branch (origin's default branch, else `main` or
+`master`): the branch's commits, the uncommitted changes and new untracked
+files. Its findings, ranked by severity with file and line, reach the main
+agent as a notification, which relays them. It runs the same with Claude
+Code sessions.
+
+A `REVIEW.md` guides it, read from the base branch (`git show
+<base>:REVIEW.md`), never from the working tree, so a change can't rewrite
+the rules it is reviewed by. A `reviewer` agent of yours or the project's
+(see the custom agents above) replaces the built-in one, and
+`[agents.reviewer]` sets its model.
+
 ### Session tools
 
 As in ZCode, the main agent can orchestrate the other sessions of its

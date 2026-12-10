@@ -22,6 +22,7 @@ pub mod plan;
 pub mod plugins;
 pub mod prompt;
 pub mod provider;
+pub mod review;
 pub mod script;
 pub mod search;
 pub mod session;

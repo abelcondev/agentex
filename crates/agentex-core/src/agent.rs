@@ -737,6 +737,12 @@ impl Agent {
             text: prompt,
             images,
         } = prompt.into();
+        // /review runs here, for either engine, without the model.
+        if let Some(focus) = crate::review::parse(&prompt) {
+            let focus = focus.to_string();
+            self.review_command(&focus, tx);
+            return true;
+        }
         if self.provider.api == crate::config::ApiKind::ClaudeCode {
             return self.run_claude_code(prompt, images, tx, cancel).await;
         }
@@ -864,6 +870,43 @@ impl Agent {
             .push(Checkpoint::new(id, &prompt, self.history.len() - 1));
         let _ = tx.send(AgentEvent::Checkpoint { id });
         self.finish_turn(tx, cancel).await
+    }
+
+    /// `/review [focus]`: starts one reviewer in the background on the
+    /// changes against the base branch (see [`crate::review`]); its report
+    /// reaches the model as a notification, like any background agent's.
+    fn review_command(&mut self, focus: &str, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        let _ = tx.send(AgentEvent::TurnStarted);
+        let text = match crate::review::task(&self.cwd, focus) {
+            Err(why) => why,
+            Ok(task) => {
+                // The user's or project's own `reviewer` agent replaces it.
+                let profile = subagents::discover(&self.cwd)
+                    .find(subagents::REVIEWER)
+                    .cloned()
+                    .unwrap_or_else(subagents::Profile::reviewer);
+                let agent_id = self.subagents.new_id();
+                let child = self.subagent_for(crate::review::DESCRIPTION.into(), profile);
+                list_claude_tasks(&self.subagents, &agent_id, &child);
+                let inbox = Inbox::default();
+                self.subagents.running(&agent_id, inbox.clone());
+                spawn_background(
+                    self.subagents.clone(),
+                    child,
+                    task.prompt,
+                    agent_id.clone(),
+                    String::new(),
+                    inbox,
+                    tx.clone(),
+                );
+                format!(
+                    "Reviewing the changes against {} ({agent_id}, in the background); the findings come back here when it ends.",
+                    task.base
+                )
+            }
+        };
+        let _ = tx.send(AgentEvent::Notice(text));
+        let _ = tx.send(AgentEvent::TurnEnded);
     }
 
     /// Runs a turn that tells the model about the background agents and
