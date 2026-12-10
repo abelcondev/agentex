@@ -156,6 +156,10 @@ fn end_task_in(path: &std::path::Path, force: bool) -> Result<()> {
         println!("{DIM}kept{RESET}");
         return Ok(());
     }
+    // The app groups the task under its project after the folder is gone.
+    if let Some(branch) = &check.branch {
+        worktree::record(&check.path, &check.main, branch);
+    }
     let ended = worktree::end(&check, force).map_err(anyhow::Error::msg)?;
     println!("{DIM}removed {}{RESET}", check.path.display());
     if let Some(b) = ended.deleted_branch {
@@ -294,6 +298,9 @@ async fn run() -> Result<()> {
             );
             if let Some(note) = &made.note {
                 println!("{DIM}{note}{RESET}");
+            }
+            if let Ok(main) = agentex_core::worktree::main_checkout(&made.path) {
+                agentex_core::worktree::record(&made.path, &main, &made.branch);
             }
             made.path
         }

@@ -262,6 +262,47 @@ pub fn create(cwd: &Path, text: &str, root: Option<&Path>) -> Result<Created, St
     })
 }
 
+/// Records that the worktree in `path` belongs to the project in `main`, in
+/// `worktrees.json` of the data folder, where the app keeps the same
+/// mapping (path → main checkout and branch). The app learns it by itself
+/// for folders it sees; this is for one the CLI makes or removes while the
+/// app is not looking, so the task stays grouped under its project.
+pub fn record(path: &Path, main: &Path, branch: &str) {
+    record_at(
+        &crate::session::data_dir().join("worktrees.json"),
+        path,
+        main,
+        branch,
+    );
+}
+
+fn record_at(file: &Path, path: &Path, main: &Path, branch: &str) {
+    let mut map: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let main = std::fs::canonicalize(main).unwrap_or_else(|_| main.to_path_buf());
+    map.insert(
+        key.to_string_lossy().into_owned(),
+        serde_json::json!({
+            "main_cwd": main,
+            "branch": branch,
+            "exists": path.is_dir(),
+        }),
+    );
+    let Ok(text) = serde_json::to_string(&map) else {
+        return;
+    };
+    if let Some(parent) = file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = file.with_extension("json.tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(tmp, file);
+    }
+}
+
 /// What ending a task would lose, as [`check_end`] found it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EndCheck {
@@ -747,6 +788,27 @@ mod tests {
         assert!(check.safe());
         end(&check, false).unwrap();
         assert!(!ref_exists(&f.proj, "refs/heads/squash-me"));
+    }
+
+    #[test]
+    fn record_adds_to_the_mapping_and_keeps_the_rest() {
+        let f = Fixture::new("record");
+        let file = f.dir.join("data/worktrees.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(
+            &file,
+            r#"{"/old":{"main_cwd":"/m","branch":"b","exists":false}}"#,
+        )
+        .unwrap();
+        let c = f.create("Recorded");
+        record_at(&file, &c.path, &f.proj, &c.branch);
+        let map: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(map["/old"]["branch"], "b");
+        let entry = &map[c.path.to_str().unwrap()];
+        assert_eq!(entry["main_cwd"], f.proj.to_str().unwrap());
+        assert_eq!(entry["branch"], "recorded");
+        assert_eq!(entry["exists"], true);
     }
 
     #[test]
