@@ -12,7 +12,9 @@ pub const TRIM_LINES: usize = 80;
 pub const TRIM_BYTES: usize = 24 << 10;
 const CONTEXT_LINES: usize = 2;
 const TAIL_LINES: usize = 30;
-const MAX_FAILURE_WINDOWS: usize = 22;
+// 19 windows of (5 lines + a gap marker) + the 30-line tail + header stay
+// within ~150 lines.
+const MAX_FAILURE_WINDOWS: usize = 19;
 const MAX_TRIMMED_BYTES: usize = 24 << 10;
 const MAX_LINE_BYTES: usize = MAX_TRIMMED_BYTES;
 const MAX_FILE_BYTES: u64 = 32 << 20;
@@ -119,10 +121,21 @@ pub fn read_tail(path: &Path) -> std::io::Result<FullOutput> {
     const MAX_TAIL_BYTES: usize = 256 << 10;
     let mut file = File::open(path)?;
     let total_bytes = file.metadata()?.len();
+    // Count line breaks as bytes: the output may not be valid UTF-8.
     let mut total_lines = 0;
-    let mut lines = BufReader::new(file).lines();
-    for line in lines.by_ref() {
-        let _ = line?;
+    let mut last = None;
+    let mut reader = BufReader::new(file);
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        total_lines += buf.iter().filter(|&&b| b == b'\n').count();
+        last = buf.last().copied();
+        let n = buf.len();
+        reader.consume(n);
+    }
+    if last.is_some_and(|b| b != b'\n') {
         total_lines += 1;
     }
     file = File::open(path)?;
@@ -486,10 +499,7 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("line 298\nline 299"));
-        assert!(
-            out.lines().count()
-                <= 2 * MAX_FAILURE_WINDOWS * (1 + 2 * CONTEXT_LINES) + TAIL_LINES + 15
-        );
+        assert!(out.lines().count() <= 150);
     }
 
     #[test]
@@ -547,10 +557,7 @@ mod tests {
         assert!(out.contains(omission), "{out}");
         assert_eq!(out.matches("… [output omitted]").count(), 3, "{out}");
         assert!(out.contains("[bash output trimmed:"));
-        assert!(
-            out.lines().count()
-                <= 2 * MAX_FAILURE_WINDOWS * (1 + 2 * CONTEXT_LINES) + TAIL_LINES + 15
-        );
+        assert!(out.lines().count() <= 150);
     }
 
     #[test]

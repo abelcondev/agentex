@@ -154,13 +154,21 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let available = window.viewport_size().width
-            - if self.side.open {
-                self.side.width
-            } else {
-                px(0.)
-            };
-        let narrow = available < px(468.);
+        // The conversation's own width, measured like the layout does:
+        // window minus the sidebar and the (clamped) side pane.
+        let window_w = window.bounds().size.width / px(1.);
+        let sidebar = if self.sidebar_open {
+            self.sidebar_width / px(1.)
+        } else {
+            0.
+        };
+        let conversation = if self.side.open && !self.side.expanded {
+            crate::side_split(window_w, sidebar, self.side.width / px(1.)).1
+        } else {
+            window_w - sidebar
+        };
+        // Below this the mode and model labels no longer fit: icons only.
+        let narrow = conversation < 480.;
         let in_agent = self.shown_agent().is_some();
         let home = !in_agent && self.items.is_empty() && !self.running;
         // Inside an agent too, the composer talks to the main agent.
@@ -434,7 +442,7 @@ impl AgentexApp {
             .small()
             .icon(icon)
             .when(!narrow, |b| b.label(title))
-            .dropdown_caret(true)
+            .dropdown_caret(!narrow)
             .when(mode == Mode::Bypass, |b| b.text_color(p.warning))
             .tooltip(format!("{title} — Permission mode (Shift+Tab)"))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
@@ -463,7 +471,7 @@ impl AgentexApp {
                     menu
                 }
             });
-        let mode_menu = shrink_button(mode_menu);
+        let mode_menu = shrink_button(mode_menu, narrow);
         let model_name = model_display_name(&self.provider, &self.provider.model);
         let model_label = match &self.provider.effort {
             Some(e) => format!("{} {}", model_name, capitalize(e)),
@@ -516,7 +524,7 @@ impl AgentexApp {
                 .small()
                 .icon(Lucide::Brain)
                 .when(!narrow, |b| b.label(&model_label))
-                .dropdown_caret(true)
+                .dropdown_caret(!narrow)
                 .tooltip(format!("{model_label} — Model and reasoning effort"))
                 .dropdown_menu_with_anchor(Anchor::BottomRight, {
                     let this = this.clone();
@@ -577,6 +585,7 @@ impl AgentexApp {
                         menu
                     }
                 }),
+            narrow,
         );
         let info = ContextInfo {
             used: self.context_tokens,
@@ -680,6 +689,7 @@ impl AgentexApp {
                             }
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_followup(cx))),
+                    narrow,
                 ))
             })
             .child(ring)
@@ -692,7 +702,13 @@ impl AgentexApp {
 /// the remaining composer width instead: the kit already ellipsizes labels
 /// inside their content row, and the trailing send/stop stays outside this
 /// shrinkable area.
-fn shrink_button(button: impl IntoElement) -> Div {
+/// Lets a labelled button give up width (its label ellipsizes) so the send
+/// button stays visible. A narrow, icon-only button keeps its full size:
+/// shrinking it would clip its dropdown caret.
+fn shrink_button(button: impl IntoElement, narrow: bool) -> Div {
+    if narrow {
+        return div().flex_none().child(button);
+    }
     div().flex_shrink(1.).min_w_0().overflow_hidden().child(
         div()
             .w_full()

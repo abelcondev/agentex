@@ -156,12 +156,13 @@ impl LineSplitter {
         let cut = match self.pending.iter().rposition(|&b| b == b'\n') {
             Some(nl) => nl + 1,
             None if self.pending.len() >= MAX_PENDING_BYTES => {
-                let cut = self.pending.len() - MAX_PENDING_BYTES;
-                match std::str::from_utf8(&self.pending[..cut]) {
-                    Ok(_) => cut,
-                    Err(error) if error.error_len().is_some() => error.valid_up_to(),
-                    Err(_) => cut,
+                // Never split a character: step back over continuation bytes.
+                let mut cut = self.pending.len() - MAX_PENDING_BYTES;
+                let floor = cut.saturating_sub(3);
+                while cut > floor && cut > 0 && self.pending[cut] & 0b1100_0000 == 0b1000_0000 {
+                    cut -= 1;
                 }
+                cut
             }
             None => return,
         };
@@ -174,29 +175,12 @@ impl LineSplitter {
         self.pending.clear();
     }
 
-    /// Decode complete UTF-8 sequences, retaining a split character for the
-    /// next read instead of replacing it in the user's and model's output.
+    /// Every piece passed here ends at a line break or a character
+    /// boundary, so invalid bytes become U+FFFD and decoding goes on after
+    /// them; nothing is dropped.
     fn emit(bytes: &[u8], on_output: &mut (dyn FnMut(&str) + Send)) {
-        match std::str::from_utf8(bytes) {
-            Ok(text) => {
-                if !text.is_empty() {
-                    on_output(text);
-                }
-            }
-            Err(error) => {
-                let end = if error.error_len().is_some() {
-                    error.valid_up_to() + error.error_len().unwrap()
-                } else {
-                    error.valid_up_to()
-                };
-                if end > 0 {
-                    on_output(&String::from_utf8_lossy(&bytes[..end]));
-                }
-                if error.error_len().is_none() {
-                    // Keep an incomplete trailing character for the next read.
-                    debug_assert!(!bytes[end..].contains(&b'\n'));
-                }
-            }
+        if !bytes.is_empty() {
+            on_output(&String::from_utf8_lossy(bytes));
         }
     }
 }
@@ -1218,6 +1202,44 @@ mod tests {
                     output,
                     format!("{}{}", "a".repeat(MAX_PENDING_BYTES + split - 1), character)
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_bytes_become_replacement_and_decoding_goes_on() {
+        let mut splitter = LineSplitter {
+            pending: Vec::new(),
+        };
+        let mut output = String::new();
+        splitter.push(b"caf\xe9 latin1 line\nnext line\n", &mut |s| {
+            output.push_str(s)
+        });
+        splitter.finish(&mut |s| output.push_str(s));
+        assert_eq!(output, "caf\u{FFFD} latin1 line\nnext line\n");
+    }
+
+    #[test]
+    fn a_character_across_the_pending_cut_is_kept_whole() {
+        // The cut point (len - MAX_PENDING_BYTES) lands inside the character.
+        for character in ["✓", "─", "é", "界"] {
+            for inside in 1..character.len() {
+                let mut splitter = LineSplitter {
+                    pending: Vec::new(),
+                };
+                let mut output = String::new();
+                let mut bytes = vec![b'a'; 10];
+                bytes.extend_from_slice(character.as_bytes());
+                let tail = MAX_PENDING_BYTES - (character.len() - inside);
+                bytes.extend(std::iter::repeat_n(b'b', tail));
+                splitter.push(&bytes, &mut |s| output.push_str(s));
+                splitter.finish(&mut |s| output.push_str(s));
+                assert_eq!(
+                    output,
+                    format!("{}{}{}", "a".repeat(10), character, "b".repeat(tail)),
+                    "{character} cut after {inside} bytes"
+                );
+                assert!(!output.contains('\u{FFFD}'));
             }
         }
     }

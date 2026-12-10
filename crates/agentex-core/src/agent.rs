@@ -3787,10 +3787,12 @@ fn tool_result(
         content,
         is_error,
         images,
-        output: Some(crate::message::ToolOutputMetadata {
-            full_output,
-            total_lines,
-        }),
+        output: (full_output.is_some() || total_lines.is_some()).then_some(
+            crate::message::ToolOutputMetadata {
+                full_output,
+                total_lines,
+            },
+        ),
     }
 }
 

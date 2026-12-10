@@ -219,7 +219,10 @@ pub(crate) fn apply(
                     && tid == id
                 {
                     let content = display_output(&agentex_core::agent::unframe_handback(content));
-                    **output_view = Some((output_preview_tail(&content), content.lines().count()));
+                    **output_view = Some((
+                        output_preview_tail(&content, *total_lines),
+                        content.lines().count(),
+                    ));
                     *output = Some((content, *is_error));
                     *saved_output = full_output.clone();
                     *output_total = *total_lines;
@@ -959,7 +962,8 @@ impl AgentexApp {
                         _ => ("", 0),
                     };
                     let total = output_total.unwrap_or(line_count);
-                    if total > 0 {
+                    // Only a trimmed result says how long the real output was.
+                    if output_total.is_some_and(|t| t > line_count) {
                         let note = format!("{total} lines");
                         col = col.child(div().text_xs().text_color(p.faint).child(note));
                     }
@@ -1006,6 +1010,7 @@ impl AgentexApp {
                         } else {
                             "Show all"
                         };
+                        let load_id = call_id.clone();
                         col = col.child(
                             div()
                                 .id(("tool-output-toggle", ix))
@@ -1044,6 +1049,7 @@ impl AgentexApp {
                                             *output_expanded = true;
                                         }
                                         cx.notify();
+                                        let call_id = load_id.clone();
                                         cx.spawn(async move |this, cx| {
                                             let result = cx
                                                 .background_spawn(async move {
@@ -1051,20 +1057,33 @@ impl AgentexApp {
                                                 })
                                                 .await;
                                             this.update(cx, |this, cx| {
-                                                if let Some(Item::Tool {
-                                                    full_text,
-                                                    full_shown_lines,
-                                                    full_load_pending,
-                                                    ..
-                                                }) = this.shown_items_mut().get_mut(ix)
-                                                {
-                                                    *full_load_pending = false;
-                                                    if let Ok(full) = result {
-                                                        *full_text = Some(full.text);
-                                                        *full_shown_lines = Some(full.shown_lines);
+                                                // The list may have changed or the
+                                                // conversation been switched: find the
+                                                // row by its call id wherever it is.
+                                                this.with_tool_item(&call_id, |item| {
+                                                    if let Item::Tool {
+                                                        full_text,
+                                                        full_shown_lines,
+                                                        full_load_pending,
+                                                        output_expanded,
+                                                        ..
+                                                    } = item
+                                                    {
+                                                        *full_load_pending = false;
+                                                        match &result {
+                                                            Ok(full) => {
+                                                                *full_text =
+                                                                    Some(full.text.clone());
+                                                                *full_shown_lines =
+                                                                    Some(full.shown_lines);
+                                                            }
+                                                            // Gone (pruned) or unreadable: stay
+                                                            // on the trimmed view, folded.
+                                                            Err(_) => *output_expanded = false,
+                                                        }
                                                     }
-                                                    cx.notify();
-                                                }
+                                                });
+                                                cx.notify();
                                             })
                                             .ok();
                                         })
@@ -1377,8 +1396,11 @@ pub(crate) fn items_from_history(
                         {
                             let content =
                                 display_output(&agentex_core::agent::unframe_handback(content));
-                            **output_view =
-                                Some((output_preview_tail(&content), content.lines().count()));
+                            let total = metadata.as_ref().and_then(|m| m.total_lines);
+                            **output_view = Some((
+                                output_preview_tail(&content, total),
+                                content.lines().count(),
+                            ));
                             *output = Some((content, *is_error));
                             if let Some(metadata) = metadata {
                                 *saved_output = metadata.full_output.clone();
@@ -1443,14 +1465,17 @@ const MAX_EXPANDED_LINES: usize = 80;
 
 /// The folded view of a finished tool result. Keep the end: build summaries,
 /// test results and errors tend to be there.
-pub(crate) fn output_preview_tail(s: &str) -> String {
-    let lines: Vec<&str> = s.lines().collect();
+/// `total` is the real line count when the text is a trimmed view of a
+/// longer output, so the hidden count is what the command really printed.
+pub(crate) fn output_preview_tail(s: &str, total: Option<usize>) -> String {
+    let count = s.lines().count();
     let shown = last_lines(s, PREVIEW_LINES);
     let shown_count = shown.lines().count();
-    if lines.len() <= PREVIEW_LINES {
+    let all = total.unwrap_or(count).max(count);
+    if all <= shown_count {
         shown
     } else {
-        format!("… {} earlier lines\n{shown}", lines.len() - shown_count)
+        format!("… {} earlier lines\n{shown}", all - shown_count)
     }
 }
 
@@ -1508,7 +1533,7 @@ mod tests {
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let preview = output_preview_tail(&text);
+        let preview = output_preview_tail(&text, None);
         assert!(preview.starts_with("… 92 earlier lines\nline 92"));
         assert_eq!(preview.lines().count(), PREVIEW_LINES + 1);
         assert!(preview.ends_with("line 99"));
@@ -1516,9 +1541,12 @@ mod tests {
 
     #[test]
     fn short_finished_output_is_not_folded() {
-        assert_eq!(output_preview_tail("one\ntwo\nthree"), "one\ntwo\nthree");
         assert_eq!(
-            output_preview_tail("last line without newline"),
+            output_preview_tail("one\ntwo\nthree", None),
+            "one\ntwo\nthree"
+        );
+        assert_eq!(
+            output_preview_tail("last line without newline", None),
             "last line without newline"
         );
     }
@@ -1613,5 +1641,21 @@ mod tests {
         assert_eq!(tool_verb("bash", true), "Ran");
         assert_eq!(tool_verb("bash", false), "Running");
         assert_eq!(tool_verb("mcp__x", false), "mcp__x");
+    }
+
+    #[test]
+    fn folded_preview_counts_the_real_output() {
+        // A trimmed view: a marker and the 30-line tail of a 202-line output.
+        let text = format!(
+            "… [output omitted]\n{}",
+            (173..=202)
+                .map(|i| format!("line {i}\n"))
+                .collect::<String>()
+        );
+        let preview = output_preview_tail(&text, Some(202));
+        assert!(
+            preview.starts_with("… 194 earlier lines\nline 195"),
+            "{preview}"
+        );
     }
 }

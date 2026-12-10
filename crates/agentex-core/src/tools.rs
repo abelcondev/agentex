@@ -454,8 +454,11 @@ pub async fn execute(
                 line_offset,
             );
             let mut out = finish(Ok(content));
-            out.full_output = full_output;
-            out.total_lines = Some(total_lines);
+            // A transcript removed at exit has nothing left to show.
+            if let Some(path) = full_output.filter(|path| path.is_file()) {
+                out.full_output = Some(path);
+                out.total_lines = Some(total_lines);
+            }
             Ok(out)
         }) {
             Ok(out) => out,
@@ -563,18 +566,21 @@ async fn bash(
     match result {
         Ok((text, capture, saved)) => {
             let total_lines = capture.total_lines();
+            // Full-output metadata only when the model got a trimmed view and
+            // the transcript was kept: short results have nothing more to show.
             if let Some(path) = saved {
                 let mut out = finish(Ok(output::finish_foreground(text, Some(capture), &path)));
-                out.full_output = Some(path);
-                out.total_lines = Some(total_lines);
+                if path.is_file() {
+                    out.full_output = Some(path);
+                    out.total_lines = Some(total_lines);
+                }
                 out
             } else {
-                let mut out = finish(Ok(if capture.needs_trim() {
-                    capture.text()
-                } else {
-                    text
-                }));
-                out.total_lines = Some(total_lines);
+                let trimmed = capture.needs_trim();
+                let mut out = finish(Ok(if trimmed { capture.text() } else { text }));
+                if trimmed {
+                    out.total_lines = Some(total_lines);
+                }
                 out
             }
         }
