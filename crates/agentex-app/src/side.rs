@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agentex_core::checkpoint::{Before, FileSnapshot};
-use agentex_core::model_name::model_display_name;
+use agentex_core::model_name::{format_model_id, model_display_name};
 use agentex_core::subagents;
 use agentex_core::tasks::{TaskInfo, TaskKind};
 
@@ -110,6 +110,9 @@ pub(crate) struct SidePane {
     pub(crate) open_tasks: HashSet<String>,
     /// The output of the tasks that are open, read when they change.
     pub(crate) task_outputs: std::collections::HashMap<String, String>,
+    /// How each model of the list is named, by its id, worked out when the
+    /// list changes: a row is drawn every frame and must not read anything.
+    pub(crate) task_models: std::collections::HashMap<String, String>,
     /// Refreshes Tasks when the session says its tasks changed, while it
     /// shows.
     pub(crate) _poll: Option<Task<()>>,
@@ -141,6 +144,7 @@ impl Default for SidePane {
             older_tasks: false,
             open_tasks: HashSet::new(),
             task_outputs: Default::default(),
+            task_models: Default::default(),
             _poll: None,
             _poll_output: None,
             _tick: None,
@@ -624,10 +628,27 @@ impl AgentexApp {
             );
         }
         let changed = tasks != self.side.tasks;
+        self.name_task_models(&tasks);
         self.side.tasks = tasks;
         self.tick_tasks(cx);
         if self.refresh_task_outputs_quiet() || changed {
             cx.notify();
+        }
+    }
+
+    /// Works out how the models the list shows are named, keeping the names
+    /// already known: naming one reads the providers' catalogs, and a row is
+    /// drawn many times.
+    fn name_task_models(&mut self, tasks: &[TaskInfo]) {
+        self.side
+            .task_models
+            .retain(|model, _| tasks.iter().any(|t| &t.model == model));
+        for t in tasks {
+            if t.model.is_empty() || self.side.task_models.contains_key(&t.model) {
+                continue;
+            }
+            let name = model_display_name(&self.provider, &t.model);
+            self.side.task_models.insert(t.model.clone(), name);
         }
     }
 
@@ -1214,7 +1235,13 @@ impl AgentexApp {
                     bits.push(subagents::role_label(&t.agent_type));
                 }
                 if !t.model.is_empty() {
-                    bits.push(model_display_name(&self.provider, &t.model));
+                    bits.push(
+                        self.side
+                            .task_models
+                            .get(&t.model)
+                            .cloned()
+                            .unwrap_or_else(|| format_model_id(&t.model)),
+                    );
                 }
                 (!bits.is_empty()).then(|| (bits.join(" · "), false))
             }

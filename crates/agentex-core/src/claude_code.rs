@@ -152,7 +152,9 @@ pub struct Model {
 }
 
 /// The models the last `claude` told us about, read once per process.
-static MODELS_CACHE: Mutex<Option<Vec<Model>>> = Mutex::new(None);
+/// `None` until read; empty when there was nothing to read, which is
+/// remembered too (see [`models`]).
+static MODELS_CACHE: Mutex<Option<std::sync::Arc<Vec<Model>>>> = Mutex::new(None);
 
 /// The id of the control request [`list_models`] sends.
 const MODELS_REQUEST: &str = "agentex-models";
@@ -165,33 +167,33 @@ fn models_path() -> PathBuf {
 
 /// The models Claude Code offers, with the names it shows for them: what
 /// the last session's (or [`list_models`]'s) `initialize` response listed,
-/// else nothing.
-pub fn models() -> Vec<Model> {
+/// else nothing. Read once per process, from `claude-code-models.json`:
+/// this is called while a UI draws, so it must not touch the disk again.
+pub fn models() -> std::sync::Arc<Vec<Model>> {
     let mut cache = MODELS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(models) = cache.as_ref() {
         return models.clone();
     }
-    let read: Option<Vec<Model>> = std::fs::read_to_string(models_path())
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok());
-    match read {
-        Some(models) => {
-            *cache = Some(models.clone());
-            models
-        }
-        // Nothing to read (no session has run, or the file is unreadable):
-        // not remembered, so the next answer is still taken.
-        None => Vec::new(),
-    }
+    // Nothing to read (no session has run, or the file is unreadable) is
+    // remembered as nothing too: a session that runs writes its own list
+    // with [`remember_models`], which fills this in.
+    let models = std::sync::Arc::new(
+        std::fs::read_to_string(models_path())
+            .ok()
+            .and_then(|text| serde_json::from_str::<Vec<Model>>(&text).ok())
+            .unwrap_or_default(),
+    );
+    *cache = Some(models.clone());
+    models
 }
 
 /// The name Claude Code shows for `id` (an alias such as `opus`, or the
 /// model one resolves to), when it has told us; see [`models`].
 pub fn model_name(id: &str) -> Option<String> {
     models()
-        .into_iter()
+        .iter()
         .find(|m| m.value == id || m.resolved.as_deref() == Some(id))
-        .map(|m| m.display_name)
+        .map(|m| m.display_name.clone())
 }
 
 /// Keeps `models` for [`models`] to find, in memory and in
@@ -201,7 +203,7 @@ fn remember_models(models: &[Model]) {
         return;
     }
     let mut cache = MODELS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.as_deref() == Some(models) {
+    if cache.as_deref().map(|m| m.as_slice()) == Some(models) {
         return;
     }
     if let Ok(text) = serde_json::to_string_pretty(models) {
@@ -215,7 +217,7 @@ fn remember_models(models: &[Model]) {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
-    *cache = Some(models.to_vec());
+    *cache = Some(std::sync::Arc::new(models.to_vec()));
 }
 
 /// The models of an `initialize` response.
