@@ -5964,3 +5964,207 @@ async fn task_changes_signal_starts_and_ends() {
     assert_eq!(session.task_output("nope"), None);
     let _ = raw_events(&mut rx, 2).await;
 }
+
+/// Several subagents at once — two in the foreground of a turn and one in
+/// the background — are all listed in Tasks, each with how it is doing and
+/// the model it runs on; the one still running takes a message and can be
+/// stopped from the list.
+#[tokio::test]
+async fn parallel_agents_are_all_listed_with_their_state_and_model() {
+    let dir = TempDir::new();
+    // The parent sends its message to the agent of its choice: the test
+    // tells the mock which one once the launch has listed it.
+    let to = Arc::new(Mutex::new(String::new()));
+    let target = to.clone();
+    let mock = MockProvider::routed(vec![
+        // Children get a route of their own, by the system prompt each
+        // type gets: the background one is still working when the parent's
+        // turn ends.
+        (
+            "agentex Explore",
+            vec![Routed::Sse(o_text_sse("explored"))],
+        ),
+        (
+            "agentex reviewer",
+            vec![Routed::Sse(o_text_sse("reviewed"))],
+        ),
+        (
+            "agentex consultant",
+            vec![Routed::After(
+                Duration::from_secs(30),
+                o_text_sse("consulted"),
+            )],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[
+                    (
+                        "p1",
+                        "agent",
+                        r#"{"description": "look", "prompt": "Find x.", "subagent_type": "Explore"}"#,
+                    ),
+                    (
+                        "p2",
+                        "agent",
+                        r#"{"description": "review", "prompt": "Review y.", "subagent_type": "reviewer"}"#,
+                    ),
+                    (
+                        "p3",
+                        "agent",
+                        r#"{"description": "ask", "prompt": "Weigh z.", "subagent_type": "consultant", "run_in_background": true}"#,
+                    ),
+                ])),
+                Routed::Sse(o_text_sse("Launched three.")),
+                Routed::Build(Box::new(move |_| {
+                    let id = target.lock().unwrap().clone();
+                    o_calls_sse(&[(
+                        "p4",
+                        "send_message",
+                        &format!(r#"{{"to": "{id}", "message": "Any news?"}}"#),
+                    )])
+                })),
+                Routed::Sse(o_text_sse("Asked it.")),
+            ],
+        ),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("go".into()));
+    let events = session_events(&mut rx, 1).await;
+    assert!(events.contains(&"turn_ended".into()), "{events:#?}");
+
+    // Every one of them, with its type and the model it runs on.
+    let tasks = session.tasks();
+    let agents: Vec<&agentex_core::tasks::TaskInfo> = tasks
+        .iter()
+        .filter(|t| t.kind == agentex_core::tasks::TaskKind::Agent)
+        .collect();
+    let mut described: Vec<(&str, &str, &str, bool)> = agents
+        .iter()
+        .map(|t| {
+            (
+                t.title.as_str(),
+                t.agent_type.as_str(),
+                t.model.as_str(),
+                t.running,
+            )
+        })
+        .collect();
+    // The order the panel groups them in is its own; this is about all of
+    // them being there.
+    described.sort();
+    assert_eq!(
+        described,
+        [
+            ("ask", "consultant", "mock-model", true),
+            ("look", "Explore", "mock-model", false),
+            ("review", "reviewer", "mock-model", false),
+        ],
+        "{tasks:#?}"
+    );
+    let finished: Vec<&str> = agents
+        .iter()
+        .filter(|t| !t.running)
+        .map(|t| t.status.as_str())
+        .collect();
+    assert_eq!(finished, ["finished", "finished"]);
+    let ask = agents.iter().find(|t| t.title == "ask").unwrap().id.clone();
+    *to.lock().unwrap() = ask.clone();
+
+    // The message reaches the one still running, and it stays listed.
+    session.send(Command::Prompt("ask it".into()));
+    let events = session_events(&mut rx, 1).await;
+    assert!(
+        events.contains(&format!("call:send_message:to {ask}: Any news?")),
+        "{events:#?}"
+    );
+    assert!(events.iter().any(|e| e.starts_with("ok:Message queued")));
+    let listed = session.tasks();
+    assert!(listed.iter().any(|t| t.id == ask && t.running));
+
+    // Stop, from the list, ends it.
+    assert!(session.stop_task(&ask));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.tasks().iter().any(|t| t.id == ask && t.running) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stopping it ends its task");
+    let tasks = session.tasks();
+    let ask = tasks.iter().find(|t| t.id == ask).expect("still listed");
+    assert!(!ask.running && ask.stopped(), "{ask:?}");
+    // Nothing else went with it.
+    assert_eq!(
+        tasks
+            .iter()
+            .filter(|t| t.kind == agentex_core::tasks::TaskKind::Agent)
+            .count(),
+        3
+    );
+}
+
+/// A subagent in the foreground of the turn can be stopped from the list:
+/// its run ends as stopped, and the turn that launched it goes on.
+#[tokio::test]
+async fn a_running_foreground_agent_can_be_stopped_from_the_list() {
+    let dir = TempDir::new();
+    let mock = MockProvider::routed(vec![
+        (
+            "agentex Explore",
+            vec![Routed::After(
+                Duration::from_secs(30),
+                o_text_sse("explored"),
+            )],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "p1",
+                    "agent",
+                    r#"{"description": "look", "prompt": "Find x.", "subagent_type": "Explore"}"#,
+                )])),
+                Routed::Sse(o_text_sse("Stopped it, carrying on.")),
+            ],
+        ),
+    ])
+    .await;
+
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("go".into()));
+    let id = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let running = session
+                .tasks()
+                .into_iter()
+                .find(|t| t.kind == agentex_core::tasks::TaskKind::Agent && t.running);
+            if let Some(t) = running {
+                return t.id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the foreground agent is listed while it runs");
+
+    assert!(session.stop_task(&id));
+    let events = session_events(&mut rx, 1).await;
+    // Its result is the subagent's, not the turn's: the parent is told it
+    // was cancelled and finishes its own turn.
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("error:Error: Cancelled by user.")),
+        "{events:#?}"
+    );
+    assert!(events.contains(&"turn_ended".into()));
+    let tasks = session.tasks();
+    let t = tasks.iter().find(|t| t.id == id).expect("still listed");
+    assert!(!t.running && t.stopped(), "{t:?}");
+    assert_eq!(t.model, "mock-model");
+}
