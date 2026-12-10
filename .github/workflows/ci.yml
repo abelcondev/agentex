@@ -35,9 +35,12 @@ jobs:
       - name: Test
         run: cargo test -p agentex-core -p agentex-cli -p agentex-eval --all-targets --locked
 
-  # macOS: gpui (agentex-app) needs Metal and the macOS SDK.
+  # macOS: gpui (agentex-app) needs Metal and the macOS SDK. Runs only on pushes
+  # to main, as a non-blocking safety net: the hosted macOS runner is a
+  # bottleneck (queued or cancelled jobs blocked merges). For now PRs are covered
+  # by `scripts/app-check.sh`, run locally, which posts the `app (local)` status.
   app:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    if: github.event_name == 'push'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7

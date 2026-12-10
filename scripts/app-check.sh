@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# Build, lint and test agentex-app in this worktree, then post the result to the
+# PR head commit as the commit status `app (local)`. Stands in for the macOS CI
+# job on PRs while the hosted runner is a bottleneck (#238).
+#
+# Usage: scripts/app-check.sh [--dry-run]   (--dry-run: run the checks, post nothing)
+set -euo pipefail
+
+dry_run=0
+case "${1:-}" in
+  --dry-run) dry_run=1 ;;
+  "") ;;
+  *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
+esac
+
+cd "$(git rev-parse --show-toplevel)"
+
+if [ -n "$(git status --porcelain)" ]; then
+  echo "app-check: worktree is dirty; commit or stash first" >&2
+  exit 1
+fi
+
+sha=$(git rev-parse HEAD)
+context='app (local)'
+
+post() { # state description
+  if [ "$dry_run" = 1 ]; then
+    echo "app-check: (dry run) would post $1: $2"
+    return
+  fi
+  gh api "repos/{owner}/{repo}/statuses/$sha" \
+    -f state="$1" -f context="$context" -f description="${2:0:140}" >/dev/null
+}
+
+if [ "$dry_run" = 0 ]; then
+  if ! pr=$(gh pr view --json number,headRefOid -q '"\(.number) \(.headRefOid)"'); then
+    echo "app-check: no PR found for this branch" >&2
+    exit 1
+  fi
+  head=${pr#* }
+  if [ "$sha" != "$head" ]; then
+    echo "app-check: HEAD $sha is not the PR head $head; push or pull first" >&2
+    exit 1
+  fi
+  echo "app-check: PR #${pr%% *} at $sha"
+fi
+
+post pending "Running fmt, build, clippy, test for agentex-app"
+
+run() { # name command...
+  local name=$1; shift
+  echo "==> $name: $*"
+  if ! "$@"; then
+    post failure "$name failed"
+    echo "app-check: $name failed" >&2
+    exit 1
+  fi
+}
+
+run fmt    cargo fmt --all --check
+run build  cargo build -p agentex-app --all-targets --locked
+run clippy cargo clippy -p agentex-app --all-targets --locked -- -D warnings
+run test   cargo test -p agentex-app --locked
+
+post success "fmt, build, clippy -D warnings, test passed for agentex-app"
+echo "app-check: passed"
