@@ -49,6 +49,8 @@ pub(crate) struct FolderInfo {
     /// project's raw spelling from sessions/current when one is available.
     pub(crate) project_cwd: PathBuf,
     pub(crate) linked: Option<LinkedWorktree>,
+    /// Current branch discovered during refresh, including ordinary repos.
+    pub(crate) branch: Option<String>,
 }
 
 /// Persistent canonical mappings plus a raw-cwd lookup table for rendering.
@@ -131,6 +133,7 @@ impl WorktreeMap {
 
         self.folders.clear();
         for (cwd, key) in keyed {
+            let exists = cwd.is_dir();
             let linked = self.saved.get(&key).cloned();
             let (project_key, project_cwd) = match &linked {
                 Some(linked) => {
@@ -150,6 +153,14 @@ impl WorktreeMap {
                     key,
                     project_key,
                     project_cwd,
+                    branch: if exists {
+                        linked
+                            .as_ref()
+                            .map(|w| w.branch.clone())
+                            .or_else(|| repository(&cwd).map(|repo| repo.branch))
+                    } else {
+                        linked.as_ref().map(|w| w.branch.clone())
+                    },
                     linked,
                 },
             );

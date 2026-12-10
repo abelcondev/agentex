@@ -1752,7 +1752,9 @@ impl AgentexApp {
                 .text_color(p.faint)
                 .child(title)
         };
-        let current = snapshot.map(|s| s.current.as_str()).unwrap_or("unknown");
+        let current = snapshot
+            .map_or("unknown", |s| s.current.as_str())
+            .to_string();
         let mut body = body.child(section("Current branch")).child(
             h_flex()
                 .px_2()
@@ -1760,9 +1762,17 @@ impl AgentexApp {
                 .gap_2()
                 .rounded_md()
                 .bg(p.selected)
-                .when(matches(current), |d| {
-                    d.child(div().flex_1().text_sm().child(format!("⑂ {current}")))
-                        .when(snapshot.is_some_and(|s| s.dirty == Some(true)), |d| {
+                .when(matches(&current), |d| {
+                    d.child(
+                        Icon::new(icons::Lucide::GitBranch)
+                            .small()
+                            .text_color(p.muted)
+                            .flex_none(),
+                    )
+                    .child(div().flex_1().text_sm().truncate().child(current.clone()))
+                    .when(
+                        snapshot.is_some_and(|s| s.dirty == Some(true)),
+                        |d| {
                             d.child(
                                 div()
                                     .id("dirty-dot")
@@ -1773,9 +1783,10 @@ impl AgentexApp {
                                         Tooltip::new("Uncommitted changes").build(window, cx)
                                     }),
                             )
-                        })
+                        },
+                    )
                 })
-                .when(!matches(current), |d| {
+                .when(!matches(&current), |d| {
                     d.child(
                         div()
                             .flex_1()
@@ -1806,7 +1817,13 @@ impl AgentexApp {
                             .child(
                                 h_flex()
                                     .gap_1()
-                                    .child(div().text_sm().child(format!("⑂ {branch}")))
+                                    .child(
+                                        Icon::new(icons::Lucide::GitBranch)
+                                            .small()
+                                            .text_color(p.muted)
+                                            .flex_none(),
+                                    )
+                                    .child(div().text_sm().truncate().child(branch.to_string()))
                                     .child(
                                         div()
                                             .px_1()

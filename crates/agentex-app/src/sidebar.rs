@@ -7,6 +7,7 @@ use std::rc::Rc;
 use gpui_kit::component::{
     Icon, WindowExt,
     button::ButtonVariant,
+    hover_card::HoverCard,
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     spinner::Spinner,
 };
@@ -1106,6 +1107,18 @@ impl AgentexApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.session_hover_card(meta, meta.id.clone())
+            .trigger(self.render_session_row_body(meta, placeholder, p, cx))
+            .into_any_element()
+    }
+
+    fn render_session_row_body(
+        &self,
+        meta: &SessionMeta,
+        placeholder: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let id = meta.id.clone();
         let selected = meta.id == self.session_id && self.settings.is_none();
         let status = self.status(&meta.id);
@@ -1139,28 +1152,17 @@ impl AgentexApp {
                     .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(title_of(meta)),
             )
-            .child(
-                h_flex()
-                    .flex_none()
-                    .gap_1()
-                    .text_xs()
-                    .text_color(p.faint)
-                    .children(self.worktrees.linked(&meta.cwd).map(|w| {
-                        let label =
-                            format!("⑂ {}{}", w.branch, if w.exists { "" } else { " (removed)" });
-                        div()
-                            .when(!w.exists, |d| d.opacity(0.55).line_through())
-                            .child(label)
-                            .id(SharedString::from(format!("worktree-label-{}", meta.id)))
-                            .tooltip({
-                                let path = meta.cwd.display().to_string();
-                                move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(path.clone())
-                                        .build(window, cx)
-                                }
-                            })
-                    })),
-            )
+            .when(self.worktrees.linked(&meta.cwd).is_some(), |row| {
+                row.child(
+                    Icon::new(Lucide::GitBranch)
+                        .xsmall()
+                        .text_color(p.faint)
+                        .when(
+                            self.worktrees.linked(&meta.cwd).is_some_and(|w| !w.exists),
+                            |d| d.opacity(0.4),
+                        ),
+                )
+            })
             .child(
                 h_flex()
                     .flex_none()
@@ -1228,9 +1230,131 @@ impl AgentexApp {
                     .child(menu),
             )
         };
-        row.relative()
+        row.w_full()
+            .relative()
             .on_click(cx.listener(move |this, _, _, cx| this.open_from_list(&id, cx)))
             .into_any_element()
+    }
+
+    fn session_hover_card(&self, meta: &SessionMeta, id: String) -> HoverCard {
+        let folder = self.worktrees.info(&meta.cwd);
+        let linked = folder.and_then(|f| f.linked.clone());
+        let title = title_of(meta).to_string();
+        let project =
+            folder.map_or_else(|| folder_name(&meta.cwd), |f| folder_name(&f.project_cwd));
+        let branch = linked
+            .as_ref()
+            .map(|w| w.branch.clone())
+            .or_else(|| folder.and_then(|f| f.branch.clone()));
+        let removed = linked.as_ref().is_some_and(|w| !w.exists);
+        let path = linked.map(|_| middle_truncate(&meta.cwd.display().to_string(), 58));
+        let model = (!meta.model.is_empty()).then(|| meta.model.clone());
+        let provider = (!meta.provider.is_empty()).then(|| meta.provider.clone());
+        HoverCard::new(SharedString::from(format!("session-hover-{id}")))
+            .anchor(Anchor::LeftCenter)
+            .open_delay(std::time::Duration::from_millis(350))
+            .close_delay(std::time::Duration::from_millis(180))
+            .w_full()
+            .trigger_style(div().w_full().style().clone())
+            .content(move |_, _, cx| {
+                SessionCardData {
+                    title: title.clone(),
+                    project: project.clone(),
+                    branch: branch.clone(),
+                    removed,
+                    path: path.clone(),
+                    model: model.clone(),
+                    provider: provider.clone(),
+                }
+                .render(style::palette(cx))
+            })
+    }
+}
+
+/// Shortens a path around its middle without touching the filesystem.
+fn middle_truncate(path: &str, max: usize) -> String {
+    if path.chars().count() <= max {
+        return path.to_string();
+    }
+    let keep = (max.saturating_sub(1)) / 2;
+    let start: String = path.chars().take(keep).collect();
+    let end: String = path.chars().rev().take(keep).collect();
+    format!("{start}…{}", end.chars().rev().collect::<String>())
+}
+
+/// Read-only task details. Every value was captured during sidebar refresh.
+#[derive(Clone)]
+struct SessionCardData {
+    title: String,
+    project: String,
+    branch: Option<String>,
+    removed: bool,
+    path: Option<String>,
+    model: Option<String>,
+    provider: Option<String>,
+}
+
+impl SessionCardData {
+    fn render(self, p: Palette) -> gpui::Stateful<gpui::Div> {
+        let icon_row = |icon: Lucide, text: String, faint: bool| {
+            h_flex()
+                .gap_1p5()
+                .text_xs()
+                .text_color(if faint { p.faint } else { p.muted })
+                .child(Icon::new(icon).xsmall().text_color(p.faint).flex_none())
+                .child(div().min_w_0().truncate().child(text))
+        };
+        let mut card = v_flex().w(px(330.)).gap_2().p_2().child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.text)
+                .child(self.title),
+        );
+        card = card.child(icon_row(Lucide::Folder, self.project, false));
+        if let Some(branch) = self.branch {
+            let mut line = h_flex()
+                .gap_1p5()
+                .text_xs()
+                .text_color(p.muted)
+                .child(
+                    Icon::new(Lucide::GitBranch)
+                        .xsmall()
+                        .text_color(p.faint)
+                        .flex_none(),
+                )
+                .child(div().min_w_0().truncate().child(branch));
+            if self.removed {
+                line = line.child(
+                    div()
+                        .flex_none()
+                        .text_color(p.faint)
+                        .child("· worktree removed"),
+                );
+            }
+            card = card.child(line);
+        }
+        if let Some(path) = self.path {
+            card = card.child(
+                div()
+                    .pl(px(20.))
+                    .text_xs()
+                    .text_color(p.faint)
+                    .truncate()
+                    .child(path),
+            );
+        }
+        if let Some(model) = self.model {
+            card = card.child(icon_row(
+                Lucide::Cpu,
+                match self.provider {
+                    Some(provider) => format!("{model} · {provider}"),
+                    None => model,
+                },
+                true,
+            ));
+        }
+        card.id("session-hover-card")
     }
 }
 
@@ -1260,7 +1384,7 @@ mod tests {
 
     use agentex_core::session::SessionMeta;
 
-    use super::{folder_name, projects, projects_with_worktrees, title_of};
+    use super::{folder_name, middle_truncate, projects, projects_with_worktrees, title_of};
     use crate::worktree::WorktreeMap;
 
     fn meta(id: &str, cwd: &str, title: &str) -> SessionMeta {
@@ -1332,6 +1456,12 @@ mod tests {
         let hidden = [PathBuf::from("/w/one")];
         let got = projects(&sessions, Path::new("/w/one"), "", &hidden, None);
         assert!(got.is_empty());
+    }
+
+    #[test]
+    fn hover_paths_are_middle_truncated() {
+        assert_eq!(middle_truncate("/short/path", 20), "/short/path");
+        assert_eq!(middle_truncate("/abcdefghij/klmnopqrst", 11), "/abcd…pqrst");
     }
 
     #[test]
