@@ -705,6 +705,22 @@ asks. Typing `/<name> [args]` in the CLI or the app loads it yourself.
 becomes the skill's directory. When two skills share a name, yours wins over
 the project's; a skill that fails to load is reported when the session starts.
 
+**The `verify` skill.** A project skill named `verify` says how to check a
+change end to end: how to start the app, what to exercise, what output means
+it works. The listing points it out, and the model loads it before calling a
+change finished when the change is one it covers; nothing forces it. Keep the
+cheap checks (tests, build, lint) in [`[verify] checks`](#project-checks),
+which agentex runs itself:
+
+```markdown
+---
+name: verify
+description: Start the app against a copy of the data and check a change end to end
+---
+1. `cargo build`, then run `AGENTEX_DATA_DIR=$(mktemp -d) target/debug/agentex -p "hi"`.
+2. ...
+```
+
 ### Plugins
 
 As in ZCode, a plugin is a folder with a manifest in
