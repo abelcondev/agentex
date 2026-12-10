@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/agentex-core", "crates/agentex-cli", "crates/agentex-app"]
+members = ["crates/agentex-core", "crates/agentex-cli", "crates/agentex-app", "crates/agentex-eval"]
 
 [workspace.package]
 version = "0.4.4"
