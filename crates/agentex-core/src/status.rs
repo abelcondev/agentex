@@ -45,6 +45,7 @@ pub struct StatusRow {
 }
 
 pub const LIST_LIMIT: usize = 100;
+const ISSUE_LIMIT: usize = 500;
 
 #[derive(Clone, Debug)]
 pub struct WorktreeAgent {
@@ -80,7 +81,7 @@ impl StatusReport {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Git {
     root: PathBuf,
     branch: String,
@@ -177,6 +178,8 @@ struct IssueNodes {
 struct PageInfo {
     #[serde(rename = "hasNextPage", default)]
     next: bool,
+    #[serde(rename = "endCursor", default)]
+    end_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,18 +248,21 @@ fn report(cwd: &Path, git: Git, tasks: &[TaskInfo], agents: &[WorktreeAgent]) ->
         detail: git.root.display().to_string(),
     }];
     for tree in &git.worktrees {
+        let mut fields = vec![
+            short_worktree_path(&tree.path, &git),
+            if tree.bare {
+                "bare".into()
+            } else {
+                tree.branch.as_deref().unwrap_or("detached").to_string()
+            },
+        ];
+        let agents_text = worktree_agents_text(agents, &tree.path);
+        if !agents_text.is_empty() {
+            fields.push(agents_text);
+        }
         rows.push(StatusRow {
             kind: StatusKind::Worktree,
-            text: format!(
-                "{} · {} · {}",
-                short_worktree_path(&tree.path, &git),
-                if tree.bare {
-                    "bare".into()
-                } else {
-                    tree.branch.as_deref().unwrap_or("detached").to_string()
-                },
-                worktree_agents_text(agents, &tree.path)
-            ),
+            text: fields.join(" · "),
             detail: format!(
                 "{}\n{}",
                 tree.path.display(),
@@ -412,7 +418,7 @@ fn github_repo(remote: &str) -> Option<String> {
 
 fn github(cwd: &Path, repo: &str) -> Result<(Vec<StatusRow>, Vec<String>), String> {
     let mut errors = Vec::new();
-    let prs_result = match gh_output(
+    let prs = match gh_output(
         cwd,
         &[
             "pr",
@@ -428,46 +434,82 @@ fn github(cwd: &Path, repo: &str) -> Result<(Vec<StatusRow>, Vec<String>), Strin
         ],
     ) {
         Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(prs) => prs,
+            Ok(prs) => Some(prs),
             Err(e) => {
-                errors.push(format!("Could not read pull requests: {e}"));
+                errors.push(format!("pull requests: {e}"));
                 None
             }
         },
         Err(e) => {
-            errors.push(format!("Could not read pull requests: {e}"));
+            errors.push(e);
             None
         }
     };
-    let prs = prs_result;
+    let issues = github_issues(cwd, repo, &mut errors);
+    github_rows(repo, prs, issues, errors)
+}
+
+fn github_issues(cwd: &Path, repo: &str, errors: &mut Vec<String>) -> Option<IssuesAnswer> {
     let (owner, name) = repo.split_once('/').expect("validated github repo");
-    let query = "query($o:String!,$n:String!){repository(owner:$o,name:$n){issues(states:OPEN,first:100){nodes{number title labels(first:20){nodes{name}}} pageInfo{hasNextPage}}}}".to_string();
-    let issues: Option<IssuesAnswer> = match gh_output(
-        cwd,
-        &[
-            "api",
-            "graphql",
-            "-f",
-            &format!("query={query}"),
-            "-f",
-            &format!("o={owner}"),
-            "-f",
-            &format!("n={name}"),
-        ],
-    ) {
-        Ok(bytes) => match serde_json::from_slice(&bytes) {
-            Ok(issues) => issues,
+    let query = "query($o:String!,$n:String!,$c:String){repository(owner:$o,name:$n){issues(states:OPEN,first:100,after:$c){nodes{number title labels(first:20){nodes{name}}} pageInfo{hasNextPage endCursor}}}}".to_string();
+    let mut nodes = Vec::new();
+    let mut cursor = String::new();
+    let mut next = true;
+    for _ in 0..(ISSUE_LIMIT / LIST_LIMIT) {
+        if !next {
+            break;
+        }
+        let bytes = match gh_output(
+            cwd,
+            &[
+                "api",
+                "graphql",
+                "-f",
+                &format!("query={query}"),
+                "-f",
+                &format!("o={owner}"),
+                "-f",
+                &format!("n={name}"),
+                "-F",
+                &format!("c={cursor}"),
+            ],
+        ) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                errors.push(e);
+                return None;
+            }
+        };
+        let page: IssuesAnswer = match serde_json::from_slice(&bytes) {
+            Ok(page) => page,
             Err(e) => {
                 errors.push(format!("Could not read issues: {e}"));
-                None
+                return None;
             }
-        },
-        Err(e) => {
-            errors.push(format!("Could not read issues: {e}"));
-            None
+        };
+        let connection = page.data.repository.issues;
+        nodes.extend(connection.nodes);
+        next = connection.page.next;
+        if next {
+            let Some(end_cursor) = connection.page.end_cursor else {
+                break;
+            };
+            cursor = end_cursor;
         }
-    };
-    github_rows(repo, prs, issues, errors)
+    }
+    Some(IssuesAnswer {
+        data: IssueData {
+            repository: RepositoryIssues {
+                issues: IssueNodes {
+                    nodes,
+                    page: PageInfo {
+                        next,
+                        end_cursor: None,
+                    },
+                },
+            },
+        },
+    })
 }
 
 fn github_rows(
@@ -476,78 +518,75 @@ fn github_rows(
     issues: Option<IssuesAnswer>,
     errors: Vec<String>,
 ) -> Result<(Vec<StatusRow>, Vec<String>), String> {
-    let prs = prs.unwrap_or_default();
     let mut rows = Vec::new();
-    if prs.is_empty() {
-        rows.push(StatusRow {
-            kind: StatusKind::PullRequest,
-            text: "None open".into(),
-            detail: String::new(),
-        });
-    }
-    for pr in prs.iter().take(LIST_LIMIT) {
-        rows.push(StatusRow {
-            kind: StatusKind::PullRequest,
-            text: format!(
-                "#{} · {} · {} · CI {}",
-                pr.number,
-                pr.title,
-                if pr.draft { "draft" } else { "ready" },
-                pr.ci()
-            ),
-            detail: format!("{repo}/pull/{}", pr.number),
-        });
-    }
-    if prs.len() > LIST_LIMIT {
-        rows.push(StatusRow {
-            kind: StatusKind::PullRequest,
-            text: format!("+{} more", prs.len() - LIST_LIMIT),
-            detail: String::new(),
-        });
-    }
-    let Some(issues) = issues else {
-        return Ok((rows, errors));
-    };
-    let nodes = issues.data.repository.issues.nodes;
-    if nodes.is_empty() {
-        rows.push(StatusRow {
-            kind: StatusKind::Issue,
-            text: "None open".into(),
-            detail: String::new(),
-        });
-    }
-    let mut groups: BTreeMap<&str, Vec<&IssueNode>> = BTreeMap::new();
-    for issue in &nodes {
-        groups.entry(issue.group()).or_default().push(issue);
-    }
-    for group in ["P1", "P2", "P3", "Other"] {
-        if let Some(items) = groups.remove(group) {
-            for issue in items {
-                rows.push(StatusRow {
-                    kind: StatusKind::Issue,
-                    text: format!("{} #{} · {}", group, issue.number, issue.title),
-                    detail: format!("{repo}/issues/{}", issue.number),
-                });
-            }
+    if let Some(prs) = prs {
+        if prs.is_empty() {
+            rows.push(StatusRow {
+                kind: StatusKind::PullRequest,
+                text: "None open".into(),
+                detail: String::new(),
+            });
+        }
+        for pr in prs.iter().take(LIST_LIMIT) {
+            rows.push(StatusRow {
+                kind: StatusKind::PullRequest,
+                text: format!(
+                    "#{} · {} · {} · CI {}",
+                    pr.number,
+                    pr.title,
+                    if pr.draft { "draft" } else { "ready" },
+                    pr.ci()
+                ),
+                detail: format!("{repo}/pull/{}", pr.number),
+            });
+        }
+        if prs.len() > LIST_LIMIT {
+            rows.push(StatusRow {
+                kind: StatusKind::PullRequest,
+                text: "+more".into(),
+                detail: String::new(),
+            });
         }
     }
-    if issues.data.repository.issues.page.next {
-        rows.push(StatusRow {
-            kind: StatusKind::Issue,
-            text: format!("+more (first {LIST_LIMIT} only)"),
-            detail: String::new(),
-        });
+    if let Some(issues) = issues {
+        let nodes = issues.data.repository.issues.nodes;
+        if nodes.is_empty() {
+            rows.push(StatusRow {
+                kind: StatusKind::Issue,
+                text: "None open".into(),
+                detail: String::new(),
+            });
+        }
+        let mut groups: BTreeMap<&str, Vec<&IssueNode>> = BTreeMap::new();
+        for issue in &nodes {
+            groups.entry(issue.group()).or_default().push(issue);
+        }
+        for group in ["P1", "P2", "P3", "Other"] {
+            if let Some(items) = groups.remove(group) {
+                for issue in items {
+                    rows.push(StatusRow {
+                        kind: StatusKind::Issue,
+                        text: format!("{} #{} · {}", group, issue.number, issue.title),
+                        detail: format!("{repo}/issues/{}", issue.number),
+                    });
+                }
+            }
+        }
+        if issues.data.repository.issues.page.next {
+            rows.push(StatusRow {
+                kind: StatusKind::Issue,
+                text: format!("+more (first {ISSUE_LIMIT} only)"),
+                detail: String::new(),
+            });
+        }
     }
-    Ok((rows, errors))
-}
-
-pub fn status_request_current(
-    generation: u64,
-    expected_generation: u64,
-    token: u64,
-    expected_token: u64,
-) -> bool {
-    generation == expected_generation && token == expected_token
+    let mut unique_errors = Vec::new();
+    for error in errors {
+        if !unique_errors.contains(&error) {
+            unique_errors.push(error);
+        }
+    }
+    Ok((rows, unique_errors))
 }
 
 fn short_worktree_path(path: &Path, git: &Git) -> String {
@@ -589,12 +628,16 @@ fn worktree_agent_detail(agents: &[WorktreeAgent], path: &Path) -> String {
 }
 
 pub fn paths_match(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| {
-        p.components()
-            .map(|c| c.as_os_str().to_owned())
-            .collect::<Vec<_>>()
-    };
-    norm(a) == norm(b)
+    fn key(path: &Path) -> PathBuf {
+        if let Ok(path) = path.canonicalize() {
+            return path;
+        }
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            return key(parent).join(name);
+        }
+        path.to_path_buf()
+    }
+    key(a) == key(b)
 }
 
 fn gh_output(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -605,6 +648,13 @@ fn gh_output(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
             .env("GH_PROMPT_DISABLED", "1")
             .current_dir(cwd);
         command
+    })
+    .map_err(|error| {
+        gh_error(&ProcessOutput {
+            stdout: String::new(),
+            stderr: error,
+            success: false,
+        })
     })?;
     if out.success {
         return Ok(out.stdout.into_bytes());
@@ -772,34 +822,17 @@ mod tests {
         assert!(report.text().contains("None running"));
     }
     #[test]
-    fn stale_status_request_is_rejected_after_conversation_swap() {
-        assert!(status_request_current(3, 3, 7, 7));
-        assert!(!status_request_current(4, 3, 7, 7));
-        assert!(!status_request_current(3, 3, 8, 7));
-    }
-
-    #[test]
     fn github_errors_preserve_partial_results_and_causes() {
         let prs = serde_json::from_str(
             r#"[{"number":1,"title":"Kept","isDraft":false,"statusCheckRollup":[]}]"#,
         )
         .unwrap();
-        let (rows, errors) = github_rows(
-            "o/r",
-            Some(prs),
-            None,
-            vec!["Could not read issues: GraphQL error".into()],
-        )
-        .unwrap();
+        let (rows, errors) =
+            github_rows("o/r", Some(prs), None, vec!["GraphQL error".into()]).unwrap();
         assert!(rows.iter().any(|r| r.text.contains("Kept")));
         assert!(errors[0].contains("GraphQL error"));
-        let (_rows, errors) = github_rows(
-            "o/r",
-            None,
-            None,
-            vec!["Could not read pull requests: timed out after 5 seconds".into()],
-        )
-        .unwrap();
+        let (_rows, errors) =
+            github_rows("o/r", None, None, vec!["timed out after 5 seconds".into()]).unwrap();
         assert!(errors[0].contains("timed out"));
     }
 
@@ -820,11 +853,11 @@ mod tests {
         let (rows, _) = github_rows("o/r", Some(prs), Some(issues), vec![]).unwrap();
         assert!(
             rows.iter()
-                .any(|r| r.kind == StatusKind::PullRequest && r.text == "+1 more")
+                .any(|r| r.kind == StatusKind::PullRequest && r.text == "+more")
         );
         assert!(
             rows.iter()
-                .any(|r| r.kind == StatusKind::Issue && r.text.contains("first 100 only"))
+                .any(|r| r.kind == StatusKind::Issue && r.text.contains("first 500 only"))
         );
     }
 
@@ -848,13 +881,80 @@ mod tests {
             label: "Fix status".into(),
             tasks: vec!["reviewer: review".into()],
         }];
-        let report = report(Path::new("/repo/main"), git, &[], &agents);
-        let row = report
+        let with_agent = report(Path::new("/repo/main"), git.clone(), &[], &agents);
+        let row = with_agent
             .rows
             .iter()
             .find(|r| r.kind == StatusKind::Worktree)
             .unwrap();
         assert_eq!(row.text, "wt · detached · Fix status");
         assert!(row.detail.contains("/repo/wt") && row.detail.contains("reviewer: review"));
+        let without_agent = report(Path::new("/repo/main"), git, &[], &[]);
+        assert_eq!(
+            without_agent
+                .rows
+                .iter()
+                .find(|r| r.kind == StatusKind::Worktree)
+                .unwrap()
+                .text,
+            "wt · detached"
+        );
+    }
+
+    #[test]
+    fn canonical_paths_match_through_symlinks() {
+        let base =
+            std::env::temp_dir().join(format!("agentex-status-paths-{}", std::process::id()));
+        let real = base.join("real");
+        let link = base.join("link");
+        std::fs::create_dir_all(&real).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&real, &link).unwrap();
+            assert!(paths_match(&real, &link));
+        }
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn github_failures_do_not_invent_empty_lists_and_deduplicate_notes() {
+        let (rows, errors) = github_rows(
+            "o/r",
+            None,
+            None,
+            vec!["not installed".into(), "not installed".into()],
+        )
+        .unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(errors, vec!["not installed"]);
+
+        let (rows, errors) = github_rows("o/r", Some(Vec::new()), None, vec![]).unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == StatusKind::PullRequest && r.text == "None open")
+        );
+        assert!(errors.is_empty());
+
+        let issues: IssuesAnswer = serde_json::from_str(
+            r#"{"data":{"repository":{"issues":{"nodes":[{"number":7,"title":"Bug","labels":{"nodes":[{"name":"P1"}]}}],"pageInfo":{"hasNextPage":false}}}}}"#,
+        )
+        .unwrap();
+        let (rows, _) = github_rows("o/r", None, Some(issues), vec![]).unwrap();
+        assert!(!rows.iter().any(|r| r.kind == StatusKind::PullRequest));
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == StatusKind::Issue && r.text.contains("P1 #7"))
+        );
+    }
+
+    #[test]
+    fn missing_github_cli_has_actionable_error() {
+        let error = gh_error(&ProcessOutput {
+            stdout: String::new(),
+            stderr: "No such file or directory".into(),
+            success: false,
+        });
+        assert!(error.contains("isn't installed"));
     }
 }

@@ -428,13 +428,7 @@ fn git_timed(cwd: &Path, args: &[&str]) -> Result<String, String> {
 
 #[cfg(test)]
 fn git_timed_with(cwd: &Path, args: &[&str], program: &Path) -> Result<String, String> {
-    agentex_core::git::run_timed_with(program, cwd, &[], args).and_then(|out| {
-        if out.success {
-            Ok(out.stdout)
-        } else {
-            Err(format!("{}{}", out.stdout, out.stderr).trim().to_string())
-        }
-    })
+    agentex_core::git::git_timed_with(cwd, args, program)
 }
 
 /// Computes the header and, when requested, the full menu snapshot with one
@@ -804,10 +798,10 @@ mod process_tests {
 
     #[test]
     fn git_reads_stdout_and_stderr_without_deadlocking() {
-        let program = fake_git("#!/bin/sh\nprintf out\nprintf err >&2\nexit 1\n");
+        let program = fake_git("#!/bin/sh\nprintf err >&2\nexit 1\n");
         assert_eq!(
             git_timed_with(Path::new("/"), &[], &program).unwrap_err(),
-            "outerr"
+            "err"
         );
         let _ = std::fs::remove_dir_all(program.parent().unwrap());
     }
@@ -821,10 +815,26 @@ mod process_tests {
     }
 
     #[test]
+    fn git_disables_optional_locks() {
+        let program = fake_git(
+            "#!/bin/sh\n[ \"$1\" = --no-optional-locks ] || { echo missing >&2; exit 2; }\nprintf ok\n",
+        );
+        assert_eq!(
+            git_timed_with(Path::new("/"), &["status"], &program).unwrap(),
+            "ok"
+        );
+        let _ = std::fs::remove_dir_all(program.parent().unwrap());
+    }
+
+    #[test]
     fn git_timeout_kills_children_holding_pipes() {
         let program = fake_git("#!/bin/sh\n(sleep 30) &\nwait\n");
         let started = std::time::Instant::now();
-        assert!(git_timed_with(Path::new("/"), &[], &program).is_err());
+        assert!(
+            git_timed_with(Path::new("/"), &[], &program)
+                .unwrap_err()
+                .starts_with("git timed out after 5 seconds")
+        );
         assert!(started.elapsed() < Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(program.parent().unwrap());
     }

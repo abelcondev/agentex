@@ -192,8 +192,7 @@ async fn run() -> Result<()> {
                      @path/to.png in a prompt attaches that image (PNG, JPEG, GIF, WebP)\n\n\
                      lines typed while the agent works are sent as followup = \"queue\" (the\n\
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
-                     commands: /help [command]  /status  /init [notes]  /new  /resume [ID|latest]\n\
-                     /continue  /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
+                     commands: /help [command]  /status  /init [notes]  /new  /resume [ID|latest]\n          /continue  /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
                      /skill [NAME [TASK]]  /expert [status|resume|stop|TASK]\n          \
                      /workflow [TASK]  /dwf [list|cancel [ID]|resume ID]\n          \
                      /model [list|provider|provider/model|model]  /effort [list|LEVEL]\n          \
@@ -294,7 +293,7 @@ async fn run() -> Result<()> {
                         continue;
                     }
                     Some(l) if slash::is_status(&l) => {
-                        let text = cli_status(&cwd, &session);
+                        let text = cli_status_async(&cwd, &session).await;
                         println_status(&text);
                         continue;
                     }
@@ -399,7 +398,7 @@ async fn run() -> Result<()> {
         };
         // Also with -p, like ZCode.
         if slash::is_status(&prompt) {
-            let text = cli_status(&cwd, &session);
+            let text = cli_status_async(&cwd, &session).await;
             println_status(&text);
             if one_shot_mode {
                 break;
@@ -908,11 +907,22 @@ async fn show_events(
     // Id of the call whose header is the last thing printed.
     let mut last_header: Option<String> = None;
     let mut usage = None;
+    let mut status_tasks: Vec<tokio::task::JoinHandle<String>> = Vec::new();
     loop {
         let ev = if let Some(ev) = first.take() {
             Some(ev)
         } else {
             tokio::select! {
+            result = async {
+                status_tasks.pop().expect("status task guard").await
+            }, if !status_tasks.is_empty() => {
+                match result {
+                    Ok(text) => println_status(&text),
+                    Err(error) => println!("\nCould not read status: {error}"),
+                }
+                std::io::stdout().flush()?;
+                continue;
+            }
             r = stdin.read(reading) => {
                 match r? {
                     Read::Interrupt => {
@@ -922,13 +932,9 @@ async fn show_events(
                     Read::Eof => reading = false,
                     Read::Line(line) => {
                         if let Some((mode, cwd)) = followup {
-                            match send_followup(session, line.trim(), mode, cwd).await {
+                            match send_followup(session, line.trim(), mode, cwd) {
                                 Some(FollowupAction::Sent(id)) => { waiting.insert(id); }
-                                Some(FollowupAction::Status(text)) => {
-                                    println_status(&text);
-                                    std::io::stdout().flush()?;
-                                    continue;
-                                }
+                                Some(FollowupAction::Status(task)) => status_tasks.push(task),
                                 None => {}
                             }
                         }
@@ -1225,9 +1231,9 @@ fn interrupt(stdin: &mut Input, session: &SessionHandle, running: bool) -> bool 
     hit
 }
 
-/// Sends a line typed during a turn; its id, or `None` when nothing was
+/// Handles a line typed during a turn; its action, or `None` when nothing was
 /// sent (empty, a command that can't run now, an image that can't be read).
-async fn send_followup(
+fn send_followup(
     session: &SessionHandle,
     line: &str,
     mode: Followup,
@@ -1243,12 +1249,7 @@ async fn send_followup(
         return None;
     }
     if slash::is_status(line) {
-        let cwd = cwd.to_path_buf();
-        let session = session.clone();
-        let text = tokio::task::spawn_blocking(move || cli_status(&cwd, &session))
-            .await
-            .ok()?;
-        return Some(FollowupAction::Status(text));
+        return Some(FollowupAction::Status(start_cli_status(cwd, session)));
     }
     if slash::is_skill_list(line) {
         println!("\n{DIM}{}{RESET}", slash::skills(cwd));
@@ -1298,7 +1299,23 @@ async fn send_followup(
 
 enum FollowupAction {
     Sent(u64),
-    Status(String),
+    Status(tokio::task::JoinHandle<String>),
+}
+
+fn start_cli_status(
+    cwd: &std::path::Path,
+    session: &SessionHandle,
+) -> tokio::task::JoinHandle<String> {
+    let cwd = cwd.to_path_buf();
+    let session = session.clone();
+    tokio::task::spawn_blocking(move || cli_status(&cwd, &session))
+}
+
+async fn cli_status_async(cwd: &std::path::Path, session: &SessionHandle) -> String {
+    match start_cli_status(cwd, session).await {
+        Ok(text) => text,
+        Err(error) => format!("Could not read status: {error}"),
+    }
 }
 
 fn cli_status(cwd: &std::path::Path, session: &SessionHandle) -> String {

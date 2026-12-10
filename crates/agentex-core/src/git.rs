@@ -56,15 +56,18 @@ pub struct ProcessOutput {
 
 /// Runs git with optional locks disabled.
 pub fn git_timed(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let out = run_timed({
-        let mut command = Command::new("git");
-        command
-            .arg("--no-optional-locks")
-            .arg("-C")
-            .arg(cwd)
-            .args(args);
-        command
-    })?;
+    git_timed_with(cwd, args, Path::new("git"))
+}
+
+/// The program seam lets tests exercise the real git command path.
+pub fn git_timed_with(cwd: &Path, args: &[&str], program: &Path) -> Result<String, String> {
+    let mut command = std::process::Command::new(program);
+    command
+        .arg("--no-optional-locks")
+        .arg("-C")
+        .arg(cwd)
+        .args(args);
+    let out = run_timed(command).map_err(|error| format!("git {error}"))?;
     if out.success {
         Ok(out.stdout)
     } else {

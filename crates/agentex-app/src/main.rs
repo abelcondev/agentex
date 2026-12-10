@@ -297,8 +297,6 @@ struct AgentexApp {
     todos_open: bool,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
-    /// Invalidates an in-flight `/status` when the conversation changes.
-    status_generation: u64,
     status_card_id: u64,
     /// Tells the open conversation's events from parked ones'.
     token: u64,
@@ -462,7 +460,6 @@ impl AgentexApp {
                 .chain(hooks_error)
                 .map(Item::Error)
                 .collect(),
-            status_generation: 0,
             status_card_id: 0,
             todos: Vec::new(),
             usage: Usage::default(),
@@ -629,7 +626,6 @@ impl AgentexApp {
     /// Starts a fresh conversation (new folder or "New" button), in `cwd` or
     /// the open one's folder.
     fn reset(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
-        self.status_generation = self.status_generation.wrapping_add(1);
         let cwd = cwd.unwrap_or_else(|| self.cwd.clone());
         self.collapsed_projects.remove(&cwd);
         let mcp = self.mcp_for(&cwd);
@@ -659,7 +655,6 @@ impl AgentexApp {
         mcp: Option<Arc<Mcp>>,
         cx: &mut Context<Self>,
     ) {
-        self.status_generation = self.status_generation.wrapping_add(1);
         let (permissions, rules_error) = load_permissions(&agent.cwd);
         let (hooks, hooks_error) = load_hooks(&agent.cwd);
         let agent = agent
@@ -1661,18 +1656,27 @@ impl AgentexApp {
         .detach();
     }
 
+    fn fill_status_card(items: &mut [Item], card_id: u64, report: &StatusReport) -> bool {
+        if let Some(Item::Status(card)) = items
+            .iter_mut()
+            .find(|item| matches!(item, Item::Status(card) if card.id == card_id))
+        {
+            card.report = report.clone();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Computes `/status` off the UI thread. The report lives only in the
     /// transcript's local items: it is neither sent to the model nor saved in
     /// session history, so a later visit always asks the live sources again.
     fn show_status(&mut self, cx: &mut Context<Self>) {
-        self.status_generation = self.status_generation.wrapping_add(1);
-        let generation = self.status_generation;
         let cwd = self.cwd.clone();
         let tasks = self.session.tasks();
         let agents = self.worktree_agents();
         self.status_card_id = self.status_card_id.wrapping_add(1);
         let card_id = self.status_card_id;
-        let token = self.token;
         let report = StatusReport {
             cwd: cwd.clone(),
             rows: Vec::new(),
@@ -1690,20 +1694,11 @@ impl AgentexApp {
         cx.spawn(async move |this, cx| {
             let report = task.await;
             let _ = this.update(cx, |this, cx| {
-                if agentex_core::status::status_request_current(
-                    this.status_generation,
-                    generation,
-                    this.token,
-                    token,
-                ) {
-                    if let Some(Item::Status(card)) = this
-                        .items
-                        .iter_mut()
-                        .find(|i| matches!(i, Item::Status(c) if c.id == card_id))
-                    {
-                        card.report = report;
-                    }
-                    this.scroll.scroll_to_bottom();
+                let mut updated = Self::fill_status_card(&mut this.items, card_id, &report);
+                for conversation in &mut this.parked {
+                    updated |= Self::fill_status_card(&mut conversation.items, card_id, &report);
+                }
+                if updated {
                     cx.notify();
                 }
             });
@@ -2438,4 +2433,42 @@ fn main() {
             cx.activate(true);
         });
     drop(rt);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentexApp, Item, StatusItem};
+    use agentex_core::status::StatusReport;
+    use std::path::PathBuf;
+
+    #[test]
+    fn status_result_fills_a_card_in_a_parked_conversation() {
+        let card_id = 42;
+        let mut open = Vec::new();
+        let mut parked = vec![Item::Status(StatusItem {
+            id: card_id,
+            report: StatusReport {
+                cwd: PathBuf::from("/repo"),
+                rows: Vec::new(),
+                note: Some("Reading status…".into()),
+            },
+        })];
+        let completed = StatusReport {
+            cwd: PathBuf::from("/repo"),
+            rows: Vec::new(),
+            note: Some("Complete".into()),
+        };
+        assert!(!AgentexApp::fill_status_card(
+            &mut open, card_id, &completed
+        ));
+        assert!(AgentexApp::fill_status_card(
+            &mut parked,
+            card_id,
+            &completed
+        ));
+        let Item::Status(card) = &parked[0] else {
+            panic!("expected status card");
+        };
+        assert_eq!(card.report.note.as_deref(), Some("Complete"));
+    }
 }
