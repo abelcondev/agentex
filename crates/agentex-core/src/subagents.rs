@@ -847,17 +847,78 @@ impl Registry {
 
     /// Ends agent `id`'s task and parks it, all at once: a message sent to
     /// it from now on reaches the parked agent, and none slips between the
-    /// end of its task and its parking.
-    pub fn park_ended(&self, id: &str, mut agent: crate::Agent, status: &str) {
+    /// end of its task and its parking. The inbox is read under that same
+    /// lock, so a message that came after its last step is not lost: when
+    /// it was not stopped, it is handed back with the agent for the caller
+    /// to go on with (see [`Parked`]). `settle` takes from the agent what
+    /// the caller keeps of the run, before it is parked.
+    pub fn park_ended<T>(
+        &self,
+        id: &str,
+        mut agent: crate::Agent,
+        status: &str,
+        inbox: &Inbox,
+        killed: bool,
+        settle: impl FnOnce(&mut crate::Agent) -> T,
+    ) -> Parked<T> {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let messages = inbox.take_all();
+        if !messages.is_empty() && !killed {
+            crate::debug_tasks!(
+                "park {id} after {status}: {} message(s) came after its last step",
+                messages.len()
+            );
+            return Parked::More(Box::new(agent), messages);
+        }
+        if !s.slots.contains_key(id) {
+            // Forgotten by a reset while it ran.
+            return Parked::Done(messages, settle(&mut agent));
+        }
+        crate::debug_tasks!(
+            "park {id} after {status}: {} message(s) given back",
+            messages.len()
+        );
+        let settled = settle(&mut agent);
+        agent.inbox = None;
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.info.id == id) {
+            t.info.running = false;
+            t.info.status = status.to_string();
+            t.info.ended_ms = crate::session::now_ms();
+        }
+        s.slots.insert(id.to_string(), Slot::Idle(Box::new(agent)));
+        s.bump();
+        Parked::Done(messages, settled)
+    }
+
+    /// Ends task `id` with `status` because its run went away without
+    /// settling (it panicked, or it was dropped), and forgets its agent:
+    /// nothing can reach it any more, so a message sent to it fails instead
+    /// of joining a run that is not there. With `tell`, the main agent is
+    /// told, as the end of a background run tells it.
+    pub fn failed(&self, id: &str, status: &str, tell: Option<String>) {
+        // Called from a Drop while unwinding: the update is idempotent, so
+        // recovering the state is safe and avoids a second panic.
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(t) = s.tasks.iter_mut().find(|t| t.info.id == id) {
             t.info.running = false;
             t.info.status = status.to_string();
             t.info.ended_ms = crate::session::now_ms();
         }
-        agent.inbox = None;
-        s.slots.insert(id.to_string(), Slot::Idle(Box::new(agent)));
+        s.slots.remove(id);
+        if let Some(text) = tell {
+            s.done.push(Finished {
+                text,
+                usage: crate::message::Usage::default(),
+                files: Vec::new(),
+                untracked: Vec::new(),
+            });
+        }
         s.bump();
+        let wake = s.wake.as_ref().and_then(|w| w.upgrade());
+        drop(s);
+        if let Some(w) = wake {
+            let _ = w.send(Command::RunPending);
+        }
     }
 
     /// Records that task `id` ended, saying how.
@@ -1127,6 +1188,17 @@ pub(crate) enum Settled {
     More(Box<crate::Agent>, Vec<Pending>),
 }
 
+/// How a foreground run ended in the registry, with what its caller keeps
+/// of it ([`Registry::park_ended`]).
+pub(crate) enum Parked<T> {
+    /// It is parked, with what its caller took from the run. The messages
+    /// given back came too late: it was stopped, so they were not read.
+    Done(Vec<Pending>, T),
+    /// Messages came after its last step: it goes on with them, and it stays
+    /// reachable meanwhile, so more can join it.
+    More(Box<crate::Agent>, Vec<Pending>),
+}
+
 pub(crate) enum Reached {
     Running,
     Idle(Box<crate::Agent>, Inbox),
@@ -1139,7 +1211,7 @@ pub(crate) fn send_spec() -> ToolSpec {
         description: "Send a message to an agent you launched with the agent tool, by the agentId its result gave.
 
 - To a finished agent: it resumes with its context intact and works on your message in the background; you'll be notified when it finishes.
-- To a running background agent: the message joins its work at its next step.
+- To a running agent: the message joins its work. One running in the background reads it at its next step; one running in the foreground of your turn runs again with it before its result comes back, so it is read, not lost.
 Your plain text output is NOT visible to agents: to tell one something, you must call this tool.".into(),
         schema: json!({
             "type": "object",
@@ -1213,7 +1285,7 @@ pub(crate) fn resumed(id: &str) -> String {
 /// The `send_message` result for a running agent.
 pub(crate) fn delivered(id: &str) -> String {
     format!(
-        "Message queued for agent {id}: it joins the agent's work at its next step. You will be notified when it finishes."
+        "Message queued for agent {id}: it joins the agent's work. An agent running in the background reads it at its next step, and you are notified when it finishes; one running in the foreground runs again with it before its result comes back."
     )
 }
 

@@ -3226,7 +3226,9 @@ async fn message_to_a_running_background_agent_guides_it() {
         .find(|e| e.starts_with("ok:Message queued for agent "))
         .unwrap_or_else(|| panic!("{events:#?}"));
     assert!(queued.ends_with(
-        ": it joins the agent's work at its next step. You will be notified when it finishes."
+        ": it joins the agent's work. An agent running in the background reads it at its next step, \
+         and you are notified when it finishes; one running in the foreground runs again with it \
+         before its result comes back."
     ));
     assert_eq!(events.last().unwrap(), "turn_ended");
     assert!(events.contains(&"text:Noted.".to_string()));
