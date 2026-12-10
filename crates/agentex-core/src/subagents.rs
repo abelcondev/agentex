@@ -372,11 +372,7 @@ impl Catalog {
     /// The built-in types: general-purpose, Explore and reviewer.
     pub fn built_in() -> Self {
         Self {
-            profiles: vec![
-                Profile::general(),
-                Profile::explore(),
-                Profile::reviewer(),
-            ],
+            profiles: vec![Profile::general(), Profile::explore(), Profile::reviewer()],
             warnings: Vec::new(),
         }
     }
