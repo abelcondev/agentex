@@ -32,19 +32,24 @@ fn block_json(b: &Block) -> Value {
             content,
             is_error,
             images,
-        } if !images.is_empty() => {
-            let mut parts = vec![json!({ "type": "text", "text": content })];
-            parts.extend(
-                images
-                    .iter()
-                    .map(|source| json!({ "type": "image", "source": source })),
-            );
-            json!({
+            ..
+        } => {
+            let mut value = json!({
                 "type": "tool_result",
                 "tool_use_id": tool_use_id,
-                "content": parts,
+                "content": content,
                 "is_error": is_error,
-            })
+            });
+            if !images.is_empty() {
+                let mut parts = vec![json!({ "type": "text", "text": content })];
+                parts.extend(
+                    images
+                        .iter()
+                        .map(|source| json!({ "type": "image", "source": source })),
+                );
+                value["content"] = json!(parts);
+            }
+            value
         }
         b => json!(b),
     }
@@ -274,6 +279,23 @@ mod tests {
     use super::*;
     use crate::config::ApiKind;
     use crate::message::{Message, Role};
+
+    #[test]
+    fn tool_result_metadata_is_not_sent_to_the_provider() {
+        let result = Block::ToolResult {
+            tool_use_id: "t1".into(),
+            content: "result".into(),
+            is_error: false,
+            images: Vec::new(),
+            output: Some(crate::message::ToolOutputMetadata {
+                full_output: Some("/tmp/private.txt".into()),
+                total_lines: Some(123),
+            }),
+        };
+        let json = block_json(&result);
+        assert!(json.get("output").is_none());
+        assert_eq!(json["content"], "result");
+    }
 
     #[test]
     fn the_session_context_opens_the_first_user_message() {

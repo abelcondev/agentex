@@ -18,6 +18,8 @@ use crate::image::ImageSource;
 use crate::provider::{ToolSpec, truncate};
 use crate::shell::Shells;
 
+pub mod output;
+
 const MAX_OUTPUT_CHARS: usize = 30_000;
 const DEFAULT_READ_LINES: usize = 2000;
 const MAX_LINE_CHARS: usize = 2000;
@@ -59,34 +61,52 @@ pub struct Todo {
     pub status: String,
 }
 
-#[derive(Default)]
 pub struct ToolState {
     /// Files read this session; write/edit of an existing file requires a read first.
     read_files: HashSet<PathBuf>,
     pub todos: Vec<Todo>,
     /// Commands started with `run_in_background`; see [`Shells`].
     pub(crate) shells: Shells,
+    /// Complete bash output is kept here when the model gets a trimmed view.
+    pub(crate) output_dir: PathBuf,
 }
 
-pub struct ToolOutput {
-    pub content: String,
-    pub is_error: bool,
-    /// Images to show the model with the result (read of an image file).
-    pub images: Vec<ImageSource>,
+impl Default for ToolState {
+    fn default() -> Self {
+        Self::for_session("tools")
+    }
 }
 
-impl ToolOutput {
-    /// A failed call reported with exactly `content`.
-    pub fn error(content: String) -> Self {
-        Self {
-            content,
-            is_error: true,
-            images: Vec::new(),
-        }
+#[cfg(test)]
+impl ToolState {
+    pub(crate) fn for_test() -> Self {
+        let mut state = Self::for_session("test");
+        state.output_dir = crate::session::test_data_dir()
+            .join("tool-output")
+            .join(crate::session::new_id());
+        state
     }
 }
 
 impl ToolState {
+    pub(crate) fn set_session(&mut self, session_id: &str) {
+        self.output_dir = crate::session::data_dir()
+            .join("tmp")
+            .join("tool-output")
+            .join(session_id);
+    }
+
+    pub(crate) fn for_session(session_id: &str) -> Self {
+        Self {
+            read_files: HashSet::new(),
+            todos: Vec::new(),
+            shells: Shells::default(),
+            output_dir: crate::session::data_dir()
+                .join("tmp")
+                .join("tool-output")
+                .join(session_id),
+        }
+    }
     /// Records a file as read, which allows write/edit of it.
     pub fn mark_read(&mut self, path: PathBuf) {
         self.read_files.insert(path);
@@ -100,6 +120,30 @@ impl ToolState {
     /// Requires a new read before `path` is written or edited.
     pub(crate) fn forget_read(&mut self, path: &Path) {
         self.read_files.remove(path);
+    }
+}
+
+pub struct ToolOutput {
+    pub content: String,
+    pub is_error: bool,
+    /// Images to show the model with the result (read of an image file).
+    pub images: Vec<ImageSource>,
+    /// Complete saved output, when the model received a trimmed bash view.
+    pub full_output: Option<PathBuf>,
+    /// Lines captured before trimming (bash_output reports its chunk's lines).
+    pub total_lines: Option<usize>,
+}
+
+impl ToolOutput {
+    /// A failed call reported with exactly `content`.
+    pub fn error(content: String) -> Self {
+        Self {
+            content,
+            is_error: true,
+            images: Vec::new(),
+            full_output: None,
+            total_lines: None,
+        }
     }
 }
 
@@ -121,7 +165,7 @@ fn base_specs() -> Vec<ToolSpec> {
         crate::workflow::spec(),
         ToolSpec {
             name: "bash".into(),
-            description: "Run a shell command with bash in the working directory. Use for builds, tests, git and other CLI tools. Output (stdout+stderr) is truncated to 30000 chars. Prefer the read/glob/grep tools over cat/find/grep. For commands that keep running (dev servers, watchers) set run_in_background: it returns a shell id at once, and you are notified when it exits (with the end of its output); read the output sooner with bash_output and stop it with kill_shell.".into(),
+            description: "Run a shell command with bash in the working directory. Use for builds, tests, git and other CLI tools. Output (stdout+stderr) is capped at 30000 chars; output over 80 lines or 64 KiB keeps failures with context and the tail, with a path to the full output for read with offset/limit. Prefer the read/glob/grep tools over cat/find/grep. For commands that keep running (dev servers, watchers) set run_in_background: it returns a shell id at once, and you are notified when it exits (with the end of its output); read the output sooner with bash_output and stop it with kill_shell.".into(),
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -390,7 +434,8 @@ fn cap(mut s: String) -> String {
 }
 
 /// Runs a tool. `on_output` receives a long-running tool's output as it is
-/// produced (whole lines, for bash); the returned content is still complete.
+/// produced (whole lines, for bash); bash results over the trimming limit point
+/// at their complete text on disk instead of returning all of it.
 pub async fn execute(
     name: &str,
     input: &Value,
@@ -399,12 +444,32 @@ pub async fn execute(
     cancel: &CancellationToken,
     on_output: &mut (dyn FnMut(&str) + Send),
 ) -> ToolOutput {
+    if name == "bash_output" {
+        return match str_arg(input, "shell_id").and_then(|id| {
+            let (text, full_output, line_offset) = state.shells.read_with_file(id)?;
+            let (content, full_output, total_lines) = output::finish_background(
+                text,
+                full_output.as_deref(),
+                &state.output_dir,
+                line_offset,
+            );
+            let mut out = finish(Ok(content));
+            // A transcript removed at exit has nothing left to show.
+            if let Some(path) = full_output.filter(|path| path.is_file()) {
+                out.full_output = Some(path);
+                out.total_lines = Some(total_lines);
+            }
+            Ok(out)
+        }) {
+            Ok(out) => out,
+            Err(e) => finish(Err(e)),
+        };
+    }
     let result = if input.get("__invalid_json").is_some() {
         Err(invalid_json())
     } else {
         match name {
-            "bash" => bash(input, cwd, state, cancel, on_output).await,
-            "bash_output" => str_arg(input, "shell_id").and_then(|id| state.shells.read(id)),
+            "bash" => return bash(input, cwd, state, cancel, on_output).await,
             "kill_shell" => str_arg(input, "shell_id").and_then(|id| state.shells.kill(id)),
             "read" => return read(input, cwd, state),
             "write" => write(input, cwd, state),
@@ -416,7 +481,10 @@ pub async fn execute(
             _ => Err(anyhow!("unknown tool '{name}'")),
         }
     };
-    finish(result)
+    match result {
+        Ok(out) => finish(Ok(out)),
+        Err(e) => finish(Err(e)),
+    }
 }
 
 /// Runs a [`parallel_safe`] tool without touching [`ToolState`], so it can run
@@ -447,11 +515,15 @@ pub(crate) fn finish(result: Result<String>) -> ToolOutput {
             content: cap(content),
             is_error: false,
             images: Vec::new(),
+            full_output: None,
+            total_lines: None,
         },
         Err(e) => ToolOutput {
             content: cap(format!("Error: {e:#}")),
             is_error: true,
             images: Vec::new(),
+            full_output: None,
+            total_lines: None,
         },
     }
 }
@@ -462,27 +534,63 @@ async fn bash(
     state: &mut ToolState,
     cancel: &CancellationToken,
     on_output: &mut (dyn FnMut(&str) + Send),
-) -> Result<String> {
-    let command = str_arg(input, "command")?;
+) -> ToolOutput {
+    let command = match str_arg(input, "command") {
+        Ok(command) => command,
+        Err(e) => return finish(Err(e)),
+    };
     if input["run_in_background"].as_bool() == Some(true) {
-        let id = state.shells.start_described(
+        return match state.shells.start_described_in(
             command,
             input["description"].as_str().unwrap_or(""),
             cwd,
-        )?;
-        return Ok(format!(
-            "Started background shell {id}. You will be notified when it exits; read its output sooner with bash_output, stop it with kill_shell."
-        ));
+            Some(&state.output_dir),
+        ) {
+            Ok(id) => finish(Ok(format!(
+                "Started background shell {id}. You will be notified when it exits; read its output sooner with bash_output, stop it with kill_shell."
+            ))),
+            Err(e) => finish(Err(e)),
+        };
     }
     let timeout = input["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 600);
-    crate::shell::run(
+    let path = output::output_file(&state.output_dir).ok();
+    let result = crate::shell::run_to_file(
         command,
         cwd,
         Duration::from_secs(timeout),
         cancel,
         on_output,
+        path.as_deref(),
     )
-    .await
+    .await;
+    match result {
+        Ok((text, capture, saved)) => {
+            let total_lines = capture.total_lines();
+            // Full-output metadata only when the model got a trimmed view and
+            // the transcript was kept: short results have nothing more to show.
+            if let Some(path) = saved {
+                let mut out = finish(Ok(output::finish_foreground(text, Some(capture), &path)));
+                if path.is_file() {
+                    out.full_output = Some(path);
+                    out.total_lines = Some(total_lines);
+                }
+                out
+            } else {
+                let trimmed = capture.needs_trim();
+                let mut out = finish(Ok(if trimmed { capture.text() } else { text }));
+                if trimmed {
+                    out.total_lines = Some(total_lines);
+                }
+                out
+            }
+        }
+        Err(e) => {
+            if let Some(path) = path {
+                let _ = std::fs::remove_file(path);
+            }
+            finish(Err(e))
+        }
+    }
 }
 
 fn read(input: &Value, cwd: &Path, state: &mut ToolState) -> ToolOutput {
@@ -875,6 +983,107 @@ mod tests {
         assert_eq!(shown, "a.py");
     }
 
+    #[tokio::test]
+    async fn long_bash_output_is_trimmed_and_saved_completely() {
+        let dir = std::env::temp_dir().join(format!("agentex-bash-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = ToolState::for_test();
+        state.output_dir = dir.join("output");
+        let script = "for i in $(seq 1 200); do echo \"line $i\"; done; echo 'ERROR: final failure' >&2; exit 1";
+        let o = run("bash", json!({"command": script}), &dir, &mut state).await;
+        assert!(!o.is_error, "{}", o.content);
+        assert!(o.content.contains("ERROR: final failure"));
+        assert!(o.content.contains("bash output trimmed"), "{}", o.content);
+        assert!(o.content.contains("line 199"));
+        let full = o
+            .content
+            .split("Full output: ")
+            .nth(1)
+            .unwrap()
+            .split(". Use read")
+            .next()
+            .unwrap();
+        let text = std::fs::read_to_string(full).unwrap();
+        assert!(text.contains("line 1\n"));
+        assert!(text.contains("ERROR: final failure"));
+        assert!(text.ends_with("[exit code 1]"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_bash_output_uses_the_complete_transcript() {
+        let dir = std::env::temp_dir().join(format!("agentex-bg-trim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut state = ToolState::for_test();
+        state.output_dir = dir.join("output");
+        let started = run(
+            "bash",
+            json!({"command": "for i in $(seq 1 200); do echo \"line $i\"; done; echo 'ERROR: end' >&2; exit 1", "run_in_background": true}),
+            &dir,
+            &mut state,
+        )
+        .await;
+        assert!(!started.is_error, "{}", started.content);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let id = started
+            .content
+            .split_whitespace()
+            .nth(3)
+            .unwrap()
+            .trim_end_matches('.');
+        let mut output = String::new();
+        for _ in 0..200 {
+            let o = run("bash_output", json!({"shell_id": id}), &dir, &mut state).await;
+            if o.is_error {
+                break;
+            }
+            output.push_str(&o.content);
+            if output.contains("[exit code 1]")
+                || output.contains("[shell_") && output.contains("failed")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // The process may have ended after an earlier read; the first long
+        // chunk's pointer must still name the full transcript.
+        assert!(output.contains("bash output trimmed"), "{output}");
+        assert!(output.contains("ERROR: end"));
+        let full = output
+            .split("Full output: ")
+            .nth(1)
+            .unwrap()
+            .split(". Use read")
+            .next()
+            .unwrap();
+        let text = std::fs::read_to_string(full).unwrap();
+        assert!(text.contains("line 1\n"));
+        assert!(text.contains("ERROR: end"));
+        assert!(text.contains("[exit code 1]"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bash_still_reports_tail_when_the_output_file_cannot_be_created() {
+        let dir = ToolState::for_test().output_dir;
+        std::fs::create_dir_all(&dir).unwrap();
+        // A regular file where the output directory belongs makes creation fail.
+        std::fs::write(dir.join("output"), "not a directory").unwrap();
+        let mut state = ToolState::for_test();
+        state.output_dir = dir.join("output");
+        let o = run(
+            "bash",
+            json!({"command": "for i in $(seq 1 200); do echo \"line $i\"; done; echo END"}),
+            &dir,
+            &mut state,
+        )
+        .await;
+        assert!(!o.is_error, "{}", o.content);
+        assert!(o.content.contains("END"), "{}", o.content);
+        assert!(o.content.contains("omitted"), "{}", o.content);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn error_results_are_capped() {
         let o = finish(Err(anyhow!("{}", "e".repeat(MAX_OUTPUT_CHARS * 2))));
@@ -892,7 +1101,7 @@ mod tests {
             "read",
             serde_json::json!({ "path": "f.txt", "offset": 2, "limit": u64::MAX }),
             &dir,
-            &mut ToolState::default(),
+            &mut ToolState::for_test(),
         )
         .await;
         assert!(!o.is_error, "{}", o.content);
@@ -923,7 +1132,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agentex-create-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = std::fs::remove_file(dir.join("n/new.txt"));
-        let mut st = ToolState::default();
+        let mut st = ToolState::for_test();
         let o = run(
             "edit",
             json!({"path":"n/new.txt","old_string":"","new_string":"hi\n"}),
@@ -957,7 +1166,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agentex-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "foo\nbar\nfoo\n").unwrap();
-        let mut st = ToolState::default();
+        let mut st = ToolState::for_test();
 
         let o = run(
             "edit",

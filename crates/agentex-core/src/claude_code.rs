@@ -2429,6 +2429,8 @@ impl Agent {
                         id: id.clone(),
                         content: content.clone(),
                         is_error,
+                        full_output: None,
+                        total_lines: None,
                     });
                     append(
                         &mut self.history,
@@ -2438,6 +2440,7 @@ impl Agent {
                             content,
                             is_error,
                             images: Vec::new(),
+                            output: None,
                         },
                     );
                 }
@@ -2856,6 +2859,7 @@ mod tests {
             content: String::new(),
             is_error: false,
             images: Vec::new(),
+            output: None,
         };
         append(&mut h, Role::User, result("1"));
         append(&mut h, Role::User, result("2"));

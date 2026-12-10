@@ -200,6 +200,7 @@ impl Session {
 
 /// Deletes a saved session; a missing one is not an error.
 pub fn remove(id: &str) -> Result<()> {
+    crate::tools::output::remove_session(id);
     match std::fs::remove_file(path_for(id)?) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
         _ => Ok(()),

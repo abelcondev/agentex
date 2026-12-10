@@ -306,6 +306,7 @@ mod tests {
                 content: "x".repeat(size),
                 is_error: false,
                 images: Vec::new(),
+                output: None,
             }],
         }
     }

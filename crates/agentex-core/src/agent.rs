@@ -144,6 +144,9 @@ pub enum AgentEvent {
         id: String,
         content: String,
         is_error: bool,
+        /// Complete saved bash output, when the content was trimmed.
+        full_output: Option<PathBuf>,
+        total_lines: Option<usize>,
     },
     PermissionRequest {
         tool: String,
@@ -401,8 +404,9 @@ enum Verdict {
 
 impl Agent {
     pub fn new(provider: ProviderConfig, cwd: PathBuf) -> Self {
+        crate::tools::output::prune_old();
+        let session_id = session::new_id();
         Self {
-            session_id: session::new_id(),
             title: None,
             created_at: session::now_ms(),
             provider,
@@ -412,7 +416,7 @@ impl Agent {
             history: Vec::new(),
             usage: Usage::default(),
             context_tokens: 0,
-            state: ToolState::default(),
+            state: ToolState::for_session(&session_id),
             always_allow: HashSet::new(),
             permissions: Permissions::default(),
             specs: tools::specs(),
@@ -436,6 +440,7 @@ impl Agent {
             subagent_color: None,
             subagent_type: String::new(),
             subagent_system: String::new(),
+            session_id,
             session_context: None,
             context_skills: 0,
             max_turns: None,
@@ -492,6 +497,7 @@ impl Agent {
     /// (usually the saved one, unless the caller overrides it).
     pub fn resume(session: Session, provider: ProviderConfig) -> Self {
         let mut agent = Self::new(provider, session.cwd);
+        agent.state = ToolState::for_session(&session.id);
         agent.session_id = session.id;
         agent.title = session.custom_title;
         agent.session_start = Some("resume");
@@ -525,14 +531,14 @@ impl Agent {
     pub fn clear(&mut self) {
         self.history.clear();
         self.session_context = None;
+        self.session_id = session::new_id();
         // The shells handle is shared with the SessionHandle: keep it.
         let shells = std::mem::take(&mut self.state.shells);
         shells.kill_all();
-        self.state = ToolState::default();
+        self.state = ToolState::for_session(&self.session_id);
         self.state.shells = shells;
         self.usage = Usage::default();
         self.context_tokens = 0;
-        self.session_id = session::new_id();
         self.title = None;
         self.created_at = session::now_ms();
         self.session_start = Some("clear");
@@ -669,6 +675,7 @@ impl Agent {
         self.save()?;
         let parent = std::mem::replace(&mut self.session_id, session::new_id());
         self.created_at = session::now_ms();
+        self.state.set_session(&self.session_id);
         let prompt = pos.map(|pos| {
             let index = self.checkpoints[pos]
                 .message_index
@@ -1371,7 +1378,15 @@ impl Agent {
                     (done.content, done.is_error)
                 }
             };
-            results.push(tool_result(id, content, is_error, Vec::new(), tx));
+            results.push(tool_result(
+                id,
+                content,
+                is_error,
+                Vec::new(),
+                None,
+                None,
+                tx,
+            ));
         }
         results
     }
@@ -1616,6 +1631,8 @@ impl Agent {
                     id,
                     content: provider::truncate(&text, 4000).to_string(),
                     is_error: !ok,
+                    full_output: None,
+                    total_lines: None,
                 },
                 expert::Progress::Note(text) => AgentEvent::Notice(text),
             });
@@ -1948,14 +1965,22 @@ impl Agent {
             color: None,
         });
         let mut contexts = hooks::tool_context_lines(HookEvent::PreToolUse, &name, &pre.contexts);
-        let (content, is_error, images) = if cancel.is_cancelled() {
-            ("Cancelled by user.".to_string(), true, Vec::new())
+        let (content, is_error, images, full_output, total_lines) = if cancel.is_cancelled() {
+            (
+                "Cancelled by user.".to_string(),
+                true,
+                Vec::new(),
+                None,
+                None,
+            )
         } else if truncated {
             (
                 "Not run: the response was cut off by max_tokens. Retry with a smaller call."
                     .into(),
                 true,
                 Vec::new(),
+                None,
+                None,
             )
         } else if pre.denies() {
             let fallback = format!("Hook PreToolUse:{name} denied this tool");
@@ -1963,6 +1988,8 @@ impl Agent {
                 format!("Refused: {}", pre.block_reason(&fallback)),
                 true,
                 Vec::new(),
+                None,
+                None,
             )
         } else if let Some(reason) = self
             .check_permission(
@@ -1976,12 +2003,14 @@ impl Agent {
             )
             .await
         {
-            (reason, true, Vec::new())
+            (reason, true, Vec::new(), None, None)
         } else {
             let tools::ToolOutput {
                 content,
                 is_error,
                 images,
+                full_output,
+                total_lines,
             } = self.execute(&id, &name, &input, tx, cancel).await;
             if !cancel.is_cancelled() {
                 let mut payload = hooks::tool_payload(&name, &id, &input);
@@ -1998,14 +2027,14 @@ impl Agent {
                     .await;
                 contexts.extend(hooks::tool_context_lines(event, &name, &post.contexts));
             }
-            (content, is_error, images)
+            (content, is_error, images, full_output, total_lines)
         };
         let content = if contexts.is_empty() {
             content
         } else {
             format!("{}\n\n{}", content.trim_end(), contexts.join("\n\n"))
         };
-        tool_result(id, content, is_error, images, tx)
+        tool_result(id, content, is_error, images, full_output, total_lines, tx)
     }
 
     /// Runs an allowed tool call.
@@ -2393,7 +2422,15 @@ impl Agent {
                     self.vision_check(out)
                 }
             };
-            results.push(tool_result(id, o.content, o.is_error, o.images, tx));
+            results.push(tool_result(
+                id,
+                o.content,
+                o.is_error,
+                o.images,
+                o.full_output,
+                o.total_lines,
+                tx,
+            ));
         }
         results
     }
@@ -2751,6 +2788,7 @@ impl ChildTemplate {
     pub(crate) fn subagent(&self, description: String, profile: Profile) -> Agent {
         let mut child = Agent::new(self.subagent_provider(&profile), self.cwd.clone());
         child.session_id = self.session_id.clone();
+        child.state.set_session(&child.session_id);
         child.session_start = None;
         child.hooks = self.hooks.clone();
         // Collects what its write/edit calls change, for the parent's rewind.
@@ -3733,18 +3771,28 @@ fn tool_result(
     content: String,
     is_error: bool,
     images: Vec<ImageSource>,
+    full_output: Option<PathBuf>,
+    total_lines: Option<usize>,
     tx: &mpsc::UnboundedSender<AgentEvent>,
 ) -> Block {
     let _ = tx.send(AgentEvent::ToolResult {
         id: id.clone(),
         content: content.clone(),
         is_error,
+        full_output: full_output.clone(),
+        total_lines,
     });
     Block::ToolResult {
         tool_use_id: id,
         content,
         is_error,
         images,
+        output: (full_output.is_some() || total_lines.is_some()).then_some(
+            crate::message::ToolOutputMetadata {
+                full_output,
+                total_lines,
+            },
+        ),
     }
 }
 

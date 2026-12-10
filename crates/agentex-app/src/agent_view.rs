@@ -239,6 +239,24 @@ impl AgentexApp {
         }
     }
 
+    /// Runs `f` on the tool row of call `id`, wherever it is now: the open
+    /// transcript, an agent's view, or a parked conversation.
+    pub(crate) fn with_tool_item(&mut self, id: &str, mut f: impl FnMut(&mut Item)) {
+        let is_call = |item: &Item| matches!(item, Item::Tool { id: tid, .. } if tid == id);
+        let lists = std::iter::once(&mut self.items)
+            .chain(self.views.agents.values_mut().map(|v| &mut v.items))
+            .chain(self.parked.iter_mut().flat_map(|c| {
+                std::iter::once(&mut c.items)
+                    .chain(c.views.agents.values_mut().map(|v| &mut v.items))
+            }));
+        for items in lists {
+            if let Some(item) = items.iter_mut().rev().find(|item| is_call(item)) {
+                f(item);
+                return;
+            }
+        }
+    }
+
     pub(crate) fn shown_groups_mut(&mut self) -> &mut HashSet<usize> {
         match self.views.shown_mut() {
             Some(v) => &mut v.expanded_groups,

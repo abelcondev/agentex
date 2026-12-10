@@ -154,6 +154,21 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        // The conversation's own width, measured like the layout does:
+        // window minus the sidebar and the (clamped) side pane.
+        let window_w = window.bounds().size.width / px(1.);
+        let sidebar = if self.sidebar_open {
+            self.sidebar_width / px(1.)
+        } else {
+            0.
+        };
+        let conversation = if self.side.open && !self.side.expanded {
+            crate::side_split(window_w, sidebar, self.side.width / px(1.)).1
+        } else {
+            window_w - sidebar
+        };
+        // Below this the mode and model labels no longer fit: icons only.
+        let narrow = conversation < 480.;
         let in_agent = self.shown_agent().is_some();
         let home = !in_agent && self.items.is_empty() && !self.running;
         // Inside an agent too, the composer talks to the main agent.
@@ -191,7 +206,7 @@ impl AgentexApp {
                         .max_w(px(720.))
                         .gap_2()
                         .children(self.render_card(cx))
-                        .child(self.render_composer(true, cx)),
+                        .child(self.render_composer(true, narrow, cx)),
                 )
                 .into_any_element();
         }
@@ -265,7 +280,7 @@ impl AgentexApp {
                     .children(self.render_todos(cx).filter(|_| !in_agent))
                     .children(self.render_card(cx))
                     .children(self.render_queued(cx).filter(|_| !in_agent))
-                    .child(self.render_composer(false, cx)),
+                    .child(self.render_composer(false, narrow, cx)),
             )
             .into_any_element()
     }
@@ -273,7 +288,12 @@ impl AgentexApp {
     /// ZCode's composer: a rounded card with the prompt and, under it, the
     /// attach button, mode, context use, model and send. On the home
     /// screen a strip on top picks the project.
-    fn render_composer(&self, home: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer(
+        &self,
+        home: bool,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = style::palette(cx);
         let this = cx.entity().downgrade();
         let context = if self.popup_open() {
@@ -308,7 +328,7 @@ impl AgentexApp {
                             },
                         ),
                     ))
-                    .child(self.render_composer_bar(&p, cx)),
+                    .child(self.render_composer_bar(&p, narrow, cx)),
             );
         div()
             .key_context(context.as_str())
@@ -408,7 +428,12 @@ impl AgentexApp {
     }
 
     /// The row under the prompt.
-    fn render_composer_bar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer_bar(
+        &self,
+        p: &Palette,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let mode = self.mode;
         let (title, _, icon) = mode_info(mode);
@@ -416,10 +441,10 @@ impl AgentexApp {
             .ghost()
             .small()
             .icon(icon)
-            .label(title)
-            .dropdown_caret(true)
+            .when(!narrow, |b| b.label(title))
+            .dropdown_caret(!narrow)
             .when(mode == Mode::Bypass, |b| b.text_color(p.warning))
-            .tooltip("Permission mode (Shift+Tab)")
+            .tooltip(format!("{title} — Permission mode (Shift+Tab)"))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let this = this.clone();
                 move |menu, _, cx| {
@@ -446,6 +471,7 @@ impl AgentexApp {
                     menu
                 }
             });
+        let mode_menu = shrink_button(mode_menu, narrow);
         let model_name = model_display_name(&self.provider, &self.provider.model);
         let model_label = match &self.provider.effort {
             Some(e) => format!("{} {}", model_name, capitalize(e)),
@@ -492,70 +518,75 @@ impl AgentexApp {
         providers.sort_by_key(|e| e.0 != "API keys");
         let efforts = self.provider.efforts();
         let current_effort = self.provider.effort.clone();
-        let model_menu = Button::new("model")
-            .ghost()
-            .small()
-            .label(model_label)
-            .dropdown_caret(true)
-            .tooltip("Model and reasoning effort")
-            .dropdown_menu_with_anchor(Anchor::BottomRight, {
-                let this = this.clone();
-                move |menu, _, cx| {
-                    let faint = style::palette(cx).muted;
-                    let mut menu = menu
-                        .check_side(Side::Right)
-                        .min_w(px(280.))
-                        .max_h(px(480.))
-                        .scrollable(true);
-                    let mut group = "";
-                    for (g, name, model, display, target, current) in &providers {
-                        if *g != group {
-                            if !group.is_empty() {
-                                menu = menu.separator();
+        let model_menu = shrink_button(
+            Button::new("model")
+                .ghost()
+                .small()
+                .icon(Lucide::Brain)
+                .when(!narrow, |b| b.label(&model_label))
+                .dropdown_caret(!narrow)
+                .tooltip(format!("{model_label} — Model and reasoning effort"))
+                .dropdown_menu_with_anchor(Anchor::BottomRight, {
+                    let this = this.clone();
+                    move |menu, _, cx| {
+                        let faint = style::palette(cx).muted;
+                        let mut menu = menu
+                            .check_side(Side::Right)
+                            .min_w(px(280.))
+                            .max_h(px(480.))
+                            .scrollable(true);
+                        let mut group = "";
+                        for (g, name, model, display, target, current) in &providers {
+                            if *g != group {
+                                if !group.is_empty() {
+                                    menu = menu.separator();
+                                }
+                                group = g;
+                                menu = menu.label(*g);
                             }
-                            group = g;
-                            menu = menu.label(*g);
-                        }
-                        let this = this.clone();
-                        let (name, model) = (name.clone(), model.clone());
-                        let display = display.clone();
-                        let target = target.clone();
-                        let current = *current;
-                        menu = menu.item(
-                            PopupMenuItem::element(move |_, _| {
-                                v_flex()
-                                    .w_full()
-                                    .py_0p5()
-                                    .child(div().text_sm().truncate().child(display.clone()))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(faint)
-                                            .truncate()
-                                            .child(format!("{model} · {name}")),
-                                    )
-                            })
-                            .checked(current)
-                            .on_click(move |_, _, cx| {
-                                let _ = this.update(cx, |this, cx| this.switch_model(&target, cx));
-                            }),
-                        );
-                    }
-                    menu = menu.separator().label("Effort");
-                    for level in efforts {
-                        let this = this.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(capitalize(level))
-                                .checked(current_effort.as_deref() == Some(*level))
+                            let this = this.clone();
+                            let (name, model) = (name.clone(), model.clone());
+                            let display = display.clone();
+                            let target = target.clone();
+                            let current = *current;
+                            menu = menu.item(
+                                PopupMenuItem::element(move |_, _| {
+                                    v_flex()
+                                        .w_full()
+                                        .py_0p5()
+                                        .child(div().text_sm().truncate().child(display.clone()))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(faint)
+                                                .truncate()
+                                                .child(format!("{model} · {name}")),
+                                        )
+                                })
+                                .checked(current)
                                 .on_click(move |_, _, cx| {
                                     let _ =
-                                        this.update(cx, |this, cx| this.switch_effort(level, cx));
+                                        this.update(cx, |this, cx| this.switch_model(&target, cx));
                                 }),
-                        );
+                            );
+                        }
+                        menu = menu.separator().label("Effort");
+                        for level in efforts {
+                            let this = this.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(capitalize(level))
+                                    .checked(current_effort.as_deref() == Some(*level))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = this
+                                            .update(cx, |this, cx| this.switch_effort(level, cx));
+                                    }),
+                            );
+                        }
+                        menu
                     }
-                    menu
-                }
-            });
+                }),
+            narrow,
+        );
         let info = ContextInfo {
             used: self.context_tokens,
             window: self.provider.context_window.max(1),
@@ -563,19 +594,35 @@ impl AgentexApp {
             usage: self.usage,
         };
         let pct = info.fraction() * 100.;
-        let ring = HoverCard::new("context-usage")
-            .anchor(Anchor::BottomRight)
-            .open_delay(std::time::Duration::from_millis(100))
-            .close_delay(std::time::Duration::from_millis(150))
-            .trigger(
-                div().id("context-ring-trigger").flex_none().px_1().child(
-                    ProgressCircle::new("context-ring")
-                        .value(pct)
-                        .size(px(16.))
-                        .color(if pct >= 80. { p.warning } else { p.muted }),
-                ),
-            )
-            .content(move |_, _, cx| context_card(&info, cx));
+        let ring = if narrow {
+            div()
+                .id("context-ring-trigger")
+                .flex_none()
+                .child(
+                    Icon::new(Lucide::CircleGauge)
+                        .xsmall()
+                        .text_color(if pct >= 80. { p.warning } else { p.muted }),
+                )
+                .tooltip(move |window, cx| {
+                    Tooltip::new(format!("Context: {:.0}% used", pct)).build(window, cx)
+                })
+                .into_any_element()
+        } else {
+            HoverCard::new("context-usage")
+                .anchor(Anchor::BottomRight)
+                .open_delay(std::time::Duration::from_millis(100))
+                .close_delay(std::time::Duration::from_millis(150))
+                .trigger(
+                    div().id("context-ring-trigger").flex_none().px_1().child(
+                        ProgressCircle::new("context-ring")
+                            .value(pct)
+                            .size(px(16.))
+                            .color(if pct >= 80. { p.warning } else { p.muted }),
+                    ),
+                )
+                .content(move |_, _, cx| context_card(&info, cx))
+                .into_any_element()
+        };
         let can_send =
             !self.input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
         let send = if self.running && !can_send && self.views.shown().is_none() {
@@ -611,15 +658,17 @@ impl AgentexApp {
                 .into_any_element()
         };
         h_flex()
+            .w_full()
+            .min_w_0()
             .gap_1()
             .child(
                 sidebar::icon_button("attach", IconName::Plus, "Attach images or files")
                     .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
             )
             .child(mode_menu)
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0())
             .when(self.running, |row| {
-                row.child(
+                row.child(shrink_button(
                     Button::new("followup")
                         .ghost()
                         .xsmall()
@@ -627,10 +676,10 @@ impl AgentexApp {
                             Followup::Queue => Lucide::ListTodo,
                             Followup::Guide => Lucide::CornerDownRight,
                         })
-                        .label(match self.followup {
+                        .when(!narrow, |b| b.label(match self.followup {
                             Followup::Queue => "Queue",
                             Followup::Guide => "Guide",
-                        })
+                        }))
                         .tooltip(match self.followup {
                             Followup::Queue => {
                                 "Messages sent now wait for the next turn. Click to guide the running turn instead."
@@ -640,12 +689,34 @@ impl AgentexApp {
                             }
                         })
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_followup(cx))),
-                )
+                    narrow,
+                ))
             })
             .child(ring)
             .child(model_menu)
             .child(send)
     }
+}
+
+/// A Button is intrinsically sized and never shrinks itself. Give its label
+/// the remaining composer width instead: the kit already ellipsizes labels
+/// inside their content row, and the trailing send/stop stays outside this
+/// shrinkable area.
+/// Lets a labelled button give up width (its label ellipsizes) so the send
+/// button stays visible. A narrow, icon-only button keeps its full size:
+/// shrinking it would clip its dropdown caret.
+fn shrink_button(button: impl IntoElement, narrow: bool) -> Div {
+    if narrow {
+        return div().flex_none().child(button);
+    }
+    div().flex_shrink(1.).min_w_0().overflow_hidden().child(
+        div()
+            .w_full()
+            .h_full()
+            .min_w_0()
+            .overflow_hidden()
+            .child(button),
+    )
 }
 
 /// What the context usage card shows.

@@ -150,11 +150,13 @@ fn without_images(messages: &[Message]) -> Vec<Message> {
                         content,
                         is_error,
                         images,
+                        ..
                     } if !images.is_empty() => Block::ToolResult {
                         tool_use_id: tool_use_id.clone(),
                         content: format!("{content}\n{OMITTED}"),
                         is_error: *is_error,
                         images: Vec::new(),
+                        output: None,
                     },
                     b => b.clone(),
                 })
