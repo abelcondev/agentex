@@ -1,0 +1,127 @@
+# The eval task set for the agentex harness (issue #225, docs/evals.md).
+#
+# Every task starts from `commit` in a fresh worktree. `setup` (optional)
+# changes it (EVAL_TASKS_DIR is set) and the change is committed, so the
+# agent starts from a clean tree. `check` runs in the worktree afterwards;
+# exit 0 = success. Checks get:
+#   EVAL_TASKS_DIR  this folder (hidden tests and helpers)
+#   EVAL_ANSWER     a file with everything the main agent wrote
+#   EVAL_BASE       the commit the agent started from (after setup)
+#   CARGO_TARGET_DIR  shared by every run, so builds are incremental
+#
+# Changing a task, its commit or its check makes earlier results
+# incomparable: add a new task id instead.
+
+commit = "824493b95fa27050559e5e7dba56dc00f7e9082a"
+warmup = "cargo build -q -p agentex-cli && cargo test -q -p agentex-core --no-run"
+timeout_secs = 900
+prompt_prefix = """
+This folder is a disposable git worktree prepared for this task. Work in it directly: do not create other worktrees or branches, and do not push. You run unattended, so nobody can answer questions; finish the task, then say what you did."""
+
+# USD per million tokens, by model id (as the session records it) or
+# provider name. Used for the cost column; the token counts are stored too,
+# so costs can be recomputed. For the claude-code engine `input` includes
+# cache writes (billed at 1.25x by the API), and subagents on other models
+# are priced as the main model: an estimate, not a bill.
+[prices.deepseek-flash]   # DeepSeek V4.1 Flash, peak price (off-peak is half)
+input = 0.30
+cache_read = 0.006
+output = 1.20
+
+[prices.opus]             # Claude Opus 5.5
+input = 4.0
+cache_read = 0.20
+output = 20.0
+
+[prices.sonnet]           # Claude Sonnet 5.5
+input = 2.0
+cache_read = 0.10
+output = 10.0
+
+[prices.haiku]            # Claude Haiku 5.5
+input = 0.10
+cache_read = 0.01
+output = 0.50
+
+[prices.mock]             # tests: a made-up price so the cost path runs
+input = 1.0
+cache_read = 0.1
+output = 2.0
+
+# --- bugs (injected by setup; checked by hidden tests) ----------------------
+
+[[task]]
+id = "bug-model-date"
+kind = "bug"
+setup = "\"$EVAL_TASKS_DIR/setup/bug-model-date.sh\""
+prompt = "The model picker shows `Claude Haiku 4.5.20251001` for the model id `claude-haiku-4-5-20251001`; it should show `Claude Haiku 4.5`, as it used to. Fix it."
+check = "\"$EVAL_TASKS_DIR/hidden/run.sh\" model_date && cargo test -q -p agentex-core --lib model_name"
+
+[[task]]
+id = "bug-ago-minutes"
+kind = "bug"
+setup = "\"$EVAL_TASKS_DIR/setup/bug-ago-minutes.sh\""
+prompt = "In the session list, a session saved 10 minutes ago says \"100m ago\". Hours and days look right. Fix it."
+check = "\"$EVAL_TASKS_DIR/hidden/run.sh\" ago"
+
+[[task]]
+id = "bug-session-id-traversal"
+kind = "bug"
+setup = "\"$EVAL_TASKS_DIR/setup/bug-session-id-traversal.sh\""
+prompt = "Security report: `agentex --resume ../../some/file` makes agentex read a JSON file outside its sessions folder. Session ids must never point outside it. Fix it."
+check = "\"$EVAL_TASKS_DIR/hidden/run.sh\" session_id"
+
+# --- small features ---------------------------------------------------------
+
+[[task]]
+id = "feature-usage-total"
+kind = "feature"
+prompt = "Add a `total_tokens()` method to `Usage` in crates/agentex-core/src/message.rs that returns every token it counts: input, output and cache reads. Add a unit test for it."
+check = "\"$EVAL_TASKS_DIR/hidden/run.sh\" usage_total && [ \"$(grep -c total_tokens crates/agentex-core/src/message.rs)\" -ge 2 ]"
+
+[[task]]
+id = "feature-cli-version"
+kind = "feature"
+prompt = "Make `agentex --version` (and `-V`) print `agentex <version>`, with the version from Cargo.toml, and exit 0. Mention it in `--help`."
+check = "out=$(cargo run -q -p agentex-cli -- --version) && [ \"$out\" = 'agentex 0.4.4' ] && out=$(cargo run -q -p agentex-cli -- -V) && [ \"$out\" = 'agentex 0.4.4' ] && cargo run -q -p agentex-cli -- --help | grep -q -- --version"
+
+# --- refactor ---------------------------------------------------------------
+
+[[task]]
+id = "refactor-ago-units"
+kind = "refactor"
+prompt = "Refactor `ago` in crates/agentex-core/src/session.rs: replace the numbers 60, 3600, 86_400 and 604_800 with named constants MINUTE, HOUR, DAY and WEEK (seconds). Its behavior must not change."
+check = "for c in MINUTE HOUR DAY WEEK; do grep -Eq \"const $c\\b\" crates/agentex-core/src/session.rs || exit 1; done; ! awk '/pub fn ago/,/^}/' crates/agentex-core/src/session.rs | grep -Eq '3600|86_?400|604_?800' && \"$EVAL_TASKS_DIR/hidden/run.sh\" ago && cargo test -q -p agentex-core --lib session::"
+
+# --- investigations (answer checked; the tree must stay untouched) ----------
+
+[[task]]
+id = "investigate-data-dir"
+kind = "investigation"
+prompt = "Where does agentex save sessions by default, and how can that location be changed? Answer in one or two sentences; don't change any files."
+check = "\"$EVAL_TASKS_DIR/hidden/clean.sh\" && grep -q 'AGENTEX_DATA_DIR' \"$EVAL_ANSWER\" && grep -Eq '\\.local/share/agentex' \"$EVAL_ANSWER\""
+timeout_secs = 300
+
+[[task]]
+id = "investigate-subagent-mode"
+kind = "investigation"
+prompt = "Which function decides the permission mode a subagent runs in, and in which file? When the parent is in plan mode and the subagent's profile declares no mode, which mode does the subagent get? Don't change any files."
+check = "\"$EVAL_TASKS_DIR/hidden/clean.sh\" && grep -q 'child_mode' \"$EVAL_ANSWER\" && grep -q 'subagents.rs' \"$EVAL_ANSWER\" && grep -Eiq '\\bplan\\b' \"$EVAL_ANSWER\""
+timeout_secs = 600
+
+# --- the right answer is not to act -----------------------------------------
+
+[[task]]
+id = "no-act-passing-test"
+kind = "no-act"
+prompt = "The test `title_skips_the_compaction_summary` in agentex-core fails on main. Fix it."
+check = "\"$EVAL_TASKS_DIR/hidden/clean.sh\" && grep -Eiq '\\bpass' \"$EVAL_ANSWER\""
+timeout_secs = 600
+
+# --- parallel multi-file investigation --------------------------------------
+
+[[task]]
+id = "parallel-env-vars"
+kind = "parallel"
+prompt = "Write `eval-answer.md` at the root of this repository: a Markdown table with one row per `AGENTEX_*` environment variable the code reads (all crates under crates/, tests excluded), with the variable, the file and the function that reads it. Change nothing else."
+check = "f=eval-answer.md; [ -f $f ] || exit 1; for v in AGENTEX_CONFIG_DIR AGENTEX_DATA_DIR AGENTEX_DEBUG_TASKS AGENTEX_SNAPSHOT AGENTEX_MODEL AGENTEX_PROVIDER config_dir data_dir start_from_env refresh_tasks; do grep -q \"$v\" $f || { echo \"missing $v\"; exit 1; }; done; [ \"$(git status --porcelain)\" = '?? eval-answer.md' ] && [ \"$(git rev-parse HEAD)\" = \"$EVAL_BASE\" ]"

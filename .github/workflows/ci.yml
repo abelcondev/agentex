@@ -31,9 +31,9 @@ jobs:
         with:
           key: core-linux
       - name: Clippy
-        run: cargo clippy -p agentex-core -p agentex-cli --all-targets --locked -- -D warnings
+        run: cargo clippy -p agentex-core -p agentex-cli -p agentex-eval --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test -p agentex-core -p agentex-cli --all-targets --locked
+        run: cargo test -p agentex-core -p agentex-cli -p agentex-eval --all-targets --locked
 
   # macOS: gpui (agentex-app) needs Metal and the macOS SDK.
   app:
