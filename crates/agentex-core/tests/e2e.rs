@@ -6236,3 +6236,63 @@ async fn review_runs_one_reviewer_on_the_branch_with_review_md_from_the_base() {
     assert!(main.contains("needs changes: lib.rs:1 unwraps"));
     assert!(!main.contains("/review unwraps"));
 }
+
+/// A `claude` stand-in that changes a file on every prompt and logs the
+/// prompts it got.
+const FAKE_CLAUDE_EDITS: &str = r#"#!/usr/bin/env python3
+import json, sys
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+turns = 0
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "control_request":
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+        continue
+    if m["type"] != "user":
+        continue
+    turns += 1
+    content = m["message"]["content"]
+    text = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
+    open("prompts.log", "a").write(json.dumps(text) + "\n")
+    open("work.txt", "w").write("attempt %d" % turns)
+    out({"type": "system", "subtype": "init", "session_id": "cc-1"})
+    out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": "edited %d" % turns}], "usage": {"input_tokens": 10}}})
+    out({"type": "result", "subtype": "success", "is_error": False, "result": "done", "usage": {"input_tokens": 10, "output_tokens": 5}})
+"#;
+
+#[tokio::test]
+async fn claude_code_turns_run_the_project_checks_too() {
+    let dir = TempDir::new();
+    let ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let agent = fake_claude(&dir, FAKE_CLAUDE_EDITS).with_hooks(Hooks::from_hooks(vec![hook(
+        HookEvent::Check,
+        None,
+        "echo 'still broken'; exit 1",
+    )]));
+    let (agent, events) = run_turn(agent, "fix it", no_permissions).await;
+    let rounds: Vec<&String> = events
+        .iter()
+        .filter(|e| e.starts_with("notice:Checks failed") || e.starts_with("failed:"))
+        .collect();
+    assert_eq!(rounds.len(), 3, "{events:#?}");
+    assert!(rounds[2].starts_with("failed:The project's checks still fail after 3 rounds"));
+    assert_eq!(events.last().unwrap(), "turn_ended");
+    // The prompt, then the failures of rounds 1 and 2.
+    let prompts = std::fs::read_to_string(dir.path().join("prompts.log")).unwrap();
+    let prompts: Vec<&str> = prompts.lines().collect();
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[0].contains("fix it"));
+    assert!(prompts[1].contains("round 1 of 3") && prompts[1].contains("still broken"));
+    assert!(prompts[2].contains("round 2 of 3"));
+    // The failures are in the history, hidden from the transcript.
+    assert!(agent.history.iter().any(|m| m.content.iter().any(
+        |b| matches!(b, Block::Text { text } if text.contains("round 2 of 3") && session::is_hidden(text))
+    )));
+}

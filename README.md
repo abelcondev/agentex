@@ -482,7 +482,10 @@ question and plan cards (an approved plan goes back to the mode from before
 plan mode), a subagent's tool calls show under its row, `/compact` runs
 Claude Code's own compaction, and nearing a usage limit shows a notice. Fork
 and rewind are not available in these sessions; agentex's hooks, skills and
-memory don't apply.
+memory don't apply. The project's [checks](#project-checks) do: agentex runs
+them when a Claude Code turn changed files (in a git repository; outside one
+it can't tell) and sends a failure back as the next message, 3 failing rounds
+at most. `/review` works the same as in any session.
 
 Claude Code starts clean: none of your Claude Code settings files are read
 (`--setting-sources ""`), so your Claude Code plugins, hooks, permission
@@ -689,6 +692,7 @@ nothing runs no checks: in a git repository "changed" means `git status`
 (ignored files left out), the listed files' sizes and times, or HEAD moved
 since the turn started; outside git, that write or edit changed a file.
 Checks are project hooks: they run only once you trust them, like the others.
+They run in Claude Code sessions too (see [Claude Code](#claude-code-your-claude-subscription)).
 Keep them fast; the slow end-to-end checks belong in a `verify` skill (see
 [Skills](#skills)).
 

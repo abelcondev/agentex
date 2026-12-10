@@ -315,7 +315,7 @@ pub struct Agent {
     /// web_search's API when the provider has no native search.
     search_api: Option<SearchApi>,
     pub(crate) mcp: Option<Arc<Mcp>>,
-    hooks: Hooks,
+    pub(crate) hooks: Hooks,
     /// SessionStart's source for the next turn (startup, resume, clear);
     /// `None` once its hooks ran.
     session_start: Option<&'static str>,
@@ -1213,8 +1213,9 @@ impl Agent {
                     continue;
                 }
                 if let Some(c) = &mut checks
-                    && self.checks_continue(c, tx, cancel).await
+                    && let Some(feedback) = self.run_checks(c, tx, cancel).await
                 {
+                    self.history.push(Message::user_text(feedback));
                     continue;
                 }
                 break;
@@ -2171,7 +2172,7 @@ impl Agent {
     }
 
     /// Asks the user to trust the project's new hooks, once per session.
-    async fn review_hooks(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
+    pub(crate) async fn review_hooks(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
         if self.hooks.untrusted().is_empty() {
             return;
         }
@@ -2242,7 +2243,7 @@ impl Agent {
 
     /// What the project checks need at the start of the main agent's turn;
     /// `None` when none are declared (or for a subagent), so nothing runs.
-    async fn start_checks(&mut self) -> Option<Checks> {
+    pub(crate) async fn start_checks(&mut self) -> Option<Checks> {
         self.turn_edited = false;
         if self.subagent.is_some() || !self.hooks.has_checks() {
             return None;
@@ -2254,21 +2255,21 @@ impl Agent {
     }
 
     /// When the model ends a turn that changed files, runs the project's
-    /// checks. `true` when one failed and the model goes on with its output,
-    /// after adding it to history; after the last failing round it tells
-    /// the user what still fails and lets the turn end.
-    async fn checks_continue(
+    /// checks. When one failed, the message the model goes on with; after
+    /// the last failing round, `None`: it tells the user what still fails
+    /// and lets the turn end.
+    pub(crate) async fn run_checks(
         &mut self,
         checks: &mut Checks,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
-    ) -> bool {
+    ) -> Option<String> {
         if cancel.is_cancelled() {
-            return false;
+            return None;
         }
         let now = crate::verify::fingerprint_async(&self.cwd).await;
         if !crate::verify::changed(checks.before, now, self.turn_edited) {
-            return false;
+            return None;
         }
         let ctx = hooks::Context {
             session_id: &self.session_id,
@@ -2278,18 +2279,18 @@ impl Agent {
         let _ = tx.send(AgentEvent::Notice("Running the project's checks…".into()));
         let failed = self.hooks.run_checks(&ctx, cancel).await;
         if cancel.is_cancelled() {
-            return false;
+            return None;
         }
         if failed.is_empty() {
             let _ = tx.send(AgentEvent::Notice("The project's checks pass.".into()));
-            return false;
+            return None;
         }
         checks.failed_rounds += 1;
         if checks.failed_rounds >= crate::verify::MAX_FAILING_ROUNDS {
             let _ = tx.send(AgentEvent::Error(crate::verify::gave_up(&failed)));
             self.pending_context
                 .push(crate::verify::gave_up_reminder(&failed));
-            return false;
+            return None;
         }
         let names: Vec<&str> = failed.iter().map(|f| f.command.as_str()).collect();
         let _ = tx.send(AgentEvent::Notice(format!(
@@ -2298,12 +2299,7 @@ impl Agent {
             crate::verify::MAX_FAILING_ROUNDS,
             names.join("; ")
         )));
-        self.history
-            .push(Message::user_text(crate::verify::feedback(
-                &failed,
-                checks.failed_rounds,
-            )));
-        true
+        Some(crate::verify::feedback(&failed, checks.failed_rounds))
     }
 
     fn add_usage(&mut self, usage: Usage, tx: &mpsc::UnboundedSender<AgentEvent>) {
@@ -3677,7 +3673,7 @@ fn end_orphan_claude_tasks(agent: &mut Agent) {
 }
 
 /// The project checks' state during one turn of the main agent.
-struct Checks {
+pub(crate) struct Checks {
     /// The working tree's fingerprint when the turn started.
     before: Option<u64>,
     failed_rounds: usize,

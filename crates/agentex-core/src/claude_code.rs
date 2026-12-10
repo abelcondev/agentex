@@ -1691,9 +1691,27 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> bool {
         let _ = tx.send(AgentEvent::TurnStarted);
-        let result = self
+        // Claude Code runs without agentex's hooks, but agentex runs the
+        // project's checks itself when a turn changed files (only in a git
+        // repository: Claude Code's own edits aren't seen one by one).
+        if record && self.hooks.has_untrusted_checks() {
+            self.review_hooks(tx).await;
+        }
+        let mut checks = match record {
+            true => self.start_checks().await,
+            false => None,
+        };
+        let mut result = self
             .claude_code_turn(text, images, record, tx, cancel)
             .await;
+        while let (Ok(true), Some(c)) = (&result, &mut checks) {
+            let Some(feedback) = self.run_checks(c, tx, cancel).await else {
+                break;
+            };
+            result = self
+                .claude_code_turn(&feedback, &[], true, tx, cancel)
+                .await;
+        }
         self.claude_turn_end(result, tx, cancel)
     }
 
