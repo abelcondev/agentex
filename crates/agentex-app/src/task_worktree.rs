@@ -214,7 +214,7 @@ impl AgentexApp {
         self.reset(Some(made.path.clone()), cx);
         let mut notice = format!(
             "Working in {} on the new branch {}, from {}.",
-            made.path.display(),
+            sidebar::folder_name(&made.path),
             made.branch,
             made.base
         );
@@ -256,7 +256,10 @@ impl AgentexApp {
 
     fn end_task_dialog(check: EndCheck, this: WeakEntity<Self>, window: &mut Window, cx: &mut App) {
         let risks = check.risks();
-        let mut lines = vec![format!("Removes the worktree {}.", check.path.display())];
+        let mut lines = vec![format!(
+            "Removes the worktree {}.",
+            sidebar::folder_name(&check.path)
+        )];
         match (&check.branch, check.merged) {
             (Some(b), true) => lines.push(format!(
                 "Deletes the branch {b}: its work is in {}.",
@@ -324,7 +327,7 @@ impl AgentexApp {
                             };
                             this.items.push(Item::Notice(format!(
                                 "Task ended: removed the worktree {}.{branch}",
-                                path.display()
+                                sidebar::folder_name(&path)
                             )));
                         }
                     }

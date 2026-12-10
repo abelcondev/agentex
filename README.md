@@ -354,6 +354,32 @@ conversation rewind the prompt goes back into the message box. In the CLI,
 `/rewind` lists the checkpoints and asks, or use
 `/rewind ID|latest [both|conversation|code]` directly.
 
+### Tasks in their own worktree
+
+To run several tasks at once without them touching each other or your
+checkout, start each in its own git worktree:
+
+- App: **New task in worktree** (⇧⌘N, or a project's ⋯ menu), paste the
+  ticket or describe the task, **Start task** (⌘↵).
+- CLI: `agentex --task "TEXT"` (`--task -` reads the text from stdin).
+
+agentex fetches `origin`, adds a worktree on a new branch from the remote's
+default branch (`origin/main`), named after the task's first line
+(`Fix the login bug` → `fix-the-login-bug`, then `-2`, `-3`… if taken),
+and starts a session there with the text as its first prompt. The branch
+doesn't track `origin/main`, so pushing it makes a branch of its own. The
+worktree goes next to the project (`~/src/app` → `~/src/app-fix-the-login-bug`),
+or in `worktrees_dir` from the config file (or `AGENTEX_WORKTREES_DIR`).
+In the sidebar the task is listed under its project, with its branch in the
+row's hover card.
+
+**End task…** in the task's menu (or `agentex --end-task [PATH]`) removes
+the worktree after confirming. It lists what would be lost: uncommitted
+changes and commits neither pushed nor merged; the app then asks to
+**Discard and end**, the CLI refuses unless `--force`. The local branch is
+deleted only when its work is in `origin/main` (merged, rebased or
+squashed); otherwise it is kept. The task's conversation stays in the list.
+
 ### Keyboard shortcuts (app)
 
 | Keys | Action |
@@ -361,6 +387,7 @@ conversation rewind the prompt goes back into the message box. In the CLI,
 | Esc | Stop the running turn |
 | Shift+Tab | Cycle the permission mode |
 | ⌘N | New session |
+| ⇧⌘N | New task in its own worktree |
 | ⌘O | Open a folder |
 | ⌘J | Show or hide the side pane (Review, Files, Tasks) |
 | 1–9 | On a permission, question or plan card: pick that option |
