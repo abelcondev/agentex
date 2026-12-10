@@ -34,6 +34,7 @@ pub mod tasks;
 pub mod tools;
 pub mod web;
 pub mod workflow;
+pub mod worktree;
 
 pub use agent::{Agent, AgentEvent, Command, Decision, Mode, Prompt, SessionHandle};
 pub use config::{Config, ProviderConfig};

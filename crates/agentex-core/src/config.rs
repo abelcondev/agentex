@@ -144,6 +144,8 @@ struct FileConfig {
     sounds: Sounds,
     #[serde(default)]
     agents: BTreeMap<String, AgentModel>,
+    /// Where task worktrees are made; see [`worktrees_dir`].
+    worktrees_dir: Option<PathBuf>,
 }
 
 /// The model and effort of a subagent type (`[agents."<type>"]`), over what
@@ -396,6 +398,23 @@ fn presets() -> Vec<ProviderConfig> {
             ..ProviderConfig::new("claude-code", ApiKind::ClaudeCode, "claude", "default")
         },
     ]
+}
+
+/// The folder new task worktrees go in: `AGENTEX_WORKTREES_DIR`, else
+/// `worktrees_dir` in the config file (`~/` is the home folder). `None`
+/// means next to the project's own folder.
+pub fn worktrees_dir() -> Option<PathBuf> {
+    let raw = std::env::var_os("AGENTEX_WORKTREES_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            let text = std::fs::read_to_string(config_path()).ok()?;
+            toml::from_str::<FileConfig>(&text).ok()?.worktrees_dir
+        })?;
+    match raw.strip_prefix("~") {
+        Ok(rest) => dirs::home_dir().map(|home| home.join(rest)),
+        Err(_) => Some(raw),
+    }
 }
 
 /// Whether `name` is a built-in preset.
