@@ -1,16 +1,19 @@
 //! The local-only `/status` card in the chat.
 
-use agentex_core::status::{StatusKind, StatusReport};
+use crate::transcript::StatusItem;
+use agentex_core::status::StatusKind;
 
 use gpui_kit::{InteractiveElement, base::StyledExt};
 
 use super::*;
 use crate::icons::Lucide;
 
-pub(crate) fn render(report: &StatusReport, cx: &mut Context<AgentexApp>) -> AnyElement {
+pub(crate) fn render(status: &StatusItem, cx: &mut Context<AgentexApp>) -> AnyElement {
+    let card_id = status.id;
+    let report = &status.report;
     let p = style::palette(cx);
     let mut card = v_flex()
-        .id("status-card")
+        .id(("status-card", card_id))
         .w_full()
         .gap_1p5()
         .p_4()
@@ -61,7 +64,10 @@ pub(crate) fn render(report: &StatusReport, cx: &mut Context<AgentexApp>) -> Any
                 .child(Icon::new(icon).small().mt_0p5().text_color(p.muted))
                 .child(
                     div()
-                        .id(("status-detail", index))
+                        .id((
+                            "status-detail",
+                            card_id.saturating_mul(1000).saturating_add(index as u64),
+                        ))
                         .min_w_0()
                         .flex_1()
                         .child(text)

@@ -3,14 +3,14 @@
 //! The front ends compute this themselves and never pass it to a model or
 //! save it in a session. All subprocess I/O has a deadline and bounded output.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::Command;
 
 use serde::Deserialize;
 
-use crate::git::{TIMEOUT_SECS, Worktree, git_timed, parse_worktrees};
+use std::collections::BTreeMap;
+
+use crate::git::{ProcessOutput, Worktree, git_timed, parse_worktrees, run_timed};
 use crate::tasks::TaskInfo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +42,15 @@ pub struct StatusRow {
     pub text: String,
     /// Additional detail shown on hover, never needed to read the row.
     pub detail: String,
+}
+
+pub const LIST_LIMIT: usize = 100;
+
+#[derive(Clone, Debug)]
+pub struct WorktreeAgent {
+    pub cwd: PathBuf,
+    pub label: String,
+    pub tasks: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -102,11 +111,20 @@ struct Check {
     status: Option<String>,
 }
 
+impl Check {
+    fn outcome(&self) -> Option<&str> {
+        self.conclusion.as_deref().or(self.state.as_deref())
+    }
+}
+
 impl PullRequest {
     fn ci(&self) -> &'static str {
+        if self.checks.is_empty() {
+            return "no checks";
+        }
         if self.checks.iter().any(|c| {
             matches!(
-                c.conclusion.as_deref(),
+                c.outcome(),
                 Some(
                     "FAILURE"
                         | "ERROR"
@@ -120,18 +138,13 @@ impl PullRequest {
         }) {
             "failing"
         } else if self.checks.iter().any(|c| {
-            !matches!(
-                c.conclusion.as_deref(),
-                Some("SUCCESS" | "NEUTRAL" | "SKIPPED")
-            ) || c.state.as_deref() == Some("PENDING")
+            !matches!(c.outcome(), Some("SUCCESS" | "NEUTRAL" | "SKIPPED"))
                 || matches!(
                     c.status.as_deref(),
                     Some("IN_PROGRESS" | "QUEUED" | "PENDING" | "WAITING" | "REQUESTED")
                 )
         }) {
             "pending"
-        } else if self.checks.is_empty() {
-            "no checks"
         } else {
             "passing"
         }
@@ -156,6 +169,14 @@ struct RepositoryIssues {
 #[derive(Debug, Deserialize)]
 struct IssueNodes {
     nodes: Vec<IssueNode>,
+    #[serde(rename = "pageInfo", default)]
+    page: PageInfo,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PageInfo {
+    #[serde(rename = "hasNextPage", default)]
+    next: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,8 +214,16 @@ impl IssueNode {
 }
 
 pub fn collect(cwd: &Path, tasks: &[TaskInfo]) -> StatusReport {
+    collect_with_agents(cwd, tasks, &[])
+}
+
+pub fn collect_with_agents(
+    cwd: &Path,
+    tasks: &[TaskInfo],
+    agents: &[WorktreeAgent],
+) -> StatusReport {
     match git(cwd) {
-        Ok(git) => report(cwd, git, tasks),
+        Ok(git) => report(cwd, git, tasks, agents),
         Err(e) => StatusReport {
             cwd: cwd.to_path_buf(),
             rows: task_rows(tasks),
@@ -203,7 +232,7 @@ pub fn collect(cwd: &Path, tasks: &[TaskInfo]) -> StatusReport {
     }
 }
 
-fn report(cwd: &Path, git: Git, tasks: &[TaskInfo]) -> StatusReport {
+fn report(cwd: &Path, git: Git, tasks: &[TaskInfo], agents: &[WorktreeAgent]) -> StatusReport {
     let mut rows = vec![StatusRow {
         kind: StatusKind::Git,
         text: format!(
@@ -219,17 +248,31 @@ fn report(cwd: &Path, git: Git, tasks: &[TaskInfo]) -> StatusReport {
         rows.push(StatusRow {
             kind: StatusKind::Worktree,
             text: format!(
-                "{} · {}",
-                tree.path.display(),
-                tree.branch.as_deref().unwrap_or("detached")
+                "{} · {} · {}",
+                short_worktree_path(&tree.path, &git),
+                if tree.bare {
+                    "bare".into()
+                } else {
+                    tree.branch.as_deref().unwrap_or("detached").to_string()
+                },
+                worktree_agents_text(agents, &tree.path)
             ),
-            detail: tree.path.display().to_string(),
+            detail: format!(
+                "{}\n{}",
+                tree.path.display(),
+                worktree_agent_detail(agents, &tree.path)
+            ),
         });
     }
     let mut note = None;
     match &git.remote {
         Some(repo) => match github(cwd, repo) {
-            Ok(mut github_rows) => rows.append(&mut github_rows),
+            Ok((mut github_rows, errors)) => {
+                rows.append(&mut github_rows);
+                if !errors.is_empty() {
+                    note = Some(errors.join("; "));
+                }
+            }
             Err(e) => note = Some(e),
         },
         None => note = Some("No GitHub remote; showing local status only.".into()),
@@ -322,8 +365,9 @@ fn parse_git_status(text: &str) -> GitStatus {
         tracking: false,
     };
     for line in text.lines() {
-        if let Some(branch) = line.strip_prefix("## ") {
-            if let Some((name, rest)) = branch.split_once("...") {
+        if let Some(header) = line.strip_prefix("## ") {
+            let header = header.strip_prefix("No commits yet on ").unwrap_or(header);
+            if let Some((name, rest)) = header.split_once("...") {
                 out.branch = if name == "HEAD (no branch)" {
                     "detached".into()
                 } else {
@@ -332,16 +376,15 @@ fn parse_git_status(text: &str) -> GitStatus {
                 out.tracking = true;
                 out.ahead = count_after(rest, "ahead").or(Some(0));
                 out.behind = count_after(rest, "behind").or(Some(0));
-            } else {
-                out.branch = if branch == "HEAD (no branch)" {
-                    "detached".into()
-                } else {
-                    branch.into()
-                };
-                if branch != "HEAD (no branch)" && !branch.contains("...") {
-                    out.ahead = Some(0);
-                    out.behind = Some(0);
+                if rest.contains("[gone]") {
+                    out.branch.push_str(" (upstream gone)");
                 }
+            } else if header == "HEAD (no branch)" {
+                out.branch = "detached".into();
+            } else {
+                out.branch = header.into();
+                out.ahead = Some(0);
+                out.behind = Some(0);
             }
         } else if line.len() >= 3 && !line.starts_with("##") {
             out.changes += 1;
@@ -367,24 +410,39 @@ fn github_repo(remote: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
-fn github(cwd: &Path, repo: &str) -> Result<Vec<StatusRow>, String> {
-    let prs: Vec<PullRequest> = serde_json::from_slice(&gh_output(
+fn github(cwd: &Path, repo: &str) -> Result<(Vec<StatusRow>, Vec<String>), String> {
+    let mut errors = Vec::new();
+    let prs_result = match gh_output(
         cwd,
         &[
             "pr",
             "list",
             "--state",
             "open",
+            "--repo",
+            repo,
             "--limit",
-            "100",
+            &(LIST_LIMIT + 1).to_string(),
             "--json",
             "number,title,isDraft,statusCheckRollup",
         ],
-    )?)
-    .map_err(|e| format!("Could not read pull requests: {e}"))?;
+    ) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(prs) => prs,
+            Err(e) => {
+                errors.push(format!("Could not read pull requests: {e}"));
+                None
+            }
+        },
+        Err(e) => {
+            errors.push(format!("Could not read pull requests: {e}"));
+            None
+        }
+    };
+    let prs = prs_result;
     let (owner, name) = repo.split_once('/').expect("validated github repo");
-    let query = "query($o:String!,$n:String!){repository(owner:$o,name:$n){issues(states:OPEN,first:100){nodes{number title labels(first:20){nodes{name}}}}}}".to_string();
-    let issues: IssuesAnswer = serde_json::from_slice(&gh_output(
+    let query = "query($o:String!,$n:String!){repository(owner:$o,name:$n){issues(states:OPEN,first:100){nodes{number title labels(first:20){nodes{name}}} pageInfo{hasNextPage}}}}".to_string();
+    let issues: Option<IssuesAnswer> = match gh_output(
         cwd,
         &[
             "api",
@@ -396,8 +454,29 @@ fn github(cwd: &Path, repo: &str) -> Result<Vec<StatusRow>, String> {
             "-f",
             &format!("n={name}"),
         ],
-    )?)
-    .map_err(|e| format!("Could not read issues: {e}"))?;
+    ) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(issues) => issues,
+            Err(e) => {
+                errors.push(format!("Could not read issues: {e}"));
+                None
+            }
+        },
+        Err(e) => {
+            errors.push(format!("Could not read issues: {e}"));
+            None
+        }
+    };
+    github_rows(repo, prs, issues, errors)
+}
+
+fn github_rows(
+    repo: &str,
+    prs: Option<Vec<PullRequest>>,
+    issues: Option<IssuesAnswer>,
+    errors: Vec<String>,
+) -> Result<(Vec<StatusRow>, Vec<String>), String> {
+    let prs = prs.unwrap_or_default();
     let mut rows = Vec::new();
     if prs.is_empty() {
         rows.push(StatusRow {
@@ -406,7 +485,7 @@ fn github(cwd: &Path, repo: &str) -> Result<Vec<StatusRow>, String> {
             detail: String::new(),
         });
     }
-    for pr in prs {
+    for pr in prs.iter().take(LIST_LIMIT) {
         rows.push(StatusRow {
             kind: StatusKind::PullRequest,
             text: format!(
@@ -419,16 +498,27 @@ fn github(cwd: &Path, repo: &str) -> Result<Vec<StatusRow>, String> {
             detail: format!("{repo}/pull/{}", pr.number),
         });
     }
-    let mut groups: BTreeMap<&str, Vec<&IssueNode>> = BTreeMap::new();
-    for issue in &issues.data.repository.issues.nodes {
-        groups.entry(issue.group()).or_default().push(issue);
+    if prs.len() > LIST_LIMIT {
+        rows.push(StatusRow {
+            kind: StatusKind::PullRequest,
+            text: format!("+{} more", prs.len() - LIST_LIMIT),
+            detail: String::new(),
+        });
     }
-    if groups.is_empty() {
+    let Some(issues) = issues else {
+        return Ok((rows, errors));
+    };
+    let nodes = issues.data.repository.issues.nodes;
+    if nodes.is_empty() {
         rows.push(StatusRow {
             kind: StatusKind::Issue,
             text: "None open".into(),
             detail: String::new(),
         });
+    }
+    let mut groups: BTreeMap<&str, Vec<&IssueNode>> = BTreeMap::new();
+    for issue in &nodes {
+        groups.entry(issue.group()).or_default().push(issue);
     }
     for group in ["P1", "P2", "P3", "Other"] {
         if let Some(items) = groups.remove(group) {
@@ -441,89 +531,105 @@ fn github(cwd: &Path, repo: &str) -> Result<Vec<StatusRow>, String> {
             }
         }
     }
-    Ok(rows)
+    if issues.data.repository.issues.page.next {
+        rows.push(StatusRow {
+            kind: StatusKind::Issue,
+            text: format!("+more (first {LIST_LIMIT} only)"),
+            detail: String::new(),
+        });
+    }
+    Ok((rows, errors))
+}
+
+pub fn status_request_current(
+    generation: u64,
+    expected_generation: u64,
+    token: u64,
+    expected_token: u64,
+) -> bool {
+    generation == expected_generation && token == expected_token
+}
+
+fn short_worktree_path(path: &Path, git: &Git) -> String {
+    let parent = git.root.parent().unwrap_or(&git.root);
+    if let Ok(rest) = path.strip_prefix(parent) {
+        return rest.display().to_string();
+    }
+    if let Some(home) = std::env::var("HOME").ok().filter(|h| !h.is_empty())
+        && let Ok(rest) = path.strip_prefix(home)
+    {
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
+}
+
+fn worktree_agents_text(agents: &[WorktreeAgent], path: &Path) -> String {
+    agents
+        .iter()
+        .filter(|a| paths_match(&a.cwd, path))
+        .map(|a| a.label.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn worktree_agent_detail(agents: &[WorktreeAgent], path: &Path) -> String {
+    let mut lines = Vec::new();
+    for agent in agents.iter().filter(|a| paths_match(&a.cwd, path)) {
+        lines.push(if agent.tasks.is_empty() {
+            format!("{} · idle", agent.label)
+        } else {
+            format!("{} · {}", agent.label, agent.tasks.join(", "))
+        });
+    }
+    if lines.is_empty() {
+        "No agentex conversation".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+pub fn paths_match(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        p.components()
+            .map(|c| c.as_os_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    norm(a) == norm(b)
 }
 
 fn gh_output(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let (out, err, ok) = run(Command::new("gh").args(args), cwd);
-    if !ok {
-        let message = format!("{out}\n{err}").to_lowercase();
-        if message.contains("could not find executable") || message.contains("no such file") {
-            return Err("GitHub CLI (gh) isn't installed; showing local status only.".into());
-        }
-        if message.contains("auth login")
-            || message.contains("not logged in")
-            || message.contains("token")
-        {
-            return Err(
-                "GitHub CLI is not authenticated; run `gh auth login`; showing local status only."
-                    .into(),
-            );
-        }
-        return Err("GitHub is unavailable; showing local status only.".into());
+    let out = run_timed({
+        let mut command = Command::new("gh");
+        command
+            .args(args)
+            .env("GH_PROMPT_DISABLED", "1")
+            .current_dir(cwd);
+        command
+    })?;
+    if out.success {
+        return Ok(out.stdout.into_bytes());
     }
-    Ok(out.into_bytes())
+    Err(gh_error(&out))
+}
+
+pub fn gh_error(out: &ProcessOutput) -> String {
+    let message = format!("{}\n{}", out.stdout, out.stderr);
+    let lower = message.to_lowercase();
+    if lower.contains("could not find executable") || lower.contains("no such file") {
+        "GitHub CLI (gh) isn't installed; showing local status only.".into()
+    } else if lower.contains("auth login")
+        || lower.contains("not logged in")
+        || lower.contains("token")
+    {
+        "GitHub CLI is not authenticated; run `gh auth login`; showing local status only.".into()
+    } else {
+        let cause = out.stderr.trim().lines().next().unwrap_or("unknown error");
+        format!("GitHub is unavailable ({cause}); showing local status only.")
+    }
 }
 
 fn git_output(cwd: &Path, args: &[&str]) -> Result<String, String> {
     git_timed(cwd, args)
-}
-
-/// Runs one command with a process-group deadline and capped output. The PID
-/// passed to killpg is always this child's own process group, never a pattern.
-fn run(command: &mut Command, cwd: &Path) -> (String, String, bool) {
-    use std::os::unix::process::CommandExt;
-    command
-        .current_dir(cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(e) => return (String::new(), e.to_string(), false),
-    };
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let out_thread = std::thread::spawn(|| drain(stdout));
-    let err_thread = std::thread::spawn(|| drain(stderr));
-    let deadline = std::time::Instant::now() + Duration::from_secs(TIMEOUT_SECS);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if std::time::Instant::now() >= deadline => break None,
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(_) => break None,
-        }
-    };
-    if status.is_none() {
-        unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
-        let _ = child.kill();
-    }
-    let success = child.wait().ok().is_some_and(|s| s.success());
-    (
-        out_thread.join().unwrap_or_default(),
-        err_thread.join().unwrap_or_default(),
-        success,
-    )
-}
-
-fn drain(reader: impl std::io::Read + Send + 'static) -> String {
-    let mut reader = reader;
-    let mut text = String::new();
-    let mut buffer = [0u8; 8192];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) if text.len() < 1024 * 1024 => {
-                let end = n.min(1024 * 1024 - text.len());
-                text.push_str(&String::from_utf8_lossy(&buffer[..end]));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    text
 }
 
 #[cfg(test)]
@@ -544,6 +650,12 @@ mod tests {
             (clean.ahead, clean.behind, clean.changes),
             (Some(0), Some(0), 0)
         );
+        assert_eq!(
+            parse_git_status("## No commits yet on feature\n").branch,
+            "feature"
+        );
+        let gone = parse_git_status("## main...origin/main [gone]\n");
+        assert_eq!(gone.branch, "main (upstream gone)");
         let detached = parse_git_status("## HEAD (no branch)\n");
         assert_eq!(detached.branch, "detached");
         assert_eq!(detached.ahead, None);
@@ -552,18 +664,25 @@ mod tests {
     #[test]
     fn worktree_porcelain_parses_detached_and_branches() {
         let trees = parse_worktrees(
-            "worktree /repo\nHEAD a\nbranch refs/heads/main\n\nworktree /tmp/wt\nHEAD b\ndetached\n",
+            "worktree /repo\nHEAD a\nbranch refs/heads/main\n\nworktree /tmp/wt\nHEAD b\ndetached\n\nworktree /bare.git\nbare\n",
         );
         assert_eq!(
             trees,
             vec![
                 crate::git::Worktree {
                     path: "/repo".into(),
-                    branch: Some("main".into())
+                    branch: Some("main".into()),
+                    bare: false,
                 },
                 Worktree {
                     path: "/tmp/wt".into(),
-                    branch: None
+                    branch: None,
+                    bare: false,
+                },
+                Worktree {
+                    path: "/bare.git".into(),
+                    branch: None,
+                    bare: true,
                 }
             ]
         );
@@ -594,11 +713,20 @@ mod tests {
           {"number":1,"title":"Ready","isDraft":false,"statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS","state":null}]},
           {"number":2,"title":"Draft","isDraft":true,"statusCheckRollup":[{"status":"IN_PROGRESS","conclusion":null,"state":null}]},
           {"number":3,"title":"Broken","isDraft":false,"statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE","state":null}]},
+          {"number":5,"title":"Legacy failing","isDraft":false,"statusCheckRollup":[{"__typename":"StatusContext","state":"FAILURE"}]},
+          {"number":6,"title":"Legacy pending","isDraft":false,"statusCheckRollup":[{"__typename":"StatusContext","state":"PENDING"}]},
           {"number":4,"title":"No checks","isDraft":false,"statusCheckRollup":[]}
         ]"#).unwrap();
         assert_eq!(
             prs.iter().map(PullRequest::ci).collect::<Vec<_>>(),
-            ["passing", "pending", "failing", "no checks"]
+            [
+                "passing",
+                "pending",
+                "failing",
+                "failing",
+                "pending",
+                "no checks"
+            ]
         );
         assert!(!prs[0].draft && prs[1].draft);
     }
@@ -634,11 +762,99 @@ mod tests {
                 worktrees: vec![crate::git::Worktree {
                     path: "/repo".into(),
                     branch: Some("main".into()),
+                    bare: false,
                 }],
             },
+            &[],
             &[],
         );
         assert!(report.note.as_deref().unwrap().contains("No GitHub remote"));
         assert!(report.text().contains("None running"));
+    }
+    #[test]
+    fn stale_status_request_is_rejected_after_conversation_swap() {
+        assert!(status_request_current(3, 3, 7, 7));
+        assert!(!status_request_current(4, 3, 7, 7));
+        assert!(!status_request_current(3, 3, 8, 7));
+    }
+
+    #[test]
+    fn github_errors_preserve_partial_results_and_causes() {
+        let prs = serde_json::from_str(
+            r#"[{"number":1,"title":"Kept","isDraft":false,"statusCheckRollup":[]}]"#,
+        )
+        .unwrap();
+        let (rows, errors) = github_rows(
+            "o/r",
+            Some(prs),
+            None,
+            vec!["Could not read issues: GraphQL error".into()],
+        )
+        .unwrap();
+        assert!(rows.iter().any(|r| r.text.contains("Kept")));
+        assert!(errors[0].contains("GraphQL error"));
+        let (_rows, errors) = github_rows(
+            "o/r",
+            None,
+            None,
+            vec!["Could not read pull requests: timed out after 5 seconds".into()],
+        )
+        .unwrap();
+        assert!(errors[0].contains("timed out"));
+    }
+
+    #[test]
+    fn github_lists_mark_overflow() {
+        let prs = (1..=LIST_LIMIT + 1)
+            .map(|n| PullRequest {
+                number: n as u64,
+                title: "x".into(),
+                draft: false,
+                checks: vec![],
+            })
+            .collect();
+        let issues: IssuesAnswer = serde_json::from_str(
+            r#"{"data":{"repository":{"issues":{"nodes":[],"pageInfo":{"hasNextPage":true}}}}}"#,
+        )
+        .unwrap();
+        let (rows, _) = github_rows("o/r", Some(prs), Some(issues), vec![]).unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == StatusKind::PullRequest && r.text == "+1 more")
+        );
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == StatusKind::Issue && r.text.contains("first 100 only"))
+        );
+    }
+
+    #[test]
+    fn worktrees_show_agents_and_short_paths() {
+        let git = Git {
+            root: "/repo/main".into(),
+            branch: "main".into(),
+            ahead: None,
+            behind: None,
+            changes: 0,
+            remote: None,
+            worktrees: vec![Worktree {
+                path: "/repo/wt".into(),
+                branch: None,
+                bare: false,
+            }],
+        };
+        let agents = vec![WorktreeAgent {
+            cwd: "/repo/wt".into(),
+            label: "Fix status".into(),
+            tasks: vec!["reviewer: review".into()],
+        }];
+        let report = report(Path::new("/repo/main"), git, &[], &agents);
+        let row = report
+            .rows
+            .iter()
+            .find(|r| r.kind == StatusKind::Worktree)
+            .unwrap();
+        assert_eq!(row.text, "wt · detached · Fix status");
+        assert!(row.detail.contains("/repo/wt") && row.detail.contains("reviewer: review"));
     }
 }

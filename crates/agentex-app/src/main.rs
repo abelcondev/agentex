@@ -64,6 +64,8 @@ use gpui_kit::*;
 use tokio::sync::oneshot;
 
 use crate::style::Palette;
+use crate::transcript::StatusItem;
+use agentex_core::status::StatusReport;
 use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
 use composer::{Attached, Queued};
 use settings::{SettingsEvent, SettingsView};
@@ -297,6 +299,7 @@ struct AgentexApp {
     scroll: ScrollHandle,
     /// Invalidates an in-flight `/status` when the conversation changes.
     status_generation: u64,
+    status_card_id: u64,
     /// Tells the open conversation's events from parked ones'.
     token: u64,
     next_token: u64,
@@ -460,6 +463,7 @@ impl AgentexApp {
                 .map(Item::Error)
                 .collect(),
             status_generation: 0,
+            status_card_id: 0,
             todos: Vec::new(),
             usage: Usage::default(),
             context_tokens: 0,
@@ -1665,23 +1669,77 @@ impl AgentexApp {
         let generation = self.status_generation;
         let cwd = self.cwd.clone();
         let tasks = self.session.tasks();
-        self.items.push(Item::Notice("Reading status…".into()));
+        let agents = self.worktree_agents();
+        self.status_card_id = self.status_card_id.wrapping_add(1);
+        let card_id = self.status_card_id;
+        let token = self.token;
+        let report = StatusReport {
+            cwd: cwd.clone(),
+            rows: Vec::new(),
+            note: Some("Reading status…".into()),
+        };
+        self.items.push(Item::Status(StatusItem {
+            id: card_id,
+            report,
+        }));
         self.scroll.scroll_to_bottom();
         cx.notify();
         let task = cx
             .background_executor()
-            .spawn(async move { agentex_core::status::collect(&cwd, &tasks) });
+            .spawn(async move { agentex_core::status::collect_with_agents(&cwd, &tasks, &agents) });
         cx.spawn(async move |this, cx| {
             let report = task.await;
             let _ = this.update(cx, |this, cx| {
-                if this.status_generation == generation {
-                    this.items.push(Item::Status(report));
+                if agentex_core::status::status_request_current(
+                    this.status_generation,
+                    generation,
+                    this.token,
+                    token,
+                ) {
+                    if let Some(Item::Status(card)) = this
+                        .items
+                        .iter_mut()
+                        .find(|i| matches!(i, Item::Status(c) if c.id == card_id))
+                    {
+                        card.report = report;
+                    }
                     this.scroll.scroll_to_bottom();
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    fn worktree_agents(&self) -> Vec<agentex_core::status::WorktreeAgent> {
+        let mut conversations: Vec<(&str, &SessionHandle, &PathBuf)> =
+            vec![(&self.session_id, &self.session, &self.cwd)];
+        conversations.extend(
+            self.parked
+                .iter()
+                .map(|c| (c.session_id.as_str(), &c.session, &c.cwd)),
+        );
+        let mut agents = Vec::new();
+        for (id, session, cwd) in conversations {
+            let label = self
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .map(sidebar::title_of)
+                .unwrap_or_else(|| "New task".into());
+            let tasks = session
+                .tasks()
+                .into_iter()
+                .filter(|t| t.running)
+                .map(|t| format!("{}: {}", t.kind.label(), t.title))
+                .collect();
+            agents.push(agentex_core::status::WorktreeAgent {
+                cwd: cwd.clone(),
+                label,
+                tasks,
+            });
+        }
+        agents
     }
 
     /// The current session's title, as the sidebar lists it.

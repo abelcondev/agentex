@@ -12,12 +12,15 @@ pub struct Worktree {
     pub path: std::path::PathBuf,
     /// None means detached HEAD.
     pub branch: Option<String>,
+    /// The main entry is a bare repository, not a detached checkout.
+    pub bare: bool,
 }
 
 /// Parses `git worktree list --porcelain`, including detached checkouts.
 pub fn parse_worktrees(text: &str) -> Vec<Worktree> {
     let mut path = None;
     let mut branch = None;
+    let mut bare = false;
     let mut out = Vec::new();
     for line in text.lines().chain([""]) {
         if line.is_empty() {
@@ -25,11 +28,15 @@ pub fn parse_worktrees(text: &str) -> Vec<Worktree> {
                 out.push(Worktree {
                     path: std::path::PathBuf::from(path),
                     branch: branch.take(),
+                    bare,
                 });
             }
         } else if let Some(value) = line.strip_prefix("worktree ") {
             path = Some(value.to_string());
             branch = None;
+            bare = false;
+        } else if line == "bare" {
+            bare = true;
         } else if let Some(value) = line.strip_prefix("branch refs/heads/") {
             branch = Some(value.to_string());
         } else if line == "detached" {
@@ -39,20 +46,52 @@ pub fn parse_worktrees(text: &str) -> Vec<Worktree> {
     out
 }
 
-/// Runs git with optional locks disabled and kills only this command's own
-/// process group on timeout. Both pipes are drained continuously and capped.
+/// Output from a bounded subprocess, including useful stderr on failure.
+#[derive(Debug)]
+pub struct ProcessOutput {
+    pub stdout: String,
+    pub stderr: String,
+    pub success: bool,
+}
+
+/// Runs git with optional locks disabled.
 pub fn git_timed(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    git_timed_with(cwd, args, Path::new("git"))
+    let out = run_timed({
+        let mut command = Command::new("git");
+        command
+            .arg("--no-optional-locks")
+            .arg("-C")
+            .arg(cwd)
+            .args(args);
+        command
+    })?;
+    if out.success {
+        Ok(out.stdout)
+    } else {
+        Err(out.stderr.trim().to_string())
+    }
 }
 
 /// The program seam lets tests exercise real pipes, output caps and deadlines.
-pub fn git_timed_with(cwd: &Path, args: &[&str], program: &Path) -> Result<String, String> {
+pub fn run_timed_with(
+    program: &Path,
+    cwd: &Path,
+    prefix: &[&str],
+    args: &[&str],
+) -> Result<ProcessOutput, String> {
+    run_timed({
+        let mut command = Command::new(program);
+        command.args(prefix).args(args).current_dir(cwd);
+        command
+    })
+}
+
+/// Runs a command with a process-group deadline and capped output. Readers are
+/// detached on timeout: a grandchild may still hold their pipes after killpg.
+pub fn run_timed(mut command: Command) -> Result<ProcessOutput, String> {
     use std::os::unix::process::CommandExt;
-    let mut command = Command::new(program);
     command
-        .args(["--no-optional-locks", "-C"])
-        .arg(cwd)
-        .args(args)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
@@ -71,7 +110,7 @@ pub fn git_timed_with(cwd: &Path, args: &[&str], program: &Path) -> Result<Strin
                 let _ = child.wait();
                 drop(out_thread);
                 drop(err_thread);
-                return Err(format!("git timed out after {TIMEOUT_SECS} seconds"));
+                return Err(format!("timed out after {TIMEOUT_SECS} seconds"));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => {
@@ -86,11 +125,11 @@ pub fn git_timed_with(cwd: &Path, args: &[&str], program: &Path) -> Result<Strin
     };
     let stdout = out_thread.join().unwrap_or_default();
     let stderr = err_thread.join().unwrap_or_default();
-    if status.success() {
-        Ok(stdout)
-    } else {
-        Err(stderr.trim().to_string())
-    }
+    Ok(ProcessOutput {
+        stdout,
+        stderr,
+        success: status.success(),
+    })
 }
 
 /// Retains bounded output while continuing to drain the pipe. A full output
@@ -112,4 +151,27 @@ fn drain_capped(reader: impl Read + Send + 'static) -> String {
         }
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn runner_reports_nonzero_stderr() {
+        let out = run_timed_with(
+            Path::new("sh"),
+            Path::new("."),
+            &["-c"],
+            &["printf boom >&2; exit 1"],
+        )
+        .unwrap();
+        assert!(!out.success);
+        assert_eq!(out.stderr.trim(), "boom");
+    }
+    #[test]
+    fn runner_times_out() {
+        let err =
+            run_timed_with(Path::new("sh"), Path::new("."), &["-c"], &["sleep 10"]).unwrap_err();
+        assert!(err.contains("timed out after 5 seconds"), "{err}");
+    }
 }

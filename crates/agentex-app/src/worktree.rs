@@ -428,7 +428,13 @@ fn git_timed(cwd: &Path, args: &[&str]) -> Result<String, String> {
 
 #[cfg(test)]
 fn git_timed_with(cwd: &Path, args: &[&str], program: &Path) -> Result<String, String> {
-    agentex_core::git::git_timed_with(cwd, args, program)
+    agentex_core::git::run_timed_with(program, cwd, &[], args).and_then(|out| {
+        if out.success {
+            Ok(out.stdout)
+        } else {
+            Err(format!("{}{}", out.stdout, out.stderr).trim().to_string())
+        }
+    })
 }
 
 /// Computes the header and, when requested, the full menu snapshot with one
@@ -477,7 +483,11 @@ pub(crate) fn git_state(cwd: &Path, full: bool) -> (Option<GitHeader>, Option<Gi
                     current: path_key(&tree.path) == path_key(cwd)
                         || path_key(&tree.path) == path_key(&repo.root),
                     path: tree.path,
-                    branch: tree.branch.or_else(|| Some("(detached)".into())),
+                    branch: Some(if tree.bare {
+                        "bare".into()
+                    } else {
+                        tree.branch.unwrap_or_else(|| "(detached)".into())
+                    }),
                 })
                 .collect();
         }
@@ -797,7 +807,7 @@ mod process_tests {
         let program = fake_git("#!/bin/sh\nprintf out\nprintf err >&2\nexit 1\n");
         assert_eq!(
             git_timed_with(Path::new("/"), &[], &program).unwrap_err(),
-            "err"
+            "outerr"
         );
         let _ = std::fs::remove_dir_all(program.parent().unwrap());
     }

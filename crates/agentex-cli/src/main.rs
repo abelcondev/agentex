@@ -6,7 +6,7 @@
 //! `@path/to.png` in a prompt attaches that image.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 
 use agentex_core::agent::Prompt;
@@ -290,12 +290,12 @@ async fn run() -> Result<()> {
                     Some(l) if is_command(&l, "/help") => {
                         let text =
                             slash::help(slash::Client::Cli, &l.trim()["/help".len()..], &cwd);
-                        println!("{DIM}{text}{RESET}");
+                        println_status(&text);
                         continue;
                     }
                     Some(l) if slash::is_status(&l) => {
-                        let text = agentex_core::status::collect(&cwd, &session.tasks()).text();
-                        println!("{DIM}{text}{RESET}");
+                        let text = cli_status(&cwd, &session);
+                        println_status(&text);
                         continue;
                     }
                     Some(l) if is_command(&l, "/resume") || is_command(&l, "/continue") => {
@@ -399,8 +399,8 @@ async fn run() -> Result<()> {
         };
         // Also with -p, like ZCode.
         if slash::is_status(&prompt) {
-            let text = agentex_core::status::collect(&cwd, &session.tasks()).text();
-            println!("{DIM}{text}{RESET}");
+            let text = cli_status(&cwd, &session);
+            println_status(&text);
             if one_shot_mode {
                 break;
             }
@@ -921,10 +921,16 @@ async fn show_events(
                     }
                     Read::Eof => reading = false,
                     Read::Line(line) => {
-                        if let Some((mode, cwd)) = followup
-                            && let Some(id) = send_followup(session, line.trim(), mode, cwd)
-                        {
-                            waiting.insert(id);
+                        if let Some((mode, cwd)) = followup {
+                            match send_followup(session, line.trim(), mode, cwd).await {
+                                Some(FollowupAction::Sent(id)) => { waiting.insert(id); }
+                                Some(FollowupAction::Status(text)) => {
+                                    println_status(&text);
+                                    std::io::stdout().flush()?;
+                                    continue;
+                                }
+                                None => {}
+                            }
                         }
                     }
                 }
@@ -1221,12 +1227,12 @@ fn interrupt(stdin: &mut Input, session: &SessionHandle, running: bool) -> bool 
 
 /// Sends a line typed during a turn; its id, or `None` when nothing was
 /// sent (empty, a command that can't run now, an image that can't be read).
-fn send_followup(
+async fn send_followup(
     session: &SessionHandle,
     line: &str,
     mode: Followup,
     cwd: &std::path::Path,
-) -> Option<u64> {
+) -> Option<FollowupAction> {
     if line.is_empty() {
         return None;
     }
@@ -1237,9 +1243,12 @@ fn send_followup(
         return None;
     }
     if slash::is_status(line) {
-        let text = agentex_core::status::collect(cwd, &session.tasks()).text();
-        println!("\n{DIM}{text}{RESET}");
-        return None;
+        let cwd = cwd.to_path_buf();
+        let session = session.clone();
+        let text = tokio::task::spawn_blocking(move || cli_status(&cwd, &session))
+            .await
+            .ok()?;
+        return Some(FollowupAction::Status(text));
     }
     if slash::is_skill_list(line) {
         println!("\n{DIM}{}{RESET}", slash::skills(cwd));
@@ -1284,7 +1293,34 @@ fn send_followup(
         Followup::Guide => "will join this turn",
     };
     println!("\n{DIM}[{how}]{RESET}");
-    Some(p.id)
+    Some(FollowupAction::Sent(p.id))
+}
+
+enum FollowupAction {
+    Sent(u64),
+    Status(String),
+}
+
+fn cli_status(cwd: &std::path::Path, session: &SessionHandle) -> String {
+    let tasks = session.tasks();
+    let agents = vec![agentex_core::status::WorktreeAgent {
+        cwd: cwd.to_path_buf(),
+        label: "Current session".into(),
+        tasks: tasks
+            .iter()
+            .filter(|t| t.running)
+            .map(|t| format!("{}: {}", t.kind.label(), t.title))
+            .collect(),
+    }];
+    agentex_core::status::collect_with_agents(cwd, &tasks, &agents).text()
+}
+
+fn println_status(text: &str) {
+    if std::io::stdout().is_terminal() {
+        println!("\n{DIM}{text}{RESET}");
+    } else {
+        println!("\n{text}");
+    }
 }
 
 const MAX_DIFF_LINES: usize = 80;
