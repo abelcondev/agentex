@@ -956,7 +956,7 @@ impl AgentexApp {
                     col = col.child(output_box(&last_lines(live, LIVE_LINES), false, &p, cx));
                 }
                 let show_output = diff.is_none() || failed;
-                if let (Some((_, is_error)), true, true) = (output, *expanded, show_output) {
+                if let (Some((content, is_error)), true, true) = (output, *expanded, show_output) {
                     let (preview, line_count) = match output_view.as_ref() {
                         Some((text, count)) => (text.as_str(), *count),
                         _ => ("", 0),
@@ -967,8 +967,10 @@ impl AgentexApp {
                         let note = format!("{total} lines");
                         col = col.child(div().text_xs().text_color(p.faint).child(note));
                     }
+                    // Without a saved transcript, Show all shows the whole
+                    // result the row already has.
                     let text = if *output_expanded {
-                        full_text.as_deref().unwrap_or(preview)
+                        full_text.as_deref().unwrap_or(content)
                     } else {
                         preview
                     };

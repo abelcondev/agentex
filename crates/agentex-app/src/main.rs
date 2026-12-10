@@ -2262,7 +2262,7 @@ impl Render for AgentexApp {
                 let (pane, _) = side_split(
                     window.bounds().size.width / px(1.),
                     if self.sidebar_open {
-                        style::SIDEBAR_WIDTH
+                        self.sidebar_width
                     } else {
                         px(0.)
                     } / px(1.),
