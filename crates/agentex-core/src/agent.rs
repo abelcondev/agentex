@@ -4428,10 +4428,7 @@ mod tests {
         let config = crate::config::Config::load().unwrap();
         let deepseek = config.providers["deepseek"].clone();
         let claude = config.providers["claude-code"].clone();
-        let mut profile = subagents::Catalog::built_in()
-            .find(subagents::REVIEWER)
-            .unwrap()
-            .clone();
+        let mut profile = subagents::Profile::reviewer();
         profile.name = "plugin:verifier".into();
         for m in ["opus", "Sonnet", "claude-opus-5-5"] {
             profile.model = Some(m.into());

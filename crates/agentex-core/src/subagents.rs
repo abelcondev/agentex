@@ -176,7 +176,9 @@ impl Profile {
         }
     }
 
-    fn reviewer() -> Self {
+    /// The reviewer `/review` runs (see [`crate::review`]). Not a type the
+    /// model picks: review runs when the user asks for it.
+    pub fn reviewer() -> Self {
         Self {
             name: REVIEWER.into(),
             description: "Independent reviewer of finished work: give it what changed and what it was meant to do (not how you built it), and it checks the changes for bugs, broken behavior and missed requirements, running the tests when that helps. Read-only: it reports findings ranked by severity and never edits.".into(),
@@ -369,10 +371,10 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// The built-in types: general-purpose, Explore and reviewer.
+    /// The built-in types: general-purpose and Explore.
     pub fn built_in() -> Self {
         Self {
-            profiles: vec![Profile::general(), Profile::explore(), Profile::reviewer()],
+            profiles: vec![Profile::general(), Profile::explore()],
             warnings: Vec::new(),
         }
     }
@@ -1377,6 +1379,18 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_model_picks_from_general_purpose_and_explore_only() {
+        let c = Catalog::built_in();
+        let names: Vec<&str> = c.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, [GENERAL, EXPLORE]);
+        let spec = c.agent_spec(&crate::tools::specs());
+        assert!(!spec.description.contains("- reviewer:"));
+        // The reviewer stays for /review, read-only.
+        let r = Profile::reviewer();
+        assert!(r.allows("read") && !r.allows("write") && !r.allows("edit"));
     }
 
     #[test]

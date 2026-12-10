@@ -2734,8 +2734,7 @@ mod tests {
         let o = main.claude_options();
         assert_eq!(o.append_prompt.as_deref(), Some(crate::prompt::PARTNER));
         assert!(o.bridge);
-        let catalog = crate::subagents::Catalog::built_in();
-        let reviewer = catalog.find(crate::subagents::REVIEWER).unwrap().clone();
+        let reviewer = crate::subagents::Profile::reviewer();
         let child = main.subagent_for("review".into(), reviewer);
         let o = child.claude_options();
         assert!(!o.bridge);

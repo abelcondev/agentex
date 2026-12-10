@@ -1296,11 +1296,6 @@ impl SettingsView {
                 "Implementer",
                 "Implements what you agree on.",
             ),
-            (
-                subagents::REVIEWER,
-                "Reviewer",
-                "Checks finished work; read-only.",
-            ),
         ];
         let custom = self
             .data

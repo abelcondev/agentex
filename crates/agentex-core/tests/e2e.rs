@@ -5972,6 +5972,11 @@ async fn parallel_agents_are_all_listed_with_their_state_and_model() {
         "---\nname: advisor\ndescription: Weighs options\ntools: Read\n---\nYou are agentex advisor.\n",
     )
     .unwrap();
+    std::fs::write(
+        dir.path().join(".agentex/agents/reviewer.md"),
+        "---\nname: reviewer\ndescription: Reviews code\ntools: Read\n---\nYou are agentex reviewer.\n",
+    )
+    .unwrap();
     // The parent sends its message to the agent of its choice: the test
     // tells the mock which one once the launch has listed it.
     let to = Arc::new(Mutex::new(String::new()));
