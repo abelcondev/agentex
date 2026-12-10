@@ -1295,7 +1295,6 @@ impl AgentexApp {
                     m if was == Mode::Plan => {
                         format!("Plan approved; mode is back to {}", m.label())
                     }
-                    // /expert runs in bypass mode.
                     m => format!("Mode is now {}", m.label()),
                 }));
             }

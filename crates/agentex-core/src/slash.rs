@@ -105,18 +105,6 @@ pub const COMMANDS: &[Entry] = &[
         only: None,
     },
     Entry {
-        name: "expert",
-        aliases: &[],
-        usage: crate::expert::USAGE,
-        summary: "Run or manage the expert workflow.",
-        details: &[
-            "With a task, runs the durable expert workflow in bypass mode: clarify, analyze, decompose into a task graph, set up, write node prompts, execute the graph, review with a final critic, report.",
-            "Each phase runs in a subagent and writes an artifact; the run is saved after every step.",
-            "Use status, resume, or stop to manage the latest or a named run; an interrupted run pauses and resumes where it stopped.",
-        ],
-        only: None,
-    },
-    Entry {
         name: "workflow",
         aliases: &[],
         usage: "/workflow [what the workflow should accomplish]",

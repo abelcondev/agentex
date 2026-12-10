@@ -193,8 +193,7 @@ async fn run() -> Result<()> {
                      lines typed while the agent works are sent as followup = \"queue\" (the\n\
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
                      commands: /help [command]  /status  /init [notes]  /new  /resume [ID|latest]\n          /continue  /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
-                     /skill [NAME [TASK]]  /expert [status|resume|stop|TASK]\n          \
-                     /workflow [TASK]  /dwf [list|cancel [ID]|resume ID]\n          \
+                     /skill [NAME [TASK]]  /workflow [TASK]  /dwf [list|cancel [ID]|resume ID]\n          \
                      /model [list|provider|provider/model|model]  /effort [list|LEVEL]\n          \
                      /mode [ask|edits|plan|bypass]  /plugins [list|enable|disable ID]"
                 );
