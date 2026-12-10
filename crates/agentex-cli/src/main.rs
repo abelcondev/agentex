@@ -1008,6 +1008,7 @@ async fn show_events(
                 id,
                 content,
                 is_error,
+                ..
             } => {
                 let header = open_calls.remove(&id);
                 if last_header.take().as_ref() != Some(&id)

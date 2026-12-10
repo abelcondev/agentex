@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::path::PathBuf;
 
 use crate::image::ImageSource;
 
@@ -44,7 +45,16 @@ pub enum Block {
         /// the result to Anthropic, as a following user message to OpenAI.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<ImageSource>,
+        /// UI-only saved transcript metadata; never sent to providers.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<ToolOutputMetadata>,
     },
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ToolOutputMetadata {
+    pub full_output: Option<PathBuf>,
+    pub total_lines: Option<usize>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -92,5 +102,42 @@ impl Usage {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
         self.cache_read_tokens += other.cache_read_tokens;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn output_metadata_round_trips_in_history() {
+        let message = Message {
+            role: Role::User,
+            content: vec![Block::ToolResult {
+                tool_use_id: "t1".into(),
+                content: "result".into(),
+                is_error: false,
+                images: Vec::new(),
+                output: Some(ToolOutputMetadata {
+                    full_output: Some(PathBuf::from("/tmp/output.txt")),
+                    total_lines: Some(123),
+                }),
+            }],
+        };
+        let json = serde_json::to_string(&message).unwrap();
+        let decoded: Message = serde_json::from_str(&json).unwrap();
+        let Block::ToolResult {
+            output: Some(metadata),
+            ..
+        } = &decoded.content[0]
+        else {
+            panic!("metadata missing");
+        };
+        assert_eq!(metadata.total_lines, Some(123));
+        assert_eq!(
+            metadata.full_output.as_deref(),
+            Some(Path::new("/tmp/output.txt"))
+        );
     }
 }

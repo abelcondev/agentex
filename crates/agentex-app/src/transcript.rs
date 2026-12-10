@@ -40,14 +40,19 @@ pub(crate) enum Item {
         name: String,
         summary: String,
         /// For write/edit: what the call changes.
-        diff: Option<DiffView>,
+        diff: Box<Option<DiffView>>,
         /// For an agent call: its agent type's color.
         color: Option<String>,
         output: Option<(String, bool)>,
         /// Computed once when a result arrives: (folded preview, line count).
-        output_view: Option<(String, usize)>,
+        output_view: Box<Option<(String, usize)>>,
         /// An opened row still folds long output until Show all is pressed.
         output_expanded: bool,
+        full_output: Option<PathBuf>,
+        output_total: Option<usize>,
+        full_text: Option<String>,
+        full_shown_lines: Option<usize>,
+        full_load_pending: bool,
         /// Output streamed while the call runs; cleared when it ends.
         live: String,
         /// When the call started: how long a follow-up waits for it.
@@ -157,11 +162,16 @@ pub(crate) fn apply(
                 id: id.clone(),
                 name: name.clone(),
                 summary: summary.clone(),
-                diff,
+                diff: Box::new(diff),
                 color: color.clone(),
                 output: None,
-                output_view: None,
+                output_view: Box::new(None),
                 output_expanded: false,
+                full_output: None,
+                output_total: None,
+                full_text: None,
+                full_shown_lines: None,
+                full_load_pending: false,
                 live: String::new(),
                 started: Instant::now(),
                 expanded: false,
@@ -188,6 +198,8 @@ pub(crate) fn apply(
             id,
             content,
             is_error,
+            full_output,
+            total_lines,
         } => {
             for item in items.iter_mut().rev() {
                 if let Item::Tool {
@@ -195,15 +207,25 @@ pub(crate) fn apply(
                     output,
                     output_view,
                     output_expanded,
+                    full_output: saved_output,
+                    output_total,
+                    full_text,
+                    full_shown_lines,
+                    full_load_pending,
                     live,
                     expanded,
                     ..
                 } = item
                     && tid == id
                 {
-                    let content = agentex_core::agent::unframe_handback(content);
-                    *output_view = Some((output_preview(&content), content.lines().count()));
+                    let content = display_output(&agentex_core::agent::unframe_handback(content));
+                    **output_view = Some((output_preview_tail(&content), content.lines().count()));
                     *output = Some((content, *is_error));
+                    *saved_output = full_output.clone();
+                    *output_total = *total_lines;
+                    *full_text = None;
+                    *full_shown_lines = None;
+                    *full_load_pending = false;
                     *live = String::new();
                     *expanded = false;
                     *output_expanded = false;
@@ -799,6 +821,11 @@ impl AgentexApp {
                 output,
                 output_view,
                 output_expanded,
+                full_output: _,
+                output_total,
+                full_text,
+                full_shown_lines,
+                full_load_pending,
                 live,
                 expanded,
                 ..
@@ -853,7 +880,7 @@ impl AgentexApp {
                             .child(summary.clone()),
                     );
                 }
-                if let Some(d) = diff {
+                if let Some(d) = &**diff {
                     row = row
                         .child(
                             div()
@@ -916,7 +943,7 @@ impl AgentexApp {
                     None => row.on_click(cx.listener(move |this, _, _, cx| toggle(this, cx))),
                 };
                 let mut col = v_flex().w_full().gap_1().child(row);
-                if let (Some(d), true) = (diff, *expanded) {
+                if let (Some(d), true) = (diff.as_ref(), *expanded) {
                     col = col.child(d.render(cx));
                 }
                 // Running output keeps streaming. A finished row hides its
@@ -926,13 +953,18 @@ impl AgentexApp {
                     col = col.child(output_box(&last_lines(live, LIVE_LINES), false, &p, cx));
                 }
                 let show_output = diff.is_none() || failed;
-                if let (Some((content, is_error)), true, true) = (output, *expanded, show_output) {
-                    let (preview, line_count) = output_view
-                        .as_ref()
-                        .map(|(p, n)| (p.as_str(), *n))
-                        .unwrap_or(("", 0));
+                if let (Some((_, is_error)), true, true) = (output, *expanded, show_output) {
+                    let (preview, line_count) = match output_view.as_ref() {
+                        Some((text, count)) => (text.as_str(), *count),
+                        _ => ("", 0),
+                    };
+                    let total = output_total.unwrap_or(line_count);
+                    if total > 0 {
+                        let note = format!("{total} lines");
+                        col = col.child(div().text_xs().text_color(p.faint).child(note));
+                    }
                     let text = if *output_expanded {
-                        content.as_str()
+                        full_text.as_deref().unwrap_or(preview)
                     } else {
                         preview
                     };
@@ -941,9 +973,34 @@ impl AgentexApp {
                         *is_error,
                         &p,
                         cx,
-                        (*output_expanded).then_some(line_count.min(MAX_EXPANDED_LINES)),
+                        (*output_expanded).then_some(
+                            full_shown_lines
+                                .unwrap_or(line_count)
+                                .min(MAX_EXPANDED_LINES),
+                        ),
+                        Some(ix),
                     ));
-                    if line_count > PREVIEW_LINES {
+                    if let Some(shown) = full_shown_lines
+                        && *shown < total
+                    {
+                        col = col.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.faint)
+                                .child(format!("Showing last {shown} of {total} lines")),
+                        );
+                    }
+                    if *full_load_pending {
+                        col = col.child(
+                            div()
+                                .text_xs()
+                                .text_color(p.faint)
+                                .child("Loading full output…"),
+                        );
+                    }
+                    if line_count > PREVIEW_LINES
+                        || output_total.is_some_and(|total| total > line_count)
+                    {
                         let label = if *output_expanded {
                             "Show less"
                         } else {
@@ -959,9 +1016,63 @@ impl AgentexApp {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if let Some(Item::Tool {
-                                        output_expanded, ..
-                                    }) = this.shown_items_mut().get_mut(ix)
+                                    let (expanded, saved, pending) = this
+                                        .shown_items()
+                                        .get(ix)
+                                        .map(|item| match item {
+                                            Item::Tool {
+                                                output_expanded,
+                                                full_output,
+                                                full_load_pending,
+                                                ..
+                                            } => (
+                                                *output_expanded,
+                                                full_output.clone(),
+                                                *full_load_pending,
+                                            ),
+                                            _ => (false, None, false),
+                                        })
+                                        .unwrap_or((false, None, false));
+                                    if !expanded && let Some(path) = saved {
+                                        if let Some(Item::Tool {
+                                            output_expanded,
+                                            full_load_pending,
+                                            ..
+                                        }) = this.shown_items_mut().get_mut(ix)
+                                        {
+                                            *full_load_pending = true;
+                                            *output_expanded = true;
+                                        }
+                                        cx.notify();
+                                        cx.spawn(async move |this, cx| {
+                                            let result = cx
+                                                .background_spawn(async move {
+                                                    agentex_core::tools::output::read_tail(&path)
+                                                })
+                                                .await;
+                                            this.update(cx, |this, cx| {
+                                                if let Some(Item::Tool {
+                                                    full_text,
+                                                    full_shown_lines,
+                                                    full_load_pending,
+                                                    ..
+                                                }) = this.shown_items_mut().get_mut(ix)
+                                                {
+                                                    *full_load_pending = false;
+                                                    if let Ok(full) = result {
+                                                        *full_text = Some(full.text);
+                                                        *full_shown_lines = Some(full.shown_lines);
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            })
+                                            .ok();
+                                        })
+                                        .detach();
+                                    } else if !pending
+                                        && let Some(Item::Tool {
+                                            output_expanded, ..
+                                        }) = this.shown_items_mut().get_mut(ix)
                                     {
                                         *output_expanded = !*output_expanded;
                                         cx.notify();
@@ -1225,10 +1336,17 @@ pub(crate) fn items_from_history(
                         .then(|| agentex_core::subagents::color(cwd, input))
                         .flatten(),
                     // The file has changed since; rebuild from the call's arguments.
-                    diff: diff::from_input(name, input).and_then(|d| DiffView::new(&d, false, cx)),
+                    diff: Box::new(
+                        diff::from_input(name, input).and_then(|d| DiffView::new(&d, false, cx)),
+                    ),
                     output: None,
-                    output_view: None,
+                    output_view: Box::new(None),
                     output_expanded: false,
+                    full_output: None,
+                    output_total: None,
+                    full_text: None,
+                    full_shown_lines: None,
+                    full_load_pending: false,
                     live: String::new(),
                     started: Instant::now(),
                     expanded: false,
@@ -1239,6 +1357,7 @@ pub(crate) fn items_from_history(
                         tool_use_id,
                         content,
                         is_error,
+                        output: metadata,
                         ..
                     },
                 ) => {
@@ -1247,14 +1366,27 @@ pub(crate) fn items_from_history(
                             id,
                             output,
                             output_view,
+                            full_output: saved_output,
+                            output_total,
+                            full_text,
+                            full_shown_lines,
+                            full_load_pending,
                             ..
                         } = item
                             && id == tool_use_id
                         {
-                            let content = agentex_core::agent::unframe_handback(content);
-                            *output_view =
-                                Some((output_preview(&content), content.lines().count()));
+                            let content =
+                                display_output(&agentex_core::agent::unframe_handback(content));
+                            **output_view =
+                                Some((output_preview_tail(&content), content.lines().count()));
                             *output = Some((content, *is_error));
+                            if let Some(metadata) = metadata {
+                                *saved_output = metadata.full_output.clone();
+                                *output_total = metadata.total_lines;
+                            }
+                            *full_text = None;
+                            *full_shown_lines = None;
+                            *full_load_pending = false;
                             break;
                         }
                     }
@@ -1268,7 +1400,7 @@ pub(crate) fn items_from_history(
 
 /// Tool output in a muted mono box.
 fn output_box(text: &str, error: bool, p: &Palette, cx: &App) -> AnyElement {
-    output_box_with_cap(text, error, p, cx, None)
+    output_box_with_cap(text, error, p, cx, None, None)
 }
 
 fn output_box_with_cap(
@@ -1277,6 +1409,7 @@ fn output_box_with_cap(
     p: &Palette,
     cx: &App,
     max_lines: Option<usize>,
+    scroll_id: Option<usize>,
 ) -> AnyElement {
     let row = cx.theme().mono_font_size * 1.6;
     let box_ = div()
@@ -1289,9 +1422,14 @@ fn output_box_with_cap(
         .text_color(if error { cx.theme().danger } else { p.muted })
         .child(text.to_string());
     if let Some(lines) = max_lines {
-        box_.max_h(row * lines as f32 + px(16.))
-            .overflow_y_scrollbar()
-            .into_any_element()
+        let box_ = box_.max_h(row * lines as f32 + px(16.));
+        if let Some(id) = scroll_id {
+            box_.id(("tool-output-scroll", id))
+                .overflow_y_scrollbar()
+                .into_any_element()
+        } else {
+            box_.overflow_y_scrollbar().into_any_element()
+        }
     } else {
         box_.into_any_element()
     }
@@ -1305,14 +1443,39 @@ const MAX_EXPANDED_LINES: usize = 80;
 
 /// The folded view of a finished tool result. Keep the end: build summaries,
 /// test results and errors tend to be there.
-pub(crate) fn output_preview(s: &str) -> String {
+pub(crate) fn output_preview_tail(s: &str) -> String {
     let lines: Vec<&str> = s.lines().collect();
     let shown = last_lines(s, PREVIEW_LINES);
+    let shown_count = shown.lines().count();
     if lines.len() <= PREVIEW_LINES {
         shown
     } else {
-        format!("… {} earlier lines\n{shown}", lines.len() - PREVIEW_LINES)
+        format!("… {} earlier lines\n{shown}", lines.len() - shown_count)
     }
+}
+
+/// Show the trimmed tail, not model-facing capture metadata.
+fn display_output(mut text: &str) -> String {
+    let is_internal = |line: &str| {
+        line.starts_with("[bash output trimmed:")
+            || line.starts_with("[bash-output.txt")
+            || line.starts_with("[counts above are for this returned chunk")
+    };
+    while let Some(first) = text.lines().next() {
+        if is_internal(first) {
+            text = text.split_once('\n').map_or("", |(_, rest)| rest);
+        } else {
+            break;
+        }
+    }
+    while let Some((rest, last)) = text.rsplit_once('\n') {
+        if is_internal(last) {
+            text = rest;
+        } else {
+            break;
+        }
+    }
+    text.to_string()
 }
 
 pub(crate) fn first_lines(s: &str, n: usize) -> String {
@@ -1334,8 +1497,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        Kind, PREVIEW_LINES, Row, duration_label, group, layout, output_preview, summarize_tools,
-        tool_verb,
+        Kind, PREVIEW_LINES, Row, display_output, duration_label, group, layout,
+        output_preview_tail, summarize_tools, tool_verb,
     };
     use Kind::*;
 
@@ -1345,7 +1508,7 @@ mod tests {
             .map(|i| format!("line {i}"))
             .collect::<Vec<_>>()
             .join("\n");
-        let preview = output_preview(&text);
+        let preview = output_preview_tail(&text);
         assert!(preview.starts_with("… 92 earlier lines\nline 92"));
         assert_eq!(preview.lines().count(), PREVIEW_LINES + 1);
         assert!(preview.ends_with("line 99"));
@@ -1353,11 +1516,17 @@ mod tests {
 
     #[test]
     fn short_finished_output_is_not_folded() {
-        assert_eq!(output_preview("one\ntwo\nthree"), "one\ntwo\nthree");
+        assert_eq!(output_preview_tail("one\ntwo\nthree"), "one\ntwo\nthree");
         assert_eq!(
-            output_preview("last line without newline"),
+            output_preview_tail("last line without newline"),
             "last line without newline"
         );
+    }
+
+    #[test]
+    fn display_output_hides_model_facing_capture_headers() {
+        let text = "[bash output trimmed: kept 1 of 2 lines]\n[bash-output.txt offset 0]\nreal output\n[counts above are for this returned chunk, including its shell status; read the full file at line offset 0.]";
+        assert_eq!(display_output(text), "real output");
     }
 
     #[test]

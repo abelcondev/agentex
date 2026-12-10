@@ -154,6 +154,13 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let available = window.viewport_size().width
+            - if self.side.open {
+                self.side.width
+            } else {
+                px(0.)
+            };
+        let narrow = available < px(468.);
         let in_agent = self.shown_agent().is_some();
         let home = !in_agent && self.items.is_empty() && !self.running;
         // Inside an agent too, the composer talks to the main agent.
@@ -191,7 +198,7 @@ impl AgentexApp {
                         .max_w(px(720.))
                         .gap_2()
                         .children(self.render_card(cx))
-                        .child(self.render_composer(true, cx)),
+                        .child(self.render_composer(true, narrow, cx)),
                 )
                 .into_any_element();
         }
@@ -265,7 +272,7 @@ impl AgentexApp {
                     .children(self.render_todos(cx).filter(|_| !in_agent))
                     .children(self.render_card(cx))
                     .children(self.render_queued(cx).filter(|_| !in_agent))
-                    .child(self.render_composer(false, cx)),
+                    .child(self.render_composer(false, narrow, cx)),
             )
             .into_any_element()
     }
@@ -273,7 +280,12 @@ impl AgentexApp {
     /// ZCode's composer: a rounded card with the prompt and, under it, the
     /// attach button, mode, context use, model and send. On the home
     /// screen a strip on top picks the project.
-    fn render_composer(&self, home: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer(
+        &self,
+        home: bool,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = style::palette(cx);
         let this = cx.entity().downgrade();
         let context = if self.popup_open() {
@@ -308,7 +320,7 @@ impl AgentexApp {
                             },
                         ),
                     ))
-                    .child(self.render_composer_bar(&p, cx)),
+                    .child(self.render_composer_bar(&p, narrow, cx)),
             );
         div()
             .key_context(context.as_str())
@@ -408,7 +420,12 @@ impl AgentexApp {
     }
 
     /// The row under the prompt.
-    fn render_composer_bar(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer_bar(
+        &self,
+        p: &Palette,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let mode = self.mode;
         let (title, _, icon) = mode_info(mode);
@@ -416,10 +433,10 @@ impl AgentexApp {
             .ghost()
             .small()
             .icon(icon)
-            .label(title)
+            .when(!narrow, |b| b.label(title))
             .dropdown_caret(true)
             .when(mode == Mode::Bypass, |b| b.text_color(p.warning))
-            .tooltip("Permission mode (Shift+Tab)")
+            .tooltip(format!("{title} — Permission mode (Shift+Tab)"))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let this = this.clone();
                 move |menu, _, cx| {
@@ -497,9 +514,10 @@ impl AgentexApp {
             Button::new("model")
                 .ghost()
                 .small()
-                .label(model_label)
+                .icon(Lucide::Brain)
+                .when(!narrow, |b| b.label(&model_label))
                 .dropdown_caret(true)
-                .tooltip("Model and reasoning effort")
+                .tooltip(format!("{model_label} — Model and reasoning effort"))
                 .dropdown_menu_with_anchor(Anchor::BottomRight, {
                     let this = this.clone();
                     move |menu, _, cx| {
@@ -567,19 +585,35 @@ impl AgentexApp {
             usage: self.usage,
         };
         let pct = info.fraction() * 100.;
-        let ring = HoverCard::new("context-usage")
-            .anchor(Anchor::BottomRight)
-            .open_delay(std::time::Duration::from_millis(100))
-            .close_delay(std::time::Duration::from_millis(150))
-            .trigger(
-                div().id("context-ring-trigger").flex_none().px_1().child(
-                    ProgressCircle::new("context-ring")
-                        .value(pct)
-                        .size(px(16.))
-                        .color(if pct >= 80. { p.warning } else { p.muted }),
-                ),
-            )
-            .content(move |_, _, cx| context_card(&info, cx));
+        let ring = if narrow {
+            div()
+                .id("context-ring-trigger")
+                .flex_none()
+                .child(
+                    Icon::new(Lucide::CircleGauge)
+                        .xsmall()
+                        .text_color(if pct >= 80. { p.warning } else { p.muted }),
+                )
+                .tooltip(move |window, cx| {
+                    Tooltip::new(format!("Context: {:.0}% used", pct)).build(window, cx)
+                })
+                .into_any_element()
+        } else {
+            HoverCard::new("context-usage")
+                .anchor(Anchor::BottomRight)
+                .open_delay(std::time::Duration::from_millis(100))
+                .close_delay(std::time::Duration::from_millis(150))
+                .trigger(
+                    div().id("context-ring-trigger").flex_none().px_1().child(
+                        ProgressCircle::new("context-ring")
+                            .value(pct)
+                            .size(px(16.))
+                            .color(if pct >= 80. { p.warning } else { p.muted }),
+                    ),
+                )
+                .content(move |_, _, cx| context_card(&info, cx))
+                .into_any_element()
+        };
         let can_send =
             !self.input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
         let send = if self.running && !can_send && self.views.shown().is_none() {
@@ -633,10 +667,10 @@ impl AgentexApp {
                             Followup::Queue => Lucide::ListTodo,
                             Followup::Guide => Lucide::CornerDownRight,
                         })
-                        .label(match self.followup {
+                        .when(!narrow, |b| b.label(match self.followup {
                             Followup::Queue => "Queue",
                             Followup::Guide => "Guide",
-                        })
+                        }))
                         .tooltip(match self.followup {
                             Followup::Queue => {
                                 "Messages sent now wait for the next turn. Click to guide the running turn instead."

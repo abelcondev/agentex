@@ -155,18 +155,48 @@ impl LineSplitter {
         self.pending.extend_from_slice(bytes);
         let cut = match self.pending.iter().rposition(|&b| b == b'\n') {
             Some(nl) => nl + 1,
-            None if self.pending.len() >= MAX_PENDING_BYTES => self.pending.len(),
+            None if self.pending.len() >= MAX_PENDING_BYTES => {
+                let cut = self.pending.len() - MAX_PENDING_BYTES;
+                match std::str::from_utf8(&self.pending[..cut]) {
+                    Ok(_) => cut,
+                    Err(error) if error.error_len().is_some() => error.valid_up_to(),
+                    Err(_) => cut,
+                }
+            }
             None => return,
         };
         let rest = self.pending.split_off(cut);
-        on_output(&String::from_utf8_lossy(&self.pending));
+        Self::emit(&self.pending, on_output);
         self.pending = rest;
     }
-
     fn finish(&mut self, on_output: &mut (dyn FnMut(&str) + Send)) {
-        if !self.pending.is_empty() {
-            on_output(&String::from_utf8_lossy(&self.pending));
-            self.pending.clear();
+        Self::emit(&self.pending, on_output);
+        self.pending.clear();
+    }
+
+    /// Decode complete UTF-8 sequences, retaining a split character for the
+    /// next read instead of replacing it in the user's and model's output.
+    fn emit(bytes: &[u8], on_output: &mut (dyn FnMut(&str) + Send)) {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => {
+                if !text.is_empty() {
+                    on_output(text);
+                }
+            }
+            Err(error) => {
+                let end = if error.error_len().is_some() {
+                    error.valid_up_to() + error.error_len().unwrap()
+                } else {
+                    error.valid_up_to()
+                };
+                if end > 0 {
+                    on_output(&String::from_utf8_lossy(&bytes[..end]));
+                }
+                if error.error_len().is_none() {
+                    // Keep an incomplete trailing character for the next read.
+                    debug_assert!(!bytes[end..].contains(&b'\n'));
+                }
+            }
         }
     }
 }
@@ -254,9 +284,11 @@ async fn run_inner(
                 buf.extend_from_slice(&chunk[..keep]);
                 omitted += n - keep;
                 if let Some(file) = &mut transcript { file.write(&chunk[..n]); }
-                let text = String::from_utf8_lossy(&chunk[..n]);
-                capture.push(&text);
-                lines.push(&chunk[..n], on_output);
+                let mut emit = |text: &str| {
+                    capture.push(text);
+                    on_output(text);
+                };
+                lines.push(&chunk[..n], &mut emit);
             }
             status = child.wait(), if !open => {
                 let status = status?;
@@ -264,7 +296,12 @@ async fn run_inner(
             }
         }
     };
-    lines.finish(on_output);
+    let mut emit = |text: &str| {
+        capture.push(text);
+        on_output(text);
+    };
+    lines.finish(&mut emit);
+    drop(emit);
     capture.push(&ending);
     if let Some(file) = &mut transcript {
         file.finish(&ending);
@@ -277,7 +314,9 @@ async fn run_inner(
         out.push_str(&format!("\n… [{omitted} more bytes of output omitted]"));
     }
     if !ending.is_empty() {
-        out.push('\n');
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
         out.push_str(&ending);
     }
     let path = transcript
@@ -545,11 +584,16 @@ impl Shells {
             bail!("no background shell '{id}'{}", state.list_hint());
         };
         let full_output = shell.full_output.clone();
-        let line_offset = shell.output.lock().unwrap().lines;
-        let (new, dropped, exit) = {
+        let (line_offset, new, dropped, exit) = {
             let mut buf = shell.output.lock().unwrap();
+            let from = buf.read.max(buf.start) - buf.start;
+            let start = buf.lines
+                - buf.text[from..]
+                    .bytes()
+                    .filter(|&byte| byte == b'\n')
+                    .count();
             let (new, dropped) = buf.take_new();
-            (new, dropped, buf.exit.clone())
+            (start, new, dropped, buf.exit.clone())
         };
         let mut out = String::new();
         if dropped > 0 {
@@ -1049,6 +1093,64 @@ mod tests {
     }
 
     #[test]
+    fn output_offsets_are_the_starting_line_of_each_chunk() {
+        let mut buf = OutputBuf::default();
+        buf.push("one\ntwo\n");
+        assert_eq!(buf.lines, 2);
+        buf.take_new();
+        buf.push("three\nfour\n");
+        assert_eq!(buf.lines, 4);
+        buf.take_new();
+        buf.push("five");
+        assert_eq!(buf.lines, 4);
+    }
+
+    #[tokio::test]
+    async fn read_with_file_reports_the_chunks_starting_line() {
+        let shells = Shells::default();
+        let id = shells
+            .start(
+                "printf 'one\\ntwo\\n'; sleep 1; printf 'three\\n'; sleep 30",
+                &std::env::temp_dir(),
+            )
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while shells.0.lock().unwrap().running[&id]
+            .output
+            .lock()
+            .unwrap()
+            .lines
+            < 2
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "first chunk missing"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (first, _, offset) = shells.read_with_file(&id).unwrap();
+        assert_eq!(first, "one\ntwo\n[shell_1 still running]");
+        assert_eq!(offset, 0);
+        while shells.0.lock().unwrap().running[&id]
+            .output
+            .lock()
+            .unwrap()
+            .lines
+            < 3
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "second chunk missing"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (second, _, offset) = shells.read_with_file(&id).unwrap();
+        assert_eq!(second, "three\n[shell_1 still running]");
+        assert_eq!(offset, 2);
+        shells.kill(&id).unwrap();
+    }
+
+    #[test]
     fn outcomes_use_zcodes_wording() {
         assert_eq!(Outcome::Code(0).status().1, "completed (exit code 0)");
         assert_eq!(Outcome::Code(2).status().1, "failed with exit code 2");
@@ -1079,5 +1181,44 @@ mod tests {
             "{}",
             &out[out.len() - 80..]
         );
+    }
+    #[test]
+    fn preserves_utf8_across_raw_read_boundaries() {
+        for character in ["✓", "─", "é", "界"] {
+            let encoded = character.as_bytes();
+            for split in 1..encoded.len() {
+                let mut splitter = LineSplitter {
+                    pending: Vec::new(),
+                };
+                let mut output = String::new();
+                splitter.push(&encoded[..split], &mut |s| output.push_str(s));
+                assert_eq!(output, "");
+                splitter.push(&encoded[split..], &mut |s| output.push_str(s));
+                splitter.finish(&mut |s| output.push_str(s));
+                assert_eq!(output, character);
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_utf8_at_the_pending_limit() {
+        for character in ["✓", "─", "é", "界"] {
+            for split in 1..character.len() {
+                let mut splitter = LineSplitter {
+                    pending: Vec::new(),
+                };
+                let mut output = String::new();
+                let mut bytes = vec![b'a'; MAX_PENDING_BYTES + split - 1];
+                bytes.extend_from_slice(character.as_bytes());
+                splitter.push(&bytes, &mut |s| output.push_str(s));
+                let before_finish = output.len();
+                assert!(output.is_char_boundary(before_finish));
+                splitter.finish(&mut |s| output.push_str(s));
+                assert_eq!(
+                    output,
+                    format!("{}{}", "a".repeat(MAX_PENDING_BYTES + split - 1), character)
+                );
+            }
+        }
     }
 }

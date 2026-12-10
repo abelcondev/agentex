@@ -12,7 +12,7 @@ pub const TRIM_LINES: usize = 80;
 pub const TRIM_BYTES: usize = 24 << 10;
 const CONTEXT_LINES: usize = 2;
 const TAIL_LINES: usize = 30;
-const MAX_KEPT_LINES: usize = 120;
+const MAX_FAILURE_WINDOWS: usize = 22;
 const MAX_TRIMMED_BYTES: usize = 24 << 10;
 const MAX_LINE_BYTES: usize = MAX_TRIMMED_BYTES;
 const MAX_FILE_BYTES: u64 = 32 << 20;
@@ -102,8 +102,75 @@ pub fn save(text: &str, dir: &Path) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// A bounded view of a saved transcript, with its real file totals.
+pub struct FullOutput {
+    pub text: String,
+    pub total_lines: usize,
+    pub total_bytes: usize,
+    pub shown_lines: usize,
+}
+
+/// Read at most the last 2,000 lines / 256 KiB of a saved transcript.
+/// Reading happens off the UI thread; the file itself is never modified.
+pub fn read_tail(path: &Path) -> std::io::Result<FullOutput> {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+
+    const MAX_TAIL_LINES: usize = 2_000;
+    const MAX_TAIL_BYTES: usize = 256 << 10;
+    let mut file = File::open(path)?;
+    let total_bytes = file.metadata()?.len();
+    let mut total_lines = 0;
+    let mut lines = BufReader::new(file).lines();
+    for line in lines.by_ref() {
+        let _ = line?;
+        total_lines += 1;
+    }
+    file = File::open(path)?;
+    file.seek(SeekFrom::End(0))?;
+    let start = total_bytes.saturating_sub(MAX_TAIL_BYTES as u64) as usize;
+    file.seek(SeekFrom::Start(start as u64))?;
+    let mut tail = Vec::new();
+    file.take(total_bytes - start as u64)
+        .read_to_end(&mut tail)?;
+    if start > 0 {
+        if let Some(cut) = tail.iter().position(|&b| b == b'\n') {
+            tail.drain(..=cut);
+        } else {
+            tail.clear();
+        }
+    }
+    let mut shown_lines = String::from_utf8_lossy(&tail).lines().count();
+    if shown_lines > MAX_TAIL_LINES {
+        let mut cut = 0;
+        let mut seen = 0;
+        for (i, &byte) in tail.iter().enumerate() {
+            if byte == b'\n' {
+                seen += 1;
+                if seen == shown_lines - MAX_TAIL_LINES {
+                    cut = i + 1;
+                    break;
+                }
+            }
+        }
+        tail.drain(..cut);
+        shown_lines = MAX_TAIL_LINES;
+    }
+    Ok(FullOutput {
+        text: String::from_utf8_lossy(&tail).into_owned(),
+        total_lines,
+        total_bytes: total_bytes as usize,
+        shown_lines,
+    })
+}
+
 pub fn needs_trim(text: &str) -> bool {
     text.len() > TRIM_BYTES || text.lines().take(TRIM_LINES + 1).count() > TRIM_LINES
+}
+
+#[derive(Default)]
+struct FailureWindow {
+    lines: Vec<(usize, String)>,
+    error_line: usize,
 }
 
 /// Streaming capture of the real totals, the last lines, and sampled failures.
@@ -113,11 +180,8 @@ pub struct Capture {
     total_lines: usize,
     total_bytes: usize,
     tail: VecDeque<String>,
-    failures: Vec<usize>,
-    failure_count: usize,
-    selected: BTreeMap<usize, String>,
+    failure_windows: VecDeque<FailureWindow>,
     recent: VecDeque<(usize, String)>,
-    context_until: usize,
     pending: String,
 }
 
@@ -125,13 +189,15 @@ impl Capture {
     pub fn push(&mut self, text: &str) {
         self.total_bytes += text.len();
         self.pending.push_str(text);
-        while let Some(nl) = self.pending.find('\n') {
-            let mut line = self.pending[..nl].to_string();
+        if let Some(nl) = self.pending.rfind('\n') {
+            let complete = self.pending[..nl].to_string();
             self.pending.drain(..=nl);
-            if line.ends_with('\r') {
-                line.pop();
+            for mut line in complete.split('\n').map(str::to_string) {
+                if line.ends_with('\r') {
+                    line.pop();
+                }
+                self.line(line);
             }
-            self.line(line);
         }
         // Bound a single enormous line while retaining its useful end.
         if self.pending.len() > MAX_LINE_BYTES * 4 {
@@ -148,21 +214,27 @@ impl Capture {
         let index = self.total_lines;
         self.total_lines += 1;
         if looks_like_failure(&line) {
-            let room = MAX_KEPT_LINES.saturating_sub(TAIL_LINES);
-            if self.failures.len() < room {
-                self.failures.push(index);
-            } else if room > 0 {
-                let slot = (self.failure_count * 7919) % room;
-                self.failures[slot] = index;
+            let mut window: Vec<_> = self
+                .recent
+                .iter()
+                .rev()
+                .take(CONTEXT_LINES)
+                .rev()
+                .cloned()
+                .collect();
+            window.push((index, line.clone()));
+            let window = FailureWindow {
+                lines: window,
+                error_line: index,
+            };
+            self.failure_windows.push_back(window);
+            if self.failure_windows.len() > MAX_FAILURE_WINDOWS {
+                self.failure_windows.pop_front();
             }
-            self.failure_count += 1;
-            for (i, text) in self.recent.iter().rev().take(CONTEXT_LINES).rev() {
-                self.selected.insert(*i, text.clone());
-            }
-            self.context_until = index + CONTEXT_LINES;
-        }
-        if index <= self.context_until && self.failure_count > 0 {
-            self.selected.insert(index, line.clone());
+        } else if let Some(window) = self.failure_windows.back_mut()
+            && index <= window.error_line + CONTEXT_LINES
+        {
+            window.lines.push((index, line.clone()));
         }
         self.recent.push_back((index, line.clone()));
         if self.recent.len() > CONTEXT_LINES + 1 {
@@ -186,8 +258,22 @@ impl Capture {
         self.total_bytes > TRIM_BYTES || self.total_lines > TRIM_LINES
     }
 
+    pub fn total_lines(&self) -> usize {
+        self.total_lines
+    }
+
+    fn selected(&self) -> BTreeMap<usize, String> {
+        let mut lines = BTreeMap::new();
+        for window in &self.failure_windows {
+            for (index, line) in &window.lines {
+                lines.insert(*index, line.clone());
+            }
+        }
+        lines
+    }
+
     pub fn text(&self) -> String {
-        let mut lines = self.selected.clone();
+        let mut lines = self.selected();
         for (offset, line) in self.tail.iter().enumerate() {
             lines.insert(self.total_lines - self.tail.len() + offset, line.clone());
         }
@@ -209,7 +295,7 @@ impl Capture {
     }
 
     pub fn render(&self, path: &Path) -> String {
-        let mut lines = self.selected.clone();
+        let mut lines = self.selected();
         for (offset, line) in self.tail.iter().enumerate() {
             lines.insert(self.total_lines - self.tail.len() + offset, line.clone());
         }
@@ -218,31 +304,20 @@ impl Capture {
 }
 
 fn render(lines: BTreeMap<usize, String>, total: usize, bytes: usize, path: &Path) -> String {
-    let mut lines: BTreeMap<_, _> = lines.into_iter().collect();
-    loop {
-        let gaps = lines
-            .keys()
-            .zip(lines.keys().skip(1))
-            .filter(|(a, b)| **b != **a + 1)
-            .count();
-        if lines.len() + gaps <= MAX_KEPT_LINES {
-            break;
-        }
-        let tail_start = total.saturating_sub(TAIL_LINES);
-        let remove = lines.keys().find(|i| **i < tail_start).copied();
-        let Some(remove) = remove else { break };
-        lines.remove(&remove);
-    }
+    let lines: Vec<_> = lines.into_iter().collect();
     let kept = lines.len();
-    let omitted = total - kept;
-    let kept_bytes: usize = lines.values().map(String::len).sum();
+    let total = total.max(kept);
+    let omitted = total.saturating_sub(kept);
+    let kept_bytes: usize = lines.iter().map(|(_, line)| line.len()).sum();
     let omitted_bytes = bytes.saturating_sub(kept_bytes);
     let mut out = format!(
         "[bash output trimmed: kept {kept} of {total} lines; omitted {omitted} lines ({omitted_bytes} bytes). Full output: {}. Use read with offset/limit to inspect it.]",
         path.display()
     );
     let mut previous = None;
-    let mut markers = 0usize;
+    if lines.first().is_some_and(|(i, _)| *i > 0) {
+        out.push_str("\n… [output omitted]");
+    }
     let mut remaining = MAX_TRIMMED_BYTES;
     let mut selected_left = kept;
     for (i, line) in lines {
@@ -250,7 +325,6 @@ fn render(lines: BTreeMap<usize, String>, total: usize, bytes: usize, path: &Pat
             && previous_line + 1 != i
         {
             out.push_str("\n… [output omitted]");
-            markers += 1;
         }
         out.push('\n');
         let line_budget = (remaining / selected_left).max(24);
@@ -266,7 +340,6 @@ fn render(lines: BTreeMap<usize, String>, total: usize, bytes: usize, path: &Pat
         }
         previous = Some(i);
     }
-    out.push_str(&format!("\n[bash output has {markers} omitted regions]"));
     out
 }
 
@@ -315,25 +388,35 @@ pub fn finish_background(
     full_output: Option<&Path>,
     dir: &Path,
     line_offset: usize,
-) -> String {
+) -> (String, Option<PathBuf>, usize) {
     if !needs_trim(&text) {
-        return text;
+        let total_lines = line_offset + text.lines().count();
+        return (text, full_output.map(Path::to_path_buf), total_lines);
     }
     let path = match full_output {
         Some(path) if path.is_file() => path.to_path_buf(),
         _ => match save(&text, dir) {
             Ok(path) => path,
-            Err(_) => return text,
+            Err(_) => return (text, None, line_offset),
         },
     };
     let mut capture = Capture::default();
     capture.push(&text);
-    let mut out = capture.finish().render(&path);
+    let capture = capture.finish();
+    let chunk_lines = capture.total_lines();
+    let total_lines = if full_output.is_some_and(|path| path.is_file()) {
+        read_tail(&path)
+            .map(|full| full.total_lines)
+            .unwrap_or(line_offset + chunk_lines)
+    } else {
+        line_offset + chunk_lines
+    };
+    let mut out = capture.render(&path);
     out.push_str(&format!(
         "\n[counts above are for this returned chunk, including its shell status; read the full file at line offset {}.]",
         line_offset
     ));
-    out
+    (out, Some(path), total_lines)
 }
 
 /// Best-effort startup cleanup, intended to run off the UI thread.
@@ -386,9 +469,10 @@ mod tests {
                 .join("\n")
         );
         assert!(!needs_trim(&text));
+        let expected = (text.clone(), None, text.lines().count());
         assert_eq!(
-            finish_background(text.clone(), None, Path::new("/unused"), 0),
-            text
+            finish_background(text, None, Path::new("/unused"), 0),
+            expected
         );
     }
 
@@ -402,7 +486,10 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("line 298\nline 299"));
-        assert!(out.lines().count() <= 150, "{} lines", out.lines().count());
+        assert!(
+            out.lines().count()
+                <= 2 * MAX_FAILURE_WINDOWS * (1 + 2 * CONTEXT_LINES) + TAIL_LINES + 15
+        );
     }
 
     #[test]
@@ -427,7 +514,8 @@ mod tests {
         assert!(needs_trim(&text));
         let out = trim(&text, &path());
         assert!(out.contains("Full output:"));
-        assert!(out.ends_with("omitted regions]"));
+        assert!(out.starts_with("[bash output trimmed:"));
+        assert!(!out.contains("omitted regions]"));
         assert!(out.contains("tail"));
         assert!(out.is_char_boundary(out.len()));
     }
@@ -440,13 +528,7 @@ mod tests {
             .join("\n");
         let out = trim(&text, &path());
         assert!(out.len() < 24 * 1024 + 512, "{} bytes", out.len());
-        assert!(
-            out.lines()
-                .nth(out.lines().count() - 2)
-                .unwrap()
-                .starts_with("199:"),
-            "{out}"
-        );
+        assert!(out.lines().last().unwrap().starts_with("199:"), "{out}");
     }
 
     #[test]
@@ -455,9 +537,45 @@ mod tests {
         lines[10] = "ERROR: early".into();
         lines[99] = "ERROR: middle".into();
         let out = trim(&lines.join("\n"), &path());
-        assert_eq!(out.matches("… [output omitted]").count(), 2, "{out}");
-        assert!(out.contains("2 omitted regions"));
-        assert!(out.lines().count() <= 150);
+        assert!(
+            out.contains("ERROR: early") && out.contains("ERROR: middle"),
+            "{out}"
+        );
+        assert!(!out.contains("omitted regions]"));
+        assert!(out.starts_with("[bash output trimmed:"));
+        let omission = "\n… [output omitted]\n";
+        assert!(out.contains(omission), "{out}");
+        assert_eq!(out.matches("… [output omitted]").count(), 3, "{out}");
+        assert!(out.contains("[bash output trimmed:"));
+        assert!(
+            out.lines().count()
+                <= 2 * MAX_FAILURE_WINDOWS * (1 + 2 * CONTEXT_LINES) + TAIL_LINES + 15
+        );
+    }
+
+    #[test]
+    fn background_no_trim_reports_the_next_line_offset() {
+        let (text, file, total) =
+            finish_background("one\ntwo\n".into(), None, Path::new("/unused"), 7);
+        assert_eq!(text, "one\ntwo\n");
+        assert_eq!(file, None);
+        assert_eq!(total, 9);
+    }
+
+    #[test]
+    fn background_trim_uses_the_real_file_totals() {
+        let dir =
+            std::env::temp_dir().join(format!("agentex-bg-output-test-{}", std::process::id()));
+        let earlier = (0..40).map(|i| format!("old {i}\n")).collect::<String>();
+        let chunk = (0..100).map(|i| format!("new {i}\n")).collect::<String>();
+        let path = save(&format!("{earlier}{chunk}"), &dir).unwrap();
+        let (out, file, total) =
+            finish_background(chunk, Some(&path), &dir, earlier.lines().count());
+        assert!(out.contains("new 99"));
+        assert!(out.contains("line offset 40"));
+        assert_eq!(file, Some(path));
+        assert_eq!(total, 140);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -483,5 +601,36 @@ mod tests {
             assert!(looks_like_failure(line), "{line}");
         }
         assert!(!looks_like_failure("everything succeeded"));
+    }
+    #[test]
+    fn read_tail_reports_real_totals_and_caps_the_tail() {
+        let dir = std::env::temp_dir().join(format!("agentex-tail-test-{}", std::process::id()));
+        let text = (0..2_100)
+            .map(|i| format!("line {i}\n"))
+            .collect::<String>();
+        let path = save(&text, &dir).unwrap();
+        let full = read_tail(&path).unwrap();
+        assert_eq!(full.total_lines, 2_100);
+        assert_eq!(full.total_bytes, text.len());
+        assert_eq!(full.shown_lines, 2_000);
+        assert!(full.text.starts_with("line 100\n"));
+        assert!(full.text.ends_with("line 2099\n"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn huge_error_stream_renders_within_a_time_bound() {
+        let text = (0..100_000)
+            .map(|i| format!("ERROR {i}\n"))
+            .collect::<String>();
+        let started = std::time::Instant::now();
+        let out = trim(&text, &path());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(out.contains("ERROR 99999"));
+        assert!(out.lines().count() <= 150);
     }
 }

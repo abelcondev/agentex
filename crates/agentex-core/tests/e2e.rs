@@ -4279,6 +4279,7 @@ async fn compaction_keeps_the_title_and_todos_across_resume() {
                 content: "ok".into(),
                 is_error: false,
                 images: Vec::new(),
+                output: None,
             }],
         },
         Message {

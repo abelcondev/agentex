@@ -18,7 +18,7 @@ use crate::image::ImageSource;
 use crate::provider::{ToolSpec, truncate};
 use crate::shell::Shells;
 
-pub(crate) mod output;
+pub mod output;
 
 const MAX_OUTPUT_CHARS: usize = 30_000;
 const DEFAULT_READ_LINES: usize = 2000;
@@ -128,6 +128,10 @@ pub struct ToolOutput {
     pub is_error: bool,
     /// Images to show the model with the result (read of an image file).
     pub images: Vec<ImageSource>,
+    /// Complete saved output, when the model received a trimmed bash view.
+    pub full_output: Option<PathBuf>,
+    /// Lines captured before trimming (bash_output reports its chunk's lines).
+    pub total_lines: Option<usize>,
 }
 
 impl ToolOutput {
@@ -137,6 +141,8 @@ impl ToolOutput {
             content,
             is_error: true,
             images: Vec::new(),
+            full_output: None,
+            total_lines: None,
         }
     }
 }
@@ -438,20 +444,29 @@ pub async fn execute(
     cancel: &CancellationToken,
     on_output: &mut (dyn FnMut(&str) + Send),
 ) -> ToolOutput {
+    if name == "bash_output" {
+        return match str_arg(input, "shell_id").and_then(|id| {
+            let (text, full_output, line_offset) = state.shells.read_with_file(id)?;
+            let (content, full_output, total_lines) = output::finish_background(
+                text,
+                full_output.as_deref(),
+                &state.output_dir,
+                line_offset,
+            );
+            let mut out = finish(Ok(content));
+            out.full_output = full_output;
+            out.total_lines = Some(total_lines);
+            Ok(out)
+        }) {
+            Ok(out) => out,
+            Err(e) => finish(Err(e)),
+        };
+    }
     let result = if input.get("__invalid_json").is_some() {
         Err(invalid_json())
     } else {
         match name {
-            "bash" => bash(input, cwd, state, cancel, on_output).await,
-            "bash_output" => str_arg(input, "shell_id").and_then(|id| {
-                let (text, full_output, line_offset) = state.shells.read_with_file(id)?;
-                Ok(output::finish_background(
-                    text,
-                    full_output.as_deref(),
-                    &state.output_dir,
-                    line_offset,
-                ))
-            }),
+            "bash" => return bash(input, cwd, state, cancel, on_output).await,
             "kill_shell" => str_arg(input, "shell_id").and_then(|id| state.shells.kill(id)),
             "read" => return read(input, cwd, state),
             "write" => write(input, cwd, state),
@@ -463,7 +478,10 @@ pub async fn execute(
             _ => Err(anyhow!("unknown tool '{name}'")),
         }
     };
-    finish(result)
+    match result {
+        Ok(out) => finish(Ok(out)),
+        Err(e) => finish(Err(e)),
+    }
 }
 
 /// Runs a [`parallel_safe`] tool without touching [`ToolState`], so it can run
@@ -494,11 +512,15 @@ pub(crate) fn finish(result: Result<String>) -> ToolOutput {
             content: cap(content),
             is_error: false,
             images: Vec::new(),
+            full_output: None,
+            total_lines: None,
         },
         Err(e) => ToolOutput {
             content: cap(format!("Error: {e:#}")),
             is_error: true,
             images: Vec::new(),
+            full_output: None,
+            total_lines: None,
         },
     }
 }
@@ -509,18 +531,23 @@ async fn bash(
     state: &mut ToolState,
     cancel: &CancellationToken,
     on_output: &mut (dyn FnMut(&str) + Send),
-) -> Result<String> {
-    let command = str_arg(input, "command")?;
+) -> ToolOutput {
+    let command = match str_arg(input, "command") {
+        Ok(command) => command,
+        Err(e) => return finish(Err(e)),
+    };
     if input["run_in_background"].as_bool() == Some(true) {
-        let id = state.shells.start_described_in(
+        return match state.shells.start_described_in(
             command,
             input["description"].as_str().unwrap_or(""),
             cwd,
             Some(&state.output_dir),
-        )?;
-        return Ok(format!(
-            "Started background shell {id}. You will be notified when it exits; read its output sooner with bash_output, stop it with kill_shell."
-        ));
+        ) {
+            Ok(id) => finish(Ok(format!(
+                "Started background shell {id}. You will be notified when it exits; read its output sooner with bash_output, stop it with kill_shell."
+            ))),
+            Err(e) => finish(Err(e)),
+        };
     }
     let timeout = input["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 600);
     let path = output::output_file(&state.output_dir).ok();
@@ -535,22 +562,27 @@ async fn bash(
     .await;
     match result {
         Ok((text, capture, saved)) => {
+            let total_lines = capture.total_lines();
             if let Some(path) = saved {
-                Ok(output::finish_foreground(text, Some(capture), &path))
+                let mut out = finish(Ok(output::finish_foreground(text, Some(capture), &path)));
+                out.full_output = Some(path);
+                out.total_lines = Some(total_lines);
+                out
             } else {
-                let _ = path;
-                Ok(if capture.needs_trim() {
+                let mut out = finish(Ok(if capture.needs_trim() {
                     capture.text()
                 } else {
                     text
-                })
+                }));
+                out.total_lines = Some(total_lines);
+                out
             }
         }
         Err(e) => {
             if let Some(path) = path {
                 let _ = std::fs::remove_file(path);
             }
-            Err(e)
+            finish(Err(e))
         }
     }
 }

@@ -1033,6 +1033,7 @@ mod tests {
                         content: "fn main() {}".into(),
                         is_error: false,
                         images: Vec::new(),
+                        output: None,
                     }],
                 },
                 assistant(vec![text("done")]),
