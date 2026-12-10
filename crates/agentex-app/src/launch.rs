@@ -242,10 +242,12 @@ pub fn initial_folder(
     cwd: Option<PathBuf>,
     home: Option<PathBuf>,
 ) -> PathBuf {
-    arg.or_else(|| cwd.filter(|d| d != Path::new("/")))
+    let path = arg
+        .or_else(|| cwd.filter(|d| d != Path::new("/")))
         .or_else(last_folder)
         .or(home)
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::path::absolute(&path).unwrap_or(path)
 }
 
 #[cfg(test)]
@@ -281,6 +283,23 @@ mod tests {
         assert_eq!(
             initial_folder(None, p("/cwd"), p("/home")),
             PathBuf::from("/cwd")
+        );
+    }
+
+    #[test]
+    fn initial_folder_is_absolute_without_resolving_symlinks() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        assert_eq!(
+            initial_folder(p("."), None, None),
+            std::path::absolute(".").unwrap()
+        );
+        assert_eq!(
+            initial_folder(p("../repo"), None, None),
+            std::path::absolute("../repo").unwrap()
+        );
+        assert_eq!(
+            initial_folder(p("/tmp/link/../repo"), None, None),
+            PathBuf::from("/tmp/link/../repo")
         );
     }
 

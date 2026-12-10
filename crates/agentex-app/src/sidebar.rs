@@ -542,9 +542,16 @@ impl AgentexApp {
     /// Puts a folder back in the task list, if it was taken out.
     pub(crate) fn unhide_project(&mut self, cwd: &Path, cx: &mut Context<Self>) {
         let mut targets = vec![cwd.to_path_buf()];
-        if let Some(linked) = self.worktrees.linked(cwd) {
+        // A new worktree may have no cached folder yet at startup. This is an
+        // event handler, not rendering, so resolve its mapping directly.
+        if let Some(linked) = self
+            .worktrees
+            .linked(cwd)
+            .or_else(|| crate::worktree::linked_worktree(cwd))
+        {
             targets.push(linked.main_cwd);
         }
+        let mut changed = false;
         for target in targets {
             if let Some(hidden) = self
                 .hidden_folders
@@ -553,9 +560,12 @@ impl AgentexApp {
                 .cloned()
             {
                 self.hidden_folders = launch::unhide_folder(&hidden);
+                changed = true;
             }
         }
-        self.refresh_sessions();
+        if changed {
+            self.refresh_sessions();
+        }
         cx.notify();
     }
 

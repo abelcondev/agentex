@@ -1762,7 +1762,7 @@ impl AgentexApp {
                 .bg(p.selected)
                 .when(matches(current), |d| {
                     d.child(div().flex_1().text_sm().child(format!("⑂ {current}")))
-                        .when(snapshot.is_some_and(|s| s.dirty), |d| {
+                        .when(snapshot.is_some_and(|s| s.dirty == Some(true)), |d| {
                             d.child(
                                 div()
                                     .id("dirty-dot")
@@ -1971,7 +1971,7 @@ impl AgentexApp {
                                 .truncate()
                                 .child(header.branch.clone()),
                         )
-                        .when(header.dirty, |d| {
+                        .when(header.dirty == Some(true), |d| {
                             d.child(div().size(px(6.)).rounded_full().bg(p.warning))
                         }),
                 )
@@ -2276,8 +2276,9 @@ fn main() {
         std::env::current_dir().ok(),
         std::env::var_os("HOME").map(PathBuf::from),
     );
-    // Keep the user's raw spelling for display and future project actions.
-    // Canonical identities are computed separately by the worktree cache.
+    // Keep the user's spelling, but never persist a folder relative to a
+    // future bundled launch's working directory. Do not resolve symlinks.
+    let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
     launch::remember_folder(&cwd);
     snapshot::start_from_env();
 
