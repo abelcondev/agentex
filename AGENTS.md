@@ -6,15 +6,14 @@ How coding agents (agentex, Claude Code, others) work in this repo. The orchestr
 
 ### Supervised (default)
 
-Each of these needs the user's explicit OK, naming the item ("sube la rama X", "fusiona #191"):
+An agent working on a task may, without asking, carry it to a mergeable PR: push the task's own branch, open its PR, and push new commits to that PR to fix CI or answer review. The user steps in only for real decisions, or when something fails three times. This lets the user hand off several tasks at once instead of finishing one before starting the next.
 
-- pushing a branch
-- opening a PR, or pushing new commits to an existing PR
+Each of these still needs the user's explicit OK, naming the item ("fusiona #191"):
+
 - merging a PR
 - cutting a release
 - creating or closing issues
-
-Approving a plan ("dale") approves the code work only, not pushing or opening a PR.
+- pushing anything other than the task's own branch
 
 ### Autonomous
 
