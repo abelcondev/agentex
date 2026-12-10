@@ -32,6 +32,7 @@ Starts when the user says so (e.g. "me voy, modo autónomo") and ends when they 
 - **One git worktree per task**, on its own branch from `origin/main`. The user's main checkout is theirs: agents don't switch its branch or work in it.
 - **Subagents run in the background**, so the user can keep talking to the orchestrator. Subagents commit locally only; the orchestrator does pushes, PRs and merges.
 - **Wait for CI to pass before any merge**, in both modes.
+- **Run `scripts/app-check.sh` before asking to merge a PR**: the task agent runs it from its worktree once the PR's head is pushed. It builds, lints and tests `agentex-app` locally and posts the `app (local)` status on the PR, since CI only runs the macOS `app` job on `main`. A merge needs both `core` and `app (local)` green.
 - **QA with a copy of the user's data**: run the app with `AGENTEX_DATA_DIR` pointing at a copy of `~/.local/share/agentex`, never the real one. Prompts sent during QA still reach real providers.
 - **No agent attribution**: no `Co-Authored-By` for an AI, no "Generated with …" lines in commits or PRs.
 - **Messages to the user end with a "Pendiente de ti" block**: numbered decisions, each naming its PR, branch or issue, so they can answer "1 sí, 2 no".
