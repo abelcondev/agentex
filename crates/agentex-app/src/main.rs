@@ -205,6 +205,8 @@ struct AgentexApp {
     hidden_folders: Vec<PathBuf>,
     /// Filesystem-derived linked-worktree grouping; no git per render.
     worktrees: worktree::WorktreeMap,
+    /// Canonical hidden-folder keys, computed with the worktree refresh.
+    project_hidden: std::collections::HashSet<PathBuf>,
     /// The header's read-only branch popover, while open.
     git_menu: Option<Entity<InputState>>,
     git_menu_open: bool,
@@ -367,15 +369,7 @@ impl AgentexApp {
             std::process::exit(1)
         });
         let provider = config.provider(None).expect("default provider");
-        // The folder the app starts in is in use, so it is listed even if it
-        // was removed from the list before.
-        let mut hidden_folders = launch::hidden_folders();
-        if hidden_folders
-            .iter()
-            .any(|dir| worktree::path_key(dir) == worktree::path_key(&cwd))
-        {
-            hidden_folders = launch::unhide_folder(&cwd);
-        }
+        let hidden_folders = launch::hidden_folders();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 10)
@@ -433,6 +427,7 @@ impl AgentexApp {
             collapsed_projects: Default::default(),
             hidden_folders,
             worktrees: Default::default(),
+            project_hidden: Default::default(),
             git_menu: None,
             git_menu_open: false,
             git_snapshot: None,
@@ -501,6 +496,13 @@ impl AgentexApp {
         this._subscriptions.push(sub);
         this.git_menu = Some(git_menu);
         this.refresh_sessions();
+        let current = this.cwd.clone();
+        this.unhide_project(&current, cx);
+        let deferred = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let _ = deferred.update(cx, |this, cx| this.refresh_git_header(cx));
+        })
+        .detach();
         if let Some(prompt) = initial_prompt {
             this.input
                 .update(cx, |s, cx| s.set_value(prompt, window, cx));
@@ -1662,13 +1664,11 @@ impl AgentexApp {
         let _ = std::mem::take(&mut self.git_header_pending);
         let cwd = self.cwd.clone();
         self.git_cwd = Some(cwd.clone());
-        let task = cx.background_executor().spawn(async move {
-            let snapshot = menu.then(|| crate::worktree::snapshot(&cwd));
-            let header = crate::worktree::header(&cwd);
-            (cwd, snapshot, header)
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { (cwd.clone(), crate::worktree::git_state(&cwd, menu)) });
         cx.spawn(async move |this, cx| {
-            let (cwd, snapshot, header) = task.await;
+            let (cwd, (header, snapshot)) = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.git_loading = false;
                 if this.cwd == cwd {
@@ -1956,7 +1956,7 @@ impl AgentexApp {
             .as_ref()
             .filter(|(cwd, _)| cwd == &self.cwd)
             .map(|(_, h)| h);
-        let git_button = header.map(|_| {
+        let git_button = header.map(|header| {
             Button::new("header-git")
                 .ghost()
                 .small()
@@ -1964,8 +1964,14 @@ impl AgentexApp {
                     h_flex()
                         .gap_1()
                         .child(Icon::new(icons::Lucide::GitBranch).xsmall())
-                        .child(div().text_xs().child("⑂"))
-                        .when(header.is_some_and(|h| h.dirty), |d| {
+                        .child(
+                            div()
+                                .text_xs()
+                                .max_w(px(220.))
+                                .truncate()
+                                .child(header.branch.clone()),
+                        )
+                        .when(header.dirty, |d| {
                             d.child(div().size(px(6.)).rounded_full().bg(p.warning))
                         }),
                 )
@@ -2038,7 +2044,8 @@ impl AgentexApp {
             ),
         })
         .when(self.settings.is_none(), |row| {
-            row.child(menu).children(git_popover)
+            let home = !self.shown_agent().is_some() && self.items.is_empty() && !self.running;
+            row.child(menu).when(!home, |row| row.children(git_popover))
         })
         .child(div().flex_1())
         .child(self.render_bell("bell", cx))
@@ -2269,7 +2276,8 @@ fn main() {
         std::env::current_dir().ok(),
         std::env::var_os("HOME").map(PathBuf::from),
     );
-    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    // Keep the user's raw spelling for display and future project actions.
+    // Canonical identities are computed separately by the worktree cache.
     launch::remember_folder(&cwd);
     snapshot::start_from_env();
 

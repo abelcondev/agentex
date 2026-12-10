@@ -38,42 +38,121 @@ pub(crate) fn path_key(path: &Path) -> PathBuf {
     })
 }
 
+/// The render-safe, precomputed metadata for one distinct session folder.
+#[derive(Clone, Debug)]
+pub(crate) struct FolderInfo {
+    /// Canonical identity of the session's own folder.
+    pub(crate) key: PathBuf,
+    /// Canonical identity used to group linked worktrees with their project.
+    pub(crate) project_key: PathBuf,
+    /// The raw path to display and pass to project actions. Prefer the main
+    /// project's raw spelling from sessions/current when one is available.
+    pub(crate) project_cwd: PathBuf,
+    pub(crate) linked: Option<LinkedWorktree>,
+}
+
+/// Persistent canonical mappings plus a raw-cwd lookup table for rendering.
+/// No method used by rendering touches the filesystem.
 #[derive(Default)]
-pub(crate) struct WorktreeMap(HashMap<PathBuf, LinkedWorktree>);
+pub(crate) struct WorktreeMap {
+    saved: HashMap<PathBuf, LinkedWorktree>,
+    folders: HashMap<PathBuf, FolderInfo>,
+}
+
+impl FolderInfo {
+    /// The same visibility rule used to build project rows. Both identities
+    /// and hidden keys are precomputed; this performs no filesystem I/O.
+    pub(crate) fn in_project(
+        &self,
+        project_key: &Path,
+        hidden: &std::collections::HashSet<PathBuf>,
+    ) -> bool {
+        !hidden.contains(&self.key)
+            && !hidden.contains(&self.project_key)
+            && self.project_key == project_key
+    }
+}
 
 impl WorktreeMap {
     pub(crate) fn linked(&self, cwd: &Path) -> Option<LinkedWorktree> {
-        let mut linked = self.0.get(&path_key(cwd))?.clone();
-        linked.exists = cwd.is_dir();
-        Some(linked)
+        self.folders.get(cwd)?.linked.clone()
     }
 
-    /// Loads the persistent fallback, rechecks visible folders (including
-    /// their current branch), and retains removed folders' last grouping.
+    pub(crate) fn info(&self, cwd: &Path) -> Option<&FolderInfo> {
+        self.folders.get(cwd)
+    }
+
+    /// Loads the persistent fallback and computes every distinct folder once.
+    /// Rendering only consumes the resulting raw-path lookup table.
     pub(crate) fn refresh(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
         self.refresh_at(folders, Self::file());
     }
 
     fn refresh_at(&mut self, folders: impl IntoIterator<Item = PathBuf>, file: PathBuf) {
-        if self.0.is_empty() {
+        let mut distinct = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for cwd in folders {
+            if seen.insert(cwd.clone()) {
+                distinct.push(cwd);
+            }
+        }
+        if self.saved.is_empty() {
             self.load(&file);
         }
+        let keyed: Vec<(PathBuf, PathBuf)> = distinct
+            .iter()
+            .map(|cwd| (cwd.clone(), path_key(cwd)))
+            .collect();
+        let keys: HashMap<PathBuf, PathBuf> = keyed.iter().cloned().collect();
         let mut changed = false;
-        for cwd in folders {
-            let key = path_key(&cwd);
-            if let Some(current) = linked_worktree(&cwd) {
-                if self.0.get(&key) != Some(&current) {
-                    self.0.insert(key, current);
+        for (cwd, key) in &keyed {
+            let exists = cwd.is_dir();
+            let current = exists
+                .then(|| linked_worktree_with_exists(cwd, true))
+                .flatten();
+            if let Some(current) = &current {
+                if self.saved.get(key) != Some(current) {
+                    self.saved.insert(key.clone(), current.clone());
                     changed = true;
                 }
-            } else if cwd.is_dir() {
+            } else if exists {
                 // A folder that used to be linked may now be an ordinary
                 // checkout. Misses are never cached permanently.
-                changed |= self.0.remove(&key).is_some();
+                changed |= self.saved.remove(key).is_some();
+            } else if let Some(saved) = self.saved.get_mut(key) {
+                // Keep the grouping, but refresh the cached existence flag.
+                changed |= saved.exists;
+                saved.exists = false;
             }
         }
         if changed {
             self.save(&file);
+        }
+
+        self.folders.clear();
+        for (cwd, key) in keyed {
+            let linked = self.saved.get(&key).cloned();
+            let (project_key, project_cwd) = match &linked {
+                Some(linked) => {
+                    let main_key = path_key(&linked.main_cwd);
+                    let raw_main = distinct
+                        .iter()
+                        .find(|raw| keys.get(*raw) == Some(&main_key))
+                        .cloned()
+                        .unwrap_or_else(|| linked.main_cwd.clone());
+                    (main_key, raw_main)
+                }
+                None => (key.clone(), cwd.clone()),
+            };
+            self.folders.insert(
+                cwd.clone(),
+                FolderInfo {
+                    key,
+                    project_key,
+                    project_cwd,
+                    linked,
+                },
+            );
         }
     }
 
@@ -97,7 +176,7 @@ impl WorktreeMap {
         let Ok(saved) = serde_json::from_str::<HashMap<PathBuf, LinkedWorktree>>(&text) else {
             return;
         };
-        self.0 = saved
+        self.saved = saved
             .iter()
             .map(|(cwd, linked)| {
                 let mut linked = linked.clone();
@@ -108,7 +187,7 @@ impl WorktreeMap {
     }
 
     fn save(&self, path: &Path) {
-        let Ok(text) = serde_json::to_string(&self.0) else {
+        let Ok(text) = serde_json::to_string(&self.saved) else {
             return;
         };
         if let Some(parent) = path.parent() {
@@ -185,7 +264,12 @@ pub(crate) fn repository(cwd: &Path) -> Option<Repository> {
 
 /// The main project and branch for a linked worktree. The caller caches this
 /// so a folder removed later stays grouped where it was.
-pub(crate) fn linked_worktree(cwd: &Path) -> Option<LinkedWorktree> {
+#[cfg(test)]
+fn linked_worktree(cwd: &Path) -> Option<LinkedWorktree> {
+    linked_worktree_with_exists(cwd, cwd.is_dir())
+}
+
+fn linked_worktree_with_exists(cwd: &Path, exists: bool) -> Option<LinkedWorktree> {
     let repo = repository(cwd)?;
     // A submodule and a --separate-git-dir checkout have a gitdir file but no
     // commondir. Bare repositories have no main working folder to group under.
@@ -208,7 +292,7 @@ pub(crate) fn linked_worktree(cwd: &Path) -> Option<LinkedWorktree> {
     Some(LinkedWorktree {
         main_cwd,
         branch: repo.branch,
-        exists: cwd.is_dir(),
+        exists,
     })
 }
 
@@ -234,60 +318,95 @@ pub(crate) struct Worktree {
     pub(crate) current: bool,
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let output = Command::new("git")
+fn git_timed(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let mut child = Command::new("git")
         .args(["--no-optional-locks", "-C"])
         .arg(cwd)
         .args(args)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| e.to_string())?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let out_thread = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut text = String::new();
+        let _ = stdout.take(1024 * 1024).read_to_string(&mut text);
+        text
+    });
+    let err_thread = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut text = String::new();
+        let _ = stderr.take(1024 * 1024).read_to_string(&mut text);
+        text
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err("git timed out after 5 seconds".to_string());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err(e.to_string());
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    if status.success() {
+        Ok(stdout)
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+        Err(stderr.trim().to_string())
     }
 }
 
-/// Runs read-only git with optional locks disabled. The channel bounds a
-/// wedged filesystem or git process without blocking the UI executor.
-fn git_timed(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    let cwd = cwd.to_path_buf();
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    std::thread::spawn(move || {
-        let _ = tx.send(git(
-            &cwd,
-            &args.iter().map(String::as_str).collect::<Vec<_>>(),
-        ));
-    });
-    rx.recv_timeout(Duration::from_secs(5))
-        .map_err(|_| "git timed out after 5 seconds".to_string())?
-}
-
-pub(crate) fn header(cwd: &Path) -> Option<GitHeader> {
-    let repo = repository(cwd)?;
-    let dirty = git_timed(cwd, &["status", "--porcelain", "--untracked-files=no"])
-        .map(|status| !status.trim().is_empty())
-        .unwrap_or(false);
-    Some(GitHeader {
-        branch: repo.branch,
-        dirty,
-    })
-}
-
-/// All commands are read-only and run on a background executor.
-pub(crate) fn snapshot(cwd: &Path) -> GitSnapshot {
+/// Computes the header and, when requested, the full menu snapshot with one
+/// repository scan and one status invocation. All I/O runs off the UI thread.
+pub(crate) fn git_state(cwd: &Path, full: bool) -> (Option<GitHeader>, Option<GitSnapshot>) {
     let Some(repo) = repository(cwd) else {
-        return GitSnapshot::default();
+        return (None, full.then(GitSnapshot::default));
     };
+    let mut header = GitHeader {
+        branch: repo.branch.clone(),
+        dirty: false,
+    };
+    let status = git_timed(cwd, &["status", "--porcelain", "--untracked-files=normal"]);
+    match &status {
+        Ok(text) => header.dirty = !text.trim().is_empty(),
+        Err(e) => {
+            if full {
+                let out = GitSnapshot {
+                    current: repo.branch,
+                    dirty: false,
+                    error: Some(e.clone()),
+                    ..Default::default()
+                };
+                return (Some(header), Some(out));
+            }
+        }
+    }
+    let Ok(status) = status else {
+        return (Some(header), None);
+    };
+    if !full {
+        return (Some(header), None);
+    }
     let mut out = GitSnapshot {
         current: repo.branch,
+        dirty: !status.trim().is_empty(),
         ..Default::default()
     };
-    match git_timed(cwd, &["status", "--porcelain", "--untracked-files=no"]) {
-        Ok(status) => out.dirty = !status.trim().is_empty(),
-        Err(e) => out.error = Some(e),
-    }
     match git_timed(cwd, &["worktree", "list", "--porcelain"]) {
         Ok(text) => {
             let mut path: Option<PathBuf> = None;
@@ -323,7 +442,7 @@ pub(crate) fn snapshot(cwd: &Path) -> GitSnapshot {
         }
         Err(e) => out.error = Some(e),
     }
-    out
+    (Some(header), Some(out))
 }
 
 #[cfg(test)]
@@ -452,7 +571,7 @@ mod tests {
         assert!(file.is_file());
         fs::remove_dir_all(&wt).unwrap();
         let mut reloaded = WorktreeMap::default();
-        reloaded.refresh_at_for_test([], file);
+        reloaded.refresh_at_for_test([wt.clone()], file);
         let linked = reloaded.linked(&wt).unwrap();
         assert_eq!(linked.branch, "fix-200");
         assert_eq!(path_key(&linked.main_cwd), path_key(&main));
@@ -469,5 +588,40 @@ mod tests {
         fs::write(dir.join("HEAD"), "0123456789abcdef\n").unwrap();
         assert_eq!(head_branch(&dir).as_deref(), Some("0123456"));
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+
+    #[test]
+    fn git_reads_stdout_and_stderr_without_deadlocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentex-git-stdio-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("git"),
+            "#!/bin/sh\nprintf out\nprintf err >&2\nexit 1\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join("git"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var_os("PATH").unwrap();
+        let path =
+            std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(&path)))
+                .unwrap();
+        // SAFETY: this test process has no worker threads.
+        unsafe { std::env::set_var("PATH", &path) };
+        assert_eq!(git_timed(Path::new("/"), &[]).unwrap_err(), "err");
+        unsafe { std::env::remove_var("PATH") };
+        unsafe { std::env::set_var("PATH", &path) };
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -322,23 +322,27 @@ impl AgentexApp {
     fn render_project_strip(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let current = self.cwd.clone();
-        let folders: Vec<PathBuf> = sidebar::projects_with_worktrees(
+        let current_key = self
+            .worktrees
+            .info(&current)
+            .map(|folder| folder.key.clone());
+        let folders: Vec<(PathBuf, Option<PathBuf>)> = sidebar::projects_with_worktrees(
             &self.sessions,
             &self.cwd,
             "",
-            &self
-                .hidden_folders
-                .iter()
-                .filter(|dir| {
-                    crate::worktree::path_key(dir) != crate::worktree::path_key(&self.cwd)
-                })
-                .cloned()
-                .collect::<Vec<_>>(),
+            &self.project_hidden,
             None,
             &self.worktrees,
+            true,
         )
         .into_iter()
-        .map(|p| p.cwd)
+        .map(|project| {
+            let key = self
+                .worktrees
+                .info(&project.cwd)
+                .map(|folder| folder.key.clone());
+            (project.cwd, key)
+        })
         .collect();
         let picker = Button::new("project-picker")
             .ghost()
@@ -349,21 +353,22 @@ impl AgentexApp {
             .tooltip(self.cwd.display().to_string())
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu.check_side(Side::Right).min_w(px(260.));
-                for folder in &folders {
+                for (folder, target_key) in &folders {
                     let this = this.clone();
                     let target = folder.clone();
+                    let target_key = target_key.clone();
                     menu = menu.item(
                         PopupMenuItem::new(sidebar::folder_name(folder))
                             .icon(IconName::Folder)
-                            .checked(
-                                crate::worktree::path_key(folder)
-                                    == crate::worktree::path_key(&current),
-                            )
+                            .checked(target_key == current_key)
                             .on_click(move |_, window, cx| {
                                 let _ = this.update(cx, |this, cx| {
-                                    if crate::worktree::path_key(&this.cwd)
-                                        != crate::worktree::path_key(&target)
-                                    {
+                                    let same = this
+                                        .worktrees
+                                        .info(&this.cwd)
+                                        .map(|folder| folder.key.clone())
+                                        == target_key;
+                                    if !same {
                                         this.new_task_in(Some(target.clone()), window, cx)
                                     }
                                 });
