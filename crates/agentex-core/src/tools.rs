@@ -18,8 +18,7 @@ use crate::image::ImageSource;
 use crate::provider::{ToolSpec, truncate};
 use crate::shell::Shells;
 
-mod output;
-pub(crate) use output::output_file;
+pub(crate) mod output;
 
 const MAX_OUTPUT_CHARS: usize = 30_000;
 const DEFAULT_READ_LINES: usize = 2000;
@@ -78,7 +77,25 @@ impl Default for ToolState {
     }
 }
 
+#[cfg(test)]
 impl ToolState {
+    pub(crate) fn for_test() -> Self {
+        let mut state = Self::for_session("test");
+        state.output_dir = crate::session::test_data_dir()
+            .join("tool-output")
+            .join(crate::session::new_id());
+        state
+    }
+}
+
+impl ToolState {
+    pub(crate) fn set_session(&mut self, session_id: &str) {
+        self.output_dir = crate::session::data_dir()
+            .join("tmp")
+            .join("tool-output")
+            .join(session_id);
+    }
+
     pub(crate) fn for_session(session_id: &str) -> Self {
         Self {
             read_files: HashSet::new(),
@@ -427,11 +444,12 @@ pub async fn execute(
         match name {
             "bash" => bash(input, cwd, state, cancel, on_output).await,
             "bash_output" => str_arg(input, "shell_id").and_then(|id| {
-                let (text, full_output) = state.shells.read_with_file(id)?;
+                let (text, full_output, line_offset) = state.shells.read_with_file(id)?;
                 Ok(output::finish_background(
                     text,
                     full_output.as_deref(),
                     &state.output_dir,
+                    line_offset,
                 ))
             }),
             "kill_shell" => str_arg(input, "shell_id").and_then(|id| state.shells.kill(id)),
@@ -505,20 +523,33 @@ async fn bash(
         ));
     }
     let timeout = input["timeout_secs"].as_u64().unwrap_or(120).clamp(1, 600);
-    let full_output = output::output_file(&state.output_dir)?;
+    let path = output::output_file(&state.output_dir).ok();
     let result = crate::shell::run_to_file(
         command,
         cwd,
         Duration::from_secs(timeout),
         cancel,
         on_output,
-        &full_output,
+        path.as_deref(),
     )
     .await;
     match result {
-        Ok(text) => Ok(output::finish_foreground(text, &full_output)),
+        Ok((text, capture, saved)) => {
+            if let Some(path) = saved {
+                Ok(output::finish_foreground(text, Some(capture), &path))
+            } else {
+                let _ = path;
+                Ok(if capture.needs_trim() {
+                    capture.text()
+                } else {
+                    text
+                })
+            }
+        }
         Err(e) => {
-            let _ = std::fs::remove_file(full_output);
+            if let Some(path) = path {
+                let _ = std::fs::remove_file(path);
+            }
             Err(e)
         }
     }
@@ -918,7 +949,7 @@ mod tests {
     async fn long_bash_output_is_trimmed_and_saved_completely() {
         let dir = std::env::temp_dir().join(format!("agentex-bash-trim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut state = ToolState::for_session("trim-test");
+        let mut state = ToolState::for_test();
         state.output_dir = dir.join("output");
         let script = "for i in $(seq 1 200); do echo \"line $i\"; done; echo 'ERROR: final failure' >&2; exit 1";
         let o = run("bash", json!({"command": script}), &dir, &mut state).await;
@@ -945,7 +976,7 @@ mod tests {
     async fn background_bash_output_uses_the_complete_transcript() {
         let dir = std::env::temp_dir().join(format!("agentex-bg-trim-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut state = ToolState::for_session("background-test");
+        let mut state = ToolState::for_test();
         state.output_dir = dir.join("output");
         let started = run(
             "bash",
@@ -955,6 +986,7 @@ mod tests {
         )
         .await;
         assert!(!started.is_error, "{}", started.content);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let id = started
             .content
             .split_whitespace()
@@ -993,6 +1025,27 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn bash_still_reports_tail_when_the_output_file_cannot_be_created() {
+        let dir = ToolState::for_test().output_dir;
+        std::fs::create_dir_all(&dir).unwrap();
+        // A regular file where the output directory belongs makes creation fail.
+        std::fs::write(dir.join("output"), "not a directory").unwrap();
+        let mut state = ToolState::for_test();
+        state.output_dir = dir.join("output");
+        let o = run(
+            "bash",
+            json!({"command": "for i in $(seq 1 200); do echo \"line $i\"; done; echo END"}),
+            &dir,
+            &mut state,
+        )
+        .await;
+        assert!(!o.is_error, "{}", o.content);
+        assert!(o.content.contains("END"), "{}", o.content);
+        assert!(o.content.contains("omitted"), "{}", o.content);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn error_results_are_capped() {
         let o = finish(Err(anyhow!("{}", "e".repeat(MAX_OUTPUT_CHARS * 2))));
@@ -1010,7 +1063,7 @@ mod tests {
             "read",
             serde_json::json!({ "path": "f.txt", "offset": 2, "limit": u64::MAX }),
             &dir,
-            &mut ToolState::default(),
+            &mut ToolState::for_test(),
         )
         .await;
         assert!(!o.is_error, "{}", o.content);
@@ -1041,7 +1094,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agentex-create-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = std::fs::remove_file(dir.join("n/new.txt"));
-        let mut st = ToolState::default();
+        let mut st = ToolState::for_test();
         let o = run(
             "edit",
             json!({"path":"n/new.txt","old_string":"","new_string":"hi\n"}),
@@ -1075,7 +1128,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agentex-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("a.txt"), "foo\nbar\nfoo\n").unwrap();
-        let mut st = ToolState::default();
+        let mut st = ToolState::for_test();
 
         let o = run(
             "edit",

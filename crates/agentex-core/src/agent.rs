@@ -401,6 +401,7 @@ enum Verdict {
 
 impl Agent {
     pub fn new(provider: ProviderConfig, cwd: PathBuf) -> Self {
+        crate::tools::output::prune_old();
         let session_id = session::new_id();
         Self {
             title: None,
@@ -671,6 +672,7 @@ impl Agent {
         self.save()?;
         let parent = std::mem::replace(&mut self.session_id, session::new_id());
         self.created_at = session::now_ms();
+        self.state.set_session(&self.session_id);
         let prompt = pos.map(|pos| {
             let index = self.checkpoints[pos]
                 .message_index

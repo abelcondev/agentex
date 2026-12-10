@@ -44,6 +44,8 @@ pub(crate) enum Item {
         /// For an agent call: its agent type's color.
         color: Option<String>,
         output: Option<(String, bool)>,
+        /// Computed once when a result arrives: (folded preview, line count).
+        output_view: Option<(String, usize)>,
         /// Output streamed while the call runs; cleared when it ends.
         live: String,
         /// When the call started: how long a follow-up waits for it.
@@ -156,6 +158,7 @@ pub(crate) fn apply(
                 diff,
                 color: color.clone(),
                 output: None,
+                output_view: None,
                 live: String::new(),
                 started: Instant::now(),
                 expanded: false,
@@ -187,6 +190,7 @@ pub(crate) fn apply(
                 if let Item::Tool {
                     id: tid,
                     output,
+                    output_view,
                     live,
                     expanded,
                     ..
@@ -194,6 +198,7 @@ pub(crate) fn apply(
                     && tid == id
                 {
                     let content = agentex_core::agent::unframe_handback(content);
+                    *output_view = Some((output_preview(&content), content.lines().count()));
                     *output = Some((content, *is_error));
                     *live = String::new();
                     *expanded = *is_error;
@@ -787,6 +792,7 @@ impl AgentexApp {
                 diff,
                 color: agent_color,
                 output,
+                output_view,
                 live,
                 expanded,
                 ..
@@ -915,13 +921,13 @@ impl AgentexApp {
                 }
                 let show_output = diff.is_none() || failed;
                 if let (Some((content, is_error)), true, true) = (output, true, show_output) {
-                    let text = if *expanded {
-                        content.clone()
-                    } else {
-                        output_preview(content)
-                    };
-                    col = col.child(output_box(&text, *is_error, &p, cx));
-                    if content.lines().count() > PREVIEW_LINES {
+                    let (preview, line_count) = output_view
+                        .as_ref()
+                        .map(|(p, n)| (p.as_str(), *n))
+                        .unwrap_or(("", 0));
+                    let text = if *expanded { content.as_str() } else { preview };
+                    col = col.child(output_box(text, *is_error, &p, cx));
+                    if line_count > PREVIEW_LINES {
                         let label = if *expanded { "Show less" } else { "Show all" };
                         col = col.child(
                             div()
@@ -1195,6 +1201,7 @@ pub(crate) fn items_from_history(
                     // The file has changed since; rebuild from the call's arguments.
                     diff: diff::from_input(name, input).and_then(|d| DiffView::new(&d, false, cx)),
                     output: None,
+                    output_view: None,
                     live: String::new(),
                     started: Instant::now(),
                     expanded: false,
@@ -1209,10 +1216,17 @@ pub(crate) fn items_from_history(
                     },
                 ) => {
                     for item in items.iter_mut().rev() {
-                        if let Item::Tool { id, output, .. } = item
+                        if let Item::Tool {
+                            id,
+                            output,
+                            output_view,
+                            ..
+                        } = item
                             && id == tool_use_id
                         {
                             let content = agentex_core::agent::unframe_handback(content);
+                            *output_view =
+                                Some((output_preview(&content), content.lines().count()));
                             *output = Some((content, *is_error));
                             break;
                         }
