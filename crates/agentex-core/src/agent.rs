@@ -29,7 +29,7 @@ use crate::permissions::{self, Behavior, Permissions, Rule};
 use crate::plan::PlanReply;
 use crate::provider::{self, Request, StreamEvent, ToolSpec};
 use crate::session::{self, Session};
-use crate::subagents::{self, Finished, Profile, Reached, Registry, Settled, Status};
+use crate::subagents::{self, Finished, Parked, Profile, Reached, Registry, Settled, Status};
 use crate::tools::{self, AGENT_TOOL, Todo, ToolKind, ToolState};
 use crate::workflow::{self, Dwf};
 
@@ -353,6 +353,9 @@ pub struct Agent {
     /// Messages sent during the turn; guides join it (the main agent's, from
     /// the user, and a background subagent's, from send_message).
     pub(crate) inbox: Option<Inbox>,
+    /// The model the engine says it runs on (Claude Code's `init`), when it
+    /// says one: what its Tasks row shows, over the model it was set to.
+    pub(crate) task_model: Arc<Mutex<Option<String>>>,
     /// The session's subagents (main agent only).
     pub(crate) subagents: Registry,
     /// Whether persistent memory is on (`memory` in the config).
@@ -439,6 +442,7 @@ impl Agent {
             hit_max_turns: false,
             skill_filter: None,
             inbox: None,
+            task_model: Arc::default(),
             subagents: Registry::default(),
             memory_enabled: false,
             memory: None,
@@ -1636,8 +1640,9 @@ impl Agent {
         !cancel.is_cancelled()
     }
 
-    /// Runs send_message: guides a running background agent, or resumes a
-    /// stopped one in the background.
+    /// Runs send_message: guides a running agent (in the background, or in
+    /// the foreground of this turn), or resumes a stopped one in the
+    /// background, where a task notification tells the caller when it ends.
     pub(crate) fn send_message(
         &mut self,
         call_id: &str,
@@ -1840,6 +1845,33 @@ impl Agent {
     /// servers; empty history and tool state.
     pub(crate) fn subagent_for(&self, description: String, profile: Profile) -> Agent {
         self.child_template().subagent(description, profile)
+    }
+
+    /// The model it runs on: the one the engine reported, else the one it
+    /// was set to. For the Tasks row and the notification.
+    pub(crate) fn actual_model(&self) -> String {
+        self.task_model
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.provider.model.clone())
+    }
+
+    /// Remembers the model the engine says it runs on (Claude Code resolves
+    /// an alias, or a model set elsewhere, to another one). Its Tasks row
+    /// shows it, so it is told when it changes.
+    pub(crate) fn note_model(&self, model: &str) {
+        if model.is_empty() {
+            return;
+        }
+        let mut slot = self.task_model.lock().unwrap();
+        if slot.as_deref() == Some(model) {
+            return;
+        }
+        *slot = Some(model.to_string());
+        drop(slot);
+        crate::debug_tasks!("model of this run: {model}");
+        self.claude_state.background.touch();
     }
 
     /// What a subagent takes from this agent, to build one later (from a
@@ -3071,8 +3103,78 @@ impl ForegroundGuard {
 impl Drop for ForegroundGuard {
     fn drop(&mut self) {
         if self.armed {
-            self.registry.end_task(&self.id, "failed");
             self.watcher.abort();
+            // Nothing parks it now: a message sent to it would join a run
+            // that is not there.
+            self.registry.failed(&self.id, "failed", None);
+        }
+    }
+}
+
+/// Ends a background task if its run panics or is dropped before settling:
+/// a row that says it runs when nothing runs would never end, and a message
+/// sent to it would never be read. The main agent is told, since the
+/// notification the run would have sent never comes.
+struct SettledGuard {
+    registry: Registry,
+    id: String,
+    description: String,
+    call_id: String,
+    /// The model it runs on, as its engine reports it.
+    model: Arc<Mutex<Option<String>>>,
+    /// The one it was started with, until the engine says otherwise.
+    set_model: String,
+    started: Instant,
+    armed: bool,
+}
+
+impl SettledGuard {
+    fn new(
+        registry: Registry,
+        id: String,
+        child: &Agent,
+        call_id: String,
+        started: Instant,
+    ) -> Self {
+        Self {
+            registry,
+            id,
+            description: child.subagent.clone().unwrap_or_else(|| "subagent".into()),
+            call_id,
+            model: child.task_model.clone(),
+            set_model: child.provider.model.clone(),
+            started,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SettledGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let model = self
+                .model
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .unwrap_or_else(|| self.set_model.clone());
+            let text = subagents::notification(&subagents::Report {
+                id: &self.id,
+                tool_use_id: &self.call_id,
+                description: &self.description,
+                // The id of the model, there is no config here to name it.
+                model: &model,
+                status: Status::Failed,
+                result: "Its run went away without reporting back (it panicked or was dropped).",
+                tokens: 0,
+                tool_uses: 0,
+                duration_ms: self.started.elapsed().as_millis(),
+            });
+            self.registry.failed(&self.id, "failed", Some(text));
         }
     }
 }
@@ -3080,9 +3182,12 @@ impl Drop for ForegroundGuard {
 /// Runs `child` on `prompt` in the foreground as agent `id`, for the
 /// parent's `agent` call `call_id`, then parks it, so send_message can
 /// continue it, even while parallel agents still run.
+///
+/// A message that reaches it after its last step is not lost: the run goes
+/// on with it, and the answer to both comes back in this call's result.
 pub(crate) fn run_foreground(
     registry: Registry,
-    child: Agent,
+    mut child: Agent,
     prompt: String,
     id: String,
     call_id: Option<String>,
@@ -3098,8 +3203,14 @@ pub(crate) fn run_foreground(
             &description,
             &child.subagent_type,
             &child.provider.model,
+            &child.task_model,
         );
         registry.agent_shells(&id, &description, child.state.shells.clone());
+        // Reachable while it runs, as a background agent is: a message joins
+        // its work at its next step, or a run of its own before this ends.
+        let inbox = Inbox::default();
+        registry.running(&id, inbox.clone());
+        child.inbox = Some(inbox.clone());
         let cancel = cancel.child_token();
         let watcher = {
             let (stop, cancel) = (stop.clone(), cancel.clone());
@@ -3111,27 +3222,96 @@ pub(crate) fn run_foreground(
             })
         };
         let mut guard = ForegroundGuard::new(registry.clone(), id.clone(), watcher);
-        let mut done = run_subagent(
-            child,
-            prompt,
-            id.clone(),
-            call_id.clone(),
-            call_id,
-            tx,
-            cancel.clone(),
-        )
-        .await;
-        guard.watcher.abort();
-        registry.end_task(&id, done.status.verb());
-        let adopted = take_adoption(&mut done.agent);
-        registry.park(&id, done.agent);
-        let done = ForegroundDone {
-            content: done.content,
-            is_error: done.is_error,
-            adopted,
-        };
-        guard.disarm();
-        done
+        let started = Instant::now();
+        let mut prompt = prompt;
+        // What each run reported, with the message that began it. Its report
+        // alone: the footer and the stats are added once, at the end, so
+        // answering a message does not repeat them.
+        let mut sections: Vec<(Option<String>, String)> = Vec::new();
+        let mut tool_uses = 0;
+        let mut message = None;
+        loop {
+            let mut done = run_subagent(
+                child,
+                prompt,
+                id.clone(),
+                call_id.clone(),
+                call_id.clone(),
+                tx.clone(),
+                cancel.clone(),
+            )
+            .await;
+            let status = done.status;
+            tool_uses += done.tool_uses;
+            let report = match (&done.report, status) {
+                // Its report, unless the run failed or was stopped: its
+                // result then says how, and that is what the parent gets.
+                (Some(report), status) if !done.is_error && status != Status::Killed => {
+                    report.clone()
+                }
+                // It completed without a report: say so.
+                (None, Status::Completed) => "(Subagent completed but returned no output.)".into(),
+                _ => done.content.clone(),
+            };
+            sections.push((message.take(), report));
+            let body = combine_reports(&sections);
+            registry.set_output(&id, &body);
+            // The tasks its own process kept run no more: this run read its
+            // last message, and it was the one that would have read theirs.
+            end_orphan_claude_tasks(&mut done.agent);
+            // One step: the row ends and the agent is parked, so a message
+            // sent now reaches it. A message that came after its last step
+            // comes back with it, unless it was stopped.
+            let killed = status == Status::Killed || cancel.is_cancelled();
+            match registry.park_ended(
+                &id,
+                done.agent,
+                status.verb(),
+                &inbox,
+                killed,
+                take_adoption,
+            ) {
+                Parked::Done(dropped, adopted) => {
+                    guard.watcher.abort();
+                    dropped_notice(&tx, &id, call_id.as_deref().unwrap_or(""), &dropped);
+                    guard.disarm();
+                    // One hand-back for the whole run: how to continue it and
+                    // what it took, once.
+                    let content = if done.is_error {
+                        // Its failure already carries the footer and the
+                        // stats of the run that failed.
+                        body
+                    } else {
+                        let stats = format!(
+                            "[subagent: {tool_uses} tool use{}, {:.1}s]",
+                            if tool_uses == 1 { "" } else { "s" },
+                            started.elapsed().as_secs_f32()
+                        );
+                        format!(
+                            "{}\n{}\n{stats}",
+                            handback(&body),
+                            subagents::continuation(&id)
+                        )
+                    };
+                    return ForegroundDone {
+                        content: crate::tools::finish(Ok(content)).content,
+                        is_error: done.is_error,
+                        adopted,
+                    };
+                }
+                // Messages that came after its last step: it goes on with
+                // them, and its answer comes in this same result.
+                Parked::More(agent, messages) => {
+                    child = *agent;
+                    prompt = messages
+                        .iter()
+                        .map(|m| m.prompt.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    message = Some(prompt.clone());
+                }
+            }
+        }
     })
 }
 
@@ -3189,6 +3369,10 @@ pub(crate) fn run_subagent(
                 // it, not unseen in a process nobody reads.
                 if cancel.is_cancelled() || (!ok && child.claude_state.background.running()) {
                     child.claude_stop_process();
+                } else if !waits {
+                    // A workflow's child waits for nothing, and nothing reads
+                    // its process again: what it left running ends with it.
+                    end_orphan_claude_tasks(&mut child);
                 }
                 ok
             } else {
@@ -3339,6 +3523,7 @@ pub(crate) fn spawn_background(
         &description,
         &child.subagent_type,
         &child.provider.model,
+        &child.task_model,
     );
     list_claude_tasks(&registry, &id, &child);
     registry.agent_shells(&id, &description, child.state.shells.clone());
@@ -3347,6 +3532,13 @@ pub(crate) fn spawn_background(
     let view_call = registry.call_of(&id).unwrap_or_else(|| call_id.clone());
     tokio::spawn(async move {
         let started = Instant::now();
+        let mut guard = SettledGuard::new(
+            registry.clone(),
+            id.clone(),
+            &child,
+            call_id.clone(),
+            started,
+        );
         let mut child = child;
         child.inbox = Some(inbox.clone());
         let mut prompt = prompt;
@@ -3373,13 +3565,24 @@ pub(crate) fn spawn_background(
             };
             sections.push((message.take(), result));
             let result = combine_reports(&sections);
+            registry.set_output(&id, &result);
+            // Named here, outside the registry's lock, which its `finish`
+            // holds: naming a model reads the providers' catalogs.
+            let model = crate::model_name::model_display_name(
+                &done.agent.provider,
+                &done.agent.actual_model(),
+            );
             let finished = |agent: &mut Agent| {
+                // The tasks its own process kept run no more, unless it still
+                // has a turn that may yet say how they end.
+                end_orphan_claude_tasks(agent);
                 let usage = std::mem::take(&mut agent.usage);
                 let (files, untracked) = take_changes(agent);
                 let text = subagents::notification(&subagents::Report {
                     id: &id,
                     tool_use_id: &call_id,
                     description: &description,
+                    model: &model,
                     status,
                     result: &result,
                     tokens: usage.input_tokens + usage.output_tokens,
@@ -3397,6 +3600,7 @@ pub(crate) fn spawn_background(
                 Settled::Done(dropped) => {
                     dropped_notice(&tx, &id, &view_call, &dropped);
                     registry.end_task(&id, status.verb());
+                    guard.disarm();
                     let _ = tx.send(AgentEvent::Notice(format!(
                         "Background agent \u{201c}{description}\u{201d} {}",
                         status.verb()
@@ -3416,6 +3620,16 @@ pub(crate) fn spawn_background(
             }
         }
     });
+}
+
+/// Ends the background tasks of `agent`'s Claude Code process that nothing
+/// will read again: they ran in a process that is gone, or in one that is
+/// not busy and so will not read another message. A live process that still
+/// runs a turn keeps them: it may yet say how they end.
+fn end_orphan_claude_tasks(agent: &mut Agent) {
+    if agent.claude.is_none() || !agent.claude_state.background.busy() {
+        agent.claude_state.background.end_running();
+    }
 }
 
 /// Takes the file changes and untracked calls a subagent's checkpoint
@@ -4244,7 +4458,7 @@ mod tests {
     #[tokio::test]
     async fn foreground_panic_fails_the_task_and_aborts_its_watcher() {
         let registry = Registry::default();
-        registry.start_agent("agent_1", "review", "reviewer", "opus");
+        registry.start_agent("agent_1", "review", "reviewer", "opus", &Arc::default());
         let watcher = tokio::spawn(std::future::pending::<()>());
         let abort = watcher.abort_handle();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4256,6 +4470,295 @@ mod tests {
         assert!(abort.is_finished());
         let task = &registry.tasks()[0];
         assert!(!task.running && task.status == "failed" && task.failed());
+        // Its agent went with it: a message sent to it fails, instead of
+        // joining a run that is not there.
+        assert!(registry.send("agent_1", "any news?").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_background_run_that_goes_away_unsettled_tells_the_main_agent() {
+        let registry = Registry::default();
+        let provider = ProviderConfig::new(
+            "mock",
+            crate::config::ApiKind::Openai,
+            "http://h",
+            "mock-model",
+        );
+        let agent = Agent::new(provider, std::env::temp_dir());
+        registry.start_agent(
+            "agent_1",
+            "review",
+            "reviewer",
+            "mock-model",
+            &agent.task_model,
+        );
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = SettledGuard::new(
+                registry.clone(),
+                "agent_1".into(),
+                &agent,
+                "call_1".into(),
+                Instant::now(),
+            );
+            panic!("background run dropped");
+        }));
+        assert!(panicked.is_err());
+        let task = &registry.tasks()[0];
+        assert!(!task.running && task.status == "failed" && task.failed());
+        assert!(registry.send("agent_1", "any news?").is_err());
+        // The notification the run would have sent comes from the guard.
+        let finished = registry.take_finished();
+        assert_eq!(finished.len(), 1, "the main agent was not told");
+        let text = &finished[0].text;
+        assert!(text.starts_with("<task-notification>"), "{text}");
+        assert!(text.contains("<task-id>agent_1</task-id>"), "{text}");
+        assert!(text.contains("<status>failed</status>"), "{text}");
+    }
+
+    /// A provider that answers `explored`, holding its first request until
+    /// it is told to answer, so a message can reach the run while that
+    /// request is in flight; one that carries `any news?` is answered
+    /// `nothing new`.
+    async fn a_turn_provider() -> (
+        ProviderConfig,
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (arrived, first) = tokio::sync::oneshot::channel();
+        let (go, held) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let mut arrived = Some(arrived);
+            let mut held = Some(held);
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                // The whole request: its head, then its body as long as its
+                // Content-Length says, so the message is read in full.
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let mut whole = None;
+                while let Ok(n) = socket.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if whole.is_none()
+                        && let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+                        let len = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        whole = Some(i + 4 + len);
+                    }
+                    if whole.is_some_and(|whole| buf.len() >= whole) {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&buf).into_owned();
+                if let Some(tx) = arrived.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(go) = held.take() {
+                    let _ = go.await;
+                }
+                let reply = if request.contains("any news?") {
+                    "nothing new"
+                } else {
+                    "explored"
+                };
+                let delta = json!({ "choices": [{ "index": 0, "delta": { "content": reply },
+                                                   "finish_reason": null }] });
+                let end = json!({ "choices": [{ "index": 0, "delta": {},
+                                                "finish_reason": "stop" }] });
+                let body = format!("data: {delta}\n\ndata: {end}\n\ndata: [DONE]\n\n");
+                let _ = socket
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        let mut provider =
+            ProviderConfig::new("mock", crate::config::ApiKind::Openai, &url, "mock-model");
+        provider.api_key = Some("test".into());
+        (provider, first, go)
+    }
+
+    /// A `claude` that answers each prompt with `reply: <it>`, and holds its
+    /// first one (`go`) until `go.txt` appears, so a message can reach the
+    /// run while its turn is in flight.
+    const FAKE_CLAUDE_HELD: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+
+for line in sys.stdin:
+    try:
+        m = json.loads(line)
+    except ValueError:
+        continue
+    if m.get("type") != "user":
+        continue
+    p = m["message"]["content"][-1]["text"]
+    if p == "go":
+        open("waiting.txt", "w").write("waiting\n")
+        while not os.path.exists("go.txt"):
+            time.sleep(0.02)
+    out({"type": "system", "subtype": "init", "session_id": "cc-1"})
+    out({"type": "user", "uuid": m["uuid"], "isReplay": True, "parent_tool_use_id": None,
+         "message": m["message"]})
+    out({"type": "assistant", "parent_tool_use_id": None,
+         "message": {"content": [{"type": "text", "text": "reply: " + p}]}})
+    out({"type": "result", "subtype": "success", "is_error": False, "result": "done",
+         "usage": {"input_tokens": 1, "output_tokens": 1}, "user_message_uuids": [m["uuid"]]})
+"#;
+
+    #[tokio::test]
+    async fn a_message_a_running_claude_code_subagent_never_read_is_read_by_its_next_turn() {
+        use std::os::unix::fs::PermissionsExt;
+
+        session::test_data_dir();
+        let dir = scratch("claude-message");
+        let script = dir.join("fake-claude");
+        std::fs::write(&script, FAKE_CLAUDE_HELD).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = ProviderConfig::new(
+            "cc",
+            crate::config::ApiKind::ClaudeCode,
+            script.to_str().unwrap(),
+            "opus",
+        );
+        let parent = Agent::new(cfg, dir.clone());
+        let general = subagents::Catalog::built_in()
+            .find(subagents::GENERAL)
+            .unwrap()
+            .clone();
+        let child = parent.subagent_for("the task".into(), general);
+        let registry = Registry::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let run = tokio::spawn(run_foreground(
+            registry.clone(),
+            child,
+            "go".into(),
+            "agent_1".into(),
+            Some("call_1".into()),
+            tx,
+            CancellationToken::new(),
+        ));
+        // Its `claude` holds the turn until the message is in: nothing in a
+        // Claude Code run reads the inbox, so only a turn of its own can.
+        let wait = std::time::Duration::from_secs(20);
+        let mut held = false;
+        for _ in 0..wait.as_millis() / 20 {
+            if dir.join("waiting.txt").exists() {
+                held = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(held, "the fake claude never took the prompt");
+        assert!(matches!(
+            registry.send("agent_1", "any news?").unwrap(),
+            Reached::Running
+        ));
+        std::fs::write(dir.join("go.txt"), "go\n").unwrap();
+
+        let done = tokio::time::timeout(wait, run).await.unwrap().unwrap();
+        assert!(!done.is_error, "{}", done.content);
+        assert!(done.content.contains("reply: go"), "{}", done.content);
+        assert!(done.content.contains("any news?"), "{}", done.content);
+        // The process read it as a prompt: it is not a queued message that
+        // died with the run.
+        assert!(
+            done.content.contains("reply: any news?"),
+            "{}",
+            done.content
+        );
+        let task = &registry.tasks()[0];
+        assert!(!task.running && task.status == "finished", "{task:?}");
+    }
+
+    /// A directory of its own, empty, for a test that needs files.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("agentex-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn a_message_a_foreground_agent_did_not_read_goes_on_with_it() {
+        session::test_data_dir();
+        let (provider, request, go) = a_turn_provider().await;
+        let dir = scratch("foreground-message");
+        let parent = Agent::new(provider, dir.clone());
+        let general = subagents::Catalog::built_in()
+            .find(subagents::GENERAL)
+            .unwrap()
+            .clone();
+        let child = parent.subagent_for("the task".into(), general);
+        let registry = Registry::default();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let run = tokio::spawn(run_foreground(
+            registry.clone(),
+            child,
+            "go".into(),
+            "agent_1".into(),
+            Some("call_1".into()),
+            tx,
+            CancellationToken::new(),
+        ));
+        // The message reaches it while its only model request is in flight:
+        // nothing in the run reads the inbox, so it would be lost before the
+        // agent is parked.
+        // Timed, so a broken run fails instead of hanging the suite.
+        let wait = std::time::Duration::from_secs(20);
+        tokio::time::timeout(wait, request).await.unwrap().unwrap();
+        assert!(matches!(
+            registry.send("agent_1", "any news?").unwrap(),
+            Reached::Running
+        ));
+        go.send(()).unwrap();
+
+        let done = tokio::time::timeout(wait, run).await.unwrap().unwrap();
+        assert!(!done.is_error);
+        // Both answers come back in this result: it went on with the message.
+        assert!(done.content.contains("explored"), "{}", done.content);
+        assert!(done.content.contains("any news?"), "{}", done.content);
+        assert!(done.content.contains("nothing new"), "{}", done.content);
+        // Once, at the end, not once per answer.
+        assert_eq!(
+            done.content.matches("agentId:").count(),
+            1,
+            "{}",
+            done.content
+        );
+        assert_eq!(
+            done.content.matches("[subagent:").count(),
+            1,
+            "{}",
+            done.content
+        );
+        assert!(done.content.trim_end().ends_with(']'), "{}", done.content);
+        // Parked, with its task ended.
+        let task = &registry.tasks()[0];
+        assert!(!task.running && task.status == "finished", "{task:?}");
+        // And it can still be messaged.
+        assert!(registry.send("agent_1", "and now?").is_ok());
     }
 
     #[test]

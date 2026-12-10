@@ -170,6 +170,23 @@ impl LineSplitter {
     }
 }
 
+/// Reads what a process that ended left in its output, until the output
+/// closes (something it started may hold it open) or a moment passes.
+async fn drain(
+    stdout: &mut ChildStdout,
+    lines: &mut LineSplitter,
+    on_output: &mut (dyn FnMut(&str) + Send),
+) {
+    let mut chunk = [0u8; 8192];
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(200);
+    while let Ok(Ok(n)) = tokio::time::timeout_at(deadline, stdout.read(&mut chunk)).await {
+        if n == 0 {
+            return;
+        }
+        lines.push(&chunk[..n], on_output);
+    }
+}
+
 /// Runs `command` to completion (or timeout/cancel), streaming its output.
 pub async fn run(
     command: &str,
@@ -358,9 +375,20 @@ impl Shells {
                         kill(&mut child).await;
                         break Outcome::Killed;
                     }
+                    // The process ended: the shell ended, even if something
+                    // it started still holds its output open.
+                    status = child.wait() => {
+                        drain(&mut stdout, &mut lines, &mut push).await;
+                        break match status {
+                            Ok(s) => Outcome::of(s),
+                            Err(e) => Outcome::Failed(e.to_string()),
+                        };
+                    }
                     n = stdout.read(&mut chunk) => match n {
                         Ok(n) if n > 0 => lines.push(&chunk[..n], &mut push),
                         _ => {
+                            // Its output closed but it may still run (it sent
+                            // it elsewhere): wait for it to end.
                             let status = tokio::select! {
                                 _ = token.cancelled() => {
                                     kill(&mut child).await;

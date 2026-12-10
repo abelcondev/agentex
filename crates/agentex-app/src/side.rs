@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use agentex_core::checkpoint::{Before, FileSnapshot};
+use agentex_core::model_name::{format_model_id, model_display_name};
+use agentex_core::subagents;
 use agentex_core::tasks::{TaskInfo, TaskKind};
 
 use super::*;
@@ -108,6 +110,9 @@ pub(crate) struct SidePane {
     pub(crate) open_tasks: HashSet<String>,
     /// The output of the tasks that are open, read when they change.
     pub(crate) task_outputs: std::collections::HashMap<String, String>,
+    /// How each model of the list is named, by its id, worked out when the
+    /// list changes: a row is drawn every frame and must not read anything.
+    pub(crate) task_models: std::collections::HashMap<String, String>,
     /// Refreshes Tasks when the session says its tasks changed, while it
     /// shows.
     pub(crate) _poll: Option<Task<()>>,
@@ -139,6 +144,7 @@ impl Default for SidePane {
             older_tasks: false,
             open_tasks: HashSet::new(),
             task_outputs: Default::default(),
+            task_models: Default::default(),
             _poll: None,
             _poll_output: None,
             _tick: None,
@@ -252,17 +258,76 @@ fn task_time(t: &TaskInfo) -> String {
 /// Finished tasks (roots) listed before the rest are folded away.
 const DONE_SHOWN: usize = 5;
 
-/// A root row of the Tasks list and the rows nested under it, as indexes
-/// into the task list.
+/// A row of the Tasks list and the rows nested under it, as indexes into
+/// the task list.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Group {
     pub(crate) root: usize,
-    pub(crate) children: Vec<usize>,
+    /// The rows under it, in the order they show, with how deep they sit: 1
+    /// under the root, 2 under those, and so on.
+    pub(crate) children: Vec<(usize, usize)>,
+    /// For a task listed on its own because the agent that started it ended
+    /// first: that agent, whose name the row shows it comes from.
+    pub(crate) from: Option<usize>,
+}
+
+/// The tasks `i` started directly, as indexes.
+fn children_of(tasks: &[TaskInfo], i: usize) -> Vec<usize> {
+    let id = &tasks[i].id;
+    tasks
+        .iter()
+        .enumerate()
+        .filter(|(j, c)| *j != i && c.parent.as_ref().is_some_and(|p| &p.id == id))
+        .map(|(j, _)| j)
+        .collect()
+}
+
+/// A row for `root` and what it started: a task that still runs stays under
+/// it, and one it left running after ending gets a row of its own.
+fn group_of(
+    tasks: &[TaskInfo],
+    root: usize,
+    from: Option<usize>,
+    running: &mut Vec<Group>,
+) -> Group {
+    let mut children = Vec::new();
+    nest_children(tasks, root, 1, tasks[root].running, &mut children, running);
+    Group {
+        root,
+        children,
+        from,
+    }
+}
+
+/// Adds what `i` started to `rows` while `i` runs; a task that runs under an
+/// agent that ended goes to `running` on its own, saying where it comes from.
+fn nest_children(
+    tasks: &[TaskInfo],
+    i: usize,
+    depth: usize,
+    runs: bool,
+    rows: &mut Vec<(usize, usize)>,
+    running: &mut Vec<Group>,
+) {
+    for c in children_of(tasks, i) {
+        if runs {
+            rows.push((c, depth));
+            nest_children(tasks, c, depth + 1, tasks[c].running, rows, running);
+        } else if tasks[c].running {
+            let group = group_of(tasks, c, Some(i), running);
+            running.push(group);
+        } else {
+            rows.push((c, depth));
+            nest_children(tasks, c, depth + 1, false, rows, running);
+        }
+    }
 }
 
 /// The list in three groups, Running first, then Failed and Done (newest end
-/// first). A root is an agent, or a task whose agent isn't listed; an agent
-/// that ended but still has a running shell stays in Running.
+/// first). A root is an agent, or a task whose agent isn't listed. A root
+/// that runs is Running; one that ended goes to Failed or Done with what
+/// ended with it, and what it left running is listed on its own, marked with
+/// the agent it comes from.
 pub(crate) fn task_groups(tasks: &[TaskInfo]) -> (Vec<Group>, Vec<Group>, Vec<Group>) {
     let listed = |t: &TaskInfo| {
         t.parent
@@ -273,19 +338,12 @@ pub(crate) fn task_groups(tasks: &[TaskInfo]) -> (Vec<Group>, Vec<Group>, Vec<Gr
     let mut failed = Vec::new();
     let mut done = Vec::new();
     for (i, t) in tasks.iter().enumerate().filter(|(_, t)| !listed(t)) {
-        let children: Vec<usize> = tasks
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| listed(c) && c.parent.as_ref().is_some_and(|p| p.id == t.id))
-            .map(|(j, _)| j)
-            .collect();
-        let live = t.running || children.iter().any(|&c| tasks[c].running);
-        let group = Group { root: i, children };
-        if live {
+        let group = group_of(tasks, i, None, &mut running);
+        if t.running {
             running.push(group);
-        } else if std::iter::once(&group.root)
-            .chain(&group.children)
-            .any(|&i| tasks[i].failed())
+        } else if std::iter::once(group.root)
+            .chain(group.children.iter().map(|&(i, _)| i))
+            .any(|i| tasks[i].failed())
         {
             failed.push(group);
         } else {
@@ -301,12 +359,20 @@ pub(crate) fn task_groups(tasks: &[TaskInfo]) -> (Vec<Group>, Vec<Group>, Vec<Gr
     (running, failed, done)
 }
 
-fn running_task_count(tasks: &[TaskInfo]) -> usize {
-    tasks.iter().filter(|t| t.running).count()
-}
-
 fn grouped_task_count(groups: &[Group]) -> usize {
     groups.iter().map(|g| 1 + g.children.len()).sum()
+}
+
+/// The name of the agent a row comes from, when it is listed on its own
+/// because that agent ended: the first line of its title.
+fn from_title<'a>(tasks: &'a [TaskInfo], g: &Group) -> Option<&'a str> {
+    let agent = &tasks[g.from?];
+    let title = if agent.title.is_empty() {
+        agent.kind.label()
+    } else {
+        agent.title.lines().next().unwrap_or("")
+    };
+    Some(title)
 }
 
 /// One status indicator: the kind icon tinted by outcome, or a spinner while
@@ -531,13 +597,67 @@ impl AgentexApp {
 
     /// Reads the task list, and the output of the open tasks; redraws only
     /// if something is different.
+    ///
+    /// `AGENTEX_DEBUG_TASKS=1` prints what each read sees, with the session
+    /// it belongs to: what the panel gets, against what the session holds.
     fn refresh_tasks(&mut self, cx: &mut Context<Self>) {
         let tasks = self.session.tasks();
+        if std::env::var_os("AGENTEX_DEBUG_TASKS").is_some() {
+            let list: Vec<String> = tasks
+                .iter()
+                .map(|t| {
+                    format!(
+                        "{} {:?} running={} parent={:?}{}",
+                        t.id,
+                        t.kind,
+                        t.running,
+                        t.parent.as_ref().map(|p| p.id.as_str()),
+                        if t.model.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" model={}", t.model)
+                        }
+                    )
+                })
+                .collect();
+            agentex_core::debug_tasks!(
+                "session {} lists {}: {}",
+                self.session_id,
+                tasks.len(),
+                list.join("; ")
+            );
+        }
         let changed = tasks != self.side.tasks;
+        self.name_task_models(&tasks);
         self.side.tasks = tasks;
         self.tick_tasks(cx);
         if self.refresh_task_outputs_quiet() || changed {
             cx.notify();
+        }
+    }
+
+    /// Works out how the models of the list's tasks are named, again from
+    /// scratch: the provider or the catalog they are named with may have
+    /// changed since the list was read.
+    fn refresh_task_models(&mut self) {
+        let tasks = std::mem::take(&mut self.side.tasks);
+        self.name_task_models(&tasks);
+        self.side.tasks = tasks;
+    }
+
+    /// Works out how the models the list shows are named. Done with the list,
+    /// not while a row is drawn: naming one may read a catalog.
+    fn name_task_models(&mut self, tasks: &[TaskInfo]) {
+        let mut names = std::collections::HashMap::new();
+        for t in tasks {
+            if t.model.is_empty() || names.contains_key(&t.model) {
+                continue;
+            }
+            let name = model_display_name(&self.provider, &t.model);
+            names.insert(t.model.clone(), name);
+        }
+        if names != self.side.task_models {
+            self.side.task_models = names;
         }
     }
 
@@ -576,6 +696,9 @@ impl AgentexApp {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let go = this.update(cx, |this, cx| {
+                    // A provider or model catalog change renames what a row
+                    // shows, without the list itself changing.
+                    this.refresh_task_models();
                     let go = this.side.tasks.iter().any(|t| t.running);
                     if go {
                         cx.notify();
@@ -689,7 +812,7 @@ impl AgentexApp {
                     .children(SideTab::ALL.map(|t| {
                         let count = match t {
                             SideTab::Review => self.side.changes.len(),
-                            SideTab::Tasks => running_task_count(&self.side.tasks),
+                            SideTab::Tasks => self.side.tasks.iter().filter(|t| t.running).count(),
                             SideTab::Files | SideTab::Issues | SideTab::Terminal => 0,
                         };
                         Button::new(("side-tab", t as usize))
@@ -1006,13 +1129,20 @@ impl AgentexApp {
         let mut row_ix = 0;
         let mut sections = 0;
         if !running.is_empty() {
-            list = list.child(header("Running", running_task_count(tasks)));
+            list = list.child(header("Running", grouped_task_count(&running)));
             sections += 1;
             for g in &running {
-                for (depth, i) in
-                    std::iter::once((0, g.root)).chain(g.children.iter().map(|&c| (1, c)))
-                {
-                    list = list.child(self.task_row(&tasks[i], depth, row_ix, p, cx));
+                list = list.child(self.task_row(
+                    &tasks[g.root],
+                    0,
+                    row_ix,
+                    from_title(tasks, g),
+                    p,
+                    cx,
+                ));
+                row_ix += 1;
+                for &(i, depth) in &g.children {
+                    list = list.child(self.task_row(&tasks[i], depth, row_ix, None, p, cx));
                     row_ix += 1;
                 }
             }
@@ -1023,22 +1153,23 @@ impl AgentexApp {
             );
             sections += 1;
             for g in &failed {
-                for (depth, i) in
-                    std::iter::once((0, g.root)).chain(g.children.iter().map(|&c| (1, c)))
-                {
-                    list = list.child(self.task_row(&tasks[i], depth, row_ix, p, cx));
+                list = list.child(self.task_row(&tasks[g.root], 0, row_ix, None, p, cx));
+                row_ix += 1;
+                for &(i, depth) in &g.children {
+                    list = list.child(self.task_row(&tasks[i], depth, row_ix, None, p, cx));
                     row_ix += 1;
                 }
             }
         }
         if !done.is_empty() {
+            let shown = &done[..shown_done];
             list = list
-                .child(header("Done", grouped_task_count(&done)).when(sections > 0, |h| h.mt_2()));
-            for g in &done[..shown_done] {
-                for (depth, i) in
-                    std::iter::once((0, g.root)).chain(g.children.iter().map(|&c| (1, c)))
-                {
-                    list = list.child(self.task_row(&tasks[i], depth, row_ix, p, cx));
+                .child(header("Done", grouped_task_count(shown)).when(sections > 0, |h| h.mt_2()));
+            for g in shown {
+                list = list.child(self.task_row(&tasks[g.root], 0, row_ix, None, p, cx));
+                row_ix += 1;
+                for &(i, depth) in &g.children {
+                    list = list.child(self.task_row(&tasks[i], depth, row_ix, None, p, cx));
                     row_ix += 1;
                 }
             }
@@ -1091,27 +1222,47 @@ impl AgentexApp {
         t: &TaskInfo,
         depth: usize,
         ix: usize,
+        from: Option<&str>,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
         let open = self.side.open_tasks.contains(&t.id);
         let (id, stop_id) = (t.id.clone(), t.id.clone());
-        // An agent of this session has a transcript to open.
+        // An agent of this session has a transcript to open; any other task
+        // opens its output here.
         let transcript = t.kind == TaskKind::Agent && self.views.agents.contains_key(&t.id);
-        let expands = t.kind == TaskKind::Shell;
-        // The line under the title: a shell's command, an agent's type and
-        // model.
+        let expands = !transcript && matches!(t.kind, TaskKind::Agent | TaskKind::Shell);
+        // The line under the title: a shell's command, an agent's role, type
+        // and model, and where a row listed on its own comes from.
         let detail: Option<(String, bool)> = match t.kind {
-            TaskKind::Shell if !t.command.is_empty() => Some((t.command.clone(), true)),
-            TaskKind::Shell => None,
+            TaskKind::Shell => {
+                let mut bits = Vec::new();
+                if let Some(from) = from {
+                    bits.push(format!("from {from}"));
+                }
+                if !t.command.is_empty() {
+                    bits.push(t.command.clone());
+                }
+                // Monospace reads as a command only when it is one.
+                (!bits.is_empty()).then(|| (bits.join(" · "), from.is_none()))
+            }
             TaskKind::Agent => {
                 let mut bits = Vec::new();
-                if !t.agent_type.is_empty() {
-                    bits.push(t.agent_type.clone());
+                if let Some(from) = from {
+                    bits.push(format!("from {from}"));
                 }
-                if !t.model.is_empty() && t.model != self.provider.model {
-                    bits.push(t.model.clone());
+                if !t.agent_type.is_empty() {
+                    bits.push(subagents::role_label(&t.agent_type));
+                }
+                if !t.model.is_empty() {
+                    bits.push(
+                        self.side
+                            .task_models
+                            .get(&t.model)
+                            .cloned()
+                            .unwrap_or_else(|| format_model_id(&t.model)),
+                    );
                 }
                 (!bits.is_empty()).then(|| (bits.join(" · "), false))
             }
@@ -1319,6 +1470,13 @@ mod tests {
         assert!(super::begin_changes_request(&mut pending, "two"));
     }
 
+    /// The rows a group draws: its root and its children, by index.
+    fn rows(gs: &[super::Group]) -> Vec<(usize, Vec<usize>)> {
+        gs.iter()
+            .map(|g| (g.root, g.children.iter().map(|&(i, _)| i).collect()))
+            .collect()
+    }
+
     #[test]
     fn groups_put_running_first_and_children_under_their_agent() {
         let mut old = task("old", TaskKind::Agent, false, None);
@@ -1334,14 +1492,57 @@ mod tests {
             task("orphan", TaskKind::Shell, false, Some("gone")),
         ];
         let (running, failed, done) = task_groups(&tasks);
-        let ids = |gs: &[super::Group]| -> Vec<(usize, Vec<usize>)> {
-            gs.iter().map(|g| (g.root, g.children.clone())).collect()
-        };
-        assert_eq!(ids(&running), [(2, vec![3]), (4, vec![5])]);
+        assert_eq!(rows(&running), [(2, vec![3]), (5, vec![])]);
         assert!(failed.is_empty());
-        // Newest end first.
-        assert_eq!(ids(&done), [(1, vec![]), (0, vec![]), (6, vec![])]);
-        assert_eq!(super::running_task_count(&tasks), 3);
+        // Newest end first; the ended agent is Done with its real status,
+        // and the shell it left running is Running on its own.
+        assert_eq!(
+            rows(&done),
+            [(1, vec![]), (0, vec![]), (4, vec![]), (6, vec![])]
+        );
+        assert_eq!(running[1].from, Some(4));
+        assert_eq!(running[0].from, None);
+        // The rows a header counts are the rows it draws.
+        assert_eq!(super::grouped_task_count(&running), 3);
+        assert_eq!(super::grouped_task_count(&done), 4);
+    }
+
+    #[test]
+    fn an_agents_own_running_work_stays_under_it_with_its_depth() {
+        let tasks = vec![
+            task("ag", TaskKind::Agent, true, None),
+            task("sh", TaskKind::Shell, true, Some("ag")),
+            task("inner", TaskKind::Shell, true, Some("sh")),
+            task("done", TaskKind::Shell, false, Some("ag")),
+        ];
+        let (running, failed, done) = task_groups(&tasks);
+        assert!(failed.is_empty() && done.is_empty());
+        // A shell of a shell sits one deeper, and the ended one stays under
+        // the agent that started it.
+        assert_eq!(rows(&running), [(0, vec![1, 2, 3])]);
+        assert_eq!(running[0].children, [(1, 1), (2, 2), (3, 1)]);
+    }
+
+    #[test]
+    fn a_running_shell_of_an_ended_agent_is_listed_on_its_own() {
+        let mut agent = task("ag", TaskKind::Agent, false, None);
+        agent.title = "Look at the logs".into();
+        let tasks = vec![
+            agent,
+            task("sh", TaskKind::Shell, true, Some("ag")),
+            task("other", TaskKind::Shell, true, Some("ag")),
+        ];
+        let (running, failed, done) = task_groups(&tasks);
+        assert!(failed.is_empty());
+        // Both go on their own: neither is under an agent that runs.
+        assert_eq!(rows(&running), [(1, vec![]), (2, vec![])]);
+        assert_eq!(
+            super::from_title(&tasks, &running[0]),
+            Some("Look at the logs")
+        );
+        assert_eq!(running[1].from, Some(0));
+        // The agent itself is done, not running with work it left behind.
+        assert_eq!(rows(&done), [(0, vec![])]);
     }
 
     #[test]
@@ -1361,7 +1562,7 @@ mod tests {
         let (running, failed, done) = task_groups(&tasks);
         assert!(running.is_empty());
         assert_eq!(failed.iter().map(|g| g.root).collect::<Vec<_>>(), [2, 1]);
-        assert_eq!(failed[0].children, [3]);
+        assert_eq!(failed[0].children, [(3, 1)]);
         assert_eq!(done.iter().map(|g| g.root).collect::<Vec<_>>(), [0]);
         assert_eq!(super::grouped_task_count(&failed), 3);
         assert_eq!(super::grouped_task_count(&done), 1);
