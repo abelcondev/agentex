@@ -207,6 +207,19 @@ pub const COMMANDS: &[Entry] = &[
         only: Some(Client::Cli),
     },
     Entry {
+        name: "status",
+        aliases: &[],
+        usage: "/status",
+        summary: "Show live repository, GitHub and task status.",
+        details: &[
+            "Computed locally by agentex: no model call, no tokens, no changes to the repository.",
+            "Shows branch, ahead/behind, uncommitted changes, worktrees, open pull requests and CI, and open issues by P1/P2/P3 priority.",
+            "Lists the running tasks of this session. Without gh, authentication or a GitHub remote, shows local status and a note.",
+            "The app shows a local-only card; neither front end saves this output in the conversation.",
+        ],
+        only: None,
+    },
+    Entry {
         name: "exit",
         aliases: &[],
         usage: "/exit",
@@ -307,6 +320,11 @@ pub fn plugins_args(line: &str) -> Option<&str> {
 /// Whether `line` is `/skill` without a skill name: it lists the skills.
 pub fn is_skill_list(line: &str) -> bool {
     line.trim() == "/skill"
+}
+
+/// Whether `line` is `/status` without arguments: a local-only report.
+pub fn is_status(line: &str) -> bool {
+    line.trim() == "/status"
 }
 
 /// What `/resume` or `/continue` asks for.

@@ -14,6 +14,7 @@ mod settings;
 mod side;
 mod sidebar;
 mod snapshot;
+mod status_card;
 mod style;
 mod terminal;
 mod transcript;
@@ -294,6 +295,8 @@ struct AgentexApp {
     todos_open: bool,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
+    /// Invalidates an in-flight `/status` when the conversation changes.
+    status_generation: u64,
     /// Tells the open conversation's events from parked ones'.
     token: u64,
     next_token: u64,
@@ -456,6 +459,7 @@ impl AgentexApp {
                 .chain(hooks_error)
                 .map(Item::Error)
                 .collect(),
+            status_generation: 0,
             todos: Vec::new(),
             usage: Usage::default(),
             context_tokens: 0,
@@ -621,6 +625,7 @@ impl AgentexApp {
     /// Starts a fresh conversation (new folder or "New" button), in `cwd` or
     /// the open one's folder.
     fn reset(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.status_generation = self.status_generation.wrapping_add(1);
         let cwd = cwd.unwrap_or_else(|| self.cwd.clone());
         self.collapsed_projects.remove(&cwd);
         let mcp = self.mcp_for(&cwd);
@@ -650,6 +655,7 @@ impl AgentexApp {
         mcp: Option<Arc<Mcp>>,
         cx: &mut Context<Self>,
     ) {
+        self.status_generation = self.status_generation.wrapping_add(1);
         let (permissions, rules_error) = load_permissions(&agent.cwd);
         let (hooks, hooks_error) = load_hooks(&agent.cwd);
         let agent = agent
@@ -810,6 +816,11 @@ impl AgentexApp {
             )));
             self.scroll.scroll_to_bottom();
             cx.notify();
+            return;
+        }
+        if self.attachments.is_empty() && slash::is_status(&text) {
+            self.input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.show_status(cx);
             return;
         }
         // /mode, /model and /effort only change settings, so they run mid-turn too;
@@ -1642,6 +1653,33 @@ impl AgentexApp {
                     this.reset(Some(dir), cx);
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Computes `/status` off the UI thread. The report lives only in the
+    /// transcript's local items: it is neither sent to the model nor saved in
+    /// session history, so a later visit always asks the live sources again.
+    fn show_status(&mut self, cx: &mut Context<Self>) {
+        self.status_generation = self.status_generation.wrapping_add(1);
+        let generation = self.status_generation;
+        let cwd = self.cwd.clone();
+        let tasks = self.session.tasks();
+        self.items.push(Item::Notice("Reading status…".into()));
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { agentex_core::status::collect(&cwd, &tasks) });
+        cx.spawn(async move |this, cx| {
+            let report = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.status_generation == generation {
+                    this.items.push(Item::Status(report));
+                    this.scroll.scroll_to_bottom();
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }

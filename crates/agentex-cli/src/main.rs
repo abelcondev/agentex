@@ -192,8 +192,8 @@ async fn run() -> Result<()> {
                      @path/to.png in a prompt attaches that image (PNG, JPEG, GIF, WebP)\n\n\
                      lines typed while the agent works are sent as followup = \"queue\" (the\n\
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
-                     commands: /help [command]  /init [notes]  /new  /resume [ID|latest]  /continue\n          \
-                     /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
+                     commands: /help [command]  /status  /init [notes]  /new  /resume [ID|latest]\n\
+                     /continue  /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
                      /skill [NAME [TASK]]  /expert [status|resume|stop|TASK]\n          \
                      /workflow [TASK]  /dwf [list|cancel [ID]|resume ID]\n          \
                      /model [list|provider|provider/model|model]  /effort [list|LEVEL]\n          \
@@ -290,6 +290,11 @@ async fn run() -> Result<()> {
                     Some(l) if is_command(&l, "/help") => {
                         let text =
                             slash::help(slash::Client::Cli, &l.trim()["/help".len()..], &cwd);
+                        println!("{DIM}{text}{RESET}");
+                        continue;
+                    }
+                    Some(l) if slash::is_status(&l) => {
+                        let text = agentex_core::status::collect(&cwd, &session.tasks()).text();
                         println!("{DIM}{text}{RESET}");
                         continue;
                     }
@@ -393,6 +398,14 @@ async fn run() -> Result<()> {
             }
         };
         // Also with -p, like ZCode.
+        if slash::is_status(&prompt) {
+            let text = agentex_core::status::collect(&cwd, &session.tasks()).text();
+            println!("{DIM}{text}{RESET}");
+            if one_shot_mode {
+                break;
+            }
+            continue;
+        }
         if let Some(args) = slash::plugins_args(&prompt) {
             println!("{DIM}{}{RESET}", agentex_core::plugins::command(args));
             if one_shot_mode {
@@ -1220,6 +1233,11 @@ fn send_followup(
     let command = line.split_whitespace().next().unwrap_or("");
     if command == "/help" {
         let text = slash::help(slash::Client::Cli, &line["/help".len()..], cwd);
+        println!("\n{DIM}{text}{RESET}");
+        return None;
+    }
+    if slash::is_status(line) {
+        let text = agentex_core::status::collect(cwd, &session.tasks()).text();
         println!("\n{DIM}{text}{RESET}");
         return None;
     }

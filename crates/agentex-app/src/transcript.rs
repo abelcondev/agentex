@@ -47,6 +47,8 @@ pub(crate) enum Item {
     },
     Error(String),
     Notice(String),
+    /// Live status computed locally, never a model message or saved history.
+    Status(agentex_core::status::StatusReport),
 }
 
 impl Item {
@@ -315,6 +317,7 @@ impl Item {
             Item::Tool { .. } => Kind::Tool,
             Item::Error(_) => Kind::Error,
             Item::Notice(_) => Kind::Notice,
+            Item::Status(_) => Kind::Notice,
         }
     }
 }
@@ -921,6 +924,7 @@ impl AgentexApp {
                 .child(Icon::new(IconName::CircleAlert).small().mt_0p5())
                 .child(div().flex_1().min_w_0().child(e.clone()))
                 .into_any_element(),
+            Item::Status(report) => status_card::render(report, cx),
             // A one-line notice is centered; a listing (/help, /model
             // list) reads better left-aligned.
             Item::Notice(n) => div()
