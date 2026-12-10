@@ -210,10 +210,8 @@ struct AgentexApp {
     /// The task row whose hover card stays closed until the pointer leaves it:
     /// the row's ⋯ button and its menu own that space.
     hover_off: Option<String>,
-    /// The task row whose ⋯ menu is open: it shows no hover card either.
+    /// The task row whose menu is open: it shows no hover card either.
     menu_open: Option<String>,
-    /// Bumped with `hover_off`, so a card that was about to open starts over.
-    hover_epoch: u64,
     /// The header's read-only branch popover, while open.
     git_menu: Option<Entity<InputState>>,
     git_menu_open: bool,
@@ -437,7 +435,6 @@ impl AgentexApp {
             project_hidden: Default::default(),
             hover_off: None,
             menu_open: None,
-            hover_epoch: 0,
             git_menu: None,
             git_menu_open: false,
             git_snapshot: None,

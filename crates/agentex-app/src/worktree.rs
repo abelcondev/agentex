@@ -575,8 +575,70 @@ pub(crate) fn git_state(cwd: &Path, full: bool) -> (Option<GitHeader>, Option<Gi
     (Some(header), Some(out))
 }
 
+/// Real-git fixtures for tests that need worktrees on disk, shared by the
+/// worktree and sidebar tests.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    /// Runs git in `cwd` with a fixed identity, panicking with stderr.
+    pub(crate) fn git(cwd: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} in {}: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A real repository `main`, a linked worktree `a`, and `b` created from
+    /// `a` — the shape of a worktree made inside another one.
+    pub(crate) fn nested_worktrees(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "agentex-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let main = dir.join("agentex");
+        let a = dir.join("agentex-worktrees-view");
+        let b = dir.join("agentex-worktrees-nested");
+        fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main", "."]);
+        fs::write(main.join("README"), "fixture\n").unwrap();
+        git(&main, &["add", "README"]);
+        git(&main, &["commit", "-qm", "fixture"]);
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "qa-a", a.to_str().unwrap()],
+        );
+        git(
+            &a,
+            &["worktree", "add", "-q", "-b", "qa-b", b.to_str().unwrap()],
+        );
+        (main, a, b)
+    }
+
+    /// Removes the repository and every worktree under it.
+    pub(crate) fn cleanup(main: &Path) {
+        fs::remove_dir_all(main.parent().unwrap()).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::fixtures::{cleanup, git, nested_worktrees};
     use super::*;
     use std::fs;
 
@@ -707,56 +769,6 @@ mod tests {
         assert_eq!(path_key(&linked.main_cwd), path_key(&main));
         assert!(!linked.exists);
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// Runs git in `cwd` with a fixed identity, panicking with stderr.
-    fn git(cwd: &Path, args: &[&str]) {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?} in {}: {}",
-            cwd.display(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    /// A real repository, a linked worktree `a`, and `b` created from `a`.
-    fn nested_worktrees(name: &str) -> (PathBuf, PathBuf, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "agentex-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let main = dir.join("agentex");
-        let a = dir.join("agentex-worktrees-view");
-        let b = dir.join("agentex-worktrees-nested");
-        fs::create_dir_all(&main).unwrap();
-        git(&main, &["init", "-q", "-b", "main", "."]);
-        fs::write(main.join("README"), "fixture\n").unwrap();
-        git(&main, &["add", "README"]);
-        git(&main, &["commit", "-qm", "fixture"]);
-        git(
-            &main,
-            &["worktree", "add", "-q", "-b", "qa-a", a.to_str().unwrap()],
-        );
-        git(
-            &a,
-            &["worktree", "add", "-q", "-b", "qa-b", b.to_str().unwrap()],
-        );
-        (main, a, b)
-    }
-
-    fn cleanup(main: &Path) {
-        fs::remove_dir_all(main.parent().unwrap()).unwrap();
     }
 
     #[test]
