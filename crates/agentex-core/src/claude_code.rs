@@ -151,10 +151,32 @@ pub struct Model {
     pub description: Option<String>,
 }
 
-/// The models the last `claude` told us about, read once per process.
-/// `None` until read; empty when there was nothing to read, which is
-/// remembered too (see [`models`]).
-static MODELS_CACHE: Mutex<Option<std::sync::Arc<Vec<Model>>>> = Mutex::new(None);
+/// The models the last `claude` told us about, as last read.
+static MODELS_CACHE: Mutex<Option<Catalog>> = Mutex::new(None);
+
+/// What [`models`] read, and the file it read it from, so a newer file (one
+/// another session wrote) is noticed without reading it again.
+struct Catalog {
+    /// When the file was last written and how long it was. `None` when there
+    /// was nothing to read.
+    stamp: Option<FileStamp>,
+    models: Arc<Vec<Model>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+}
+
+/// How tall and how recently written `path` is, without reading it.
+fn stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+    })
+}
 
 /// The id of the control request [`list_models`] sends.
 const MODELS_REQUEST: &str = "agentex-models";
@@ -167,23 +189,36 @@ fn models_path() -> PathBuf {
 
 /// The models Claude Code offers, with the names it shows for them: what
 /// the last session's (or [`list_models`]'s) `initialize` response listed,
-/// else nothing. Read once per process, from `claude-code-models.json`:
-/// this is called while a UI draws, so it must not touch the disk again.
-pub fn models() -> std::sync::Arc<Vec<Model>> {
+/// else nothing. Read from `claude-code-models.json` when the file is
+/// newer than the last read: a UI that names models a few times a second
+/// pays a `stat`, not a parse, and a list another session wrote is not
+/// missed for the life of this process.
+pub fn models() -> Arc<Vec<Model>> {
+    models_at(&models_path())
+}
+
+/// [`models`], read from `path` (the config's file, or a test's).
+fn models_at(path: &Path) -> Arc<Vec<Model>> {
+    let stamp = stamp(path);
     let mut cache = MODELS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(models) = cache.as_ref() {
-        return models.clone();
+    if let Some(catalog) = cache.as_ref()
+        && catalog.stamp == stamp
+    {
+        return catalog.models.clone();
     }
     // Nothing to read (no session has run, or the file is unreadable) is
-    // remembered as nothing too: a session that runs writes its own list
-    // with [`remember_models`], which fills this in.
+    // remembered as nothing: the next call stats the file and reads it then,
+    // so an empty answer is not kept forever.
     let models = std::sync::Arc::new(
-        std::fs::read_to_string(models_path())
+        std::fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str::<Vec<Model>>(&text).ok())
             .unwrap_or_default(),
     );
-    *cache = Some(models.clone());
+    *cache = Some(Catalog {
+        stamp,
+        models: models.clone(),
+    });
     models
 }
 
@@ -203,7 +238,7 @@ fn remember_models(models: &[Model]) {
         return;
     }
     let mut cache = MODELS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.as_deref().map(|m| m.as_slice()) == Some(models) {
+    if cache.as_ref().map(|c| c.models.as_slice()) == Some(models) {
         return;
     }
     if let Ok(text) = serde_json::to_string_pretty(models) {
@@ -217,7 +252,11 @@ fn remember_models(models: &[Model]) {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
-    *cache = Some(std::sync::Arc::new(models.to_vec()));
+    // The file just written is what the cache holds, stamp included.
+    *cache = Some(Catalog {
+        stamp: stamp(&models_path()),
+        models: std::sync::Arc::new(models.to_vec()),
+    });
 }
 
 /// The models of an `initialize` response.
@@ -2626,6 +2665,36 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_catalog_written_later_is_read_without_a_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentex-models-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("claude-code-models.json");
+        std::fs::write(&path, r#"[{"value":"opus","display_name":"Opus 5.5"}]"#).unwrap();
+        assert_eq!(models_at(&path)[0].display_name, "Opus 5.5");
+        // A newer list, as another session writes it, is read: the file is
+        // newer than what was read, not read once and forgotten.
+        std::fs::write(
+            &path,
+            r#"[{"value":"opus","display_name":"Opus 5.5"},{"value":"haiku","display_name":"Haiku 4.5"}]"#,
+        )
+        .unwrap();
+        assert_eq!(models_at(&path).len(), 2);
+        // And nothing found is not kept forever either.
+        std::fs::remove_file(&path).unwrap();
+        assert!(models_at(&path).is_empty());
+        std::fs::write(&path, r#"[{"value":"sonnet","display_name":"Sonnet 4.6"}]"#).unwrap();
+        assert_eq!(models_at(&path)[0].display_name, "Sonnet 4.6");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn initialize_models_are_parsed() {

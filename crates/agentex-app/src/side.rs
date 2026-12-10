@@ -636,19 +636,28 @@ impl AgentexApp {
         }
     }
 
-    /// Works out how the models the list shows are named, keeping the names
-    /// already known: naming one reads the providers' catalogs, and a row is
-    /// drawn many times.
+    /// Works out how the models of the list's tasks are named, again from
+    /// scratch: the provider or the catalog they are named with may have
+    /// changed since the list was read.
+    fn refresh_task_models(&mut self) {
+        let tasks = std::mem::take(&mut self.side.tasks);
+        self.name_task_models(&tasks);
+        self.side.tasks = tasks;
+    }
+
+    /// Works out how the models the list shows are named. Done with the list,
+    /// not while a row is drawn: naming one may read a catalog.
     fn name_task_models(&mut self, tasks: &[TaskInfo]) {
-        self.side
-            .task_models
-            .retain(|model, _| tasks.iter().any(|t| &t.model == model));
+        let mut names = std::collections::HashMap::new();
         for t in tasks {
-            if t.model.is_empty() || self.side.task_models.contains_key(&t.model) {
+            if t.model.is_empty() || names.contains_key(&t.model) {
                 continue;
             }
             let name = model_display_name(&self.provider, &t.model);
-            self.side.task_models.insert(t.model.clone(), name);
+            names.insert(t.model.clone(), name);
+        }
+        if names != self.side.task_models {
+            self.side.task_models = names;
         }
     }
 
@@ -687,6 +696,9 @@ impl AgentexApp {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let go = this.update(cx, |this, cx| {
+                    // A provider or model catalog change renames what a row
+                    // shows, without the list itself changing.
+                    this.refresh_task_models();
                     let go = this.side.tasks.iter().any(|t| t.running);
                     if go {
                         cx.notify();

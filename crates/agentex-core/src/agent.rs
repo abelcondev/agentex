@@ -3222,9 +3222,13 @@ pub(crate) fn run_foreground(
             })
         };
         let mut guard = ForegroundGuard::new(registry.clone(), id.clone(), watcher);
+        let started = Instant::now();
         let mut prompt = prompt;
-        // What each run gave back, with the message that began it.
+        // What each run reported, with the message that began it. Its report
+        // alone: the footer and the stats are added once, at the end, so
+        // answering a message does not repeat them.
         let mut sections: Vec<(Option<String>, String)> = Vec::new();
+        let mut tool_uses = 0;
         let mut message = None;
         loop {
             let mut done = run_subagent(
@@ -3238,9 +3242,20 @@ pub(crate) fn run_foreground(
             )
             .await;
             let status = done.status;
-            sections.push((message.take(), done.content.clone()));
-            let content = combine_reports(&sections);
-            registry.set_output(&id, &content);
+            tool_uses += done.tool_uses;
+            let report = match (&done.report, status) {
+                // Its report, unless the run failed or was stopped: its
+                // result then says how, and that is what the parent gets.
+                (Some(report), status) if !done.is_error && status != Status::Killed => {
+                    report.clone()
+                }
+                // It completed without a report: say so.
+                (None, Status::Completed) => "(Subagent completed but returned no output.)".into(),
+                _ => done.content.clone(),
+            };
+            sections.push((message.take(), report));
+            let body = combine_reports(&sections);
+            registry.set_output(&id, &body);
             // The tasks its own process kept run no more: this run read its
             // last message, and it was the one that would have read theirs.
             end_orphan_claude_tasks(&mut done.agent);
@@ -3260,8 +3275,26 @@ pub(crate) fn run_foreground(
                     guard.watcher.abort();
                     dropped_notice(&tx, &id, call_id.as_deref().unwrap_or(""), &dropped);
                     guard.disarm();
+                    // One hand-back for the whole run: how to continue it and
+                    // what it took, once.
+                    let content = if done.is_error {
+                        // Its failure already carries the footer and the
+                        // stats of the run that failed.
+                        body
+                    } else {
+                        let stats = format!(
+                            "[subagent: {tool_uses} tool use{}, {:.1}s]",
+                            if tool_uses == 1 { "" } else { "s" },
+                            started.elapsed().as_secs_f32()
+                        );
+                        format!(
+                            "{}\n{}\n{stats}",
+                            handback(&body),
+                            subagents::continuation(&id)
+                        )
+                    };
                     return ForegroundDone {
-                        content,
+                        content: crate::tools::finish(Ok(content)).content,
                         is_error: done.is_error,
                         adopted,
                     };
@@ -3503,7 +3536,7 @@ pub(crate) fn spawn_background(
             registry.clone(),
             id.clone(),
             &child,
-            view_call.clone(),
+            call_id.clone(),
             started,
         );
         let mut child = child;
@@ -4707,6 +4740,20 @@ for line in sys.stdin:
         assert!(done.content.contains("explored"), "{}", done.content);
         assert!(done.content.contains("any news?"), "{}", done.content);
         assert!(done.content.contains("nothing new"), "{}", done.content);
+        // Once, at the end, not once per answer.
+        assert_eq!(
+            done.content.matches("agentId:").count(),
+            1,
+            "{}",
+            done.content
+        );
+        assert_eq!(
+            done.content.matches("[subagent:").count(),
+            1,
+            "{}",
+            done.content
+        );
+        assert!(done.content.trim_end().ends_with(']'), "{}", done.content);
         // Parked, with its task ended.
         let task = &registry.tasks()[0];
         assert!(!task.running && task.status == "finished", "{task:?}");
