@@ -107,12 +107,16 @@ impl WorktreeMap {
             .collect();
         let keys: HashMap<PathBuf, PathBuf> = keyed.iter().cloned().collect();
         let mut changed = false;
+        // Main checkouts seen in this refresh, for finding worktrees that were
+        // removed before their mapping could be recorded.
+        let mut mains: Vec<PathBuf> = Vec::new();
         for (cwd, key) in &keyed {
             let exists = cwd.is_dir();
             let current = exists
                 .then(|| linked_worktree_with_exists(cwd, true))
                 .flatten();
             if let Some(current) = &current {
+                push_unique(&mut mains, current.main_cwd.clone());
                 if self.saved.get(key) != Some(current) {
                     self.saved.insert(key.clone(), current.clone());
                     changed = true;
@@ -121,10 +125,29 @@ impl WorktreeMap {
                 // A folder that used to be linked may now be an ordinary
                 // checkout. Misses are never cached permanently.
                 changed |= self.saved.remove(key).is_some();
+                if let Some(main) = main_checkout_of(cwd) {
+                    push_unique(&mut mains, main);
+                }
             } else if let Some(saved) = self.saved.get_mut(key) {
                 // Keep the grouping, but refresh the cached existence flag.
                 changed |= saved.exists;
                 saved.exists = false;
+                // A mapping recorded through another linked worktree still
+                // belongs to the project both of them came from.
+                let main = main_checkout(&saved.main_cwd);
+                changed |= main != saved.main_cwd;
+                saved.main_cwd = main;
+            }
+        }
+        // A folder removed before the map ever saw it leaves only git's
+        // bookkeeping behind; use it so the task keeps its project.
+        for (cwd, key) in &keyed {
+            if cwd.is_dir() || self.saved.contains_key(key) {
+                continue;
+            }
+            if let Some(recovered) = recover_removed_worktree(key, &mains) {
+                self.saved.insert(key.clone(), recovered);
+                changed = true;
             }
         }
         if changed {
@@ -304,6 +327,79 @@ fn linked_worktree_with_exists(cwd: &Path, exists: bool) -> Option<LinkedWorktre
         branch: repo.branch,
         exists,
     })
+}
+
+/// The main checkout of an ordinary folder's repository, when it has linked
+/// worktrees whose bookkeeping can be read.
+fn main_checkout_of(cwd: &Path) -> Option<PathBuf> {
+    let common = repository(cwd)?.common_dir;
+    if common.file_name().and_then(|n| n.to_str()) != Some(".git")
+        || !common.join("worktrees").is_dir()
+    {
+        return None;
+    }
+    common.parent().map(Path::to_path_buf)
+}
+
+/// Follows linked worktrees up to the checkout the repository was cloned to.
+/// A mapping recorded through an intermediate worktree still groups with the
+/// project both of them came from.
+fn main_checkout(cwd: &Path) -> PathBuf {
+    let mut main = cwd.to_path_buf();
+    for _ in 0..8 {
+        let Some(linked) = linked_worktree(&main) else {
+            break;
+        };
+        if path_key(&linked.main_cwd) == path_key(&main) {
+            break;
+        }
+        main = linked.main_cwd;
+    }
+    main
+}
+
+/// Finds git's record of a worktree removed before the map saw it:
+/// `<main>/.git/worktrees/<name>/gitdir` names the folder it was checked out
+/// to. Only main checkouts seen in this refresh are searched.
+fn recover_removed_worktree(key: &Path, mains: &[PathBuf]) -> Option<LinkedWorktree> {
+    for main in mains {
+        let Ok(entries) = std::fs::read_dir(main.join(".git/worktrees")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let admin = entry.path();
+            let Ok(text) = std::fs::read_to_string(admin.join("gitdir")) else {
+                continue;
+            };
+            let raw = PathBuf::from(text.trim());
+            let git_file = if raw.is_absolute() {
+                normalize(raw)
+            } else {
+                normalize(admin.join(raw))
+            };
+            if git_file.file_name().and_then(|n| n.to_str()) != Some(".git") {
+                continue;
+            }
+            let Some(root) = git_file.parent() else {
+                continue;
+            };
+            if path_key(root) != key {
+                continue;
+            }
+            return Some(LinkedWorktree {
+                main_cwd: main.clone(),
+                branch: head_branch(&admin).unwrap_or_default(),
+                exists: false,
+            });
+        }
+    }
+    None
+}
+
+fn push_unique(list: &mut Vec<PathBuf>, value: PathBuf) {
+    if !list.contains(&value) {
+        list.push(value);
+    }
 }
 
 #[derive(Default)]
@@ -611,6 +707,122 @@ mod tests {
         assert_eq!(path_key(&linked.main_cwd), path_key(&main));
         assert!(!linked.exists);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Runs git in `cwd` with a fixed identity, panicking with stderr.
+    fn git(cwd: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} in {}: {}",
+            cwd.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A real repository, a linked worktree `a`, and `b` created from `a`.
+    fn nested_worktrees(name: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "agentex-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let main = dir.join("agentex");
+        let a = dir.join("agentex-worktrees-view");
+        let b = dir.join("agentex-worktrees-nested");
+        fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main", "."]);
+        fs::write(main.join("README"), "fixture\n").unwrap();
+        git(&main, &["add", "README"]);
+        git(&main, &["commit", "-qm", "fixture"]);
+        git(
+            &main,
+            &["worktree", "add", "-q", "-b", "qa-a", a.to_str().unwrap()],
+        );
+        git(
+            &a,
+            &["worktree", "add", "-q", "-b", "qa-b", b.to_str().unwrap()],
+        );
+        (main, a, b)
+    }
+
+    fn cleanup(main: &Path) {
+        fs::remove_dir_all(main.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn removed_worktree_created_from_a_linked_checkout_keeps_the_main_project() {
+        let (main, a, b) = nested_worktrees("nested-removed");
+        let file = main.parent().unwrap().join("worktrees.json");
+        let mut map = WorktreeMap::default();
+        map.refresh_at_for_test([main.clone(), a.clone(), b.clone()], file.clone());
+        assert_eq!(path_key(&map.linked(&b).unwrap().main_cwd), path_key(&main));
+        assert_eq!(
+            path_key(&map.info(&a).unwrap().project_key),
+            path_key(&main)
+        );
+
+        // B was made from A, but both belong to the project main holds.
+        git(&a, &["worktree", "remove", "--force", b.to_str().unwrap()]);
+        let mut reloaded = WorktreeMap::default();
+        reloaded.refresh_at_for_test([main.clone(), a.clone(), b.clone()], file);
+        let info = reloaded
+            .info(&b)
+            .expect("the removed worktree keeps its mapping");
+        assert_eq!(info.project_key, path_key(&main));
+        assert_eq!(path_key(&info.project_cwd), path_key(&main));
+        assert_eq!(info.branch.as_deref(), Some("qa-b"));
+        assert!(!info.linked.as_ref().unwrap().exists);
+        cleanup(&main);
+    }
+
+    #[test]
+    fn removed_worktree_without_a_mapping_is_recovered_from_git() {
+        let (main, a, b) = nested_worktrees("nested-orphan");
+        // Agents delete worktree folders with rm; git's bookkeeping survives.
+        fs::remove_dir_all(&b).unwrap();
+        let file = main.parent().unwrap().join("worktrees.json");
+        let mut map = WorktreeMap::default();
+        map.refresh_at_for_test([main.clone(), a.clone(), b.clone()], file);
+        let info = map.info(&b).expect("a folder git still records");
+        assert_eq!(info.project_key, path_key(&main));
+        assert_eq!(info.branch.as_deref(), Some("qa-b"));
+        assert!(!info.linked.as_ref().unwrap().exists);
+        cleanup(&main);
+    }
+
+    #[test]
+    fn a_mapping_through_a_linked_checkout_regroups_under_main() {
+        let (main, a, b) = nested_worktrees("nested-mapping");
+        git(&a, &["worktree", "remove", "--force", b.to_str().unwrap()]);
+        // An older build recorded B through the checkout it was made from.
+        let mut saved = HashMap::new();
+        saved.insert(
+            b.clone(),
+            LinkedWorktree {
+                main_cwd: a.clone(),
+                branch: "qa-b".into(),
+                exists: true,
+            },
+        );
+        let file = main.parent().unwrap().join("worktrees.json");
+        fs::write(&file, serde_json::to_string(&saved).unwrap()).unwrap();
+
+        let mut map = WorktreeMap::default();
+        map.refresh_at_for_test([main.clone(), a.clone(), b.clone()], file);
+        let info = map.info(&b).unwrap();
+        assert_eq!(info.project_key, path_key(&main));
+        assert_eq!(path_key(&map.linked(&b).unwrap().main_cwd), path_key(&main));
+        cleanup(&main);
     }
 
     #[test]

@@ -16,9 +16,9 @@ use super::*;
 use crate::icons::Lucide;
 use crate::style::{self, Palette};
 
-/// What a project row's menu is built from: one builder, shared by its ⋯
-/// button and by right-clicking the row.
-type ProjectMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+/// What a row's menu is built from: one builder, shared by its ⋯ button and by
+/// right-clicking the row.
+type RowMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// Dragging the sidebar's right edge.
 #[derive(Clone)]
@@ -994,7 +994,7 @@ impl AgentexApp {
         let this = cx.entity().downgrade();
         let menu_cwd = project.cwd.clone();
         let has_tasks = !project.sessions.is_empty();
-        let menu: ProjectMenu = Rc::new(move |menu, _, _| {
+        let menu: RowMenu = Rc::new(move |menu, _, _| {
             let (hide, delete) = (this.clone(), this.clone());
             let (a, b) = (menu_cwd.clone(), menu_cwd.clone());
             menu.item(
@@ -1107,9 +1107,79 @@ impl AgentexApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let body = self.render_session_row_body(meta, placeholder, p, cx);
+        // The ⋯ button, the row's menu and a rename own the row's hover: no
+        // card over them, and none until the pointer leaves the row.
+        if self.hover_off.as_deref() == Some(meta.id.as_str())
+            || self.menu_open.as_deref() == Some(meta.id.as_str())
+        {
+            return body;
+        }
         self.session_hover_card(meta, meta.id.clone())
-            .trigger(self.render_session_row_body(meta, placeholder, p, cx))
+            .trigger(body)
             .into_any_element()
+    }
+
+    /// Closes the row's hover card and keeps it closed until the pointer
+    /// leaves the row.
+    fn suppress_hover(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.hover_off.as_deref() != Some(id) {
+            self.hover_off = Some(id.to_string());
+            // A card that was scheduled or open keeps its own state; the new
+            // key gives the row a card that starts closed.
+            self.hover_epoch = self.hover_epoch.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    /// The row's ⋯ menu opened or closed: no card over the row or its menu.
+    fn menu_change(&mut self, id: &str, open: bool, cx: &mut Context<Self>) {
+        let next = open.then(|| id.to_string());
+        if self.menu_open != next {
+            self.menu_open = next;
+            self.hover_epoch = self.hover_epoch.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    /// The pointer left a row, so its hover card may open there again.
+    fn hover_left(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.hover_off.as_deref() == Some(id) {
+            self.hover_off = None;
+            self.hover_epoch = self.hover_epoch.wrapping_add(1);
+            cx.notify();
+        }
+    }
+
+    /// Rename, Fork and Delete for a saved task: the ⋯ button's menu and the
+    /// menu a right-click on the row opens are the same one.
+    fn session_menu(cx: &mut Context<Self>, id: String) -> RowMenu {
+        let this = cx.entity().downgrade();
+        Rc::new(move |menu, _, _| {
+            let (rename, fork, delete) = (this.clone(), this.clone(), this.clone());
+            let (a, b, c) = (id.clone(), id.clone(), id.clone());
+            menu.item(PopupMenuItem::new("Rename").icon(Lucide::Pencil).on_click(
+                move |_, window, cx| {
+                    let _ = rename.update(cx, |this, cx| this.start_rename(a.clone(), window, cx));
+                },
+            ))
+            .item(
+                PopupMenuItem::new("Fork")
+                    .icon(Lucide::GitFork)
+                    .on_click(move |_, _, cx| {
+                        let _ = fork.update(cx, |this, cx| this.fork_session(&b, cx));
+                    }),
+            )
+            .separator()
+            .item(
+                PopupMenuItem::new("Delete")
+                    .icon(Lucide::Trash)
+                    .danger()
+                    .on_click(move |_, _, cx| {
+                        let _ = delete.update(cx, |this, cx| this.delete_session(&c, cx));
+                    }),
+            )
+        })
     }
 
     fn render_session_row_body(
@@ -1120,15 +1190,24 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = meta.id.clone();
+        let hover_id = meta.id.clone();
+        let hover_right = meta.id.clone();
         let selected = meta.id == self.session_id && self.settings.is_none();
         let status = self.status(&meta.id);
         let unread = matches!(status, Some(Status::Done | Status::Failed));
         let group = SharedString::from(format!("session-{}", meta.id));
         if let Some((_, input)) = self.renaming.as_ref().filter(|(r, _)| *r == meta.id) {
+            let hover_rename = meta.id.clone();
             return div()
+                .id(SharedString::from(format!("session-rename-{}", meta.id)))
                 .pl(px(28.))
                 .pr_1()
                 .py_0p5()
+                .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                    if !*hovering {
+                        this.hover_left(&hover_rename, cx);
+                    }
+                }))
                 .child(Input::new(input).small())
                 .into_any_element();
         }
@@ -1186,54 +1265,74 @@ impl AgentexApp {
                         None => d.child(style::short_ago(meta.updated_at)),
                     }),
             );
-        let row = if placeholder {
-            // The unsaved new task has no session menu: there is nothing to
-            // rename, fork or delete until its first prompt is sent.
-            row
-        } else {
-            let this = cx.entity().downgrade();
-            let menu_id = meta.id.clone();
-            let menu = Button::new(SharedString::from(format!("session-menu-{}", meta.id)))
-                .ghost()
-                .xsmall()
-                .icon(IconName::Ellipsis)
-                .dropdown_menu(move |menu, _, _| {
-                    let (rename, fork, delete) = (this.clone(), this.clone(), this.clone());
-                    let (a, b, c) = (menu_id.clone(), menu_id.clone(), menu_id.clone());
-                    menu.item(PopupMenuItem::new("Rename").icon(Lucide::Pencil).on_click(
-                        move |_, window, cx| {
-                            let _ = rename
-                                .update(cx, |this, cx| this.start_rename(a.clone(), window, cx));
-                        },
-                    ))
-                    .item(PopupMenuItem::new("Fork").icon(Lucide::GitFork).on_click(
-                        move |_, _, cx| {
-                            let _ = fork.update(cx, |this, cx| this.fork_session(&b, cx));
-                        },
-                    ))
-                    .separator()
-                    .item(
-                        PopupMenuItem::new("Delete")
-                            .icon(Lucide::Trash)
-                            .danger()
-                            .on_click(move |_, _, cx| {
-                                let _ = delete.update(cx, |this, cx| this.delete_session(&c, cx));
-                            }),
-                    )
-                });
+        // Rename, Fork and Delete read the same from ⋯ and from a
+        // right-click; the unsaved new task has neither, since there is
+        // nothing to rename, fork or delete until its first prompt is sent.
+        let menu = (!placeholder).then(|| Self::session_menu(cx, meta.id.clone()));
+        let row = if let Some(button_menu) = menu.clone() {
+            let hover_menu = meta.id.clone();
+            let menu_row = meta.id.clone();
+            let hover_button = meta.id.clone();
             row.child(
                 div()
+                    .id(SharedString::from(format!("session-menu-slot-{}", meta.id)))
                     .absolute()
                     .right_1()
                     .invisible()
                     .group_hover(group, |s| s.visible())
-                    .child(menu),
+                    .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                        if *hovering {
+                            this.suppress_hover(&hover_menu, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.suppress_hover(&hover_button, cx);
+                        }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("session-menu-{}", meta.id)))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Ellipsis)
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx))
+                            .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
+                                this.menu_change(&menu_row, *open, cx);
+                            })),
+                    ),
             )
+        } else {
+            row
         };
-        row.w_full()
+        let row = row
+            .w_full()
             .relative()
-            .on_click(cx.listener(move |this, _, _, cx| this.open_from_list(&id, cx)))
-            .into_any_element()
+            .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
+                if !*hovering {
+                    this.hover_left(&hover_id, cx);
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.suppress_hover(&hover_right, cx);
+                }),
+            )
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                // A right-click opens the menu on this row; it must not also
+                // switch to the task.
+                if ev.standard_click() {
+                    this.open_from_list(&id, cx);
+                }
+            }));
+        match menu {
+            Some(builder) => row
+                .context_menu(move |menu, window, cx| builder(menu, window, cx))
+                .into_any_element(),
+            None => row.into_any_element(),
+        }
     }
 
     fn session_hover_card(&self, meta: &SessionMeta, id: String) -> HoverCard {
@@ -1249,25 +1348,26 @@ impl AgentexApp {
         let removed = linked.as_ref().is_some_and(|w| !w.exists);
         let path = linked.map(|_| middle_truncate(&meta.cwd.display().to_string(), 58));
         let model = (!meta.model.is_empty()).then(|| meta.model.clone());
-        let provider = (!meta.provider.is_empty()).then(|| meta.provider.clone());
-        HoverCard::new(SharedString::from(format!("session-hover-{id}")))
-            .anchor(Anchor::LeftCenter)
-            .open_delay(std::time::Duration::from_millis(350))
-            .close_delay(std::time::Duration::from_millis(180))
-            .w_full()
-            .trigger_style(div().w_full().style().clone())
-            .content(move |_, _, cx| {
-                SessionCardData {
-                    title: title.clone(),
-                    project: project.clone(),
-                    branch: branch.clone(),
-                    removed,
-                    path: path.clone(),
-                    model: model.clone(),
-                    provider: provider.clone(),
-                }
-                .render(style::palette(cx))
-            })
+        HoverCard::new(SharedString::from(format!(
+            "session-hover-{id}-{}",
+            self.hover_epoch
+        )))
+        .anchor(Anchor::LeftCenter)
+        .open_delay(std::time::Duration::from_millis(500))
+        .close_delay(std::time::Duration::from_millis(120))
+        .w_full()
+        .trigger_style(div().w_full().style().clone())
+        .content(move |_, _, cx| {
+            SessionCardData {
+                title: title.clone(),
+                project: project.clone(),
+                branch: branch.clone(),
+                removed,
+                path: path.clone(),
+                model: model.clone(),
+            }
+            .render(style::palette(cx))
+        })
     }
 }
 
@@ -1291,7 +1391,6 @@ struct SessionCardData {
     removed: bool,
     path: Option<String>,
     model: Option<String>,
-    provider: Option<String>,
 }
 
 impl SessionCardData {
@@ -1304,13 +1403,23 @@ impl SessionCardData {
                 .child(Icon::new(icon).xsmall().text_color(p.faint).flex_none())
                 .child(div().min_w_0().truncate().child(text))
         };
-        let mut card = v_flex().w(px(330.)).gap_2().p_2().child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text)
-                .child(self.title),
-        );
+        // Small and content-fitted: a long title wraps, nothing else grows.
+        let mut card = v_flex()
+            .max_w(px(320.))
+            .gap_1p5()
+            .p(px(10.))
+            .bg(p.raised)
+            .border_1()
+            .border_color(p.border)
+            .rounded_lg()
+            .shadow_md()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.text)
+                    .child(self.title),
+            );
         card = card.child(icon_row(Lucide::Folder, self.project, false));
         if let Some(branch) = self.branch {
             let mut line = h_flex()
@@ -1337,7 +1446,7 @@ impl SessionCardData {
         if let Some(path) = self.path {
             card = card.child(
                 div()
-                    .pl(px(20.))
+                    .pl(px(18.))
                     .text_xs()
                     .text_color(p.faint)
                     .truncate()
@@ -1345,14 +1454,7 @@ impl SessionCardData {
             );
         }
         if let Some(model) = self.model {
-            card = card.child(icon_row(
-                Lucide::Cpu,
-                match self.provider {
-                    Some(provider) => format!("{model} · {provider}"),
-                    None => model,
-                },
-                true,
-            ));
+            card = card.child(icon_row(Lucide::Cpu, model, true));
         }
         card.id("session-hover-card")
     }
@@ -1655,6 +1757,100 @@ mod tests {
                 .unwrap()
                 .in_project(&crate::worktree::path_key(&main), &hidden_main)
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn removed_nested_worktree_session_groups_under_main() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentex-sidebar-nested-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let main = dir.join("agentex");
+        let live = dir.join("agentex-worktrees-view");
+        let gone = dir.join("agentex-worktrees-nested");
+        std::fs::create_dir_all(&main).unwrap();
+        git(&main, &["init", "-q", "-b", "main", "."]);
+        std::fs::write(main.join("README"), "fixture\n").unwrap();
+        git(&main, &["add", "README"]);
+        git(&main, &["commit", "-qm", "fixture"]);
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "qa-a",
+                live.to_str().unwrap(),
+            ],
+        );
+        git(
+            &live,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "qa-b",
+                gone.to_str().unwrap(),
+            ],
+        );
+        let sessions = [
+            meta("live", live.to_str().unwrap(), "in the live worktree"),
+            meta("gone", gone.to_str().unwrap(), "in a worktree made from it"),
+        ];
+        let file = dir.join("worktrees.json");
+        let mut map = WorktreeMap::default();
+        map.refresh_at_for_test([live.clone(), gone.clone()], file.clone());
+        let got =
+            projects_with_worktrees(&sessions, &live, "", &Default::default(), None, &map, false);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].sessions.len(), 2);
+
+        // B was created from A; removing it must not split it off from main.
+        git(
+            &live,
+            &["worktree", "remove", "--force", gone.to_str().unwrap()],
+        );
+        let mut fresh = WorktreeMap::default();
+        fresh.refresh_at_for_test([live.clone(), gone.clone()], file);
+        let got = projects_with_worktrees(
+            &sessions,
+            &live,
+            "",
+            &Default::default(),
+            None,
+            &fresh,
+            false,
+        );
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            crate::worktree::path_key(&got[0].cwd),
+            crate::worktree::path_key(&main)
+        );
+        let ids: Vec<_> = got[0].sessions.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, ["live", "gone"]);
+        assert!(!fresh.linked(&gone).unwrap().exists);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
