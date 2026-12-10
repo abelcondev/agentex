@@ -1694,11 +1694,15 @@ impl AgentexApp {
         cx.spawn(async move |this, cx| {
             let report = task.await;
             let _ = this.update(cx, |this, cx| {
+                let follow = agent_view::at_bottom(&this.scroll);
                 let mut updated = Self::fill_status_card(&mut this.items, card_id, &report);
                 for conversation in &mut this.parked {
                     updated |= Self::fill_status_card(&mut conversation.items, card_id, &report);
                 }
                 if updated {
+                    if follow {
+                        this.scroll.scroll_to_bottom();
+                    }
                     cx.notify();
                 }
             });

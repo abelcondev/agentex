@@ -907,20 +907,16 @@ async fn show_events(
     // Id of the call whose header is the last thing printed.
     let mut last_header: Option<String> = None;
     let mut usage = None;
-    let mut status_tasks: Vec<tokio::task::JoinHandle<String>> = Vec::new();
+    let mut status_tasks = StatusTaskSet::new();
     loop {
         let ev = if let Some(ev) = first.take() {
             Some(ev)
         } else {
             tokio::select! {
-            result = async {
-                status_tasks.pop().expect("status task guard").await
-            }, if !status_tasks.is_empty() => {
-                match result {
-                    Ok(text) => println_status(&text),
-                    Err(error) => println!("\nCould not read status: {error}"),
+            result = status_tasks.join_next(), if !status_tasks.is_empty() => {
+                if let Some(result) = result {
+                    print_status_result(result?)?;
                 }
-                std::io::stdout().flush()?;
                 continue;
             }
             r = stdin.read(reading) => {
@@ -934,7 +930,7 @@ async fn show_events(
                         if let Some((mode, cwd)) = followup {
                             match send_followup(session, line.trim(), mode, cwd) {
                                 Some(FollowupAction::Sent(id)) => { waiting.insert(id); }
-                                Some(FollowupAction::Status(task)) => status_tasks.push(task),
+                                Some(FollowupAction::Status(task)) => queue_status(&mut status_tasks, task),
                                 None => {}
                             }
                         }
@@ -946,7 +942,9 @@ async fn show_events(
             ev = events.recv() => ev,
             }
         };
-        let Some(ev) = ev else { return Ok(()) };
+        let Some(ev) = ev else {
+            return Ok(finish_status_tasks(&mut status_tasks).await?);
+        };
         if thinking && !matches!(ev, AgentEvent::ThinkingDelta(_)) {
             println!("{RESET}");
             thinking = false;
@@ -964,7 +962,7 @@ async fn show_events(
                     println!("{RED}[not sent: {}]{RESET}", p.prompt.text);
                 }
                 if !running && waiting.is_empty() {
-                    return Ok(());
+                    return Ok(finish_status_tasks(&mut status_tasks).await?);
                 }
             }
             AgentEvent::Checkpoint { .. }
@@ -1208,13 +1206,13 @@ async fn show_events(
                 // A follow-up still waiting starts the next turn or is
                 // dropped; either way an event for it follows.
                 if waiting.is_empty() {
-                    return Ok(());
+                    return Ok(finish_status_tasks(&mut status_tasks).await?);
                 }
             }
         }
         std::io::stdout().flush()?;
         if once && !running {
-            return Ok(());
+            return Ok(finish_status_tasks(&mut status_tasks).await?);
         }
     }
 }
@@ -1332,6 +1330,37 @@ fn cli_status(cwd: &std::path::Path, session: &SessionHandle) -> String {
     agentex_core::status::collect_with_agents(cwd, &tasks, &agents).text()
 }
 
+type StatusTaskSet = tokio::task::JoinSet<Result<String, tokio::task::JoinError>>;
+
+fn queue_status(tasks: &mut StatusTaskSet, task: tokio::task::JoinHandle<String>) {
+    tasks.spawn(task);
+}
+
+async fn collect_status_results(
+    tasks: &mut StatusTaskSet,
+) -> Vec<Result<String, tokio::task::JoinError>> {
+    let mut results = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        results.push(result.expect("status task panicked"));
+    }
+    results
+}
+
+async fn finish_status_tasks(tasks: &mut StatusTaskSet) -> std::io::Result<()> {
+    for result in collect_status_results(tasks).await {
+        print_status_result(result)?;
+    }
+    std::io::stdout().flush()
+}
+
+fn print_status_result(result: Result<String, tokio::task::JoinError>) -> std::io::Result<()> {
+    match result {
+        Ok(text) => println_status(&text),
+        Err(error) => println!("\nCould not read status: {error}"),
+    }
+    std::io::stdout().flush()
+}
+
 fn println_status(text: &str) {
     if std::io::stdout().is_terminal() {
         println!("\n{DIM}{text}{RESET}");
@@ -1365,6 +1394,41 @@ fn print_diff(diff: &str) {
         println!(
             "{DIM}  │ … {} more lines{RESET}",
             lines.len() - MAX_DIFF_LINES
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StatusTaskSet, collect_status_results, queue_status};
+
+    #[tokio::test]
+    async fn pending_status_survives_another_select_branch_and_is_drained() {
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move { release_rx.await.unwrap() });
+        let mut tasks = StatusTaskSet::new();
+        queue_status(&mut tasks, task);
+
+        let (other_tx, other_rx) = tokio::sync::oneshot::channel();
+        other_tx.send(()).unwrap();
+        tokio::select! {
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                panic!("pending status unexpectedly completed: {result:?}");
+            }
+            _ = other_rx => {}
+        }
+        assert_eq!(
+            tasks.len(),
+            1,
+            "losing select branch dropped the status task"
+        );
+
+        release_tx.send("status report".into()).unwrap();
+        let results = collect_status_results(&mut tasks).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results.into_iter().next().unwrap().unwrap(),
+            "status report"
         );
     }
 }
