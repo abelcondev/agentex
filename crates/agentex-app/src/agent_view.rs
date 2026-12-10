@@ -45,7 +45,7 @@ pub(crate) struct SubView {
     pub(crate) color: Option<String>,
     /// The agent that started it, when it is a subagent's own.
     pub(crate) parent: Option<String>,
-    /// Whether it runs in the background: only those can be stopped.
+    /// Whether its latest run is in the background.
     pub(crate) background: bool,
     pub(crate) status: AgentStatus,
     /// When its latest run started, and how long that run took once ended.
@@ -177,6 +177,8 @@ impl Views {
                 }
                 view.color = color.clone().or(view.color.take());
                 view.background = *background;
+                // Started again: it is of this session's, and stoppable.
+                view.detached = false;
                 view.status = AgentStatus::Running;
                 view.started = Instant::now();
                 view.took = None;
@@ -431,7 +433,9 @@ impl AgentexApp {
                         .child(open.status_text()),
                 )
                 .when(
-                    open.status == AgentStatus::Running && open.background && !open.detached,
+                    // A running one can be stopped, in the foreground of the
+                    // turn or in the background, from wherever it shows.
+                    open.status == AgentStatus::Running && !open.detached,
                     |row| {
                         row.child(
                             Button::new("agent-stop")
