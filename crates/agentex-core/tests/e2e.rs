@@ -3014,7 +3014,7 @@ async fn subagent_types_built_in_and_custom() {
         .collect();
     assert_eq!(reports, ["explored", "reviewed"]);
     assert!(events.contains(
-        &"error:Error: Unknown agent type: nope. Available agent types: general-purpose, Explore, consultant, reviewer"
+        &"error:Error: Unknown agent type: nope. Available agent types: general-purpose, Explore, reviewer"
             .to_string()
     ));
 
@@ -4775,121 +4775,6 @@ return { h };"#;
     assert_eq!(mock.requests().len(), 4);
 }
 
-#[tokio::test]
-async fn expert_runs_every_phase_as_a_turn() {
-    let dir = TempDir::new();
-    let phase = |id: &'static str, text: &'static str| (id, vec![Routed::Sse(o_text_sse(text))]);
-    let mock = MockProvider::routed(vec![
-        phase("workflow phase: clarify", "goal is clear"),
-        phase("workflow phase: task_analysis", "touch src/lib.rs"),
-        phase(
-            "workflow phase: arch_decompose",
-            r#"{"nodes":[{"id":"n1","title":"Write file"}]}"#,
-        ),
-        phase("workflow phase: env_setup", "nothing to set up"),
-        phase(
-            "workflow phase: meta_prompt",
-            r#"{"nodes":[{"id":"n1","prompt":"create done.txt"}]}"#,
-        ),
-        (
-            "Node id: n1",
-            vec![
-                Routed::Sse(o_calls_sse(&[(
-                    "k1",
-                    "write",
-                    r#"{"path": "done.txt", "content": "ok\n"}"#,
-                )])),
-                Routed::Sse(o_text_sse("wrote done.txt")),
-            ],
-        ),
-        phase("workflow phase: final_critic", r#"{"verdict":"pass"}"#),
-    ])
-    .await;
-
-    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    let ok = agent
-        .run_turn("/expert create done.txt", &tx, &CancellationToken::new())
-        .await;
-    drop(tx);
-    assert!(ok);
-    let mut events = Vec::new();
-    while let Some(ev) = rx.recv().await {
-        events.extend(describe(&ev));
-    }
-    assert_eq!(agent.mode, Mode::Bypass);
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("done.txt")).unwrap(),
-        "ok\n"
-    );
-    let calls: Vec<&String> = events
-        .iter()
-        .filter(|e| e.starts_with("call:expert:"))
-        .collect();
-    assert_eq!(
-        calls,
-        [
-            "call:expert:Clarify",
-            "call:expert:Task Analysis",
-            "call:expert:Architecture Decompose",
-            "call:expert:Environment Setup",
-            "call:expert:Meta Prompt",
-            "call:expert:Execute · Write file",
-            "call:expert:Final Critic",
-        ]
-    );
-    // The node's own tool call shows as progress of its expert call.
-    assert!(
-        events.contains(&"output:write done.txt\n".to_string()),
-        "{events:#?}"
-    );
-    let last = events
-        .iter()
-        .rev()
-        .find(|e| e.starts_with("text:"))
-        .unwrap();
-    assert!(
-        last.starts_with("text:Expert workflow wf_") && last.contains(" completed."),
-        "{last}"
-    );
-    assert_eq!(events.last().unwrap(), "turn_ended");
-    // The prompt and the run's last word are the turn's history.
-    assert_eq!(agent.history.len(), 2);
-    let run = agentex_core::expert::latest(dir.path()).unwrap();
-    assert_eq!(run.status, agentex_core::expert::Status::Completed);
-    assert!(std::path::Path::new(run.report.as_ref().unwrap()).is_file());
-    // The node got the meta prompt's instructions.
-    let node = mock
-        .requests()
-        .iter()
-        .map(|r| r.text())
-        .find(|b| b.contains("Node id: n1"))
-        .unwrap();
-    assert!(node.contains("create done.txt"));
-    // Rewinding the turn undoes the node's write.
-    let checkpoint = agent.checkpoints().last().unwrap().id;
-    agent.rewind(checkpoint, Scope::Both).unwrap();
-    assert!(!dir.path().join("done.txt").exists());
-
-    // Status of the latest run, without the model.
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    agent
-        .run_turn("/expert status", &tx, &CancellationToken::new())
-        .await;
-    drop(tx);
-    let mut status = Vec::new();
-    while let Some(ev) = rx.recv().await {
-        status.extend(describe(&ev));
-    }
-    assert!(
-        status[1].starts_with(&format!(
-            "notice:Expert workflow {}\nStatus: completed",
-            run.id
-        )),
-        "{status:#?}"
-    );
-}
-
 /// A stand-in for the `claude` CLI that speaks its stream-json protocol: each
 /// prompt asks to run a bash command, waits for the permission answer, and
 /// reports it. It records its arguments and how many prompts it got.
@@ -5975,6 +5860,12 @@ async fn task_changes_signal_starts_and_ends() {
 #[tokio::test]
 async fn parallel_agents_are_all_listed_with_their_state_and_model() {
     let dir = TempDir::new();
+    std::fs::create_dir_all(dir.path().join(".agentex/agents")).unwrap();
+    std::fs::write(
+        dir.path().join(".agentex/agents/advisor.md"),
+        "---\nname: advisor\ndescription: Weighs options\ntools: Read\n---\nYou are agentex advisor.\n",
+    )
+    .unwrap();
     // The parent sends its message to the agent of its choice: the test
     // tells the mock which one once the launch has listed it.
     let to = Arc::new(Mutex::new(String::new()));
@@ -5992,7 +5883,7 @@ async fn parallel_agents_are_all_listed_with_their_state_and_model() {
             vec![Routed::Sse(o_text_sse("reviewed"))],
         ),
         (
-            "agentex consultant",
+            "agentex advisor",
             vec![Routed::After(
                 Duration::from_secs(30),
                 o_text_sse("consulted"),
@@ -6015,7 +5906,7 @@ async fn parallel_agents_are_all_listed_with_their_state_and_model() {
                     (
                         "p3",
                         "agent",
-                        r#"{"description": "ask", "prompt": "Weigh z.", "subagent_type": "consultant", "run_in_background": true}"#,
+                        r#"{"description": "ask", "prompt": "Weigh z.", "subagent_type": "advisor", "run_in_background": true}"#,
                     ),
                 ])),
                 Routed::Sse(o_text_sse("Launched three.")),
@@ -6062,7 +5953,7 @@ async fn parallel_agents_are_all_listed_with_their_state_and_model() {
     assert_eq!(
         described,
         [
-            ("ask", "consultant", "mock-model", true),
+            ("ask", "advisor", "mock-model", true),
             ("look", "Explore", "mock-model", false),
             ("review", "reviewer", "mock-model", false),
         ],

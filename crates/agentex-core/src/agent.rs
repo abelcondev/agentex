@@ -19,7 +19,6 @@ use crate::checkpoint::{self, Action, Checkpoint, Scope};
 use crate::compact::Trigger;
 use crate::config::{ProviderConfig, SearchApi};
 use crate::control::{self, Control};
-use crate::expert::{self, Expert};
 use crate::followup::{Followup, Inbox, Pending};
 use crate::hooks::{self, Event as HookEvent, Hooks, Permission, RequestDecision};
 use crate::image::ImageSource;
@@ -772,10 +771,7 @@ impl Agent {
             self.pending_context
                 .extend(hooks::context_text(HookEvent::SessionStart, &out.contexts));
         }
-        // /expert and /dwf run here, without the model.
-        if let Some(command) = crate::expert::parse(&prompt) {
-            return self.expert_command(command, &prompt, tx, cancel).await;
-        }
+        // /dwf runs here, without the model.
         if let Some(command) = crate::workflow::parse_dwf(&prompt) {
             let text = match command {
                 Ok(c) => self.dwf_command(c, tx),
@@ -1543,118 +1539,6 @@ impl Agent {
                 }
             }
         }
-    }
-
-    /// `/expert [status|resume|stop|<task>]`. Returns false when a run was
-    /// interrupted.
-    async fn expert_command(
-        &mut self,
-        command: Expert,
-        prompt: &str,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-    ) -> bool {
-        let show = |text: String| {
-            let _ = tx.send(AgentEvent::Notice(text));
-            let _ = tx.send(AgentEvent::TurnEnded);
-            true
-        };
-        let run = match command {
-            Expert::Status(id) => {
-                return show(match expert::resolve(id.as_deref(), &self.cwd) {
-                    Ok(r) => expert::format_status(&r),
-                    Err(e) => format!("{e:#}"),
-                });
-            }
-            Expert::Stop(id) => {
-                return show(match expert::resolve(id.as_deref(), &self.cwd) {
-                    Ok(mut r) => match expert::stop(&mut r) {
-                        Ok(()) => expert::format_status(&r),
-                        Err(e) => format!("could not stop {}: {e:#}", r.id),
-                    },
-                    Err(e) => format!("{e:#}"),
-                });
-            }
-            Expert::Resume(id) => match expert::resolve(id.as_deref(), &self.cwd) {
-                Ok(r) => match expert::refuse_resume(&r) {
-                    Some(why) => return show(why),
-                    None => {
-                        let mut r = r;
-                        r.prepare_resume();
-                        r
-                    }
-                },
-                Err(e) => return show(format!("{e:#}")),
-            },
-            Expert::Start(task) => expert::Run::new(&task, &self.cwd, &self.session_id),
-        };
-        self.run_expert(run, prompt, tx, cancel).await
-    }
-
-    /// Runs an expert workflow as this turn: its phases show as `expert`
-    /// tool calls, and its last word ends the turn.
-    async fn run_expert(
-        &mut self,
-        mut run: expert::Run,
-        prompt: &str,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-    ) -> bool {
-        // Like ZCode, the session goes on in yolo (bypass) mode.
-        if self.mode != Mode::Bypass {
-            self.set_mode(Mode::Bypass);
-            let _ = tx.send(AgentEvent::ModeChanged(self.mode));
-        }
-        self.history.push(Message::user_text(prompt.to_string()));
-        let id = self.checkpoints.last().map_or(1, |c| c.id + 1);
-        self.checkpoints
-            .push(Checkpoint::new(id, prompt, self.history.len() - 1));
-        let _ = tx.send(AgentEvent::Checkpoint { id });
-        let _ = tx.send(AgentEvent::Notice(format!(
-            "Expert workflow {} running in {}",
-            run.id,
-            run.dir().display()
-        )));
-        let spawn = self.workflow_spawner(tx);
-        let events = tx.clone();
-        let progress = move |p: expert::Progress| {
-            let _ = events.send(match p {
-                expert::Progress::Started { id, title } => AgentEvent::ToolCall {
-                    id,
-                    name: "expert".into(),
-                    summary: title,
-                    input: json!({}),
-                    diff: None,
-                    color: None,
-                },
-                expert::Progress::Finished { id, text, ok } => AgentEvent::ToolResult {
-                    id,
-                    content: provider::truncate(&text, 4000).to_string(),
-                    is_error: !ok,
-                    full_output: None,
-                    total_lines: None,
-                },
-                expert::Progress::Note(text) => AgentEvent::Notice(text),
-            });
-        };
-        let outcomes = expert::drive(&mut run, &spawn, cancel, &progress).await;
-        for o in outcomes {
-            self.usage.add(o.usage);
-            checkpoint::adopt(&mut self.checkpoints, o.files, o.untracked);
-        }
-        let _ = tx.send(AgentEvent::Usage(self.usage));
-        let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
-        let text = expert::format_completion(&run);
-        let _ = tx.send(AgentEvent::TextDelta(text.clone()));
-        self.history.push(Message {
-            role: Role::Assistant,
-            content: vec![Block::Text { text }],
-        });
-        if let Err(e) = self.save() {
-            let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
-        }
-        let _ = tx.send(AgentEvent::TurnEnded);
-        !cancel.is_cancelled()
     }
 
     /// Runs send_message: guides a running agent (in the background, or in

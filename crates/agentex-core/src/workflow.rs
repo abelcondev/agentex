@@ -5,8 +5,7 @@
 //! cancels and resumes the runs; a resumed run takes the results of the
 //! `agent()` calls that already finished from the run it resumes.
 //!
-//! Runs are kept under the data directory, in `workflows/<runId>/`, next to
-//! the expert workflow's ([`crate::expert`]).
+//! Runs are kept under the data directory, in `workflows/<runId>/`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -35,7 +34,7 @@ const LOG_TAIL: usize = 50;
 const STRUCTURED: &str =
     "Return only JSON that conforms to the provided JSON Schema. Do not wrap it in Markdown.";
 
-/// Where workflow runs (scripts and expert) are kept.
+/// Where workflow runs are kept.
 pub fn runs_dir() -> PathBuf {
     session::data_dir().join("workflows")
 }
@@ -162,7 +161,8 @@ struct Cached {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Run {
     pub id: String,
-    /// Always "script"; the expert workflow's runs say "expert".
+    /// Always "script". Runs of the retired expert workflow said "expert";
+    /// they may still be on disk and are skipped.
     pub kind: String,
     pub name: String,
     #[serde(default)]
@@ -227,7 +227,7 @@ pub fn load(id: &str) -> Result<Run> {
     let run: Run =
         serde_json::from_str(&text).with_context(|| format!("reading {}", path.display()))?;
     if run.kind != "script" {
-        bail!("{id} is an expert workflow run; use /expert");
+        bail!("{id} is not a script workflow run");
     }
     Ok(run)
 }

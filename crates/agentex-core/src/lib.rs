@@ -8,7 +8,6 @@ pub mod compact;
 pub mod config;
 pub mod control;
 pub mod diff;
-pub mod expert;
 pub mod followup;
 pub mod git;
 pub mod hooks;

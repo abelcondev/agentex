@@ -1301,11 +1301,6 @@ impl SettingsView {
                 "Reviewer",
                 "Checks finished work; read-only.",
             ),
-            (
-                subagents::CONSULTANT,
-                "Consultant",
-                "A second opinion on hard calls.",
-            ),
         ];
         let custom = self
             .data
