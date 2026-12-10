@@ -9,6 +9,11 @@ use super::*;
 use crate::icons::Lucide;
 use crate::style::Palette;
 
+pub(crate) struct StatusItem {
+    pub id: u64,
+    pub report: agentex_core::status::StatusReport,
+}
+
 pub(crate) enum Item {
     User {
         text: SharedString,
@@ -47,6 +52,8 @@ pub(crate) enum Item {
     },
     Error(String),
     Notice(String),
+    /// Live status computed locally, never a model message or saved history.
+    Status(StatusItem),
 }
 
 impl Item {
@@ -315,6 +322,7 @@ impl Item {
             Item::Tool { .. } => Kind::Tool,
             Item::Error(_) => Kind::Error,
             Item::Notice(_) => Kind::Notice,
+            Item::Status(_) => Kind::Notice,
         }
     }
 }
@@ -921,6 +929,7 @@ impl AgentexApp {
                 .child(Icon::new(IconName::CircleAlert).small().mt_0p5())
                 .child(div().flex_1().min_w_0().child(e.clone()))
                 .into_any_element(),
+            Item::Status(card) => status_card::render(card, cx),
             // A one-line notice is centered; a listing (/help, /model
             // list) reads better left-aligned.
             Item::Notice(n) => div()

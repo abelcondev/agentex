@@ -6,7 +6,7 @@
 //! `@path/to.png` in a prompt attaches that image.
 
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::sync::Arc;
 
 use agentex_core::agent::Prompt;
@@ -192,8 +192,7 @@ async fn run() -> Result<()> {
                      @path/to.png in a prompt attaches that image (PNG, JPEG, GIF, WebP)\n\n\
                      lines typed while the agent works are sent as followup = \"queue\" (the\n\
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
-                     commands: /help [command]  /init [notes]  /new  /resume [ID|latest]  /continue\n          \
-                     /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
+                     commands: /help [command]  /status  /init [notes]  /new  /resume [ID|latest]\n          /continue  /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
                      /skill [NAME [TASK]]  /expert [status|resume|stop|TASK]\n          \
                      /workflow [TASK]  /dwf [list|cancel [ID]|resume ID]\n          \
                      /model [list|provider|provider/model|model]  /effort [list|LEVEL]\n          \
@@ -290,7 +289,12 @@ async fn run() -> Result<()> {
                     Some(l) if is_command(&l, "/help") => {
                         let text =
                             slash::help(slash::Client::Cli, &l.trim()["/help".len()..], &cwd);
-                        println!("{DIM}{text}{RESET}");
+                        println_status(&text);
+                        continue;
+                    }
+                    Some(l) if slash::is_status(&l) => {
+                        let text = cli_status_async(&cwd, &session).await;
+                        println_status(&text);
                         continue;
                     }
                     Some(l) if is_command(&l, "/resume") || is_command(&l, "/continue") => {
@@ -393,6 +397,14 @@ async fn run() -> Result<()> {
             }
         };
         // Also with -p, like ZCode.
+        if slash::is_status(&prompt) {
+            let text = cli_status_async(&cwd, &session).await;
+            println_status(&text);
+            if one_shot_mode {
+                break;
+            }
+            continue;
+        }
         if let Some(args) = slash::plugins_args(&prompt) {
             println!("{DIM}{}{RESET}", agentex_core::plugins::command(args));
             if one_shot_mode {
@@ -895,11 +907,18 @@ async fn show_events(
     // Id of the call whose header is the last thing printed.
     let mut last_header: Option<String> = None;
     let mut usage = None;
+    let mut status_tasks = StatusTaskSet::new();
     loop {
         let ev = if let Some(ev) = first.take() {
             Some(ev)
         } else {
             tokio::select! {
+            result = status_tasks.join_next(), if !status_tasks.is_empty() => {
+                if let Some(result) = result {
+                    print_status_result(result?)?;
+                }
+                continue;
+            }
             r = stdin.read(reading) => {
                 match r? {
                     Read::Interrupt => {
@@ -908,10 +927,12 @@ async fn show_events(
                     }
                     Read::Eof => reading = false,
                     Read::Line(line) => {
-                        if let Some((mode, cwd)) = followup
-                            && let Some(id) = send_followup(session, line.trim(), mode, cwd)
-                        {
-                            waiting.insert(id);
+                        if let Some((mode, cwd)) = followup {
+                            match send_followup(session, line.trim(), mode, cwd) {
+                                Some(FollowupAction::Sent(id)) => { waiting.insert(id); }
+                                Some(FollowupAction::Status(task)) => queue_status(&mut status_tasks, task),
+                                None => {}
+                            }
                         }
                     }
                 }
@@ -921,7 +942,9 @@ async fn show_events(
             ev = events.recv() => ev,
             }
         };
-        let Some(ev) = ev else { return Ok(()) };
+        let Some(ev) = ev else {
+            return Ok(finish_status_tasks(&mut status_tasks).await?);
+        };
         if thinking && !matches!(ev, AgentEvent::ThinkingDelta(_)) {
             println!("{RESET}");
             thinking = false;
@@ -939,7 +962,7 @@ async fn show_events(
                     println!("{RED}[not sent: {}]{RESET}", p.prompt.text);
                 }
                 if !running && waiting.is_empty() {
-                    return Ok(());
+                    return Ok(finish_status_tasks(&mut status_tasks).await?);
                 }
             }
             AgentEvent::Checkpoint { .. }
@@ -1183,13 +1206,13 @@ async fn show_events(
                 // A follow-up still waiting starts the next turn or is
                 // dropped; either way an event for it follows.
                 if waiting.is_empty() {
-                    return Ok(());
+                    return Ok(finish_status_tasks(&mut status_tasks).await?);
                 }
             }
         }
         std::io::stdout().flush()?;
         if once && !running {
-            return Ok(());
+            return Ok(finish_status_tasks(&mut status_tasks).await?);
         }
     }
 }
@@ -1206,14 +1229,14 @@ fn interrupt(stdin: &mut Input, session: &SessionHandle, running: bool) -> bool 
     hit
 }
 
-/// Sends a line typed during a turn; its id, or `None` when nothing was
+/// Handles a line typed during a turn; its action, or `None` when nothing was
 /// sent (empty, a command that can't run now, an image that can't be read).
 fn send_followup(
     session: &SessionHandle,
     line: &str,
     mode: Followup,
     cwd: &std::path::Path,
-) -> Option<u64> {
+) -> Option<FollowupAction> {
     if line.is_empty() {
         return None;
     }
@@ -1222,6 +1245,9 @@ fn send_followup(
         let text = slash::help(slash::Client::Cli, &line["/help".len()..], cwd);
         println!("\n{DIM}{text}{RESET}");
         return None;
+    }
+    if slash::is_status(line) {
+        return Some(FollowupAction::Status(start_cli_status(cwd, session)));
     }
     if slash::is_skill_list(line) {
         println!("\n{DIM}{}{RESET}", slash::skills(cwd));
@@ -1266,7 +1292,81 @@ fn send_followup(
         Followup::Guide => "will join this turn",
     };
     println!("\n{DIM}[{how}]{RESET}");
-    Some(p.id)
+    Some(FollowupAction::Sent(p.id))
+}
+
+enum FollowupAction {
+    Sent(u64),
+    Status(tokio::task::JoinHandle<String>),
+}
+
+fn start_cli_status(
+    cwd: &std::path::Path,
+    session: &SessionHandle,
+) -> tokio::task::JoinHandle<String> {
+    let cwd = cwd.to_path_buf();
+    let session = session.clone();
+    tokio::task::spawn_blocking(move || cli_status(&cwd, &session))
+}
+
+async fn cli_status_async(cwd: &std::path::Path, session: &SessionHandle) -> String {
+    match start_cli_status(cwd, session).await {
+        Ok(text) => text,
+        Err(error) => format!("Could not read status: {error}"),
+    }
+}
+
+fn cli_status(cwd: &std::path::Path, session: &SessionHandle) -> String {
+    let tasks = session.tasks();
+    let agents = vec![agentex_core::status::WorktreeAgent {
+        cwd: cwd.to_path_buf(),
+        label: "Current session".into(),
+        tasks: tasks
+            .iter()
+            .filter(|t| t.running)
+            .map(|t| format!("{}: {}", t.kind.label(), t.title))
+            .collect(),
+    }];
+    agentex_core::status::collect_with_agents(cwd, &tasks, &agents).text()
+}
+
+type StatusTaskSet = tokio::task::JoinSet<Result<String, tokio::task::JoinError>>;
+
+fn queue_status(tasks: &mut StatusTaskSet, task: tokio::task::JoinHandle<String>) {
+    tasks.spawn(task);
+}
+
+async fn collect_status_results(
+    tasks: &mut StatusTaskSet,
+) -> Vec<Result<String, tokio::task::JoinError>> {
+    let mut results = Vec::new();
+    while let Some(result) = tasks.join_next().await {
+        results.push(result.expect("status task panicked"));
+    }
+    results
+}
+
+async fn finish_status_tasks(tasks: &mut StatusTaskSet) -> std::io::Result<()> {
+    for result in collect_status_results(tasks).await {
+        print_status_result(result)?;
+    }
+    std::io::stdout().flush()
+}
+
+fn print_status_result(result: Result<String, tokio::task::JoinError>) -> std::io::Result<()> {
+    match result {
+        Ok(text) => println_status(&text),
+        Err(error) => println!("\nCould not read status: {error}"),
+    }
+    std::io::stdout().flush()
+}
+
+fn println_status(text: &str) {
+    if std::io::stdout().is_terminal() {
+        println!("\n{DIM}{text}{RESET}");
+    } else {
+        println!("\n{text}");
+    }
 }
 
 const MAX_DIFF_LINES: usize = 80;
@@ -1294,6 +1394,41 @@ fn print_diff(diff: &str) {
         println!(
             "{DIM}  │ … {} more lines{RESET}",
             lines.len() - MAX_DIFF_LINES
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StatusTaskSet, collect_status_results, queue_status};
+
+    #[tokio::test]
+    async fn pending_status_survives_another_select_branch_and_is_drained() {
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move { release_rx.await.unwrap() });
+        let mut tasks = StatusTaskSet::new();
+        queue_status(&mut tasks, task);
+
+        let (other_tx, other_rx) = tokio::sync::oneshot::channel();
+        other_tx.send(()).unwrap();
+        tokio::select! {
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                panic!("pending status unexpectedly completed: {result:?}");
+            }
+            _ = other_rx => {}
+        }
+        assert_eq!(
+            tasks.len(),
+            1,
+            "losing select branch dropped the status task"
+        );
+
+        release_tx.send("status report".into()).unwrap();
+        let results = collect_status_results(&mut tasks).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(
+            results.into_iter().next().unwrap().unwrap(),
+            "status report"
         );
     }
 }

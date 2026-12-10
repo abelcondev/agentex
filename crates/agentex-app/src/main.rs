@@ -14,6 +14,7 @@ mod settings;
 mod side;
 mod sidebar;
 mod snapshot;
+mod status_card;
 mod style;
 mod terminal;
 mod transcript;
@@ -63,6 +64,8 @@ use gpui_kit::*;
 use tokio::sync::oneshot;
 
 use crate::style::Palette;
+use crate::transcript::StatusItem;
+use agentex_core::status::StatusReport;
 use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
 use composer::{Attached, Queued};
 use settings::{SettingsEvent, SettingsView};
@@ -294,6 +297,7 @@ struct AgentexApp {
     todos_open: bool,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
+    status_card_id: u64,
     /// Tells the open conversation's events from parked ones'.
     token: u64,
     next_token: u64,
@@ -456,6 +460,7 @@ impl AgentexApp {
                 .chain(hooks_error)
                 .map(Item::Error)
                 .collect(),
+            status_card_id: 0,
             todos: Vec::new(),
             usage: Usage::default(),
             context_tokens: 0,
@@ -810,6 +815,11 @@ impl AgentexApp {
             )));
             self.scroll.scroll_to_bottom();
             cx.notify();
+            return;
+        }
+        if self.attachments.is_empty() && slash::is_status(&text) {
+            self.input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.show_status(cx);
             return;
         }
         // /mode, /model and /effort only change settings, so they run mid-turn too;
@@ -1646,6 +1656,91 @@ impl AgentexApp {
         .detach();
     }
 
+    fn fill_status_card(items: &mut [Item], card_id: u64, report: &StatusReport) -> bool {
+        if let Some(Item::Status(card)) = items
+            .iter_mut()
+            .find(|item| matches!(item, Item::Status(card) if card.id == card_id))
+        {
+            card.report = report.clone();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Computes `/status` off the UI thread. The report lives only in the
+    /// transcript's local items: it is neither sent to the model nor saved in
+    /// session history, so a later visit always asks the live sources again.
+    fn show_status(&mut self, cx: &mut Context<Self>) {
+        let cwd = self.cwd.clone();
+        let tasks = self.session.tasks();
+        let agents = self.worktree_agents();
+        self.status_card_id = self.status_card_id.wrapping_add(1);
+        let card_id = self.status_card_id;
+        let report = StatusReport {
+            cwd: cwd.clone(),
+            rows: Vec::new(),
+            note: Some("Reading status…".into()),
+        };
+        self.items.push(Item::Status(StatusItem {
+            id: card_id,
+            report,
+        }));
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+        let task = cx
+            .background_executor()
+            .spawn(async move { agentex_core::status::collect_with_agents(&cwd, &tasks, &agents) });
+        cx.spawn(async move |this, cx| {
+            let report = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let follow = agent_view::at_bottom(&this.scroll);
+                let mut updated = Self::fill_status_card(&mut this.items, card_id, &report);
+                for conversation in &mut this.parked {
+                    updated |= Self::fill_status_card(&mut conversation.items, card_id, &report);
+                }
+                if updated {
+                    if follow {
+                        this.scroll.scroll_to_bottom();
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn worktree_agents(&self) -> Vec<agentex_core::status::WorktreeAgent> {
+        let mut conversations: Vec<(&str, &SessionHandle, &PathBuf)> =
+            vec![(&self.session_id, &self.session, &self.cwd)];
+        conversations.extend(
+            self.parked
+                .iter()
+                .map(|c| (c.session_id.as_str(), &c.session, &c.cwd)),
+        );
+        let mut agents = Vec::new();
+        for (id, session, cwd) in conversations {
+            let label = self
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .map(sidebar::title_of)
+                .unwrap_or_else(|| "New task".into());
+            let tasks = session
+                .tasks()
+                .into_iter()
+                .filter(|t| t.running)
+                .map(|t| format!("{}: {}", t.kind.label(), t.title))
+                .collect();
+            agents.push(agentex_core::status::WorktreeAgent {
+                cwd: cwd.clone(),
+                label,
+                tasks,
+            });
+        }
+        agents
+    }
+
     /// The current session's title, as the sidebar lists it.
     fn session_title(&self) -> String {
         self.sessions
@@ -2342,4 +2437,42 @@ fn main() {
             cx.activate(true);
         });
     drop(rt);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentexApp, Item, StatusItem};
+    use agentex_core::status::StatusReport;
+    use std::path::PathBuf;
+
+    #[test]
+    fn status_result_fills_a_card_in_a_parked_conversation() {
+        let card_id = 42;
+        let mut open = Vec::new();
+        let mut parked = vec![Item::Status(StatusItem {
+            id: card_id,
+            report: StatusReport {
+                cwd: PathBuf::from("/repo"),
+                rows: Vec::new(),
+                note: Some("Reading status…".into()),
+            },
+        })];
+        let completed = StatusReport {
+            cwd: PathBuf::from("/repo"),
+            rows: Vec::new(),
+            note: Some("Complete".into()),
+        };
+        assert!(!AgentexApp::fill_status_card(
+            &mut open, card_id, &completed
+        ));
+        assert!(AgentexApp::fill_status_card(
+            &mut parked,
+            card_id,
+            &completed
+        ));
+        let Item::Status(card) = &parked[0] else {
+            panic!("expected status card");
+        };
+        assert_eq!(card.report.note.as_deref(), Some("Complete"));
+    }
 }

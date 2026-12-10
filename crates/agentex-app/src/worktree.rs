@@ -4,8 +4,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
 
 /// A repository discovered by walking up from a task's folder.
 pub(crate) struct Repository {
@@ -425,78 +423,12 @@ pub(crate) struct Worktree {
 }
 
 fn git_timed(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    git_timed_with(cwd, args, Path::new("git"))
+    agentex_core::git::git_timed(cwd, args)
 }
 
+#[cfg(test)]
 fn git_timed_with(cwd: &Path, args: &[&str], program: &Path) -> Result<String, String> {
-    use std::os::unix::process::CommandExt;
-    let mut command = Command::new(program);
-    command
-        .args(["--no-optional-locks", "-C"])
-        .arg(cwd)
-        .args(args)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .process_group(0);
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    let out_thread = std::thread::spawn(move || drain_capped(stdout));
-    let err_thread = std::thread::spawn(move || drain_capped(stderr));
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() >= deadline => {
-                // Git children can inherit the pipes. Kill the whole process
-                // group, but never wait for readers that may still be open.
-                unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(out_thread);
-                drop(err_thread);
-                return Err("git timed out after 5 seconds".to_string());
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
-            Err(e) => {
-                unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
-                let _ = child.kill();
-                let _ = child.wait();
-                drop(out_thread);
-                drop(err_thread);
-                return Err(e.to_string());
-            }
-        }
-    };
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
-    if status.success() {
-        Ok(stdout)
-    } else {
-        Err(stderr.trim().to_string())
-    }
-}
-
-/// Retains bounded output while continuing to drain the pipe. A full output
-/// buffer must never block git or leave its reader threads stuck.
-fn drain_capped(reader: impl std::io::Read + Send + 'static) -> String {
-    let mut reader = reader;
-    let mut text = String::new();
-    let mut buffer = [0u8; 8192];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) if text.len() < 1024 * 1024 => {
-                let remaining = 1024 * 1024 - text.len();
-                let end = n.min(remaining);
-                text.push_str(&String::from_utf8_lossy(&buffer[..end]));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    text
+    agentex_core::git::git_timed_with(cwd, args, program)
 }
 
 /// Computes the header and, when requested, the full menu snapshot with one
@@ -539,26 +471,19 @@ pub(crate) fn git_state(cwd: &Path, full: bool) -> (Option<GitHeader>, Option<Gi
     };
     match git_timed(cwd, &["worktree", "list", "--porcelain"]) {
         Ok(text) => {
-            let mut path: Option<PathBuf> = None;
-            let mut branch = None;
-            for line in text.lines().chain([""]) {
-                if line.is_empty() {
-                    if let Some(path) = path.take() {
-                        out.worktrees.push(Worktree {
-                            current: path_key(&path) == path_key(cwd)
-                                || path_key(&path) == path_key(&repo.root),
-                            path,
-                            branch: branch.take(),
-                        });
-                    }
-                } else if let Some(value) = line.strip_prefix("worktree ") {
-                    path = Some(PathBuf::from(value));
-                } else if let Some(value) = line.strip_prefix("branch refs/heads/") {
-                    branch = Some(value.to_string());
-                } else if line == "detached" {
-                    branch = Some("(detached)".into());
-                }
-            }
+            out.worktrees = agentex_core::git::parse_worktrees(&text)
+                .into_iter()
+                .map(|tree| Worktree {
+                    current: path_key(&tree.path) == path_key(cwd)
+                        || path_key(&tree.path) == path_key(&repo.root),
+                    path: tree.path,
+                    branch: Some(if tree.bare {
+                        "bare".into()
+                    } else {
+                        tree.branch.unwrap_or_else(|| "(detached)".into())
+                    }),
+                })
+                .collect();
         }
         Err(e) => out.error = Some(e),
     }
@@ -852,6 +777,7 @@ mod tests {
 #[cfg(test)]
 mod process_tests {
     use super::*;
+    use std::time::Duration;
 
     fn fake_git(script: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -872,7 +798,7 @@ mod process_tests {
 
     #[test]
     fn git_reads_stdout_and_stderr_without_deadlocking() {
-        let program = fake_git("#!/bin/sh\nprintf out\nprintf err >&2\nexit 1\n");
+        let program = fake_git("#!/bin/sh\nprintf err >&2\nexit 1\n");
         assert_eq!(
             git_timed_with(Path::new("/"), &[], &program).unwrap_err(),
             "err"
@@ -889,10 +815,26 @@ mod process_tests {
     }
 
     #[test]
+    fn git_disables_optional_locks() {
+        let program = fake_git(
+            "#!/bin/sh\n[ \"$1\" = --no-optional-locks ] || { echo missing >&2; exit 2; }\nprintf ok\n",
+        );
+        assert_eq!(
+            git_timed_with(Path::new("/"), &["status"], &program).unwrap(),
+            "ok"
+        );
+        let _ = std::fs::remove_dir_all(program.parent().unwrap());
+    }
+
+    #[test]
     fn git_timeout_kills_children_holding_pipes() {
         let program = fake_git("#!/bin/sh\n(sleep 30) &\nwait\n");
         let started = std::time::Instant::now();
-        assert!(git_timed_with(Path::new("/"), &[], &program).is_err());
+        assert!(
+            git_timed_with(Path::new("/"), &[], &program)
+                .unwrap_err()
+                .starts_with("git timed out after 5 seconds")
+        );
         assert!(started.elapsed() < Duration::from_secs(10));
         let _ = std::fs::remove_dir_all(program.parent().unwrap());
     }

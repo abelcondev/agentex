@@ -21,6 +21,8 @@ icon_assets!(
         Lightbulb,
         GitBranch,
         GitFork,
+        GitPullRequest,
+        FolderGit,
         Braces,
         FileCode,
         Pencil,
