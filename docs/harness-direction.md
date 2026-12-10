@@ -1,6 +1,6 @@
 # Rumbo del arnés de agentex
 
-Borrador para alinearnos, 2026-12-10. Sustituye el plan de la épica #212 (#213–#221) si lo aprobamos.
+Acordado el 2026-12-10. Sustituye el plan de la épica #212 (#213–#221).
 
 ## Por qué cambiamos de rumbo
 
@@ -35,7 +35,7 @@ Conclusión: el camino es **un bucle principal fuerte con contexto progresivo, l
 | Explore | Prompt lleno de CRITICAL/STRICTLY | Mantener el tipo (es contexto aislado, caso legítimo); prompt corto; el solo-lectura ya lo imponen las herramientas |
 | general-purpose | Implementer por defecto | Mantener como subagente genérico; deja de ser "el implementer" |
 | reviewer | Obligatorio tras trabajo no trivial | Pasa a revisión a demanda (`/review`), un solo reviewer, guiado por `REVIEW.md` de la rama base |
-| consultant | Obligatorio en decisiones caras | Quitar del built-in; si se quiere, skill o agente custom opcional |
+| consultant | Obligatorio en decisiones caras | Quitar del built-in |
 | `/expert` (expert.rs, ~1500 líneas) | Pipeline fijo clarify→decompose→execute→critic | Retirar (proceso fijo puro) |
 | `/workflow` (workflow.rs) | Script de orquestación escrito por el modelo, opt-in | Mantener: el modelo decide cómo coordinar (como el Workflow de Claude Code) |
 | Stop hooks (hooks.rs) | Existen, con tope | Base para las comprobaciones baratas al terminar |
@@ -74,7 +74,7 @@ Cada fase se mide contra la Fase 0 antes de fusionarla.
 
 **Fase 4. Verificación ejecutable.** Convención de skill `verify` por proyecto (cómo arrancar y probar la app) y un Stop hook por defecto que lanza las comprobaciones baratas declaradas por el proyecto. Si fallan, el modelo sigue, con un máximo de 3 rondas, y luego para y pregunta. `/review` con un solo reviewer y `REVIEW.md` leído de la rama base.
 
-**Fase 5. Retirar lo que sobra.** Quitar `/expert` y el consultant built-in, y cerrar las issues de la épica que no sobreviven.
+**Fase 5. Retirar lo que sobra.** Quitar `/expert` y el consultant built-in.
 
 **Fase 6, solo si las evals lo piden. Ajuste por modelo.** Si DeepSeek empeora con el prompt ligero, añadir un bloque de guía extra solo para modelos que no son Claude, medido. No se vuelve a la estructura por defecto.
 
@@ -85,9 +85,9 @@ Cada fase se mide contra la Fase 0 antes de fusionarla.
 - Plan mode y permisos: las aprobaciones obligatorias se quedan.
 - La disciplina de caché: system prompt y tools idénticos; lo que varía va en reminders.
 
-## Decisiones abiertas
+## Decisiones
 
-1. Partner: ¿pasamos de "espera mi respuesta antes de cambiar" a "dilo en una frase y sigue, salvo diferencia material"? Contradice una decisión anterior.
-2. ¿Retiramos `/expert` del todo?
-3. ¿Quitamos el consultant built-in o lo dejamos como agente opcional?
-4. ¿Cerramos la épica #212 y las sub-issues según la tabla, y abrimos una épica nueva con estas fases?
+- Partner: si discrepa lo dice en una frase y sigue, salvo diferencia material; ya no espera respuesta antes de cada cambio. — Abel, 2026-12-10
+- `/expert` se retira del todo. — Abel, 2026-12-10
+- El consultant se quita de los tipos built-in. — Abel, 2026-12-10
+- La épica #212 se cierra según la tabla y se abre una épica nueva con estas fases. — Abel, 2026-12-10
