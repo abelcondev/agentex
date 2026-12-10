@@ -331,7 +331,7 @@ pub fn finish_background(
     let mut out = capture.finish().render(&path);
     out.push_str(&format!(
         "\n[counts above are for this returned chunk, including its shell status; read the full file at line offset {}.]",
-        offset
+        line_offset
     ));
     out
 }

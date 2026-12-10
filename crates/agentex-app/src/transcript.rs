@@ -46,6 +46,8 @@ pub(crate) enum Item {
         output: Option<(String, bool)>,
         /// Computed once when a result arrives: (folded preview, line count).
         output_view: Option<(String, usize)>,
+        /// An opened row still folds long output until Show all is pressed.
+        output_expanded: bool,
         /// Output streamed while the call runs; cleared when it ends.
         live: String,
         /// When the call started: how long a follow-up waits for it.
@@ -159,6 +161,7 @@ pub(crate) fn apply(
                 color: color.clone(),
                 output: None,
                 output_view: None,
+                output_expanded: false,
                 live: String::new(),
                 started: Instant::now(),
                 expanded: false,
@@ -191,6 +194,7 @@ pub(crate) fn apply(
                     id: tid,
                     output,
                     output_view,
+                    output_expanded,
                     live,
                     expanded,
                     ..
@@ -201,7 +205,8 @@ pub(crate) fn apply(
                     *output_view = Some((output_preview(&content), content.lines().count()));
                     *output = Some((content, *is_error));
                     *live = String::new();
-                    *expanded = *is_error;
+                    *expanded = false;
+                    *output_expanded = false;
                     break;
                 }
             }
@@ -793,6 +798,7 @@ impl AgentexApp {
                 color: agent_color,
                 output,
                 output_view,
+                output_expanded,
                 live,
                 expanded,
                 ..
@@ -913,22 +919,36 @@ impl AgentexApp {
                 if let (Some(d), true) = (diff, *expanded) {
                     col = col.child(d.render(cx));
                 }
-                // Running output keeps streaming. Finished long output is
-                // folded even inside an expanded turn; the model-facing text
-                // already points at the complete file when bash trimmed it.
+                // Running output keeps streaming. A finished row hides its
+                // output until opened; opening it still folds long results,
+                // including errors and agent reports, exactly like live ones.
                 if output.is_none() && !live.trim().is_empty() && name != tools::AGENT_TOOL {
                     col = col.child(output_box(&last_lines(live, LIVE_LINES), false, &p, cx));
                 }
                 let show_output = diff.is_none() || failed;
-                if let (Some((content, is_error)), true, true) = (output, true, show_output) {
+                if let (Some((content, is_error)), true, true) = (output, *expanded, show_output) {
                     let (preview, line_count) = output_view
                         .as_ref()
                         .map(|(p, n)| (p.as_str(), *n))
                         .unwrap_or(("", 0));
-                    let text = if *expanded { content.as_str() } else { preview };
-                    col = col.child(output_box(text, *is_error, &p, cx));
+                    let text = if *output_expanded {
+                        content.as_str()
+                    } else {
+                        preview
+                    };
+                    col = col.child(output_box_with_cap(
+                        text,
+                        *is_error,
+                        &p,
+                        cx,
+                        (*output_expanded).then_some(line_count.min(MAX_EXPANDED_LINES)),
+                    ));
                     if line_count > PREVIEW_LINES {
-                        let label = if *expanded { "Show less" } else { "Show all" };
+                        let label = if *output_expanded {
+                            "Show less"
+                        } else {
+                            "Show all"
+                        };
                         col = col.child(
                             div()
                                 .id(("tool-output-toggle", ix))
@@ -939,7 +959,13 @@ impl AgentexApp {
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    toggle(this, cx)
+                                    if let Some(Item::Tool {
+                                        output_expanded, ..
+                                    }) = this.shown_items_mut().get_mut(ix)
+                                    {
+                                        *output_expanded = !*output_expanded;
+                                        cx.notify();
+                                    }
                                 }))
                                 .child(label),
                         );
@@ -1202,6 +1228,7 @@ pub(crate) fn items_from_history(
                     diff: diff::from_input(name, input).and_then(|d| DiffView::new(&d, false, cx)),
                     output: None,
                     output_view: None,
+                    output_expanded: false,
                     live: String::new(),
                     started: Instant::now(),
                     expanded: false,
@@ -1240,8 +1267,19 @@ pub(crate) fn items_from_history(
 }
 
 /// Tool output in a muted mono box.
-fn output_box(text: &str, error: bool, p: &Palette, cx: &App) -> impl IntoElement + use<> {
-    div()
+fn output_box(text: &str, error: bool, p: &Palette, cx: &App) -> AnyElement {
+    output_box_with_cap(text, error, p, cx, None)
+}
+
+fn output_box_with_cap(
+    text: &str,
+    error: bool,
+    p: &Palette,
+    cx: &App,
+    max_lines: Option<usize>,
+) -> AnyElement {
+    let row = cx.theme().mono_font_size * 1.6;
+    let box_ = div()
         .w_full()
         .p_2()
         .rounded_lg()
@@ -1249,11 +1287,21 @@ fn output_box(text: &str, error: bool, p: &Palette, cx: &App) -> impl IntoElemen
         .text_xs()
         .font_family(cx.theme().mono_font_family.clone())
         .text_color(if error { cx.theme().danger } else { p.muted })
-        .child(text.to_string())
+        .child(text.to_string());
+    if let Some(lines) = max_lines {
+        box_.max_h(row * lines as f32 + px(16.))
+            .overflow_y_scrollbar()
+            .into_any_element()
+    } else {
+        box_.into_any_element()
+    }
 }
 
 /// Lines shown for finished tool output until its Show all control is used.
 const PREVIEW_LINES: usize = 8;
+/// Expanded results retain all their text but never occupy more than this
+/// many rows; longer results scroll within their output box.
+const MAX_EXPANDED_LINES: usize = 80;
 
 /// The folded view of a finished tool result. Keep the end: build summaries,
 /// test results and errors tend to be there.
