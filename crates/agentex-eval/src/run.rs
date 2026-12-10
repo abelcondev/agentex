@@ -30,8 +30,10 @@ pub struct RunOptions {
     /// The repository worktrees are made from.
     pub repo: PathBuf,
     pub db: PathBuf,
-    /// Copied into each run as its `AGENTEX_DATA_DIR`.
-    pub data_source: PathBuf,
+    /// Copied into each run as its `AGENTEX_DATA_DIR`; `None` starts each
+    /// run with an empty data dir, so results don't depend on the user's
+    /// memories, plugins or sessions.
+    pub data_source: Option<PathBuf>,
     /// Copied into each run as its `AGENTEX_CONFIG_DIR`.
     pub config_source: PathBuf,
     /// Keep `[agents.*] model` overrides (by default each run uses the
@@ -248,12 +250,11 @@ impl<'a> Runner<'a> {
         let work = &opts.work;
         std::fs::create_dir_all(work.join("runs"))?;
         let work = work.canonicalize()?;
-        let source = opts
-            .data_source
-            .canonicalize()
-            .unwrap_or(opts.data_source.clone());
-        if work.starts_with(&source) {
-            bail!("the work dir must not be inside the data dir it copies");
+        if let Some(source) = &opts.data_source {
+            let source = source.canonicalize().unwrap_or(source.clone());
+            if work.starts_with(&source) {
+                bail!("the work dir must not be inside the data dir it copies");
+            }
         }
         Ok(Self {
             opts,
@@ -350,7 +351,10 @@ impl<'a> Runner<'a> {
     /// The run's data and config dirs, fresh copies.
     fn isolate(&self, run_dir: &Path) -> Result<(PathBuf, PathBuf, HashSet<String>)> {
         let data = run_dir.join("data");
-        copy_dir(&self.opts.data_source, &data)?;
+        match &self.opts.data_source {
+            Some(source) => copy_dir(source, &data)?,
+            None => std::fs::create_dir_all(&data)?,
+        }
         let data = data.canonicalize()?;
         if forbidden_data_dirs().contains(&data) {
             bail!("refusing to run on the real data dir {}", data.display());

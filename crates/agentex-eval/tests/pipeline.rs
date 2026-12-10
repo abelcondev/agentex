@@ -168,7 +168,7 @@ check = "test -f never.txt"
         harness_rev: Some("rev1".into()),
         repo: repo.clone(),
         db: root.join("evals.sqlite"),
-        data_source: data.clone(),
+        data_source: Some(data.clone()),
         config_source: config,
         keep_agent_models: false,
         work: root.join("work"),

@@ -188,9 +188,7 @@ fn cmd_run(args: &Args, repo: &Path, db_path: PathBuf) -> Result<()> {
         harness_rev: args.get("harness-rev").map(String::from),
         repo: repo.to_path_buf(),
         db: db_path,
-        data_source: args
-            .path("data-source")
-            .unwrap_or_else(agentex_core::session::data_dir),
+        data_source: args.path("data-source"),
         config_source: args
             .path("config-source")
             .unwrap_or_else(agentex_core::config::config_dir),

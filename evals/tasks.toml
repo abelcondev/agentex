@@ -23,10 +23,10 @@ This folder is a disposable git worktree prepared for this task. Work in it dire
 # so costs can be recomputed. For the claude-code engine `input` includes
 # cache writes (billed at 1.25x by the API), and subagents on other models
 # are priced as the main model: an estimate, not a bill.
-[prices.deepseek-flash]   # DeepSeek list price: check before a baseline
-input = 0.28
-cache_read = 0.028
-output = 0.42
+[prices.deepseek-flash]   # DeepSeek V4.1 Flash, peak price (off-peak is half)
+input = 0.30
+cache_read = 0.006
+output = 1.20
 
 [prices.opus]             # Claude Opus 5.5
 input = 4.0

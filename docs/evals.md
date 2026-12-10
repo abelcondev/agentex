@@ -36,9 +36,11 @@ limits): try a change with `--only` and one repeat before a full set.
    a cargo target dir shared by all runs (`CARGO_TARGET_DIR`).
 2. The task's `setup`, if any (for example injecting a bug), committed so
    the agent starts from a clean tree.
-3. Fresh copies of the data dir (`~/.local/share/agentex`, or
-   `--data-source`) and the config dir, passed as `AGENTEX_DATA_DIR` and
-   `AGENTEX_CONFIG_DIR`. The real data dir is never used. `[agents.*] model`
+3. An empty data dir (or a fresh copy of `--data-source`, for example
+   `~/.local/share/agentex`) and a fresh copy of the config dir, passed as
+   `AGENTEX_DATA_DIR` and `AGENTEX_CONFIG_DIR`. The real data dir is never
+   used. Empty is the default so results don't depend on your memories,
+   plugins or sessions. `[agents.*] model`
    overrides are removed from the copy, so subagents run on the provider
    under test (`--keep-agent-models` keeps them).
 4. `agentex --provider P --mode bypass -p "<prefix> <prompt>"`, with a
