@@ -18,6 +18,7 @@ mod style;
 mod terminal;
 mod transcript;
 mod update;
+mod worktree;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -49,7 +50,9 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu, PopupMenuItem},
+    popover::Popover,
     scroll::ScrollableElement,
+    spinner::Spinner,
     text::{TextView, TextViewState},
     theme::{Theme, ThemeMode},
     tooltip::Tooltip,
@@ -59,6 +62,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use tokio::sync::oneshot;
 
+use crate::style::Palette;
 use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
 use composer::{Attached, Queued};
 use settings::{SettingsEvent, SettingsView};
@@ -199,6 +203,24 @@ struct AgentexApp {
     /// Folders the task list leaves out, as saved; a folder comes back when
     /// it is opened or a task is made in it.
     hidden_folders: Vec<PathBuf>,
+    /// Filesystem-derived linked-worktree grouping; no git per render.
+    worktrees: worktree::WorktreeMap,
+    /// Canonical hidden-folder keys, computed with the worktree refresh.
+    project_hidden: std::collections::HashSet<PathBuf>,
+    /// The task row whose hover card stays closed until the pointer leaves it:
+    /// the row's ⋯ button and its menu own that space.
+    hover_off: Option<String>,
+    /// The task row whose menu is open: it shows no hover card either.
+    menu_open: Option<String>,
+    /// The header's read-only branch popover, while open.
+    git_menu: Option<Entity<InputState>>,
+    git_menu_open: bool,
+    git_snapshot: Option<worktree::GitSnapshot>,
+    git_loading: bool,
+    git_cwd: Option<PathBuf>,
+    git_header: Option<(PathBuf, worktree::GitHeader)>,
+    git_header_pending: bool,
+    git_menu_pending: bool,
     /// Tasks deleted while their agent still worked: a cancelled turn saves
     /// the session when it ends, so the file goes once it has, and the task
     /// stays out of the list meanwhile.
@@ -352,12 +374,7 @@ impl AgentexApp {
             std::process::exit(1)
         });
         let provider = config.provider(None).expect("default provider");
-        // The folder the app starts in is in use, so it is listed even if it
-        // was removed from the list before.
-        let mut hidden_folders = launch::hidden_folders();
-        if hidden_folders.contains(&cwd) {
-            hidden_folders = launch::unhide_folder(&cwd);
-        }
+        let hidden_folders = launch::hidden_folders();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 10)
@@ -414,6 +431,18 @@ impl AgentexApp {
             sidebar_width: style::SIDEBAR_WIDTH,
             collapsed_projects: Default::default(),
             hidden_folders,
+            worktrees: Default::default(),
+            project_hidden: Default::default(),
+            hover_off: None,
+            menu_open: None,
+            git_menu: None,
+            git_menu_open: false,
+            git_snapshot: None,
+            git_loading: false,
+            git_cwd: None,
+            git_header: None,
+            git_header_pending: false,
+            git_menu_pending: false,
             deleting: Default::default(),
             sidebar_search: None,
             renaming: None,
@@ -468,6 +497,19 @@ impl AgentexApp {
             window_active: true,
             _subscriptions: vec![subscription, updater_sub, activation],
         };
+        let git_menu =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter branches and paths"));
+        let sub = cx.subscribe(&git_menu, |_, _, _: &InputEvent, cx| cx.notify());
+        this._subscriptions.push(sub);
+        this.git_menu = Some(git_menu);
+        this.refresh_sessions();
+        let current = this.cwd.clone();
+        this.unhide_project(&current, cx);
+        let deferred = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let _ = deferred.update(cx, |this, cx| this.refresh_git_header(cx));
+        })
+        .detach();
         if let Some(prompt) = initial_prompt {
             this.input
                 .update(cx, |s, cx| s.set_value(prompt, window, cx));
@@ -593,7 +635,7 @@ impl AgentexApp {
         std::iter::once(&self.mcp)
             .chain(self.parked.iter().map(|c| &c.mcp))
             .flatten()
-            .find(|m| m.cwd() == cwd)
+            .find(|m| worktree::path_key(m.cwd()) == worktree::path_key(cwd))
             .cloned()
             .or_else(|| Mcp::start(&self.rt, &self.config.mcp_servers, cwd))
     }
@@ -705,6 +747,10 @@ impl AgentexApp {
             !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
         self.renaming = None;
         self.settings = None;
+        self.git_menu_open = false;
+        self.git_snapshot = None;
+        self.git_header = None;
+        self.refresh_git_header(cx);
         self.side.changes.clear();
         self.side.open_changes.clear();
         if self.side.tree_root.as_deref() != Some(self.cwd.as_path()) {
@@ -1253,6 +1299,9 @@ impl AgentexApp {
                 self.forget_popup_files();
                 // The session was saved (and maybe titled).
                 self.refresh_sessions();
+                if open {
+                    self.refresh_git_header(cx);
+                }
                 if open && self.side.open {
                     self.refresh_review(cx);
                 }
@@ -1606,6 +1655,269 @@ impl AgentexApp {
             .unwrap_or_else(|| "New task".into())
     }
 
+    /// One git snapshot at a time. Repeated opens or turn completions coalesce
+    /// into a single follow-up for the current folder.
+    fn refresh_git_snapshot(&mut self, full: bool, cx: &mut Context<Self>) {
+        if full {
+            self.git_menu_pending = true;
+        } else {
+            self.git_header_pending = true;
+        }
+        if self.git_loading {
+            return;
+        }
+        self.git_loading = true;
+        let menu = std::mem::take(&mut self.git_menu_pending);
+        let _ = std::mem::take(&mut self.git_header_pending);
+        let cwd = self.cwd.clone();
+        self.git_cwd = Some(cwd.clone());
+        let task = cx
+            .background_executor()
+            .spawn(async move { (cwd.clone(), crate::worktree::git_state(&cwd, menu)) });
+        cx.spawn(async move |this, cx| {
+            let (cwd, (header, snapshot)) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.git_loading = false;
+                if this.cwd == cwd {
+                    if let Some(snapshot) = snapshot {
+                        this.git_snapshot = Some(snapshot);
+                    }
+                    if let Some(header) = header {
+                        this.git_header = Some((cwd.clone(), header));
+                    }
+                }
+                cx.notify();
+                let full = std::mem::take(&mut this.git_menu_pending);
+                let header = std::mem::take(&mut this.git_header_pending);
+                if full || header {
+                    this.refresh_git_snapshot(full, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn refresh_git_header(&mut self, cx: &mut Context<Self>) {
+        self.refresh_git_snapshot(false, cx);
+    }
+
+    fn refresh_git_menu(&mut self, cx: &mut Context<Self>) {
+        self.refresh_git_snapshot(true, cx);
+    }
+
+    fn render_git_menu(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
+        let filter = self
+            .git_menu
+            .as_ref()
+            .map(|input| input.read(cx).value().to_lowercase())
+            .unwrap_or_default();
+        let matches = |text: &str| filter.is_empty() || text.to_lowercase().contains(&filter);
+        let snapshot = self.git_snapshot.as_ref();
+        let worktrees = snapshot.map_or(&[][..], |s| s.worktrees.as_slice());
+        let branches = snapshot.map_or(&[][..], |s| s.branches.as_slice());
+        let show_search = worktrees.len().saturating_add(branches.len()) > 8;
+        let body = v_flex()
+            .w(px(420.))
+            .max_h(px(420.))
+            .p_2()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Icon::new(icons::Lucide::GitBranch).small())
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Branches & worktrees"),
+                    )
+                    .when(self.git_loading, |d| d.child(Spinner::new().xsmall())),
+            )
+            .when(show_search, |d| {
+                d.children(
+                    self.git_menu
+                        .as_ref()
+                        .map(|input| Input::new(input).small()),
+                )
+            })
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(p.faint)
+                    .child("Read only — no branches or worktrees will be changed"),
+            );
+        let section = |title: &'static str| {
+            div()
+                .px_2()
+                .pt_2()
+                .pb_1()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.faint)
+                .child(title)
+        };
+        let current = snapshot
+            .map_or("unknown", |s| s.current.as_str())
+            .to_string();
+        let mut body = body.child(section("Current branch")).child(
+            h_flex()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .rounded_md()
+                .bg(p.selected)
+                .when(matches(&current), |d| {
+                    d.child(
+                        Icon::new(icons::Lucide::GitBranch)
+                            .small()
+                            .text_color(p.muted)
+                            .flex_none(),
+                    )
+                    .child(div().flex_1().text_sm().truncate().child(current.clone()))
+                    .when(
+                        snapshot.is_some_and(|s| s.dirty == Some(true)),
+                        |d| {
+                            d.child(
+                                div()
+                                    .id("dirty-dot")
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(p.warning)
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Uncommitted changes").build(window, cx)
+                                    }),
+                            )
+                        },
+                    )
+                })
+                .when(!matches(&current), |d| {
+                    d.child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .text_color(p.faint)
+                            .child("No matches"),
+                    )
+                }),
+        );
+        body = body.child(section("Worktrees"));
+        let worktrees = worktrees.iter().filter(|w| {
+            matches(&w.path.display().to_string()) || w.branch.as_deref().is_some_and(matches)
+        });
+        for (ix, wt) in worktrees.enumerate() {
+            let branch = wt.branch.as_deref().unwrap_or("(detached)");
+            let path = wt.path.display().to_string();
+            body = body.child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .rounded_md()
+                    .when(wt.current, |d| d.bg(p.selected))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Icon::new(icons::Lucide::GitBranch)
+                                            .small()
+                                            .text_color(p.muted)
+                                            .flex_none(),
+                                    )
+                                    .child(div().text_sm().truncate().child(branch.to_string()))
+                                    .child(
+                                        div()
+                                            .px_1()
+                                            .rounded_sm()
+                                            .bg(p.hover)
+                                            .text_xs()
+                                            .text_color(p.faint)
+                                            .child("worktree"),
+                                    )
+                                    .when(wt.current, |d| {
+                                        d.child(
+                                            div().text_xs().text_color(p.faint).child("this task"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.faint)
+                                    .truncate()
+                                    .child(path.clone()),
+                            ),
+                    )
+                    .child(
+                        sidebar::icon_button(
+                            SharedString::from(format!("copy-worktree-{}", ix)),
+                            IconName::Copy,
+                            "Copy path",
+                        )
+                        .xsmall()
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
+                        }),
+                    )
+                    .child(
+                        sidebar::icon_button(
+                            SharedString::from(format!("reveal-worktree-{}", ix)),
+                            IconName::FolderOpen,
+                            "Reveal in Finder",
+                        )
+                        .xsmall()
+                        .on_click({
+                            let path = wt.path.clone();
+                            move |_, _, cx| cx.open_with_system(&path)
+                        }),
+                    ),
+            );
+        }
+        body = body.child(section("Local branches"));
+        let mut any = false;
+        for branch in branches.iter().filter(|b| matches(b)) {
+            any = true;
+            body = body.child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .when(*branch == current, |d| d.text_color(p.faint))
+                    .child(Icon::new(icons::Lucide::GitBranch).xsmall())
+                    .child(div().flex_1().text_sm().child(branch.clone()))
+                    .when(*branch == current, |d| {
+                        d.child(div().text_xs().text_color(p.faint).child("current"))
+                    }),
+            );
+        }
+        if !any {
+            body = body.child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_sm()
+                    .text_color(p.faint)
+                    .child("No matching local branches"),
+            );
+        }
+        if let Some(error) = snapshot.and_then(|s| s.error.as_deref()) {
+            body = body.child(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .text_color(p.danger)
+                    .child(error.to_string()),
+            );
+        }
+        div().child(body).into_any_element()
+    }
+
     /// The main panel's top row: the session's folder and title, its menu.
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = style::palette(cx);
@@ -1663,6 +1975,53 @@ impl AgentexApp {
                         }),
                 )
             });
+        let header = self
+            .git_header
+            .as_ref()
+            .filter(|(cwd, _)| cwd == &self.cwd)
+            .map(|(_, h)| h);
+        let git_button = header.map(|header| {
+            Button::new("header-git")
+                .ghost()
+                .small()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Icon::new(icons::Lucide::GitBranch).xsmall())
+                        .child(
+                            div()
+                                .text_xs()
+                                .max_w(px(220.))
+                                .truncate()
+                                .child(header.branch.clone()),
+                        )
+                        .when(header.dirty == Some(true), |d| {
+                            d.child(div().size(px(6.)).rounded_full().bg(p.warning))
+                        }),
+                )
+                .tooltip("Branches and worktrees (read only)")
+        });
+        let git_popover = git_button.map(|button| {
+            div().relative().child(
+                Popover::new("header-git-menu")
+                    .anchor(Anchor::TopRight)
+                    .open(self.git_menu_open)
+                    .on_open_change(cx.listener(|this, open: &bool, window, cx| {
+                        this.git_menu_open = *open;
+                        if *open {
+                            if let Some(input) = &this.git_menu {
+                                input.update(cx, |input, cx| {
+                                    input.set_value(String::new(), window, cx);
+                                    input.focus(window, cx);
+                                });
+                            }
+                            this.refresh_git_menu(cx);
+                        }
+                    }))
+                    .trigger(button)
+                    .child(self.render_git_menu(&p, cx)),
+            )
+        });
         self.drag_area(
             h_flex()
                 .id("session-header")
@@ -1708,7 +2067,10 @@ impl AgentexApp {
                     .child(title),
             ),
         })
-        .when(self.settings.is_none(), |row| row.child(menu))
+        .when(self.settings.is_none(), |row| {
+            let home = !self.shown_agent().is_some() && self.items.is_empty() && !self.running;
+            row.child(menu).when(!home, |row| row.children(git_popover))
+        })
         .child(div().flex_1())
         .child(self.render_bell("bell", cx))
         .when(self.settings.is_none(), |row| {
@@ -1938,7 +2300,9 @@ fn main() {
         std::env::current_dir().ok(),
         std::env::var_os("HOME").map(PathBuf::from),
     );
-    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    // Keep the user's spelling, but never persist a folder relative to a
+    // future bundled launch's working directory. Do not resolve symlinks.
+    let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
     launch::remember_folder(&cwd);
     snapshot::start_from_env();
 

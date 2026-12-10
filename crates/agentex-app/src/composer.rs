@@ -1,6 +1,6 @@
 //! The composer: the prompt box, its attachments and controls.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use agentex_core::breakdown::Breakdown;
 use agentex_core::model_name::model_display_name;
@@ -79,35 +79,6 @@ pub(crate) fn mode_info(mode: Mode) -> (&'static str, &'static str, Lucide) {
 /// The order the mode menu lists them in, as ZCode does.
 pub(crate) const MODE_MENU: [Mode; 4] =
     [Mode::Plan, Mode::Default, Mode::AcceptEdits, Mode::Bypass];
-
-/// The branch checked out in the repository holding `cwd`, or the short
-/// commit when HEAD is detached; `None` outside a repository.
-pub(crate) fn git_branch(cwd: &Path) -> Option<String> {
-    let mut dir = Some(cwd);
-    while let Some(d) = dir {
-        let git = d.join(".git");
-        let git_dir = if git.is_dir() {
-            Some(git)
-        } else if git.is_file() {
-            // A worktree or submodule: "gitdir: <path>".
-            let text = std::fs::read_to_string(&git).ok()?;
-            let path = text.strip_prefix("gitdir:")?.trim();
-            Some(d.join(path))
-        } else {
-            None
-        };
-        if let Some(git_dir) = git_dir {
-            let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
-            let head = head.trim();
-            return Some(match head.strip_prefix("ref: refs/heads/") {
-                Some(branch) => branch.to_string(),
-                None => head.chars().take(7).collect(),
-            });
-        }
-        dir = d.parent();
-    }
-    None
-}
 
 /// The home screen's greeting for the hour of day.
 pub(crate) fn greeting(hour: u32) -> &'static str {
@@ -351,11 +322,28 @@ impl AgentexApp {
     fn render_project_strip(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let current = self.cwd.clone();
-        let folders: Vec<PathBuf> =
-            sidebar::projects_for_picker(&self.sessions, &self.cwd, &self.hidden_folders)
-                .into_iter()
-                .map(|p| p.cwd)
-                .collect();
+        let current_key = self
+            .worktrees
+            .info(&current)
+            .map(|folder| folder.key.clone());
+        let folders: Vec<(PathBuf, Option<PathBuf>)> = sidebar::projects_with_worktrees(
+            &self.sessions,
+            &self.cwd,
+            "",
+            &self.project_hidden,
+            None,
+            &self.worktrees,
+            true,
+        )
+        .into_iter()
+        .map(|project| {
+            let key = self
+                .worktrees
+                .info(&project.cwd)
+                .map(|folder| folder.key.clone());
+            (project.cwd, key)
+        })
+        .collect();
         let picker = Button::new("project-picker")
             .ghost()
             .small()
@@ -365,16 +353,22 @@ impl AgentexApp {
             .tooltip(self.cwd.display().to_string())
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu.check_side(Side::Right).min_w(px(260.));
-                for folder in &folders {
+                for (folder, target_key) in &folders {
                     let this = this.clone();
                     let target = folder.clone();
+                    let target_key = target_key.clone();
                     menu = menu.item(
                         PopupMenuItem::new(sidebar::folder_name(folder))
                             .icon(IconName::Folder)
-                            .checked(*folder == current)
+                            .checked(target_key == current_key)
                             .on_click(move |_, window, cx| {
                                 let _ = this.update(cx, |this, cx| {
-                                    if this.cwd != target {
+                                    let same = this
+                                        .worktrees
+                                        .info(&this.cwd)
+                                        .map(|folder| folder.key.clone())
+                                        == target_key;
+                                    if !same {
                                         this.new_task_in(Some(target.clone()), window, cx)
                                     }
                                 });
@@ -397,15 +391,20 @@ impl AgentexApp {
             .border_b_1()
             .border_color(p.border)
             .child(picker)
-            .children(git_branch(&self.cwd).map(|branch| {
-                h_flex()
-                    .gap_1p5()
-                    .px_2()
-                    .text_sm()
-                    .text_color(p.muted)
-                    .child(Icon::new(Lucide::GitBranch).small())
-                    .child(div().max_w(px(220.)).truncate().child(branch))
-            }))
+            .children(
+                self.git_header
+                    .as_ref()
+                    .and_then(|(cwd, h)| (cwd == &self.cwd).then(|| h.branch.clone()))
+                    .map(|branch| {
+                        h_flex()
+                            .gap_1p5()
+                            .px_2()
+                            .text_sm()
+                            .text_color(p.muted)
+                            .child(Icon::new(Lucide::GitBranch).small())
+                            .child(div().max_w(px(220.)).truncate().child(branch))
+                    }),
+            )
     }
 
     /// The row under the prompt.
@@ -847,9 +846,7 @@ fn capitalize(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
-    use super::{capitalize, compact, git_branch, greeting, percent};
+    use super::{capitalize, compact, greeting, percent};
 
     #[test]
     fn short_counts_and_percents() {
@@ -871,30 +868,5 @@ mod tests {
         assert!(greeting(21).starts_with("Evening"));
         assert!(greeting(2).starts_with("Evening"));
         assert_eq!(capitalize("xhigh"), "Xhigh");
-    }
-
-    #[test]
-    fn git_branch_reads_head_from_a_parent_folder() {
-        let dir = std::env::temp_dir().join(format!("agentex-branch-{}", std::process::id()));
-        let sub = dir.join("a/b");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::create_dir_all(dir.join(".git")).unwrap();
-        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/feature/x\n").unwrap();
-        assert_eq!(git_branch(&sub).as_deref(), Some("feature/x"));
-        std::fs::write(dir.join(".git/HEAD"), "0123456789abcdef\n").unwrap();
-        assert_eq!(git_branch(&dir).as_deref(), Some("0123456"));
-        // A worktree's .git file points at its git dir.
-        let wt = dir.join("wt");
-        std::fs::create_dir_all(dir.join("gitdirs/wt")).unwrap();
-        std::fs::write(dir.join("gitdirs/wt/HEAD"), "ref: refs/heads/side\n").unwrap();
-        std::fs::create_dir_all(&wt).unwrap();
-        std::fs::write(
-            wt.join(".git"),
-            format!("gitdir: {}\n", dir.join("gitdirs/wt").display()),
-        )
-        .unwrap();
-        assert_eq!(git_branch(&wt).as_deref(), Some("side"));
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(git_branch(Path::new("/")), None);
     }
 }
