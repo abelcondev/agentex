@@ -353,6 +353,9 @@ pub struct Agent {
     /// Messages sent during the turn; guides join it (the main agent's, from
     /// the user, and a background subagent's, from send_message).
     pub(crate) inbox: Option<Inbox>,
+    /// The model the engine says it runs on (Claude Code's `init`), when it
+    /// says one: what its Tasks row shows, over the model it was set to.
+    pub(crate) task_model: Arc<Mutex<Option<String>>>,
     /// The session's subagents (main agent only).
     pub(crate) subagents: Registry,
     /// Whether persistent memory is on (`memory` in the config).
@@ -439,6 +442,7 @@ impl Agent {
             hit_max_turns: false,
             skill_filter: None,
             inbox: None,
+            task_model: Arc::default(),
             subagents: Registry::default(),
             memory_enabled: false,
             memory: None,
@@ -1636,8 +1640,9 @@ impl Agent {
         !cancel.is_cancelled()
     }
 
-    /// Runs send_message: guides a running background agent, or resumes a
-    /// stopped one in the background.
+    /// Runs send_message: guides a running agent (in the background, or in
+    /// the foreground of this turn), or resumes a stopped one in the
+    /// background, where a task notification tells the caller when it ends.
     pub(crate) fn send_message(
         &mut self,
         call_id: &str,
@@ -1840,6 +1845,33 @@ impl Agent {
     /// servers; empty history and tool state.
     pub(crate) fn subagent_for(&self, description: String, profile: Profile) -> Agent {
         self.child_template().subagent(description, profile)
+    }
+
+    /// The model it runs on: the one the engine reported, else the one it
+    /// was set to. For the Tasks row and the notification.
+    pub(crate) fn actual_model(&self) -> String {
+        self.task_model
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| self.provider.model.clone())
+    }
+
+    /// Remembers the model the engine says it runs on (Claude Code resolves
+    /// an alias, or a model set elsewhere, to another one). Its Tasks row
+    /// shows it, so it is told when it changes.
+    pub(crate) fn note_model(&self, model: &str) {
+        if model.is_empty() {
+            return;
+        }
+        let mut slot = self.task_model.lock().unwrap();
+        if slot.as_deref() == Some(model) {
+            return;
+        }
+        *slot = Some(model.to_string());
+        drop(slot);
+        crate::debug_tasks!("model of this run: {model}");
+        self.claude_state.background.touch();
     }
 
     /// What a subagent takes from this agent, to build one later (from a
@@ -3077,12 +3109,42 @@ impl Drop for ForegroundGuard {
     }
 }
 
+/// Ends a background task if its run panics or is dropped before settling:
+/// a row that says it runs when nothing runs would never end.
+struct SettledGuard {
+    registry: Registry,
+    id: String,
+    armed: bool,
+}
+
+impl SettledGuard {
+    fn new(registry: Registry, id: String) -> Self {
+        Self {
+            registry,
+            id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SettledGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.registry.end_task(&self.id, "failed");
+        }
+    }
+}
+
 /// Runs `child` on `prompt` in the foreground as agent `id`, for the
 /// parent's `agent` call `call_id`, then parks it, so send_message can
 /// continue it, even while parallel agents still run.
 pub(crate) fn run_foreground(
     registry: Registry,
-    child: Agent,
+    mut child: Agent,
     prompt: String,
     id: String,
     call_id: Option<String>,
@@ -3098,8 +3160,14 @@ pub(crate) fn run_foreground(
             &description,
             &child.subagent_type,
             &child.provider.model,
+            &child.task_model,
         );
         registry.agent_shells(&id, &description, child.state.shells.clone());
+        // Reachable while it runs, as a background agent is: a message joins
+        // its work at its next step.
+        let inbox = Inbox::default();
+        registry.running(&id, inbox.clone());
+        child.inbox = Some(inbox);
         let cancel = cancel.child_token();
         let watcher = {
             let (stop, cancel) = (stop.clone(), cancel.clone());
@@ -3122,9 +3190,14 @@ pub(crate) fn run_foreground(
         )
         .await;
         guard.watcher.abort();
-        registry.end_task(&id, done.status.verb());
+        registry.set_output(&id, &done.content);
         let adopted = take_adoption(&mut done.agent);
-        registry.park(&id, done.agent);
+        // The tasks its own process kept run no more: this run read its
+        // last message, and it was the one that would have read theirs.
+        done.agent.claude_state.background.end_running();
+        // One step: the row ends and the agent is parked, so a message sent
+        // now reaches it.
+        registry.park_ended(&id, done.agent, done.status.verb());
         let done = ForegroundDone {
             content: done.content,
             is_error: done.is_error,
@@ -3189,6 +3262,10 @@ pub(crate) fn run_subagent(
                 // it, not unseen in a process nobody reads.
                 if cancel.is_cancelled() || (!ok && child.claude_state.background.running()) {
                     child.claude_stop_process();
+                } else if !waits {
+                    // A workflow's child waits for nothing, and nothing reads
+                    // its process again: what it left running ends with it.
+                    child.claude_state.background.end_running();
                 }
                 ok
             } else {
@@ -3339,6 +3416,7 @@ pub(crate) fn spawn_background(
         &description,
         &child.subagent_type,
         &child.provider.model,
+        &child.task_model,
     );
     list_claude_tasks(&registry, &id, &child);
     registry.agent_shells(&id, &description, child.state.shells.clone());
@@ -3346,6 +3424,7 @@ pub(crate) fn spawn_background(
     // resumed it.
     let view_call = registry.call_of(&id).unwrap_or_else(|| call_id.clone());
     tokio::spawn(async move {
+        let mut guard = SettledGuard::new(registry.clone(), id.clone());
         let started = Instant::now();
         let mut child = child;
         child.inbox = Some(inbox.clone());
@@ -3373,13 +3452,21 @@ pub(crate) fn spawn_background(
             };
             sections.push((message.take(), result));
             let result = combine_reports(&sections);
+            registry.set_output(&id, &result);
             let finished = |agent: &mut Agent| {
+                // The tasks its own process kept run no more: this run read
+                // its last message.
+                agent.claude_state.background.end_running();
                 let usage = std::mem::take(&mut agent.usage);
                 let (files, untracked) = take_changes(agent);
                 let text = subagents::notification(&subagents::Report {
                     id: &id,
                     tool_use_id: &call_id,
                     description: &description,
+                    model: &crate::model_name::model_display_name(
+                        &agent.provider,
+                        &agent.actual_model(),
+                    ),
                     status,
                     result: &result,
                     tokens: usage.input_tokens + usage.output_tokens,
@@ -3397,6 +3484,7 @@ pub(crate) fn spawn_background(
                 Settled::Done(dropped) => {
                     dropped_notice(&tx, &id, &view_call, &dropped);
                     registry.end_task(&id, status.verb());
+                    guard.disarm();
                     let _ = tx.send(AgentEvent::Notice(format!(
                         "Background agent \u{201c}{description}\u{201d} {}",
                         status.verb()
@@ -4244,7 +4332,7 @@ mod tests {
     #[tokio::test]
     async fn foreground_panic_fails_the_task_and_aborts_its_watcher() {
         let registry = Registry::default();
-        registry.start_agent("agent_1", "review", "reviewer", "opus");
+        registry.start_agent("agent_1", "review", "reviewer", "opus", &Arc::default());
         let watcher = tokio::spawn(std::future::pending::<()>());
         let abort = watcher.abort_handle();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

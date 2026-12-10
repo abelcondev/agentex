@@ -38,6 +38,30 @@ pub const REVIEWER: &str = "reviewer";
 pub const CONSULTANT: &str = "consultant";
 pub const SEND_TOOL: &str = "send_message";
 
+/// The role a subagent type plays, as Settings › Agents names it: the
+/// built-ins have a friendlier name than the type the model uses, and a
+/// custom agent goes by its own.
+pub fn role(name: &str) -> &str {
+    match name {
+        EXPLORE => "Explorer",
+        GENERAL => "Implementer",
+        REVIEWER => "Reviewer",
+        CONSULTANT => "Consultant",
+        other => other,
+    }
+}
+
+/// A subagent type for a row: its role, and the type when they differ
+/// ("Implementer (general-purpose)").
+pub fn role_label(name: &str) -> String {
+    let role = role(name);
+    if role == name || name.is_empty() {
+        name.to_string()
+    } else {
+        format!("{role} ({name})")
+    }
+}
+
 /// Tools a subagent never gets: nobody watches it, and it can't delegate.
 pub(crate) const NEVER: &[&str] = &[
     crate::tools::AGENT_TOOL,
@@ -628,7 +652,8 @@ pub(crate) struct Finished {
 enum Slot {
     /// Stopped: `send_message` continues it.
     Idle(Box<crate::Agent>),
-    /// Running in the background; messages join it through its inbox.
+    /// Running (in the background, or in the foreground of a turn):
+    /// messages join it through its inbox.
     Running(Inbox),
 }
 
@@ -674,6 +699,14 @@ impl State {
 struct Task {
     info: crate::tasks::TaskInfo,
     stop: CancellationToken,
+    /// What the engine says it runs on, when it says something else than
+    /// the model the task was started with (Claude Code, resolved or
+    /// changed by the engine): shared with the run, which is not in the
+    /// registry while it goes.
+    reported: Option<Arc<Mutex<Option<String>>>>,
+    /// The last thing its run produced, for its row in Tasks when it has no
+    /// transcript to open.
+    output: String,
 }
 
 impl Registry {
@@ -777,6 +810,8 @@ impl Registry {
         let task = Task {
             info,
             stop: stop.clone(),
+            reported: None,
+            output: String::new(),
         };
         match s.tasks.iter_mut().find(|t| t.info.id == id) {
             Some(t) => *t = task,
@@ -787,22 +822,42 @@ impl Registry {
     }
 
     /// Records a run of agent `id` starting, with its type and model for a
-    /// UI; see [`Self::start_task`].
+    /// UI; `model` is what the run says it actually runs on, and it may
+    /// change while the run goes (see [`Self::tasks`]). See
+    /// [`Self::start_task`].
     pub fn start_agent(
         &self,
         id: &str,
         title: &str,
         agent_type: &str,
         model: &str,
+        reported: &Arc<Mutex<Option<String>>>,
     ) -> CancellationToken {
         let stop = self.start_task(id, crate::tasks::TaskKind::Agent, title);
+        crate::debug_tasks!("start agent {id} ({agent_type}) on {model}, title {title:?}");
         let mut s = self.0.lock().unwrap();
         if let Some(t) = s.tasks.iter_mut().find(|t| t.info.id == id) {
             t.info.agent_type = agent_type.into();
             t.info.model = model.into();
+            t.reported = Some(reported.clone());
         }
         s.bump();
         stop
+    }
+
+    /// Ends agent `id`'s task and parks it, all at once: a message sent to
+    /// it from now on reaches the parked agent, and none slips between the
+    /// end of its task and its parking.
+    pub fn park_ended(&self, id: &str, mut agent: crate::Agent, status: &str) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.info.id == id) {
+            t.info.running = false;
+            t.info.status = status.to_string();
+            t.info.ended_ms = crate::session::now_ms();
+        }
+        agent.inbox = None;
+        s.slots.insert(id.to_string(), Slot::Idle(Box::new(agent)));
+        s.bump();
     }
 
     /// Records that task `id` ended, saying how.
@@ -819,10 +874,22 @@ impl Registry {
         }
     }
 
-    /// The background agents and workflow runs, oldest first.
+    /// The background agents and workflow runs, oldest first, with the
+    /// background tasks of the agents.
     pub fn tasks(&self) -> Vec<crate::tasks::TaskInfo> {
         let s = self.0.lock().unwrap();
-        let mut tasks: Vec<_> = s.tasks.iter().map(|t| t.info.clone()).collect();
+        let mut tasks: Vec<_> = s
+            .tasks
+            .iter()
+            .map(|t| {
+                let mut info = t.info.clone();
+                // The engine's word beats the model the run was set to.
+                if let Some(model) = t.reported.as_ref().and_then(|r| r.lock().unwrap().clone()) {
+                    info.model = model;
+                }
+                info
+            })
+            .collect();
         for (id, title, background) in &s.claude {
             tasks.extend(background.list().into_iter().map(|mut t| {
                 t.parent = Some(crate::tasks::TaskParent {
@@ -852,17 +919,30 @@ impl Registry {
         Some((shells, shell))
     }
 
-    /// The output of a subagent's task `id`: a shell's, or a Claude Code
-    /// task's.
+    /// Records what the run of agent `id` just produced, for its row in
+    /// Tasks when it has no transcript to open.
+    pub fn set_output(&self, id: &str, text: &str) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.info.id == id) {
+            t.output = crate::tasks::tail(text, crate::tasks::MAX_TASK_OUTPUT).to_string();
+            s.bump();
+        }
+    }
+
+    /// The output of a subagent's task `id`: a shell's, a Claude Code
+    /// task's, or the last thing an agent of this session said.
     pub fn task_output(&self, id: &str) -> Option<String> {
         enum Output {
             Shell(crate::shell::Shells, String),
             Claude(Vec<crate::claude_code::Background>),
+            Agent(String),
         }
         let output = {
             let s = self.0.lock().unwrap();
             if let Some((shells, shell)) = Self::shell_of(&s, id) {
                 Output::Shell(shells.clone(), shell.to_string())
+            } else if let Some(t) = s.tasks.iter().find(|t| t.info.id == id) {
+                Output::Agent(t.output.clone())
             } else {
                 Output::Claude(s.claude.iter().map(|(_, _, b)| b.clone()).collect())
             }
@@ -871,6 +951,7 @@ impl Registry {
         match output {
             Output::Shell(shells, shell) => shells.output(&shell),
             Output::Claude(claude) => claude.iter().find_map(|b| b.output(id)),
+            Output::Agent(text) => Some(text),
         }
     }
 
@@ -934,14 +1015,8 @@ impl Registry {
         ids
     }
 
-    pub fn park(&self, id: &str, agent: crate::Agent) {
-        self.0
-            .lock()
-            .unwrap()
-            .slots
-            .insert(id.to_string(), Slot::Idle(Box::new(agent)));
-    }
-
+    /// Marks agent `id` as running now, with `inbox` for the messages that
+    /// join it: a background run, or the foreground one of a turn.
     pub fn running(&self, id: &str, inbox: Inbox) {
         self.0
             .lock()
@@ -1005,6 +1080,15 @@ impl Registry {
     /// the caller runs it on the message.
     pub fn send(&self, id: &str, message: &str) -> Result<Reached> {
         let mut s = self.0.lock().unwrap();
+        crate::debug_tasks!(
+            "send to {id}: {:?}, slot {}",
+            message.lines().next().unwrap_or(""),
+            match s.slots.get(id) {
+                Some(Slot::Running(_)) => "running",
+                Some(Slot::Idle(_)) => "idle",
+                None => "gone",
+            }
+        );
         match s.slots.get(id) {
             Some(Slot::Running(inbox)) => {
                 inbox.push(message.into(), Followup::Guide);
@@ -1164,6 +1248,8 @@ pub(crate) struct Report<'a> {
     pub id: &'a str,
     pub tool_use_id: &'a str,
     pub description: &'a str,
+    /// The model it ran on, as a UI names it.
+    pub model: &'a str,
     pub status: Status,
     pub result: &'a str,
     pub tokens: u64,
@@ -1182,6 +1268,7 @@ pub(crate) fn notification(r: &Report) -> String {
         format!("<task-id>{}</task-id>", escape(r.id)),
         format!("<tool-use-id>{}</tool-use-id>", escape(r.tool_use_id)),
         format!("<status>{}</status>", r.status.id()),
+        format!("<model>{}</model>", escape(r.model)),
         format!("<summary>{}</summary>", escape(&summary)),
         format!("<note>{NOTE}</note>"),
         format!("<result>{}</result>", escape(r.result)),
@@ -1426,6 +1513,7 @@ mod tests {
             id: "agent_1",
             tool_use_id: "t1",
             description: "find <x>",
+            model: "Opus 5.5",
             status: Status::Completed,
             result: "a < b && c",
             tokens: 10,
@@ -1433,6 +1521,7 @@ mod tests {
             duration_ms: 5,
         });
         assert!(is_notification(&text));
+        assert!(text.contains("<model>Opus 5.5</model>"));
         assert!(text.contains("<summary>Agent \"find &lt;x&gt;\" completed</summary>"));
         assert!(text.contains("<result>a &lt; b &amp;&amp; c</result>"));
         assert!(text.ends_with("</task-notification>"));
@@ -1463,7 +1552,7 @@ mod tests {
     #[test]
     fn ending_a_task_recovers_a_poisoned_registry() {
         let r = Registry::default();
-        r.start_agent("agent_1", "review", "reviewer", "opus");
+        r.start_agent("agent_1", "review", "reviewer", "opus", &Arc::default());
         let panicking = r.clone();
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _state = panicking.0.lock().unwrap();
@@ -1483,7 +1572,8 @@ mod tests {
     fn an_agent_sent_a_message_runs_again_and_can_be_stopped() {
         let r = Registry::default();
         // Foreground or background: the same record.
-        let first = r.start_agent("agent_1", "review", "reviewer", "opus");
+        let reported = Arc::default();
+        let first = r.start_agent("agent_1", "review", "reviewer", "opus", &reported);
         let t = &r.tasks()[0];
         assert!(t.running);
         assert_eq!(
@@ -1493,7 +1583,7 @@ mod tests {
         r.end_task("agent_1", "finished");
         assert!(!r.tasks()[0].running && r.tasks()[0].status == "finished");
         // send_message resumes it: it is running, with no status.
-        let second = r.start_agent("agent_1", "review", "reviewer", "opus");
+        let second = r.start_agent("agent_1", "review", "reviewer", "opus", &reported);
         let t = &r.tasks()[0];
         assert!(t.running && t.status.is_empty());
         assert_eq!(r.tasks().len(), 1);
@@ -1504,7 +1594,7 @@ mod tests {
     #[tokio::test]
     async fn a_subagents_shells_are_listed_under_it() {
         let r = Registry::default();
-        r.start_agent("agent_1", "review", "reviewer", "");
+        r.start_agent("agent_1", "review", "reviewer", "", &Arc::default());
         let shells = crate::shell::Shells::default();
         r.agent_shells("agent_1", "review", shells.clone());
         let dir = std::env::temp_dir();

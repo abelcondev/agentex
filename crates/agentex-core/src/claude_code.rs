@@ -871,6 +871,35 @@ impl Background {
         }
     }
 
+    /// Says the list changed without a task changing: the model its row
+    /// shows, which its run reports separately, is new.
+    pub(crate) fn touch(&self) {
+        self.bump();
+    }
+
+    /// Ends the tasks still running: the run that owned them is over, so
+    /// nothing will read its process again and nothing will tell them how
+    /// they ended. They end with it, not shown as running forever.
+    pub(crate) fn end_running(&self) {
+        let ended = {
+            let mut state = self.state.lock().unwrap();
+            let now = now_ms();
+            let mut ended = 0;
+            for t in &mut state.tasks {
+                if t.info.running {
+                    t.info.running = false;
+                    t.info.status = "ended".into();
+                    t.info.ended_ms = now;
+                    ended += 1;
+                }
+            }
+            ended
+        };
+        if ended > 0 {
+            self.bump();
+        }
+    }
+
     /// A receiver that sees every change from now on: take it before
     /// reading [`Self::busy`], and none is missed. [`Self::busy`] can also
     /// turn false by time passing; that is a change too.
@@ -2161,6 +2190,11 @@ impl Agent {
                 }
             }
             "system" if msg["subtype"] == "init" => {
+                // The model it really runs on: an alias, or a model set
+                // elsewhere, resolves to this one.
+                if let Some(model) = msg["model"].as_str() {
+                    self.note_model(model);
+                }
                 if let Some(id) = msg["session_id"].as_str()
                     && self.engine_session.as_deref() != Some(id)
                 {
