@@ -605,6 +605,7 @@ mod tests {
             memory: true,
             appearance: Default::default(),
             check_updates: true,
+            keep_tasks_current: true,
             sounds: Default::default(),
             agents: Default::default(),
             limits: Default::default(),

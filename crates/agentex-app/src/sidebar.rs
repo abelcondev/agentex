@@ -1200,7 +1200,9 @@ impl AgentexApp {
         // A task in a worktree on disk can be ended, once nothing works in
         // that folder and no End task for it is under way.
         let end = self.can_end_task(&meta.cwd).then(|| {
-            let busy = self.folder_busy(&meta.cwd) || self.ending_task(&meta.cwd);
+            let busy = self.folder_busy(&meta.cwd)
+                || self.ending_task(&meta.cwd)
+                || self.updating_from_main(&meta.cwd);
             (meta.cwd.clone(), busy)
         });
         let menu =
@@ -1278,7 +1280,8 @@ impl AgentexApp {
         }
     }
 
-    /// Rename, Fork, End task (for a worktree task) and Delete for a saved
+    /// Rename, Fork, Update from main and End task (for a worktree task) and
+    /// Delete for a saved
     /// task: the ⋯ button's menu and the menu a right-click on the row opens
     /// are the same one.
     fn session_menu(cx: &mut Context<Self>, id: String, end: Option<(PathBuf, bool)>) -> RowMenu {
@@ -1287,6 +1290,7 @@ impl AgentexApp {
             let (rename, fork, delete) = (this.clone(), this.clone(), this.clone());
             let (a, b, c) = (id.clone(), id.clone(), id.clone());
             let ending = this.clone();
+            let updating = this.clone();
             let end = end.clone();
             menu.item(PopupMenuItem::new("Rename").icon(Lucide::Pencil).on_click(
                 move |_, window, cx| {
@@ -1301,8 +1305,20 @@ impl AgentexApp {
                     }),
             )
             .when_some(end, |menu, (cwd, busy)| {
-                // Removes the worktree, after showing what that loses.
+                // Merges origin's main into the task's branch now.
+                let update_cwd = cwd.clone();
                 menu.item(
+                    PopupMenuItem::new("Update from main")
+                        .icon(Lucide::GitMerge)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            let _ = updating.update(cx, |this, cx| {
+                                this.update_from_main(update_cwd.clone(), window, cx)
+                            });
+                        }),
+                )
+                // Removes the worktree, after showing what that loses.
+                .item(
                     PopupMenuItem::new("End task…")
                         .icon(Lucide::CircleCheck)
                         .disabled(busy)
@@ -1486,7 +1502,10 @@ impl AgentexApp {
         // The task's state, or else its pull request's.
         let state = match self.status_at(&meta.id, Some(&meta.cwd)) {
             Some(s) => Some((Some(s), self.status_detail(&meta.id, s))),
-            None => self.pr_for(&meta.cwd).map(|pr| (None, pr.describe())),
+            None => self
+                .pr_for(&meta.cwd)
+                .map(|pr| (None, pr.describe()))
+                .or_else(|| self.main_note(&meta.cwd).map(|n| (None, n))),
         };
         HoverCard::new(SharedString::from(format!("session-hover-{}", meta.id)))
             .anchor(Anchor::LeftCenter)
