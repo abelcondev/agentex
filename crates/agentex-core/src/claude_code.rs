@@ -2035,6 +2035,17 @@ impl Agent {
                     .into(),
             ));
         }
+        // The checks that still failed last turn go with the next message,
+        // for Claude only; a task's definition of done with its first.
+        let reminders: Vec<String> = if record {
+            self.claude_task_reminder()
+                .into_iter()
+                .chain(self.checks_reminder.take())
+                .chain(self.update_reminder.take())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let engine = self.claude.as_mut().expect("started above");
         // What Claude Code wrote since the last turn was read (a turn of its
         // own that is running, say) is read as part of this one: its
@@ -2045,23 +2056,10 @@ impl Agent {
         engine.interrupted = false;
         engine.taken_back = false;
         engine.interrupt_id = None;
-        // The checks that still failed last turn, and an update of the
-        // task's branch from main, go with the next message, for Claude only.
-        let reminder = if record {
-            let parts: Vec<String> = self
-                .checks_reminder
-                .take()
-                .into_iter()
-                .chain(self.update_reminder.take())
-                .collect();
-            (!parts.is_empty()).then(|| parts.join("\n\n"))
-        } else {
-            None
-        };
-        let sent = match reminder {
-            Some(r) => format!("{text}\n\n{r}"),
-            None => text.to_string(),
-        };
+        let sent = std::iter::once(text.to_string())
+            .chain(reminders)
+            .collect::<Vec<_>>()
+            .join("\n\n");
         engine.write(&user_message(&sent, images, &uuid)).await?;
         if record {
             self.record_prompt(text, images);
@@ -2071,6 +2069,23 @@ impl Agent {
             bridge: self.claude_state.bridge.clone(),
         };
         self.claude_read_turn(None, &turn, cancel).await
+    }
+
+    /// A task's definition of done, as a reminder for the first prompt of
+    /// the conversation: Claude Code's system prompt gets only what is the
+    /// same for every session, so its cache is shared. Later prompts don't
+    /// repeat it; Claude Code keeps it in its conversation (a resumed one
+    /// already has it).
+    pub(crate) fn claude_task_reminder(&self) -> Option<String> {
+        if self.history.iter().any(|m| m.role == Role::User) {
+            return None;
+        }
+        let (branch, _) = self.task()?;
+        Some(format!(
+            "{}{}\n</system-reminder>",
+            crate::prompt::REMINDER_TAG,
+            crate::prompt::task_section(branch).replacen("\n\n", "\n", 1)
+        ))
     }
 
     /// Whether `msg` starts a turn Claude Code runs by itself: the first
@@ -2644,6 +2659,9 @@ impl Agent {
             _ => {}
         }
         let (name, shown) = translate(req["tool_name"].as_str().unwrap_or(""), &input);
+        if self.task_allows(&name, &shown) {
+            return json!({ "behavior": "allow", "updatedInput": input });
+        }
         let suggestions = &req["permission_suggestions"];
         let (reply, rx) = oneshot::channel();
         let _ = tx.send(AgentEvent::PermissionRequest {
@@ -2676,6 +2694,36 @@ impl Agent {
                 "message": "The user denied this tool call.",
             }),
         }
+    }
+
+    /// Whether a task's commands ([`crate::permissions::task_rules`]) allow
+    /// this call, Claude Code's tool translated to agentex's: answered with
+    /// agentex's matcher, since Claude Code's prefix rules can't tell a
+    /// plain `gh pr create` from one that reads a file. Not in plan mode,
+    /// and not when one of agentex's deny or ask rules matches it.
+    fn task_allows(&self, name: &str, input: &Value) -> bool {
+        // Only the task's shell commands, as in agentex's own loop: other
+        // tools keep Claude Code's usual prompts.
+        if name != "bash" {
+            return false;
+        }
+        let Some((_, task)) = self.task() else {
+            return false;
+        };
+        let user = &self.permissions;
+        self.mode != Mode::Plan
+            && ![
+                crate::permissions::Behavior::Deny,
+                crate::permissions::Behavior::Ask,
+            ]
+            .into_iter()
+            .any(|b| user.matches(b, name, input, &self.cwd))
+            && user.merged(task).matches(
+                crate::permissions::Behavior::Allow,
+                name,
+                input,
+                &self.cwd,
+            )
     }
 
     /// AskUserQuestion: the question card; the answers go back in its input.
@@ -2826,6 +2874,52 @@ mod tests {
         let prompt = o.append_prompt.unwrap();
         assert!(prompt.contains("reviewer") && !prompt.contains("partner"));
         assert!(o.tools.unwrap().contains(&"Read".to_string()));
+    }
+
+    #[test]
+    fn claude_code_hears_what_done_means_with_the_first_prompt_only() {
+        let dir = std::env::temp_dir().join(format!("agentex-task-claude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (main_dir, wt) = crate::worktree::task_fixture(&dir);
+        let claude = crate::config::ProviderConfig::new(
+            "claude-code",
+            crate::config::ApiKind::ClaudeCode,
+            "claude",
+            "opus",
+        );
+        let mut task = Agent::new(claude.clone(), wt);
+        let reminder = task.claude_task_reminder().unwrap();
+        assert!(reminder.starts_with(crate::prompt::REMINDER_TAG));
+        assert_eq!(reminder.matches("This session is a task").count(), 1);
+        // The system prompt stays the one every session shares.
+        let o = task.claude_options();
+        assert_eq!(o.append_prompt.as_deref(), Some(crate::prompt::PARTNER));
+        // Its commands are answered with agentex's matcher.
+        let bash = |cmd: &str| json!({ "command": cmd });
+        assert!(task.task_allows("bash", &bash("git push -u origin t")));
+        assert!(!task.task_allows("edit", &json!({ "file_path": "src/a.rs" })));
+        assert!(task.task_allows("bash", &bash("gh pr create -t x -b 'y'")));
+        assert!(!task.task_allows("bash", &bash("gh pr create -F key")));
+        assert!(!task.task_allows("bash", &bash("git push origin main")));
+        task.permissions =
+            crate::permissions::Permissions::from_lists(&[], &[], &["bash(git push:*)"]).unwrap();
+        assert!(!task.task_allows("bash", &bash("git push -u origin t")));
+        task.permissions = Default::default();
+        task.set_mode(Mode::Plan);
+        assert!(!task.task_allows("bash", &bash("git push -u origin t")));
+        task.record_prompt("go", &[]);
+        assert_eq!(task.claude_task_reminder(), None);
+        let general = crate::subagents::Catalog::built_in()
+            .find(crate::subagents::GENERAL)
+            .unwrap()
+            .clone();
+        let child = Agent::new(claude.clone(), task.cwd.clone());
+        let child = child.subagent_for("task".into(), general);
+        assert_eq!(child.claude_task_reminder(), None);
+        assert!(!child.task_allows("bash", &bash("git push -u origin t")));
+        let normal = Agent::new(claude, main_dir);
+        assert_eq!(normal.claude_task_reminder(), None);
+        assert!(!normal.task_allows("bash", &bash("git push -u origin t")));
     }
 
     #[test]

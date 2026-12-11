@@ -392,6 +392,32 @@ or in `worktrees_dir` from the config file (or `AGENTEX_WORKTREES_DIR`).
 In the sidebar the task is listed under its project, with its branch in the
 row's hover card.
 
+A task's agent carries it to a pull request you can merge: it verifies the
+work (the project's checks, and whatever its `AGENTS.md` or skills ask for
+before a PR), pushes the branch, opens the PR, watches CI with
+`gh pr checks --watch` in the background, fixes what fails and answers review
+comments. It stops for decisions that are yours, or when the same check still
+fails after three rounds. It never merges and pushes only its own branch,
+without force. This comes from a short definition of done the agent gets in
+its session context (with the first prompt, in Claude Code sessions), on
+either engine; normal sessions and subagents don't get it.
+
+So that it doesn't stop at every step, a task's main agent runs these without
+asking, on either engine: `git push origin BRANCH`, with `-u` or
+`--set-upstream`, for its own branch exactly (no refspec, no force, no other
+remote); `git ls-remote --heads origin BRANCH`; `gh pr checks`, `gh pr view`
+and `gh run view`; and `gh pr create`, as long as it reads no file, opens no
+editor and targets no other repository or branch (no `-F`/`--body-file`,
+`--attach`, `-R`/`--repo`, `-H`/`--head`, `-e`/`--editor`, `--recover`,
+`-T`/`--template`). Your deny and ask [permission rules](#permission-rules)
+still win, plan mode still refuses them, and a compound command runs without
+asking only if every part is allowed, by your rules or these. Anything else
+(`gh pr comment`, a PR body built with `$(...)`) asks as usual. `gh` must be
+logged in for the PR steps. Before its first push the agent checks that no
+branch of the same name exists on `origin`; one created between that check
+and the push would still be fast-forwarded (never overwritten, since there
+is no force).
+
 Each task's row shows its state: working, has a question (a permission or
 question card, or a last reply that asks you something), plan to approve,
 blocked (the last turn failed, or the PR's checks fail), PR ready to merge

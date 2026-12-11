@@ -253,6 +253,71 @@ pub(crate) fn task_key(branch: &str) -> String {
     format!("branch.{branch}.agentex-task")
 }
 
+/// The branch of the task worktree holding `cwd`: a linked worktree whose
+/// branch [`create`] marked as a task's. `None` for anything else (the
+/// project's own checkout, a worktree the user made, a detached HEAD, no
+/// git), so only sessions agentex started as tasks are treated as one.
+pub fn task_branch(cwd: &Path) -> Option<String> {
+    let dirs = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    )
+    .ok()?;
+    let mut lines = dirs.lines();
+    if lines.next() == lines.next() {
+        return None;
+    }
+    let branch = git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
+    let branch = branch.trim();
+    // It goes into permission rules and commands: only plain names, which
+    // [`slug`] makes, so it can't add words or flags to them.
+    let plain = !branch.is_empty()
+        && !branch.starts_with('-')
+        && branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
+    if !plain {
+        return None;
+    }
+    let marked = git(cwd, &["config", "--get", &task_key(branch)]).ok()?;
+    (marked.trim() == "true").then(|| branch.to_string())
+}
+
+/// For tests: in the new folder `dir`, a repository `proj` with one commit
+/// on `main`, and a linked worktree `proj-t` on branch `t` marked as a
+/// task's, as [`create`] makes. Returns both folders.
+#[cfg(test)]
+pub(crate) fn task_fixture(dir: &Path) -> (PathBuf, PathBuf) {
+    std::fs::create_dir_all(dir).unwrap();
+    let dir = std::fs::canonicalize(dir).unwrap();
+    let main = dir.join("proj");
+    std::fs::create_dir_all(&main).unwrap();
+    let wt = dir.join("proj-t");
+    let wt_arg = wt.to_string_lossy().into_owned();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "first"],
+        &["worktree", "add", "-q", "-b", "t", &wt_arg],
+        &["config", &task_key("t"), "true"],
+    ] {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&main)
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}");
+    }
+    (main, wt)
+}
+
 /// What [`create`] made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Created {
@@ -970,6 +1035,39 @@ mod tests {
         assert_eq!(check.branch_to_delete(), None);
         end(&check, false).unwrap();
         assert!(ref_exists(&f.proj, "refs/heads/main"));
+    }
+
+    #[test]
+    fn only_a_marked_linked_worktree_is_a_task() {
+        let f = Fixture::new("is-task");
+        let c = f.create("Fix login");
+        assert_eq!(task_branch(&c.path).as_deref(), Some(c.branch.as_str()));
+        // The project's own checkout, even on a marked branch.
+        run(&f.proj, &["config", "branch.main.agentex-task", "true"]);
+        assert_eq!(task_branch(&f.proj), None);
+        // A worktree the user made.
+        let manual = f.dir.join("manual");
+        run(
+            &f.proj,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "manual",
+                manual.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(task_branch(&manual), None);
+        assert_eq!(task_branch(&f.dir), None, "not a repository");
+        // A marked branch whose name could add words to a rule.
+        let odd = f.dir.join("odd");
+        run(
+            &f.proj,
+            &["worktree", "add", "-q", "-b", "a+b", odd.to_str().unwrap()],
+        );
+        run(&f.proj, &["config", "branch.a+b.agentex-task", "true"]);
+        assert_eq!(task_branch(&odd), None);
     }
 
     #[test]

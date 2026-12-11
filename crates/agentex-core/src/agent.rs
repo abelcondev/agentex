@@ -310,7 +310,7 @@ pub struct Agent {
     pub(crate) state: ToolState,
     always_allow: HashSet<String>,
     /// Allow, deny and ask rules from the config files.
-    permissions: Permissions,
+    pub(crate) permissions: Permissions,
     pub(crate) specs: Vec<ToolSpec>,
     /// web_search's API when the provider has no native search.
     search_api: Option<SearchApi>,
@@ -344,6 +344,10 @@ pub struct Agent {
     /// first request and kept, so the conversation's prefix stays cached;
     /// a subagent's comes from its profile.
     session_context: Option<(String, String)>,
+    /// The task's branch and the commands it runs without asking, when the
+    /// main agent works in a task worktree (see [`Agent::task`]); looked up
+    /// once, at first use.
+    task: std::sync::OnceLock<Option<(String, Permissions)>>,
     /// Characters of the skills listing in the session context.
     context_skills: usize,
     /// A subagent's limit of model requests per run (`maxTurns`), and
@@ -470,6 +474,7 @@ impl Agent {
             subagent_system: String::new(),
             session_id,
             session_context: None,
+            task: std::sync::OnceLock::new(),
             context_skills: 0,
             max_turns: None,
             hit_max_turns: false,
@@ -1106,8 +1111,12 @@ impl Agent {
                 }
                 let (text, skills) =
                     crate::prompt::context_parts(&self.cwd, self.memory.as_deref());
+                let task = self
+                    .task()
+                    .map(|(branch, _)| crate::prompt::task_section(branch))
+                    .unwrap_or_default();
                 let text = format!(
-                    "\n\n{}{text}{}",
+                    "\n\n{}{text}{task}{}",
                     crate::prompt::PARTNER,
                     crate::limits::COMPACTION_NOTE
                 );
@@ -1115,6 +1124,24 @@ impl Agent {
                 self.context_skills = skills;
             }
         }
+    }
+
+    /// The task this session carries to a PR: its branch, and the commands
+    /// that needs without asking ([`permissions::task_rules`]). Only the
+    /// main agent of a session in a task worktree has one; subagents work
+    /// on it but leave pushing and the PR to it.
+    pub(crate) fn task(&self) -> Option<&(String, Permissions)> {
+        if self.subagent.is_some() {
+            return None;
+        }
+        self.task
+            .get_or_init(|| {
+                crate::worktree::task_branch(&self.cwd).map(|branch| {
+                    let rules = permissions::task_rules(&branch);
+                    (branch, rules)
+                })
+            })
+            .as_ref()
     }
 
     /// Adds a reminder to the conversation: to the last user message, or as
@@ -2828,8 +2855,18 @@ impl Agent {
         if kind == ToolKind::Network && mcp_destructive.is_none() {
             return network();
         }
+        // A task's commands join the user's allow rules, so a command
+        // mixing both (`cargo test && git push -u origin <branch>`) runs.
+        let with_task;
+        let allow = match self.task() {
+            Some((_, task)) if name == "bash" => {
+                with_task = rules.merged(task);
+                &with_task
+            }
+            _ => rules,
+        };
         if self.always_allow.contains(name)
-            || rules.matches(Behavior::Allow, name, input, &self.cwd)
+            || allow.matches(Behavior::Allow, name, input, &self.cwd)
         {
             return Verdict::Allow;
         }
@@ -4766,6 +4803,87 @@ mod tests {
         let (context, _) = child.session_context.clone().unwrap();
         assert!(!context.contains("engineering partner"));
         assert!(!crate::prompt::system_prompt().contains("engineering partner"));
+    }
+
+    fn task_repo(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        crate::worktree::task_fixture(&scratch(tag))
+    }
+
+    fn deepseek() -> crate::config::ProviderConfig {
+        crate::config::ProviderConfig::new(
+            "deepseek",
+            crate::config::ApiKind::Openai,
+            "http://h",
+            "m",
+        )
+    }
+
+    const TASK_MARK: &str = "This session is a task";
+
+    #[test]
+    fn only_a_task_sessions_main_agent_is_told_what_done_means() {
+        let (main_dir, wt) = task_repo("task-context");
+        let mut task = Agent::new(deepseek(), wt.clone());
+        task.main_context();
+        // A later request keeps the same context: told once.
+        task.main_context();
+        let (context, _) = task.session_context.clone().unwrap();
+        assert_eq!(context.matches(TASK_MARK).count(), 1);
+        assert!(context.contains("git push -u origin t`"));
+        assert!(!crate::prompt::system_prompt().contains(TASK_MARK));
+        let general = subagents::Catalog::built_in()
+            .find(subagents::GENERAL)
+            .unwrap()
+            .clone();
+        let child = task.subagent_for("task".into(), general);
+        let (context, _) = child.session_context.clone().unwrap();
+        assert!(!context.contains(TASK_MARK));
+        assert!(child.task().is_none());
+        // The project's own checkout is a normal session.
+        let mut normal = Agent::new(deepseek(), main_dir);
+        normal.main_context();
+        let (context, _) = normal.session_context.clone().unwrap();
+        assert!(!context.contains(TASK_MARK));
+    }
+
+    #[test]
+    fn a_task_pushes_its_own_branch_and_reads_its_pr_without_asking() {
+        let (main_dir, wt) = task_repo("task-verdict");
+        let bash = |cmd: &str| json!({ "command": cmd });
+        let allowed =
+            |a: &Agent, cmd: &str| matches!(a.verdict("bash", &bash(cmd)), Verdict::Allow);
+        let mut task = Agent::new(deepseek(), wt);
+        for cmd in [
+            "git push -u origin t",
+            "gh pr checks 3 --watch",
+            "gh pr create -t 'Fix' -b 'Why'",
+        ] {
+            assert!(allowed(&task, cmd), "{cmd}");
+        }
+        for cmd in [
+            "git push origin main",
+            "git push -f origin t",
+            "gh pr merge 3",
+            "gh pr create -F key",
+            "cargo test && git push -u origin t",
+        ] {
+            assert!(!allowed(&task, cmd), "{cmd}");
+        }
+        // A command mixing the user's allowed commands and the task's runs.
+        task.permissions = Permissions::from_lists(&["bash(cargo test:*)"], &[], &[]).unwrap();
+        assert!(allowed(&task, "cargo test && git push -u origin t"));
+        // The user's rules still win, and plan mode still refuses.
+        task.permissions = Permissions::from_lists(&[], &["bash(git push:*)"], &[]).unwrap();
+        assert!(matches!(
+            task.verdict("bash", &bash("git push -u origin t")),
+            Verdict::Deny(_)
+        ));
+        task.permissions = Permissions::default();
+        task.set_mode(Mode::Plan);
+        assert!(!allowed(&task, "git push -u origin t"));
+        // Outside a task, pushing asks.
+        let normal = Agent::new(deepseek(), main_dir);
+        assert!(!allowed(&normal, "git push -u origin t"));
     }
 
     #[tokio::test]

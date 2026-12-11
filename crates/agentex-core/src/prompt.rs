@@ -43,6 +43,34 @@ Delegating:
 - Delegate to a subagent when the work is large and splits into genuinely independent, parallel pieces (a wide multi-file investigation, separate parts of a big change), or when a search would fill your context with file dumps you don't need to keep.
 - Check your own work as you go rather than through subagents: a second agent re-reads what you already know. If one subagent can do the job, use one, and keep spawn counts low.";
 
+/// What done means in a task session (see [`task_section`]); `{branch}` is
+/// the task's branch.
+const TASK: &str = "\
+This session is a task: the working directory is a worktree agentex made for it, on branch `{branch}`. \
+The user hands off several tasks at once and comes back only for decisions and the merge, \
+so carry this one to a pull request they can merge as it is.
+
+Done means:
+- The work is verified: the project's checks pass (agentex runs the ones it declares when you end a turn), along with anything the project's instructions or skills say to run before a PR.
+- The branch is pushed (`git push -u origin {branch}`) and a PR is open. Before the first push, check that `git ls-remote --heads origin {branch}` prints nothing: a branch of that name there is someone else's work, so ask before pushing. Open the PR with `gh pr create --title '…' --body '…'`, the body inline (a body file or other options need the user's OK), saying what changed, why, and how you verified it. Add `Fixes #<n>` when the task names an issue.
+- CI has finished green. Watch it with `gh pr checks <n> --watch` in the background; you are told when it exits. When a check fails, read its log (`gh run view <run-id> --log-failed`), fix the cause, push and watch again.
+- Review comments on the PR are answered, with a fix or a reply saying why not.
+
+Take these steps without asking: starting a task is the user's go-ahead for them. \
+Stop and ask only for a decision that is theirs (scope, behavior, a real trade-off), \
+or when the same check still fails after three rounds of fixes, saying what you tried. \
+Leave the merge to the user, and push only this branch, without force: other branches and rewritten history can hold work that isn't yours. \
+If the repository has no remote or gh can't reach it, stop at verified commits and say so.";
+
+/// The definition of done for a task session on `branch`, as a context
+/// section (starting with a blank line). Only the main agent of a session
+/// whose folder is a task worktree gets it ([`crate::worktree::task_branch`]),
+/// in its session context or first prompt, never in the system prompt,
+/// which stays the same for every session.
+pub fn task_section(branch: &str) -> String {
+    format!("\n\n{}", TASK.replace("{branch}", branch))
+}
+
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 
 /// The system prompt of the main agent and of general-purpose subagents.
@@ -241,7 +269,7 @@ mod tests {
 
     #[test]
     fn the_prompts_explain_instead_of_shouting() {
-        for text in [BASE, PARTNER, SUBAGENT, PLAN_ON, PLAN_OFF] {
+        for text in [BASE, PARTNER, SUBAGENT, PLAN_ON, PLAN_OFF, TASK] {
             assert_eq!(emphasis(text), None, "{text}");
         }
         assert_eq!(emphasis("You MUST do it"), Some("MUST"));
