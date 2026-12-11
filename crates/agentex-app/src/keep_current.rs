@@ -2,22 +2,28 @@
 //! repository with task worktrees whether origin's main moved (a cheap
 //! `git ls-remote`, then a fetch only when it did), and merges main into
 //! every task branch that is idle: nothing runs or waits there, nothing is
-//! uncommitted. A branch with an open pull request is pushed too, so its
-//! checks run on the merge. A conflict is undone at once and the task shows
-//! as blocked ("conflicts with main") until its agent merges and resolves
-//! it; the agent hears about either at its next turn, through
-//! `agentex_core::keep_current`'s reminder, in both engines.
+//! uncommitted. A branch with an open pull request is pushed too, when the
+//! merge is the only commit origin doesn't have, so its checks run on it.
+//! A conflict is undone at once and the task shows as blocked ("conflicts
+//! with main") until its agent merges and resolves it; the agent hears
+//! about either at its next turn, through `agentex_core::keep_current`'s
+//! reminder, in both engines.
+//!
+//! The worktrees of a repository are updated one at a time, and whether one
+//! is idle is checked on the UI thread right before its merge; while it
+//! runs, a prompt to that task waits ([`MainSync::blocks_submit`]). The
+//! push happens after the worktree is given back.
 //!
 //! On by default (`keep_tasks_current` in the config, Settings › Agents):
 //! the merge never rewrites history and only touches branches agentex made
 //! for a task. "Update from main" in a task's menu does the same at once,
 //! with the setting on or off.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use agentex_core::keep_current::{self as keep, Options, Outcome, Skip};
+use agentex_core::keep_current::{self as keep, NotPushed, Options, Outcome, Skip, Trouble};
 use gpui_kit::component::WindowExt as _;
 
 use super::*;
@@ -28,16 +34,16 @@ pub(crate) const MAIN_EVERY: Duration = Duration::from_secs(180);
 /// What the app knows of task branches and main.
 #[derive(Default)]
 pub(crate) struct MainSync {
-    /// Per repository: when main was last looked at, and whether a look is
-    /// under way.
+    /// Per repository: when main was last looked at, and whether a look or
+    /// an update (automatic or asked for) is under way there.
     repos: HashMap<PathBuf, (Option<Instant>, bool)>,
-    /// Task worktrees (by folder key) whose branch conflicts with main, and
-    /// the conflicting files.
-    conflicts: HashMap<PathBuf, Vec<String>>,
+    /// Task worktrees (by folder key) blocked by main: a conflict, or a
+    /// merge that could not be undone.
+    trouble: HashMap<PathBuf, Trouble>,
     /// Task worktrees whose branch agentex last brought up to date, and from
     /// what (`origin/main`).
     updated: HashMap<PathBuf, String>,
-    /// Task worktrees being updated now.
+    /// The task worktree being merged into now, if any per repository.
     updating: HashSet<PathBuf>,
 }
 
@@ -50,41 +56,68 @@ impl MainSync {
         }
     }
 
-    pub(crate) fn conflict(&self, key: &Path) -> Option<&[String]> {
-        self.conflicts.get(key).map(Vec::as_slice)
+    fn repo_busy(&self, repo: &Path) -> bool {
+        self.repos.get(repo).is_some_and(|r| r.1)
+    }
+
+    fn set_busy(&mut self, repo: &Path) {
+        self.repos.entry(repo.to_path_buf()).or_default().1 = true;
+    }
+
+    fn set_done(&mut self, repo: &Path) {
+        self.repos
+            .insert(repo.to_path_buf(), (Some(Instant::now()), false));
+    }
+
+    pub(crate) fn trouble(&self, key: &Path) -> Option<&Trouble> {
+        self.trouble.get(key)
     }
 
     pub(crate) fn updating(&self, key: &Path) -> bool {
         self.updating.contains(key)
     }
 
-    /// Notes what an update found; returns whether the conflict flag changed.
+    /// Why a prompt to the task in worktree `key` can't be sent now.
+    pub(crate) fn blocks_submit(&self, key: &Path) -> Option<&'static str> {
+        self.updating(key).then_some(
+            "Merging main into this task's branch; send again in a moment, once it's done.",
+        )
+    }
+
+    /// Notes what an update found; returns whether the blocked flag changed.
     fn note(&mut self, key: &Path, outcome: &Outcome) -> bool {
-        let had = self.conflicts.contains_key(key);
+        let had = self.trouble.get(key).cloned();
         match outcome {
             Outcome::Conflict { files, .. } => {
                 self.updated.remove(key);
-                self.conflicts.insert(key.to_path_buf(), files.clone());
+                self.trouble
+                    .insert(key.to_path_buf(), Trouble::Conflict(files.clone()));
+            }
+            Outcome::Broken { .. } => {
+                self.updated.remove(key);
+                self.trouble.insert(key.to_path_buf(), Trouble::Broken);
             }
             Outcome::Updated { base, .. } => {
-                self.conflicts.remove(key);
+                self.trouble.remove(key);
                 self.updated.insert(key.to_path_buf(), base.clone());
             }
             Outcome::Current | Outcome::Skipped(Skip::Merged | Skip::NotTask) => {
-                self.conflicts.remove(key);
+                self.trouble.remove(key);
             }
-            // Dirty or mid-merge: whatever was known still holds.
-            Outcome::Skipped(_) => {}
+            // Dirty, mid-merge or a refused merge: whatever was known holds.
+            Outcome::Failed { .. } | Outcome::Skipped(_) => {}
         }
-        had != self.conflicts.contains_key(key)
+        had.as_ref() != self.trouble.get(key)
     }
-}
 
-/// One task worktree to update: its folder key and path, and whether to push.
-struct Job {
-    key: PathBuf,
-    cwd: PathBuf,
-    push: bool,
+    /// Sets what a read of the worktree's state found; returns whether the
+    /// blocked flag changed.
+    fn set_trouble(&mut self, key: &Path, found: Option<Trouble>) -> bool {
+        match found {
+            Some(t) => self.trouble.insert(key.to_path_buf(), t.clone()) != Some(t),
+            None => self.trouble.remove(key).is_some(),
+        }
+    }
 }
 
 /// A line about an update for the task's transcript, or `None` when there
@@ -95,20 +128,15 @@ fn describe(outcome: &Result<Outcome, String>, manual: bool) -> Option<String> {
             branch,
             base,
             merge_commit,
-            pushed,
+            ..
         }) => {
             let how = if *merge_commit {
                 format!("Merged {base} into {branch}")
             } else {
                 format!("Brought {branch} up to {base} (fast-forward)")
             };
-            let push = match pushed {
-                Some(Ok(())) => " and pushed it".to_string(),
-                Some(Err(e)) => format!("; pushing it failed ({e})"),
-                None => String::new(),
-            };
             Some(format!(
-                "{how}{push}. The agent is told at its next turn to run the checks."
+                "{how}. The agent is told at its next turn to run the checks."
             ))
         }
         Ok(Outcome::Conflict {
@@ -125,6 +153,18 @@ fn describe(outcome: &Result<Outcome, String>, manual: bool) -> Option<String> {
                 "{branch} conflicts with {base}{files}. The merge was undone; the agent is asked to merge and resolve it at its next turn."
             ))
         }
+        Ok(Outcome::Broken {
+            branch,
+            base,
+            error,
+        }) => Some(format!(
+            "Merging {base} into {branch} failed ({error}) and couldn't be undone: the worktree may be mid-merge. The task is blocked; its agent is asked to look at it at its next turn."
+        )),
+        Ok(Outcome::Failed {
+            branch,
+            base,
+            error,
+        }) => manual.then(|| format!("Couldn't merge {base} into {branch}: {error}")),
         Ok(Outcome::Current) => manual.then(|| "Already up to date with main.".into()),
         Ok(Outcome::Skipped(skip)) => {
             manual.then(|| format!("Not updated from main: {}.", skip.describe()))
@@ -133,11 +173,33 @@ fn describe(outcome: &Result<Outcome, String>, manual: bool) -> Option<String> {
     }
 }
 
+/// A line about pushing the merge, or `None` when there is nothing to say.
+fn describe_push(
+    branch: &str,
+    pushed: &Result<Result<(), NotPushed>, String>,
+    manual: bool,
+) -> Option<String> {
+    match pushed {
+        Ok(Ok(())) => Some(format!(
+            "Pushed the merge to origin/{branch}, so the pull request's checks run on it."
+        )),
+        Ok(Err(NotPushed::Gone)) => manual
+            .then(|| format!("Not pushed: origin/{branch} no longer exists, and isn't recreated.")),
+        Ok(Err(NotPushed::Elsewhere)) => Some(format!(
+            "Not pushed: origin/{branch} isn't where the merge started (commits not pushed yet, or the remote moved); the agent pushes its own work."
+        )),
+        Err(e) => Some(format!("Pushing the merge to origin/{branch} failed: {e}")),
+    }
+}
+
+/// An alert to open in the window that asked: its mark, title and text.
+type Alert = (task_worktree::DialogMark, String, String);
+
 impl AgentexApp {
-    /// Whether the task in `cwd` conflicts with main, as last found.
-    pub(crate) fn main_conflict(&self, cwd: &Path) -> Option<&[String]> {
+    /// What blocks the task in `cwd`, as last found.
+    pub(crate) fn main_trouble(&self, cwd: &Path) -> Option<&Trouble> {
         let key = &self.worktrees.info(cwd)?.key;
-        self.main_sync.conflict(key)
+        self.main_sync.trouble(key)
     }
 
     /// What the hover card says of a task's branch and main when nothing
@@ -148,11 +210,17 @@ impl AgentexApp {
         Some(format!("{base} merged in by agentex"))
     }
 
-    /// Whether "Update from main" is running for the task in `cwd`.
+    /// Whether main is being merged into the task in `cwd`.
     pub(crate) fn updating_from_main(&self, cwd: &Path) -> bool {
         self.worktrees
             .info(cwd)
             .is_some_and(|f| self.main_sync.updating(&f.key))
+    }
+
+    /// Why a prompt to the open task can't be sent now.
+    pub(crate) fn submit_blocked_by_main(&self) -> Option<&'static str> {
+        let key = &self.worktrees.info(&self.cwd)?.key;
+        self.main_sync.blocks_submit(key)
     }
 
     /// Every task worktree on disk the app knows, by repository: where to
@@ -195,9 +263,19 @@ impl AgentexApp {
         !self.folder_busy(cwd) && !self.ending.contains(cwd) && !self.main_sync.updating(key)
     }
 
+    /// Restates the tasks in worktree `key` after its blocked flag changed.
+    fn restate_worktree(&mut self, key: &Path) {
+        for id in self.task_ids_in(key) {
+            let open = id == self.session_id;
+            self.note_status(&id, open, false);
+        }
+    }
+
     /// Looks at main in each repository with task worktrees when due (every
-    /// [`MAIN_EVERY`]), then updates the idle ones. Off with the setting.
+    /// [`MAIN_EVERY`]), then updates the idle ones. The setting off, it
+    /// only reads whether flagged tasks are still blocked.
     pub(crate) fn refresh_main(&mut self, cx: &mut Context<Self>) {
+        self.recheck_main_trouble(cx);
         if !self.config.keep_tasks_current {
             return;
         }
@@ -206,11 +284,10 @@ impl AgentexApp {
             if !dir.is_dir() || !self.main_sync.due(&repo, now) {
                 continue;
             }
-            self.main_sync.repos.entry(repo.clone()).or_default().1 = true;
-            let fetch_dir = dir.clone();
+            self.main_sync.set_busy(&repo);
             let fetched = cx
                 .background_executor()
-                .spawn(async move { keep::fetch_if_moved(&fetch_dir) });
+                .spawn(async move { keep::fetch_if_moved(&dir) });
             cx.spawn(async move |this, cx| {
                 let fetched = fetched.await;
                 let _ = this.update(cx, |this, cx| {
@@ -218,127 +295,162 @@ impl AgentexApp {
                         // Offline: the last fetch still answers.
                         eprintln!("keeping tasks current: {e}");
                     }
-                    // Who is idle is decided now, after the fetch, so the
-                    // window for a turn to start under the merge is short.
-                    let jobs: Vec<Job> = this
+                    let queue: VecDeque<(PathBuf, PathBuf)> = this
                         .task_worktrees()
                         .remove(&repo)
                         .map(|(_, tasks)| tasks)
                         .unwrap_or_default()
-                        .into_iter()
-                        .filter(|(key, cwd)| this.idle_task(key, cwd))
-                        .map(|(key, cwd)| Job {
-                            push: this.has_open_pr(&cwd),
-                            key,
-                            cwd,
-                        })
-                        .collect();
-                    let work = this.start_updates(jobs, Options::default(), cx);
-                    cx.spawn(async move |this, cx| {
-                        let done = work.await;
-                        let _ =
-                            this.update(cx, |this, cx| this.finish_updates(repo, done, None, cx));
-                    })
-                    .detach();
+                        .into();
+                    this.next_update(repo, queue, Options::default(), None, cx);
                 });
             })
             .detach();
         }
     }
 
-    /// Updates `jobs` one after another off the UI thread (they share the
-    /// repository's config); [`Self::finish_updates`] notes the outcomes.
-    fn start_updates(
-        &mut self,
-        jobs: Vec<Job>,
-        opts: Options,
-        cx: &mut Context<Self>,
-    ) -> Task<Vec<(Job, Result<Outcome, String>)>> {
-        for job in &jobs {
-            self.main_sync.updating.insert(job.key.clone());
+    /// The setting was turned off: forget what blocked tasks; a later
+    /// "Update from main" finds it again.
+    pub(crate) fn forget_main_trouble(&mut self) {
+        let keys: Vec<PathBuf> = self.main_sync.trouble.keys().cloned().collect();
+        self.main_sync.trouble.clear();
+        for key in keys {
+            self.restate_worktree(&key);
         }
-        cx.notify();
-        cx.background_executor().spawn(async move {
-            jobs.into_iter()
-                .map(|job| {
-                    let opts = Options {
-                        push: job.push,
-                        ..opts
-                    };
-                    let out = keep::update(&job.cwd, opts);
-                    (job, out)
-                })
-                .collect()
-        })
     }
 
-    /// Notes what [`Self::start_updates`] did in `repo`. With `window`, the
-    /// user asked: they hear how it went even when nothing happened.
-    fn finish_updates(
+    /// Updates the first idle worktree of `queue`, checked now on the UI
+    /// thread, then goes on with the rest; the repository is free again once
+    /// the queue is empty. `manual` is the window that asked, to answer in.
+    fn next_update(
         &mut self,
         repo: PathBuf,
-        done: Vec<(Job, Result<Outcome, String>)>,
-        mut window: Option<&mut Window>,
+        mut queue: VecDeque<(PathBuf, PathBuf)>,
+        opts: Options,
+        manual: Option<AnyWindowHandle>,
         cx: &mut Context<Self>,
     ) {
-        self.main_sync
-            .repos
-            .insert(repo, (Some(Instant::now()), false));
-        for (job, out) in done {
-            self.apply_update(&job, out, window.as_deref_mut(), cx);
-        }
+        let job = loop {
+            match queue.pop_front() {
+                Some((key, cwd)) if self.idle_task(&key, &cwd) => break Some((key, cwd)),
+                Some(_) => continue,
+                None => break None,
+            }
+        };
+        let Some((key, cwd)) = job else {
+            self.main_sync.set_done(&repo);
+            cx.notify();
+            return;
+        };
+        self.main_sync.updating.insert(key.clone());
         cx.notify();
+        let dir = cwd.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { keep::update(&dir, opts) });
+        cx.spawn(async move |this, cx| {
+            let out = work.await;
+            // The worktree is given back before any push.
+            let Ok((alert, push)) = this.update(cx, |this, cx| {
+                this.main_sync.updating.remove(&key);
+                let alert = this.apply_update(&key, &cwd, &out, manual.is_some(), cx);
+                let push = match &out {
+                    Ok(Outcome::Updated { branch, from, .. }) if this.has_open_pr(&cwd) => {
+                        Some((branch.clone(), from.clone()))
+                    }
+                    _ => None,
+                };
+                (alert, push)
+            }) else {
+                return;
+            };
+            open_alert(manual, alert, cx);
+            if let Some((branch, from)) = push {
+                let dir = cwd.clone();
+                let b = branch.clone();
+                let pushed = cx
+                    .background_executor()
+                    .spawn(async move { keep::push(&dir, &b, &from) })
+                    .await;
+                let alert = this
+                    .update(cx, |this, cx| {
+                        this.apply_push(&key, &cwd, &branch, &pushed, manual.is_some(), cx)
+                    })
+                    .ok()
+                    .flatten();
+                open_alert(manual, alert, cx);
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.next_update(repo, queue, opts, manual, cx)
+            });
+        })
+        .detach();
     }
 
+    /// Notes an update's outcome; returns the alert for the user who asked
+    /// when the task isn't the open one (it gets a transcript line then).
     fn apply_update(
         &mut self,
-        job: &Job,
-        out: Result<Outcome, String>,
-        window: Option<&mut Window>,
+        key: &Path,
+        cwd: &Path,
+        out: &Result<Outcome, String>,
+        manual: bool,
         cx: &mut Context<Self>,
-    ) {
-        self.main_sync.updating.remove(&job.key);
-        let manual = window.is_some();
-        if let Err(e) = &out
-            && !manual
-        {
-            eprintln!("updating {} from main: {e}", job.cwd.display());
+    ) -> Option<Alert> {
+        match out {
+            Err(e) if !manual => eprintln!("updating {} from main: {e}", cwd.display()),
+            Ok(Outcome::Failed { error, .. }) if !manual => {
+                eprintln!("updating {} from main: {error}", cwd.display())
+            }
+            _ => {}
         }
-        let flag_changed = out.as_ref().is_ok_and(|o| self.main_sync.note(&job.key, o));
-        if let Ok(Outcome::Updated {
-            branch,
-            pushed: Some(Ok(())),
-            ..
-        }) = &out
-            && let Some(info) = self.worktrees.info(&job.cwd)
+        let changed = out.as_ref().is_ok_and(|o| self.main_sync.note(key, o));
+        if changed {
+            self.restate_worktree(key);
+        }
+        cx.notify();
+        self.say(key, cwd, describe(out, manual), manual)
+    }
+
+    fn apply_push(
+        &mut self,
+        key: &Path,
+        cwd: &Path,
+        branch: &str,
+        pushed: &Result<Result<(), NotPushed>, String>,
+        manual: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Alert> {
+        if matches!(pushed, Ok(Ok(())))
+            && let Some(info) = self.worktrees.info(cwd)
         {
             // The pull request's head moved: read it again.
             let repo = info.project_key.clone();
             self.prs.mark_stale(&repo, branch, Instant::now());
             self.refresh_prs(cx);
         }
-        let open = self
-            .worktrees
-            .info(&self.cwd)
-            .is_some_and(|f| f.key == job.key);
-        match (describe(&out, manual), window) {
-            (Some(line), _) if open => self.items.push(Item::Notice(line)),
-            (Some(line), Some(window)) => {
-                let mark = self.dialog_top.next();
-                let title = format!("Update from main · {}", sidebar::folder_name(&job.cwd));
-                window.open_alert_dialog(cx, move |alert, _, _| {
-                    mark.mark();
-                    alert.title(title.clone()).description(line.clone())
-                });
-            }
-            _ => {}
+        if let Err(e) = pushed {
+            eprintln!("pushing {branch} after merging main: {e}");
         }
-        if flag_changed {
-            for id in self.task_ids_in(&job.key) {
-                let open = id == self.session_id;
-                self.note_status(&id, open, false);
-            }
+        cx.notify();
+        self.say(key, cwd, describe_push(branch, pushed, manual), manual)
+    }
+
+    /// A line in the open task's transcript, or else an alert when the user
+    /// asked.
+    fn say(&mut self, key: &Path, cwd: &Path, line: Option<String>, manual: bool) -> Option<Alert> {
+        let line = line?;
+        let open = self.worktrees.info(&self.cwd).is_some_and(|f| f.key == key);
+        if open {
+            self.items.push(Item::Notice(line));
+            return None;
         }
+        manual.then(|| {
+            (
+                self.dialog_top.next(),
+                format!("Update from main · {}", sidebar::folder_name(cwd)),
+                line,
+            )
+        })
     }
 
     /// The tasks whose folder is the worktree `key`.
@@ -363,7 +475,8 @@ impl AgentexApp {
     }
 
     /// "Update from main" for the task in `cwd`: fetches, then merges main
-    /// in now, setting or no setting, and says how it went.
+    /// in now, setting or no setting, and says how it went. Waits for no
+    /// automatic pass: while one runs in the project, it says so.
     pub(crate) fn update_from_main(
         &mut self,
         cwd: PathBuf,
@@ -377,62 +490,92 @@ impl AgentexApp {
         if !self.idle_task(&key, &cwd) {
             return;
         }
-        let job = Job {
-            push: self.has_open_pr(&cwd),
-            key,
-            cwd,
-        };
+        if self.main_sync.repo_busy(&repo) {
+            let mark = self.dialog_top.next();
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                mark.mark();
+                alert.title("Update from main").description(
+                    "agentex is updating this project's tasks from main right now; try again in a moment.",
+                )
+            });
+            return;
+        }
+        self.main_sync.set_busy(&repo);
         let opts = Options {
             fetch: true,
             retry: true,
-            ..Options::default()
         };
-        let work = self.start_updates(vec![job], opts, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            let done = work.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_updates(repo, done, Some(window), cx)
+        let queue = VecDeque::from([(key, cwd)]);
+        self.next_update(repo, queue, opts, Some(window.window_handle()), cx);
+    }
+
+    /// Reads, off the UI thread, whether each task flagged as blocked by
+    /// main still is: its agent (or the user) may have resolved it, in a
+    /// parked conversation or outside the app.
+    fn recheck_main_trouble(&mut self, cx: &mut Context<Self>) {
+        let flagged: Vec<(PathBuf, PathBuf)> = self
+            .task_worktrees()
+            .into_values()
+            .flat_map(|(_, tasks)| tasks)
+            .filter(|(key, _)| {
+                self.main_sync.trouble.contains_key(key) && !self.main_sync.updating(key)
+            })
+            .collect();
+        if flagged.is_empty() {
+            return;
+        }
+        let read = cx.background_executor().spawn(async move {
+            flagged
+                .into_iter()
+                .map(|(key, cwd)| {
+                    let found = keep::trouble(&cwd);
+                    (key, found)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let found = read.await;
+            let _ = this.update(cx, |this, cx| {
+                for (key, t) in found {
+                    if this.main_sync.updating(&key) {
+                        continue;
+                    }
+                    if this.main_sync.set_trouble(&key, t) {
+                        this.restate_worktree(&key);
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
     }
 
-    /// After a turn in a task worktree that conflicted with main: whether
-    /// the agent resolved it, without fetching.
-    pub(crate) fn recheck_main_conflict(&mut self, cx: &mut Context<Self>) {
-        let Some(info) = self.worktrees.info(&self.cwd) else {
+    /// After a turn in a task worktree that main blocked: whether the agent
+    /// resolved it, read now (a few local git calls, only for a flagged
+    /// task), so the turn's own restate sees it.
+    pub(crate) fn recheck_main_trouble_now(&mut self) {
+        let Some(key) = self.worktrees.info(&self.cwd).map(|f| f.key.clone()) else {
             return;
         };
-        if self.main_sync.conflict(&info.key).is_none() {
+        if self.main_sync.trouble(&key).is_none() || self.main_sync.updating(&key) {
             return;
         }
-        let key = info.key.clone();
-        let cwd = self.cwd.clone();
-        cx.spawn(async move |this, cx| {
-            let dir = cwd.clone();
-            let still = cx
-                .background_executor()
-                .spawn(async move { keep::conflict(&dir) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                let changed = match still {
-                    Some(files) => {
-                        this.main_sync.conflicts.insert(key.clone(), files);
-                        false
-                    }
-                    None => this.main_sync.conflicts.remove(&key).is_some(),
-                };
-                if changed {
-                    for id in this.task_ids_in(&key) {
-                        let open = id == this.session_id;
-                        this.note_status(&id, open, false);
-                    }
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        let found = keep::trouble(&self.cwd);
+        self.main_sync.set_trouble(&key, found);
     }
+}
+
+/// Opens `alert` in the window that asked, if any.
+fn open_alert(window: Option<AnyWindowHandle>, alert: Option<Alert>, cx: &mut AsyncApp) {
+    let (Some(window), Some((mark, title, line))) = (window, alert) else {
+        return;
+    };
+    let _ = cx.update_window(window, |_, window, cx| {
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            mark.mark();
+            alert.title(title.clone()).description(line.clone())
+        });
+    });
 }
 
 #[cfg(test)]
@@ -440,9 +583,9 @@ mod tests {
     use std::path::Path;
     use std::time::Instant;
 
-    use agentex_core::keep_current::{Outcome, Skip};
+    use agentex_core::keep_current::{NotPushed, Outcome, Skip, Trouble};
 
-    use super::{MAIN_EVERY, MainSync, describe};
+    use super::{MAIN_EVERY, MainSync, describe, describe_push};
 
     fn conflict() -> Outcome {
         Outcome::Conflict {
@@ -452,12 +595,20 @@ mod tests {
         }
     }
 
+    fn broken() -> Outcome {
+        Outcome::Broken {
+            branch: "b".into(),
+            base: "origin/main".into(),
+            error: "CONFLICT".into(),
+        }
+    }
+
     fn updated() -> Outcome {
         Outcome::Updated {
             branch: "b".into(),
             base: "origin/main".into(),
             merge_commit: true,
-            pushed: None,
+            from: "abc".into(),
         }
     }
 
@@ -466,29 +617,65 @@ mod tests {
         let key = Path::new("/wt");
         let mut s = MainSync::default();
         assert!(s.note(key, &conflict()));
-        assert_eq!(s.conflict(key), Some(&["a.rs".to_string()][..]));
-        // Dirty or mid-merge says nothing new.
+        assert_eq!(
+            s.trouble(key),
+            Some(&Trouble::Conflict(vec!["a.rs".into()]))
+        );
+        // Dirty, mid-merge or refused says nothing new.
         assert!(!s.note(key, &Outcome::Skipped(Skip::Dirty)));
         assert!(!s.note(key, &Outcome::Skipped(Skip::InProgress)));
-        assert!(s.conflict(key).is_some());
+        assert!(s.trouble(key).is_some());
         assert!(s.note(key, &Outcome::Current));
-        assert!(s.conflict(key).is_none());
+        assert!(s.trouble(key).is_none());
         assert!(!s.note(key, &updated()));
         assert_eq!(s.updated.get(key).map(String::as_str), Some("origin/main"));
         s.note(key, &conflict());
         assert!(s.note(key, &updated()));
-        assert!(s.conflict(key).is_none());
+        assert!(s.trouble(key).is_none());
+        // A read that finds it resolved clears it too.
+        s.note(key, &conflict());
+        assert!(s.set_trouble(key, None));
+        assert!(!s.set_trouble(key, None));
     }
 
     #[test]
-    fn main_is_looked_at_sparingly() {
+    fn a_merge_that_could_not_be_undone_blocks_and_always_speaks() {
+        let key = Path::new("/wt");
+        let mut s = MainSync::default();
+        assert!(s.note(key, &broken()));
+        assert_eq!(s.trouble(key), Some(&Trouble::Broken));
+        // Said in automatic mode too, not only when asked.
+        let line = describe(&Ok(broken()), false).unwrap();
+        assert!(line.contains("couldn't be undone"), "{line}");
+        // Still mid-merge on the next pass: still blocked.
+        assert!(!s.note(key, &broken()));
+        assert!(!s.note(key, &Outcome::Skipped(Skip::InProgress)));
+        assert!(s.note(key, &Outcome::Current));
+    }
+
+    #[test]
+    fn a_prompt_waits_while_its_worktree_is_merged_into() {
+        let (key, other) = (Path::new("/wt"), Path::new("/other"));
+        let mut s = MainSync::default();
+        assert_eq!(s.blocks_submit(key), None);
+        s.updating.insert(key.into());
+        assert!(s.blocks_submit(key).is_some());
+        assert_eq!(s.blocks_submit(other), None, "only that task");
+        s.updating.remove(key);
+        assert_eq!(s.blocks_submit(key), None);
+    }
+
+    #[test]
+    fn main_is_looked_at_sparingly_and_one_update_at_a_time() {
         let repo = Path::new("/r");
         let t0 = Instant::now();
         let mut s = MainSync::default();
         assert!(s.due(repo, t0));
-        s.repos.insert(repo.into(), (None, true));
+        s.set_busy(repo);
         assert!(!s.due(repo, t0), "one look at a time");
+        assert!(s.repo_busy(repo), "an Update from main waits too");
         s.repos.insert(repo.into(), (Some(t0), false));
+        assert!(!s.repo_busy(repo));
         assert!(!s.due(repo, t0 + MAIN_EVERY / 2));
         assert!(s.due(repo, t0 + MAIN_EVERY));
     }
@@ -513,6 +700,13 @@ mod tests {
             describe(&Err("offline".into()), true)
                 .unwrap()
                 .contains("offline")
+        );
+        assert!(describe_push("b", &Ok(Ok(())), false).is_some());
+        assert_eq!(describe_push("b", &Ok(Err(NotPushed::Gone)), false), None);
+        assert!(
+            describe_push("b", &Ok(Err(NotPushed::Elsewhere)), false)
+                .unwrap()
+                .contains("not pushed yet")
         );
     }
 }

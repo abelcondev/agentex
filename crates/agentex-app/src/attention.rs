@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use agentex_core::keep_current::Trouble;
 use serde::Deserialize;
 
 use super::*;
@@ -124,7 +125,8 @@ pub(crate) struct Signals {
     /// A finished turn the user hasn't seen.
     pub(crate) unread: bool,
     pub(crate) pr: Option<PrState>,
-    /// The task's branch conflicts with main (see [`crate::keep_current`]).
+    /// The task's branch conflicts with main, or a merge from main couldn't
+    /// be undone there (see [`crate::keep_current`]).
     pub(crate) main_conflict: bool,
 }
 
@@ -516,7 +518,7 @@ impl AgentexApp {
             turn_end: self.turn_ends.get(id).copied(),
             unread: self.inbox.unread(id) == Some(Status::Done),
             pr: cwd.and_then(|c| self.pr_for(c)).map(|p| p.state),
-            main_conflict: cwd.is_some_and(|c| self.main_conflict(c).is_some()),
+            main_conflict: cwd.is_some_and(|c| self.main_trouble(c).is_some()),
         })
     }
 
@@ -530,9 +532,14 @@ impl AgentexApp {
                 .unwrap_or_else(|| "Asks you a question".into()),
             Status::Blocked => match self.turn_ends.get(id) {
                 Some(TurnEnd::Failed) => "Blocked: the last turn failed".into(),
-                _ => match self.cwd_of(id).and_then(|c| self.main_conflict(c)) {
-                    Some([]) => "Blocked: conflicts with main".into(),
-                    Some(files) => format!("Blocked: conflicts with main in {}", files.join(", ")),
+                _ => match self.cwd_of(id).and_then(|c| self.main_trouble(c)) {
+                    Some(Trouble::Conflict(files)) if files.is_empty() => {
+                        "Blocked: conflicts with main".into()
+                    }
+                    Some(Trouble::Conflict(files)) => {
+                        format!("Blocked: conflicts with main in {}", files.join(", "))
+                    }
+                    Some(Trouble::Broken) => "Blocked: a merge from main couldn't be undone".into(),
                     None => pr().map_or_else(|| "Blocked".into(), Pr::describe),
                 },
             },

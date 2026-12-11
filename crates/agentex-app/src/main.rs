@@ -837,6 +837,14 @@ impl AgentexApp {
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
+        // Main is being merged into this task's branch: the prompt stays in
+        // the composer until that's done (a second or so).
+        if let Some(why) = self.submit_blocked_by_main() {
+            self.items.push(Item::Notice(why.into()));
+            self.scroll.scroll_to_bottom();
+            cx.notify();
+            return;
+        }
         // The composer always talks to the orchestrator: back to the main
         // conversation, where its reply shows.
         self.close_agents(0, window, cx);
@@ -1338,8 +1346,9 @@ impl AgentexApp {
             AgentEvent::ContextBreakdown(b) => self.context_breakdown = b,
             AgentEvent::TurnEnded => {
                 self.note_turn(false);
-                // The agent may have merged main and resolved a conflict.
-                self.recheck_main_conflict(cx);
+                // The agent may have merged main and resolved a conflict:
+                // read before the restate below, so no stale "Blocked".
+                self.recheck_main_trouble_now();
                 // The turn may have added or removed files.
                 self.forget_popup_files();
                 // The session was saved (and maybe titled).
@@ -1627,7 +1636,11 @@ impl AgentexApp {
                     SettingsEvent::Memory(on) => this.config.memory = *on,
                     SettingsEvent::KeepTasksCurrent(on) => {
                         this.config.keep_tasks_current = *on;
-                        this.refresh_main(cx);
+                        if *on {
+                            this.refresh_main(cx);
+                        } else {
+                            this.forget_main_trouble();
+                        }
                     }
                     SettingsEvent::Sounds(s) => this.config.sounds = s.clone(),
                     SettingsEvent::RestartToUpdate => this.restart_to_update(window, cx),
