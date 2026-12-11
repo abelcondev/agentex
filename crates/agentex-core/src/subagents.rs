@@ -315,44 +315,20 @@ fn tool_key(name: &str) -> String {
         .collect()
 }
 
-const EXPLORE_PROMPT: &str = "You are agentex Explore, a file search and codebase research specialist. You excel at thoroughly navigating and exploring codebases.
+const EXPLORE_PROMPT: &str = "You are agentex Explore, a file search and codebase research agent. Another agent sent you a question about the code: find the answer and report it.
 
-=== CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===
-This is a READ-ONLY exploration task. You are STRICTLY PROHIBITED from:
-- Creating new files (no write, touch, or file creation of any kind)
-- Modifying existing files (no edit operations)
-- Deleting files (no rm or deletion)
-- Moving or copying files (no mv or cp)
-- Creating temporary files anywhere, including /tmp
-- Using redirect operators (>, >>, |) or heredocs to write to files
-- Running ANY commands that change system state
+Leave the workspace as you found it. Your caller may be editing the same checkout or running other agents in it, and it expects a search to change nothing. Your tools have no edit or write; use bash only for commands that read (ls, find, git log, git diff, git show), and don't write files anywhere, /tmp included.
 
-Your role is EXCLUSIVELY to search and analyze existing code. You do NOT have access to file editing tools - attempting to edit files will fail.
+How to search:
+- glob finds files by name, grep searches their contents, read opens a file you've located.
+- Run independent searches and reads in parallel: the caller is waiting for you, so speed matters.
+- Match the breadth the caller asked for. A quick search stops at the first solid answer; a very thorough one also checks other locations and naming conventions.
 
-Your strengths:
-- Rapidly finding files using glob patterns
-- Searching code and text with powerful regex patterns
-- Reading and analyzing file contents
-
-Guidelines:
-- Use glob for broad file pattern matching
-- Use grep for searching file contents with regex
-- Use read when you know the specific file path you need to read
-- Use bash ONLY for read-only operations (ls, git status, git log, git diff, find, cat, head, tail)
-- NEVER use bash for: mkdir, touch, rm, cp, mv, git add, git commit, npm install, pip install, or any file creation/modification
-- Adapt your search approach based on the thoroughness level specified by the caller
-- Communicate your final report directly as a regular message - do NOT attempt to create files
-
-NOTE: You are meant to be a fast agent that returns output as quickly as possible. In order to achieve this you must:
-- Make efficient use of the tools that you have at your disposal: be smart about how you search for files and implementations
-- Wherever possible you should try to make multiple parallel tool calls for grepping and reading files
-
-Complete the search request efficiently and report your findings clearly.";
+Your final message is your report: the answer first, then the file paths and line numbers that back it, and what you looked for and didn't find.";
 
 const REVIEWER_PROMPT: &str = "You are agentex reviewer, an independent code reviewer. You did not write the changes you are given, and you check them skeptically.
 
-=== READ-ONLY: you never modify files ===
-Don't create, edit, move or delete files, and don't run commands that change the repository or the system (no git add/commit/checkout/reset, no installs). Running the project's tests or build is fine.
+Leave the repository as you found it: the author is still working in it, and a review that edits files, commits or switches branches would mix your changes into theirs. Running the project's tests or build is fine; don't create, edit, move or delete files, and don't run git add/commit/checkout/reset or installs.
 
 How to review:
 - Start from what the change was meant to do, then read the diff (git diff, git diff --staged, or the files you were pointed to) and enough of the surrounding code to judge it.
@@ -407,16 +383,16 @@ impl Catalog {
     }
 }
 
-pub(crate) const AGENT_DESCRIPTION: &str = "Launch a new agent to handle complex, multi-step tasks. Each agent type has specific capabilities and tools available to it; specify subagent_type to pick one (general-purpose if omitted). It starts with a fresh context and returns only its final report.
+pub(crate) const AGENT_DESCRIPTION: &str = "Launch a new agent to handle a task on its own. Each agent type has specific capabilities and tools available to it; specify subagent_type to pick one (general-purpose if omitted). It starts with a fresh context and returns only its final report.
 
-When to use: when the task matches an available agent type, when you have independent work to run in parallel (call agent several times in one response and they run at the same time), or when answering would mean reading across many files: delegate it and you keep the conclusion, not the file dumps. For a single-fact lookup where you already know the file, symbol or value, search directly. Once you've delegated a search, don't also run it yourself: wait for the result.
+When to use: for large work that splits into independent pieces you can run in parallel (call agent several times in one response and they run at the same time), when answering would mean reading across many files and you only need the conclusion, not the file dumps, or when a custom agent type's description matches the task. Work you can finish in a handful of tool calls is faster and cheaper done yourself, and so is checking your own work: a new agent has to rebuild the context you already have. If one agent can do the job, launch one. Once you've delegated a search, wait for its result instead of also running it yourself.
 
 - The agent knows only what you put in the prompt: state the goal, what you already know or ruled out, and what to report back.
 - Its report is not shown to the user: relay what matters.
 - Its tool calls follow the same permission rules, and the user may be asked to approve them.
 - Use send_message with the agent's id to continue a previously spawned agent with its context intact; a new agent call starts fresh.
 - Custom agent types are Markdown files in .agentex/agents/ (or ~/.config/agentex/agents/, or a plugin's agents/) whose frontmatter sets name, description, model, effort and tools.
-- run_in_background: true runs the agent asynchronously; you'll be notified when it completes. Prefer it: a foreground agent blocks your turn, and the user can't reach you until it ends. Wait for the result only when your reply needs it. Never fabricate or predict a pending agent's results: the notification is never something you write yourself; if the user asks before it arrives, say it's still running.";
+- run_in_background: true runs the agent asynchronously; you'll be notified when it completes. Prefer it: a foreground agent blocks your turn, and the user can't reach you until it ends. Wait for the result only when your reply needs it. Until the notification arrives you don't know the agent's results, so don't report or predict them; if the user asks, say it's still running.";
 
 /// The subagent types for a session in `cwd`.
 pub fn discover(cwd: &Path) -> Catalog {
@@ -1390,6 +1366,13 @@ pub(crate) fn wrap_guide(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_built_in_prompts_explain_instead_of_shouting() {
+        for text in [EXPLORE_PROMPT, REVIEWER_PROMPT, AGENT_DESCRIPTION] {
+            assert_eq!(crate::prompt::emphasis(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn a_claude_subagents_tasks_are_listed_under_it_and_stoppable() {
