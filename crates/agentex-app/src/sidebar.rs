@@ -631,7 +631,9 @@ impl AgentexApp {
         let this = cx.entity().downgrade();
         let target = cwd.to_path_buf();
         let (name, count) = (folder_name(cwd), tasks);
+        let mark = self.dialog_top.next();
         window.open_alert_dialog(cx, move |alert, _, _| {
+            mark.mark();
             let (this, target) = (this.clone(), target.clone());
             alert
                 .title(format!("Delete all tasks in {name}?"))

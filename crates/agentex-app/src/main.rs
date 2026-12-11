@@ -235,6 +235,8 @@ struct AgentexApp {
     task_form: Option<task_worktree::TaskForm>,
     /// Task worktrees being checked or removed by End task.
     ending: std::collections::HashSet<PathBuf>,
+    /// Which of the app's dialogs is on top; every dialog marks itself.
+    dialog_top: task_worktree::DialogTop,
     /// The task search field, while it is open.
     sidebar_search: Option<Entity<InputState>>,
     /// The session being renamed in the sidebar, and its name field.
@@ -457,6 +459,7 @@ impl AgentexApp {
             deleting: Default::default(),
             task_form: None,
             ending: Default::default(),
+            dialog_top: Default::default(),
             sidebar_search: None,
             renaming: None,
             nav_back: Vec::new(),

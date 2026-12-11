@@ -14,6 +14,46 @@ use gpui_kit::component::{WindowExt as _, button::ButtonVariant, dialog::Dialog}
 use super::*;
 use crate::icons::Lucide;
 
+/// Which of the app's dialogs is on top. The window builds its open dialogs
+/// every frame, bottom to top, so the last builder to mark itself is the top
+/// one. Every dialog the app opens marks itself first thing in its builder
+/// (see [`DialogTop::next`]); this lets a dialog be closed from an async
+/// result only while it is the top one, since `close_dialog` closes the top.
+#[derive(Clone, Default)]
+pub(crate) struct DialogTop {
+    top: std::rc::Rc<std::cell::Cell<u64>>,
+    next: std::rc::Rc<std::cell::Cell<u64>>,
+}
+
+/// One dialog's mark; call [`DialogMark::mark`] in its builder.
+#[derive(Clone)]
+pub(crate) struct DialogMark {
+    top: std::rc::Rc<std::cell::Cell<u64>>,
+    id: u64,
+}
+
+impl DialogTop {
+    /// A mark for a dialog about to open.
+    pub(crate) fn next(&self) -> DialogMark {
+        self.next.set(self.next.get() + 1);
+        DialogMark {
+            top: self.top.clone(),
+            id: self.next.get(),
+        }
+    }
+}
+
+impl DialogMark {
+    pub(crate) fn mark(&self) {
+        self.top.set(self.id);
+    }
+
+    /// Whether this dialog was the top one in the last frame.
+    fn on_top(&self) -> bool {
+        self.top.get() == self.id
+    }
+}
+
 /// The "New task in worktree" dialog's state.
 pub(crate) struct TaskForm {
     /// Tells this form from one opened after it was cancelled.
@@ -28,6 +68,10 @@ pub(crate) struct TaskForm {
     /// Dismissed while busy: the worktree made meanwhile is removed again.
     cancelled: bool,
     error: Option<String>,
+    /// The form's dialog, to close it only while it is on top.
+    dialog: DialogMark,
+    /// Cleared when the dialog closes by itself (Esc, overlay, ✕, Cancel).
+    open: std::rc::Rc<std::cell::Cell<bool>>,
 }
 
 /// The form `id`, if it is still the open one.
@@ -81,6 +125,8 @@ impl AgentexApp {
         );
         self._subscriptions.push(sub);
         input.update(cx, |s, cx| s.focus(window, cx));
+        let mark = self.dialog_top.next();
+        let open = std::rc::Rc::new(std::cell::Cell::new(true));
         // Said in the dialog: no claim of origin/main where it falls back.
         let dir = project.clone();
         let base = cx
@@ -104,14 +150,18 @@ impl AgentexApp {
             busy: false,
             cancelled: false,
             error: None,
+            dialog: mark.clone(),
+            open: open.clone(),
         });
         let this = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, window, cx| {
-            let closed = this.clone();
+            mark.mark();
+            let (closed, open) = (this.clone(), open.clone());
             this.update(cx, |this, cx| this.task_dialog(dialog, window, cx))
                 .unwrap_or_else(|_| Dialog::new(cx))
                 // Esc, the overlay or the close button.
                 .on_close(move |_, _, cx| {
+                    open.set(false);
                     let _ = closed.update(cx, |this, _| this.cancel_task_form(id));
                 })
         });
@@ -175,7 +225,11 @@ impl AgentexApp {
                     .tab_stop(false)
                     .label("Cancel")
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(form) = form_mut(&mut this.task_form, id) {
+                            form.open.set(false);
+                        }
                         this.cancel_task_form(id);
+                        // Clicked, so this dialog is the top one.
                         window.close_dialog(cx);
                     })),
             )
@@ -198,6 +252,34 @@ impl AgentexApp {
             .title(title)
             .child(body)
             .footer(footer)
+    }
+
+    /// Closes the form's dialog, now if it is on top, else once the dialog
+    /// over it (an End task confirmation, say) has gone: `close_dialog`
+    /// closes whichever is on top.
+    fn close_form_dialog(
+        dialog: DialogMark,
+        open: std::rc::Rc<std::cell::Cell<bool>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if dialog.on_top() {
+            open.set(false);
+            window.close_dialog(cx);
+            return;
+        }
+        cx.spawn_in(window, async move |_, cx| {
+            while open.get() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                if open.get() && dialog.on_top() {
+                    open.set(false);
+                    let _ = cx.update(|window, cx| window.close_dialog(cx));
+                }
+            }
+        })
+        .detach();
     }
 
     /// The form's dialog was dismissed. While the worktree is being made it
@@ -239,8 +321,9 @@ impl AgentexApp {
                     .is_some_and(|f| f.id == id && !f.cancelled);
                 match made {
                     Ok(made) if wanted => {
-                        this.task_form = None;
-                        window.close_dialog(cx);
+                        if let Some(form) = this.task_form.take() {
+                            Self::close_form_dialog(form.dialog, form.open, window, cx);
+                        }
                         this.start_in_worktree(made, text, window, cx);
                     }
                     Ok(made) => {
@@ -335,9 +418,13 @@ impl AgentexApp {
             let _ = this.update_in(cx, |this, window, cx| {
                 this.ending.remove(&cwd);
                 cx.notify();
+                let mark = this.dialog_top.next();
                 match check {
-                    Ok(check) => Self::end_task_dialog(check, cx.entity().downgrade(), window, cx),
+                    Ok(check) => {
+                        Self::end_task_dialog(check, mark, cx.entity().downgrade(), window, cx)
+                    }
                     Err(e) => window.open_alert_dialog(cx, move |alert, _, _| {
+                        mark.mark();
                         alert.title("Can't end this task").description(e.clone())
                     }),
                 }
@@ -346,7 +433,13 @@ impl AgentexApp {
         .detach();
     }
 
-    fn end_task_dialog(check: EndCheck, this: WeakEntity<Self>, window: &mut Window, cx: &mut App) {
+    fn end_task_dialog(
+        check: EndCheck,
+        mark: DialogMark,
+        this: WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let risks = check.risks();
         let mut lines = vec![format!(
             "Removes the worktree {}.",
@@ -377,6 +470,7 @@ impl AgentexApp {
         let description = lines.join("\n\n");
         let force = !risks.is_empty();
         window.open_alert_dialog(cx, move |alert, _, _| {
+            mark.mark();
             let (this, check) = (this.clone(), check.clone());
             alert
                 .title(if force {
@@ -436,14 +530,36 @@ impl AgentexApp {
                             )));
                         }
                     }
-                    Err(e) => window.open_alert_dialog(cx, move |alert, _, _| {
-                        alert.title("Couldn't end the task").description(e.clone())
-                    }),
+                    Err(e) => {
+                        let mark = this.dialog_top.next();
+                        window.open_alert_dialog(cx, move |alert, _, _| {
+                            mark.mark();
+                            alert.title("Couldn't end the task").description(e.clone())
+                        })
+                    }
                 }
                 this.refresh_sessions();
                 cx.notify();
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DialogTop;
+
+    #[test]
+    fn the_last_dialog_built_is_on_top() {
+        let top = DialogTop::default();
+        let (form, alert) = (top.next(), top.next());
+        // A frame builds the form, then an alert opened over it.
+        form.mark();
+        alert.mark();
+        assert!(alert.on_top() && !form.on_top());
+        // The alert closed: the next frame builds only the form.
+        form.mark();
+        assert!(form.on_top());
     }
 }
