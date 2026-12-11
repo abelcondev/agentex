@@ -1389,6 +1389,10 @@ pub(crate) struct ClaudeState {
     restart_told: bool,
     /// Whether the last prompt found a model or effort change waiting.
     deferred: bool,
+    /// The id of the last assistant message whose usage counts in
+    /// [`Agent::engine_spent`]: each content block comes as a message of
+    /// its own, with the same id and usage.
+    spend_message: Option<(String, u64)>,
     /// Where the bridge's subagent runs report; read by the turn running,
     /// or between turns (a background one can end any time).
     bridge: mpsc::UnboundedSender<BridgeDone>,
@@ -1405,6 +1409,7 @@ impl Default for ClaudeState {
             todos: TaskTodos::default(),
             generation: 0,
             restart_told: false,
+            spend_message: None,
             deferred: false,
             bridge,
             bridge_done,
@@ -1746,6 +1751,29 @@ impl Agent {
         ok && !cancel.is_cancelled()
     }
 
+    /// Counts what an assistant message of the main process spent (prompt
+    /// tokens not read from the cache, and output) toward the turn's
+    /// `max_turn_tokens`, before its `result` adds it to the usage. A
+    /// message seen again (one per content block) counts only what grew.
+    pub(crate) fn note_engine_spend(&mut self, message: &Value) {
+        let u = &message["usage"];
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let tokens = n("input_tokens") + n("cache_creation_input_tokens") + n("output_tokens");
+        let id = message["id"].as_str().unwrap_or_default();
+        match &mut self.claude_state.spend_message {
+            Some((last, counted)) if !id.is_empty() && last == id => {
+                if tokens > *counted {
+                    self.engine_spent += tokens - *counted;
+                    *counted = tokens;
+                }
+            }
+            slot => {
+                self.engine_spent += tokens;
+                *slot = Some((id.to_string(), tokens));
+            }
+        }
+    }
+
     /// What its `claude` process is started with now.
     fn claude_options(&self) -> Options {
         let mut options = Options {
@@ -1911,7 +1939,8 @@ impl Agent {
         self.subagents
             .note_call(&agent_id, tool_use_id.as_deref().unwrap_or_default());
         // Running from now, not from when its spawned run is first polled,
-        // so a parallel `agent` call right after it counts it.
+        // so a parallel `agent` call right after it counts it. A message
+        // sent to it meanwhile waits in this inbox, which the run takes up.
         self.subagents
             .running(&agent_id, crate::followup::Inbox::default());
         Ok(Launched::Foreground(crate::agent::run_foreground(
@@ -2377,6 +2406,7 @@ impl Agent {
             "assistant" if !nested => {
                 let m = &msg["message"];
                 let u = &m["usage"];
+                self.note_engine_spend(m);
                 let context = [
                     "input_tokens",
                     "cache_creation_input_tokens",
@@ -2515,6 +2545,9 @@ impl Agent {
                 }
             }
             "result" => {
+                // The result's usage covers the messages counted so far.
+                self.engine_spent = 0;
+                self.claude_state.spend_message = None;
                 let u = &msg["usage"];
                 let n = |k: &str| u[k].as_u64().unwrap_or(0);
                 self.usage = Usage {

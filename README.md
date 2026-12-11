@@ -606,14 +606,18 @@ max_turn_tokens = 2000000      # optional; unset means no cap
 ```
 
 An `agent` call over a cap fails with a tool error that names the limit and
-what to do instead (wait for a running agent, or do the work directly).
-Every running subagent counts toward `max_concurrent_subagents`: background
-and foreground ones, and workflow agents. `max_turn_tokens` counts the
+what to do instead (wait for a running agent, or do the work directly); so
+does a `send_message` that would run a stopped agent again, which stays
+stopped. Every running subagent counts toward `max_concurrent_subagents`:
+background and foreground ones, and workflow agents. The limit is shared by
+the session: workflow agents wait for a free slot, while the `agent` tool is
+refused at once (saying when a workflow holds the slots). `max_turn_tokens` counts the
 prompt tokens not read from the cache plus the output tokens of the turn,
 its finished subagents' included; once a turn has spent it, no new subagent
 starts (the turn itself goes on). A workflow's `agent()` calls follow the
-same caps: the run never has more agents at once than
-`max_concurrent_subagents` (whatever its `max_concurrency`), and a call past
+same caps: workflows now run at most `max_concurrent_subagents` agents at
+once (default 4, whatever their `max_concurrency`; a resumed run is capped by
+the current limit), and a call past
 the spawn depth or past `max_turn_tokens` spent by the run fails in the
 script. agentex's own subagents don't start subagents, so depth only
 matters as 0 (off) or more. Claude Code sessions use the same caps in

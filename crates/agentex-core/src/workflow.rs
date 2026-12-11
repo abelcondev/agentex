@@ -182,7 +182,13 @@ pub struct Run {
     pub stats: Stats,
     #[serde(default)]
     pub args: Value,
+    /// Agents at once: what the run asked for, capped by
+    /// `max_concurrent_subagents` when it runs.
     pub max_concurrency: usize,
+    /// What the run asked for before the cap, so a resumed run is capped
+    /// again by the limit of the day.
+    #[serde(default)]
+    pub requested_concurrency: Option<usize>,
     #[serde(default)]
     pub result: Option<Value>,
     #[serde(default)]
@@ -342,6 +348,7 @@ pub(crate) fn prepare(launch: Launch, cwd: &Path, session_id: &str) -> Result<(R
         stats: Stats::default(),
         args: launch.args,
         max_concurrency: launch.max_concurrency.unwrap_or_else(default_concurrency),
+        requested_concurrency: None,
         result: None,
         error: None,
         resumed_from: None,
@@ -561,9 +568,8 @@ pub(crate) async fn execute(
     caps: Caps,
     cancel: CancellationToken,
 ) -> Ended {
-    run.max_concurrency = run
-        .max_concurrency
-        .min(caps.limits.max_concurrent_subagents.max(1));
+    let requested = *run.requested_concurrency.get_or_insert(run.max_concurrency);
+    run.max_concurrency = requested.min(caps.limits.max_concurrent_subagents.max(1));
     let cached: HashMap<String, (Value, u64)> =
         cache.into_iter().map(|(k, v, t)| (k, (v, t))).collect();
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -1262,6 +1268,21 @@ return out;"#;
         assert_eq!(out[1], "ok");
         let refused = out[2].as_str().unwrap();
         assert!(refused.contains("max_turn_tokens = 20"), "{refused}");
+
+        // Resumed, it is capped by the limit of the day, not the old one.
+        let saved = load(&ended.run.id).unwrap();
+        let (run, body) = prepare_resume(&saved, "s1").unwrap();
+        let (spawn, _) = fake(|_| Ok("ok".into()));
+        let ended = execute(
+            run,
+            body,
+            cache_of(&saved),
+            spawn,
+            caps(Default::default()),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(ended.run.max_concurrency, 4);
 
         // No subagents at all past the spawn depth.
         let (run, body) = prepare(launch(), &tmp, "s1").unwrap();

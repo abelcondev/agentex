@@ -90,14 +90,20 @@ impl Limits {
         })
     }
 
-    /// Whether another subagent may start while `running` run.
-    pub fn check_concurrency(&self, running: usize) -> Result<(), String> {
+    /// Whether another subagent may start while `running` run, `workflow`
+    /// of them agents of workflow runs.
+    pub fn check_concurrency(&self, running: usize, workflow: usize) -> Result<(), String> {
         let max = self.max_concurrent_subagents.max(1);
         if running < max {
             return Ok(());
         }
+        let busy = match workflow {
+            0 => String::new(),
+            n if n >= running => " (a workflow run is using them)".to_string(),
+            n => format!(" ({n} of them for a workflow run)"),
+        };
         Err(format!(
-            "Subagent limit reached: {running} subagent{} already running, and max_concurrent_subagents = {max} in [limits] of the agentex config. Do not retry right away: wait for a running agent to finish (its task-notification arrives on its own), or do this part directly yourself. If the user wants more at once, ask them to raise max_concurrent_subagents.",
+            "Subagent limit reached: {running} subagent{} already running{busy}, and max_concurrent_subagents = {max} in [limits] of the agentex config. Do not retry right away: wait for a running agent to finish (its task-notification arrives on its own), or do this part directly yourself. If the user wants more at once, ask them to raise max_concurrent_subagents.",
             if running == 1 { " is" } else { "s are" }
         ))
     }
@@ -113,12 +119,19 @@ impl Limits {
         }
     }
 
-    /// Whether an agent at `depth`, with `running` subagents running and
-    /// `spent` tokens spent this turn, may start one more: the first limit
-    /// hit, as a tool error.
-    pub fn check_spawn(&self, depth: usize, running: usize, spent: u64) -> Result<(), String> {
+    /// Whether an agent at `depth`, with `running` subagents running
+    /// (`workflow` of them for workflow runs) and `spent` tokens spent this
+    /// turn, may start or resume one more: the first limit hit, as a tool
+    /// error.
+    pub fn check_spawn(
+        &self,
+        depth: usize,
+        running: usize,
+        workflow: usize,
+        spent: u64,
+    ) -> Result<(), String> {
         self.check_depth(depth)?;
-        self.check_concurrency(running)?;
+        self.check_concurrency(running, workflow)?;
         self.check_spend(spent)
     }
 
@@ -292,9 +305,9 @@ mod tests {
             max_concurrent_subagents: 2,
             ..Limits::default()
         };
-        assert!(l.check_concurrency(0).is_ok());
-        assert!(l.check_concurrency(1).is_ok());
-        let e = l.check_concurrency(2).unwrap_err();
+        assert!(l.check_concurrency(0, 0).is_ok());
+        assert!(l.check_concurrency(1, 0).is_ok());
+        let e = l.check_concurrency(2, 0).unwrap_err();
         assert!(e.contains("2 subagents are already running"), "{e}");
         assert!(e.contains("max_concurrent_subagents = 2"), "{e}");
         assert!(e.contains("wait for a running agent"), "{e}");
@@ -303,10 +316,15 @@ mod tests {
             ..Limits::default()
         };
         assert!(
-            one.check_concurrency(1)
+            one.check_concurrency(1, 0)
                 .unwrap_err()
                 .contains("1 subagent is")
         );
+        // Slots a workflow holds are named as such.
+        let e = l.check_concurrency(2, 2).unwrap_err();
+        assert!(e.contains("(a workflow run is using them)"), "{e}");
+        let e = l.check_concurrency(2, 1).unwrap_err();
+        assert!(e.contains("(1 of them for a workflow run)"), "{e}");
     }
 
     #[test]
@@ -339,19 +357,19 @@ mod tests {
             max_spawn_depth: 1,
             max_turn_tokens: Some(10),
         };
-        assert!(l.check_spawn(0, 0, 0).is_ok());
+        assert!(l.check_spawn(0, 0, 0, 0).is_ok());
         assert!(
-            l.check_spawn(1, 5, 50)
+            l.check_spawn(1, 5, 0, 50)
                 .unwrap_err()
                 .contains("max_spawn_depth")
         );
         assert!(
-            l.check_spawn(0, 1, 50)
+            l.check_spawn(0, 1, 0, 50)
                 .unwrap_err()
                 .contains("max_concurrent_subagents")
         );
         assert!(
-            l.check_spawn(0, 0, 50)
+            l.check_spawn(0, 0, 0, 50)
                 .unwrap_err()
                 .contains("max_turn_tokens")
         );
