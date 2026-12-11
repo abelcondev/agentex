@@ -60,6 +60,9 @@ pub struct TaskInfo {
     pub agent_type: String,
     /// The model an agent runs on; empty if unknown.
     pub model: String,
+    /// The branch of an agent's own worktree (`isolation: "worktree"`);
+    /// empty when it works in the session's folder.
+    pub branch: String,
 }
 
 impl TaskInfo {

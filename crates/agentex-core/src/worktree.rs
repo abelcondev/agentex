@@ -128,16 +128,16 @@ pub fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
 }
 
 /// The repository a folder belongs to.
-struct Repo {
+pub(crate) struct Repo {
     /// The git folder every worktree shares: the main checkout's `.git`, or
     /// a bare repository.
-    git_dir: PathBuf,
+    pub(crate) git_dir: PathBuf,
     /// The checkout the repository was cloned to; None when it is bare.
-    main: Option<PathBuf>,
+    pub(crate) main: Option<PathBuf>,
 }
 
 impl Repo {
-    fn of(cwd: &Path) -> Result<Self, String> {
+    pub(crate) fn of(cwd: &Path) -> Result<Self, String> {
         let common = git(
             cwd,
             &["rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -153,13 +153,13 @@ impl Repo {
     }
 
     /// The main checkout, or the bare repository itself.
-    fn home(&self) -> PathBuf {
+    pub(crate) fn home(&self) -> PathBuf {
         self.main.clone().unwrap_or_else(|| self.git_dir.clone())
     }
 
     /// The project's name: its main checkout's folder, or the bare
     /// repository's without `.git`.
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         let home = self.home();
         let name = home
             .file_name()
@@ -173,7 +173,7 @@ impl Repo {
 
     /// Runs git on the shared git folder: it works after the worktree is
     /// gone, and for bare repositories.
-    fn git(&self, args: &[&str]) -> Result<String, String> {
+    pub(crate) fn git(&self, args: &[&str]) -> Result<String, String> {
         let dir = format!("--git-dir={}", self.git_dir.display());
         let mut all = vec![dir.as_str()];
         all.extend_from_slice(args);
@@ -227,7 +227,7 @@ pub fn planned_base(cwd: &Path) -> String {
         .unwrap_or_else(|| "HEAD".into())
 }
 
-fn ref_exists(cwd: &Path, name: &str) -> bool {
+pub(crate) fn ref_exists(cwd: &Path, name: &str) -> bool {
     git_ok(cwd, &["show-ref", "--verify", "--quiet", name])
 }
 
@@ -240,7 +240,7 @@ fn refs_under(cwd: &Path, prefix: &str) -> bool {
 
 /// Whether the branch name `b` is used, locally or on origin, or would
 /// clash with a branch under `b/`.
-fn branch_taken(cwd: &Path, b: &str) -> bool {
+pub(crate) fn branch_taken(cwd: &Path, b: &str) -> bool {
     ref_exists(cwd, &format!("refs/heads/{b}"))
         || ref_exists(cwd, &format!("refs/remotes/origin/{b}"))
         || refs_under(cwd, &format!("refs/heads/{b}"))

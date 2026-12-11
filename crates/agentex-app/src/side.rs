@@ -1266,6 +1266,10 @@ impl AgentexApp {
                             .unwrap_or_else(|| format_model_id(&t.model)),
                     );
                 }
+                // An agent in a worktree of its own: the branch its work is on.
+                if !t.branch.is_empty() {
+                    bits.push(t.branch.clone());
+                }
                 (!bits.is_empty()).then(|| (bits.join(" · "), false))
             }
             TaskKind::Workflow => Some(("Workflow".into(), false)),

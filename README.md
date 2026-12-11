@@ -108,6 +108,25 @@ CLI shows it at its prompt; `-p` waits for background agents before
 exiting). Its permission prompts still reach you. `/new` and closing the
 session stop background agents.
 
+With `isolation: "worktree"` (either engine) the agent works in a git worktree
+of its own, on a new branch `agent-<description>` from the session's current
+HEAD (committed work only), next to the project like a task's worktree, so
+agents editing in parallel don't collide. It is not a task: no task rules,
+keep-current or definition of done. When it stops having changed nothing, its
+worktree and branch are removed. Otherwise both are kept and its result (or
+notification) gives the path and branch; the Tasks panel shows the branch.
+Removing a clean worktree also deletes the files git ignores in it (build
+output). Its file edits outside the worktree are refused (memory files aside;
+Claude Code in bypass mode doesn't ask, so it isn't checked), and its commands
+run in the worktree. Its changes stay out of the session's working tree, so
+the session's project checks neither run for them nor wait for the agent; the main agent reviews the
+branch and merges or cherry-picks it, and the checks then run on that change
+as on any other. Remove the worktree with `git worktree remove <path>` when
+done. Continuing an agent whose worktree was removed makes it again from
+the same commit; if its name was taken meanwhile, it gets a new one (a Claude
+Code agent, which resumes only in its old folder, says so and stops instead).
+Outside a git repository the call fails and says so.
+
 #### A model and effort per agent
 
 `[agents."<type>"]` in the config file sets the model and effort of a

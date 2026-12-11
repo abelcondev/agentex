@@ -397,6 +397,9 @@ pub fn summarize(name: &str, input: &Value) -> String {
             if input["run_in_background"].as_bool() == Some(true) {
                 text.push_str(" (background)");
             }
+            if input["isolation"].as_str() == Some("worktree") {
+                text.push_str(" (worktree)");
+            }
             text
         }
         n if crate::control::is_tool(n) => crate::control::summarize(n, input),

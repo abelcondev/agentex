@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -337,6 +337,9 @@ pub struct Agent {
     subagent_color: Option<String>,
     /// A subagent's agent type (its profile's name).
     subagent_type: String,
+    /// A subagent launched with `isolation: "worktree"`: its own worktree,
+    /// which is its cwd (see [`crate::isolation`]).
+    pub(crate) isolated: Option<crate::isolation::Isolated>,
     /// A subagent's system prompt, from its profile.
     subagent_system: String,
     /// The session context sent at the start of the first user message
@@ -471,6 +474,7 @@ impl Agent {
             subagent: None,
             subagent_color: None,
             subagent_type: String::new(),
+            isolated: None,
             subagent_system: String::new(),
             session_id,
             session_context: None,
@@ -1538,8 +1542,15 @@ impl Agent {
                 outcomes.push(Some((o.content, o.is_error)));
                 continue;
             }
+            let child = match self.launch_child(&launch).await {
+                Ok(child) => child,
+                Err(e) => {
+                    let o = tools::finish(Err(e));
+                    outcomes.push(Some((o.content, o.is_error)));
+                    continue;
+                }
+            };
             let agent_id = self.subagents.new_id();
-            let child = self.subagent_for(launch.description, launch.profile);
             list_claude_tasks(&self.subagents, &agent_id, &child);
             if launch.background {
                 let inbox = Inbox::default();
@@ -1981,6 +1992,28 @@ impl Agent {
     /// servers; empty history and tool state.
     pub(crate) fn subagent_for(&self, description: String, profile: Profile) -> Agent {
         self.child_template().subagent(description, profile)
+    }
+
+    /// The subagent an `agent` call launches: with `isolation: "worktree"`,
+    /// in a new worktree of its own (see [`crate::isolation`]), else in this
+    /// agent's folder.
+    pub(crate) async fn launch_child(&self, launch: &Launch) -> anyhow::Result<Agent> {
+        if !launch.isolated {
+            return Ok(self.subagent_for(launch.description.clone(), launch.profile.clone()));
+        }
+        // Unit tests leave the user's config out.
+        let root = (!cfg!(test)).then(crate::config::worktrees_dir).flatten();
+        let iso =
+            crate::isolation::create_async(self.cwd.clone(), launch.description.clone(), root)
+                .await
+                .map_err(|e| anyhow::anyhow!(e))?;
+        let mut child = self.child_template().subagent_at(
+            launch.description.clone(),
+            launch.profile.clone(),
+            &iso.cwd,
+        );
+        child.isolated = Some(iso);
+        Ok(child)
     }
 
     /// The model it runs on: the one the engine reported, else the one it
@@ -2489,7 +2522,8 @@ impl Agent {
         // A background agent may be halfway through its edits: check once
         // its work is in, at the end of the turn its notification starts,
         // against this turn's starting point.
-        if self.subagents.busy() {
+        // One in a worktree of its own changes nothing here.
+        if self.subagents.busy_in_tree() {
             self.checks_deferred = Some((checks.before, self.turn_edited));
             return None;
         }
@@ -2798,6 +2832,10 @@ impl Agent {
     /// allowed for the session), then the mode's defaults. So deny always
     /// wins, ask beats allow, and allow rules don't loosen plan mode.
     fn verdict(&self, name: &str, input: &Value) -> Verdict {
+        // Before bypass mode: the parent's tree is not this agent's to change.
+        if let Some(reason) = self.outside_worktree(name, input) {
+            return Verdict::Deny(reason);
+        }
         if self.mode == Mode::Bypass {
             return Verdict::Allow;
         }
@@ -2877,6 +2915,30 @@ impl Agent {
             }
             _ => ask(),
         }
+    }
+
+    /// For an agent in a worktree of its own: why a file write or edit
+    /// outside it is refused (memory files aside). Its changes must stay on
+    /// its branch, out of the tree its parent works in.
+    pub(crate) fn outside_worktree(&self, name: &str, input: &Value) -> Option<String> {
+        let iso = self.isolated.as_ref()?;
+        let path = match name {
+            "write" | "edit" => input["path"].as_str(),
+            // Claude Code's names for edits agentex has no tool of its own for.
+            "MultiEdit" => input["file_path"].as_str(),
+            "NotebookEdit" => input["notebook_path"].as_str(),
+            _ => None,
+        }?;
+        let full = tools::resolve(&self.cwd, path);
+        if iso.contains(&full) || self.memory_file(name, input) {
+            return None;
+        }
+        Some(format!(
+            "Refused: you work in a git worktree of your own at {}, on branch {}, and {} is outside it. Edit the copy in your worktree (relative paths resolve there); the tree outside is not yours to change.",
+            iso.path.display(),
+            iso.branch,
+            full.display()
+        ))
     }
 
     /// Whether the call writes or edits a Markdown file in the memory directory.
@@ -3026,7 +3088,13 @@ impl ChildTemplate {
 
     /// A fresh agent for a subagent of type `profile`.
     pub(crate) fn subagent(&self, description: String, profile: Profile) -> Agent {
-        let mut child = Agent::new(self.subagent_provider(&profile), self.cwd.clone());
+        self.subagent_at(description, profile, &self.cwd)
+    }
+
+    /// [`Self::subagent`], working in `cwd` (its own worktree) instead of
+    /// the parent's folder. Its memory stays the project's.
+    pub(crate) fn subagent_at(&self, description: String, profile: Profile, cwd: &Path) -> Agent {
+        let mut child = Agent::new(self.subagent_provider(&profile), cwd.to_path_buf());
         child.session_id = self.session_id.clone();
         child.state.set_session(&child.session_id);
         child.session_start = None;
@@ -3075,7 +3143,7 @@ impl ChildTemplate {
                 }
                 crate::memory::agent_prompt(root, scope)
             });
-        let (system, context) = profile.prompts(&self.cwd, memory.as_deref());
+        let (system, context) = profile.prompts(cwd, memory.as_deref());
         child.subagent_system = system;
         child.session_context = Some((context, crate::prompt::today()));
         child.subagent = Some(description);
@@ -3264,6 +3332,9 @@ pub(crate) struct SubagentDone {
     report: Option<String>,
     status: Status,
     tool_uses: usize,
+    /// For an isolated agent: what became of its worktree, for the parent.
+    /// Not in `content`: each caller puts it where its result has it.
+    worktree: Option<String>,
 }
 
 pub(crate) type SubagentRun = Pin<Box<dyn Future<Output = SubagentDone> + Send>>;
@@ -3405,6 +3476,8 @@ struct SettledGuard {
     /// The one it was started with, until the engine says otherwise.
     set_model: String,
     started: Instant,
+    /// For an isolated agent: where its worktree may be left.
+    worktree: Option<String>,
     armed: bool,
 }
 
@@ -3424,6 +3497,13 @@ impl SettledGuard {
             model: child.task_model.clone(),
             set_model: child.provider.model.clone(),
             started,
+            worktree: child.isolated.as_ref().map(|iso| {
+                let path = iso.path.display();
+                format!(
+                    "[worktree: its worktree may be left at {path} on branch {}; check it with git -C {path} status, and remove it with git worktree remove {path} once you no longer need it]",
+                    iso.branch
+                )
+            }),
             armed: true,
         }
     }
@@ -3450,6 +3530,7 @@ impl Drop for SettledGuard {
                 model: &model,
                 status: Status::Failed,
                 result: "Its run went away without reporting back (it panicked or was dropped).",
+                worktree: self.worktree.as_deref(),
                 tokens: 0,
                 tool_uses: 0,
                 duration_ms: self.started.elapsed().as_millis(),
@@ -3485,6 +3566,9 @@ pub(crate) fn run_foreground(
             &child.provider.model,
             &child.task_model,
         );
+        if let Some(iso) = &child.isolated {
+            registry.isolate(&id, &iso.branch);
+        }
         registry.agent_shells(&id, &description, child.state.shells.clone());
         // Reachable while it runs, as a background agent is: a message joins
         // its work at its next step, or a run of its own before this ends.
@@ -3525,6 +3609,8 @@ pub(crate) fn run_foreground(
             .await;
             let status = done.status;
             tool_uses += done.tool_uses;
+            // What became of its worktree after this run, if it has one.
+            let worktree = done.worktree.take();
             let report = match (&done.report, status) {
                 // Its report, unless the run failed or was stopped: its
                 // result then says how, and that is what the parent gets.
@@ -3559,10 +3645,11 @@ pub(crate) fn run_foreground(
                     guard.disarm();
                     // One hand-back for the whole run: how to continue it and
                     // what it took, once.
+                    let worktree = worktree.map(|w| format!("\n{w}")).unwrap_or_default();
                     let content = if done.is_error {
                         // Its failure already carries the footer and the
                         // stats of the run that failed.
-                        body
+                        format!("{body}{worktree}")
                     } else {
                         let stats = format!(
                             "[subagent: {tool_uses} tool use{}, {:.1}s]",
@@ -3570,7 +3657,7 @@ pub(crate) fn run_foreground(
                             started.elapsed().as_secs_f32()
                         );
                         format!(
-                            "{}\n{}\n{stats}",
+                            "{}{worktree}\n{}\n{stats}",
                             handback(&body),
                             subagents::continuation(&id)
                         )
@@ -3615,6 +3702,37 @@ pub(crate) fn run_subagent(
 ) -> SubagentRun {
     Box::pin(async move {
         let started = Instant::now();
+        // A continued agent whose worktree was removed gets it back first.
+        if let Some(mut iso) = child.isolated.take() {
+            // Claude Code keeps a session by its folder: it resumes only there.
+            let same_place = child.engine_session.is_some();
+            let made = tokio::task::spawn_blocking(move || {
+                let r = iso.ensure(same_place);
+                (iso, r)
+            })
+            .await;
+            match made {
+                Ok((iso, Ok(()))) => {
+                    // Under a new name if the old one was taken.
+                    child.cwd = iso.cwd.clone();
+                    child.isolated = Some(iso);
+                }
+                Ok((iso, Err(e))) => {
+                    child.isolated = Some(iso);
+                    let o = tools::finish(Err(anyhow::anyhow!(e)));
+                    return SubagentDone {
+                        agent: child,
+                        content: o.content,
+                        is_error: true,
+                        report: None,
+                        status: Status::Failed,
+                        tool_uses: 0,
+                        worktree: None,
+                    };
+                }
+                Err(e) => std::panic::resume_unwind(e.into_panic()),
+            }
+        }
         let (child_tx, mut child_rx) = mpsc::unbounded_channel();
         let wrap = |event: AgentEvent| AgentEvent::Subagent {
             agent_id: id.clone(),
@@ -3713,8 +3831,9 @@ pub(crate) fn run_subagent(
             }
             (tool_uses, last_error)
         };
-        let ((child, ok, cancelled, last_turn), (tool_uses, last_error)) =
+        let ((mut child, ok, cancelled, last_turn), (tool_uses, last_error)) =
             tokio::join!(run, forward);
+        let worktree = settle_worktree(&mut child).await;
         let report = last_turn.or_else(|| final_text(&child.history));
         let stats = format!(
             "[subagent: {tool_uses} tool use{}, {:.1}s]",
@@ -3773,8 +3892,50 @@ pub(crate) fn run_subagent(
             report,
             status,
             tool_uses,
+            worktree,
         }
     })
+}
+
+/// At the end of an isolated agent's run: removes its worktree if it changed
+/// nothing, and says what became of it, for the parent. Something still
+/// running in the worktree (a background shell, a Claude Code task) keeps
+/// it. A Claude Code process whose worktree was removed is stopped, so it
+/// doesn't stay in a folder that is gone; continuing the agent starts it
+/// again in the worktree made anew, resuming its session.
+async fn settle_worktree(child: &mut Agent) -> Option<String> {
+    let mut iso = child.isolated.take()?;
+    let busy = if child.state.shells.any_running() {
+        Some("a background shell still runs in it")
+    } else if child.claude_state.background.running() {
+        Some("a task of the agent still runs in it")
+    } else {
+        None
+    };
+    let kept = iso.clone();
+    let Ok((iso, settled)) = tokio::task::spawn_blocking(move || {
+        let settled = iso.settle(busy);
+        (iso, settled)
+    })
+    .await
+    else {
+        // It is kept as it was, whatever is in it.
+        let settled = crate::isolation::Settled::Kept {
+            branch: Some(kept.branch.clone()),
+            commits: 0,
+            changes: 0,
+            why: Some("checking it failed".into()),
+        };
+        let note = kept.note(&settled);
+        child.isolated = Some(kept);
+        return Some(note);
+    };
+    if iso.removed && child.claude.is_some() {
+        child.claude_stop_process();
+    }
+    let note = iso.note(&settled);
+    child.isolated = Some(iso);
+    Some(note)
 }
 
 /// Lists the background tasks of subagent `id` in the Tasks list, if it
@@ -3807,6 +3968,9 @@ pub(crate) fn spawn_background(
         &child.provider.model,
         &child.task_model,
     );
+    if let Some(iso) = &child.isolated {
+        registry.isolate(&id, &iso.branch);
+    }
     list_claude_tasks(&registry, &id, &child);
     registry.agent_shells(&id, &description, child.state.shells.clone());
     // Its events say the call that started the agent, not the message that
@@ -3829,7 +3993,7 @@ pub(crate) fn spawn_background(
         let mut sections: Vec<(Option<String>, String)> = Vec::new();
         let mut message = None;
         loop {
-            let done = run_subagent(
+            let mut done = run_subagent(
                 child,
                 prompt,
                 id.clone(),
@@ -3841,6 +4005,7 @@ pub(crate) fn spawn_background(
             .await;
             tool_uses += done.tool_uses;
             let status = done.status;
+            let worktree = done.worktree.take();
             let result = match &done.report {
                 Some(r) if status != Status::Killed => r.clone(),
                 _ => done.content.clone(),
@@ -3867,6 +4032,7 @@ pub(crate) fn spawn_background(
                     model: &model,
                     status,
                     result: &result,
+                    worktree: worktree.as_deref(),
                     tokens: usage.input_tokens + usage.output_tokens,
                     tool_uses,
                     duration_ms: started.elapsed().as_millis(),
@@ -3924,12 +4090,27 @@ pub(crate) struct Checks {
 /// Takes the file changes and untracked calls a subagent's checkpoint
 /// collected, leaving it an empty one.
 fn take_changes(agent: &mut Agent) -> (Vec<checkpoint::FileSnapshot>, Vec<String>) {
-    match agent.checkpoints.last_mut() {
+    let changes = match agent.checkpoints.last_mut() {
         Some(cp) => (
             std::mem::take(&mut cp.files),
             std::mem::take(&mut cp.untracked),
         ),
         None => (Vec::new(), Vec::new()),
+    };
+    // An isolated agent's changes in its worktree are on its own branch,
+    // not in the parent's tree: rewinding the parent's turn leaves them
+    // alone. Files it changed outside (memory files) go to the parent; its
+    // commands ran in the worktree.
+    match &agent.isolated {
+        Some(iso) => (
+            changes
+                .0
+                .into_iter()
+                .filter(|f| !iso.contains(&f.path))
+                .collect(),
+            Vec::new(),
+        ),
+        None => changes,
     }
 }
 
@@ -3939,6 +4120,8 @@ pub(crate) struct Launch {
     pub(crate) prompt: String,
     pub(crate) profile: Profile,
     pub(crate) background: bool,
+    /// `isolation: "worktree"`: it runs in a worktree of its own.
+    pub(crate) isolated: bool,
 }
 
 pub(crate) fn parse_launch(input: &Value, catalog: &subagents::Catalog) -> anyhow::Result<Launch> {
@@ -3957,7 +4140,14 @@ pub(crate) fn parse_launch(input: &Value, catalog: &subagents::Catalog) -> anyho
             names.join(", ")
         )
     })?;
+    let isolated = match &input["isolation"] {
+        Value::Null => false,
+        Value::String(s) if s.trim().is_empty() => false,
+        Value::String(s) if s.trim() == "worktree" => true,
+        other => anyhow::bail!("Unknown isolation: {other}. The only isolation is \"worktree\"."),
+    };
     Ok(Launch {
+        isolated,
         description: input["description"]
             .as_str()
             .unwrap_or("subagent")
@@ -4819,6 +5009,60 @@ mod tests {
     }
 
     const TASK_MARK: &str = "This session is a task";
+
+    #[test]
+    fn an_isolated_agent_edits_only_its_worktree_and_keeps_its_changes() {
+        let dir = std::env::temp_dir().join(format!("agentex-iso-agent-{}", std::process::id()));
+        let wt = dir.join("proj-agent-x");
+        std::fs::create_dir_all(&wt).unwrap();
+        let wt = std::fs::canonicalize(&wt).unwrap();
+        let parent = wt.parent().unwrap().join("proj");
+        let mut agent = Agent::new(deepseek(), wt.clone());
+        agent.mode = Mode::Bypass;
+        agent.isolated = Some(crate::isolation::Isolated {
+            path: wt.clone(),
+            cwd: wt.clone(),
+            branch: "agent-x".into(),
+            base: "abc".into(),
+            git_dir: parent.join(".git"),
+            removed: false,
+        });
+        let inside = json!({ "path": "src/a.rs", "content": "x" });
+        assert!(matches!(agent.verdict("write", &inside), Verdict::Allow));
+        let out = json!({ "path": parent.join("a.rs"), "old_string": "a", "new_string": "b" });
+        let Verdict::Deny(reason) = agent.verdict("edit", &out) else {
+            panic!("allowed outside the worktree");
+        };
+        assert!(reason.contains("agent-x"), "{reason}");
+        let up = json!({ "file_path": "../proj/a.rs" });
+        assert!(agent.outside_worktree("MultiEdit", &up).is_some());
+        assert!(
+            agent
+                .outside_worktree("bash", &json!({ "command": "ls" }))
+                .is_none()
+        );
+
+        // Its snapshots in the worktree stay with it; outside ones go to
+        // the parent, whose rewind can restore them.
+        let snap = |path: PathBuf| checkpoint::FileSnapshot {
+            path,
+            before: checkpoint::Before::Missing,
+            taken_at: 0,
+        };
+        agent.checkpoints.push(checkpoint::Checkpoint {
+            id: 1,
+            prompt: String::new(),
+            created_at: 0,
+            message_index: None,
+            files: vec![snap(wt.join("a.rs")), snap(parent.join("MEMORY.md"))],
+            untracked: vec!["bash: make".into()],
+        });
+        let (files, untracked) = take_changes(&mut agent);
+        let paths: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(paths, [parent.join("MEMORY.md")]);
+        assert!(untracked.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn only_a_task_sessions_main_agent_is_told_what_done_means() {

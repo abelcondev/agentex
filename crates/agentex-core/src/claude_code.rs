@@ -1917,8 +1917,8 @@ impl Agent {
         let launch = crate::agent::parse_launch(input, &catalog)?;
         self.check_mcp_servers(&launch.profile)?;
         self.check_spawn(0)?;
+        let child = self.launch_child(&launch).await?;
         let agent_id = self.subagents.new_id();
-        let child = self.subagent_for(launch.description, launch.profile);
         crate::agent::list_claude_tasks(&self.subagents, &agent_id, &child);
         if launch.background {
             let inbox = crate::followup::Inbox::default();
@@ -2659,6 +2659,10 @@ impl Agent {
             _ => {}
         }
         let (name, shown) = translate(req["tool_name"].as_str().unwrap_or(""), &input);
+        // An agent in a worktree of its own edits only there.
+        if let Some(reason) = self.outside_worktree(&name, &shown) {
+            return json!({ "behavior": "deny", "message": reason });
+        }
         if self.task_allows(&name, &shown) {
             return json!({ "behavior": "allow", "updatedInput": input });
         }
