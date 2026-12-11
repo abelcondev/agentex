@@ -24,6 +24,8 @@ const PR_MAX_AGE: Duration = Duration::from_secs(180);
 /// request: slower, only to notice a new one opened from the same branch.
 /// A turn in a task makes its repository due at once anyway.
 const PR_SETTLED_AGE: Duration = Duration::from_secs(900);
+/// Longest a finished turn's notice waits for its pull request's re-read.
+const HOLD_MAX: Duration = Duration::from_secs(60);
 /// How often the app looks for stale pull requests.
 pub(crate) const PR_TICK: Duration = Duration::from_secs(60);
 /// Pull requests read per repository, newest first.
@@ -356,6 +358,21 @@ impl PrCache {
         r.prs.get(branch)
     }
 
+    /// Whether a pull request of the branch was read, even if a turn ran
+    /// there since.
+    fn had_pr(&self, repo: &Path, branch: &str) -> bool {
+        self.repos
+            .get(repo)
+            .is_some_and(|r| r.prs.contains_key(branch))
+    }
+
+    /// Whether a turn ran on the branch since its pull request was read.
+    fn is_stale(&self, repo: &Path, branch: &str) -> bool {
+        self.repos
+            .get(repo)
+            .is_some_and(|r| r.stale.contains_key(branch))
+    }
+
     /// Whether the branch's pull request was read and won't change.
     fn settled(&self, repo: &Path, branch: &str) -> bool {
         self.get(repo, branch).is_some_and(Pr::settled)
@@ -618,8 +635,57 @@ impl AgentexApp {
         self.turn_ends.insert(self.session_id.clone(), end);
     }
 
+    /// Holds the notice of the turn that just ended unseen in the open (or
+    /// swapped-in) conversation if its branch had a pull request: the read
+    /// after the turn may find it ready or failing, and then that is the
+    /// only notice. Released by [`Self::release_held`].
+    pub(crate) fn hold_finished(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(t) = self.task_branch(&self.cwd) else {
+            return false;
+        };
+        if !self.prs.had_pr(&t.repo, &t.branch) {
+            return false;
+        }
+        let id = self.session_id.clone();
+        self.held.insert(id.clone(), Instant::now());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HOLD_MAX).await;
+            let _ = this.update(cx, |this, cx| {
+                this.release_held(&id, true);
+                cx.notify();
+            });
+        })
+        .detach();
+        true
+    }
+
+    /// Sends a held "finished" notice once its branch's pull request was read
+    /// again (or, with `force`, after [`HOLD_MAX`]), unless the task now needs
+    /// the user ([`Self::note_status`] told them), works again, or was seen.
+    fn release_held(&mut self, id: &str, force: bool) {
+        let Some(&since) = self.held.get(id) else {
+            return;
+        };
+        let stale = self
+            .cwd_of(id)
+            .and_then(|c| self.task_branch(c))
+            .is_some_and(|t| self.prs.is_stale(&t.repo, &t.branch));
+        if stale && !force && since.elapsed() < HOLD_MAX {
+            return;
+        }
+        self.held.remove(id);
+        let open = id == self.session_id;
+        let status = self.status(id);
+        if self.seen(open) || status.is_some_and(|s| s.needs_user() || s == Status::Working) {
+            return;
+        }
+        self.inbox.push(id, Status::Done, session::now_ms());
+        self.sounds.play(&self.config.sounds, Status::Done.cue());
+    }
+
     /// Drops what the attention state remembers of a deleted task.
     pub(crate) fn forget_attention(&mut self, id: &str) {
+        self.held.remove(id);
         self.turn_ends.remove(id);
         self.attention.remove(id);
     }
@@ -662,6 +728,10 @@ impl AgentexApp {
                     for id in this.task_ids() {
                         let open = id == this.session_id;
                         this.note_status(&id, open, quiet);
+                    }
+                    let held: Vec<String> = this.held.keys().cloned().collect();
+                    for id in held {
+                        this.release_held(&id, false);
                     }
                     // A turn that ended while this read ran needs another.
                     this.refresh_prs(cx);
@@ -896,6 +966,26 @@ mod tests {
             derive(idle(cache.get(repo, "b").map(|p| p.state))),
             Some(Status::PrReady)
         );
+    }
+
+    #[test]
+    fn a_branch_keeps_having_a_pr_while_it_is_read_again() {
+        // What holds a finished turn's notice: the branch had a PR, and it is
+        // stale until the read after the turn lands.
+        let repo = Path::new("/r");
+        let t0 = Instant::now();
+        let mut cache = PrCache::default();
+        assert!(!cache.had_pr(repo, "b"));
+        cache.start(repo);
+        let prs = parse_prs(br#"[{"number":1,"state":"OPEN","headRefName":"b"}]"#).unwrap();
+        cache.finish(repo, Ok(prs.clone()), t0);
+        let end = t0 + Duration::from_secs(1);
+        cache.mark_stale(repo, "b", end);
+        assert!(cache.had_pr(repo, "b") && cache.is_stale(repo, "b"));
+        assert!(!cache.had_pr(repo, "other"));
+        cache.start(repo);
+        cache.finish(repo, Ok(prs), end + Duration::from_secs(1));
+        assert!(!cache.is_stale(repo, "b"));
     }
 
     #[test]

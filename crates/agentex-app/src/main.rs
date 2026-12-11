@@ -327,6 +327,9 @@ struct AgentexApp {
     attention: std::collections::HashMap<String, Option<attention::Status>>,
     /// The pull requests of task branches.
     prs: attention::PrCache,
+    /// Finished turns whose notice waits for their branch's pull request to
+    /// be read again, and since when.
+    held: std::collections::HashMap<String, std::time::Instant>,
     /// The tasks that need the user, computed once per frame for the
     /// sidebar and the bell.
     needing: Vec<(String, attention::Status)>,
@@ -520,6 +523,7 @@ impl AgentexApp {
             attention: Default::default(),
             prs: Default::default(),
             needing: Vec::new(),
+            held: Default::default(),
             bell_open: false,
             window_active: true,
             _subscriptions: vec![subscription, updater_sub, activation],
@@ -770,6 +774,8 @@ impl AgentexApp {
     /// What follows opening another conversation.
     fn after_switch(&mut self, cx: &mut Context<Self>) {
         self.inbox.mark_read(&self.session_id);
+        // Seen now: a held "finished" notice has nothing left to say.
+        self.held.remove(&self.session_id);
         self.forget_popup_files();
         self.focus_permission =
             !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
@@ -1353,7 +1359,7 @@ impl AgentexApp {
             self.note_status(&id, open, false);
         }
         if ended {
-            self.turn_ended_unseen(open);
+            self.turn_ended_unseen(open, cx);
             self.refresh_prs(cx);
         }
         if follow {
@@ -1372,7 +1378,7 @@ impl AgentexApp {
     /// A turn ended: if the user didn't see it, it goes in the inbox and
     /// sounds, as finished unless it now needs the user (then
     /// [`Self::note_status`] told them).
-    fn turn_ended_unseen(&mut self, open: bool) {
+    fn turn_ended_unseen(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.seen(open) {
             return;
         }
@@ -1382,6 +1388,10 @@ impl AgentexApp {
         {
             return;
         }
+        // Its pull request is read again first: one notice, the final one.
+        if self.hold_finished(cx) {
+            return;
+        }
         let done = attention::Status::Done;
         self.inbox.push(&self.session_id, done, session::now_ms());
         self.sounds.play(&self.config.sounds, done.cue());
@@ -1389,6 +1399,9 @@ impl AgentexApp {
 
     /// The open conversation is in view again: its notice is read.
     fn mark_open_read(&mut self, cx: &mut Context<Self>) {
+        if self.seen(true) {
+            self.held.remove(&self.session_id);
+        }
         if self.settings.is_none()
             && self.views.path.is_empty()
             && self.inbox.mark_read(&self.session_id)

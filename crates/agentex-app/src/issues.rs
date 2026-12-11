@@ -464,6 +464,8 @@ fn render_mark(mark: Mark, cx: &App) -> AnyElement {
 
 /// How long one `gh` may take before it is killed.
 const GH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Output kept from one `gh`: an issue with a long thread is big JSON.
+const GH_OUTPUT_CAP: usize = 16 * 1024 * 1024;
 
 /// Runs `gh` in `cwd`, killed after [`GH_TIMEOUT`]; the error is what to
 /// show the user.
@@ -484,7 +486,7 @@ fn gh_with(
         .current_dir(cwd)
         .env("GH_PROMPT_DISABLED", "1")
         .env("NO_COLOR", "1");
-    match agentex_core::git::run_timed_for(command, timeout) {
+    match agentex_core::git::run_timed_capped(command, timeout, GH_OUTPUT_CAP) {
         Err(e) if e.contains("os error 2") && cwd.is_dir() => Err(NO_GH.into()),
         Err(e) => Err(format!("Could not run gh: {e}")),
         Ok(o) if !o.success => Err(gh_error(&o.stderr)),
