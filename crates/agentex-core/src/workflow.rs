@@ -182,7 +182,13 @@ pub struct Run {
     pub stats: Stats,
     #[serde(default)]
     pub args: Value,
+    /// Agents at once: what the run asked for, capped by
+    /// `max_concurrent_subagents` when it runs.
     pub max_concurrency: usize,
+    /// What the run asked for before the cap, so a resumed run is capped
+    /// again by the limit of the day.
+    #[serde(default)]
+    pub requested_concurrency: Option<usize>,
     #[serde(default)]
     pub result: Option<Value>,
     #[serde(default)]
@@ -342,6 +348,7 @@ pub(crate) fn prepare(launch: Launch, cwd: &Path, session_id: &str) -> Result<(R
         stats: Stats::default(),
         args: launch.args,
         max_concurrency: launch.max_concurrency.unwrap_or_else(default_concurrency),
+        requested_concurrency: None,
         result: None,
         error: None,
         resumed_from: None,
@@ -530,16 +537,39 @@ pub(crate) struct Ended {
     pub untracked: Vec<String>,
 }
 
+/// The harness's caps on a run's `agent()` calls (see [`crate::limits`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Caps {
+    pub limits: crate::limits::Limits,
+    /// The depth of the agent that started the run.
+    pub depth: usize,
+}
+
+impl Caps {
+    /// Why the next `agent()` call may not start, after `tokens` spent by
+    /// the run: past the spawn depth or the run's token cap.
+    fn refuse(&self, tokens: u64) -> Option<String> {
+        self.limits
+            .check_depth(self.depth)
+            .and_then(|_| self.limits.check_spend(tokens))
+            .err()
+    }
+}
+
 /// Runs `body` (the script of `run`) to the end, or until `cancel`, keeping
 /// `run.json` up to date. `cache` holds the finished calls of the run this
-/// one resumes.
+/// one resumes. No more agents run at once than `caps` allow, whatever the
+/// run asked for.
 pub(crate) async fn execute(
     mut run: Run,
     body: String,
     cache: Vec<(String, Value, u64)>,
     spawn: Spawner,
+    caps: Caps,
     cancel: CancellationToken,
 ) -> Ended {
+    let requested = *run.requested_concurrency.get_or_insert(run.max_concurrency);
+    run.max_concurrency = requested.min(caps.limits.max_concurrent_subagents.max(1));
     let cached: HashMap<String, (Value, u64)> =
         cache.into_iter().map(|(k, v, t)| (k, (v, t))).collect();
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -578,6 +608,11 @@ pub(crate) async fn execute(
                             run.stats.cached += 1;
                             run.cache.push(Cached { key, value: value.clone(), tokens: *tokens });
                             sandbox.deliver(id, Ok(json!({ "value": value, "tokens": tokens })));
+                            continue;
+                        }
+                        // Cached results above cost nothing; a new agent must fit the caps.
+                        if let Some(why) = caps.refuse(run.stats.tokens) {
+                            sandbox.deliver(id, Err(why));
                             continue;
                         }
                         run.stats.agent_calls += 1;
@@ -1092,7 +1127,15 @@ mod tests {
         )
         .unwrap();
         let (spawn, _) = until_cancelled();
-        let ended = execute(run, body, Vec::new(), spawn, CancellationToken::new()).await;
+        let ended = execute(
+            run,
+            body,
+            Vec::new(),
+            spawn,
+            Caps::default(),
+            CancellationToken::new(),
+        )
+        .await;
         assert_eq!(ended.run.status, Status::Failed);
         assert!(ended.run.error.as_deref().unwrap().contains("timed out"));
         assert_eq!(ended.files.len(), 1);
@@ -1115,7 +1158,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             c.cancel();
         });
-        let ended = execute(run, body, Vec::new(), spawn, cancel).await;
+        let ended = execute(run, body, Vec::new(), spawn, Caps::default(), cancel).await;
         assert_eq!(ended.run.status, Status::Cancelled, "{:?}", ended.run.error);
         assert_eq!(*calls.lock().unwrap(), vec!["one".to_string()]);
         assert_eq!(ended.files.len(), 1);
@@ -1145,7 +1188,15 @@ return { a, b };"#;
                 Ok("A!".into())
             }
         });
-        let ended = execute(run, body, Vec::new(), spawn, CancellationToken::new()).await;
+        let ended = execute(
+            run,
+            body,
+            Vec::new(),
+            spawn,
+            Caps::default(),
+            CancellationToken::new(),
+        )
+        .await;
         assert_eq!(ended.run.status, Status::Failed);
         assert!(ended.run.error.as_deref().unwrap().contains("down"));
         assert_eq!(ended.usage.input_tokens, 20);
@@ -1159,6 +1210,7 @@ return { a, b };"#;
             body,
             cache_of(&failed),
             spawn,
+            Caps::default(),
             CancellationToken::new(),
         )
         .await;
@@ -1171,5 +1223,89 @@ return { a, b };"#;
         assert_eq!(calls.lock().unwrap().len(), 1);
         assert!(format_run(&ended.run).contains("workflow completed · t"));
         assert!(list().iter().any(|r| r.id == ended.run.id));
+    }
+
+    #[tokio::test]
+    async fn caps_limit_agent_calls() {
+        let tmp = session::test_data_dir().join("cwd");
+        let script = r#"export const meta = { name: "caps" };
+const out = [];
+for (const p of ["a", "b", "c"]) {
+  try { out.push(await agent(p)); } catch (e) { out.push("refused: " + e.message); }
+}
+return out;"#;
+        let launch = || Launch {
+            name: None,
+            script: script.into(),
+            args: Value::Null,
+            max_concurrency: Some(8),
+        };
+        let caps = |limits| Caps { limits, depth: 0 };
+
+        // Each fake agent spends 15 tokens: the third call is over 20.
+        let (run, body) = prepare(launch(), &tmp, "s1").unwrap();
+        let (spawn, calls) = fake(|_| Ok("ok".into()));
+        let limits = crate::limits::Limits {
+            max_concurrent_subagents: 2,
+            max_turn_tokens: Some(20),
+            ..Default::default()
+        };
+        let ended = execute(
+            run,
+            body,
+            Vec::new(),
+            spawn,
+            caps(limits),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(ended.run.status, Status::Completed, "{:?}", ended.run.error);
+        // Clamped to the cap, whatever the run asked for.
+        assert_eq!(ended.run.max_concurrency, 2);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        let out = ended.run.result.unwrap();
+        assert_eq!(out[0], "ok");
+        assert_eq!(out[1], "ok");
+        let refused = out[2].as_str().unwrap();
+        assert!(refused.contains("max_turn_tokens = 20"), "{refused}");
+
+        // Resumed, it is capped by the limit of the day, not the old one.
+        let saved = load(&ended.run.id).unwrap();
+        let (run, body) = prepare_resume(&saved, "s1").unwrap();
+        let (spawn, _) = fake(|_| Ok("ok".into()));
+        let ended = execute(
+            run,
+            body,
+            cache_of(&saved),
+            spawn,
+            caps(Default::default()),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(ended.run.max_concurrency, 4);
+
+        // No subagents at all past the spawn depth.
+        let (run, body) = prepare(launch(), &tmp, "s1").unwrap();
+        let (spawn, calls) = fake(|_| Ok("ok".into()));
+        let limits = crate::limits::Limits {
+            max_spawn_depth: 0,
+            ..Default::default()
+        };
+        let ended = execute(
+            run,
+            body,
+            Vec::new(),
+            spawn,
+            caps(limits),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(ended.run.status, Status::Completed, "{:?}", ended.run.error);
+        assert!(calls.lock().unwrap().is_empty());
+        let out = ended.run.result.unwrap();
+        assert!(
+            out[0].as_str().unwrap().contains("max_spawn_depth = 0"),
+            "{out}"
+        );
     }
 }
