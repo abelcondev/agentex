@@ -543,6 +543,9 @@ impl Agent {
     pub fn clear(&mut self) {
         self.history.clear();
         self.session_context = None;
+        // The checks' state belongs to the conversation being cleared.
+        self.checks_deferred = None;
+        self.checks_reminder = None;
         self.session_id = session::new_id();
         // The shells handle is shared with the SessionHandle: keep it.
         let shells = std::mem::take(&mut self.state.shells);
