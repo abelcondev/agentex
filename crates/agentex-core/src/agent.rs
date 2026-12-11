@@ -310,7 +310,7 @@ pub struct Agent {
     pub(crate) state: ToolState,
     always_allow: HashSet<String>,
     /// Allow, deny and ask rules from the config files.
-    permissions: Permissions,
+    pub(crate) permissions: Permissions,
     pub(crate) specs: Vec<ToolSpec>,
     /// web_search's API when the provider has no native search.
     search_api: Option<SearchApi>,
@@ -2845,11 +2845,18 @@ impl Agent {
         if kind == ToolKind::Network && mcp_destructive.is_none() {
             return network();
         }
+        // A task's commands join the user's allow rules, so a command
+        // mixing both (`cargo test && git push -u origin <branch>`) runs.
+        let with_task;
+        let allow = match self.task() {
+            Some((_, task)) if name == "bash" => {
+                with_task = rules.merged(task);
+                &with_task
+            }
+            _ => rules,
+        };
         if self.always_allow.contains(name)
-            || rules.matches(Behavior::Allow, name, input, &self.cwd)
-            || self
-                .task()
-                .is_some_and(|(_, task)| task.matches(Behavior::Allow, name, input, &self.cwd))
+            || allow.matches(Behavior::Allow, name, input, &self.cwd)
         {
             return Verdict::Allow;
         }
@@ -4836,16 +4843,25 @@ mod tests {
         let allowed =
             |a: &Agent, cmd: &str| matches!(a.verdict("bash", &bash(cmd)), Verdict::Allow);
         let mut task = Agent::new(deepseek(), wt);
-        for cmd in ["git push -u origin t", "gh pr checks 3 --watch"] {
+        for cmd in [
+            "git push -u origin t",
+            "gh pr checks 3 --watch",
+            "gh pr create -t 'Fix' -b 'Why'",
+        ] {
             assert!(allowed(&task, cmd), "{cmd}");
         }
         for cmd in [
             "git push origin main",
             "git push -f origin t",
             "gh pr merge 3",
+            "gh pr create -F key",
+            "cargo test && git push -u origin t",
         ] {
             assert!(!allowed(&task, cmd), "{cmd}");
         }
+        // A command mixing the user's allowed commands and the task's runs.
+        task.permissions = Permissions::from_lists(&["bash(cargo test:*)"], &[], &[]).unwrap();
+        assert!(allowed(&task, "cargo test && git push -u origin t"));
         // The user's rules still win, and plan mode still refuses.
         task.permissions = Permissions::from_lists(&[], &["bash(git push:*)"], &[]).unwrap();
         assert!(matches!(

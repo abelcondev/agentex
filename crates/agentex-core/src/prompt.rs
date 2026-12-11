@@ -52,7 +52,7 @@ so carry this one to a pull request they can merge as it is.
 
 Done means:
 - The work is verified: the project's checks pass (agentex runs the ones it declares when you end a turn), along with anything the project's instructions or skills say to run before a PR.
-- The branch is pushed (`git push -u origin {branch}`) and a PR is open, with a body that says what changed, why, and how you verified it. Add `Fixes #<n>` when the task names an issue.
+- The branch is pushed (`git push -u origin {branch}`) and a PR is open. Before the first push, check that `git ls-remote --heads origin {branch}` prints nothing: a branch of that name there is someone else's work, so ask before pushing. Open the PR with `gh pr create --title '…' --body '…'`, the body inline (a body file or other options need the user's OK), saying what changed, why, and how you verified it. Add `Fixes #<n>` when the task names an issue.
 - CI has finished green. Watch it with `gh pr checks <n> --watch` in the background; you are told when it exits. When a check fails, read its log (`gh run view <run-id> --log-failed`), fix the cause, push and watch again.
 - Review comments on the PR are answered, with a fix or a reply saying why not.
 

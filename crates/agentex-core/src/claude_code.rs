@@ -298,7 +298,6 @@ pub async fn list_models(base_url: &str) -> Result<Vec<Model>> {
         mcp_servers: BTreeMap::new(),
         bridge: false,
         limits: Default::default(),
-        allowed: Vec::new(),
     };
     // Started like a session's engine, in the working directory it would
     // run in.
@@ -459,10 +458,6 @@ pub struct Options {
     /// [`crate::limits::Limits::claude_env`]): its `Agent` tool is off, so
     /// they only matter if it ever runs one.
     pub limits: crate::limits::Limits,
-    /// Commands it runs without asking, as Claude Code's rules
-    /// (`Bash(gh pr view:*)`): a task's (see
-    /// [`crate::permissions::task_commands`]).
-    pub allowed: Vec<String>,
 }
 
 /// The `--mcp-config` JSON of `servers`. Names keep letters, digits, `-` and
@@ -536,15 +531,11 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
     .into();
     args.push(mcp_config(&options.mcp_servers, options.bridge).to_string());
     args.extend(["--disallowedTools".into(), "Agent".into()]);
-    let mut allowed = options.allowed.clone();
     if options.bridge {
-        allowed.splice(
-            0..0,
-            [crate::bridge::AGENT.into(), crate::bridge::SEND.into()],
-        );
-    }
-    if !allowed.is_empty() {
-        args.extend(["--allowedTools".into(), allowed.join(",")]);
+        args.extend([
+            "--allowedTools".into(),
+            format!("{},{}", crate::bridge::AGENT, crate::bridge::SEND),
+        ]);
     }
     let model = options.model.trim();
     if !model.is_empty() && model != "default" {
@@ -1804,12 +1795,6 @@ impl Agent {
         if self.subagent.is_none() {
             options.append_prompt = Some(crate::prompt::PARTNER.to_string());
         }
-        if let Some((branch, _)) = self.task() {
-            options.allowed = crate::permissions::task_commands(branch)
-                .into_iter()
-                .map(|c| format!("Bash({c})"))
-                .collect();
-        }
         options
     }
 
@@ -2673,6 +2658,9 @@ impl Agent {
             _ => {}
         }
         let (name, shown) = translate(req["tool_name"].as_str().unwrap_or(""), &input);
+        if self.task_allows(&name, &shown) {
+            return json!({ "behavior": "allow", "updatedInput": input });
+        }
         let suggestions = &req["permission_suggestions"];
         let (reply, rx) = oneshot::channel();
         let _ = tx.send(AgentEvent::PermissionRequest {
@@ -2705,6 +2693,31 @@ impl Agent {
                 "message": "The user denied this tool call.",
             }),
         }
+    }
+
+    /// Whether a task's commands ([`crate::permissions::task_rules`]) allow
+    /// this call, Claude Code's tool translated to agentex's: answered with
+    /// agentex's matcher, since Claude Code's prefix rules can't tell a
+    /// plain `gh pr create` from one that reads a file. Not in plan mode,
+    /// and not when one of agentex's deny or ask rules matches it.
+    fn task_allows(&self, name: &str, input: &Value) -> bool {
+        let Some((_, task)) = self.task() else {
+            return false;
+        };
+        let user = &self.permissions;
+        self.mode != Mode::Plan
+            && ![
+                crate::permissions::Behavior::Deny,
+                crate::permissions::Behavior::Ask,
+            ]
+            .into_iter()
+            .any(|b| user.matches(b, name, input, &self.cwd))
+            && user.merged(task).matches(
+                crate::permissions::Behavior::Allow,
+                name,
+                input,
+                &self.cwd,
+            )
     }
 
     /// AskUserQuestion: the question card; the answers go back in its input.
@@ -2875,10 +2888,18 @@ mod tests {
         // The system prompt stays the one every session shares.
         let o = task.claude_options();
         assert_eq!(o.append_prompt.as_deref(), Some(crate::prompt::PARTNER));
-        assert!(
-            o.allowed
-                .contains(&"Bash(git push -u origin t)".to_string())
-        );
+        // Its commands are answered with agentex's matcher.
+        let bash = |cmd: &str| json!({ "command": cmd });
+        assert!(task.task_allows("bash", &bash("git push -u origin t")));
+        assert!(task.task_allows("bash", &bash("gh pr create -t x -b 'y'")));
+        assert!(!task.task_allows("bash", &bash("gh pr create -F key")));
+        assert!(!task.task_allows("bash", &bash("git push origin main")));
+        task.permissions =
+            crate::permissions::Permissions::from_lists(&[], &[], &["bash(git push:*)"]).unwrap();
+        assert!(!task.task_allows("bash", &bash("git push -u origin t")));
+        task.permissions = Default::default();
+        task.set_mode(Mode::Plan);
+        assert!(!task.task_allows("bash", &bash("git push -u origin t")));
         task.record_prompt("go", &[]);
         assert_eq!(task.claude_task_reminder(), None);
         let general = crate::subagents::Catalog::built_in()
@@ -2888,10 +2909,10 @@ mod tests {
         let child = Agent::new(claude.clone(), task.cwd.clone());
         let child = child.subagent_for("task".into(), general);
         assert_eq!(child.claude_task_reminder(), None);
-        assert!(child.claude_options().allowed.is_empty());
+        assert!(!child.task_allows("bash", &bash("git push -u origin t")));
         let normal = Agent::new(claude, main_dir);
         assert_eq!(normal.claude_task_reminder(), None);
-        assert!(normal.claude_options().allowed.is_empty());
+        assert!(!normal.task_allows("bash", &bash("git push -u origin t")));
     }
 
     #[test]
@@ -2957,7 +2978,6 @@ mod tests {
             )]),
             bridge: true,
             limits: Default::default(),
-            allowed: vec!["Bash(gh pr view:*)".into()],
         };
         let a = args(&options, Mode::Bypass, Some("abc"));
         assert!(a.windows(2).any(|w| w == ["--model", "opus"]));
@@ -2980,7 +3000,7 @@ mod tests {
         assert!(a.windows(2).any(|w| w
             == [
                 "--allowedTools",
-                "mcp__agentex__agent,mcp__agentex__send_message,Bash(gh pr view:*)"
+                "mcp__agentex__agent,mcp__agentex__send_message"
             ]));
         assert!(
             a.windows(2)

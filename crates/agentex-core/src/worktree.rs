@@ -274,8 +274,18 @@ pub fn task_branch(cwd: &Path) -> Option<String> {
     }
     let branch = git(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()?;
     let branch = branch.trim();
+    // It goes into permission rules and commands: only plain names, which
+    // [`slug`] makes, so it can't add words or flags to them.
+    let plain = !branch.is_empty()
+        && !branch.starts_with('-')
+        && branch
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '-'));
+    if !plain {
+        return None;
+    }
     let marked = git(cwd, &["config", "--get", &task_key(branch)]).ok()?;
-    (!branch.is_empty() && marked.trim() == "true").then(|| branch.to_string())
+    (marked.trim() == "true").then(|| branch.to_string())
 }
 
 /// For tests: in the new folder `dir`, a repository `proj` with one commit
@@ -1050,6 +1060,14 @@ mod tests {
         );
         assert_eq!(task_branch(&manual), None);
         assert_eq!(task_branch(&f.dir), None, "not a repository");
+        // A marked branch whose name could add words to a rule.
+        let odd = f.dir.join("odd");
+        run(
+            &f.proj,
+            &["worktree", "add", "-q", "-b", "a+b", odd.to_str().unwrap()],
+        );
+        run(&f.proj, &["config", "branch.a+b.agentex-task", "true"]);
+        assert_eq!(task_branch(&odd), None);
     }
 
     #[test]
