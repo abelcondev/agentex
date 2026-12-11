@@ -2041,6 +2041,7 @@ impl Agent {
             self.claude_task_reminder()
                 .into_iter()
                 .chain(self.checks_reminder.take())
+                .chain(self.update_reminder.take())
                 .collect()
         } else {
             Vec::new()
@@ -2701,6 +2702,11 @@ impl Agent {
     /// plain `gh pr create` from one that reads a file. Not in plan mode,
     /// and not when one of agentex's deny or ask rules matches it.
     fn task_allows(&self, name: &str, input: &Value) -> bool {
+        // Only the task's shell commands, as in agentex's own loop: other
+        // tools keep Claude Code's usual prompts.
+        if name != "bash" {
+            return false;
+        }
         let Some((_, task)) = self.task() else {
             return false;
         };
@@ -2891,6 +2897,7 @@ mod tests {
         // Its commands are answered with agentex's matcher.
         let bash = |cmd: &str| json!({ "command": cmd });
         assert!(task.task_allows("bash", &bash("git push -u origin t")));
+        assert!(!task.task_allows("edit", &json!({ "file_path": "src/a.rs" })));
         assert!(task.task_allows("bash", &bash("gh pr create -t x -b 'y'")));
         assert!(!task.task_allows("bash", &bash("gh pr create -F key")));
         assert!(!task.task_allows("bash", &bash("git push origin main")));

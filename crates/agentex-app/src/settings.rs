@@ -172,6 +172,7 @@ pub enum SettingsEvent {
     Permissions(Permissions),
     Appearance(Appearance),
     Memory(bool),
+    KeepTasksCurrent(bool),
     Sounds(Sounds),
     /// Install the downloaded update.
     RestartToUpdate,
@@ -236,6 +237,8 @@ pub struct SettingsView {
     pub mode: Mode,
     appearance: Appearance,
     memory_on: bool,
+    /// `keep_tasks_current`: main merged into idle task branches.
+    keep_current_on: bool,
     sounds: Sounds,
     /// The macOS system sounds, to pick from.
     system_sounds: Vec<String>,
@@ -271,6 +274,7 @@ impl SettingsView {
     ) -> Self {
         let appearance = config.appearance;
         let memory_on = config.memory;
+        let keep_current_on = config.keep_tasks_current;
         let sounds = config.sounds.clone();
         let mcp_config = config
             .mcp_servers
@@ -292,6 +296,7 @@ impl SettingsView {
             mode,
             appearance,
             memory_on,
+            keep_current_on,
             sounds,
             system_sounds: notify::system_sounds(),
             mcp,
@@ -401,6 +406,18 @@ impl SettingsView {
                 self.memory_on = on;
                 self.message = Some(("Applies to new sessions.".into(), false));
                 cx.emit(SettingsEvent::Memory(on));
+            }
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+        cx.notify();
+    }
+
+    fn set_keep_current(&mut self, on: bool, cx: &mut Context<Self>) {
+        match Config::save_keep_tasks_current(on) {
+            Ok(()) => {
+                self.keep_current_on = on;
+                self.message = None;
+                cx.emit(SettingsEvent::KeepTasksCurrent(on));
             }
             Err(e) => self.message = Some((format!("{e:#}"), true)),
         }
@@ -1428,12 +1445,33 @@ impl SettingsView {
                 .into_any_element(),
             );
         }
+        let keep_on = self.keep_current_on;
+        let keep_row = card(p).child(
+            row("keep-current-row", 0, p)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .child(div().text_sm().child("Keep tasks current with main"))
+                        .child(div().text_xs().text_color(p.muted).child(
+                            "When origin's main moves, merge it into each idle task branch (pushed when it has an open pull request). A conflict is undone and goes to the task's agent.",
+                        )),
+                )
+                .child(
+                    Switch::new("keep-current-switch")
+                        .checked(keep_on)
+                        .small()
+                        .on_click(cx.listener(|this, on: &bool, _, cx| {
+                            this.set_keep_current(*on, cx)
+                        })),
+                ),
+        );
         v_flex()
             .gap_2()
             .child(card(p).children(rows))
             .child(div().text_xs().text_color(p.muted).child(
                 "Inherit runs a subagent on its agent file's model, else on the session's. Saved in [agents] of ~/.config/agentex/config.toml; a change applies to the next agent launched.",
             ))
+            .child(div().pt_4().child(keep_row))
             .into_any_element()
     }
 

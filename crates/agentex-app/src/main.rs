@@ -7,6 +7,7 @@ mod cards;
 mod composer;
 mod icons;
 mod issues;
+mod keep_current;
 mod launch;
 mod notify;
 mod popup;
@@ -327,6 +328,8 @@ struct AgentexApp {
     attention: std::collections::HashMap<String, Option<attention::Status>>,
     /// The pull requests of task branches.
     prs: attention::PrCache,
+    /// Task branches kept current with main, and those that conflict.
+    main_sync: keep_current::MainSync,
     /// Finished turns whose notice waits for their branch's pull request to
     /// be read again, and since when.
     held: std::collections::HashMap<String, std::time::Instant>,
@@ -523,6 +526,7 @@ impl AgentexApp {
             turn_ends: Default::default(),
             attention: Default::default(),
             prs: Default::default(),
+            main_sync: Default::default(),
             needing: Vec::new(),
             held: Default::default(),
             bell_open: false,
@@ -831,6 +835,14 @@ impl AgentexApp {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        // Main is being merged into this task's branch: the prompt stays in
+        // the composer until that's done (a second or so).
+        if let Some(why) = self.submit_blocked_by_main() {
+            self.items.push(Item::Notice(why.into()));
+            self.scroll.scroll_to_bottom();
+            cx.notify();
             return;
         }
         // The composer always talks to the orchestrator: back to the main
@@ -1334,6 +1346,9 @@ impl AgentexApp {
             AgentEvent::ContextBreakdown(b) => self.context_breakdown = b,
             AgentEvent::TurnEnded => {
                 self.note_turn(false);
+                // The agent may have merged main and resolved a conflict:
+                // read before the restate below, so no stale "Blocked".
+                self.recheck_main_trouble_after_turn(cx);
                 // The turn may have added or removed files.
                 self.forget_popup_files();
                 // The session was saved (and maybe titled).
@@ -1619,6 +1634,14 @@ impl AgentexApp {
                         apply_appearance(*look, window, cx);
                     }
                     SettingsEvent::Memory(on) => this.config.memory = *on,
+                    SettingsEvent::KeepTasksCurrent(on) => {
+                        this.config.keep_tasks_current = *on;
+                        if *on {
+                            this.refresh_main(cx);
+                        } else {
+                            this.forget_main_trouble();
+                        }
+                    }
                     SettingsEvent::Sounds(s) => this.config.sounds = s.clone(),
                     SettingsEvent::RestartToUpdate => this.restart_to_update(window, cx),
                 }

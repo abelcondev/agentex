@@ -17,13 +17,13 @@ use std::process::Command;
 use std::time::Duration;
 
 /// Fetching can take a while on a slow network; a checkout of a big tree too.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest branch name made from a task's text, before a `-2` suffix.
 const MAX_SLUG: usize = 40;
 const MAX_WORDS: usize = 6;
 
-fn git_for(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
+pub(crate) fn git_for(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut command = Command::new("git");
     command
         .arg("-C")
@@ -44,11 +44,11 @@ fn git_for(cwd: &Path, args: &[&str], timeout: Duration) -> Result<String, Strin
     }
 }
 
-fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
     git_for(cwd, args, GIT_TIMEOUT)
 }
 
-fn git_ok(cwd: &Path, args: &[&str]) -> bool {
+pub(crate) fn git_ok(cwd: &Path, args: &[&str]) -> bool {
     git(cwd, args).is_ok()
 }
 
@@ -187,11 +187,11 @@ pub fn main_checkout(cwd: &Path) -> Result<PathBuf, String> {
     Repo::of(cwd).map(|r| r.home())
 }
 
-fn has_origin(cwd: &Path) -> bool {
+pub(crate) fn has_origin(cwd: &Path) -> bool {
     git_ok(cwd, &["remote", "get-url", "origin"])
 }
 
-fn fetch(cwd: &Path) -> Result<(), String> {
+pub(crate) fn fetch(cwd: &Path) -> Result<(), String> {
     git_for(cwd, &["fetch", "--quiet", "origin"], FETCH_TIMEOUT).map(|_| ())
 }
 
@@ -249,7 +249,7 @@ fn branch_taken(cwd: &Path, b: &str) -> bool {
 
 /// The git config key that marks a branch agentex made for a task: only
 /// those are deleted when their task ends.
-fn task_key(branch: &str) -> String {
+pub(crate) fn task_key(branch: &str) -> String {
     format!("branch.{branch}.agentex-task")
 }
 
@@ -534,7 +534,7 @@ fn status_of(path: &Path) -> Result<(String, usize), String> {
     Ok((status.join("\n"), ignored.len()))
 }
 
-fn head_of(path: &Path) -> Result<String, String> {
+pub(crate) fn head_of(path: &Path) -> Result<String, String> {
     git(path, &["rev-parse", "HEAD"]).map(|s| s.trim().to_string())
 }
 
@@ -615,7 +615,7 @@ pub fn check_end(path: &Path) -> Result<EndCheck, String> {
 /// Whether HEAD's work is already in `base`: HEAD is an ancestor of it, or
 /// every commit has an equal one there, or the whole branch as one commit
 /// does (a squash merge).
-fn is_merged(path: &Path, base: &str) -> bool {
+pub(crate) fn is_merged(path: &Path, base: &str) -> bool {
     if git_ok(path, &["merge-base", "--is-ancestor", "HEAD", base]) {
         return true;
     }
