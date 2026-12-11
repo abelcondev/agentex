@@ -20,9 +20,10 @@ use crate::style::Palette;
 
 /// How old a repository's pull requests may get before they are read again.
 const PR_MAX_AGE: Duration = Duration::from_secs(180);
-/// After a turn ends in a task, its repository's pull requests are read
-/// again if they are older than this: the agent may have pushed or opened one.
-const PR_AFTER_TURN: Duration = Duration::from_secs(20);
+/// The same when every task branch there has a merged or closed pull
+/// request: slower, only to notice a new one opened from the same branch.
+/// A turn in a task makes its repository due at once anyway.
+const PR_SETTLED_AGE: Duration = Duration::from_secs(900);
 /// How often the app looks for stale pull requests.
 pub(crate) const PR_TICK: Duration = Duration::from_secs(60);
 /// Pull requests read per repository, newest first.
@@ -333,41 +334,78 @@ pub(crate) struct PrCache {
 
 #[derive(Default)]
 struct Repo {
+    /// When the last read that finished started, good or not.
     read_at: Option<Instant>,
+    /// Whether a read is under way.
     loading: bool,
+    /// Whether a read ever succeeded.
+    read_ok: bool,
     prs: HashMap<String, Pr>,
+    /// Branches a turn ran on, and when it last ended: their
+    /// pull request is unknown until a good read that started later lands.
+    stale: HashMap<String, Instant>,
 }
 
 impl PrCache {
+    /// The branch's pull request, unless a turn ran there since it was read.
     pub(crate) fn get(&self, repo: &Path, branch: &str) -> Option<&Pr> {
-        self.repos.get(repo)?.prs.get(branch)
+        let r = self.repos.get(repo)?;
+        if r.stale.contains_key(branch) {
+            return None;
+        }
+        r.prs.get(branch)
     }
 
-    /// Whether `repo` should be read now, given the oldest read wanted.
+    /// Whether the branch's pull request was read and won't change.
+    fn settled(&self, repo: &Path, branch: &str) -> bool {
+        self.get(repo, branch).is_some_and(Pr::settled)
+    }
+
+    /// A turn ended on `branch` at `at`: the agent may have pushed or opened
+    /// a pull request.
+    pub(crate) fn mark_stale(&mut self, repo: &Path, branch: &str, at: Instant) {
+        let r = self.repos.entry(repo.to_path_buf()).or_default();
+        r.stale.insert(branch.to_string(), at);
+    }
+
+    /// Whether `repo` should be read now: never read, a turn ran there since
+    /// the last read started, or that read is older than `max_age`.
     fn due(&self, repo: &Path, max_age: Duration, now: Instant) -> bool {
-        self.repos.get(repo).is_none_or(|r| {
-            !r.loading && r.read_at.is_none_or(|at| now.duration_since(at) >= max_age)
-        })
+        let Some(r) = self.repos.get(repo) else {
+            return true;
+        };
+        if r.loading {
+            return false;
+        }
+        let Some(at) = r.read_at else {
+            return true;
+        };
+        r.stale.values().any(|t| *t > at) || now.duration_since(at) >= max_age
     }
 
     fn start(&mut self, repo: &Path) {
         self.repos.entry(repo.to_path_buf()).or_default().loading = true;
     }
 
-    /// Stores a read; returns whether it was the repository's first.
+    /// Stores a read that started at `started`. Returns whether what it
+    /// found should only be noted, not notified: it failed, or it is the
+    /// repository's first good read.
     fn finish(
         &mut self,
         repo: &Path,
         read: Result<HashMap<String, Pr>, String>,
-        now: Instant,
+        started: Instant,
     ) -> bool {
         let r = self.repos.entry(repo.to_path_buf()).or_default();
-        let first = r.read_at.is_none();
         r.loading = false;
-        r.read_at = Some(now);
-        if let Ok(prs) = read {
-            r.prs = prs;
-        }
+        r.read_at = Some(started);
+        let Ok(prs) = read else {
+            return true;
+        };
+        let first = !r.read_ok;
+        r.read_ok = true;
+        r.prs = prs;
+        r.stale.retain(|_, t| *t > started);
         first
     }
 }
@@ -444,16 +482,18 @@ impl AgentexApp {
 
     /// A task's state: see [`derive`].
     pub(crate) fn status(&self, id: &str) -> Option<Status> {
+        self.status_at(id, self.cwd_of(id))
+    }
+
+    /// [`Self::status`] for a task whose folder is known.
+    pub(crate) fn status_at(&self, id: &str, cwd: Option<&Path>) -> Option<Status> {
         let (running, card) = self.live(id);
         derive(Signals {
             running,
             card,
             turn_end: self.turn_ends.get(id).copied(),
             unread: self.inbox.unread(id) == Some(Status::Done),
-            pr: self
-                .cwd_of(id)
-                .and_then(|c| self.pr_for(c))
-                .map(|p| p.state),
+            pr: cwd.and_then(|c| self.pr_for(c)).map(|p| p.state),
         })
     }
 
@@ -505,31 +545,44 @@ impl AgentexApp {
             .collect()
     }
 
-    /// The tasks that need the user, most urgent first, then newest.
+    /// The tasks that need the user, most urgent first, then newest. The
+    /// render computes it once per frame into `needing`.
     pub(crate) fn needing_user(&self) -> Vec<(String, Status)> {
-        let mut out: Vec<(String, Status)> = self
-            .task_ids()
-            .into_iter()
-            .filter(|id| !self.deleting.contains(id))
-            .filter_map(|id| {
-                let s = self.status(&id).filter(|s| s.needs_user())?;
-                Some((id, s))
-            })
-            .collect();
-        let updated = |id: &str| {
-            self.sessions
-                .iter()
-                .find(|m| m.id == id)
-                .map_or(u64::MAX, |m| m.updated_at)
-        };
-        out.sort_by_key(|(id, s)| (*s, std::cmp::Reverse(updated(id))));
+        let mut seen = HashSet::new();
+        // Live conversations first: their folder and, unsaved, no date.
+        let tasks = std::iter::once((self.session_id.as_str(), self.cwd.as_path(), u64::MAX))
+            .chain(
+                self.parked
+                    .iter()
+                    .map(|c| (c.session_id.as_str(), c.cwd.as_path(), u64::MAX)),
+            )
+            .chain(
+                self.sessions
+                    .iter()
+                    .map(|m| (m.id.as_str(), m.cwd.as_path(), m.updated_at)),
+            );
+        let mut updated: HashMap<&str, u64> = HashMap::new();
+        let mut out: Vec<(String, Status)> = Vec::new();
+        for (id, cwd, at) in tasks {
+            let e = updated.entry(id).or_insert(at);
+            if at != u64::MAX {
+                *e = at;
+            }
+            if !seen.insert(id) || self.deleting.contains(id) {
+                continue;
+            }
+            if let Some(s) = self.status_at(id, Some(cwd)).filter(|s| s.needs_user()) {
+                out.push((id.to_string(), s));
+            }
+        }
+        out.sort_by_key(|(id, s)| (*s, std::cmp::Reverse(updated[id.as_str()])));
         out
     }
 
     /// Notes the task's state; when it starts needing the user and they
     /// don't see it, the bell gets a notice and a sound plays. `quiet`
-    /// only notes it, for states found rather than reached (the first read
-    /// of a repository's pull requests).
+    /// only notes it, for states found rather than reached (the first good
+    /// read of a repository's pull requests).
     pub(crate) fn note_status(&mut self, id: &str, open: bool, quiet: bool) {
         let now = self.status(id);
         let before = self.attention.insert(id.to_string(), now).flatten();
@@ -545,10 +598,15 @@ impl AgentexApp {
     }
 
     /// A turn ended or started in the open (or swapped-in) conversation.
+    /// After a turn its branch's pull request is unknown until read again:
+    /// the agent may have pushed or opened one.
     pub(crate) fn note_turn(&mut self, started: bool) {
         if started {
             self.turn_ends.remove(&self.session_id);
             return;
+        }
+        if let Some(t) = self.task_branch(&self.cwd) {
+            self.prs.mark_stale(&t.repo, &t.branch, Instant::now());
         }
         let end = if self.turn_failed {
             TurnEnd::Failed
@@ -566,15 +624,14 @@ impl AgentexApp {
         self.attention.remove(id);
     }
 
-    /// Reads the pull requests of repositories with task branches that may
-    /// still change: those older than [`PR_MAX_AGE`], or, for `after_turn`
-    /// (a task's folder), its repository if older than [`PR_AFTER_TURN`].
-    pub(crate) fn refresh_prs(&mut self, after_turn: Option<&Path>, cx: &mut Context<Self>) {
+    /// Reads the pull requests of repositories with task branches when due:
+    /// a turn ran on one since the last read, or the last read is older than
+    /// [`PR_MAX_AGE`] ([`PR_SETTLED_AGE`] when every task branch there has a
+    /// merged or closed pull request).
+    pub(crate) fn refresh_prs(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let urgent = after_turn
-            .and_then(|cwd| self.task_branch(cwd))
-            .map(|t| t.repo);
-        let mut repos: HashMap<PathBuf, PathBuf> = HashMap::new();
+        // Each repository: where to run gh, and whether all is settled.
+        let mut repos: HashMap<PathBuf, (PathBuf, bool)> = HashMap::new();
         let cwds = self
             .sessions
             .iter()
@@ -584,32 +641,30 @@ impl AgentexApp {
             let Some(t) = self.task_branch(&cwd) else {
                 continue;
             };
-            if self.prs.get(&t.repo, &t.branch).is_some_and(Pr::settled) {
-                continue;
-            }
-            repos.entry(t.repo).or_insert(t.dir);
+            let settled = self.prs.settled(&t.repo, &t.branch);
+            let e = repos.entry(t.repo).or_insert((t.dir, true));
+            e.1 &= settled;
         }
-        for (repo, dir) in repos {
-            let max_age = if urgent.as_ref() == Some(&repo) {
-                PR_AFTER_TURN
-            } else {
-                PR_MAX_AGE
-            };
+        for (repo, (dir, settled)) in repos {
+            let max_age = if settled { PR_SETTLED_AGE } else { PR_MAX_AGE };
             if !dir.is_dir() || !self.prs.due(&repo, max_age, now) {
                 continue;
             }
             self.prs.start(&repo);
+            let started = Instant::now();
             let task = cx
                 .background_executor()
                 .spawn(async move { fetch_prs(&dir) });
             cx.spawn(async move |this, cx| {
                 let read = task.await;
                 let _ = this.update(cx, |this, cx| {
-                    let first = this.prs.finish(&repo, read, Instant::now());
+                    let quiet = this.prs.finish(&repo, read, started);
                     for id in this.task_ids() {
                         let open = id == this.session_id;
-                        this.note_status(&id, open, first);
+                        this.note_status(&id, open, quiet);
                     }
+                    // A turn that ended while this read ran needs another.
+                    this.refresh_prs(cx);
                     cx.notify();
                 });
             })
@@ -621,10 +676,7 @@ impl AgentexApp {
     pub(crate) fn watch_prs(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                if this
-                    .update(cx, |this, cx| this.refresh_prs(None, cx))
-                    .is_err()
-                {
+                if this.update(cx, |this, cx| this.refresh_prs(cx)).is_err() {
                     break;
                 }
                 cx.background_executor().timer(PR_TICK).await;
@@ -640,7 +692,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        Card, PR_AFTER_TURN, PR_MAX_AGE, PrCache, PrState, Signals, Status, TurnEnd, asks_user,
+        Card, PR_MAX_AGE, PR_SETTLED_AGE, PrCache, PrState, Signals, Status, TurnEnd, asks_user,
         derive, parse_prs,
     };
 
@@ -785,13 +837,85 @@ mod tests {
         cache.start(repo);
         assert!(!cache.due(repo, Duration::ZERO, t0), "one read at a time");
         let prs = parse_prs(br#"[{"number":1,"state":"MERGED","headRefName":"b"}]"#).unwrap();
-        assert!(cache.finish(repo, Ok(prs), t0));
-        assert!(!cache.due(repo, PR_MAX_AGE, t0 + PR_AFTER_TURN));
-        assert!(cache.due(repo, PR_AFTER_TURN, t0 + PR_AFTER_TURN));
+        cache.finish(repo, Ok(prs), t0);
+        assert!(!cache.due(repo, PR_MAX_AGE, t0 + PR_MAX_AGE / 2));
         assert!(cache.due(repo, PR_MAX_AGE, t0 + PR_MAX_AGE));
+        assert!(!cache.due(repo, PR_SETTLED_AGE, t0 + PR_MAX_AGE));
         cache.start(repo);
-        assert!(!cache.finish(repo, Err("offline".into()), t0 + PR_MAX_AGE));
+        assert!(cache.finish(repo, Err("offline".into()), t0 + PR_MAX_AGE));
         assert_eq!(cache.get(repo, "b").map(|p| p.state), Some(PrState::Merged));
         assert!(!cache.due(repo, PR_MAX_AGE, t0 + PR_MAX_AGE));
+    }
+
+    #[test]
+    fn after_a_turn_the_branch_pr_is_unknown_until_a_later_read_lands() {
+        let repo = Path::new("/r");
+        let ready = || {
+            parse_prs(br#"[{"number":1,"state":"OPEN","headRefName":"b","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}]"#).unwrap()
+        };
+        let failing = || {
+            parse_prs(br#"[{"number":1,"state":"OPEN","headRefName":"b","statusCheckRollup":[{"status":"COMPLETED","conclusion":"FAILURE"}]}]"#).unwrap()
+        };
+        let t0 = Instant::now();
+        let mut cache = PrCache::default();
+        cache.start(repo);
+        cache.finish(repo, Ok(failing()), t0);
+        assert_eq!(
+            cache.get(repo, "b").map(|p| p.state),
+            Some(PrState::Failing)
+        );
+        // A read starts, then the turn ends (the agent pushed a fix).
+        let read_started = t0 + Duration::from_secs(1);
+        cache.start(repo);
+        let turn_end = t0 + Duration::from_secs(2);
+        cache.mark_stale(repo, "b", turn_end);
+        assert_eq!(
+            cache.get(repo, "b"),
+            None,
+            "no stale Failing after the turn"
+        );
+        // That read lands: it started before the turn ended, so it says nothing.
+        assert!(!cache.finish(repo, Ok(failing()), read_started));
+        assert_eq!(cache.get(repo, "b"), None);
+        assert!(cache.due(repo, PR_MAX_AGE, turn_end), "read again at once");
+        // A failed read doesn't clear it either.
+        cache.start(repo);
+        assert!(cache.finish(repo, Err("offline".into()), turn_end));
+        assert_eq!(cache.get(repo, "b"), None);
+        // A good read that started after the turn ended does.
+        cache.start(repo);
+        assert!(!cache.finish(repo, Ok(ready()), turn_end + Duration::from_secs(1)));
+        assert_eq!(cache.get(repo, "b").map(|p| p.state), Some(PrState::Ready));
+        // The derived state followed: no PR while unknown, then ready.
+        let idle = |pr| Signals {
+            pr,
+            ..Signals::default()
+        };
+        assert_eq!(derive(idle(None)), None);
+        assert_eq!(
+            derive(idle(cache.get(repo, "b").map(|p| p.state))),
+            Some(Status::PrReady)
+        );
+    }
+
+    #[test]
+    fn only_the_first_good_read_is_quiet() {
+        let repo = Path::new("/r");
+        let prs = || parse_prs(br#"[{"number":1,"state":"MERGED","headRefName":"b"}]"#).unwrap();
+        let t0 = Instant::now();
+        let mut cache = PrCache::default();
+        cache.start(repo);
+        assert!(cache.finish(repo, Err("gh isn't signed in".into()), t0));
+        cache.start(repo);
+        assert!(
+            cache.finish(repo, Ok(prs()), t0 + PR_MAX_AGE),
+            "the first good read only notes what it finds, even after a failure"
+        );
+        cache.start(repo);
+        assert!(!cache.finish(repo, Ok(prs()), t0 + PR_MAX_AGE * 2));
+        cache.start(repo);
+        assert!(cache.finish(repo, Err("offline".into()), t0 + PR_MAX_AGE * 3));
+        cache.start(repo);
+        assert!(!cache.finish(repo, Ok(prs()), t0 + PR_MAX_AGE * 4));
     }
 }

@@ -327,6 +327,9 @@ struct AgentexApp {
     attention: std::collections::HashMap<String, Option<attention::Status>>,
     /// The pull requests of task branches.
     prs: attention::PrCache,
+    /// The tasks that need the user, computed once per frame for the
+    /// sidebar and the bell.
+    needing: Vec<(String, attention::Status)>,
     /// Whether the bell's popover is open.
     bell_open: bool,
     /// Whether the window is the active one, so the user can see it.
@@ -516,6 +519,7 @@ impl AgentexApp {
             turn_ends: Default::default(),
             attention: Default::default(),
             prs: Default::default(),
+            needing: Vec::new(),
             bell_open: false,
             window_active: true,
             _subscriptions: vec![subscription, updater_sub, activation],
@@ -1350,8 +1354,7 @@ impl AgentexApp {
         }
         if ended {
             self.turn_ended_unseen(open);
-            let cwd = self.cwd.clone();
-            self.refresh_prs(Some(&cwd), cx);
+            self.refresh_prs(cx);
         }
         if follow {
             self.scroll.scroll_to_bottom();
@@ -1360,17 +1363,17 @@ impl AgentexApp {
     }
 
     /// Whether the user sees the conversation an event is for: it's the open
-    /// one, shown (not Settings), in the active window.
+    /// one, shown (not Settings, not inside an agent's transcript), in the
+    /// active window.
     fn seen(&self, open: bool) -> bool {
-        open && self.window_active && self.settings.is_none()
+        open && self.window_active && self.settings.is_none() && self.views.path.is_empty()
     }
 
     /// A turn ended: if the user didn't see it, it goes in the inbox and
     /// sounds, as finished unless it now needs the user (then
     /// [`Self::note_status`] told them).
     fn turn_ended_unseen(&mut self, open: bool) {
-        // Inside an agent's transcript the main conversation is not in view.
-        if self.seen(open) && self.views.path.is_empty() {
+        if self.seen(open) {
             return;
         }
         if self
@@ -2221,6 +2224,7 @@ fn side_split(window: f32, sidebar: f32, requested: f32) -> (f32, f32) {
 
 impl Render for AgentexApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.needing = self.needing_user();
         if let Some(p) = self.questions.as_mut()
             && p.other.is_empty()
         {

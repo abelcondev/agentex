@@ -929,7 +929,7 @@ impl AgentexApp {
     /// The tasks that need the user, first in the list: one row each, its
     /// state's icon and title; what it waits on shows on hover.
     fn render_needs_you(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let tasks = self.needing_user();
+        let tasks = self.needing.clone();
         if tasks.is_empty() {
             return None;
         }
@@ -1134,7 +1134,7 @@ impl AgentexApp {
                         project
                             .sessions
                             .iter()
-                            .filter_map(|m| self.status(&m.id))
+                            .filter_map(|m| self.status_at(&m.id, Some(&m.cwd)))
                             .min()
                     })
                     .flatten()
@@ -1336,7 +1336,7 @@ impl AgentexApp {
         let hover_id = meta.id.clone();
         let hover_right = meta.id.clone();
         let selected = meta.id == self.session_id && self.settings.is_none();
-        let status = self.status(&meta.id);
+        let status = self.status_at(&meta.id, Some(&meta.cwd));
         let unread = self.inbox.unread(&meta.id).is_some();
         let group = SharedString::from(format!("session-{}", meta.id));
         if let Some((_, input)) = self.renaming.as_ref().filter(|(r, _)| *r == meta.id) {
@@ -1484,7 +1484,7 @@ impl AgentexApp {
         let path = linked.map(|_| middle_truncate(&meta.cwd.display().to_string(), 58));
         let model = (!meta.model.is_empty()).then(|| meta.model.clone());
         // The task's state, or else its pull request's.
-        let state = match self.status(&meta.id) {
+        let state = match self.status_at(&meta.id, Some(&meta.cwd)) {
             Some(s) => Some((Some(s), self.status_detail(&meta.id, s))),
             None => self.pr_for(&meta.cwd).map(|pr| (None, pr.describe())),
         };

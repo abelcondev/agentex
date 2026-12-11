@@ -4,9 +4,7 @@
 //! progress…) the tab shows them and filters by them; it leaves changing
 //! them to the agent's workflow.
 
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use gpui_kit::component::{Side, WindowExt as _, dialog::Dialog, progress::ProgressCircle};
 use serde::Deserialize;
@@ -464,20 +462,33 @@ fn render_mark(mark: Mark, cx: &App) -> AnyElement {
     }
 }
 
-/// Runs `gh` in `cwd`; the error is what to show the user.
+/// How long one `gh` may take before it is killed.
+const GH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs `gh` in `cwd`, killed after [`GH_TIMEOUT`]; the error is what to
+/// show the user.
 pub(crate) fn gh(cwd: &Path, args: &[String]) -> Result<Vec<u8>, String> {
-    let out = std::process::Command::new("gh")
+    gh_with(Path::new("gh"), cwd, args, GH_TIMEOUT)
+}
+
+/// [`gh`] with its program and deadline, for tests.
+fn gh_with(
+    program: &Path,
+    cwd: &Path,
+    args: &[String],
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    let mut command = std::process::Command::new(program);
+    command
         .args(args)
         .current_dir(cwd)
         .env("GH_PROMPT_DISABLED", "1")
-        .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
-        .output();
-    match out {
-        Err(e) if e.kind() == ErrorKind::NotFound => Err(NO_GH.into()),
+        .env("NO_COLOR", "1");
+    match agentex_core::git::run_timed_for(command, timeout) {
+        Err(e) if e.contains("os error 2") && cwd.is_dir() => Err(NO_GH.into()),
         Err(e) => Err(format!("Could not run gh: {e}")),
-        Ok(o) if !o.status.success() => Err(gh_error(&String::from_utf8_lossy(&o.stderr))),
-        Ok(o) => Ok(o.stdout),
+        Ok(o) if !o.success => Err(gh_error(&o.stderr)),
+        Ok(o) => Ok(o.stdout.into_bytes()),
     }
 }
 
@@ -1391,6 +1402,37 @@ mod tests {
         assert_eq!(age("2026-12-05T12:00:00Z", now), "2d");
         assert_eq!(age("2026-10-01T12:00:00Z", now), "Oct 1, 2026");
         assert_eq!(age("junk", now), "");
+    }
+
+    #[test]
+    fn a_hanging_gh_is_killed_at_its_deadline() {
+        let dir = std::env::temp_dir();
+        let args = ["-c".to_string(), "sleep 10".to_string()];
+        let started = std::time::Instant::now();
+        let err = super::gh_with(
+            std::path::Path::new("sh"),
+            &dir,
+            &args,
+            std::time::Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let ok = ["-c".to_string(), "printf ok".to_string()];
+        let out = super::gh_with(
+            std::path::Path::new("sh"),
+            &dir,
+            &ok,
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(out.unwrap(), b"ok");
+        let missing = super::gh_with(
+            std::path::Path::new("/nonexistent/gh"),
+            &dir,
+            &[],
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(missing.unwrap_err(), super::NO_GH);
     }
 
     #[test]

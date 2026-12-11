@@ -33,8 +33,9 @@ impl AgentexApp {
     /// without the tasks already listed as needing the user.
     fn bell_entries(&self) -> (Vec<Entry>, Vec<Entry>) {
         let waiting: Vec<Entry> = self
-            .needing_user()
-            .into_iter()
+            .needing
+            .iter()
+            .cloned()
             .filter_map(|(id, status)| {
                 let meta = self.meta(&id)?;
                 Some(Entry {
