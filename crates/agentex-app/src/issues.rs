@@ -736,7 +736,9 @@ impl AgentexApp {
         })
         .detach();
         let this = cx.entity().downgrade();
+        let mark = self.dialog_top.next();
         window.open_dialog(cx, move |dialog, window, cx| {
+            mark.mark();
             this.update(cx, |this, cx| this.issue_dialog(dialog, window, cx))
                 .unwrap_or_else(|_| Dialog::new(cx))
         });

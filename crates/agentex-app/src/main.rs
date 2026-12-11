@@ -16,6 +16,7 @@ mod sidebar;
 mod snapshot;
 mod status_card;
 mod style;
+mod task_worktree;
 mod terminal;
 mod transcript;
 mod update;
@@ -77,6 +78,7 @@ actions!(
         Stop,
         CycleMode,
         NewSession,
+        NewWorktreeTask,
         OpenFolder,
         CardNext,
         CardPrev,
@@ -160,6 +162,7 @@ fn bind_keys(cx: &mut App) {
         // The composer's textarea outdents on shift-tab; this, bound later, wins.
         KeyBinding::new("shift-tab", CycleMode, Some("Composer > Input")),
         KeyBinding::new("cmd-n", NewSession, Some(APP_CONTEXT)),
+        KeyBinding::new("cmd-shift-n", NewWorktreeTask, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-o", OpenFolder, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-b", ToggleSidebar, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-j", ToggleSidePane, Some(APP_CONTEXT)),
@@ -228,6 +231,12 @@ struct AgentexApp {
     /// the session when it ends, so the file goes once it has, and the task
     /// stays out of the list meanwhile.
     deleting: std::collections::HashSet<String>,
+    /// The "New task in worktree" dialog, while it is open or working.
+    task_form: Option<task_worktree::TaskForm>,
+    /// Task worktrees being checked or removed by End task.
+    ending: std::collections::HashSet<PathBuf>,
+    /// Which of the app's dialogs is on top; every dialog marks itself.
+    dialog_top: task_worktree::DialogTop,
     /// The task search field, while it is open.
     sidebar_search: Option<Entity<InputState>>,
     /// The session being renamed in the sidebar, and its name field.
@@ -448,6 +457,9 @@ impl AgentexApp {
             git_header_pending: false,
             git_menu_pending: false,
             deleting: Default::default(),
+            task_form: None,
+            ending: Default::default(),
+            dialog_top: Default::default(),
             sidebar_search: None,
             renaming: None,
             nav_back: Vec::new(),
@@ -2318,6 +2330,9 @@ impl Render for AgentexApp {
             .on_action(
                 cx.listener(|this, _: &NewSession, window, cx| this.new_task_in(None, window, cx)),
             )
+            .on_action(cx.listener(|this, _: &NewWorktreeTask, window, cx| {
+                this.open_task_form(None, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &OpenFolder, _, cx| this.open_folder(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidePane, _, cx| this.toggle_side(cx)))

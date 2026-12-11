@@ -2,6 +2,8 @@
 //!
 //! agentex [--provider NAME] [--model ID] [--mode ask|edits|plan|bypass]
 //!         [--continue | --resume [ID]] [-p PROMPT]
+//! agentex --task TEXT        (a new worktree and branch for the task)
+//! agentex --end-task [PATH] [--force]
 //!
 //! `@path/to.png` in a prompt attaches that image.
 
@@ -121,6 +123,62 @@ impl Input {
     }
 }
 
+/// `--end-task`: shows what would be lost, asks, then removes the worktree
+/// and deletes its branch if merged.
+fn end_task_in(path: &std::path::Path, force: bool) -> Result<()> {
+    use agentex_core::worktree;
+    let check = worktree::check_end(path).map_err(anyhow::Error::msg)?;
+    let risks = check.risks();
+    if !risks.is_empty() && !force {
+        bail!(
+            "{} has {}; commit it, or run again with --force to discard it",
+            check.path.display(),
+            risks.join(" and ")
+        );
+    }
+    println!("Remove the worktree {}?", check.path.display());
+    for risk in &risks {
+        println!("{RED}  discards {risk} for good{RESET}");
+    }
+    if check.ignored > 0 {
+        println!("  deletes the files git ignores there too (such as .env.local)");
+    }
+    match (check.branch.as_deref(), check.branch_to_delete()) {
+        (Some(b), Some(_)) => println!(
+            "  deletes the branch {b} (its work is in {})",
+            check.base.as_deref().unwrap_or("the main branch")
+        ),
+        (Some(b), None) if !check.merged && check.unpushed > 0 => println!(
+            "  keeps the branch {b}, with {} not pushed",
+            if check.unpushed == 1 {
+                "1 commit".to_string()
+            } else {
+                format!("{} commits", check.unpushed)
+            }
+        ),
+        (Some(b), None) => println!("  keeps the branch {b}"),
+        (None, _) => {}
+    }
+    print!("[y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+        println!("{DIM}kept{RESET}");
+        return Ok(());
+    }
+    // The app groups the task under its project after the folder is gone.
+    if let Some(branch) = &check.branch {
+        worktree::record(&check.path, &check.main, branch);
+    }
+    let ended = worktree::end(&check, force).map_err(anyhow::Error::msg)?;
+    println!("{DIM}removed {}{RESET}", check.path.display());
+    if let Some(b) = ended.deleted_branch {
+        println!("{DIM}deleted the branch {b}{RESET}");
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() {
     end_on_termination();
@@ -163,6 +221,9 @@ async fn run() -> Result<()> {
     let mut mode = None;
     let mut one_shot = None;
     let mut resume: Option<Resume> = None;
+    let mut task: Option<String> = None;
+    let mut end_task: Option<std::path::PathBuf> = None;
+    let mut force = false;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -183,12 +244,31 @@ async fn run() -> Result<()> {
                 })
             }
             "-p" => one_shot = args.next(),
+            "--task" => {
+                task = Some(match args.next() {
+                    Some(t) if t == "-" => std::io::read_to_string(std::io::stdin())?,
+                    Some(t) => t,
+                    None => bail!("--task needs the task's text (or - to read it from stdin)"),
+                })
+            }
+            "--end-task" => {
+                end_task = Some(match args.next_if(|n| !n.starts_with('-')) {
+                    Some(path) => path.into(),
+                    None => std::env::current_dir()?,
+                })
+            }
+            "--force" => force = true,
             "-h" | "--help" => {
                 println!(
                     "agentex [--provider NAME] [--model ID] [--mode ask|edits|plan|bypass]\n        \
-                     [-c|--continue] [-r|--resume [ID]] [-p PROMPT]\n\n\
+                     [-c|--continue] [-r|--resume [ID]] [-p PROMPT]\n\
+                     agentex --task TEXT | --end-task [PATH] [--force]\n\n\
                      --continue      resume the latest session in this folder\n\
-                     --resume [ID]   resume a session (without ID: pick one for this folder)\n\n\
+                     --resume [ID]   resume a session (without ID: pick one for this folder)\n\
+                     --task TEXT     start the task in a new git worktree, on a branch named\n                \
+                     after it from origin/main (TEXT - reads stdin)\n\
+                     --end-task      remove a task's worktree (this folder by default) and\n                \
+                     its branch if merged; --force discards uncommitted changes\n\n\
                      @path/to.png in a prompt attaches that image (PNG, JPEG, GIF, WebP)\n\n\
                      lines typed while the agent works are sent as followup = \"queue\" (the\n\
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
@@ -203,9 +283,40 @@ async fn run() -> Result<()> {
         }
     }
 
+    if let Some(path) = end_task {
+        return end_task_in(&path, force);
+    }
+    if force {
+        bail!("--force goes with --end-task");
+    }
+    if task.is_some() && (one_shot.is_some() || resume.is_some()) {
+        bail!("--task starts a new session: it can't go with -p, --continue or --resume");
+    }
     let config = Config::load()?;
     let cwd = std::env::current_dir()?;
     let cwd = cwd.canonicalize().unwrap_or(cwd);
+    // A task runs in its own worktree; its text is the first prompt.
+    let cwd = match &task {
+        Some(text) => {
+            let root = agentex_core::config::worktrees_dir();
+            let made = agentex_core::worktree::create(&cwd, text, root.as_deref())
+                .map_err(anyhow::Error::msg)?;
+            println!(
+                "{DIM}worktree {} on branch {} from {}{RESET}",
+                made.path.display(),
+                made.branch,
+                made.base
+            );
+            if let Some(note) = &made.note {
+                println!("{DIM}{note}{RESET}");
+            }
+            if let Ok(main) = agentex_core::worktree::main_checkout(&made.path) {
+                agentex_core::worktree::record(&made.path, &main, &made.branch);
+            }
+            made.path
+        }
+        None => cwd,
+    };
     let mut stdin = Input::start();
     let saved = match resume {
         None => None,
@@ -259,8 +370,9 @@ async fn run() -> Result<()> {
     let followup_mode = (!one_shot_mode).then_some(config.followup);
     let (mut session, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
 
+    let mut first = task;
     loop {
-        let prompt = match one_shot.take() {
+        let prompt = match one_shot.take().or_else(|| first.take()) {
             Some(p) => p,
             None => {
                 stdin.clear();
