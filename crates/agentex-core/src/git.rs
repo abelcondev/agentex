@@ -91,7 +91,12 @@ pub fn run_timed_with(
 
 /// Runs a command with a process-group deadline and capped output. Readers are
 /// detached on timeout: a grandchild may still hold their pipes after killpg.
-pub fn run_timed(mut command: Command) -> Result<ProcessOutput, String> {
+pub fn run_timed(command: Command) -> Result<ProcessOutput, String> {
+    run_timed_for(command, Duration::from_secs(TIMEOUT_SECS))
+}
+
+/// [`run_timed`] with its own deadline, for slower commands such as a fetch.
+pub fn run_timed_for(mut command: Command, timeout: Duration) -> Result<ProcessOutput, String> {
     use std::os::unix::process::CommandExt;
     command
         .stdin(Stdio::null())
@@ -103,7 +108,7 @@ pub fn run_timed(mut command: Command) -> Result<ProcessOutput, String> {
     let stderr = child.stderr.take().expect("piped stderr");
     let out_thread = std::thread::spawn(|| drain_capped(stdout));
     let err_thread = std::thread::spawn(|| drain_capped(stderr));
-    let deadline = std::time::Instant::now() + Duration::from_secs(TIMEOUT_SECS);
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -113,7 +118,7 @@ pub fn run_timed(mut command: Command) -> Result<ProcessOutput, String> {
                 let _ = child.wait();
                 drop(out_thread);
                 drop(err_thread);
-                return Err(format!("timed out after {TIMEOUT_SECS} seconds"));
+                return Err(format!("timed out after {} seconds", timeout.as_secs()));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(10)),
             Err(e) => {

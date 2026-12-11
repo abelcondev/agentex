@@ -318,13 +318,35 @@ impl AgentexApp {
         })
     }
 
+    /// Whether any conversation in `cwd`, open or parked, works or waits
+    /// on the user. Folders compare by their precomputed identity: no
+    /// filesystem access while rendering.
+    pub(crate) fn folder_busy(&self, cwd: &Path) -> bool {
+        let key = |dir: &Path| {
+            self.worktrees
+                .info(dir)
+                .map_or_else(|| dir.to_path_buf(), |f| f.key.clone())
+        };
+        let target = key(cwd);
+        let open_busy = self.running
+            || !self.pending.is_empty()
+            || self.questions.is_some()
+            || self.plan.is_some()
+            || self.session.background_busy();
+        (open_busy && key(&self.cwd) == target)
+            || self
+                .parked
+                .iter()
+                .any(|c| c.busy() && key(&c.cwd) == target)
+    }
+
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         cx.notify();
     }
 
     /// Whether the session is saved, so it can be gone back to.
-    fn is_saved(&self, id: &str) -> bool {
+    pub(crate) fn is_saved(&self, id: &str) -> bool {
         self.sessions.iter().any(|s| s.id == id)
     }
 
@@ -609,7 +631,9 @@ impl AgentexApp {
         let this = cx.entity().downgrade();
         let target = cwd.to_path_buf();
         let (name, count) = (folder_name(cwd), tasks);
+        let mark = self.dialog_top.next();
         window.open_alert_dialog(cx, move |alert, _, _| {
+            mark.mark();
             let (this, target) = (this.clone(), target.clone());
             alert
                 .title(format!("Delete all tasks in {name}?"))
@@ -840,6 +864,20 @@ impl AgentexApp {
                             })),
                     )
                     .child(
+                        nav_row(
+                            "new-worktree-task",
+                            Lucide::GitBranch,
+                            "New task in worktree",
+                            &p,
+                        )
+                        .child(div().text_xs().text_color(p.faint).child("⇧⌘N"))
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.open_task_form(None, window, cx)
+                            }),
+                        ),
+                    )
+                    .child(
                         nav_row("open-folder", IconName::FolderOpen, "Open folder", &p)
                             .child(div().text_xs().text_color(p.faint).child("⌘O"))
                             .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
@@ -1002,9 +1040,18 @@ impl AgentexApp {
         let menu_cwd = project.cwd.clone();
         let has_tasks = !project.sessions.is_empty();
         let menu: RowMenu = Rc::new(move |menu, _, _| {
-            let (hide, delete) = (this.clone(), this.clone());
-            let (a, b) = (menu_cwd.clone(), menu_cwd.clone());
+            let (hide, delete, task) = (this.clone(), this.clone(), this.clone());
+            let (a, b, c) = (menu_cwd.clone(), menu_cwd.clone(), menu_cwd.clone());
             menu.item(
+                PopupMenuItem::new("New task in worktree…")
+                    .icon(Lucide::GitBranch)
+                    .on_click(move |_, window, cx| {
+                        let _ = task.update(cx, |this, cx| {
+                            this.open_task_form(Some(c.clone()), window, cx)
+                        });
+                    }),
+            )
+            .item(
                 PopupMenuItem::new("Remove from list")
                     .icon(Lucide::EyeOff)
                     .on_click(move |_, _, cx| {
@@ -1118,7 +1165,14 @@ impl AgentexApp {
         // right-click; the unsaved new task has neither, since there is
         // nothing to rename, fork or delete until its first prompt is sent.
         let renaming = self.is_renaming(&meta.id);
-        let menu = (!placeholder && !renaming).then(|| Self::session_menu(cx, meta.id.clone()));
+        // A task in a worktree on disk can be ended, once nothing works in
+        // that folder and no End task for it is under way.
+        let end = self.can_end_task(&meta.cwd).then(|| {
+            let busy = self.folder_busy(&meta.cwd) || self.ending_task(&meta.cwd);
+            (meta.cwd.clone(), busy)
+        });
+        let menu =
+            (!placeholder && !renaming).then(|| Self::session_menu(cx, meta.id.clone(), end));
         let row = self.render_session_row_body(meta, menu.clone(), p, cx);
         // The same tree every frame, with the same ids: the card, the ⋯ menu
         // and the right-click menu keep their state across renders, so a
@@ -1192,13 +1246,16 @@ impl AgentexApp {
         }
     }
 
-    /// Rename, Fork and Delete for a saved task: the ⋯ button's menu and the
-    /// menu a right-click on the row opens are the same one.
-    fn session_menu(cx: &mut Context<Self>, id: String) -> RowMenu {
+    /// Rename, Fork, End task (for a worktree task) and Delete for a saved
+    /// task: the ⋯ button's menu and the menu a right-click on the row opens
+    /// are the same one.
+    fn session_menu(cx: &mut Context<Self>, id: String, end: Option<(PathBuf, bool)>) -> RowMenu {
         let this = cx.entity().downgrade();
         Rc::new(move |menu, _, _| {
             let (rename, fork, delete) = (this.clone(), this.clone(), this.clone());
             let (a, b, c) = (id.clone(), id.clone(), id.clone());
+            let ending = this.clone();
+            let end = end.clone();
             menu.item(PopupMenuItem::new("Rename").icon(Lucide::Pencil).on_click(
                 move |_, window, cx| {
                     let _ = rename.update(cx, |this, cx| this.start_rename(a.clone(), window, cx));
@@ -1211,6 +1268,19 @@ impl AgentexApp {
                         let _ = fork.update(cx, |this, cx| this.fork_session(&b, cx));
                     }),
             )
+            .when_some(end, |menu, (cwd, busy)| {
+                // Removes the worktree, after showing what that loses.
+                menu.item(
+                    PopupMenuItem::new("End task…")
+                        .icon(Lucide::CircleCheck)
+                        .disabled(busy)
+                        .on_click(move |_, window, cx| {
+                            let _ = ending.update(cx, |this, cx| {
+                                this.confirm_end_task(cwd.clone(), window, cx)
+                            });
+                        }),
+                )
+            })
             .separator()
             .item(
                 PopupMenuItem::new("Delete")
