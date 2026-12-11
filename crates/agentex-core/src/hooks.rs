@@ -26,6 +26,18 @@
 //!
 //! Project hooks run only once the user trusts them; trust is kept per
 //! project and per exact declaration, so editing a hook asks again.
+//!
+//! The project file can also declare cheap checks (tests, build, lint) that
+//! run when the main agent ends a turn that changed files (see
+//! [`crate::verify`]):
+//!
+//! ```toml
+//! [verify]
+//! checks = ["cargo test -q", "cargo clippy -q -- -D warnings"]
+//! timeout = 600               # seconds per check; default 600
+//! ```
+//!
+//! They are hooks of the [`Event::Check`] event, so they need the same trust.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -47,6 +59,10 @@ const MAX_OUTPUT_BYTES: usize = 1 << 20;
 const MAX_PREVIEW_CHARS: usize = 4000;
 /// Stop hooks can make the model go on at most this many times per turn.
 pub const MAX_STOP_CONTINUATIONS: usize = 3;
+/// Default timeout of a project check: test suites take a while.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(600);
+/// Output of a failing check kept for the model: its last this many chars.
+const MAX_CHECK_CHARS: usize = 6000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Event {
@@ -57,6 +73,8 @@ pub enum Event {
     PostToolUse,
     PostToolUseFailure,
     Stop,
+    /// A project check from `[verify] checks`; not a `[hooks]` event.
+    Check,
 }
 
 impl Event {
@@ -69,6 +87,7 @@ impl Event {
             Event::PostToolUse => "PostToolUse",
             Event::PostToolUseFailure => "PostToolUseFailure",
             Event::Stop => "Stop",
+            Event::Check => "Check",
         }
     }
 
@@ -118,6 +137,18 @@ pub fn context_text(event: Event, contexts: &[String]) -> Option<String> {
 struct File {
     #[serde(default)]
     hooks: Option<Section>,
+    #[serde(default)]
+    verify: Option<Verify>,
+}
+
+/// `[verify]`: the project's cheap checks.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Verify {
+    #[serde(default)]
+    checks: Vec<String>,
+    /// Seconds per check.
+    timeout: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -235,13 +266,18 @@ fn load_file(path: &Path, project: bool) -> Result<Vec<Hook>> {
 
 fn parse(text: &str, project: bool) -> Result<Vec<Hook>> {
     let file: File = toml::from_str(text)?;
+    let mut hooks = match file.verify {
+        // Checks are the project's: they make no sense in every project.
+        Some(_) if !project => bail!("`[verify]` belongs in a project's .agentex/config.toml"),
+        Some(v) => parse_checks(v)?,
+        None => Vec::new(),
+    };
     let Some(section) = file.hooks.filter(|s| s.enabled) else {
-        return Ok(Vec::new());
+        return Ok(hooks);
     };
     let default_timeout = section
         .timeout_ms
         .map_or(DEFAULT_TIMEOUT, Duration::from_millis);
-    let mut hooks = Vec::new();
     for (name, value) in section.events {
         let event = parse_event(&name).ok_or_else(|| {
             anyhow!(
@@ -288,6 +324,30 @@ fn parse(text: &str, project: bool) -> Result<Vec<Hook>> {
         }
     }
     Ok(hooks)
+}
+
+fn parse_checks(v: Verify) -> Result<Vec<Hook>> {
+    let timeout = match v.timeout {
+        Some(s) if s > 0.0 => Duration::try_from_secs_f64(s).unwrap_or(CHECK_TIMEOUT),
+        _ => CHECK_TIMEOUT,
+    };
+    v.checks
+        .into_iter()
+        .map(|command| {
+            if command.trim().is_empty() {
+                bail!("`[verify] checks` has an empty command");
+            }
+            Ok(Hook {
+                event: Event::Check,
+                matcher: None,
+                command,
+                timeout,
+                deny_on_error: false,
+                project: true,
+                env: Vec::new(),
+            })
+        })
+        .collect()
 }
 
 /// The hooks of a plugin's `{ "<Event>": [{ matcher, hooks: [...] }] }`
@@ -458,7 +518,25 @@ impl Hooks {
     /// Trusts the untrusted project hooks: they run from now on, and in
     /// later sessions of this project while they stay the same.
     pub fn trust(&mut self) -> Result<()> {
-        let untrusted = std::mem::take(&mut self.untrusted);
+        self.trust_where(|_| true)
+    }
+
+    /// [`Self::trust`] for the untrusted checks only; the other hooks stay
+    /// untrusted (for an engine that runs only the checks).
+    pub fn trust_checks(&mut self) -> Result<()> {
+        self.trust_where(|h| h.event == Event::Check)
+    }
+
+    /// Leaves the untrusted checks off for this session.
+    pub fn skip_untrusted_checks(&mut self) {
+        self.untrusted.retain(|h| h.event != Event::Check);
+    }
+
+    fn trust_where(&mut self, pick: impl Fn(&Hook) -> bool) -> Result<()> {
+        let (untrusted, rest): (Vec<Hook>, Vec<Hook>) = std::mem::take(&mut self.untrusted)
+            .into_iter()
+            .partition(|h| pick(h));
+        self.untrusted = rest;
         if let Some(path) = &self.trust_file {
             let mut file = read_trust(path);
             let list = file.entry(project_key(&self.cwd)).or_default();
@@ -482,6 +560,34 @@ impl Hooks {
     /// Leaves the untrusted project hooks off for this session.
     pub fn skip_untrusted(&mut self) {
         self.untrusted.clear();
+    }
+
+    /// Whether the project declares checks that run (trusted).
+    pub fn has_checks(&self) -> bool {
+        self.hooks.iter().any(|h| h.event == Event::Check)
+    }
+
+    /// Whether some declared checks wait for the user's trust.
+    pub fn has_untrusted_checks(&self) -> bool {
+        self.untrusted.iter().any(|h| h.event == Event::Check)
+    }
+
+    /// Runs every project check, one after the other, and returns the ones
+    /// that failed. Empty when they all passed or the run was cancelled.
+    pub async fn run_checks(&self, ctx: &Context<'_>, cancel: &CancellationToken) -> Vec<Failed> {
+        let mut failed = Vec::new();
+        for hook in self.hooks.iter().filter(|h| h.event == Event::Check) {
+            if cancel.is_cancelled() {
+                return Vec::new();
+            }
+            if let Some(f) = run_check(hook, ctx, cancel).await {
+                failed.push(f);
+            }
+        }
+        if cancel.is_cancelled() {
+            return Vec::new();
+        }
+        failed
     }
 
     /// Whether any hook of `event` would run for `value`.
@@ -642,6 +748,82 @@ async fn run_one(
             }
         }
     }
+}
+
+/// A project check that failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failed {
+    pub command: String,
+    /// Exit code, timeout or the reason it could not start.
+    pub status: String,
+    /// The end of its output, stdout and stderr together.
+    pub output: String,
+}
+
+/// Runs one check; `None` when it passed (or was cancelled).
+async fn run_check(hook: &Hook, ctx: &Context<'_>, cancel: &CancellationToken) -> Option<Failed> {
+    let failed = |status: String, output: &str| Failed {
+        command: hook.command.clone(),
+        status,
+        output: tail(output, MAX_CHECK_CHARS),
+    };
+    let dir = ctx.cwd.display().to_string();
+    let mut cmd = tokio::process::Command::new("sh");
+    // One stream, so the output reads in the order it was written.
+    cmd.arg("-c")
+        .arg(format!("exec 2>&1\n{}", hook.command))
+        .current_dir(ctx.cwd)
+        .env("AGENTEX_PROJECT_DIR", &dir)
+        .env("AGENTEX_SESSION_ID", ctx.session_id)
+        .env("CLAUDE_PROJECT_DIR", &dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return Some(failed(format!("could not start sh: {e}"), "")),
+    };
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let pid = child.id();
+    let io = async {
+        let out = read_capped(&mut stdout).await;
+        (out, child.wait().await)
+    };
+    let result = tokio::select! {
+        r = io => Some(r),
+        _ = tokio::time::sleep(hook.timeout) => None,
+        _ = cancel.cancelled() => None,
+    };
+    let Some((out, status)) = result else {
+        kill_group(pid);
+        if cancel.is_cancelled() {
+            return None;
+        }
+        return Some(failed(
+            format!("timed out after {}", fmt_duration(hook.timeout)),
+            "",
+        ));
+    };
+    match status.map(|s| s.code()) {
+        Ok(Some(0)) => None,
+        Ok(Some(c)) => Some(failed(format!("exit code {c}"), &out)),
+        Ok(None) => Some(failed("killed by a signal".into(), &out)),
+        Err(e) => Some(failed(format!("{e}"), &out)),
+    }
+}
+
+/// The last `max` chars of `s`, trimmed, marked when cut.
+fn tail(s: &str, max: usize) -> String {
+    let s = s.trim();
+    let n = s.chars().count();
+    if n <= max {
+        return s.to_string();
+    }
+    let start = s.char_indices().nth(n - max).map_or(0, |(i, _)| i);
+    format!("[... earlier output cut]\n{}", &s[start..])
 }
 
 async fn read_capped(r: &mut (impl AsyncReadExt + Unpin)) -> String {
@@ -1016,6 +1198,48 @@ hooks = [{ command = "c", enabled = false }, { command = "d", timeout_ms = 300 }
     }
 
     #[test]
+    fn parses_project_checks() {
+        let hooks = parse(
+            "[verify]\nchecks = [\"cargo test -q\", \"cargo clippy\"]\ntimeout = 30\n",
+            true,
+        )
+        .unwrap();
+        assert_eq!(hooks.len(), 2);
+        assert_eq!(hooks[0].event, Event::Check);
+        assert_eq!(hooks[0].display(), "Check cargo test -q");
+        assert_eq!(hooks[1].timeout, Duration::from_secs(30));
+        assert!(hooks[1].project);
+        let h = Hooks::from_hooks(hooks);
+        assert!(h.has_checks() && !h.has(Event::Stop, None));
+        // A user's config file can't declare them, nor an unknown field.
+        assert!(parse("[verify]\nchecks = [\"x\"]", false).is_err());
+        assert!(parse("[verify]\ncheck = [\"x\"]", true).is_err());
+        assert!(parse("[verify]\nchecks = [\" \"]", true).is_err());
+        // `Check` is not a [hooks] event.
+        assert!(parse("[[hooks.Check]]\nhooks = [{ command = \"x\" }]", true).is_err());
+        assert!(!Hooks::from_hooks(Vec::new()).has_checks());
+    }
+
+    #[tokio::test]
+    async fn checks_report_what_failed_with_its_output() {
+        let dir = tmp("checks");
+        let h = Hooks::from_hooks(vec![
+            hook(Event::Check, None, "echo fine"),
+            hook(Event::Check, None, "echo out; echo err >&2; exit 3"),
+        ]);
+        let failed = h.run_checks(&ctx(&dir), &CancellationToken::new()).await;
+        assert_eq!(
+            failed,
+            [Failed {
+                command: "echo out; echo err >&2; exit 3".into(),
+                status: "exit code 3".into(),
+                output: "out\nerr".into(),
+            }]
+        );
+        assert_eq!(tail("abcdef", 3), "[... earlier output cut]\ndef");
+    }
+
+    #[test]
     fn huge_or_infinite_timeouts_fall_back_instead_of_panicking() {
         let hooks = parse(
             "[[hooks.Stop]]\nhooks = [{ command = \"a\", timeout = inf }, { command = \"b\", timeout = 1e20 }]",
@@ -1273,6 +1497,21 @@ hooks = [{ command = "c", enabled = false }, { command = "d", timeout_ms = 300 }
         let h = Hooks::load_from(&user, &project, &trust, &dir).unwrap();
         assert!(h.untrusted().is_empty());
         assert_eq!(h.hooks.len(), 2);
+
+        // Trusting only the checks leaves the other hooks untrusted.
+        std::fs::write(
+            &project,
+            "[verify]\nchecks = [\"c\"]\n[[hooks.Stop]]\nhooks = [{ command = \"q\" }]\n",
+        )
+        .unwrap();
+        let mut h = Hooks::load_from(&user, &project, &trust, &dir).unwrap();
+        assert_eq!(h.untrusted().len(), 2);
+        h.trust_checks().unwrap();
+        assert!(h.has_checks() && !h.has_untrusted_checks());
+        assert_eq!(h.untrusted()[0].display(), "Stop q");
+        let h = Hooks::load_from(&user, &project, &trust, &dir).unwrap();
+        assert!(h.has_checks());
+        assert_eq!(h.untrusted().len(), 1);
 
         // A changed command needs trust again.
         std::fs::write(&project, "[[hooks.Stop]]\nhooks = [{ command = \"p2\" }]\n").unwrap();

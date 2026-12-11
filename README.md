@@ -50,9 +50,6 @@ As in ZCode, `subagent_type` picks the kind of agent:
 - `Explore`: a read-only search agent (`bash`, `read`, `glob`, `grep`,
   `web_fetch`, `web_search`, `todo_write`) with a prompt of its own and no
   AGENTS.md;
-- `reviewer`: an independent, read-only reviewer of finished work (the same
-  tools as Explore): it checks the changes against what they were meant to
-  do and reports verified findings by severity, never editing;
 - custom agents: Markdown files in `~/.config/agentex/agents/` (yours) or
   `.agentex/agents/` in the working directory (the project's, which win over
   yours; both win over a built-in of the same name). The body is the system
@@ -124,7 +121,7 @@ agents (`<plugin>:<agent>`). `model` is a provider (its configured model),
 model = "deepseek/deepseek-v4-pro"
 effort = "high"
 
-[agents.reviewer]
+[agents.reviewer]                 # the reviewer /review runs
 model = "claude-code/opus"
 
 [agents.Explore]
@@ -134,7 +131,7 @@ effort = "low"
 
 In the app, Settings › Agents sets them: the orchestrator (the provider,
 model and effort new sessions start on), the explorer (`Explore`), the
-implementer (`general-purpose`) and the reviewer, then the
+implementer (`general-purpose`), then the
 custom and plugin agents of the project, each with a model (or Inherit) and
 an effort.
 
@@ -152,8 +149,8 @@ the user's engineering partner, not only an executor: before changing
 anything it checks the request against its goal and says so when there is a
 better way or a problem, recommends a path with its reasons before
 non-trivial work, lays out real trade-offs and lets you decide, and just
-does small, clear requests. Once you agree it delegates implementation
-and has `reviewer` check finished work. Subagents don't get this: they report to the main
+does small, clear requests. Once you agree it delegates implementation.
+Subagents don't get this: they report to the main
 agent. It is part of the session context (and of Claude Code's system
 prompt), not a setting. How well a model follows it varies: Claude does;
 DeepSeek often goes straight to the change.
@@ -162,6 +159,26 @@ Every `agent` result carries the agent's id. `send_message` (`to`,
 `message`) continues an agent that stopped, with its context, in the
 background (a notification follows), or adds a message to a running
 background agent's work at its next step.
+
+#### /review
+
+Review runs when you ask for it, not when the model decides: `reviewer` is
+not one of the types the model picks. `/review [what to focus on]` starts one
+read-only reviewer (Explore's tools) in the background on everything that
+differs from the base branch (origin's default branch, else `main` or
+`master`): the branch's commits, the uncommitted changes and new untracked
+files. Its findings, ranked by severity with file and line, reach the main
+agent as a notification, which relays them. It runs the same with Claude
+Code sessions.
+
+A `REVIEW.md` guides it, read from the base branch (`git show
+<base>:REVIEW.md`), never from the working tree, so a change can't rewrite
+the rules it is reviewed by. For the same reason a project's own reviewer
+comes from the base branch's `.agentex/agents/reviewer.md`, else yours
+(`~/.config/agentex/agents/` with `name: reviewer`) replaces the built-in
+one; either way it stays read-only (write and edit are taken away).
+`[agents.reviewer]` sets its model. Attached images are not passed on, and a
+skill named `review` is not run by `/review` (load it with `/skill review`).
 
 ### Session tools
 
@@ -468,7 +485,10 @@ question and plan cards (an approved plan goes back to the mode from before
 plan mode), a subagent's tool calls show under its row, `/compact` runs
 Claude Code's own compaction, and nearing a usage limit shows a notice. Fork
 and rewind are not available in these sessions; agentex's hooks, skills and
-memory don't apply.
+memory don't apply. The project's [checks](#project-checks) do: agentex runs
+them when a Claude Code turn changed files (in a git repository; outside one
+it can't tell) and sends a failure back as the next message, 3 failing rounds
+at most. `/review` works the same as in any session.
 
 Claude Code starts clean: none of your Claude Code settings files are read
 (`--setting-sources ""`), so your Claude Code plugins, hooks, permission
@@ -655,6 +675,32 @@ Project hooks run only after a one-time trust prompt; the trust is kept in
 `~/.config/agentex/trusted_hooks.json` per project and per exact hook, so
 changing a hook asks again.
 
+#### Project checks
+
+A project can declare cheap checks (tests, build, lint) in its
+`.agentex/config.toml`:
+
+```toml
+[verify]
+checks = ["cargo test -q", "cargo clippy -q --all-targets -- -D warnings"]
+timeout = 600   # seconds per check (default 600)
+```
+
+When the main agent ends a turn that changed files, agentex runs them in
+order in the project directory. If one fails, its exit status and the end of
+its output (stdout and stderr together) go back to the model and the turn
+goes on; after 3 failing rounds in one turn agentex stops and shows you what
+still fails, and the model is told with your next prompt. While background
+agents are still working the checks wait, and run at the end of the turn
+their notification starts, so they never see a half-written tree. A turn that changed
+nothing runs no checks: in a git repository "changed" means `git status`
+(ignored files left out), the listed files' sizes and times, or HEAD moved
+since the turn started; outside git, that write or edit changed a file.
+Checks are project hooks: they run only once you trust them, like the others.
+They run in Claude Code sessions too (see [Claude Code](#claude-code-your-claude-subscription)).
+Keep them fast; the slow end-to-end checks belong in a `verify` skill (see
+[Skills](#skills)).
+
 ### Skills
 
 Skills are packaged instructions in `SKILL.md` files, found as in ZCode:
@@ -681,6 +727,22 @@ asks. Typing `/<name> [args]` in the CLI or the app loads it yourself.
 `${AGENTEX_SKILL_DIR}` (also `${ZCODE_SKILL_DIR}`, `${CLAUDE_SKILL_DIR}`)
 becomes the skill's directory. When two skills share a name, yours wins over
 the project's; a skill that fails to load is reported when the session starts.
+
+**The `verify` skill.** A project skill named `verify` says how to check a
+change end to end: how to start the app, what to exercise, what output means
+it works. The listing points it out, and the model loads it before calling a
+change finished when the change is one it covers; nothing forces it. Keep the
+cheap checks (tests, build, lint) in [`[verify] checks`](#project-checks),
+which agentex runs itself:
+
+```markdown
+---
+name: verify
+description: Start the app against a copy of the data and check a change end to end
+---
+1. `cargo build`, then run `AGENTEX_DATA_DIR=$(mktemp -d) target/debug/agentex -p "hi"`.
+2. ...
+```
 
 ### Plugins
 

@@ -176,7 +176,9 @@ impl Profile {
         }
     }
 
-    fn reviewer() -> Self {
+    /// The reviewer `/review` runs (see [`crate::review`]). Not a type the
+    /// model picks: review runs when the user asks for it.
+    pub fn reviewer() -> Self {
         Self {
             name: REVIEWER.into(),
             description: "Independent reviewer of finished work: give it what changed and what it was meant to do (not how you built it), and it checks the changes for bugs, broken behavior and missed requirements, running the tests when that helps. Read-only: it reports findings ranked by severity and never edits.".into(),
@@ -369,10 +371,10 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// The built-in types: general-purpose, Explore and reviewer.
+    /// The built-in types: general-purpose and Explore.
     pub fn built_in() -> Self {
         Self {
-            profiles: vec![Profile::general(), Profile::explore(), Profile::reviewer()],
+            profiles: vec![Profile::general(), Profile::explore()],
             warnings: Vec::new(),
         }
     }
@@ -476,6 +478,50 @@ pub(crate) fn discover_in(cwd: &Path, config_dir: &Path) -> Catalog {
 
 fn parse(file: &Path, source: Source) -> Result<Profile> {
     let text = std::fs::read_to_string(file)?;
+    parse_text(&text, file, source)
+}
+
+/// The reviewer `/review` runs: the project's `reviewer` agent as the base
+/// branch has it (`project`, the text of `.agentex/agents/reviewer.md` there,
+/// never the working tree's, so the change under review can't pick its own
+/// reviewer), else the user's own `reviewer` agent, else the built-in. It is
+/// always read-only: write and edit are taken away whatever its file says.
+pub fn review_profile(config_dir: &Path, project: Option<&str>) -> Profile {
+    let project = project.and_then(|text| {
+        parse_text(
+            text,
+            Path::new(".agentex/agents/reviewer.md"),
+            Source::Project,
+        )
+        .ok()
+    });
+    let user = || {
+        let dir = config_dir.join("agents");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")))
+            .collect();
+        files.sort();
+        files
+            .iter()
+            .filter_map(|f| parse(f, Source::User).ok())
+            .rfind(|p| p.name == REVIEWER)
+    };
+    let mut profile = project.or_else(user).unwrap_or_else(Profile::reviewer);
+    profile.name = REVIEWER.into();
+    for tool in ["write", "edit"] {
+        if !profile.disallowed.iter().any(|t| tool_key(t) == tool) {
+            profile.disallowed.push(tool.into());
+        }
+    }
+    profile
+}
+
+fn parse_text(text: &str, file: &Path, source: Source) -> Result<Profile> {
+    let text = text.to_string();
     let front =
         frontmatter(&text).ok_or_else(|| anyhow!("agent file must start with frontmatter"))?;
     let values = fields(&front);
@@ -1377,6 +1423,18 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_model_picks_from_general_purpose_and_explore_only() {
+        let c = Catalog::built_in();
+        let names: Vec<&str> = c.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, [GENERAL, EXPLORE]);
+        let spec = c.agent_spec(&crate::tools::specs());
+        assert!(!spec.description.contains("- reviewer:"));
+        // The reviewer stays for /review, read-only.
+        let r = Profile::reviewer();
+        assert!(r.allows("read") && !r.allows("write") && !r.allows("edit"));
     }
 
     #[test]

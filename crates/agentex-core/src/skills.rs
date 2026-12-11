@@ -14,6 +14,10 @@
 //! (`<root>/<dir>/SKILL.md`). The frontmatter gives `name` and `description`
 //! (and optionally `when_to_use`); a file without frontmatter is named after
 //! its directory.
+//!
+//! A skill named [`VERIFY`] is the project's way to check a change end to
+//! end (start the app, exercise the change). The listing points it out, so
+//! the model loads it before calling a change finished; nothing forces it.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -47,6 +51,9 @@ const MAX_BYTES: usize = 100_000;
 const LISTING_BUDGET: usize = 20_000;
 const LINE_CHARS: usize = 250;
 const HEADER: &str = "The following skills are available for use with the skill tool:";
+/// The skill that says how to check a change end to end.
+pub const VERIFY: &str = "verify";
+const VERIFY_NOTE: &str = "The `verify` skill is this project's way to check a change end to end. Before you call a change finished, load it if the change is one it covers.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Skill {
@@ -410,8 +417,13 @@ pub fn listing(catalog: &Catalog) -> Option<String> {
     if skills.is_empty() {
         return None;
     }
+    let note = if skills.iter().any(|s| s.name == VERIFY) {
+        format!("\n\n{VERIFY_NOTE}")
+    } else {
+        String::new()
+    };
     let full: Vec<String> = skills.iter().map(|s| line(s)).collect();
-    let text = format!("{HEADER}\n\n{}", full.join("\n"));
+    let text = format!("{HEADER}\n\n{}{note}", full.join("\n"));
     if text.len() <= LISTING_BUDGET {
         return Some(text);
     }
@@ -419,7 +431,7 @@ pub fn listing(catalog: &Catalog) -> Option<String> {
         .iter()
         .map(|s| format!("- {} (file: {})", s.name, s.path.display()))
         .collect();
-    Some(format!("{HEADER}\n\n{}", short.join("\n")))
+    Some(format!("{HEADER}\n\n{}{note}", short.join("\n")))
 }
 
 pub fn spec() -> ToolSpec {
@@ -657,6 +669,25 @@ mod tests {
         assert!(text.starts_with("<skill_content name=\"plain\">\n# Skill: plain\n\nJust do it\n"));
         assert!(text.ends_with("</skill_content>"));
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn a_verify_skill_is_pointed_out() {
+        let skill = |name: &str| Skill {
+            name: name.into(),
+            description: "d".into(),
+            when_to_use: None,
+            path: PathBuf::from(format!("/p/{name}/SKILL.md")),
+        };
+        let mut c = Catalog {
+            skills: vec![skill("deploy")],
+            ..Catalog::default()
+        };
+        assert!(!listing(&c).unwrap().contains(VERIFY_NOTE));
+        c.skills.push(skill(VERIFY));
+        let list = listing(&c).unwrap();
+        assert!(list.contains("- verify: d (file: /p/verify/SKILL.md)"));
+        assert!(list.ends_with(VERIFY_NOTE));
     }
 
     #[test]

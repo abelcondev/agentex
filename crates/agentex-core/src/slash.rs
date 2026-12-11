@@ -105,6 +105,19 @@ pub const COMMANDS: &[Entry] = &[
         only: None,
     },
     Entry {
+        name: "review",
+        aliases: &[],
+        usage: "/review [what to focus on]",
+        summary: "Have one reviewer check the current changes.",
+        details: &[
+            "Starts a read-only reviewer in the background on everything that differs from the base branch (origin's default branch, main or master): the branch's commits and the uncommitted changes.",
+            "REVIEW.md, as the base branch has it, guides the review; the change itself can't rewrite it.",
+            "The findings come back to the conversation when the reviewer ends. A `reviewer` agent of the project's (as the base branch has .agentex/agents/reviewer.md) or yours replaces the built-in one; it stays read-only.",
+            "Attached images are not passed on. A skill named `review` is not run by /review; load it with /skill review.",
+        ],
+        only: None,
+    },
+    Entry {
         name: "workflow",
         aliases: &[],
         usage: "/workflow [what the workflow should accomplish]",
