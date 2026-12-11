@@ -618,6 +618,7 @@ fn equip(agent: Agent, config: &Config, mcp: &mut Option<Arc<Mcp>>) -> Result<Ag
         .with_mcp(mcp.clone())
         .with_web_search(config.web_search.clone())
         .with_memory(config.memory)
+        .with_limits(config.limits)
         .with_permissions(permissions)
         .with_hooks(hooks))
 }

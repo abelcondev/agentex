@@ -414,6 +414,7 @@ impl AgentexApp {
             .with_mcp(mcp.clone())
             .with_web_search(config.web_search.clone())
             .with_memory(config.memory)
+            .with_limits(config.limits)
             .with_permissions(permissions)
             .with_hooks(hooks);
         let session_id = agent.session_id.clone();
@@ -673,6 +674,7 @@ impl AgentexApp {
             .with_mcp(mcp.clone())
             .with_web_search(self.config.web_search.clone())
             .with_memory(self.config.memory)
+            .with_limits(self.config.limits)
             .with_permissions(permissions)
             .with_hooks(hooks);
         let mut items =

@@ -394,6 +394,17 @@ pub struct Agent {
     /// Set while the session is closing (see [`SessionHandle::close`]): it is
     /// being deleted, so it must not save itself again.
     closing: Arc<AtomicBool>,
+    /// How deep it is: 0 for the main agent, 1 for its subagents.
+    pub(crate) depth: usize,
+    /// The caps on the subagents it starts (`[limits]`).
+    pub(crate) limits: crate::limits::Limits,
+    /// When the current turn (or subagent run) started, and the usage then:
+    /// for the elapsed-time reminders and the turn's spend.
+    turn_started: Instant,
+    pub(crate) turn_usage: Usage,
+    /// How many of the context thresholds the model was told about (see
+    /// [`crate::limits::context_signal`]).
+    context_reported: usize,
 }
 
 /// What the permission rules and the mode say about a call.
@@ -470,6 +481,50 @@ impl Agent {
             claude_subagent: Default::default(),
             claude_state: Default::default(),
             closing: Arc::new(AtomicBool::new(false)),
+            depth: 0,
+            limits: Default::default(),
+            turn_started: Instant::now(),
+            turn_usage: Usage::default(),
+            context_reported: 0,
+        }
+    }
+
+    /// Sets the caps on the subagents it starts (`[limits]` in the config).
+    pub fn with_limits(mut self, limits: crate::limits::Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Marks the start of a turn: its clock and spend start from now.
+    pub(crate) fn begin_turn(&mut self) {
+        self.turn_started = Instant::now();
+        self.turn_usage = self.usage;
+    }
+
+    /// Whether it may start one more subagent now, with `pending` launched
+    /// in this step and not running yet: the first cap hit, as a tool error.
+    pub(crate) fn check_spawn(&self, pending: usize) -> anyhow::Result<()> {
+        let running = self.subagents.running_count() + pending;
+        let spent = crate::limits::spent(&self.turn_usage, &self.usage);
+        self.limits
+            .check_spawn(self.depth, running, spent)
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// Adds the resource reminders due before the next request: how long a
+    /// long turn has run, and how much context is left before automatic
+    /// compaction.
+    fn resource_reminders(&mut self, clock: &mut crate::limits::Clock) {
+        if let Some(text) = clock.due(self.turn_started.elapsed()) {
+            self.add_reminder(text);
+        }
+        if let Some(text) = crate::limits::context_signal(
+            self.context_tokens,
+            crate::compact::limit(&self.provider),
+            self.provider.context_window,
+            &mut self.context_reported,
+        ) {
+            self.add_reminder(text);
         }
     }
 
@@ -1026,7 +1081,11 @@ impl Agent {
                 }
                 let (text, skills) =
                     crate::prompt::context_parts(&self.cwd, self.memory.as_deref());
-                let text = format!("\n\n{}{text}", crate::prompt::PARTNER);
+                let text = format!(
+                    "\n\n{}{text}{}",
+                    crate::prompt::PARTNER,
+                    crate::limits::COMPACTION_NOTE
+                );
                 self.session_context = Some((crate::prompt::wrap_context(&text), today));
                 self.context_skills = skills;
             }
@@ -1126,6 +1185,8 @@ impl Agent {
         let mut system_mode = self.mode;
         let mut requests = 0;
         self.hit_max_turns = false;
+        self.begin_turn();
+        let mut clock = crate::limits::Clock::default();
         let mut checks = self.start_checks().await;
         loop {
             if self.max_turns.is_some_and(|max| requests >= max) {
@@ -1145,6 +1206,7 @@ impl Agent {
             }
             self.main_context();
             self.sync_plan_reminder();
+            self.resource_reminders(&mut clock);
             // web_search is offered only with a way to search, which
             // depends on the provider (it can change between turns).
             let specs: Vec<ToolSpec>;
@@ -1401,6 +1463,13 @@ impl Agent {
                 self.check_mcp_servers(&l.profile)?;
                 Ok(l)
             });
+            // The foreground agents launched before it in this step run
+            // once all are launched: they count already.
+            let pending = runs.len();
+            let launch = launch.and_then(|l| {
+                self.check_spawn(pending)?;
+                Ok(l)
+            });
             let launch = match launch {
                 Ok(l) => l,
                 Err(e) => {
@@ -1478,6 +1547,7 @@ impl Agent {
     /// Runs the subagents of workflows: see [`ChildTemplate::workflow_child`].
     fn workflow_spawner(&self, tx: &mpsc::UnboundedSender<AgentEvent>) -> workflow::Spawner {
         let template = self.child_template();
+        let registry = self.subagents.clone();
         let tx = tx.clone();
         let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
         Arc::new(
@@ -1485,7 +1555,10 @@ impl Agent {
                 let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let child = template.workflow_child(&req);
                 let tx = tx.clone();
+                // Counts toward max_concurrent_subagents while it runs.
+                let running = registry.workflow_agent();
                 Box::pin(async move {
+                    let _running = running;
                     let id = format!("{WORKFLOW_AGENT}{n}");
                     let mut done =
                         run_subagent(child, req.prompt, id, req.progress, None, tx, cancel).await;
@@ -1538,11 +1611,15 @@ impl Agent {
         let registry = self.subagents.clone();
         let token = registry.start_workflow(&run.id, &run.name);
         let spawn = self.workflow_spawner(tx);
+        let caps = workflow::Caps {
+            limits: self.limits,
+            depth: self.depth,
+        };
         let tx = tx.clone();
         tokio::spawn(async move {
             let started = Instant::now();
             let id = run.id.clone();
-            let ended = workflow::execute(run, body, cache, spawn, token).await;
+            let ended = workflow::execute(run, body, cache, spawn, caps, token).await;
             let _ = tx.send(AgentEvent::Notice(format!(
                 "Workflow \u{201c}{}\u{201d} {}",
                 ended.run.name,
@@ -1797,6 +1874,7 @@ impl Agent {
         agent.http = self.http.clone();
         agent.ask_lock = self.ask_lock.clone();
         agent.session_tools = false;
+        agent.limits = self.limits;
         agent.specs.retain(|s| !control::is_tool(&s.name));
         agent.with_memory(self.memory_enabled)
     }
@@ -1880,6 +1958,8 @@ impl Agent {
             http: self.http.clone(),
             ask_lock: self.ask_lock.clone(),
             memory_enabled: self.memory_enabled,
+            depth: self.depth,
+            limits: self.limits,
         }
     }
 
@@ -2826,6 +2906,9 @@ pub(crate) struct ChildTemplate {
     http: reqwest::Client,
     ask_lock: Arc<tokio::sync::Mutex<()>>,
     memory_enabled: bool,
+    /// The depth of the agent that starts the subagents.
+    pub(crate) depth: usize,
+    pub(crate) limits: crate::limits::Limits,
 }
 
 impl ChildTemplate {
@@ -2893,6 +2976,8 @@ impl ChildTemplate {
         child.mcp = self.mcp.clone();
         child.http = self.http.clone();
         child.ask_lock = self.ask_lock.clone();
+        child.depth = self.depth + 1;
+        child.limits = self.limits;
         // As in ZCode, subagents don't get the project's memory; a custom
         // agent with `memory` gets its own.
         child.memory_enabled = self.memory_enabled;

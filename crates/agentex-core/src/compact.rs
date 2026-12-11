@@ -33,7 +33,13 @@ Be specific; keep names and paths exact. Do not invent anything not in the trans
 /// Should the history be compacted before the next request? `context_tokens`
 /// is the prompt size of the last request.
 pub fn needed(cfg: &ProviderConfig, context_tokens: u64) -> bool {
-    context_tokens > 0 && context_tokens + u64::from(cfg.max_tokens) > cfg.context_window / 10 * 9
+    context_tokens > 0 && context_tokens > limit(cfg)
+}
+
+/// The prompt size past which the history is compacted before the next
+/// request: room for a full response within 90% of the window.
+pub fn limit(cfg: &ProviderConfig) -> u64 {
+    (cfg.context_window / 10 * 9).saturating_sub(u64::from(cfg.max_tokens))
 }
 
 /// What an image counts as, in chars: about 1600 tokens, the most a

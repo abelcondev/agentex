@@ -260,6 +260,7 @@ impl Profile {
             context.push_str(m);
         }
         context.push_str(crate::prompt::SUBAGENT);
+        context.push_str(crate::limits::COMPACTION_NOTE);
         (system, crate::prompt::wrap_context(&context))
     }
 
@@ -700,6 +701,9 @@ struct State {
     calls: HashMap<String, String>,
     /// Bumped when the task list changes.
     signal: Option<crate::tasks::Signal>,
+    /// Workflow agents running now: they count toward
+    /// `max_concurrent_subagents` with the registered ones.
+    workflow_agents: usize,
 }
 
 impl State {
@@ -721,6 +725,16 @@ struct Task {
     /// The last thing its run produced, for its row in Tasks when it has no
     /// transcript to open.
     output: String,
+}
+
+/// A workflow agent counted as running: see [`Registry::workflow_agent`].
+pub(crate) struct WorkflowAgent(Registry);
+
+impl Drop for WorkflowAgent {
+    fn drop(&mut self) {
+        let mut s = self.0.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.workflow_agents = s.workflow_agents.saturating_sub(1);
+    }
 }
 
 impl Registry {
@@ -774,7 +788,28 @@ impl Registry {
         s.tasks.clear();
         s.claude.clear();
         s.shells.clear();
+        s.workflow_agents = 0;
         s.bump();
+    }
+
+    /// Subagents running now: registered ones (in the background or the
+    /// foreground of a turn) and workflow agents.
+    pub fn running_count(&self) -> usize {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.slots
+            .values()
+            .filter(|s| matches!(s, Slot::Running(_)))
+            .count()
+            + s.workflow_agents
+    }
+
+    /// Counts a workflow agent as running until the guard is dropped.
+    pub fn workflow_agent(&self) -> WorkflowAgent {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .workflow_agents += 1;
+        WorkflowAgent(self.clone())
     }
 
     /// Lists the background shells of subagent `id` (described as `title`)
