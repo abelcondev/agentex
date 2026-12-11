@@ -368,6 +368,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_results_reminder_does_not_shout() {
+        let text = format("q", None, Vec::new());
+        assert_eq!(crate::prompt::emphasis(&text), None, "{text}");
+    }
+
+    #[test]
     fn validates_input() {
         assert!(parse(&json!({ "query": "x" })).is_err());
         assert!(parse(&json!({})).is_err());

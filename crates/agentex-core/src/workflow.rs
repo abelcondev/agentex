@@ -932,6 +932,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_workflow_command_does_not_shout() {
+        let text = workflow_command("/workflow x").unwrap();
+        assert_eq!(crate::prompt::emphasis(&text), None, "{text}");
+    }
+
+    #[test]
     fn parses_dwf() {
         assert_eq!(parse_dwf("/dwf"), Some(Ok(Dwf::List)));
         assert_eq!(parse_dwf(" /dwf list "), Some(Ok(Dwf::List)));

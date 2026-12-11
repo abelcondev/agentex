@@ -391,8 +391,8 @@ There are several discrete types of memory that you can store in your memory sys
 </type>
 <type>
     <name>feedback</name>
-    <description>Guidance the user has given you about how to approach work — both what to avoid and what to keep doing. Record from failure AND success: if you only save corrections, you will avoid past mistakes but drift away from approaches the user has already validated, and may grow overly cautious.</description>
-    <when_to_save>Any time the user corrects your approach ("no not that", "don't", "stop doing X") OR confirms a non-obvious approach worked ("yes exactly", "perfect, keep doing that", accepting an unusual choice without pushback). Include *why* so you can judge edge cases later.</when_to_save>
+    <description>Guidance the user has given you about how to approach work — both what to avoid and what to keep doing. Record from failure and success: if you only save corrections, you will avoid past mistakes but drift away from approaches the user has already validated, and may grow overly cautious.</description>
+    <when_to_save>Any time the user corrects your approach ("no not that", "don't", "stop doing X") or confirms a non-obvious approach worked ("yes exactly", "perfect, keep doing that", accepting an unusual choice without pushback). Include *why* so you can judge edge cases later.</when_to_save>
     <how_to_use>Let these memories guide your behavior so that the user does not need to offer the same guidance twice.</how_to_use>
     <body_structure>Lead with the rule itself, then a **Why:** line (the reason the user gave) and a **How to apply:** line (when/where this guidance kicks in).</body_structure>
 </type>
@@ -411,7 +411,7 @@ There are several discrete types of memory that you can store in your memory sys
 </type>
 </types>
 
-## What NOT to save in memory
+## What not to save in memory
 
 - Code patterns, conventions, architecture, file paths, or project structure — these can be derived by reading the current project state.
 - Git history, recent changes, or who-changed-what — `git log` / `git blame` are authoritative.
@@ -472,6 +472,14 @@ Memory is one of several persistence mechanisms available to you. Memory can be 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_memory_prompts_explain_instead_of_shouting() {
+        let root = Path::new("/m/memory");
+        for text in [section(root), agent_prompt(root, Scope::User)] {
+            assert_eq!(crate::prompt::emphasis(&text), None, "{text}");
+        }
+    }
 
     #[test]
     fn project_root_is_stable_and_named() {
