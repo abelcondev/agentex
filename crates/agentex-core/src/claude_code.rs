@@ -298,6 +298,7 @@ pub async fn list_models(base_url: &str) -> Result<Vec<Model>> {
         mcp_servers: BTreeMap::new(),
         bridge: false,
         limits: Default::default(),
+        allowed: Vec::new(),
     };
     // Started like a session's engine, in the working directory it would
     // run in.
@@ -458,6 +459,10 @@ pub struct Options {
     /// [`crate::limits::Limits::claude_env`]): its `Agent` tool is off, so
     /// they only matter if it ever runs one.
     pub limits: crate::limits::Limits,
+    /// Commands it runs without asking, as Claude Code's rules
+    /// (`Bash(gh pr view:*)`): a task's (see
+    /// [`crate::permissions::task_commands`]).
+    pub allowed: Vec<String>,
 }
 
 /// The `--mcp-config` JSON of `servers`. Names keep letters, digits, `-` and
@@ -531,11 +536,15 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
     .into();
     args.push(mcp_config(&options.mcp_servers, options.bridge).to_string());
     args.extend(["--disallowedTools".into(), "Agent".into()]);
+    let mut allowed = options.allowed.clone();
     if options.bridge {
-        args.extend([
-            "--allowedTools".into(),
-            format!("{},{}", crate::bridge::AGENT, crate::bridge::SEND),
-        ]);
+        allowed.splice(
+            0..0,
+            [crate::bridge::AGENT.into(), crate::bridge::SEND.into()],
+        );
+    }
+    if !allowed.is_empty() {
+        args.extend(["--allowedTools".into(), allowed.join(",")]);
     }
     let model = options.model.trim();
     if !model.is_empty() && model != "default" {
@@ -1795,6 +1804,12 @@ impl Agent {
         if self.subagent.is_none() {
             options.append_prompt = Some(crate::prompt::PARTNER.to_string());
         }
+        if let Some((branch, _)) = self.task() {
+            options.allowed = crate::permissions::task_commands(branch)
+                .into_iter()
+                .map(|c| format!("Bash({c})"))
+                .collect();
+        }
         options
     }
 
@@ -2035,6 +2050,16 @@ impl Agent {
                     .into(),
             ));
         }
+        // The checks that still failed last turn go with the next message,
+        // for Claude only; a task's definition of done with its first.
+        let reminders: Vec<String> = if record {
+            self.claude_task_reminder()
+                .into_iter()
+                .chain(self.checks_reminder.take())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let engine = self.claude.as_mut().expect("started above");
         // What Claude Code wrote since the last turn was read (a turn of its
         // own that is running, say) is read as part of this one: its
@@ -2045,17 +2070,10 @@ impl Agent {
         engine.interrupted = false;
         engine.taken_back = false;
         engine.interrupt_id = None;
-        // The checks that still failed last turn go with the next message,
-        // for Claude only.
-        let reminder = if record {
-            self.checks_reminder.take()
-        } else {
-            None
-        };
-        let sent = match reminder {
-            Some(r) => format!("{text}\n\n{r}"),
-            None => text.to_string(),
-        };
+        let sent = std::iter::once(text.to_string())
+            .chain(reminders)
+            .collect::<Vec<_>>()
+            .join("\n\n");
         engine.write(&user_message(&sent, images, &uuid)).await?;
         if record {
             self.record_prompt(text, images);
@@ -2065,6 +2083,23 @@ impl Agent {
             bridge: self.claude_state.bridge.clone(),
         };
         self.claude_read_turn(None, &turn, cancel).await
+    }
+
+    /// A task's definition of done, as a reminder for the first prompt of
+    /// the conversation: Claude Code's system prompt gets only what is the
+    /// same for every session, so its cache is shared. Later prompts don't
+    /// repeat it; Claude Code keeps it in its conversation (a resumed one
+    /// already has it).
+    pub(crate) fn claude_task_reminder(&self) -> Option<String> {
+        if self.history.iter().any(|m| m.role == Role::User) {
+            return None;
+        }
+        let (branch, _) = self.task()?;
+        Some(format!(
+            "{}{}\n</system-reminder>",
+            crate::prompt::REMINDER_TAG,
+            crate::prompt::task_section(branch).replacen("\n\n", "\n", 1)
+        ))
     }
 
     /// Whether `msg` starts a turn Claude Code runs by itself: the first
@@ -2823,6 +2858,43 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_hears_what_done_means_with_the_first_prompt_only() {
+        let dir = std::env::temp_dir().join(format!("agentex-task-claude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (main_dir, wt) = crate::worktree::task_fixture(&dir);
+        let claude = crate::config::ProviderConfig::new(
+            "claude-code",
+            crate::config::ApiKind::ClaudeCode,
+            "claude",
+            "opus",
+        );
+        let mut task = Agent::new(claude.clone(), wt);
+        let reminder = task.claude_task_reminder().unwrap();
+        assert!(reminder.starts_with(crate::prompt::REMINDER_TAG));
+        assert_eq!(reminder.matches("This session is a task").count(), 1);
+        // The system prompt stays the one every session shares.
+        let o = task.claude_options();
+        assert_eq!(o.append_prompt.as_deref(), Some(crate::prompt::PARTNER));
+        assert!(
+            o.allowed
+                .contains(&"Bash(git push -u origin t)".to_string())
+        );
+        task.record_prompt("go", &[]);
+        assert_eq!(task.claude_task_reminder(), None);
+        let general = crate::subagents::Catalog::built_in()
+            .find(crate::subagents::GENERAL)
+            .unwrap()
+            .clone();
+        let child = Agent::new(claude.clone(), task.cwd.clone());
+        let child = child.subagent_for("task".into(), general);
+        assert_eq!(child.claude_task_reminder(), None);
+        assert!(child.claude_options().allowed.is_empty());
+        let normal = Agent::new(claude, main_dir);
+        assert_eq!(normal.claude_task_reminder(), None);
+        assert!(normal.claude_options().allowed.is_empty());
+    }
+
+    #[test]
     fn claude_gets_the_caps_in_its_environment() {
         let provider = crate::config::ProviderConfig::new(
             "claude-code",
@@ -2885,6 +2957,7 @@ mod tests {
             )]),
             bridge: true,
             limits: Default::default(),
+            allowed: vec!["Bash(gh pr view:*)".into()],
         };
         let a = args(&options, Mode::Bypass, Some("abc"));
         assert!(a.windows(2).any(|w| w == ["--model", "opus"]));
@@ -2907,7 +2980,7 @@ mod tests {
         assert!(a.windows(2).any(|w| w
             == [
                 "--allowedTools",
-                "mcp__agentex__agent,mcp__agentex__send_message"
+                "mcp__agentex__agent,mcp__agentex__send_message,Bash(gh pr view:*)"
             ]));
         assert!(
             a.windows(2)

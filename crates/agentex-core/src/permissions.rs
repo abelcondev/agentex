@@ -189,6 +189,41 @@ impl Permissions {
     }
 }
 
+/// The shell commands a task session on `branch` runs without asking (see
+/// [`crate::worktree::task_branch`]), as `bash(...)` content: pushing its
+/// own branch, opening its PR and reading the PR's checks and CI logs.
+/// Starting a task is the user's go-ahead to carry it to a PR (the
+/// definition of done in [`crate::prompt::task_section`]).
+///
+/// Each is narrow: the push is exact (no refspec, no `--force`, no other
+/// branch or remote) and the rest create a PR or only read. They apply
+/// like an allow rule: the user's deny and ask rules still win, plan mode
+/// still refuses, and a compound command is allowed only if every part is.
+pub fn task_commands(branch: &str) -> Vec<String> {
+    let mut out: Vec<String> = ["", "-u ", "--set-upstream "]
+        .iter()
+        .map(|flag| format!("git push {flag}origin {branch}"))
+        .collect();
+    out.extend(
+        ["gh pr create", "gh pr checks", "gh pr view", "gh run view"].map(|c| format!("{c}:*")),
+    );
+    out
+}
+
+/// [`task_commands`] as agentex's allow rules.
+pub fn task_rules(branch: &str) -> Permissions {
+    Permissions {
+        allow: task_commands(branch)
+            .into_iter()
+            .map(|c| Rule {
+                tool: "bash".into(),
+                content: Some(c),
+            })
+            .collect(),
+        ..Permissions::default()
+    }
+}
+
 /// The rules "always allow in this project" saves for a call: for a shell
 /// command, its command prefixes (`git status:*`) when they can be told
 /// apart safely, else the exact command; for other tools the exact main
@@ -738,6 +773,45 @@ mod tests {
 
     fn allows(p: &Permissions, name: &str, input: Value) -> bool {
         p.matches(Behavior::Allow, name, &input, Path::new("/proj"))
+    }
+
+    #[test]
+    fn task_rules_allow_only_its_own_push_and_pr_commands() {
+        let p = task_rules("fix-login");
+        let ok = |cmd: &str| allows(&p, "bash", json!({ "command": cmd }));
+        for cmd in [
+            "git push origin fix-login",
+            "git push -u origin fix-login",
+            "git push --set-upstream origin fix-login",
+            "gh pr create --title \"Fix login\" --body 'What and why'",
+            "gh pr checks 12 --watch",
+            "gh pr view 12 --comments",
+            "gh run view 99 --log-failed",
+            "git push -u origin fix-login && gh pr checks --watch",
+        ] {
+            assert!(ok(cmd), "{cmd}");
+        }
+        for cmd in [
+            "git push",
+            "git push origin main",
+            "git push -f origin fix-login",
+            "git push --force origin fix-login",
+            "git push origin fix-login --force",
+            "git push origin fix-login:main",
+            "git push origin +fix-login",
+            "git push upstream fix-login",
+            "git push origin fix-login other",
+            "gh pr merge 12",
+            "gh pr create --body \"$(cat notes)\"",
+            "git push origin fix-login; rm -rf ~",
+        ] {
+            assert!(!ok(cmd), "{cmd}");
+        }
+        assert!(!allows(
+            &p,
+            "write",
+            json!({ "path": "/proj/x", "content": "" })
+        ));
     }
 
     #[test]
