@@ -6,6 +6,8 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub const TIMEOUT_SECS: u64 = 5;
+/// Output kept per stream by [`run_timed`] and [`run_timed_for`].
+pub const OUTPUT_CAP: usize = 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Worktree {
@@ -96,7 +98,17 @@ pub fn run_timed(command: Command) -> Result<ProcessOutput, String> {
 }
 
 /// [`run_timed`] with its own deadline, for slower commands such as a fetch.
-pub fn run_timed_for(mut command: Command, timeout: Duration) -> Result<ProcessOutput, String> {
+pub fn run_timed_for(command: Command, timeout: Duration) -> Result<ProcessOutput, String> {
+    run_timed_capped(command, timeout, OUTPUT_CAP)
+}
+
+/// [`run_timed_for`] keeping up to `cap` bytes of each stream, for commands
+/// with long output such as `gh issue view --json`.
+pub fn run_timed_capped(
+    mut command: Command,
+    timeout: Duration,
+    cap: usize,
+) -> Result<ProcessOutput, String> {
     use std::os::unix::process::CommandExt;
     command
         .stdin(Stdio::null())
@@ -106,8 +118,8 @@ pub fn run_timed_for(mut command: Command, timeout: Duration) -> Result<ProcessO
     let mut child = command.spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let out_thread = std::thread::spawn(|| drain_capped(stdout));
-    let err_thread = std::thread::spawn(|| drain_capped(stderr));
+    let out_thread = std::thread::spawn(move || drain_capped(stdout, cap));
+    let err_thread = std::thread::spawn(move || drain_capped(stderr, cap));
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -141,24 +153,26 @@ pub fn run_timed_for(mut command: Command, timeout: Duration) -> Result<ProcessO
 }
 
 /// Retains bounded output while continuing to drain the pipe. A full output
-/// buffer must never block git or leave its reader threads stuck.
-fn drain_capped(reader: impl Read + Send + 'static) -> String {
+/// buffer must never block git or leave its reader threads stuck. The bytes
+/// are decoded once, at the end, so a character split across reads stays
+/// whole.
+fn drain_capped(reader: impl Read + Send + 'static, cap: usize) -> String {
     let mut reader = reader;
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     let mut buffer = [0u8; 8192];
     loop {
         match reader.read(&mut buffer) {
             Ok(0) => break,
-            Ok(n) if text.len() < 1024 * 1024 => {
-                let end = n.min(1024 * 1024 - text.len());
-                text.push_str(&String::from_utf8_lossy(&buffer[..end]));
+            Ok(n) if bytes.len() < cap => {
+                let end = n.min(cap - bytes.len());
+                bytes.extend_from_slice(&buffer[..end]);
             }
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    text
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 #[cfg(test)]
@@ -176,6 +190,32 @@ mod tests {
         assert!(!out.success);
         assert_eq!(out.stderr.trim(), "boom");
     }
+    /// Hands out its bytes in reads of the given sizes.
+    struct Chunks(Vec<Vec<u8>>);
+
+    impl Read for Chunks {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+            let chunk = self.0.remove(0);
+            buf[..chunk.len()].copy_from_slice(&chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    #[test]
+    fn characters_split_across_reads_stay_whole() {
+        // "ñ" and "🚀" straddle the end of a full 8 KiB read.
+        let text = format!("{}ñ{}🚀 done", "a".repeat(8191), "b".repeat(8189));
+        let bytes = text.as_bytes();
+        let chunks = bytes.chunks(8192).map(<[u8]>::to_vec).collect();
+        assert_eq!(drain_capped(Chunks(chunks), OUTPUT_CAP), text);
+        // The cap counts bytes and keeps reading to the end.
+        let chunks = bytes.chunks(8192).map(<[u8]>::to_vec).collect();
+        assert_eq!(drain_capped(Chunks(chunks), 10), "aaaaaaaaaa");
+    }
+
     #[test]
     fn runner_times_out() {
         let err =

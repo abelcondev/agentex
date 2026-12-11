@@ -2,8 +2,8 @@
 //! notification inbox behind the bell, the unread mark in the sidebar, and
 //! the sounds.
 //!
-//! Like ZCode, a task notifies when it finishes, fails, or waits on a
-//! permission, question or plan, and only when the user isn't looking at it:
+//! Like ZCode, a task notifies when it finishes or starts needing the user
+//! (see [`crate::attention`]), and only when the user isn't looking at it:
 //! another task is open, or the window isn't active. Unlike ZCode, the
 //! notices stay in the app (the bell), not in macOS's Notification Center.
 
@@ -13,30 +13,26 @@ use std::time::{Duration, Instant};
 
 use agentex_core::config::Sounds;
 
+use crate::attention::Status;
+
 /// Notices kept in the inbox; older ones drop off.
 const MAX_NOTICES: usize = 50;
 /// Sounds closer than this play once.
 const SOUND_GAP: Duration = Duration::from_secs(1);
 const SYSTEM_SOUNDS: &str = "/System/Library/Sounds";
 
-/// How a turn the user didn't see ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    Done,
-    Failed,
-}
-
-/// A finished turn, in the inbox.
+/// A finished turn, or a task that started needing the user, in the inbox.
 #[derive(Clone, Debug)]
 pub(crate) struct Notice {
     pub(crate) session_id: String,
-    pub(crate) outcome: Outcome,
+    /// The state it reached: Done, or one that needs the user.
+    pub(crate) status: Status,
     /// Milliseconds since the epoch, like `SessionMeta::updated_at`.
     pub(crate) at: u64,
     pub(crate) read: bool,
 }
 
-/// The finished turns, newest first: one per session, the latest.
+/// The notices, newest first: one per session, the latest.
 #[derive(Default)]
 pub(crate) struct Inbox {
     notices: Vec<Notice>,
@@ -48,13 +44,13 @@ impl Inbox {
     }
 
     /// Adds an unread notice for `session_id`, replacing its older one.
-    pub(crate) fn push(&mut self, session_id: &str, outcome: Outcome, at: u64) {
+    pub(crate) fn push(&mut self, session_id: &str, status: Status, at: u64) {
         self.notices.retain(|n| n.session_id != session_id);
         self.notices.insert(
             0,
             Notice {
                 session_id: session_id.to_string(),
-                outcome,
+                status,
                 at,
                 read: false,
             },
@@ -62,14 +58,15 @@ impl Inbox {
         self.notices.truncate(MAX_NOTICES);
     }
 
-    /// The outcome the user hasn't seen yet for `session_id`.
-    pub(crate) fn unread(&self, session_id: &str) -> Option<Outcome> {
+    /// The state the user hasn't seen yet for `session_id`.
+    pub(crate) fn unread(&self, session_id: &str) -> Option<Status> {
         self.notices
             .iter()
             .find(|n| n.session_id == session_id && !n.read)
-            .map(|n| n.outcome)
+            .map(|n| n.status)
     }
 
+    #[cfg(test)]
     pub(crate) fn unread_count(&self) -> usize {
         self.notices.iter().filter(|n| !n.read).count()
     }
@@ -109,15 +106,6 @@ pub(crate) enum Cue {
     Failed,
     /// A permission, question or plan waits.
     Attention,
-}
-
-impl From<Outcome> for Cue {
-    fn from(o: Outcome) -> Self {
-        match o {
-            Outcome::Done => Cue::Done,
-            Outcome::Failed => Cue::Failed,
-        }
-    }
 }
 
 /// The file `cue` plays with `sounds`, if any.
@@ -209,24 +197,24 @@ mod tests {
     #[test]
     fn one_notice_per_session_newest_first() {
         let mut inbox = Inbox::default();
-        inbox.push("a", Outcome::Done, 1);
-        inbox.push("b", Outcome::Failed, 2);
-        inbox.push("a", Outcome::Failed, 3);
+        inbox.push("a", Status::Done, 1);
+        inbox.push("b", Status::Blocked, 2);
+        inbox.push("a", Status::Blocked, 3);
         let ids: Vec<_> = inbox
             .notices()
             .iter()
             .map(|n| n.session_id.as_str())
             .collect();
         assert_eq!(ids, ["a", "b"]);
-        assert_eq!(inbox.unread("a"), Some(Outcome::Failed));
+        assert_eq!(inbox.unread("a"), Some(Status::Blocked));
         assert_eq!(inbox.unread_count(), 2);
     }
 
     #[test]
     fn reading_clears_the_mark_but_keeps_the_notice() {
         let mut inbox = Inbox::default();
-        inbox.push("a", Outcome::Done, 1);
-        inbox.push("b", Outcome::Done, 2);
+        inbox.push("a", Status::Done, 1);
+        inbox.push("b", Status::Done, 2);
         assert!(inbox.mark_read("a"));
         assert!(!inbox.mark_read("a"));
         assert_eq!(inbox.unread("a"), None);
@@ -241,7 +229,7 @@ mod tests {
     fn the_inbox_is_capped() {
         let mut inbox = Inbox::default();
         for i in 0..(MAX_NOTICES + 5) {
-            inbox.push(&i.to_string(), Outcome::Done, i as u64);
+            inbox.push(&i.to_string(), Status::Done, i as u64);
         }
         assert_eq!(inbox.notices().len(), MAX_NOTICES);
         assert_eq!(inbox.notices()[0].session_id, (MAX_NOTICES + 4).to_string());

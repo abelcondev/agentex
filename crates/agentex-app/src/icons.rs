@@ -54,7 +54,11 @@ icon_assets!(
         BellOff,
         BellRing,
         Volume2,
-        Users
+        Users,
+        MessageCircleQuestionMark,
+        ClipboardList,
+        CircleAlert,
+        GitMerge
     ]
 );
 

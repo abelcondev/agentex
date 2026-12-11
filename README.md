@@ -390,6 +390,16 @@ or in `worktrees_dir` from the config file (or `AGENTEX_WORKTREES_DIR`).
 In the sidebar the task is listed under its project, with its branch in the
 row's hover card.
 
+Each task's row shows its state: working, has a question (a permission or
+question card, or a last reply that asks you something), plan to approve,
+blocked (the last turn failed, or the PR's checks fail), PR ready to merge
+(open, no conflicts, every check green), or merged. The PR is read with your
+own `gh`, every few minutes and again after each turn (until that read lands,
+the task shows no PR state). **Needs you**, at the top of the task list, lists
+the tasks waiting on you, and the bell gets a notice when a task you aren't
+looking at starts waiting on you. The bell counts every task waiting on you,
+so it stays on while a PR is ready to merge, until you merge it.
+
 **End task…** in the task's menu (or `agentex --end-task [PATH]`) removes
 the worktree after confirming, files git ignores there (such as
 `.env.local`) included. What would be lost for good, uncommitted changes or
