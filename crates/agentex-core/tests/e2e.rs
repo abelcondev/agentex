@@ -6495,3 +6495,68 @@ async fn checks_wait_for_background_agents_to_finish() {
     );
     assert!(dir.path().join("ran").exists());
 }
+
+/// A repository whose `main` agentex just brought up to date from origin,
+/// as `keep_current` records it for the agent's next turn.
+fn branch_updated_from_main(dir: &Path) {
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "first"]);
+    git(&[
+        "config",
+        "branch.main.agentex-main",
+        "merged 0123456789abcdef fedcba9876543210",
+    ]);
+}
+
+#[tokio::test]
+async fn an_update_from_main_reaches_the_model_once() {
+    let dir = TempDir::new();
+    branch_updated_from_main(dir.path());
+    let mock = MockProvider::start(vec![text_reply("ok"), text_reply("ok again")]).await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (agent, _) = run_turn(agent, "go on", no_permissions).await;
+    let first = user_texts(&mock, 0);
+    assert!(
+        first
+            .iter()
+            .any(|t| t.contains("agentex merged origin/main (01234567)") && t.contains("checks")),
+        "{first:?}"
+    );
+    let (_, _) = run_turn(agent, "and then", no_permissions).await;
+    let second = user_texts(&mock, 1);
+    let told = |texts: &[String]| {
+        texts
+            .iter()
+            .filter(|t| t.contains("agentex merged"))
+            .count()
+    };
+    assert_eq!(told(&second), 1, "only the first prompt carries it");
+}
+
+#[tokio::test]
+async fn claude_code_hears_of_an_update_from_main_too() {
+    let dir = TempDir::new();
+    branch_updated_from_main(dir.path());
+    let agent = fake_claude(&dir, FAKE_CLAUDE_EDITS);
+    let (agent, _) = run_turn(agent, "go on", no_permissions).await;
+    let (_, _) = run_turn(agent, "and then", no_permissions).await;
+    let prompts = std::fs::read_to_string(dir.path().join("prompts.log")).unwrap();
+    let prompts: Vec<&str> = prompts.lines().collect();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    assert!(
+        prompts[0].contains("go on") && prompts[0].contains("agentex merged origin/main"),
+        "{}",
+        prompts[0]
+    );
+    assert!(!prompts[1].contains("agentex merged"), "{}", prompts[1]);
+}

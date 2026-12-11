@@ -140,6 +140,7 @@ struct FileConfig {
     #[serde(default)]
     appearance: Appearance,
     check_updates: Option<bool>,
+    keep_tasks_current: Option<bool>,
     #[serde(default)]
     sounds: Sounds,
     #[serde(default)]
@@ -232,6 +233,10 @@ pub struct Config {
     /// Whether the app looks for new releases by itself
     /// (`check_updates = false` turns it off); the CLI ignores it.
     pub check_updates: bool,
+    /// Whether the app merges main into idle task branches when it moves
+    /// (`keep_tasks_current = false` turns it off); see
+    /// [`crate::keep_current`]. The CLI ignores it.
+    pub keep_tasks_current: bool,
     /// The app's notification sounds; the CLI ignores them.
     pub sounds: Sounds,
     /// Model and effort per subagent type, by type name (`[agents]`).
@@ -482,6 +487,7 @@ impl Config {
             followup: file.followup,
             memory: file.memory.unwrap_or(true),
             check_updates: file.check_updates.unwrap_or(true),
+            keep_tasks_current: file.keep_tasks_current.unwrap_or(true),
             appearance: file.appearance,
             sounds: file.sounds,
             agents: file.agents,
@@ -518,6 +524,14 @@ impl Config {
         let path = config_path();
         let mut doc = read_doc(&path)?;
         doc["check_updates"] = toml_edit::value(on);
+        write_doc(&path, &doc)
+    }
+
+    /// Writes `keep_tasks_current = <on>` to the config file, keeping the rest.
+    pub fn save_keep_tasks_current(on: bool) -> Result<()> {
+        let path = config_path();
+        let mut doc = read_doc(&path)?;
+        doc["keep_tasks_current"] = toml_edit::value(on);
         write_doc(&path, &doc)
     }
 
@@ -1214,6 +1228,7 @@ mod tests {
             memory: true,
             appearance: Default::default(),
             check_updates: true,
+            keep_tasks_current: true,
             sounds: Default::default(),
             agents: Default::default(),
             limits: Default::default(),

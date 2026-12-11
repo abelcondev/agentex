@@ -360,6 +360,11 @@ pub struct Agent {
     /// What the model is told with the next prompt, either engine, after the
     /// checks still failed at the last round.
     pub(crate) checks_reminder: Option<String>,
+    /// What the model is told with the next prompt, either engine, after
+    /// agentex merged main into the task's branch or found it conflicts
+    /// (see [`crate::keep_current`]). Kept across `/clear`: it is about the
+    /// branch, not the conversation.
+    pub(crate) update_reminder: Option<String>,
     /// The only skills a subagent may load; `None` for all.
     skill_filter: Option<Vec<String>>,
     /// Messages sent during the turn; guides join it (the main agent's, from
@@ -471,6 +476,7 @@ impl Agent {
             turn_edited: false,
             checks_deferred: None,
             checks_reminder: None,
+            update_reminder: None,
             skill_filter: None,
             inbox: None,
             task_model: Arc::default(),
@@ -825,6 +831,9 @@ impl Agent {
             self.review_command(&focus, images.len(), tx);
             return true;
         }
+        if let Some(r) = crate::keep_current::take_reminder_async(&self.cwd).await {
+            self.update_reminder = Some(r);
+        }
         if self.provider.api == crate::config::ApiKind::ClaudeCode {
             return self.run_claude_code(prompt, images, tx, cancel).await;
         }
@@ -929,6 +938,7 @@ impl Agent {
             .into_iter()
             .chain(std::mem::take(&mut self.pending_context))
             .chain(self.checks_reminder.take())
+            .chain(self.update_reminder.take())
             .chain(hooks::context_text(
                 HookEvent::UserPromptSubmit,
                 &out.contexts,

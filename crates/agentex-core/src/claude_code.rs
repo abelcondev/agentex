@@ -2045,10 +2045,16 @@ impl Agent {
         engine.interrupted = false;
         engine.taken_back = false;
         engine.interrupt_id = None;
-        // The checks that still failed last turn go with the next message,
-        // for Claude only.
+        // The checks that still failed last turn, and an update of the
+        // task's branch from main, go with the next message, for Claude only.
         let reminder = if record {
-            self.checks_reminder.take()
+            let parts: Vec<String> = self
+                .checks_reminder
+                .take()
+                .into_iter()
+                .chain(self.update_reminder.take())
+                .collect();
+            (!parts.is_empty()).then(|| parts.join("\n\n"))
         } else {
             None
         };

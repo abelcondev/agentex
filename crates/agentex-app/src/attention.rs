@@ -124,6 +124,8 @@ pub(crate) struct Signals {
     /// A finished turn the user hasn't seen.
     pub(crate) unread: bool,
     pub(crate) pr: Option<PrState>,
+    /// The task's branch conflicts with main (see [`crate::keep_current`]).
+    pub(crate) main_conflict: bool,
 }
 
 /// The task's state; `None` is idle.
@@ -140,6 +142,9 @@ pub(crate) fn derive(s: Signals) -> Option<Status> {
         Some(TurnEnd::Failed) => return Some(Status::Blocked),
         Some(TurnEnd::Question) => return Some(Status::Question),
         _ => {}
+    }
+    if s.main_conflict {
+        return Some(Status::Blocked);
     }
     match s.pr {
         Some(PrState::Failing) => return Some(Status::Blocked),
@@ -511,6 +516,7 @@ impl AgentexApp {
             turn_end: self.turn_ends.get(id).copied(),
             unread: self.inbox.unread(id) == Some(Status::Done),
             pr: cwd.and_then(|c| self.pr_for(c)).map(|p| p.state),
+            main_conflict: cwd.is_some_and(|c| self.main_conflict(c).is_some()),
         })
     }
 
@@ -524,7 +530,11 @@ impl AgentexApp {
                 .unwrap_or_else(|| "Asks you a question".into()),
             Status::Blocked => match self.turn_ends.get(id) {
                 Some(TurnEnd::Failed) => "Blocked: the last turn failed".into(),
-                _ => pr().map_or_else(|| "Blocked".into(), Pr::describe),
+                _ => match self.cwd_of(id).and_then(|c| self.main_conflict(c)) {
+                    Some([]) => "Blocked: conflicts with main".into(),
+                    Some(files) => format!("Blocked: conflicts with main in {}", files.join(", ")),
+                    None => pr().map_or_else(|| "Blocked".into(), Pr::describe),
+                },
             },
             Status::PrReady | Status::Merged => {
                 pr().map_or_else(|| status.label().into(), Pr::describe)
@@ -742,11 +752,17 @@ impl AgentexApp {
         }
     }
 
-    /// Reads stale pull requests every [`PR_TICK`], for as long as the app runs.
+    /// Reads stale pull requests every [`PR_TICK`], for as long as the app
+    /// runs, and keeps task branches current with main (see
+    /// [`crate::keep_current`]) on the same tick.
     pub(crate) fn watch_prs(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                if this.update(cx, |this, cx| this.refresh_prs(cx)).is_err() {
+                let tick = this.update(cx, |this, cx| {
+                    this.refresh_prs(cx);
+                    this.refresh_main(cx);
+                });
+                if tick.is_err() {
                     break;
                 }
                 cx.background_executor().timer(PR_TICK).await;
@@ -778,6 +794,7 @@ mod tests {
             turn_end: Some(TurnEnd::Failed),
             unread: true,
             pr: pr(PrState::Ready),
+            main_conflict: true,
         };
         assert_eq!(derive(s(Some(Card::Permission))), Some(Status::Question));
         assert_eq!(derive(s(Some(Card::Question))), Some(Status::Question));
@@ -793,6 +810,7 @@ mod tests {
             turn_end,
             unread,
             pr,
+            main_conflict: false,
         };
         let failed = Some(TurnEnd::Failed);
         let asked = Some(TurnEnd::Question);
@@ -820,6 +838,31 @@ mod tests {
         assert_eq!(derive(s(done, pr(PrState::Open), true)), Some(Status::Done));
         assert_eq!(derive(s(done, pr(PrState::Closed), false)), None);
         assert_eq!(derive(s(None, None, false)), None);
+    }
+
+    #[test]
+    fn a_conflict_with_main_blocks_an_idle_task() {
+        let s = |running, turn_end, pr| Signals {
+            running,
+            turn_end,
+            pr,
+            main_conflict: true,
+            ..Signals::default()
+        };
+        assert_eq!(
+            derive(s(false, None, pr(PrState::Ready))),
+            Some(Status::Blocked)
+        );
+        assert_eq!(
+            derive(s(false, Some(TurnEnd::Done), None)),
+            Some(Status::Blocked)
+        );
+        // A question still comes first, and a running agent is working on it.
+        assert_eq!(
+            derive(s(false, Some(TurnEnd::Question), None)),
+            Some(Status::Question)
+        );
+        assert_eq!(derive(s(true, None, None)), Some(Status::Working));
     }
 
     #[test]

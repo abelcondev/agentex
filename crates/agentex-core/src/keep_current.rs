@@ -1,0 +1,915 @@
+//! Keeping task branches current with main. When the remote's default
+//! branch moves (a pull request merged), each idle task branch gets it
+//! merged in, so the task's own pull request stays easy to merge. A merge
+//! never rewrites history: no rebase, no force push. A conflict is undone at
+//! once, leaving the worktree as it was, and goes to the task's own agent,
+//! which has the context to resolve it.
+//!
+//! Only branches agentex made for a task (see [`crate::worktree::create`])
+//! are touched, in their own linked worktree, and only when nothing is
+//! uncommitted there and no merge or rebase is under way. Whether the task's
+//! agent is running is the caller's to know: the app skips those.
+//!
+//! What happened is kept in the branch's git config, so the agent's next
+//! turn, in either engine and in the app or the CLI, gets a reminder: see
+//! [`take_reminder`].
+
+use std::path::{Path, PathBuf};
+
+use crate::prompt::REMINDER_TAG;
+use crate::worktree::{
+    FETCH_TIMEOUT, base_ref, git, git_for, git_ok, has_origin, head_of, is_merged, task_key,
+};
+
+/// The git config key that remembers the last update of a task branch for
+/// its agent: `merged <base> <head>[ pushed]`, or `conflict <base>[ told]`.
+fn state_key(branch: &str) -> String {
+    format!("branch.{branch}.agentex-main")
+}
+
+/// The files that conflicted, one value each.
+fn files_key(branch: &str) -> String {
+    format!("branch.{branch}.agentex-main-files")
+}
+
+/// Why a worktree was left alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    /// The project's own checkout, a detached checkout, or a branch agentex
+    /// didn't make for a task.
+    NotTask,
+    /// Uncommitted changes, untracked files included.
+    Dirty,
+    /// A merge, rebase, cherry-pick, revert or bisect is under way.
+    InProgress,
+    /// No `origin` with a default branch to follow.
+    NoBase,
+    /// The branch's work is already in main (squash-merged): nothing to keep
+    /// current.
+    Merged,
+}
+
+impl Skip {
+    pub fn describe(self) -> &'static str {
+        match self {
+            Skip::NotTask => "not a task branch agentex made",
+            Skip::Dirty => "it has uncommitted changes",
+            Skip::InProgress => "a merge or rebase is under way there",
+            Skip::NoBase => "origin has no main branch to follow",
+            Skip::Merged => "its work is already in main",
+        }
+    }
+}
+
+/// What [`update`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The branch already has everything in main.
+    Current,
+    Updated {
+        branch: String,
+        /// What was merged in, e.g. `origin/main`.
+        base: String,
+        /// False for a fast-forward: the branch had no commits of its own.
+        merge_commit: bool,
+        /// Whether the result was pushed; `Some(Err)` when the push failed.
+        pushed: Option<Result<(), String>>,
+    },
+    /// Merging conflicts; the merge was undone.
+    Conflict {
+        branch: String,
+        base: String,
+        files: Vec<String>,
+    },
+    Skipped(Skip),
+}
+
+/// How [`update`] goes about it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Options {
+    /// Fetch origin first (the app fetches once per repository instead).
+    pub fetch: bool,
+    /// Push the updated branch to its remote branch, if it has one. Only for
+    /// a branch with an open pull request: its checks then run on the merge.
+    pub push: bool,
+    /// Try again a merge that conflicted with this same main commit.
+    pub retry: bool,
+}
+
+/// What git leaves behind while one of these is under way.
+const IN_PROGRESS: [&str; 6] = [
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "rebase-merge",
+    "rebase-apply",
+];
+
+fn in_progress(path: &Path) -> bool {
+    IN_PROGRESS.iter().any(|name| {
+        git(
+            path,
+            &["rev-parse", "--path-format=absolute", "--git-path", name],
+        )
+        .is_ok_and(|p| Path::new(p.trim()).exists())
+    })
+}
+
+/// `git status --porcelain` with untracked files; ignored files don't count.
+fn status(path: &Path) -> Result<String, String> {
+    git(path, &["status", "--porcelain", "--untracked-files=normal"])
+}
+
+/// A task worktree's folder and branch, or why it isn't one.
+fn task_of(path: &Path) -> Result<Result<(PathBuf, String), Skip>, String> {
+    let dirs = git(
+        path,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    )
+    .map_err(|_| format!("{} is not in a git repository", path.display()))?;
+    let mut lines = dirs.lines();
+    if lines.next() == lines.next() {
+        // The project's own checkout is the user's.
+        return Ok(Err(Skip::NotTask));
+    }
+    let top = PathBuf::from(git(path, &["rev-parse", "--show-toplevel"])?.trim());
+    let Some(branch) = branch_of(&top) else {
+        return Ok(Err(Skip::NotTask));
+    };
+    if !is_task(&top, &branch) {
+        return Ok(Err(Skip::NotTask));
+    }
+    Ok(Ok((top, branch)))
+}
+
+fn branch_of(path: &Path) -> Option<String> {
+    git(path, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .map(|b| b.trim().to_string())
+        .filter(|b| !b.is_empty())
+}
+
+fn is_task(path: &Path, branch: &str) -> bool {
+    git(path, &["config", "--get", &task_key(branch)]).is_ok_and(|v| v.trim() == "true")
+}
+
+fn rev(path: &Path, name: &str) -> Result<String, String> {
+    git(path, &["rev-parse", "--verify", "--quiet", name]).map(|s| s.trim().to_string())
+}
+
+fn ancestor(path: &Path, a: &str, b: &str) -> bool {
+    git_ok(path, &["merge-base", "--is-ancestor", a, b])
+}
+
+/// Fetches origin in `dir`'s repository when its default branch moved there
+/// since the last fetch, asking the remote first (`git ls-remote`, cheaper
+/// than a fetch). Returns whether it fetched.
+pub fn fetch_if_moved(dir: &Path) -> Result<bool, String> {
+    if !has_origin(dir) {
+        return Ok(false);
+    }
+    let Some(base) = base_ref(dir) else {
+        crate::worktree::fetch(dir)?;
+        return Ok(true);
+    };
+    let name = base.strip_prefix("origin/").unwrap_or(&base);
+    let remote = git_for(
+        dir,
+        &[
+            "ls-remote",
+            "--quiet",
+            "origin",
+            &format!("refs/heads/{name}"),
+        ],
+        FETCH_TIMEOUT,
+    )?;
+    let remote = remote.split_whitespace().next().unwrap_or("");
+    if !remote.is_empty() && rev(dir, &base).is_ok_and(|local| local == remote) {
+        return Ok(false);
+    }
+    crate::worktree::fetch(dir)?;
+    Ok(true)
+}
+
+/// Brings the task branch checked out in `path` up to date with the remote's
+/// default branch (as last fetched, unless [`Options::fetch`]): a
+/// fast-forward when it has no commits of its own, else a merge commit. On
+/// a conflict the merge is undone and the conflict remembered: it is not
+/// tried again for the same main commit unless [`Options::retry`].
+pub fn update(path: &Path, opts: Options) -> Result<Outcome, String> {
+    let (path, branch) = match task_of(path)? {
+        Ok(task) => task,
+        Err(skip) => return Ok(Outcome::Skipped(skip)),
+    };
+    if in_progress(&path) {
+        return Ok(Outcome::Skipped(Skip::InProgress));
+    }
+    if !status(&path)?.trim().is_empty() {
+        return Ok(Outcome::Skipped(Skip::Dirty));
+    }
+    if !has_origin(&path) {
+        return Ok(Outcome::Skipped(Skip::NoBase));
+    }
+    if opts.fetch {
+        crate::worktree::fetch(&path)?;
+    }
+    let Some(base) = base_ref(&path) else {
+        return Ok(Outcome::Skipped(Skip::NoBase));
+    };
+    let base_sha = rev(&path, &base)?;
+    let head = head_of(&path)?;
+    if ancestor(&path, &base_sha, &head) {
+        clear_conflict(&path, &branch);
+        return Ok(Outcome::Current);
+    }
+    if let Some(State::Conflict { base: at, .. }) = state(&path, &branch)
+        && at == base_sha
+        && !opts.retry
+    {
+        return Ok(Outcome::Conflict {
+            files: conflict_files(&path, &branch),
+            branch,
+            base,
+        });
+    }
+    let fast_forward = ancestor(&path, &head, &base_sha);
+    if !fast_forward && is_merged(&path, &base_sha) {
+        return Ok(Outcome::Skipped(Skip::Merged));
+    }
+    let message = format!("Merge {base} into {branch}");
+    let merged = if fast_forward {
+        git(&path, &["merge", "--ff-only", "--quiet", &base_sha])
+    } else {
+        // No hooks: this commit only joins what was already checked on
+        // each side, and the agent is told to run the checks.
+        git(
+            &path,
+            &[
+                "merge",
+                "--no-edit",
+                "--no-verify",
+                "--quiet",
+                "-m",
+                &message,
+                &base_sha,
+            ],
+        )
+    };
+    if let Err(e) = merged {
+        return undo_merge(&path, &branch, &base, &base_sha, &head, e);
+    }
+    let new_head = head_of(&path)?;
+    let pushed = (opts.push && has_remote_branch(&path, &branch)).then(|| push(&path, &branch));
+    let mut value = format!("merged {base_sha} {new_head}");
+    if matches!(pushed, Some(Ok(()))) {
+        value.push_str(" pushed");
+    }
+    let _ = git(&path, &["config", "--unset-all", &files_key(&branch)]);
+    let _ = git(&path, &["config", &state_key(&branch), &value]);
+    Ok(Outcome::Updated {
+        branch,
+        base,
+        merge_commit: !fast_forward,
+        pushed,
+    })
+}
+
+/// A merge failed: undo it, and tell a conflict from any other failure.
+fn undo_merge(
+    path: &Path,
+    branch: &str,
+    base: &str,
+    base_sha: &str,
+    head: &str,
+    error: String,
+) -> Result<Outcome, String> {
+    let mut files = Vec::new();
+    if git_ok(path, &["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) {
+        files = git(path, &["diff", "--name-only", "--diff-filter=U"])
+            .map(|out| out.lines().map(String::from).collect())
+            .unwrap_or_default();
+        if git(path, &["merge", "--abort"]).is_err() {
+            let _ = git(path, &["reset", "--merge"]);
+        }
+    }
+    let restored = head_of(path).is_ok_and(|h| h == head)
+        && status(path).is_ok_and(|s| s.trim().is_empty())
+        && !in_progress(path);
+    if !restored {
+        return Err(format!(
+            "merging {base} into {branch} failed ({error}) and could not be undone; look at {}",
+            path.display()
+        ));
+    }
+    if files.is_empty() {
+        return Err(format!("merging {base} into {branch} failed: {error}"));
+    }
+    let _ = git(path, &["config", "--unset-all", &files_key(branch)]);
+    for f in &files {
+        let _ = git(path, &["config", "--add", &files_key(branch), f]);
+    }
+    let _ = git(
+        path,
+        &[
+            "config",
+            &state_key(branch),
+            &format!("conflict {base_sha}"),
+        ],
+    );
+    Ok(Outcome::Conflict {
+        branch: branch.to_string(),
+        base: base.to_string(),
+        files,
+    })
+}
+
+fn has_remote_branch(path: &Path, branch: &str) -> bool {
+    git_ok(
+        path,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/remotes/origin/{branch}"),
+        ],
+    )
+}
+
+/// Pushes the branch to its own remote branch, never forcing: a remote that
+/// moved meanwhile refuses it.
+fn push(path: &Path, branch: &str) -> Result<(), String> {
+    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    git_for(
+        path,
+        &["push", "--quiet", "origin", &refspec],
+        FETCH_TIMEOUT,
+    )
+    .map(|_| ())
+}
+
+/// The last update remembered for the branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum State {
+    Merged {
+        base: String,
+        head: String,
+        pushed: bool,
+    },
+    Conflict {
+        base: String,
+        told: bool,
+    },
+}
+
+fn parse_state(value: &str) -> Option<State> {
+    let mut words = value.split_whitespace();
+    match words.next()? {
+        "merged" => Some(State::Merged {
+            base: words.next()?.to_string(),
+            head: words.next()?.to_string(),
+            pushed: words.next() == Some("pushed"),
+        }),
+        "conflict" => Some(State::Conflict {
+            base: words.next()?.to_string(),
+            told: words.next() == Some("told"),
+        }),
+        _ => None,
+    }
+}
+
+fn state(path: &Path, branch: &str) -> Option<State> {
+    git(path, &["config", "--get", &state_key(branch)])
+        .ok()
+        .and_then(|v| parse_state(&v))
+}
+
+fn conflict_files(path: &Path, branch: &str) -> Vec<String> {
+    git(path, &["config", "--get-all", &files_key(branch)])
+        .map(|out| out.lines().map(String::from).collect())
+        .unwrap_or_default()
+}
+
+fn clear_state(path: &Path, branch: &str) {
+    let _ = git(path, &["config", "--unset-all", &state_key(branch)]);
+    let _ = git(path, &["config", "--unset-all", &files_key(branch)]);
+}
+
+fn clear_conflict(path: &Path, branch: &str) {
+    if matches!(state(path, branch), Some(State::Conflict { .. })) {
+        clear_state(path, branch);
+    }
+}
+
+/// Whether the task branch checked out in `path` conflicts with main, as
+/// last found: the files, or `None` when it doesn't (or isn't a task).
+pub fn conflict(path: &Path) -> Option<Vec<String>> {
+    let branch = branch_of(path)?;
+    match state(path, &branch)? {
+        State::Conflict { base, .. } if !ancestor(path, &base, "HEAD") => {
+            Some(conflict_files(path, &branch))
+        }
+        _ => None,
+    }
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..8).unwrap_or(sha)
+}
+
+/// The reminder for the next prompt in `cwd`, when its task branch was
+/// updated from main since the agent's last turn, or conflicts with main
+/// and the agent wasn't told yet. Each is given once: a merge's is
+/// forgotten, a conflict's kept until the branch has that main commit.
+pub fn take_reminder(cwd: &Path) -> Option<String> {
+    let branch = branch_of(cwd)?;
+    let state = state(cwd, &branch)?;
+    let base = base_ref(cwd).unwrap_or_else(|| "origin/main".into());
+    match state {
+        State::Merged {
+            base: at,
+            head,
+            pushed,
+        } => {
+            clear_state(cwd, &branch);
+            let pushed = if pushed {
+                " and pushed it, so the pull request's checks run on the merge"
+            } else {
+                ""
+            };
+            Some(format!(
+                "{REMINDER_TAG}\nSince your last turn, agentex merged {base} ({}) into this branch ({branch}, now at {}){pushed}. Your work is unchanged, but code from main came in with it: before going on, run the project's checks (build, tests, linters) and fix anything the combination broke. Don't rebase or force-push this branch; merge main into it when it needs updating again.\n</system-reminder>",
+                short(&at),
+                short(&head),
+            ))
+        }
+        State::Conflict { base: at, told } => {
+            if ancestor(cwd, &at, "HEAD") {
+                clear_state(cwd, &branch);
+                return None;
+            }
+            if told {
+                return None;
+            }
+            let _ = git(
+                cwd,
+                &[
+                    "config",
+                    &state_key(&branch),
+                    &format!("conflict {at} told"),
+                ],
+            );
+            let files = conflict_files(cwd, &branch);
+            let list = if files.is_empty() {
+                String::new()
+            } else {
+                format!(" Conflicting files: {}.", files.join(", "))
+            };
+            Some(format!(
+                "{REMINDER_TAG}\nmain moved: {base} is now at {}, and merging it into this branch ({branch}) conflicts.{list} agentex undid its merge attempt, so the worktree is as you left it. Before going on with anything else: fetch origin, merge {base} into this branch (`git merge {base}`; don't rebase or force-push, the branch may be pushed), resolve the conflicts keeping the intent of both sides, run the project's checks, and commit the merge (push it if the branch has a pull request). If a conflict needs a decision only the user can make, stop and ask.\n</system-reminder>",
+                short(&at),
+            ))
+        }
+    }
+}
+
+/// [`take_reminder`] off the async runtime's threads.
+pub async fn take_reminder_async(cwd: &Path) -> Option<String> {
+    let cwd = cwd.to_path_buf();
+    tokio::task::spawn_blocking(move || take_reminder(&cwd))
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::worktree::{Created, create};
+    use std::fs;
+    use std::process::Command;
+
+    /// A bare `origin`, a clone `proj`, and a second clone `other` that
+    /// lands work on main the way a merged pull request would.
+    struct Fixture {
+        dir: PathBuf,
+        proj: PathBuf,
+        other: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "agentex-keep-{name}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            let dir = fs::canonicalize(&dir).unwrap();
+            run(&dir, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+            run(&dir, &["clone", "-q", "origin.git", "proj"]);
+            let proj = dir.join("proj");
+            identity(&proj);
+            commit(&proj, "README", "one\ntwo\nthree\n");
+            run(&proj, &["push", "-q", "origin", "HEAD:main"]);
+            run(&dir, &["clone", "-q", "origin.git", "other"]);
+            let other = dir.join("other");
+            identity(&other);
+            Self { dir, proj, other }
+        }
+
+        fn task(&self, text: &str) -> Created {
+            create(&self.proj, text, Some(&self.dir.join("wts"))).unwrap()
+        }
+
+        /// Lands a commit on origin's main and fetches it into `proj`.
+        fn land(&self, file: &str, text: &str) {
+            run(&self.other, &["pull", "-q", "--ff-only", "origin", "main"]);
+            // A message of its own: the same change made in a task in the
+            // same second would otherwise be the very same commit.
+            fs::write(self.other.join(file), text).unwrap();
+            run(&self.other, &["add", file]);
+            run(&self.other, &["commit", "-qm", &format!("{file} (#1)")]);
+            run(&self.other, &["push", "-q", "origin", "HEAD:main"]);
+            run(&self.proj, &["fetch", "-q", "origin"]);
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn identity(repo: &Path) {
+        run(repo, &["config", "user.name", "Test"]);
+        run(repo, &["config", "user.email", "test@example.com"]);
+        run(repo, &["config", "commit.gpgsign", "false"]);
+    }
+
+    fn run(cwd: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn commit(cwd: &Path, file: &str, text: &str) {
+        fs::write(cwd.join(file), text).unwrap();
+        run(cwd, &["add", file]);
+        run(cwd, &["commit", "-qm", file]);
+    }
+
+    fn head(cwd: &Path) -> String {
+        run(cwd, &["rev-parse", "HEAD"]).trim().to_string()
+    }
+
+    #[test]
+    fn a_clean_merge_updates_the_branch_and_reminds_once() {
+        let f = Fixture::new("clean");
+        let t = f.task("Feature");
+        commit(&t.path, "feature.txt", "feature\n");
+        let before = head(&t.path);
+        f.land("main.txt", "from main\n");
+
+        let out = update(&t.path, Options::default()).unwrap();
+        assert_eq!(
+            out,
+            Outcome::Updated {
+                branch: "feature".into(),
+                base: "origin/main".into(),
+                merge_commit: true,
+                pushed: None,
+            }
+        );
+        // A merge commit on top of the old head: history kept, main in.
+        assert!(t.path.join("main.txt").is_file());
+        let parents = run(&t.path, &["rev-list", "--parents", "-n1", "HEAD"]);
+        assert!(parents.contains(&before), "{parents}");
+        assert!(ancestor(&t.path, "origin/main", "HEAD"));
+        assert_eq!(
+            update(&t.path, Options::default()).unwrap(),
+            Outcome::Current
+        );
+
+        let r = take_reminder(&t.path).expect("a reminder");
+        assert!(r.starts_with(REMINDER_TAG));
+        assert!(
+            r.contains("merged origin/main") && r.contains("checks"),
+            "{r}"
+        );
+        assert_eq!(take_reminder(&t.path), None, "only once");
+    }
+
+    #[test]
+    fn a_branch_without_commits_fast_forwards() {
+        let f = Fixture::new("ff");
+        let t = f.task("Fresh");
+        f.land("main.txt", "from main\n");
+        let out = update(&t.path, Options::default()).unwrap();
+        assert!(matches!(
+            out,
+            Outcome::Updated {
+                merge_commit: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            head(&t.path),
+            run(&f.proj, &["rev-parse", "origin/main"]).trim()
+        );
+    }
+
+    #[test]
+    fn a_conflict_is_undone_flagged_and_handed_to_the_agent() {
+        let f = Fixture::new("conflict");
+        let t = f.task("Edit readme");
+        commit(&t.path, "README", "one\nTASK\nthree\n");
+        let before = head(&t.path);
+        f.land("README", "one\nMAIN\nthree\n");
+
+        let out = update(&t.path, Options::default()).unwrap();
+        assert_eq!(
+            out,
+            Outcome::Conflict {
+                branch: "edit-readme".into(),
+                base: "origin/main".into(),
+                files: vec!["README".into()],
+            }
+        );
+        // The worktree is exactly as it was.
+        assert_eq!(head(&t.path), before);
+        assert_eq!(run(&t.path, &["status", "--porcelain"]), "");
+        assert!(!in_progress(&t.path));
+        assert_eq!(
+            fs::read_to_string(t.path.join("README")).unwrap(),
+            "one\nTASK\nthree\n"
+        );
+        assert_eq!(conflict(&t.path), Some(vec!["README".to_string()]));
+
+        // Not tried again for the same main commit; still a conflict.
+        assert!(matches!(
+            update(&t.path, Options::default()).unwrap(),
+            Outcome::Conflict { .. }
+        ));
+        assert!(matches!(
+            update(
+                &t.path,
+                Options {
+                    retry: true,
+                    ..Options::default()
+                }
+            )
+            .unwrap(),
+            Outcome::Conflict { .. }
+        ));
+        assert_eq!(head(&t.path), before);
+
+        // The agent is told once, with the files.
+        let r = take_reminder(&t.path).expect("a reminder");
+        assert!(r.contains("conflicts") && r.contains("README"), "{r}");
+        assert!(r.contains("don't rebase"), "{r}");
+        assert_eq!(take_reminder(&t.path), None);
+        assert!(conflict(&t.path).is_some(), "still flagged until resolved");
+
+        // The agent resolves it: the flag goes.
+        let merge = Command::new("git")
+            .arg("-C")
+            .arg(&t.path)
+            .args(["merge", "-q", "origin/main"])
+            .output()
+            .unwrap();
+        assert!(!merge.status.success());
+        fs::write(t.path.join("README"), "one\nBOTH\nthree\n").unwrap();
+        run(&t.path, &["add", "README"]);
+        run(&t.path, &["commit", "-q", "--no-edit"]);
+        assert_eq!(conflict(&t.path), None);
+        assert_eq!(
+            update(&t.path, Options::default()).unwrap(),
+            Outcome::Current
+        );
+        assert_eq!(take_reminder(&t.path), None);
+    }
+
+    #[test]
+    fn dirty_or_busy_worktrees_are_left_alone() {
+        let f = Fixture::new("dirty");
+        let t = f.task("Dirty");
+        commit(&t.path, "feature.txt", "feature\n");
+        f.land("main.txt", "from main\n");
+        let before = head(&t.path);
+
+        fs::write(t.path.join("scratch.txt"), "wip\n").unwrap();
+        assert_eq!(
+            update(&t.path, Options::default()).unwrap(),
+            Outcome::Skipped(Skip::Dirty)
+        );
+        fs::remove_file(t.path.join("scratch.txt")).unwrap();
+        fs::write(t.path.join("feature.txt"), "changed\n").unwrap();
+        assert_eq!(
+            update(&t.path, Options::default()).unwrap(),
+            Outcome::Skipped(Skip::Dirty)
+        );
+        run(&t.path, &["checkout", "--", "feature.txt"]);
+
+        // Ignored files don't count.
+        fs::write(t.path.join(".git-ignored-by-exclude"), "x").unwrap();
+        let exclude = run(&t.path, &["rev-parse", "--git-path", "info/exclude"]);
+        let exclude = t.path.join(exclude.trim());
+        fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+        fs::write(&exclude, ".git-ignored-by-exclude\n").unwrap();
+
+        // A rebase the agent left half done.
+        let marker = run(
+            &t.path,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-path",
+                "rebase-merge",
+            ],
+        );
+        fs::create_dir_all(marker.trim()).unwrap();
+        assert_eq!(
+            update(&t.path, Options::default()).unwrap(),
+            Outcome::Skipped(Skip::InProgress)
+        );
+        fs::remove_dir_all(marker.trim()).unwrap();
+        assert_eq!(head(&t.path), before, "nothing touched");
+
+        assert!(matches!(
+            update(&t.path, Options::default()).unwrap(),
+            Outcome::Updated { .. }
+        ));
+    }
+
+    #[test]
+    fn the_main_checkout_and_other_worktrees_are_never_touched() {
+        let f = Fixture::new("not-task");
+        f.land("main.txt", "from main\n");
+        // The user's own checkout, behind origin/main.
+        let main_head = head(&f.proj);
+        assert_eq!(
+            update(&f.proj, Options::default()).unwrap(),
+            Outcome::Skipped(Skip::NotTask)
+        );
+        assert_eq!(head(&f.proj), main_head);
+
+        // A worktree the user made by hand.
+        let manual = f.dir.join("manual");
+        run(
+            &f.proj,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "manual",
+                manual.to_str().unwrap(),
+                "main",
+            ],
+        );
+        commit(&manual, "m.txt", "m\n");
+        let manual_head = head(&manual);
+        assert_eq!(
+            update(&manual, Options::default()).unwrap(),
+            Outcome::Skipped(Skip::NotTask)
+        );
+        assert_eq!(head(&manual), manual_head);
+
+        // A task worktree checked out detached.
+        let t = f.task("Detached");
+        run(&t.path, &["checkout", "-q", "--detach"]);
+        assert_eq!(
+            update(&t.path, Options::default()).unwrap(),
+            Outcome::Skipped(Skip::NotTask)
+        );
+        assert_eq!(take_reminder(&f.proj), None);
+    }
+
+    #[test]
+    fn a_squash_merged_branch_is_left_alone() {
+        let f = Fixture::new("squashed");
+        let t = f.task("Squash me");
+        commit(&t.path, "s.txt", "s\n");
+        // Main gets the same change as one commit of its own.
+        f.land("s.txt", "s\n");
+        f.land("later.txt", "later\n");
+        assert_eq!(
+            update(&t.path, Options::default()).unwrap(),
+            Outcome::Skipped(Skip::Merged)
+        );
+    }
+
+    #[test]
+    fn an_open_prs_branch_is_pushed_without_force() {
+        let f = Fixture::new("push");
+        let t = f.task("Pushed");
+        commit(&t.path, "p.txt", "p\n");
+        run(&t.path, &["push", "-q", "origin", "pushed"]);
+        f.land("main.txt", "from main\n");
+        let push = Options {
+            push: true,
+            ..Options::default()
+        };
+        let out = update(&t.path, push).unwrap();
+        assert!(
+            matches!(
+                &out,
+                Outcome::Updated {
+                    pushed: Some(Ok(())),
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        let remote = run(&f.proj, &["ls-remote", "origin", "refs/heads/pushed"]);
+        assert!(remote.starts_with(&head(&t.path)), "{remote}");
+        assert!(take_reminder(&t.path).unwrap().contains("pushed it"));
+
+        // Someone pushed to the branch meanwhile: refused, not forced.
+        run(&f.other, &["fetch", "-q", "origin"]);
+        run(
+            &f.other,
+            &["checkout", "-q", "-b", "pushed", "origin/pushed"],
+        );
+        commit(&f.other, "theirs.txt", "theirs\n");
+        run(&f.other, &["push", "-q", "origin", "pushed"]);
+        run(&f.other, &["checkout", "-q", "main"]);
+        f.land("main2.txt", "more\n");
+        let out = update(&t.path, push).unwrap();
+        assert!(
+            matches!(
+                &out,
+                Outcome::Updated {
+                    pushed: Some(Err(_)),
+                    ..
+                }
+            ),
+            "{out:?}"
+        );
+        let remote = run(&f.proj, &["ls-remote", "origin", "refs/heads/pushed"]);
+        assert!(!remote.starts_with(&head(&t.path)));
+
+        // A branch never pushed isn't pushed.
+        let u = f.task("Local only");
+        commit(&u.path, "l.txt", "l\n");
+        f.land("main3.txt", "more\n");
+        assert!(matches!(
+            update(&u.path, push).unwrap(),
+            Outcome::Updated { pushed: None, .. }
+        ));
+    }
+
+    #[test]
+    fn fetch_if_moved_asks_the_remote_first() {
+        let f = Fixture::new("moved");
+        assert!(!fetch_if_moved(&f.proj).unwrap());
+        run(&f.other, &["pull", "-q", "--ff-only", "origin", "main"]);
+        commit(&f.other, "n.txt", "n\n");
+        run(&f.other, &["push", "-q", "origin", "HEAD:main"]);
+        assert!(fetch_if_moved(&f.proj).unwrap());
+        assert_eq!(
+            run(&f.proj, &["rev-parse", "origin/main"]),
+            run(&f.other, &["rev-parse", "HEAD"])
+        );
+        assert!(!fetch_if_moved(&f.proj).unwrap());
+    }
+
+    #[test]
+    fn states_parse() {
+        assert_eq!(
+            parse_state("merged abc def pushed"),
+            Some(State::Merged {
+                base: "abc".into(),
+                head: "def".into(),
+                pushed: true
+            })
+        );
+        assert_eq!(
+            parse_state("conflict abc"),
+            Some(State::Conflict {
+                base: "abc".into(),
+                told: false
+            })
+        );
+        assert_eq!(parse_state("nonsense"), None);
+        assert_eq!(parse_state("merged"), None);
+    }
+}
