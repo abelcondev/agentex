@@ -1348,7 +1348,7 @@ impl AgentexApp {
                 self.note_turn(false);
                 // The agent may have merged main and resolved a conflict:
                 // read before the restate below, so no stale "Blocked".
-                self.recheck_main_trouble_now();
+                self.recheck_main_trouble_after_turn(cx);
                 // The turn may have added or removed files.
                 self.forget_popup_files();
                 // The session was saved (and maybe titled).

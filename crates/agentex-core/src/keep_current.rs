@@ -82,6 +82,9 @@ pub enum Outcome {
         /// The branch's commit before the merge: [`push`] pushes only while
         /// the remote branch is exactly there.
         from: String,
+        /// The commit the merge made (main itself for a fast-forward): what
+        /// [`push`] pushes, never the branch's later tip.
+        merge: String,
     },
     /// Merging conflicts; the merge was undone.
     Conflict {
@@ -279,27 +282,24 @@ pub fn update(path: &Path, opts: Options) -> Result<Outcome, String> {
         Err(skip) => return Ok(Outcome::Skipped(skip)),
     };
     let remembered = state(&path, &branch);
-    let busy = if in_progress(&path) {
-        Some(Skip::InProgress)
-    } else if !status(&path)?.trim().is_empty() {
-        Some(Skip::Dirty)
-    } else {
-        None
-    };
-    if let Some(skip) = busy {
+    if in_progress(&path) {
         // A merge agentex couldn't undo is still there: say so again.
         if let Some(State::Broken { base, .. }) = remembered {
             return Ok(Outcome::Broken {
                 branch,
                 base: base_ref(&path).unwrap_or(base),
-                error: "the worktree is still mid-merge or has changes".into(),
+                error: "the worktree is still mid-merge".into(),
             });
         }
-        return Ok(Outcome::Skipped(skip));
+        return Ok(Outcome::Skipped(Skip::InProgress));
     }
     if matches!(remembered, Some(State::Broken { .. })) {
-        // Clean again: whoever looked at it finished or undid the merge.
+        // No merge under way any more: whoever looked at it finished or
+        // undid it (changes left behind are theirs).
         clear_state(&path, &branch);
+    }
+    if !status(&path)?.trim().is_empty() {
+        return Ok(Outcome::Skipped(Skip::Dirty));
     }
     if !has_origin(&path) {
         return Ok(Outcome::Skipped(Skip::NoBase));
@@ -385,6 +385,7 @@ pub fn update(path: &Path, opts: Options) -> Result<Outcome, String> {
         base,
         merge_commit: !fast_forward,
         from: head,
+        merge: new_head,
     })
 }
 
@@ -451,25 +452,36 @@ pub enum NotPushed {
     /// origin's branch isn't where the merge started from: pushing would
     /// send commits nobody pushed yet, or the remote moved.
     Elsewhere,
+    /// The local branch no longer has the merge (reset or rewritten since):
+    /// the agent's own history wins.
+    Rewritten,
 }
 
-/// Pushes the merge [`update`] made (`from` is its [`Outcome::Updated`]
-/// field) to the branch's own remote branch, only while that is exactly at
-/// `from`, so the merge is the only new commit; never forcing. Asks the
-/// remote, not the last fetch.
-pub fn push(path: &Path, branch: &str, from: &str) -> Result<Result<(), NotPushed>, String> {
+/// Pushes the merge [`update`] made (`from` and `merge` are its
+/// [`Outcome::Updated`] fields) to the branch's own remote branch, only
+/// while that is exactly at `from`, so the merge is the only new commit.
+/// It pushes the merge commit itself, not the branch's tip (a commit made
+/// since stays the agent's to push), as a plain push: it can only
+/// fast-forward `from`, never rewrite the remote. Asks the remote, not the
+/// last fetch.
+pub fn push(
+    path: &Path,
+    branch: &str,
+    from: &str,
+    merge: &str,
+) -> Result<Result<(), NotPushed>, String> {
+    if !ancestor(path, merge, &format!("refs/heads/{branch}")) {
+        return Ok(Err(NotPushed::Rewritten));
+    }
     match remote_tip(path, branch)? {
         None => return Ok(Err(NotPushed::Gone)),
         Some(tip) if tip != from => return Ok(Err(NotPushed::Elsewhere)),
         Some(_) => {}
     }
-    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    let lease = format!("--force-with-lease=refs/heads/{branch}:{from}");
-    // The lease is a guard, not a force: the push is a fast-forward of
-    // `from`, refused if the remote moved meanwhile.
+    let refspec = format!("{merge}:refs/heads/{branch}");
     git_for(
         path,
-        &["push", "--quiet", &lease, "origin", &refspec],
+        &["push", "--quiet", "origin", &refspec],
         FETCH_TIMEOUT,
     )?;
     // The agent's reminder says it was pushed.
@@ -574,11 +586,7 @@ pub fn trouble(path: &Path) -> Option<Trouble> {
         State::Conflict { base, .. } if !ancestor(path, &base, "HEAD") => {
             Some(Trouble::Conflict(conflict_files(path, &branch)))
         }
-        State::Broken { .. }
-            if in_progress(path) || status(path).is_ok_and(|s| !s.trim().is_empty()) =>
-        {
-            Some(Trouble::Broken)
-        }
+        State::Broken { .. } if in_progress(path) => Some(Trouble::Broken),
         _ => None,
     }
 }
@@ -772,6 +780,7 @@ mod tests {
                 base: "origin/main".into(),
                 merge_commit: true,
                 from: before.clone(),
+                merge: head(&t.path),
             }
         );
         // A merge commit on top of the old head: history kept, main in.
@@ -996,10 +1005,10 @@ mod tests {
         );
     }
 
-    /// The merge's starting commit, from an update that merged.
-    fn from(out: &Outcome) -> String {
+    /// [`push`] for an update that merged.
+    fn push_update(path: &Path, branch: &str, out: &Outcome) -> Result<(), NotPushed> {
         match out {
-            Outcome::Updated { from, .. } => from.clone(),
+            Outcome::Updated { from, merge, .. } => push(path, branch, from, merge).unwrap(),
             other => panic!("not updated: {other:?}"),
         }
     }
@@ -1019,7 +1028,7 @@ mod tests {
         run(&t.path, &["push", "-q", "origin", "pushed"]);
         f.land("main.txt", "from main\n");
         let out = update(&t.path, Options::default()).unwrap();
-        assert_eq!(push(&t.path, "pushed", &from(&out)).unwrap(), Ok(()));
+        assert_eq!(push_update(&t.path, "pushed", &out), Ok(()));
         assert!(remote(&f, "pushed").starts_with(&head(&t.path)));
         assert!(take_reminder(&t.path).unwrap().contains("pushed it"));
 
@@ -1036,7 +1045,7 @@ mod tests {
         f.land("main2.txt", "more\n");
         let out = update(&t.path, Options::default()).unwrap();
         assert_eq!(
-            push(&t.path, "pushed", &from(&out)).unwrap(),
+            push_update(&t.path, "pushed", &out),
             Err(NotPushed::Elsewhere)
         );
         assert_eq!(remote(&f, "pushed"), theirs);
@@ -1054,11 +1063,49 @@ mod tests {
         f.land("main.txt", "from main\n");
         let out = update(&t.path, Options::default()).unwrap();
         assert_eq!(
-            push(&t.path, "half-pushed", &from(&out)).unwrap(),
+            push_update(&t.path, "half-pushed", &out),
             Err(NotPushed::Elsewhere)
         );
         assert_eq!(remote(&f, "half-pushed"), pushed, "nothing sent");
         assert!(!take_reminder(&t.path).unwrap().contains("pushed it"));
+    }
+
+    #[test]
+    fn only_the_merge_commit_is_pushed_never_what_came_after() {
+        let f = Fixture::new("after");
+        let t = f.task("After");
+        commit(&t.path, "a.txt", "a\n");
+        run(&t.path, &["push", "-q", "origin", "after"]);
+        f.land("main.txt", "from main\n");
+        let out = update(&t.path, Options::default()).unwrap();
+        let merge = head(&t.path);
+        // The agent commits between the merge and the push.
+        commit(&t.path, "later.txt", "later\n");
+        assert_eq!(push_update(&t.path, "after", &out), Ok(()));
+        assert!(
+            remote(&f, "after").starts_with(&merge),
+            "the merge, not the tip"
+        );
+        assert_ne!(merge, head(&t.path));
+    }
+
+    #[test]
+    fn a_rewritten_local_branch_cannot_rewrite_the_remote() {
+        let f = Fixture::new("rewritten");
+        let t = f.task("Rewritten");
+        commit(&t.path, "a.txt", "a\n");
+        run(&t.path, &["push", "-q", "origin", "rewritten"]);
+        let pushed = remote(&f, "rewritten");
+        f.land("main.txt", "from main\n");
+        let out = update(&t.path, Options::default()).unwrap();
+        // The agent resets and rewrites its branch before the push.
+        run(&t.path, &["reset", "-q", "--hard", "HEAD~1"]);
+        run(&t.path, &["commit", "-q", "--amend", "-m", "amended"]);
+        assert_eq!(
+            push_update(&t.path, "rewritten", &out),
+            Err(NotPushed::Rewritten)
+        );
+        assert_eq!(remote(&f, "rewritten"), pushed, "remote untouched");
     }
 
     #[test]
@@ -1072,10 +1119,7 @@ mod tests {
         run(&f.other, &["push", "-q", "origin", ":refs/heads/gone"]);
         f.land("main.txt", "from main\n");
         let out = update(&t.path, Options::default()).unwrap();
-        assert_eq!(
-            push(&t.path, "gone", &from(&out)).unwrap(),
-            Err(NotPushed::Gone)
-        );
+        assert_eq!(push_update(&t.path, "gone", &out), Err(NotPushed::Gone));
         assert_eq!(remote(&f, "gone"), "");
     }
 
@@ -1116,9 +1160,17 @@ mod tests {
             "{r}"
         );
         assert_eq!(take_reminder(&t.path), None, "once");
-        // The agent undoes it: the next pass clears the flag and tries again.
+        // The agent undoes it, leaving work of its own uncommitted: no
+        // merge under way, so no longer blocked; the change is its own.
         run(&t.path, &["merge", "--abort"]);
+        fs::write(t.path.join("notes.txt"), "wip\n").unwrap();
         assert_eq!(trouble(&t.path), None);
+        assert_eq!(
+            update(&t.path, Options::default()).unwrap(),
+            Outcome::Skipped(Skip::Dirty)
+        );
+        assert_eq!(state(&t.path, "broken"), None, "cleared");
+        fs::remove_file(t.path.join("notes.txt")).unwrap();
         assert!(matches!(
             update(&t.path, Options::default()).unwrap(),
             Outcome::Conflict { .. }

@@ -45,6 +45,10 @@ pub(crate) struct MainSync {
     updated: HashMap<PathBuf, String>,
     /// The task worktree being merged into now, if any per repository.
     updating: HashSet<PathBuf>,
+    /// Blocked task worktrees whose turn just ended, being read again: not
+    /// shown as blocked meanwhile, so a conflict the agent just resolved
+    /// doesn't ring as "Blocked".
+    rechecking: HashSet<PathBuf>,
 }
 
 impl MainSync {
@@ -70,6 +74,9 @@ impl MainSync {
     }
 
     pub(crate) fn trouble(&self, key: &Path) -> Option<&Trouble> {
+        if self.rechecking.contains(key) {
+            return None;
+        }
         self.trouble.get(key)
     }
 
@@ -185,6 +192,9 @@ fn describe_push(
         )),
         Ok(Err(NotPushed::Gone)) => manual
             .then(|| format!("Not pushed: origin/{branch} no longer exists, and isn't recreated.")),
+        Ok(Err(NotPushed::Rewritten)) => Some(format!(
+            "Not pushed: {branch} was rewritten since the merge; the agent pushes its own work."
+        )),
         Ok(Err(NotPushed::Elsewhere)) => Some(format!(
             "Not pushed: origin/{branch} isn't where the merge started (commits not pushed yet, or the remote moved); the agent pushes its own work."
         )),
@@ -354,8 +364,13 @@ impl AgentexApp {
                 this.main_sync.updating.remove(&key);
                 let alert = this.apply_update(&key, &cwd, &out, manual.is_some(), cx);
                 let push = match &out {
-                    Ok(Outcome::Updated { branch, from, .. }) if this.has_open_pr(&cwd) => {
-                        Some((branch.clone(), from.clone()))
+                    Ok(Outcome::Updated {
+                        branch,
+                        from,
+                        merge,
+                        ..
+                    }) if this.has_open_pr(&cwd) => {
+                        Some((branch.clone(), from.clone(), merge.clone()))
                     }
                     _ => None,
                 };
@@ -364,12 +379,12 @@ impl AgentexApp {
                 return;
             };
             open_alert(manual, alert, cx);
-            if let Some((branch, from)) = push {
+            if let Some((branch, from, merge)) = push {
                 let dir = cwd.clone();
                 let b = branch.clone();
                 let pushed = cx
                     .background_executor()
-                    .spawn(async move { keep::push(&dir, &b, &from) })
+                    .spawn(async move { keep::push(&dir, &b, &from, &merge) })
                     .await;
                 let alert = this
                     .update(cx, |this, cx| {
@@ -551,17 +566,32 @@ impl AgentexApp {
     }
 
     /// After a turn in a task worktree that main blocked: whether the agent
-    /// resolved it, read now (a few local git calls, only for a flagged
-    /// task), so the turn's own restate sees it.
-    pub(crate) fn recheck_main_trouble_now(&mut self) {
+    /// resolved it, read off the UI thread. Until the read lands the task
+    /// isn't shown as blocked, so the turn's own restate rings no stale
+    /// "Blocked"; it is restated once the read is in.
+    pub(crate) fn recheck_main_trouble_after_turn(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.worktrees.info(&self.cwd).map(|f| f.key.clone()) else {
             return;
         };
         if self.main_sync.trouble(&key).is_none() || self.main_sync.updating(&key) {
             return;
         }
-        let found = keep::trouble(&self.cwd);
-        self.main_sync.set_trouble(&key, found);
+        self.main_sync.rechecking.insert(key.clone());
+        let cwd = self.cwd.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { keep::trouble(&cwd) });
+        cx.spawn(async move |this, cx| {
+            let found = read.await;
+            let _ = this.update(cx, |this, cx| {
+                this.main_sync.rechecking.remove(&key);
+                this.main_sync.set_trouble(&key, found);
+                // Shown or not, it was hidden meanwhile: restate.
+                this.restate_worktree(&key);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -609,6 +639,7 @@ mod tests {
             base: "origin/main".into(),
             merge_commit: true,
             from: "abc".into(),
+            merge: "def".into(),
         }
     }
 
@@ -651,6 +682,17 @@ mod tests {
         assert!(!s.note(key, &broken()));
         assert!(!s.note(key, &Outcome::Skipped(Skip::InProgress)));
         assert!(s.note(key, &Outcome::Current));
+    }
+
+    #[test]
+    fn a_blocked_task_is_not_shown_blocked_while_read_again() {
+        let key = Path::new("/wt");
+        let mut s = MainSync::default();
+        s.note(key, &conflict());
+        s.rechecking.insert(key.into());
+        assert_eq!(s.trouble(key), None);
+        s.rechecking.remove(key);
+        assert!(s.trouble(key).is_some());
     }
 
     #[test]
