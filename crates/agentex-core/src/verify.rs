@@ -28,8 +28,11 @@ const USER_LINES: usize = 20;
 /// The working tree's fingerprint; `None` outside a git repository (or when
 /// git fails).
 pub fn fingerprint(cwd: &Path) -> Option<u64> {
+    // Status paths are relative to the top of the repository, not to cwd.
+    let top = crate::git::git_timed(cwd, &["rev-parse", "--show-toplevel"]).ok()?;
+    let top = Path::new(top.trim_end_matches(['\n', '\r']));
     let status = crate::git::git_timed(
-        cwd,
+        top,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     )
     .ok()?;
@@ -45,7 +48,7 @@ pub fn fingerprint(cwd: &Path) -> Option<u64> {
         let Some(path) = entry.get(3..).filter(|p| !p.is_empty()) else {
             continue;
         };
-        if let Ok(meta) = std::fs::metadata(cwd.join(path)) {
+        if let Ok(meta) = std::fs::metadata(top.join(path)) {
             meta.len().hash(&mut h);
             meta.modified().ok().hash(&mut h);
         }
@@ -162,6 +165,15 @@ mod tests {
         std::fs::create_dir_all(dir.join("target")).unwrap();
         std::fs::write(dir.join("target/out"), "x").unwrap();
         assert_eq!(fingerprint(&dir), Some(base));
+
+        // From a subdirectory, a file there that was already changed still
+        // moves the fingerprint when it changes again.
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("x"), "1").unwrap();
+        let dirty = fingerprint(&sub).unwrap();
+        std::fs::write(sub.join("x"), "12").unwrap();
+        assert_ne!(fingerprint(&sub), Some(dirty));
     }
 
     #[test]

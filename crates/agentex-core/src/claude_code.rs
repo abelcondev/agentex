@@ -1694,8 +1694,8 @@ impl Agent {
         // Claude Code runs without agentex's hooks, but agentex runs the
         // project's checks itself when a turn changed files (only in a git
         // repository: Claude Code's own edits aren't seen one by one).
-        if record && self.hooks.has_untrusted_checks() {
-            self.review_hooks(tx).await;
+        if record {
+            self.review_checks(tx).await;
         }
         let mut checks = match record {
             true => self.start_checks().await,
@@ -1999,7 +1999,18 @@ impl Agent {
         engine.interrupted = false;
         engine.taken_back = false;
         engine.interrupt_id = None;
-        engine.write(&user_message(text, images, &uuid)).await?;
+        // The checks that still failed last turn go with the next message,
+        // for Claude only.
+        let reminder = if record {
+            self.checks_reminder.take()
+        } else {
+            None
+        };
+        let sent = match reminder {
+            Some(r) => format!("{text}\n\n{r}"),
+            None => text.to_string(),
+        };
+        engine.write(&user_message(&sent, images, &uuid)).await?;
         if record {
             self.record_prompt(text, images);
         }

@@ -173,9 +173,12 @@ Code sessions.
 
 A `REVIEW.md` guides it, read from the base branch (`git show
 <base>:REVIEW.md`), never from the working tree, so a change can't rewrite
-the rules it is reviewed by. A `reviewer` agent of yours or the project's
-(see the custom agents above) replaces the built-in one, and
-`[agents.reviewer]` sets its model.
+the rules it is reviewed by. For the same reason a project's own reviewer
+comes from the base branch's `.agentex/agents/reviewer.md`, else yours
+(`~/.config/agentex/agents/` with `name: reviewer`) replaces the built-in
+one; either way it stays read-only (write and edit are taken away).
+`[agents.reviewer]` sets its model. Attached images are not passed on, and a
+skill named `review` is not run by `/review` (load it with `/skill review`).
 
 ### Session tools
 
@@ -687,7 +690,9 @@ When the main agent ends a turn that changed files, agentex runs them in
 order in the project directory. If one fails, its exit status and the end of
 its output (stdout and stderr together) go back to the model and the turn
 goes on; after 3 failing rounds in one turn agentex stops and shows you what
-still fails, and the model is told with your next prompt. A turn that changed
+still fails, and the model is told with your next prompt. While background
+agents are still working the checks wait, and run at the end of the turn
+their notification starts, so they never see a half-written tree. A turn that changed
 nothing runs no checks: in a git repository "changed" means `git status`
 (ignored files left out), the listed files' sizes and times, or HEAD moved
 since the turn started; outside git, that write or edit changed a file.

@@ -6295,4 +6295,78 @@ async fn claude_code_turns_run_the_project_checks_too() {
     assert!(agent.history.iter().any(|m| m.content.iter().any(
         |b| matches!(b, Block::Text { text } if text.contains("round 2 of 3") && session::is_hidden(text))
     )));
+    // Claude hears that they still fail with the next prompt.
+    let (_, _) = run_turn(agent, "what now", no_permissions).await;
+    let prompts = std::fs::read_to_string(dir.path().join("prompts.log")).unwrap();
+    let next = prompts.lines().nth(3).unwrap();
+    assert!(
+        next.contains("what now") && next.contains("checks still failed after 3 rounds"),
+        "{next}"
+    );
+}
+
+#[tokio::test]
+async fn checks_wait_for_background_agents_to_finish() {
+    let dir = TempDir::new();
+    let ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(dir.path())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    let mock = MockProvider::routed(vec![
+        (
+            "You are running as a subagent",
+            vec![
+                Routed::After(
+                    Duration::from_millis(300),
+                    o_calls_sse(&[("w1", "write", r#"{"path": "b.txt", "content": "b"}"#)]),
+                ),
+                Routed::Sse(o_text_sse("wrote b")),
+            ],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "p1",
+                    "agent",
+                    r#"{"description": "write b", "prompt": "Write b.txt.", "run_in_background": true}"#,
+                )])),
+                Routed::Sse(o_text_sse("launched")),
+                Routed::Sse(o_text_sse("it is done")),
+            ],
+        ),
+    ])
+    .await;
+    let hooks = Hooks::from_hooks(vec![hook(
+        HookEvent::Check,
+        None,
+        "test -f b.txt && touch ran",
+    )]);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass).with_hooks(hooks);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("write b in the background".into()));
+    // The launching turn ends while the agent works: no checks then. They
+    // run at the end of the turn its notification starts.
+    let events = session_events(&mut rx, 2).await;
+    let launched = events.iter().position(|e| e == "text:launched").unwrap();
+    let ended = events.iter().position(|e| e == "turn_ended").unwrap();
+    assert!(launched < ended);
+    assert!(
+        !events[..ended].iter().any(|e| e.contains("checks")),
+        "{events:#?}"
+    );
+    assert_eq!(
+        events[events.len() - 4..],
+        [
+            "text:it is done",
+            "notice:Running the project's checks…",
+            "notice:The project's checks pass.",
+            "turn_ended",
+        ],
+        "{events:#?}"
+    );
+    assert!(dir.path().join("ran").exists());
 }

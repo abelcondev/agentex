@@ -518,7 +518,25 @@ impl Hooks {
     /// Trusts the untrusted project hooks: they run from now on, and in
     /// later sessions of this project while they stay the same.
     pub fn trust(&mut self) -> Result<()> {
-        let untrusted = std::mem::take(&mut self.untrusted);
+        self.trust_where(|_| true)
+    }
+
+    /// [`Self::trust`] for the untrusted checks only; the other hooks stay
+    /// untrusted (for an engine that runs only the checks).
+    pub fn trust_checks(&mut self) -> Result<()> {
+        self.trust_where(|h| h.event == Event::Check)
+    }
+
+    /// Leaves the untrusted checks off for this session.
+    pub fn skip_untrusted_checks(&mut self) {
+        self.untrusted.retain(|h| h.event != Event::Check);
+    }
+
+    fn trust_where(&mut self, pick: impl Fn(&Hook) -> bool) -> Result<()> {
+        let (untrusted, rest): (Vec<Hook>, Vec<Hook>) = std::mem::take(&mut self.untrusted)
+            .into_iter()
+            .partition(|h| pick(h));
+        self.untrusted = rest;
         if let Some(path) = &self.trust_file {
             let mut file = read_trust(path);
             let list = file.entry(project_key(&self.cwd)).or_default();
@@ -1479,6 +1497,21 @@ hooks = [{ command = "c", enabled = false }, { command = "d", timeout_ms = 300 }
         let h = Hooks::load_from(&user, &project, &trust, &dir).unwrap();
         assert!(h.untrusted().is_empty());
         assert_eq!(h.hooks.len(), 2);
+
+        // Trusting only the checks leaves the other hooks untrusted.
+        std::fs::write(
+            &project,
+            "[verify]\nchecks = [\"c\"]\n[[hooks.Stop]]\nhooks = [{ command = \"q\" }]\n",
+        )
+        .unwrap();
+        let mut h = Hooks::load_from(&user, &project, &trust, &dir).unwrap();
+        assert_eq!(h.untrusted().len(), 2);
+        h.trust_checks().unwrap();
+        assert!(h.has_checks() && !h.has_untrusted_checks());
+        assert_eq!(h.untrusted()[0].display(), "Stop q");
+        let h = Hooks::load_from(&user, &project, &trust, &dir).unwrap();
+        assert!(h.has_checks());
+        assert_eq!(h.untrusted().len(), 1);
 
         // A changed command needs trust again.
         std::fs::write(&project, "[[hooks.Stop]]\nhooks = [{ command = \"p2\" }]\n").unwrap();

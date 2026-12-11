@@ -478,6 +478,50 @@ pub(crate) fn discover_in(cwd: &Path, config_dir: &Path) -> Catalog {
 
 fn parse(file: &Path, source: Source) -> Result<Profile> {
     let text = std::fs::read_to_string(file)?;
+    parse_text(&text, file, source)
+}
+
+/// The reviewer `/review` runs: the project's `reviewer` agent as the base
+/// branch has it (`project`, the text of `.agentex/agents/reviewer.md` there,
+/// never the working tree's, so the change under review can't pick its own
+/// reviewer), else the user's own `reviewer` agent, else the built-in. It is
+/// always read-only: write and edit are taken away whatever its file says.
+pub fn review_profile(config_dir: &Path, project: Option<&str>) -> Profile {
+    let project = project.and_then(|text| {
+        parse_text(
+            text,
+            Path::new(".agentex/agents/reviewer.md"),
+            Source::Project,
+        )
+        .ok()
+    });
+    let user = || {
+        let dir = config_dir.join("agents");
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md")))
+            .collect();
+        files.sort();
+        files
+            .iter()
+            .filter_map(|f| parse(f, Source::User).ok())
+            .rfind(|p| p.name == REVIEWER)
+    };
+    let mut profile = project.or_else(user).unwrap_or_else(Profile::reviewer);
+    profile.name = REVIEWER.into();
+    for tool in ["write", "edit"] {
+        if !profile.disallowed.iter().any(|t| tool_key(t) == tool) {
+            profile.disallowed.push(tool.into());
+        }
+    }
+    profile
+}
+
+fn parse_text(text: &str, file: &Path, source: Source) -> Result<Profile> {
+    let text = text.to_string();
     let front =
         frontmatter(&text).ok_or_else(|| anyhow!("agent file must start with frontmatter"))?;
     let values = fields(&front);

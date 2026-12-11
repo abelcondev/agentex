@@ -353,6 +353,13 @@ pub struct Agent {
     /// Whether write or edit changed a file in this turn; tells the project
     /// checks a turn changed files outside a git repository.
     turn_edited: bool,
+    /// Checks put off because background agents were still working: the
+    /// fingerprint and edits of the turn that changed things, for the turn
+    /// that ends once they are done.
+    checks_deferred: Option<(Option<u64>, bool)>,
+    /// What the model is told with the next prompt, either engine, after the
+    /// checks still failed at the last round.
+    pub(crate) checks_reminder: Option<String>,
     /// The only skills a subagent may load; `None` for all.
     skill_filter: Option<Vec<String>>,
     /// Messages sent during the turn; guides join it (the main agent's, from
@@ -448,6 +455,8 @@ impl Agent {
             max_turns: None,
             hit_max_turns: false,
             turn_edited: false,
+            checks_deferred: None,
+            checks_reminder: None,
             skill_filter: None,
             inbox: None,
             task_model: Arc::default(),
@@ -740,7 +749,7 @@ impl Agent {
         // /review runs here, for either engine, without the model.
         if let Some(focus) = crate::review::parse(&prompt) {
             let focus = focus.to_string();
-            self.review_command(&focus, tx);
+            self.review_command(&focus, images.len(), tx);
             return true;
         }
         if self.provider.api == crate::config::ApiKind::ClaudeCode {
@@ -846,6 +855,7 @@ impl Agent {
         let contexts = std::mem::take(&mut self.rewind_notices)
             .into_iter()
             .chain(std::mem::take(&mut self.pending_context))
+            .chain(self.checks_reminder.take())
             .chain(hooks::context_text(
                 HookEvent::UserPromptSubmit,
                 &out.contexts,
@@ -875,16 +885,37 @@ impl Agent {
     /// `/review [focus]`: starts one reviewer in the background on the
     /// changes against the base branch (see [`crate::review`]); its report
     /// reaches the model as a notification, like any background agent's.
-    fn review_command(&mut self, focus: &str, tx: &mpsc::UnboundedSender<AgentEvent>) {
+    fn review_command(
+        &mut self,
+        focus: &str,
+        images: usize,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
         let _ = tx.send(AgentEvent::TurnStarted);
+        if crate::skills::discover(&self.cwd)
+            .find(crate::review::SKILL)
+            .is_some()
+        {
+            let _ = tx.send(AgentEvent::Notice(
+                "/review is agentex's built-in review; your skill `review` loads with /skill review."
+                    .into(),
+            ));
+        }
+        if images > 0 {
+            let _ = tx.send(AgentEvent::Notice(
+                "/review leaves the attached images out: the reviewer gets only the changes and the text after /review."
+                    .into(),
+            ));
+        }
         let text = match crate::review::task(&self.cwd, focus) {
             Err(why) => why,
             Ok(task) => {
-                // The user's or project's own `reviewer` agent replaces it.
-                let profile = subagents::discover(&self.cwd)
-                    .find(subagents::REVIEWER)
-                    .cloned()
-                    .unwrap_or_else(subagents::Profile::reviewer);
+                // The project's reviewer comes from the base branch, like
+                // REVIEW.md, so the change can't choose its own reviewer.
+                let profile = subagents::review_profile(
+                    &crate::config::config_dir(),
+                    task.reviewer.as_deref(),
+                );
                 let agent_id = self.subagents.new_id();
                 let child = self.subagent_for(crate::review::DESCRIPTION.into(), profile);
                 list_claude_tasks(&self.subagents, &agent_id, &child);
@@ -2172,7 +2203,7 @@ impl Agent {
     }
 
     /// Asks the user to trust the project's new hooks, once per session.
-    pub(crate) async fn review_hooks(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
+    async fn review_hooks(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
         if self.hooks.untrusted().is_empty() {
             return;
         }
@@ -2191,6 +2222,37 @@ impl Agent {
             self.hooks.skip_untrusted();
             let _ = tx.send(AgentEvent::Notice(
                 "Project hooks are off for this session.".into(),
+            ));
+        }
+    }
+
+    /// [`Self::review_hooks`] for the project's checks only, for an engine
+    /// that runs no other hook (Claude Code): asks once per session.
+    pub(crate) async fn review_checks(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        if !self.hooks.has_untrusted_checks() {
+            return;
+        }
+        let (reply, rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::HookReview {
+            hooks: self
+                .hooks
+                .untrusted()
+                .iter()
+                .filter(|h| h.event == HookEvent::Check)
+                .map(|h| h.display())
+                .collect(),
+            reply,
+        });
+        if rx.await.unwrap_or(false) {
+            if let Err(e) = self.hooks.trust_checks() {
+                let _ = tx.send(AgentEvent::Error(format!(
+                    "could not save the hook trust: {e:#}"
+                )));
+            }
+        } else {
+            self.hooks.skip_untrusted_checks();
+            let _ = tx.send(AgentEvent::Notice(
+                "The project's checks are off for this session.".into(),
             ));
         }
     }
@@ -2244,12 +2306,17 @@ impl Agent {
     /// What the project checks need at the start of the main agent's turn;
     /// `None` when none are declared (or for a subagent), so nothing runs.
     pub(crate) async fn start_checks(&mut self) -> Option<Checks> {
-        self.turn_edited = false;
+        let deferred = self.checks_deferred.take();
+        self.turn_edited = deferred.is_some_and(|(_, edited)| edited);
         if self.subagent.is_some() || !self.hooks.has_checks() {
             return None;
         }
+        let before = match deferred {
+            Some((before, _)) => before,
+            None => crate::verify::fingerprint_async(&self.cwd).await,
+        };
         Some(Checks {
-            before: crate::verify::fingerprint_async(&self.cwd).await,
+            before,
             failed_rounds: 0,
         })
     }
@@ -2265,6 +2332,13 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Option<String> {
         if cancel.is_cancelled() {
+            return None;
+        }
+        // A background agent may be halfway through its edits: check once
+        // its work is in, at the end of the turn its notification starts,
+        // against this turn's starting point.
+        if self.subagents.busy() {
+            self.checks_deferred = Some((checks.before, self.turn_edited));
             return None;
         }
         let now = crate::verify::fingerprint_async(&self.cwd).await;
@@ -2288,8 +2362,7 @@ impl Agent {
         checks.failed_rounds += 1;
         if checks.failed_rounds >= crate::verify::MAX_FAILING_ROUNDS {
             let _ = tx.send(AgentEvent::Error(crate::verify::gave_up(&failed)));
-            self.pending_context
-                .push(crate::verify::gave_up_reminder(&failed));
+            self.checks_reminder = Some(crate::verify::gave_up_reminder(&failed));
             return None;
         }
         let names: Vec<&str> = failed.iter().map(|f| f.command.as_str()).collect();
