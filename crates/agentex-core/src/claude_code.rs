@@ -1691,9 +1691,27 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> bool {
         let _ = tx.send(AgentEvent::TurnStarted);
-        let result = self
+        // Claude Code runs without agentex's hooks, but agentex runs the
+        // project's checks itself when a turn changed files (only in a git
+        // repository: Claude Code's own edits aren't seen one by one).
+        if record {
+            self.review_checks(tx).await;
+        }
+        let mut checks = match record {
+            true => self.start_checks().await,
+            false => None,
+        };
+        let mut result = self
             .claude_code_turn(text, images, record, tx, cancel)
             .await;
+        while let (Ok(true), Some(c)) = (&result, &mut checks) {
+            let Some(feedback) = self.run_checks(c, tx, cancel).await else {
+                break;
+            };
+            result = self
+                .claude_code_turn(&feedback, &[], true, tx, cancel)
+                .await;
+        }
         self.claude_turn_end(result, tx, cancel)
     }
 
@@ -1981,7 +1999,18 @@ impl Agent {
         engine.interrupted = false;
         engine.taken_back = false;
         engine.interrupt_id = None;
-        engine.write(&user_message(text, images, &uuid)).await?;
+        // The checks that still failed last turn go with the next message,
+        // for Claude only.
+        let reminder = if record {
+            self.checks_reminder.take()
+        } else {
+            None
+        };
+        let sent = match reminder {
+            Some(r) => format!("{text}\n\n{r}"),
+            None => text.to_string(),
+        };
+        engine.write(&user_message(&sent, images, &uuid)).await?;
         if record {
             self.record_prompt(text, images);
         }
@@ -2734,8 +2763,7 @@ mod tests {
         let o = main.claude_options();
         assert_eq!(o.append_prompt.as_deref(), Some(crate::prompt::PARTNER));
         assert!(o.bridge);
-        let catalog = crate::subagents::Catalog::built_in();
-        let reviewer = catalog.find(crate::subagents::REVIEWER).unwrap().clone();
+        let reviewer = crate::subagents::Profile::reviewer();
         let child = main.subagent_for("review".into(), reviewer);
         let o = child.claude_options();
         assert!(!o.bridge);

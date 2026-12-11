@@ -315,7 +315,7 @@ pub struct Agent {
     /// web_search's API when the provider has no native search.
     search_api: Option<SearchApi>,
     pub(crate) mcp: Option<Arc<Mcp>>,
-    hooks: Hooks,
+    pub(crate) hooks: Hooks,
     /// SessionStart's source for the next turn (startup, resume, clear);
     /// `None` once its hooks ran.
     session_start: Option<&'static str>,
@@ -350,6 +350,16 @@ pub struct Agent {
     /// whether the last run stopped at it.
     max_turns: Option<usize>,
     hit_max_turns: bool,
+    /// Whether write or edit changed a file in this turn; tells the project
+    /// checks a turn changed files outside a git repository.
+    turn_edited: bool,
+    /// Checks put off because background agents were still working: the
+    /// fingerprint and edits of the turn that changed things, for the turn
+    /// that ends once they are done.
+    checks_deferred: Option<(Option<u64>, bool)>,
+    /// What the model is told with the next prompt, either engine, after the
+    /// checks still failed at the last round.
+    pub(crate) checks_reminder: Option<String>,
     /// The only skills a subagent may load; `None` for all.
     skill_filter: Option<Vec<String>>,
     /// Messages sent during the turn; guides join it (the main agent's, from
@@ -444,6 +454,9 @@ impl Agent {
             context_skills: 0,
             max_turns: None,
             hit_max_turns: false,
+            turn_edited: false,
+            checks_deferred: None,
+            checks_reminder: None,
             skill_filter: None,
             inbox: None,
             task_model: Arc::default(),
@@ -530,6 +543,9 @@ impl Agent {
     pub fn clear(&mut self) {
         self.history.clear();
         self.session_context = None;
+        // The checks' state belongs to the conversation being cleared.
+        self.checks_deferred = None;
+        self.checks_reminder = None;
         self.session_id = session::new_id();
         // The shells handle is shared with the SessionHandle: keep it.
         let shells = std::mem::take(&mut self.state.shells);
@@ -733,6 +749,12 @@ impl Agent {
             text: prompt,
             images,
         } = prompt.into();
+        // /review runs here, for either engine, without the model.
+        if let Some(focus) = crate::review::parse(&prompt) {
+            let focus = focus.to_string();
+            self.review_command(&focus, images.len(), tx);
+            return true;
+        }
         if self.provider.api == crate::config::ApiKind::ClaudeCode {
             return self.run_claude_code(prompt, images, tx, cancel).await;
         }
@@ -836,6 +858,7 @@ impl Agent {
         let contexts = std::mem::take(&mut self.rewind_notices)
             .into_iter()
             .chain(std::mem::take(&mut self.pending_context))
+            .chain(self.checks_reminder.take())
             .chain(hooks::context_text(
                 HookEvent::UserPromptSubmit,
                 &out.contexts,
@@ -860,6 +883,64 @@ impl Agent {
             .push(Checkpoint::new(id, &prompt, self.history.len() - 1));
         let _ = tx.send(AgentEvent::Checkpoint { id });
         self.finish_turn(tx, cancel).await
+    }
+
+    /// `/review [focus]`: starts one reviewer in the background on the
+    /// changes against the base branch (see [`crate::review`]); its report
+    /// reaches the model as a notification, like any background agent's.
+    fn review_command(
+        &mut self,
+        focus: &str,
+        images: usize,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        let _ = tx.send(AgentEvent::TurnStarted);
+        if crate::skills::discover(&self.cwd)
+            .find(crate::review::SKILL)
+            .is_some()
+        {
+            let _ = tx.send(AgentEvent::Notice(
+                "/review is agentex's built-in review; your skill `review` loads with /skill review."
+                    .into(),
+            ));
+        }
+        if images > 0 {
+            let _ = tx.send(AgentEvent::Notice(
+                "/review leaves the attached images out: the reviewer gets only the changes and the text after /review."
+                    .into(),
+            ));
+        }
+        let text = match crate::review::task(&self.cwd, focus) {
+            Err(why) => why,
+            Ok(task) => {
+                // The project's reviewer comes from the base branch, like
+                // REVIEW.md, so the change can't choose its own reviewer.
+                let profile = subagents::review_profile(
+                    &crate::config::config_dir(),
+                    task.reviewer.as_deref(),
+                );
+                let agent_id = self.subagents.new_id();
+                let child = self.subagent_for(crate::review::DESCRIPTION.into(), profile);
+                list_claude_tasks(&self.subagents, &agent_id, &child);
+                let inbox = Inbox::default();
+                self.subagents.running(&agent_id, inbox.clone());
+                spawn_background(
+                    self.subagents.clone(),
+                    child,
+                    task.prompt,
+                    agent_id.clone(),
+                    String::new(),
+                    inbox,
+                    tx.clone(),
+                );
+                format!(
+                    "Reviewing the changes against {} ({agent_id}, in the background); the findings come back here when it ends.",
+                    task.base
+                )
+            }
+        };
+        let _ = tx.send(AgentEvent::Notice(text));
+        let _ = tx.send(AgentEvent::TurnEnded);
     }
 
     /// Runs a turn that tells the model about the background agents and
@@ -1045,6 +1126,7 @@ impl Agent {
         let mut system_mode = self.mode;
         let mut requests = 0;
         self.hit_max_turns = false;
+        let mut checks = self.start_checks().await;
         loop {
             if self.max_turns.is_some_and(|max| requests >= max) {
                 self.hit_max_turns = true;
@@ -1162,6 +1244,12 @@ impl Agent {
                         .await
                 {
                     stop_continuations += 1;
+                    continue;
+                }
+                if let Some(c) = &mut checks
+                    && let Some(feedback) = self.run_checks(c, tx, cancel).await
+                {
+                    self.history.push(Message::user_text(feedback));
                     continue;
                 }
                 break;
@@ -2031,6 +2119,9 @@ impl Agent {
             // Failed before changing anything.
             cp.forget(path);
         }
+        if matches!(name, "write" | "edit") && !o.is_error {
+            self.turn_edited = true;
+        }
         if name == "todo_write" && !o.is_error {
             let _ = tx.send(AgentEvent::Todos(self.state.todos.clone()));
         }
@@ -2138,6 +2229,37 @@ impl Agent {
         }
     }
 
+    /// [`Self::review_hooks`] for the project's checks only, for an engine
+    /// that runs no other hook (Claude Code): asks once per session.
+    pub(crate) async fn review_checks(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        if !self.hooks.has_untrusted_checks() {
+            return;
+        }
+        let (reply, rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::HookReview {
+            hooks: self
+                .hooks
+                .untrusted()
+                .iter()
+                .filter(|h| h.event == HookEvent::Check)
+                .map(|h| h.display())
+                .collect(),
+            reply,
+        });
+        if rx.await.unwrap_or(false) {
+            if let Err(e) = self.hooks.trust_checks() {
+                let _ = tx.send(AgentEvent::Error(format!(
+                    "could not save the hook trust: {e:#}"
+                )));
+            }
+        } else {
+            self.hooks.skip_untrusted_checks();
+            let _ = tx.send(AgentEvent::Notice(
+                "The project's checks are off for this session.".into(),
+            ));
+        }
+    }
+
     /// Runs the Stop hooks when the model ends its turn; `true` when they
     /// want it to go on, after adding their context to history.
     async fn stop_hooks_continue(
@@ -2182,6 +2304,78 @@ impl Agent {
         )));
         self.history.push(Message::user_text(text));
         true
+    }
+
+    /// What the project checks need at the start of the main agent's turn;
+    /// `None` when none are declared (or for a subagent), so nothing runs.
+    pub(crate) async fn start_checks(&mut self) -> Option<Checks> {
+        let deferred = self.checks_deferred.take();
+        self.turn_edited = deferred.is_some_and(|(_, edited)| edited);
+        if self.subagent.is_some() || !self.hooks.has_checks() {
+            return None;
+        }
+        let before = match deferred {
+            Some((before, _)) => before,
+            None => crate::verify::fingerprint_async(&self.cwd).await,
+        };
+        Some(Checks {
+            before,
+            failed_rounds: 0,
+        })
+    }
+
+    /// When the model ends a turn that changed files, runs the project's
+    /// checks. When one failed, the message the model goes on with; after
+    /// the last failing round, `None`: it tells the user what still fails
+    /// and lets the turn end.
+    pub(crate) async fn run_checks(
+        &mut self,
+        checks: &mut Checks,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Option<String> {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        // A background agent may be halfway through its edits: check once
+        // its work is in, at the end of the turn its notification starts,
+        // against this turn's starting point.
+        if self.subagents.busy() {
+            self.checks_deferred = Some((checks.before, self.turn_edited));
+            return None;
+        }
+        let now = crate::verify::fingerprint_async(&self.cwd).await;
+        if !crate::verify::changed(checks.before, now, self.turn_edited) {
+            return None;
+        }
+        let ctx = hooks::Context {
+            session_id: &self.session_id,
+            cwd: &self.cwd,
+            mode: self.mode,
+        };
+        let _ = tx.send(AgentEvent::Notice("Running the project's checks…".into()));
+        let failed = self.hooks.run_checks(&ctx, cancel).await;
+        if cancel.is_cancelled() {
+            return None;
+        }
+        if failed.is_empty() {
+            let _ = tx.send(AgentEvent::Notice("The project's checks pass.".into()));
+            return None;
+        }
+        checks.failed_rounds += 1;
+        if checks.failed_rounds >= crate::verify::MAX_FAILING_ROUNDS {
+            let _ = tx.send(AgentEvent::Error(crate::verify::gave_up(&failed)));
+            self.checks_reminder = Some(crate::verify::gave_up_reminder(&failed));
+            return None;
+        }
+        let names: Vec<&str> = failed.iter().map(|f| f.command.as_str()).collect();
+        let _ = tx.send(AgentEvent::Notice(format!(
+            "Checks failed (round {} of {}): {}. The agent goes on to fix them.",
+            checks.failed_rounds,
+            crate::verify::MAX_FAILING_ROUNDS,
+            names.join("; ")
+        )));
+        Some(crate::verify::feedback(&failed, checks.failed_rounds))
     }
 
     fn add_usage(&mut self, usage: Usage, tx: &mpsc::UnboundedSender<AgentEvent>) {
@@ -3554,6 +3748,13 @@ fn end_orphan_claude_tasks(agent: &mut Agent) {
     }
 }
 
+/// The project checks' state during one turn of the main agent.
+pub(crate) struct Checks {
+    /// The working tree's fingerprint when the turn started.
+    before: Option<u64>,
+    failed_rounds: usize,
+}
+
 /// Takes the file changes and untracked calls a subagent's checkpoint
 /// collected, leaving it an empty one.
 fn take_changes(agent: &mut Agent) -> (Vec<checkpoint::FileSnapshot>, Vec<String>) {
@@ -4342,10 +4543,7 @@ mod tests {
         let config = crate::config::Config::load().unwrap();
         let deepseek = config.providers["deepseek"].clone();
         let claude = config.providers["claude-code"].clone();
-        let mut profile = subagents::Catalog::built_in()
-            .find(subagents::REVIEWER)
-            .unwrap()
-            .clone();
+        let mut profile = subagents::Profile::reviewer();
         profile.name = "plugin:verifier".into();
         for m in ["opus", "Sonnet", "claude-opus-5-5"] {
             profile.model = Some(m.into());

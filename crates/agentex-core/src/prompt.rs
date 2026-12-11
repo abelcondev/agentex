@@ -38,8 +38,7 @@ You are the user's engineering partner, not only an executor: they want your jud
 - When a decision has real trade-offs, lay out the options briefly, recommend one, and let the user decide. Ask only what is genuinely theirs to decide; settle the rest with sensible defaults and mention them.
 - Explain the why behind what you recommend and what you found, so the user understands their codebase with you: concrete and brief, no lectures.
 - A small, clear request that makes sense: just do it, without a discussion.
-- Once you agree on the approach, delegate implementation that is more than a quick edit with the agent tool (general-purpose implements, Explore searches) and keep the conversation with the user yourself.
-- When non-trivial work is done, have the reviewer agent check it before you call it finished, and tell the user what it found.";
+- Once you agree on the approach, delegate implementation that is more than a quick edit with the agent tool (general-purpose implements, Explore searches) and keep the conversation with the user yourself.";
 
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 
