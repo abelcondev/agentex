@@ -320,7 +320,12 @@ pub fn create(cwd: &Path, text: &str, root: Option<&Path>) -> Result<Created, St
             &base,
         ],
     )?;
-    git(cwd, &["config", &task_key(&branch), "true"])?;
+    if let Err(e) = git(cwd, &["config", &task_key(&branch), "true"]) {
+        // Leave nothing half made behind: the worktree and branch just added.
+        let _ = git(cwd, &["worktree", "remove", "--force", &path_arg]);
+        let _ = git(cwd, &["branch", "-D", &branch]);
+        return Err(e);
+    }
     Ok(Created {
         path,
         branch,
@@ -620,8 +625,8 @@ pub fn end(check: &EndCheck, force: bool) -> Result<Ended, String> {
     };
     let path = check.path.to_string_lossy().into_owned();
     let mut args = vec!["worktree", "remove"];
-    // Ignored files (and, when forced, changes) would make git refuse.
-    if force || check.ignored > 0 {
+    // Without force, git's own check refuses a worktree with changes.
+    if force {
         args.push("--force");
     }
     args.push(&path);
@@ -1045,8 +1050,26 @@ mod tests {
         let check = check_end(&c.path).unwrap();
         assert_eq!((check.changes, check.ignored), (0, 1));
         assert!(check.safe());
+        // git removes a worktree with only ignored files without --force.
         end(&check, false).unwrap();
         assert!(!c.path.exists());
+        assert!(
+            !run(&f.proj, &["worktree", "list"]).contains("proj-ignored"),
+            "git no longer lists it"
+        );
+    }
+
+    #[test]
+    fn a_failed_task_marker_leaves_nothing_behind() {
+        let f = Fixture::new("marker-fails");
+        // A config file git can't write: the lock file is in the way.
+        fs::write(f.proj.join(".git/config.lock"), "").unwrap();
+        let err = create(&f.proj, "Half made", Some(&f.root)).unwrap_err();
+        assert!(err.contains("lock"), "{err}");
+        fs::remove_file(f.proj.join(".git/config.lock")).unwrap();
+        assert!(!f.root.join("proj-half-made").exists());
+        assert!(!ref_exists(&f.proj, "refs/heads/half-made"));
+        assert!(!run(&f.proj, &["worktree", "list"]).contains("half-made"));
     }
 
     #[test]
