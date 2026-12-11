@@ -1917,8 +1917,8 @@ impl Agent {
         let launch = crate::agent::parse_launch(input, &catalog)?;
         self.check_mcp_servers(&launch.profile)?;
         self.check_spawn(0)?;
+        let child = self.launch_child(&launch).await?;
         let agent_id = self.subagents.new_id();
-        let child = self.subagent_for(launch.description, launch.profile);
         crate::agent::list_claude_tasks(&self.subagents, &agent_id, &child);
         if launch.background {
             let inbox = crate::followup::Inbox::default();

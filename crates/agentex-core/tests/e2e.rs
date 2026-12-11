@@ -6560,3 +6560,328 @@ async fn claude_code_hears_of_an_update_from_main_too() {
     );
     assert!(!prompts[1].contains("agentex merged"), "{}", prompts[1]);
 }
+
+/// A repository `proj` in `dir` with one commit, where subagents' worktrees
+/// go next to it (in `dir`).
+fn repo_in(dir: &Path) -> PathBuf {
+    let proj = dir.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::write(proj.join("README"), "one\n").unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "README"],
+        &["commit", "-qm", "first"],
+    ] {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(["-c", "commit.gpgsign=false", "-C"])
+            .arg(&proj)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+    proj
+}
+
+fn branch_exists(repo: &Path, branch: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["show-ref", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}"))
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[tokio::test]
+async fn isolated_subagents_get_a_worktree_removed_only_when_clean() {
+    let dir = TempDir::new();
+    let proj = repo_in(dir.path());
+    let mock = MockProvider::routed(vec![
+        (
+            "You are running as a subagent",
+            vec![
+                // The first agent only looks.
+                Routed::Sse(o_text_sse("nothing to change")),
+                // The second writes a file, in its own worktree.
+                Routed::Sse(o_calls_sse(&[(
+                    "w1",
+                    "write",
+                    r#"{"path": "c.txt", "content": "c"}"#,
+                )])),
+                Routed::Sse(o_text_sse("added c.txt")),
+            ],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "p1",
+                    "agent",
+                    r#"{"description": "look only", "prompt": "Look.", "isolation": "worktree"}"#,
+                )])),
+                Routed::Sse(o_calls_sse(&[(
+                    "p2",
+                    "agent",
+                    r#"{"description": "add file", "prompt": "Add c.txt.", "isolation": "worktree"}"#,
+                )])),
+                Routed::Sse(o_calls_sse(&[(
+                    "p3",
+                    "agent",
+                    r#"{"description": "bad", "prompt": "x", "isolation": "container"}"#,
+                )])),
+                Routed::Sse(o_text_sse("done")),
+            ],
+        ),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, &proj, Mode::Bypass);
+    let (agent, events) = run_turn(agent, "go", no_permissions).await;
+    let results: Vec<&String> = events
+        .iter()
+        .filter(|e| e.starts_with("ok:") || e.starts_with("error:"))
+        .collect();
+    assert_eq!(results.len(), 3, "{events:#?}");
+    assert!(
+        events.contains(&"call:agent:look only (worktree)".to_string()),
+        "{events:#?}"
+    );
+
+    // Clean: its worktree and branch are gone.
+    let clean = dir.path().join("proj-agent-look-only");
+    assert!(results[0].starts_with("ok:"), "{}", results[0]);
+    assert!(
+        results[0].contains("worktree and branch agent-look-only were removed"),
+        "{}",
+        results[0]
+    );
+    assert!(!clean.exists());
+    assert!(!branch_exists(&proj, "agent-look-only"));
+
+    // Changed: kept, and the parent is told where.
+    let kept = dir.path().join("proj-agent-add-file");
+    assert!(results[1].starts_with("ok:"), "{}", results[1]);
+    assert!(
+        results[1].contains(&format!("kept at {}", kept.display())),
+        "{}",
+        results[1]
+    );
+    assert!(results[1].contains("on branch agent-add-file"));
+    assert_eq!(std::fs::read_to_string(kept.join("c.txt")).unwrap(), "c");
+    assert!(
+        !proj.join("c.txt").exists(),
+        "the parent's tree is untouched"
+    );
+    assert!(branch_exists(&proj, "agent-add-file"));
+    // Not a task worktree.
+    assert_eq!(agentex_core::worktree::task_branch(&kept), None);
+    // The child worked there: its context names the worktree.
+    let child = mock
+        .requests()
+        .iter()
+        .map(|r| r.text())
+        .find(|b| b.contains("Add c.txt."))
+        .unwrap();
+    assert!(child.contains(&kept.display().to_string()));
+
+    assert!(results[2].starts_with("error:"), "{}", results[2]);
+    assert!(results[2].contains("Unknown isolation"), "{}", results[2]);
+    // Rewinding the parent's turn is not about the agent's branch.
+    drop(agent);
+}
+
+#[tokio::test]
+async fn isolation_outside_git_fails_clearly() {
+    let dir = TempDir::new();
+    let mock = MockProvider::routed(vec![(
+        "",
+        vec![
+            Routed::Sse(o_calls_sse(&[(
+                "p1",
+                "agent",
+                r#"{"description": "try", "prompt": "Go.", "isolation": "worktree"}"#,
+            )])),
+            Routed::Sse(o_text_sse("ok")),
+        ],
+    )])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (_, events) = run_turn(agent, "go", no_permissions).await;
+    let error = events
+        .iter()
+        .find(|e| e.starts_with("error:"))
+        .unwrap_or_else(|| panic!("{events:#?}"));
+    assert!(error.contains("needs a git repository"), "{error}");
+    // No subagent ran.
+    assert!(
+        !mock
+            .requests()
+            .iter()
+            .any(|r| r.text().contains("You are running as a subagent"))
+    );
+}
+
+#[tokio::test]
+async fn an_isolated_background_agent_shows_its_branch_and_reports_its_worktree() {
+    let dir = TempDir::new();
+    let proj = repo_in(dir.path());
+    let mock = MockProvider::routed(vec![
+        (
+            "You are running as a subagent",
+            vec![
+                Routed::After(
+                    Duration::from_millis(300),
+                    o_calls_sse(&[("w1", "write", r#"{"path": "d.txt", "content": "d"}"#)]),
+                ),
+                Routed::Sse(o_text_sse("wrote d")),
+            ],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "p1",
+                    "agent",
+                    r#"{"description": "write d", "prompt": "Write d.txt.", "run_in_background": true, "isolation": "worktree"}"#,
+                )])),
+                // The parent edits its own tree meanwhile.
+                Routed::Sse(o_calls_sse(&[(
+                    "p2",
+                    "write",
+                    r#"{"path": "p.txt", "content": "p"}"#,
+                )])),
+                Routed::Sse(o_text_sse("launched")),
+                Routed::Sse(o_text_sse("it is done")),
+            ],
+        ),
+    ])
+    .await;
+    // A check that would fail if the agent's file reached the parent's tree.
+    let hooks = Hooks::from_hooks(vec![hook(
+        HookEvent::Check,
+        None,
+        "touch checked; test ! -f d.txt",
+    )]);
+    let agent = agent(ApiKind::Openai, &mock.url, &proj, Mode::Bypass).with_hooks(hooks);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("write d in the background".into()));
+    let events = session_events(&mut rx, 2).await;
+    let tasks = session.tasks();
+    let task = tasks
+        .iter()
+        .find(|t| t.kind == agentex_core::tasks::TaskKind::Agent)
+        .unwrap();
+    assert_eq!(task.branch, "agent-write-d");
+    // The parent's checks ran on the parent's own edit without waiting for
+    // the agent, and its edits, in its own worktree, triggered none.
+    let first_end = events.iter().position(|e| e == "turn_ended").unwrap();
+    assert!(
+        events[..first_end].contains(&"notice:The project's checks pass.".to_string()),
+        "{events:#?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.contains("Running the project's checks"))
+            .count(),
+        1,
+        "{events:#?}"
+    );
+    assert!(proj.join("checked").exists());
+    let kept = dir.path().join("proj-agent-write-d");
+    assert!(kept.join("d.txt").is_file());
+    let note = mock
+        .requests()
+        .iter()
+        .map(|r| r.text())
+        .find(|b| b.contains("<task-notification>"))
+        .expect("notified");
+    assert!(
+        note.contains("&lt;worktree&gt;") || note.contains("<worktree>"),
+        "{note}"
+    );
+    assert!(note.contains(&kept.display().to_string()), "{note}");
+}
+
+/// A `claude` that, as the main agent, calls agentex's `agent` tool through
+/// the bridge twice with `isolation: "worktree"` (one agent that changes
+/// nothing, one that adds `c.txt`) and logs each result to `bridge.log`;
+/// started in a subagent's worktree, it does the work.
+const FAKE_CLAUDE_ISOLATION: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def ok(m):
+    out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+child = "-agent-" in os.path.basename(os.getcwd())
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "control_request":
+        ok(m)
+        continue
+    if m["type"] != "user":
+        continue
+    content = m["message"]["content"]
+    text = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
+    out({"type": "system", "subtype": "init", "session_id": "cc-child" if child else "cc-main"})
+    if child:
+        if "Add c.txt" in text:
+            open("c.txt", "w").write("c")
+        out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": "child done"}], "usage": {"input_tokens": 1}}})
+        out({"type": "result", "subtype": "success", "is_error": False, "result": "child done", "usage": {"input_tokens": 1, "output_tokens": 1}})
+        continue
+    for rid, desc, prompt in [("m1", "look only", "Look."), ("m2", "add file", "Add c.txt.")]:
+        out({"type": "control_request", "request_id": rid, "request": {"subtype": "mcp_message", "server_name": "agentex",
+             "message": {"jsonrpc": "2.0", "id": rid, "method": "tools/call",
+                         "params": {"name": "agent", "arguments": {"description": desc, "prompt": prompt, "isolation": "worktree"}}}}})
+        while True:
+            r = json.loads(sys.stdin.readline())
+            if r["type"] == "control_response" and r["response"].get("request_id") == rid:
+                res = r["response"]["response"]["mcp_response"]["result"]
+                open("bridge.log", "a").write(json.dumps(res["content"][0]["text"]) + "\n")
+                break
+            if r["type"] == "control_request":
+                ok(r)
+    out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": "main done"}], "usage": {"input_tokens": 1}}})
+    out({"type": "result", "subtype": "success", "is_error": False, "result": "main done", "usage": {"input_tokens": 1, "output_tokens": 1}})
+"#;
+
+#[tokio::test]
+async fn claude_code_bridge_agents_get_worktree_isolation_too() {
+    use std::os::unix::fs::PermissionsExt;
+    isolate_sessions();
+    let dir = TempDir::new();
+    let proj = repo_in(dir.path());
+    let script = dir.path().join("fake-claude");
+    std::fs::write(&script, FAKE_CLAUDE_ISOLATION).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = ProviderConfig::new("cc", ApiKind::ClaudeCode, script.to_str().unwrap(), "opus");
+    let agent = Agent::new(cfg, proj.clone());
+    let (_, events) = run_turn(agent, "go", no_permissions).await;
+    let log = std::fs::read_to_string(proj.join("bridge.log"))
+        .unwrap_or_else(|e| panic!("{e}: {events:#?}"));
+    let results: Vec<String> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(results.len(), 2, "{results:#?}");
+    assert!(
+        results[0].contains("worktree and branch agent-look-only were removed"),
+        "{}",
+        results[0]
+    );
+    assert!(!dir.path().join("proj-agent-look-only").exists());
+    assert!(!branch_exists(&proj, "agent-look-only"));
+    let kept = dir.path().join("proj-agent-add-file");
+    assert!(
+        results[1].contains(&format!("kept at {}", kept.display())),
+        "{}",
+        results[1]
+    );
+    assert_eq!(std::fs::read_to_string(kept.join("c.txt")).unwrap(), "c");
+    assert!(!proj.join("c.txt").exists());
+    assert_eq!(agentex_core::worktree::task_branch(&kept), None);
+}

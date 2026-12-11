@@ -375,7 +375,8 @@ impl Catalog {
                     "description": { "type": "string", "description": "A short (3-5 word) description of the task." },
                     "prompt": { "type": "string", "description": "The task for the agent to perform." },
                     "subagent_type": { "type": "string", "description": "The type of specialized agent to use for this task (default general-purpose)." },
-                    "run_in_background": { "type": "boolean", "description": "Set to true to run this agent in the background, so your turn does not wait for it. You will be notified when it completes; prefer it unless you need the result to reply." }
+                    "run_in_background": { "type": "boolean", "description": "Set to true to run this agent in the background, so your turn does not wait for it. You will be notified when it completes; prefer it unless you need the result to reply." },
+                    "isolation": { "type": "string", "enum": ["worktree"], "description": ISOLATION_DESCRIPTION }
                 },
                 "required": ["description", "prompt"],
                 "additionalProperties": false
@@ -383,6 +384,9 @@ impl Catalog {
         }
     }
 }
+
+/// The `isolation` parameter of the `agent` tool.
+pub(crate) const ISOLATION_DESCRIPTION: &str = "Set to \"worktree\" to run the agent in a new git worktree on a branch of its own from your current HEAD, so its edits can't collide with yours or with other agents' (useful for agents that edit in parallel). It starts from committed work only: commit what it needs first. If it changes nothing, the worktree and branch are removed; otherwise the result gives the worktree path and branch, and its changes reach your tree when you merge or cherry-pick that branch.";
 
 pub(crate) const AGENT_DESCRIPTION: &str = "Launch a new agent to handle a task on its own. Each agent type has specific capabilities and tools available to it; specify subagent_type to pick one (general-purpose if omitted). It starts with a fresh context and returns only its final report.
 
@@ -675,6 +679,8 @@ struct State {
     shells: Vec<(String, String, crate::shell::Shells)>,
     /// The `agent` call that started each agent, by agent id.
     calls: HashMap<String, String>,
+    /// Agents that run in a worktree of their own, with its branch.
+    isolated: HashMap<String, String>,
     /// Bumped when the task list changes.
     signal: Option<crate::tasks::Signal>,
     /// Workflow agents running now: they count toward
@@ -790,6 +796,7 @@ impl Registry {
         s.done.clear();
         s.workflows.clear();
         s.calls.clear();
+        s.isolated.clear();
         s.tasks.clear();
         s.claude.clear();
         s.shells.clear();
@@ -1175,6 +1182,29 @@ impl Registry {
             .insert(id.to_string(), Slot::Running(inbox));
     }
 
+    /// Notes that agent `id` runs in a worktree of its own on `branch`: its
+    /// Tasks row shows the branch, and the parent's checks don't wait for it.
+    pub fn isolate(&self, id: &str, branch: &str) {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.isolated.insert(id.to_string(), branch.to_string());
+        if let Some(t) = s.tasks.iter_mut().find(|t| t.info.id == id) {
+            t.info.branch = branch.to_string();
+        }
+        s.bump();
+    }
+
+    /// Whether a subagent may be changing the parent's working tree: one
+    /// runs in it (not in a worktree of its own), a notification is
+    /// waiting, or a workflow runs.
+    pub fn busy_in_tree(&self) -> bool {
+        let s = self.0.lock().unwrap();
+        s.slots
+            .iter()
+            .any(|(id, slot)| matches!(slot, Slot::Running(_)) && !s.isolated.contains_key(id))
+            || !s.done.is_empty()
+            || !s.workflows.is_empty()
+    }
+
     /// Whether any subagent runs in the background.
     pub fn busy(&self) -> bool {
         let s = self.0.lock().unwrap();
@@ -1424,6 +1454,8 @@ pub(crate) struct Report<'a> {
     pub model: &'a str,
     pub status: Status,
     pub result: &'a str,
+    /// For an isolated agent: what became of its worktree.
+    pub worktree: Option<&'a str>,
     pub tokens: u64,
     pub tool_uses: usize,
     pub duration_ms: u128,
@@ -1435,7 +1467,7 @@ const NOTE: &str = "A task-notification fires each time this agent stops. You ca
 /// What the model is told when a background agent stops (ZCode's format).
 pub(crate) fn notification(r: &Report) -> String {
     let summary = format!("Agent \"{}\" {}", r.description, r.status.id());
-    [
+    let mut lines = vec![
         NOTIFICATION.to_string(),
         format!("<task-id>{}</task-id>", escape(r.id)),
         format!("<tool-use-id>{}</tool-use-id>", escape(r.tool_use_id)),
@@ -1444,13 +1476,18 @@ pub(crate) fn notification(r: &Report) -> String {
         format!("<summary>{}</summary>", escape(&summary)),
         format!("<note>{NOTE}</note>"),
         format!("<result>{}</result>", escape(r.result)),
+    ];
+    if let Some(w) = r.worktree {
+        lines.push(format!("<worktree>{}</worktree>", escape(w)));
+    }
+    lines.extend([
         format!(
             "<usage><subagent_tokens>{}</subagent_tokens><tool_uses>{}</tool_uses><duration_ms>{}</duration_ms></usage>",
             r.tokens, r.tool_uses, r.duration_ms
         ),
         "</task-notification>".into(),
-    ]
-    .join("\n")
+    ]);
+    lines.join("\n")
 }
 
 /// Whether a user text block is a task notification.
@@ -1479,7 +1516,12 @@ mod tests {
 
     #[test]
     fn the_built_in_prompts_explain_instead_of_shouting() {
-        for text in [EXPLORE_PROMPT, REVIEWER_PROMPT, AGENT_DESCRIPTION] {
+        for text in [
+            EXPLORE_PROMPT,
+            REVIEWER_PROMPT,
+            AGENT_DESCRIPTION,
+            ISOLATION_DESCRIPTION,
+        ] {
             assert_eq!(crate::prompt::emphasis(text), None, "{text}");
         }
     }
@@ -1690,6 +1732,14 @@ mod tests {
             "{explore}"
         );
         assert!(spec.schema["properties"]["subagent_type"].is_object());
+        let isolation = &spec.schema["properties"]["isolation"];
+        assert_eq!(isolation["enum"], json!(["worktree"]));
+        assert!(
+            !spec.schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("isolation"))
+        );
     }
 
     #[test]
@@ -1707,15 +1757,32 @@ mod tests {
             model: "Opus 5.5",
             status: Status::Completed,
             result: "a < b && c",
+            worktree: None,
             tokens: 10,
             tool_uses: 2,
             duration_ms: 5,
         });
+        assert!(!text.contains("<worktree>"));
         assert!(is_notification(&text));
         assert!(text.contains("<model>Opus 5.5</model>"));
         assert!(text.contains("<summary>Agent \"find &lt;x&gt;\" completed</summary>"));
         assert!(text.contains("<result>a &lt; b &amp;&amp; c</result>"));
         assert!(text.ends_with("</task-notification>"));
+        let text = notification(&Report {
+            id: "agent_1",
+            tool_use_id: "t1",
+            description: "fix",
+            model: "m",
+            status: Status::Completed,
+            result: "done",
+            worktree: Some("[worktree: kept at /w on branch agent-fix]"),
+            tokens: 0,
+            tool_uses: 0,
+            duration_ms: 0,
+        });
+        assert!(text.contains(
+            "</result>\n<worktree>[worktree: kept at /w on branch agent-fix]</worktree>\n<usage>"
+        ));
     }
 
     /// A registry with agent `id` parked (stopped, so send_message would
