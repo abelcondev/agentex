@@ -131,21 +131,32 @@ fn end_task_in(path: &std::path::Path, force: bool) -> Result<()> {
     let risks = check.risks();
     if !risks.is_empty() && !force {
         bail!(
-            "{} has {}; commit and push, or run again with --force to discard",
+            "{} has {}; commit it, or run again with --force to discard it",
             check.path.display(),
             risks.join(" and ")
         );
     }
     println!("Remove the worktree {}?", check.path.display());
     for risk in &risks {
-        println!("{RED}  discards {risk}{RESET}");
+        println!("{RED}  discards {risk} for good{RESET}");
     }
-    match (check.branch.as_deref(), check.merged) {
-        (Some(b), true) => println!(
+    if check.ignored > 0 {
+        println!("  deletes the files git ignores there too (such as .env.local)");
+    }
+    match (check.branch.as_deref(), check.branch_to_delete()) {
+        (Some(b), Some(_)) => println!(
             "  deletes the branch {b} (its work is in {})",
             check.base.as_deref().unwrap_or("the main branch")
         ),
-        (Some(b), false) => println!("  keeps the branch {b} (not merged)"),
+        (Some(b), None) if !check.merged && check.unpushed > 0 => println!(
+            "  keeps the branch {b}, with {} not pushed",
+            if check.unpushed == 1 {
+                "1 commit".to_string()
+            } else {
+                format!("{} commits", check.unpushed)
+            }
+        ),
+        (Some(b), None) => println!("  keeps the branch {b}"),
         (None, _) => {}
     }
     print!("[y/N] ");
@@ -257,7 +268,7 @@ async fn run() -> Result<()> {
                      --task TEXT     start the task in a new git worktree, on a branch named\n                \
                      after it from origin/main (TEXT - reads stdin)\n\
                      --end-task      remove a task's worktree (this folder by default) and\n                \
-                     its branch if merged; --force discards changes and commits\n\n\
+                     its branch if merged; --force discards uncommitted changes\n\n\
                      @path/to.png in a prompt attaches that image (PNG, JPEG, GIF, WebP)\n\n\
                      lines typed while the agent works are sent as followup = \"queue\" (the\n\
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\

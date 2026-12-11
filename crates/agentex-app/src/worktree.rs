@@ -56,6 +56,9 @@ pub(crate) struct FolderInfo {
 #[derive(Default)]
 pub(crate) struct WorktreeMap {
     saved: HashMap<PathBuf, LinkedWorktree>,
+    /// Mappings this map dropped, so a save does not bring them back from
+    /// the file.
+    dropped: std::collections::HashSet<PathBuf>,
     folders: HashMap<PathBuf, FolderInfo>,
 }
 
@@ -122,7 +125,10 @@ impl WorktreeMap {
             } else if exists {
                 // A folder that used to be linked may now be an ordinary
                 // checkout. Misses are never cached permanently.
-                changed |= self.saved.remove(key).is_some();
+                if self.saved.remove(key).is_some() {
+                    self.dropped.insert(key.clone());
+                    changed = true;
+                }
                 if let Some(main) = main_checkout_of(cwd) {
                     push_unique(&mut mains, main);
                 }
@@ -202,23 +208,35 @@ impl WorktreeMap {
     }
 
     fn load(&mut self, file: &Path) {
+        self.saved = Self::read(file);
+    }
+
+    /// The mappings in `file`, keyed by canonical identity.
+    fn read(file: &Path) -> HashMap<PathBuf, LinkedWorktree> {
         let Ok(text) = std::fs::read_to_string(file) else {
-            return;
+            return HashMap::new();
         };
         let Ok(saved) = serde_json::from_str::<HashMap<PathBuf, LinkedWorktree>>(&text) else {
-            return;
+            return HashMap::new();
         };
-        self.saved = saved
+        saved
             .iter()
             .map(|(cwd, linked)| {
                 let mut linked = linked.clone();
                 linked.exists = cwd.is_dir();
                 (path_key(cwd), linked)
             })
-            .collect();
+            .collect()
     }
 
-    fn save(&self, path: &Path) {
+    /// Writes the mappings, keeping those another process (the CLI, another
+    /// window) added to the file since it was read.
+    fn save(&mut self, path: &Path) {
+        for (key, linked) in Self::read(path) {
+            if !self.dropped.contains(&key) {
+                self.saved.entry(key).or_insert(linked);
+            }
+        }
         let Ok(text) = serde_json::to_string(&self.saved) else {
             return;
         };
@@ -659,6 +677,27 @@ mod tests {
         assert_eq!(repository(&wt).unwrap().branch, "side");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(repository(Path::new("/")).is_none());
+    }
+
+    #[test]
+    fn saving_keeps_mappings_another_process_added() {
+        let (main, a, b) = nested_worktrees("merge-save");
+        let file = main.parent().unwrap().join("worktrees.json");
+        let mut map = WorktreeMap::default();
+        map.refresh_at_for_test([main.clone(), a.clone()], file.clone());
+        // The CLI records B while the app runs, then the app saves again.
+        let mut other = WorktreeMap::default();
+        other.refresh_at_for_test([b.clone()], file.clone());
+        git(&a, &["worktree", "remove", "--force", a.to_str().unwrap()]);
+        map.refresh_at_for_test([main.clone(), a.clone()], file.clone());
+        let saved: HashMap<PathBuf, LinkedWorktree> =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert!(
+            saved.keys().any(|k| path_key(k) == path_key(&b)),
+            "{saved:?}"
+        );
+        assert!(saved.keys().any(|k| path_key(k) == path_key(&a)));
+        cleanup(&main);
     }
 
     #[test]

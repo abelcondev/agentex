@@ -233,6 +233,8 @@ struct AgentexApp {
     deleting: std::collections::HashSet<String>,
     /// The "New task in worktree" dialog, while it is open or working.
     task_form: Option<task_worktree::TaskForm>,
+    /// Task worktrees being checked or removed by End task.
+    ending: std::collections::HashSet<PathBuf>,
     /// The task search field, while it is open.
     sidebar_search: Option<Entity<InputState>>,
     /// The session being renamed in the sidebar, and its name field.
@@ -454,6 +456,7 @@ impl AgentexApp {
             git_menu_pending: false,
             deleting: Default::default(),
             task_form: None,
+            ending: Default::default(),
             sidebar_search: None,
             renaming: None,
             nav_back: Vec::new(),

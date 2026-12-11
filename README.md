@@ -374,11 +374,14 @@ In the sidebar the task is listed under its project, with its branch in the
 row's hover card.
 
 **End task…** in the task's menu (or `agentex --end-task [PATH]`) removes
-the worktree after confirming. It lists what would be lost: uncommitted
-changes and commits neither pushed nor merged; the app then asks to
-**Discard and end**, the CLI refuses unless `--force`. The local branch is
-deleted only when its work is in `origin/main` (merged, rebased or
-squashed); otherwise it is kept. The task's conversation stays in the list.
+the worktree after confirming, files git ignores there (such as
+`.env.local`) included. What would be lost for good, uncommitted changes or
+commits on no branch, is listed first; the app then asks to **Discard and
+end**, the CLI refuses unless `--force`. The branch is deleted only when
+agentex made it for the task and its work is in `origin/main` (merged,
+rebased or squashed); otherwise it is kept, with any commits not pushed.
+Ending refuses if the worktree changed since it was checked. The task's
+conversation stays in the list.
 
 ### Keyboard shortcuts (app)
 

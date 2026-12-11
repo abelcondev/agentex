@@ -2,7 +2,8 @@
 //! text (a pasted ticket or a prompt), makes a git worktree on a new branch
 //! from origin/main for it, and starts a session there with the text as its
 //! first prompt. "End task" shows what removing the worktree would lose,
-//! asks, then removes it and deletes the branch if it is merged. The git
+//! asks, then removes it and deletes the branch if agentex made it and it
+//! is merged. The git
 //! work is `agentex_core::worktree`'s; it runs off the UI thread.
 
 use std::path::{Path, PathBuf};
@@ -15,12 +16,23 @@ use crate::icons::Lucide;
 
 /// The "New task in worktree" dialog's state.
 pub(crate) struct TaskForm {
+    /// Tells this form from one opened after it was cancelled.
+    id: u64,
     input: Entity<TextareaState>,
+    /// What the branch would start from, once known (`origin/main`, `HEAD`).
+    base: Option<String>,
     /// The project the worktree is made from.
     project: PathBuf,
     /// Making the worktree: fetching, then checking out.
     busy: bool,
+    /// Dismissed while busy: the worktree made meanwhile is removed again.
+    cancelled: bool,
     error: Option<String>,
+}
+
+/// The form `id`, if it is still the open one.
+fn form_mut(form: &mut Option<TaskForm>, id: u64) -> Option<&mut TaskForm> {
+    form.as_mut().filter(|f| f.id == id)
 }
 
 impl AgentexApp {
@@ -41,10 +53,16 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.task_form.as_ref().is_some_and(|f| f.busy) {
+        if self
+            .task_form
+            .as_ref()
+            .is_some_and(|f| f.busy && !f.cancelled)
+        {
             return;
         }
         let project = self.task_project(project);
+        self.next_token += 1;
+        let id = self.next_token;
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(6, 14)
@@ -63,16 +81,39 @@ impl AgentexApp {
         );
         self._subscriptions.push(sub);
         input.update(cx, |s, cx| s.focus(window, cx));
+        // Said in the dialog: no claim of origin/main where it falls back.
+        let dir = project.clone();
+        let base = cx
+            .background_executor()
+            .spawn(async move { task_wt::planned_base(&dir) });
+        cx.spawn(async move |this, cx| {
+            let base = base.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(form) = form_mut(&mut this.task_form, id) {
+                    form.base = Some(base);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         self.task_form = Some(TaskForm {
+            id,
             input,
+            base: None,
             project,
             busy: false,
+            cancelled: false,
             error: None,
         });
         let this = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, window, cx| {
+            let closed = this.clone();
             this.update(cx, |this, cx| this.task_dialog(dialog, window, cx))
                 .unwrap_or_else(|_| Dialog::new(cx))
+                // Esc, the overlay or the close button.
+                .on_close(move |_, _, cx| {
+                    let _ = closed.update(cx, |this, _| this.cancel_task_form(id));
+                })
         });
         cx.notify();
     }
@@ -82,6 +123,7 @@ impl AgentexApp {
             return dialog;
         };
         let p = style::palette(cx);
+        let id = form.id;
         let empty = form.input.read(cx).value().trim().is_empty();
         let title = v_flex()
             .gap_1()
@@ -98,10 +140,13 @@ impl AgentexApp {
                     .font_weight(FontWeight::NORMAL)
                     .text_color(p.muted)
                     .child(Icon::new(Lucide::GitBranch).xsmall())
-                    .child(format!(
-                        "{} · a new branch from origin/main",
-                        sidebar::folder_name(&form.project)
-                    )),
+                    .child(match &form.base {
+                        Some(base) => format!(
+                            "{} · a new branch from {base}",
+                            sidebar::folder_name(&form.project)
+                        ),
+                        None => format!("{} · a new branch", sidebar::folder_name(&form.project)),
+                    }),
             );
         let body = v_flex()
             .gap_2()
@@ -129,10 +174,8 @@ impl AgentexApp {
                     .ghost()
                     .tab_stop(false)
                     .label("Cancel")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if !this.task_form.as_ref().is_some_and(|f| f.busy) {
-                            this.task_form = None;
-                        }
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.cancel_task_form(id);
                         window.close_dialog(cx);
                     })),
             )
@@ -157,11 +200,22 @@ impl AgentexApp {
             .footer(footer)
     }
 
+    /// The form's dialog was dismissed. While the worktree is being made it
+    /// is marked cancelled, so the result is removed instead of started.
+    fn cancel_task_form(&mut self, id: u64) {
+        match form_mut(&mut self.task_form, id) {
+            Some(form) if form.busy => form.cancelled = true,
+            Some(_) => self.task_form = None,
+            None => {}
+        }
+    }
+
     /// Makes the worktree, then opens a session in it and sends the text.
     fn start_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(form) = self.task_form.as_mut().filter(|f| !f.busy) else {
+        let Some(form) = self.task_form.as_mut().filter(|f| !f.busy && !f.cancelled) else {
             return;
         };
+        let id = form.id;
         let text = form.input.read(cx).value().trim().to_string();
         if text.is_empty() {
             return;
@@ -176,22 +230,45 @@ impl AgentexApp {
         });
         cx.spawn_in(window, async move |this, cx| {
             let made = made.await;
-            let _ = this.update_in(cx, |this, window, cx| match made {
-                Ok(made) => {
-                    this.task_form = None;
-                    window.close_dialog(cx);
-                    this.start_in_worktree(made, text, window, cx);
-                }
-                Err(e) => {
-                    match this.task_form.as_mut() {
-                        Some(form) => {
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Still wanted only while this form is open and not cancelled;
+                // then its dialog is the one to close.
+                let wanted = this
+                    .task_form
+                    .as_ref()
+                    .is_some_and(|f| f.id == id && !f.cancelled);
+                match made {
+                    Ok(made) if wanted => {
+                        this.task_form = None;
+                        window.close_dialog(cx);
+                        this.start_in_worktree(made, text, window, cx);
+                    }
+                    Ok(made) => {
+                        if form_mut(&mut this.task_form, id).is_some() {
+                            this.task_form = None;
+                        }
+                        // Nothing ran in it yet: take it away again.
+                        cx.background_executor()
+                            .spawn(async move {
+                                if let Err(e) = task_wt::discard(&made) {
+                                    eprintln!("could not remove a cancelled task's worktree: {e}");
+                                }
+                            })
+                            .detach();
+                    }
+                    Err(e) if wanted => {
+                        if let Some(form) = form_mut(&mut this.task_form, id) {
                             form.busy = false;
                             form.error = Some(e);
                         }
-                        None => this.items.push(Item::Error(e)),
                     }
-                    cx.notify();
+                    Err(_) => {
+                        if form_mut(&mut this.task_form, id).is_some() {
+                            this.task_form = None;
+                        }
+                    }
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -232,23 +309,38 @@ impl AgentexApp {
         self.worktrees.linked(cwd).is_some_and(|w| w.exists)
     }
 
-    /// Looks at what ending the task in `cwd` would lose, then asks.
+    /// Whether ending the task in `cwd` is being checked or done.
+    pub(crate) fn ending_task(&self, cwd: &Path) -> bool {
+        self.ending.contains(cwd)
+    }
+
+    /// Looks at what ending the task in `cwd` would lose (fetching first,
+    /// which takes a moment), then asks.
     pub(crate) fn confirm_end_task(
         &mut self,
         cwd: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.ending.insert(cwd.clone()) {
+            return;
+        }
+        cx.notify();
+        let dir = cwd.clone();
         let check = cx
             .background_executor()
-            .spawn(async move { task_wt::check_end(&cwd) });
+            .spawn(async move { task_wt::check_end(&dir) });
         cx.spawn_in(window, async move |this, cx| {
             let check = check.await;
-            let _ = this.update_in(cx, |_, window, cx| match check {
-                Ok(check) => Self::end_task_dialog(check, cx.entity().downgrade(), window, cx),
-                Err(e) => window.open_alert_dialog(cx, move |alert, _, _| {
-                    alert.title("Can't end this task").description(e.clone())
-                }),
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.ending.remove(&cwd);
+                cx.notify();
+                match check {
+                    Ok(check) => Self::end_task_dialog(check, cx.entity().downgrade(), window, cx),
+                    Err(e) => window.open_alert_dialog(cx, move |alert, _, _| {
+                        alert.title("Can't end this task").description(e.clone())
+                    }),
+                }
             });
         })
         .detach();
@@ -260,19 +352,27 @@ impl AgentexApp {
             "Removes the worktree {}.",
             sidebar::folder_name(&check.path)
         )];
-        match (&check.branch, check.merged) {
-            (Some(b), true) => lines.push(format!(
+        if check.ignored > 0 {
+            lines.push("Files git ignores there (such as .env.local) are deleted with it.".into());
+        }
+        match (&check.branch, check.branch_to_delete()) {
+            (Some(b), Some(_)) => lines.push(format!(
                 "Deletes the branch {b}: its work is in {}.",
                 check.base.as_deref().unwrap_or("the main branch")
             )),
-            (Some(b), false) => lines.push(format!("Keeps the branch {b}: it is not merged.")),
+            (Some(b), None) if !check.merged && check.unpushed > 0 => lines.push(format!(
+                "Keeps the branch {b}, with {} not pushed.",
+                if check.unpushed == 1 {
+                    "1 commit".to_string()
+                } else {
+                    format!("{} commits", check.unpushed)
+                }
+            )),
+            (Some(b), None) => lines.push(format!("Keeps the branch {b}.")),
             (None, _) => {}
         }
         if !risks.is_empty() {
-            lines.push(format!(
-                "This discards {}. It can't be undone.",
-                risks.join(" and ")
-            ));
+            lines.push(format!("This discards {} for good.", risks.join(" and ")));
         }
         let description = lines.join("\n\n");
         let force = !risks.is_empty();
@@ -309,12 +409,17 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let cwd = check.path.clone();
+        if !self.ending.insert(cwd.clone()) {
+            return;
+        }
         let ended = cx
             .background_executor()
             .spawn(async move { task_wt::end(&check, force).map(|e| (check.path, e)) });
         cx.spawn_in(window, async move |this, cx| {
             let ended = ended.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                this.ending.remove(&cwd);
                 match ended {
                     Ok((path, ended)) => {
                         if worktree::path_key(&this.cwd) == worktree::path_key(&path) {

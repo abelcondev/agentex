@@ -318,6 +318,28 @@ impl AgentexApp {
         })
     }
 
+    /// Whether any conversation in `cwd`, open or parked, works or waits
+    /// on the user. Folders compare by their precomputed identity: no
+    /// filesystem access while rendering.
+    pub(crate) fn folder_busy(&self, cwd: &Path) -> bool {
+        let key = |dir: &Path| {
+            self.worktrees
+                .info(dir)
+                .map_or_else(|| dir.to_path_buf(), |f| f.key.clone())
+        };
+        let target = key(cwd);
+        let open_busy = self.running
+            || !self.pending.is_empty()
+            || self.questions.is_some()
+            || self.plan.is_some()
+            || self.session.background_busy();
+        (open_busy && key(&self.cwd) == target)
+            || self
+                .parked
+                .iter()
+                .any(|c| c.busy() && key(&c.cwd) == target)
+    }
+
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.sidebar_open = !self.sidebar_open;
         cx.notify();
@@ -1141,12 +1163,10 @@ impl AgentexApp {
         // right-click; the unsaved new task has neither, since there is
         // nothing to rename, fork or delete until its first prompt is sent.
         let renaming = self.is_renaming(&meta.id);
-        // A task in a worktree on disk can be ended, once it is not working.
+        // A task in a worktree on disk can be ended, once nothing works in
+        // that folder and no End task for it is under way.
         let end = self.can_end_task(&meta.cwd).then(|| {
-            let busy = matches!(
-                self.status(&meta.id),
-                Some(Status::Running | Status::Waiting)
-            );
+            let busy = self.folder_busy(&meta.cwd) || self.ending_task(&meta.cwd);
             (meta.cwd.clone(), busy)
         });
         let menu =
