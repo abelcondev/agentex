@@ -12,6 +12,7 @@ pub mod followup;
 pub mod git;
 pub mod hooks;
 pub mod image;
+pub mod limits;
 pub mod mcp;
 pub mod memory;
 pub mod mention;

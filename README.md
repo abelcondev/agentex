@@ -392,6 +392,16 @@ or in `worktrees_dir` from the config file (or `AGENTEX_WORKTREES_DIR`).
 In the sidebar the task is listed under its project, with its branch in the
 row's hover card.
 
+Each task's row shows its state: working, has a question (a permission or
+question card, or a last reply that asks you something), plan to approve,
+blocked (the last turn failed, or the PR's checks fail), PR ready to merge
+(open, no conflicts, every check green), or merged. The PR is read with your
+own `gh`, every few minutes and again after each turn (until that read lands,
+the task shows no PR state). **Needs you**, at the top of the task list, lists
+the tasks waiting on you, and the bell gets a notice when a task you aren't
+looking at starts waiting on you. The bell counts every task waiting on you,
+so it stays on while a PR is ready to merge, until you merge it.
+
 **End task…** in the task's menu (or `agentex --end-task [PATH]`) removes
 the worktree after confirming, files git ignores there (such as
 `.env.local`) included. What would be lost for good, uncommitted changes or
@@ -594,6 +604,45 @@ the skills listing. Plan mode turning on or off, and a new date, are reminders
 added to the conversation instead of changes to the prompt, so every request
 only extends the previous one. With DeepSeek a session reads 97-99% of each
 request's input from the cache.
+
+### Limits on subagents
+
+The harness, not the prompt, caps how many subagents run. `[limits]` in the
+config file (all optional):
+
+```toml
+[limits]
+max_concurrent_subagents = 4   # running at once (default 4, at least 1)
+max_spawn_depth = 2            # how deep they nest (default 2; 0 turns subagents off)
+max_turn_tokens = 2000000      # optional; unset means no cap
+```
+
+An `agent` call over a cap fails with a tool error that names the limit and
+what to do instead (wait for a running agent, or do the work directly); so
+does a `send_message` that would run a stopped agent again, which stays
+stopped. Every running subagent counts toward `max_concurrent_subagents`:
+background and foreground ones, and workflow agents. The limit is shared by
+the session: workflow agents wait for a free slot, while the `agent` tool is
+refused at once (saying when a workflow holds the slots). `max_turn_tokens` counts the
+prompt tokens not read from the cache plus the output tokens of the turn,
+its finished subagents' included; once a turn has spent it, no new subagent
+starts (the turn itself goes on). A workflow's `agent()` calls follow the
+same caps: workflows now run at most `max_concurrent_subagents` agents at
+once (default 4, whatever their `max_concurrency`; a resumed run is capped by
+the current limit), and a call past
+the spawn depth or past `max_turn_tokens` spent by the run fails in the
+script. agentex's own subagents don't start subagents, so depth only
+matters as 0 (off) or more. Claude Code sessions use the same caps in
+agentex's `agent` tool, and get them as `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`
+and `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` in the `claude` process's
+environment.
+
+On the native engines the model also sees resource signals, as reminders in
+the conversation (never in the system prompt): how long a turn has run,
+every 10 minutes of it, and the context left before automatic compaction
+when it falls to 50%, 25% and 10%. The session context says once that the
+history is compacted automatically, so the model doesn't cut long work short
+to save context.
 
 ### MCP servers (optional)
 

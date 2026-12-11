@@ -1,13 +1,14 @@
 //! The bell in the header, left of the side pane toggle: how many tasks need the user, and a
-//! popover listing them, the ones waiting on a card first, then the turns
-//! that ended unseen. A click opens the task.
+//! popover listing them (see [`crate::attention`]), then the notices of
+//! turns that ended unseen and of tasks that started needing the user. A
+//! click opens the task.
 
 use gpui_kit::component::popover::Popover;
 
 use super::*;
+use crate::attention::Status;
 use crate::icons::Lucide;
-use crate::notify::Outcome;
-use crate::sidebar::{Status, folder_name, title_of};
+use crate::sidebar::{folder_name, title_of};
 use crate::style::{self, Palette};
 
 /// A row of the popover.
@@ -24,42 +25,25 @@ struct Entry {
 }
 
 impl AgentexApp {
-    /// What the open or a parked conversation waits on, if anything.
-    fn waiting_on(&self, id: &str) -> Option<String> {
-        let (pending, questions, plan) = if id == self.session_id {
-            (&self.pending, self.questions.is_some(), self.plan.is_some())
-        } else {
-            let c = self.parked(id)?;
-            (&c.pending, c.questions.is_some(), c.plan.is_some())
-        };
-        if let Some(p) = pending.front() {
-            let tool = if p.tool.is_empty() { "a tool" } else { &p.tool };
-            return Some(format!("Permission to use {tool}"));
-        }
-        if questions {
-            return Some("Asks you a question".into());
-        }
-        plan.then(|| "Plan ready for your approval".into())
-    }
-
     fn meta(&self, id: &str) -> Option<&SessionMeta> {
         self.sessions.iter().find(|m| m.id == id)
     }
 
-    /// The popover's rows: tasks waiting on the user, then the inbox.
+    /// The popover's rows: tasks that need the user, then the inbox,
+    /// without the tasks already listed as needing the user.
     fn bell_entries(&self) -> (Vec<Entry>, Vec<Entry>) {
-        let ids = std::iter::once(self.session_id.as_str())
-            .chain(self.parked.iter().map(|c| c.session_id.as_str()));
-        let waiting = ids
-            .filter_map(|id| {
-                let what = self.waiting_on(id)?;
-                let meta = self.meta(id)?;
+        let waiting: Vec<Entry> = self
+            .needing
+            .iter()
+            .cloned()
+            .filter_map(|(id, status)| {
+                let meta = self.meta(&id)?;
                 Some(Entry {
-                    session_id: id.to_string(),
                     title: title_of(meta),
                     project: folder_name(&meta.cwd),
-                    status: Status::Waiting,
-                    what,
+                    what: self.status_detail(&id, status),
+                    session_id: id,
+                    status,
                     at: None,
                     read: false,
                 })
@@ -69,18 +53,15 @@ impl AgentexApp {
             .inbox
             .notices()
             .iter()
+            .filter(|n| !waiting.iter().any(|w| w.session_id == n.session_id))
             .filter_map(|n| {
                 let meta = self.meta(&n.session_id)?;
-                let status = match n.outcome {
-                    Outcome::Done => Status::Done,
-                    Outcome::Failed => Status::Failed,
-                };
                 Some(Entry {
                     session_id: n.session_id.clone(),
                     title: title_of(meta),
                     project: folder_name(&meta.cwd),
-                    status,
-                    what: status.label().into(),
+                    status: n.status,
+                    what: n.status.label().into(),
                     at: Some(n.at),
                     read: n.read,
                 })
@@ -93,10 +74,12 @@ impl AgentexApp {
     pub(crate) fn render_bell(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
         let p = style::palette(cx);
         let (waiting, recent) = self.bell_entries();
-        let unread = self.inbox.unread_count();
+        let unread = recent.iter().filter(|e| !e.read).count();
         let count = waiting.len() + unread;
         // The most urgent color: waiting, then failed, then finished.
-        let failed = recent.iter().any(|e| !e.read && e.status == Status::Failed);
+        let failed = recent
+            .iter()
+            .any(|e| !e.read && e.status == Status::Blocked);
         let color = if !waiting.is_empty() {
             p.warning
         } else if failed {
@@ -276,11 +259,8 @@ impl AgentexApp {
     ) -> AnyElement {
         let id = e.session_id.clone();
         let fresh = !e.read;
-        let (icon, color): (Icon, Hsla) = match e.status {
-            Status::Waiting => (Icon::new(Lucide::Hand), p.warning),
-            Status::Failed => (Icon::new(IconName::CircleX), p.danger),
-            _ => (Icon::new(IconName::CircleCheck), p.success),
-        };
+        let (icon, color) = e.status.icon(p);
+        let icon = Icon::new(icon);
         let tile = h_flex()
             .flex_none()
             .size(px(28.))
