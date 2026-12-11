@@ -155,7 +155,7 @@ fn format(query: &str, summary: Option<&str>, links: Vec<Link>) -> String {
         }
     }
     out.push_str(
-        "\nREMINDER: You MUST include the sources above in your response to the user using markdown hyperlinks.",
+        "\nCite the sources above in your reply to the user as markdown links, so they can check them.",
     );
     out
 }
@@ -368,6 +368,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_results_reminder_does_not_shout() {
+        let text = format("q", None, Vec::new());
+        assert_eq!(crate::prompt::emphasis(&text), None, "{text}");
+    }
+
+    #[test]
     fn validates_input() {
         assert!(parse(&json!({ "query": "x" })).is_err());
         assert!(parse(&json!({})).is_err());
@@ -469,7 +475,7 @@ mod tests {
         ];
         assert_eq!(
             format("q", Some("sum"), links),
-            "Web search results for query: \"q\"\n\nSummary:\nsum\n\nLinks:\n- [A](https://a.com)\n  about a\n- [https://b.com](https://b.com)\n\nREMINDER: You MUST include the sources above in your response to the user using markdown hyperlinks."
+            "Web search results for query: \"q\"\n\nSummary:\nsum\n\nLinks:\n- [A](https://a.com)\n  about a\n- [https://b.com](https://b.com)\n\nCite the sources above in your reply to the user as markdown links, so they can check them."
         );
         assert!(format("q", None, Vec::new()).contains("Links:\n- No links found.\n"));
     }
