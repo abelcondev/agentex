@@ -145,11 +145,13 @@ prompt added to Claude Code's and its tools narrowed to the ones both have.
 #### The orchestrator is a partner
 
 The main agent (with any provider, Claude Code included) is told to work as
-the user's engineering partner, not only an executor: before changing
-anything it checks the request against its goal and says so when there is a
-better way or a problem, recommends a path with its reasons before
-non-trivial work, lays out real trade-offs and lets you decide, and just
-does small, clear requests. Once you agree it delegates implementation.
+the user's engineering partner, not only an executor: it delivers what was
+asked at the intended scope, says in one sentence when it sees a problem or a
+better way and carries on (it stops for your answer only when the difference
+is material), lays out real trade-offs and recommends one, and keeps you
+posted only on findings and changes of direction. It does the work itself by
+default and delegates only large, independent, parallel work or searches that
+would bloat its context, never to check its own work.
 Subagents don't get this: they report to the main
 agent. It is part of the session context (and of Claude Code's system
 prompt), not a setting. How well a model follows it varies: Claude does;
