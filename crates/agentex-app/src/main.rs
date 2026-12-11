@@ -1,6 +1,7 @@
 //! agentex desktop app: a minimal GPUI front end for agentex-core.
 
 mod agent_view;
+mod attention;
 mod bell;
 mod cards;
 mod composer;
@@ -319,6 +320,13 @@ struct AgentexApp {
     /// Finished turns the user wasn't looking at, behind the bell.
     inbox: notify::Inbox,
     sounds: notify::Player,
+    /// How each task's last turn ended, until its next one starts.
+    turn_ends: std::collections::HashMap<String, attention::TurnEnd>,
+    /// The state each task was last seen in, to notice when one starts
+    /// needing the user.
+    attention: std::collections::HashMap<String, Option<attention::Status>>,
+    /// The pull requests of task branches.
+    prs: attention::PrCache,
     /// Whether the bell's popover is open.
     bell_open: bool,
     /// Whether the window is the active one, so the user can see it.
@@ -366,11 +374,6 @@ impl Conv {
             || self.plan.is_some()
             || !self.queued.is_empty()
             || self.session.background_busy()
-    }
-
-    /// Whether it waits on the user: a permission, a question or a plan.
-    fn waiting(&self) -> bool {
-        !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some()
     }
 }
 
@@ -510,6 +513,9 @@ impl AgentexApp {
             updater,
             inbox: Default::default(),
             sounds: Default::default(),
+            turn_ends: Default::default(),
+            attention: Default::default(),
+            prs: Default::default(),
             bell_open: false,
             window_active: true,
             _subscriptions: vec![subscription, updater_sub, activation],
@@ -522,6 +528,7 @@ impl AgentexApp {
         this.refresh_sessions();
         let current = this.cwd.clone();
         this.unhide_project(&current, cx);
+        this.watch_prs(cx);
         let deferred = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let _ = deferred.update(cx, |this, cx| this.refresh_git_header(cx));
@@ -1118,12 +1125,11 @@ impl AgentexApp {
         {
             self.views.news = true;
         }
-        let asks = matches!(
+        let ended = matches!(ev, AgentEvent::TurnEnded);
+        // Streamed text and output change no task's state.
+        let restate = !matches!(
             ev,
-            AgentEvent::PermissionRequest { .. }
-                | AgentEvent::HookReview { .. }
-                | AgentEvent::Question { .. }
-                | AgentEvent::PlanApproval { .. }
+            AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) | AgentEvent::ToolOutput { .. }
         );
         let mut live = transcript::Live {
             running: self.running,
@@ -1135,7 +1141,7 @@ impl AgentexApp {
         (self.running, self.turn_failed, self.turn_started) =
             (live.running, live.failed, live.started);
         match ev {
-            AgentEvent::TurnStarted => {}
+            AgentEvent::TurnStarted => self.note_turn(true),
             // Handled in `dispatch`; the others only inside `Subagent`.
             AgentEvent::Subagent { .. }
             | AgentEvent::SubagentStarted { .. }
@@ -1315,7 +1321,7 @@ impl AgentexApp {
             AgentEvent::ContextTokens(t) => self.context_tokens = t,
             AgentEvent::ContextBreakdown(b) => self.context_breakdown = b,
             AgentEvent::TurnEnded => {
-                self.turn_ended_unseen(open);
+                self.note_turn(false);
                 // The turn may have added or removed files.
                 self.forget_popup_files();
                 // The session was saved (and maybe titled).
@@ -1338,9 +1344,14 @@ impl AgentexApp {
                 }
             }
         }
-        if asks && !self.seen(open) {
-            self.sounds
-                .play(&self.config.sounds, notify::Cue::Attention);
+        if restate {
+            let id = self.session_id.clone();
+            self.note_status(&id, open, false);
+        }
+        if ended {
+            self.turn_ended_unseen(open);
+            let cwd = self.cwd.clone();
+            self.refresh_prs(Some(&cwd), cx);
         }
         if follow {
             self.scroll.scroll_to_bottom();
@@ -1355,20 +1366,22 @@ impl AgentexApp {
     }
 
     /// A turn ended: if the user didn't see it, it goes in the inbox and
-    /// sounds.
+    /// sounds, as finished unless it now needs the user (then
+    /// [`Self::note_status`] told them).
     fn turn_ended_unseen(&mut self, open: bool) {
         // Inside an agent's transcript the main conversation is not in view.
         if self.seen(open) && self.views.path.is_empty() {
             return;
         }
-        let outcome = if self.turn_failed {
-            notify::Outcome::Failed
-        } else {
-            notify::Outcome::Done
-        };
-        self.inbox
-            .push(&self.session_id, outcome, session::now_ms());
-        self.sounds.play(&self.config.sounds, outcome.into());
+        if self
+            .status(&self.session_id)
+            .is_some_and(|s| s.needs_user())
+        {
+            return;
+        }
+        let done = attention::Status::Done;
+        self.inbox.push(&self.session_id, done, session::now_ms());
+        self.sounds.play(&self.config.sounds, done.cue());
     }
 
     /// The open conversation is in view again: its notice is read.

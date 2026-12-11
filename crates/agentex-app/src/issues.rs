@@ -21,8 +21,8 @@ pub(crate) const PAGE: usize = 20;
 const NO_GH: &str = "The GitHub CLI (gh) isn't installed. Install it with `brew install gh`, \
      then sign in with `gh auth login` in the Terminal tab.";
 
-/// GitHub's color for done issues.
-const DONE: u32 = 0xa371f7;
+/// GitHub's color for done issues and merged pull requests.
+pub(crate) const DONE: u32 = 0xa371f7;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum IssueState {
@@ -465,7 +465,7 @@ fn render_mark(mark: Mark, cx: &App) -> AnyElement {
 }
 
 /// Runs `gh` in `cwd`; the error is what to show the user.
-fn gh(cwd: &Path, args: &[String]) -> Result<Vec<u8>, String> {
+pub(crate) fn gh(cwd: &Path, args: &[String]) -> Result<Vec<u8>, String> {
     let out = std::process::Command::new("gh")
         .args(args)
         .current_dir(cwd)

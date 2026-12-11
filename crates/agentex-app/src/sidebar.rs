@@ -13,6 +13,7 @@ use gpui_kit::component::{
 };
 
 use super::*;
+use crate::attention::Status;
 use crate::icons::Lucide;
 use crate::style::{self, Palette};
 
@@ -33,47 +34,23 @@ impl Render for NoDragImage {
     }
 }
 
-/// What a session's row shows instead of its age. The order is urgency:
-/// a collapsed project shows its most urgent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Status {
-    /// A permission, question or plan card waits for the user.
-    Waiting,
-    Running,
-    /// The last turn failed, and the user hasn't seen it.
-    Failed,
-    /// The last turn ended, and the user hasn't seen it.
-    Done,
-}
-
-impl Status {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Status::Waiting => "Needs your approval",
-            Status::Running => "Working",
-            Status::Failed => "Failed",
-            Status::Done => "Finished",
-        }
-    }
-}
-
-/// The mark for `status`: an orange spinner while it works, a pulsing
-/// orange dot while it waits, a red or blue dot when it ended unseen.
-pub(crate) fn status_mark(status: Status, id: impl Into<ElementId>, p: &Palette) -> AnyElement {
-    let dot = |color| div().size(px(7.)).rounded_full().bg(color);
+/// The mark for a task's state: an orange spinner while it works, a blue
+/// dot when it ended unseen, else the state's icon.
+pub(crate) fn status_mark(status: Status, p: &Palette) -> AnyElement {
     let mark = match status {
-        Status::Running => Spinner::new().xsmall().color(p.warning).into_any_element(),
-        Status::Waiting => dot(p.warning)
-            .with_animation(
-                id,
-                Animation::new(std::time::Duration::from_millis(1400))
-                    .repeat()
-                    .with_easing(pulsating_between(0.3, 1.)),
-                |d, delta| d.opacity(delta),
-            )
+        Status::Working => Spinner::new().xsmall().color(p.warning).into_any_element(),
+        Status::Done => div()
+            .size(px(7.))
+            .rounded_full()
+            .bg(p.info)
             .into_any_element(),
-        Status::Failed => dot(p.danger).into_any_element(),
-        Status::Done => dot(p.info).into_any_element(),
+        s => {
+            let (icon, color) = s.icon(p);
+            Icon::new(icon)
+                .xsmall()
+                .text_color(color)
+                .into_any_element()
+        }
     };
     h_flex()
         .size(px(14.))
@@ -295,27 +272,6 @@ impl AgentexApp {
         let menu_open = self.menu_open.take().filter(keep);
         self.hover_off = hover_off;
         self.menu_open = menu_open;
-    }
-
-    /// Whether a session works or waits on the user, open or parked, or
-    /// ended without the user seeing it.
-    pub(crate) fn status(&self, id: &str) -> Option<Status> {
-        let live = if id == self.session_id {
-            let waiting =
-                !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
-            Some((self.running, waiting))
-        } else {
-            self.parked(id).map(|c| (c.running, c.waiting()))
-        };
-        match live {
-            Some((_, true)) => return Some(Status::Waiting),
-            Some((true, _)) => return Some(Status::Running),
-            _ => {}
-        }
-        self.inbox.unread(id).map(|o| match o {
-            notify::Outcome::Done => Status::Done,
-            notify::Outcome::Failed => Status::Failed,
-        })
     }
 
     /// Whether any conversation in `cwd`, open or parked, works or waits
@@ -723,6 +679,7 @@ impl AgentexApp {
         self.nav_back.retain(|s| s != id);
         self.nav_forward.retain(|s| s != id);
         self.inbox.forget(id);
+        self.forget_attention(id);
         self.saved_views.retain(|(saved, _)| saved != id);
         if self
             .renaming
@@ -913,6 +870,7 @@ impl AgentexApp {
                     .overflow_y_scroll()
                     .px_2()
                     .pb_2()
+                    .children(self.render_needs_you(&p, cx))
                     .child(
                         div()
                             .px_2()
@@ -966,6 +924,80 @@ impl AgentexApp {
                     .cursor_col_resize()
                     .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| NoDragImage)),
             )
+    }
+
+    /// The tasks that need the user, first in the list: one row each, its
+    /// state's icon and title; what it waits on shows on hover.
+    fn render_needs_you(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let tasks = self.needing_user();
+        if tasks.is_empty() {
+            return None;
+        }
+        let rows = tasks.into_iter().filter_map(|(id, status)| {
+            let title = match self.sessions.iter().find(|m| m.id == id) {
+                Some(meta) => title_of(meta),
+                None if id == self.session_id => "New task".to_string(),
+                None => return None,
+            };
+            let detail = self.status_detail(&id, status);
+            let project = self.cwd_project_name(&id);
+            let selected = id == self.session_id && self.settings.is_none();
+            let open = id.clone();
+            Some(
+                h_flex()
+                    .id(SharedString::from(format!("needs-you-{id}")))
+                    .h(px(32.))
+                    .px_2()
+                    .gap_2()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(p.selected))
+                    .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+                    .child(status_mark(status, p))
+                    .child(div().flex_1().min_w_0().truncate().text_sm().child(title))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(format!("{detail} · {project}"))
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_from_list(&open, cx);
+                        this.inbox.mark_read(&open);
+                        cx.notify();
+                    })),
+            )
+        });
+        Some(
+            v_flex()
+                .pb_1()
+                .child(
+                    div()
+                        .px_2()
+                        .pt_2()
+                        .pb_1()
+                        .text_sm()
+                        .text_color(p.faint)
+                        .child("Needs you"),
+                )
+                .children(rows),
+        )
+    }
+
+    /// The project a task belongs to, by name.
+    fn cwd_project_name(&self, id: &str) -> String {
+        let cwd = if id == self.session_id {
+            Some(self.cwd.as_path())
+        } else {
+            self.sessions
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| m.cwd.as_path())
+        };
+        cwd.map(|c| {
+            self.worktrees
+                .info(c)
+                .map_or_else(|| folder_name(c), |f| folder_name(&f.project_cwd))
+        })
+        .unwrap_or_default()
     }
 
     /// Offers a newer release found by the updater: download it, then
@@ -1106,7 +1138,7 @@ impl AgentexApp {
                             .min()
                     })
                     .flatten()
-                    .map(|s| status_mark(s, ("project-pulse", ix), p)),
+                    .map(|s| status_mark(s, p)),
             )
             .child(
                 div()
@@ -1305,7 +1337,7 @@ impl AgentexApp {
         let hover_right = meta.id.clone();
         let selected = meta.id == self.session_id && self.settings.is_none();
         let status = self.status(&meta.id);
-        let unread = matches!(status, Some(Status::Done | Status::Failed));
+        let unread = self.inbox.unread(&meta.id).is_some();
         let group = SharedString::from(format!("session-{}", meta.id));
         if let Some((_, input)) = self.renaming.as_ref().filter(|(r, _)| *r == meta.id) {
             let hover_rename = meta.id.clone();
@@ -1363,11 +1395,7 @@ impl AgentexApp {
                         Some(s) => d.child(
                             div()
                                 .id(SharedString::from(format!("status-{}", meta.id)))
-                                .child(status_mark(
-                                    s,
-                                    SharedString::from(format!("pulse-{}", meta.id)),
-                                    p,
-                                ))
+                                .child(status_mark(s, p))
                                 .tooltip(move |window, cx| {
                                     gpui_kit::component::tooltip::Tooltip::new(s.label())
                                         .build(window, cx)
@@ -1455,6 +1483,11 @@ impl AgentexApp {
         let removed = linked.as_ref().is_some_and(|w| !w.exists);
         let path = linked.map(|_| middle_truncate(&meta.cwd.display().to_string(), 58));
         let model = (!meta.model.is_empty()).then(|| meta.model.clone());
+        // The task's state, or else its pull request's.
+        let state = match self.status(&meta.id) {
+            Some(s) => Some((Some(s), self.status_detail(&meta.id, s))),
+            None => self.pr_for(&meta.cwd).map(|pr| (None, pr.describe())),
+        };
         HoverCard::new(SharedString::from(format!("session-hover-{}", meta.id)))
             .anchor(Anchor::LeftCenter)
             .open_delay(std::time::Duration::from_millis(500))
@@ -1476,6 +1509,7 @@ impl AgentexApp {
                     removed,
                     path: path.clone(),
                     model: model.clone(),
+                    state: state.clone(),
                 }
                 .render(style::palette(cx))
                 .into_any_element()
@@ -1503,6 +1537,8 @@ struct SessionCardData {
     removed: bool,
     path: Option<String>,
     model: Option<String>,
+    /// The state's icon (none: a pull request's line) and words.
+    state: Option<(Option<Status>, String)>,
 }
 
 impl SessionCardData {
@@ -1532,6 +1568,20 @@ impl SessionCardData {
                     .text_color(p.text)
                     .child(self.title),
             );
+        if let Some((status, text)) = self.state {
+            let (icon, color) = match status {
+                Some(s) => s.icon(&p),
+                None => (Lucide::GitPullRequest, p.muted),
+            };
+            card = card.child(
+                h_flex()
+                    .gap_1p5()
+                    .text_xs()
+                    .text_color(p.text)
+                    .child(Icon::new(icon).xsmall().text_color(color).flex_none())
+                    .child(div().min_w_0().child(text)),
+            );
+        }
         card = card.child(icon_row(Lucide::Folder, self.project, false));
         if let Some(branch) = self.branch {
             let mut line = h_flex()
