@@ -829,14 +829,14 @@ pub fn workflow_command(prompt: &str) -> Option<String> {
         "You are running agentex's built-in /workflow command: design a dynamic workflow and launch it with the create_workflow tool.".into(),
         String::new(),
         "1. Understand the task. Read just enough of the workspace to write precise, self-contained subagent prompts (paths, conventions, how to verify). Ask the user only if something blocking is unclear.".into(),
-        "2. Choose the topology: fan out over independent pieces with parallel()/pipeline(), add a reviewer or verifier agent for anything that changes code, and use `schema` where the script branches on a result. Keep it as small as the task allows.".into(),
+        "2. Choose the topology: fan out over independent pieces with parallel()/pipeline(), and use `schema` where the script branches on a result. Keep it as small as the task allows: each agent adds cost and time. Give each agent that changes code the command that shows its piece works (tests, build, lint) rather than adding reviewer or verifier agents; those re-read what the writer already checked.".into(),
         "3. Write the script and call create_workflow. The user sees the script and confirms it before it runs; it then runs in the background and you are notified when it ends.".into(),
         "4. After launching, briefly tell the user what the workflow does. Don't predict its results.".into(),
         String::new(),
         API.into(),
         String::new(),
         "Example:".into(),
-        "```js\nexport const meta = { name: \"fix-lint\", description: \"Fix lint errors per crate, then review\", phases: [{ title: \"Fix\" }, { title: \"Review\" }] };\nphase(\"Fix\");\nconst crates = [\"crates/a\", \"crates/b\"];\nconst fixes = await parallel(crates.map((c) => () => agent(`Fix every clippy warning in ${c} without changing behavior; run cargo clippy -p ... to verify. Report what you changed.`, { label: `fix ${c}` })));\nphase(\"Review\");\nconst review = await agent(`Review these fixes for behavior changes and report problems:\\n${fixes.join(\"\\n---\\n\")}`, { label: \"review\", schema: { type: \"object\", properties: { ok: { type: \"boolean\" }, problems: { type: \"array\", items: { type: \"string\" } } }, required: [\"ok\"] } });\nreturn { fixes, review };\n```".into(),
+        "```js\nexport const meta = { name: \"fix-lint\", description: \"Fix clippy warnings per crate\", phases: [{ title: \"Fix\" }] };\nphase(\"Fix\");\nconst crates = [\"crates/a\", \"crates/b\"];\nconst results = await parallel(crates.map((c) => () => agent(`Fix every clippy warning in ${c} without changing behavior; cargo clippy -p ... shows when it is clean. Report what you changed.`, { label: `fix ${c}`, schema: { type: \"object\", properties: { clean: { type: \"boolean\" }, changes: { type: \"string\" } }, required: [\"clean\", \"changes\"] } })));\nconst unfinished = crates.filter((c, i) => !results[i]?.clean);\nif (unfinished.length) log(`Still warning: ${unfinished.join(\", \")}`);\nreturn { results, unfinished };\n```".into(),
     ];
     if task.is_empty() {
         lines.push(String::new());
@@ -1171,5 +1171,28 @@ return { a, b };"#;
         assert_eq!(calls.lock().unwrap().len(), 1);
         assert!(format_run(&ended.run).contains("workflow completed · t"));
         assert!(list().iter().any(|r| r.id == ended.run.id));
+    }
+
+    #[tokio::test]
+    async fn the_workflow_command_example_runs() {
+        let text = workflow_command("/workflow x").unwrap();
+        let start = text.find("```js\n").unwrap() + "```js\n".len();
+        let script = &text[start..start + text[start..].find("\n```").unwrap()];
+        let launch = Launch {
+            name: None,
+            script: script.into(),
+            args: Value::Null,
+            max_concurrency: Some(2),
+        };
+        let tmp = session::test_data_dir().join("cwd");
+        let (run, body) = prepare(launch, &tmp, "s1").unwrap();
+        let (spawn, calls) = fake(|p| {
+            let clean = !p.contains("crates/b");
+            Ok(format!("{{\"clean\": {clean}, \"changes\": \"c\"}}"))
+        });
+        let ended = execute(run, body, Vec::new(), spawn, CancellationToken::new()).await;
+        assert_eq!(ended.run.status, Status::Completed, "{:?}", ended.run.error);
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(ended.run.result.unwrap()["unfinished"], json!(["crates/b"]));
     }
 }
