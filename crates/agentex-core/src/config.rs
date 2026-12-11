@@ -146,6 +146,8 @@ struct FileConfig {
     agents: BTreeMap<String, AgentModel>,
     /// Where task worktrees are made; see [`worktrees_dir`].
     worktrees_dir: Option<PathBuf>,
+    #[serde(default)]
+    limits: crate::limits::Limits,
 }
 
 /// The model and effort of a subagent type (`[agents."<type>"]`), over what
@@ -234,6 +236,8 @@ pub struct Config {
     pub sounds: Sounds,
     /// Model and effort per subagent type, by type name (`[agents]`).
     pub agents: BTreeMap<String, AgentModel>,
+    /// The caps on subagents (`[limits]`); see [`crate::limits`].
+    pub limits: crate::limits::Limits,
 }
 
 /// A plain provider: no Anthropic-only extras.
@@ -481,6 +485,7 @@ impl Config {
             appearance: file.appearance,
             sounds: file.sounds,
             agents: file.agents,
+            limits: file.limits.normalized(),
         })
     }
 
@@ -1211,6 +1216,7 @@ mod tests {
             check_updates: true,
             sounds: Default::default(),
             agents: Default::default(),
+            limits: Default::default(),
         };
         assert!(config("zai").has_default());
         assert!(!config("gone").has_default());
@@ -1270,5 +1276,18 @@ mod tests {
             assert!(saved.models.is_empty(), "{text}");
             assert_eq!(saved.effort.as_deref(), Some("high"));
         }
+    }
+
+    #[test]
+    fn limits_come_from_their_table() {
+        let file: FileConfig = toml::from_str("default = \"x\"").unwrap();
+        assert_eq!(file.limits, crate::limits::Limits::default());
+        let file: FileConfig =
+            toml::from_str("[limits]\nmax_concurrent_subagents = 0\nmax_turn_tokens = 900000")
+                .unwrap();
+        let limits = file.limits.normalized();
+        assert_eq!(limits.max_concurrent_subagents, 1);
+        assert_eq!(limits.max_spawn_depth, crate::limits::DEFAULT_MAX_DEPTH);
+        assert_eq!(limits.max_turn_tokens, Some(900_000));
     }
 }

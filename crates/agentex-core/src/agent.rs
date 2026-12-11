@@ -394,6 +394,20 @@ pub struct Agent {
     /// Set while the session is closing (see [`SessionHandle::close`]): it is
     /// being deleted, so it must not save itself again.
     closing: Arc<AtomicBool>,
+    /// How deep it is: 0 for the main agent, 1 for its subagents.
+    pub(crate) depth: usize,
+    /// The caps on the subagents it starts (`[limits]`).
+    pub(crate) limits: crate::limits::Limits,
+    /// When the current turn (or subagent run) started, and the usage then:
+    /// for the elapsed-time reminders and the turn's spend.
+    turn_started: Instant,
+    pub(crate) turn_usage: Usage,
+    /// What the engine reported spending in this turn that is not in
+    /// `usage` yet (Claude Code's messages before its `result`).
+    pub(crate) engine_spent: u64,
+    /// How many of the context thresholds the model was told about (see
+    /// [`crate::limits::context_signal`]).
+    context_reported: usize,
 }
 
 /// What the permission rules and the mode say about a call.
@@ -470,6 +484,62 @@ impl Agent {
             claude_subagent: Default::default(),
             claude_state: Default::default(),
             closing: Arc::new(AtomicBool::new(false)),
+            depth: 0,
+            limits: Default::default(),
+            turn_started: Instant::now(),
+            turn_usage: Usage::default(),
+            engine_spent: 0,
+            context_reported: 0,
+        }
+    }
+
+    /// Sets the caps on the subagents it starts (`[limits]` in the config).
+    pub fn with_limits(mut self, limits: crate::limits::Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Marks the start of a turn: its clock and spend start from now.
+    pub(crate) fn begin_turn(&mut self) {
+        self.turn_started = Instant::now();
+        self.turn_usage = self.usage;
+        self.engine_spent = 0;
+    }
+
+    /// The tokens this turn has spent so far, as `max_turn_tokens` counts
+    /// them: its own requests and its finished subagents'.
+    pub(crate) fn turn_spent(&self) -> u64 {
+        crate::limits::spent(&self.turn_usage, &self.usage) + self.engine_spent
+    }
+
+    /// Whether it may start one more subagent now, with `pending` launched
+    /// in this step and not running yet: the first cap hit, as a tool error.
+    pub(crate) fn check_spawn(&self, pending: usize) -> anyhow::Result<()> {
+        let (registered, workflow) = self.subagents.running_count();
+        self.limits
+            .check_spawn(
+                self.depth,
+                registered + workflow + pending,
+                workflow,
+                self.turn_spent(),
+            )
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// Adds the resource reminders due before the next request: how long a
+    /// long turn has run, and how much context is left before automatic
+    /// compaction.
+    fn resource_reminders(&mut self, clock: &mut crate::limits::Clock) {
+        if let Some(text) = clock.due(self.turn_started.elapsed()) {
+            self.add_reminder(text);
+        }
+        if let Some(text) = crate::limits::context_signal(
+            self.context_tokens,
+            crate::compact::limit(&self.provider),
+            self.provider.context_window,
+            &mut self.context_reported,
+        ) {
+            self.add_reminder(text);
         }
     }
 
@@ -1026,7 +1096,11 @@ impl Agent {
                 }
                 let (text, skills) =
                     crate::prompt::context_parts(&self.cwd, self.memory.as_deref());
-                let text = format!("\n\n{}{text}", crate::prompt::PARTNER);
+                let text = format!(
+                    "\n\n{}{text}{}",
+                    crate::prompt::PARTNER,
+                    crate::limits::COMPACTION_NOTE
+                );
                 self.session_context = Some((crate::prompt::wrap_context(&text), today));
                 self.context_skills = skills;
             }
@@ -1126,6 +1200,8 @@ impl Agent {
         let mut system_mode = self.mode;
         let mut requests = 0;
         self.hit_max_turns = false;
+        self.begin_turn();
+        let mut clock = crate::limits::Clock::default();
         let mut checks = self.start_checks().await;
         loop {
             if self.max_turns.is_some_and(|max| requests >= max) {
@@ -1145,6 +1221,7 @@ impl Agent {
             }
             self.main_context();
             self.sync_plan_reminder();
+            self.resource_reminders(&mut clock);
             // web_search is offered only with a way to search, which
             // depends on the provider (it can change between turns).
             let specs: Vec<ToolSpec>;
@@ -1401,6 +1478,13 @@ impl Agent {
                 self.check_mcp_servers(&l.profile)?;
                 Ok(l)
             });
+            // The foreground agents launched before it in this step run
+            // once all are launched: they count already.
+            let pending = runs.len();
+            let launch = launch.and_then(|l| {
+                self.check_spawn(pending)?;
+                Ok(l)
+            });
             let launch = match launch {
                 Ok(l) => l,
                 Err(e) => {
@@ -1478,6 +1562,7 @@ impl Agent {
     /// Runs the subagents of workflows: see [`ChildTemplate::workflow_child`].
     fn workflow_spawner(&self, tx: &mpsc::UnboundedSender<AgentEvent>) -> workflow::Spawner {
         let template = self.child_template();
+        let registry = self.subagents.clone();
         let tx = tx.clone();
         let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
         Arc::new(
@@ -1485,7 +1570,21 @@ impl Agent {
                 let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let child = template.workflow_child(&req);
                 let tx = tx.clone();
+                let registry = registry.clone();
+                let cap = template.limits.max_concurrent_subagents;
                 Box::pin(async move {
+                    // A slot of the session's own: it waits while the
+                    // session's subagents fill max_concurrent_subagents.
+                    let _running = tokio::select! {
+                        g = registry.workflow_agent(cap) => g,
+                        _ = cancel.cancelled() => return workflow::ChildOutcome {
+                            text: Err("Cancelled.".into()),
+                            tool_uses: 0,
+                            usage: Usage::default(),
+                            files: Vec::new(),
+                            untracked: Vec::new(),
+                        },
+                    };
                     let id = format!("{WORKFLOW_AGENT}{n}");
                     let mut done =
                         run_subagent(child, req.prompt, id, req.progress, None, tx, cancel).await;
@@ -1538,11 +1637,15 @@ impl Agent {
         let registry = self.subagents.clone();
         let token = registry.start_workflow(&run.id, &run.name);
         let spawn = self.workflow_spawner(tx);
+        let caps = workflow::Caps {
+            limits: self.limits,
+            depth: self.depth,
+        };
         let tx = tx.clone();
         tokio::spawn(async move {
             let started = Instant::now();
             let id = run.id.clone();
-            let ended = workflow::execute(run, body, cache, spawn, token).await;
+            let ended = workflow::execute(run, body, cache, spawn, caps, token).await;
             let _ = tx.send(AgentEvent::Notice(format!(
                 "Workflow \u{201c}{}\u{201d} {}",
                 ended.run.name,
@@ -1642,7 +1745,13 @@ impl Agent {
             anyhow::bail!("unknown tool '{}'", subagents::SEND_TOOL);
         }
         let (to, message) = subagents::parse_send(input)?;
-        match self.subagents.send(&to, &message)? {
+        // A stopped agent that would run again must fit the caps; it stays
+        // parked if it doesn't.
+        let (limits, depth, spent) = (self.limits, self.depth, self.turn_spent());
+        let admit = |registered: usize, workflow: usize| {
+            limits.check_spawn(depth, registered + workflow, workflow, spent)
+        };
+        match self.subagents.send(&to, &message, admit)? {
             Reached::Running => Ok(subagents::delivered(&to)),
             Reached::Idle(agent, inbox) => {
                 spawn_background(
@@ -1797,6 +1906,7 @@ impl Agent {
         agent.http = self.http.clone();
         agent.ask_lock = self.ask_lock.clone();
         agent.session_tools = false;
+        agent.limits = self.limits;
         agent.specs.retain(|s| !control::is_tool(&s.name));
         agent.with_memory(self.memory_enabled)
     }
@@ -1880,6 +1990,8 @@ impl Agent {
             http: self.http.clone(),
             ask_lock: self.ask_lock.clone(),
             memory_enabled: self.memory_enabled,
+            depth: self.depth,
+            limits: self.limits,
         }
     }
 
@@ -2826,6 +2938,9 @@ pub(crate) struct ChildTemplate {
     http: reqwest::Client,
     ask_lock: Arc<tokio::sync::Mutex<()>>,
     memory_enabled: bool,
+    /// The depth of the agent that starts the subagents.
+    pub(crate) depth: usize,
+    pub(crate) limits: crate::limits::Limits,
 }
 
 impl ChildTemplate {
@@ -2893,6 +3008,8 @@ impl ChildTemplate {
         child.mcp = self.mcp.clone();
         child.http = self.http.clone();
         child.ask_lock = self.ask_lock.clone();
+        child.depth = self.depth + 1;
+        child.limits = self.limits;
         // As in ZCode, subagents don't get the project's memory; a custom
         // agent with `memory` gets its own.
         child.memory_enabled = self.memory_enabled;
@@ -3324,7 +3441,9 @@ pub(crate) fn run_foreground(
         registry.agent_shells(&id, &description, child.state.shells.clone());
         // Reachable while it runs, as a background agent is: a message joins
         // its work at its next step, or a run of its own before this ends.
-        let inbox = Inbox::default();
+        // A caller that marked it running already (the Claude Code bridge)
+        // gave it an inbox: what reached it meanwhile is kept.
+        let inbox = registry.running_inbox(&id).unwrap_or_default();
         registry.running(&id, inbox.clone());
         child.inbox = Some(inbox.clone());
         let cancel = cancel.child_token();
@@ -4451,6 +4570,60 @@ impl SessionHandle {
 mod tests {
     use super::*;
 
+    fn capped(limits: crate::limits::Limits) -> Agent {
+        let provider = ProviderConfig::new("p", crate::config::ApiKind::Openai, "http://x", "m");
+        Agent::new(provider, std::env::temp_dir()).with_limits(limits)
+    }
+
+    #[test]
+    fn send_message_resumes_a_parked_agent_only_within_the_turns_budget() {
+        let mut main = capped(crate::limits::Limits {
+            max_turn_tokens: Some(100),
+            ..Default::default()
+        });
+        let inbox = Inbox::default();
+        main.subagents.running("agent_1", inbox.clone());
+        let child = capped(Default::default());
+        let _ = main
+            .subagents
+            .park_ended("agent_1", child, "completed", &inbox, false, |_| ());
+        main.begin_turn();
+        main.usage.output_tokens += 150;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let input = json!({ "to": "agent_1", "message": "go on" });
+        let e = main.send_message("c1", &input, &tx).unwrap_err();
+        assert!(e.to_string().contains("max_turn_tokens = 100"), "{e}");
+        // Still parked, not running.
+        assert_eq!(main.subagents.running_count(), (0, 0));
+    }
+
+    #[test]
+    fn claude_codes_own_spend_counts_toward_the_turns_budget() {
+        let mut main = capped(crate::limits::Limits {
+            max_turn_tokens: Some(1000),
+            ..Default::default()
+        });
+        main.begin_turn();
+        let message = |id: &str, output: u64| {
+            json!({ "id": id, "usage": { "input_tokens": 100, "cache_creation_input_tokens": 300,
+                "cache_read_input_tokens": 50_000, "output_tokens": output } })
+        };
+        main.note_engine_spend(&message("m1", 10));
+        assert_eq!(main.turn_spent(), 410);
+        // The same message again, one per content block: only what grew.
+        main.note_engine_spend(&message("m1", 10));
+        main.note_engine_spend(&message("m1", 50));
+        assert_eq!(main.turn_spent(), 450);
+        assert!(main.check_spawn(0).is_ok());
+        main.note_engine_spend(&message("m2", 200));
+        assert_eq!(main.turn_spent(), 1050);
+        let e = main.check_spawn(0).unwrap_err();
+        assert!(e.to_string().contains("max_turn_tokens = 1000"), "{e}");
+        // A new turn starts from nothing.
+        main.begin_turn();
+        assert!(main.check_spawn(0).is_ok());
+    }
+
     fn assistant(texts: &[&str]) -> Message {
         Message {
             role: Role::Assistant,
@@ -4602,7 +4775,11 @@ mod tests {
         assert!(!task.running && task.status == "failed" && task.failed());
         // Its agent went with it: a message sent to it fails, instead of
         // joining a run that is not there.
-        assert!(registry.send("agent_1", "any news?").is_err());
+        assert!(
+            registry
+                .send("agent_1", "any news?", |_, _| Ok(()))
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -4635,7 +4812,11 @@ mod tests {
         assert!(panicked.is_err());
         let task = &registry.tasks()[0];
         assert!(!task.running && task.status == "failed" && task.failed());
-        assert!(registry.send("agent_1", "any news?").is_err());
+        assert!(
+            registry
+                .send("agent_1", "any news?", |_, _| Ok(()))
+                .is_err()
+        );
         // The notification the run would have sent comes from the guard.
         let finished = registry.take_finished();
         assert_eq!(finished.len(), 1, "the main agent was not told");
@@ -4802,7 +4983,9 @@ for line in sys.stdin:
         }
         assert!(held, "the fake claude never took the prompt");
         assert!(matches!(
-            registry.send("agent_1", "any news?").unwrap(),
+            registry
+                .send("agent_1", "any news?", |_, _| Ok(()))
+                .unwrap(),
             Reached::Running
         ));
         std::fs::write(dir.join("go.txt"), "go\n").unwrap();
@@ -4859,7 +5042,9 @@ for line in sys.stdin:
         let wait = std::time::Duration::from_secs(20);
         tokio::time::timeout(wait, request).await.unwrap().unwrap();
         assert!(matches!(
-            registry.send("agent_1", "any news?").unwrap(),
+            registry
+                .send("agent_1", "any news?", |_, _| Ok(()))
+                .unwrap(),
             Reached::Running
         ));
         go.send(()).unwrap();
@@ -4888,7 +5073,7 @@ for line in sys.stdin:
         let task = &registry.tasks()[0];
         assert!(!task.running && task.status == "finished", "{task:?}");
         // And it can still be messaged.
-        assert!(registry.send("agent_1", "and now?").is_ok());
+        assert!(registry.send("agent_1", "and now?", |_, _| Ok(())).is_ok());
     }
 
     #[test]

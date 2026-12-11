@@ -2860,6 +2860,131 @@ async fn subagent_runs_with_its_own_context() {
 }
 
 #[tokio::test]
+async fn agent_tool_enforces_the_subagent_caps() {
+    let dir = TempDir::new();
+    // Two agent calls with room for one at a time: the second fails with an
+    // error that names the limit, and only the first runs.
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[
+            (
+                "p1",
+                "agent",
+                r#"{"description": "one", "prompt": "First."}"#,
+            ),
+            (
+                "p2",
+                "agent",
+                r#"{"description": "two", "prompt": "Second."}"#,
+            ),
+        ]),
+        o_reply_text("first done"),
+        o_reply_text("ok"),
+    ])
+    .await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_limits(
+        agentex_core::limits::Limits {
+            max_concurrent_subagents: 1,
+            ..Default::default()
+        },
+    );
+    run_turn(a, "go", no_permissions).await;
+    let results = {
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 3);
+        reqs[2].body.to_string()
+    };
+    assert!(results.contains("first done"), "{results}");
+    assert!(
+        results.contains("1 subagent is already running, and max_concurrent_subagents = 1"),
+        "{results}"
+    );
+
+    // Subagents off: the call fails without a request for a subagent.
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[(
+            "p1",
+            "agent",
+            r#"{"description": "one", "prompt": "First."}"#,
+        )]),
+        o_reply_text("ok"),
+    ])
+    .await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_limits(
+        agentex_core::limits::Limits {
+            max_spawn_depth: 0,
+            ..Default::default()
+        },
+    );
+    run_turn(a, "go", no_permissions).await;
+    {
+        let reqs = mock.requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[1].body.to_string().contains("max_spawn_depth = 0"));
+    }
+
+    // A turn over its token budget starts no subagent: the first request
+    // alone spends the 10 tokens allowed.
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[(
+            "p1",
+            "agent",
+            r#"{"description": "one", "prompt": "First."}"#,
+        )]),
+        o_reply_text("ok"),
+    ])
+    .await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_limits(
+        agentex_core::limits::Limits {
+            max_turn_tokens: Some(10),
+            ..Default::default()
+        },
+    );
+    run_turn(a, "go", no_permissions).await;
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1].body.to_string().contains("max_turn_tokens = 10"));
+}
+
+#[tokio::test]
+async fn sessions_say_context_is_compacted_automatically() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![o_reply_text("hi")]).await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    run_turn(agent, "hello", no_permissions).await;
+    let reqs = mock.requests();
+    assert!(reqs[0].prompt().contains("compacted automatically"));
+    // In the session context, not the system prompt, which stays the same
+    // in every session.
+    assert!(!reqs[0].system().contains("compacted automatically"));
+}
+
+#[tokio::test]
+async fn context_left_is_a_reminder_once_per_threshold() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[("c1", "glob", r#"{"pattern": "*.nothing"}"#)]),
+        o_reply_calls(&[("c2", "glob", r#"{"pattern": "*.none"}"#)]),
+        o_reply_text("done"),
+    ])
+    .await;
+    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    // Compaction starts past 90 - 70 = 20 tokens: each request's 10 leave
+    // half of it.
+    agent.provider.context_window = 100;
+    agent.provider.max_tokens = 70;
+    run_turn(agent, "look", no_permissions).await;
+    let reqs = mock.requests();
+    assert_eq!(reqs.len(), 3);
+    let reminder = "left before older history is compacted automatically";
+    assert!(!reqs[0].body.to_string().contains(reminder));
+    let second = reqs[1].body.to_string();
+    assert!(second.contains(reminder), "{second}");
+    assert!(second.contains("about 50% left"), "{second}");
+    // Told once: the same level doesn't repeat.
+    assert_eq!(reqs[2].body.to_string().matches(reminder).count(), 1);
+}
+
+#[tokio::test]
 async fn subagent_whose_request_fails_is_reported_failed() {
     // #169: text it wrote before the failure is not a report.
     let dir = TempDir::new();

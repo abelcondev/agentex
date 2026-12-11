@@ -607,6 +607,7 @@ mod tests {
             check_updates: true,
             sounds: Default::default(),
             agents: Default::default(),
+            limits: Default::default(),
         }
     }
 

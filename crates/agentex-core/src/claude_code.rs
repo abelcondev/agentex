@@ -297,6 +297,7 @@ pub async fn list_models(base_url: &str) -> Result<Vec<Model>> {
         tools: None,
         mcp_servers: BTreeMap::new(),
         bridge: false,
+        limits: Default::default(),
     };
     // Started like a session's engine, in the working directory it would
     // run in.
@@ -453,6 +454,10 @@ pub struct Options {
     /// It gets agentex's subagents through the bridge (see
     /// [`crate::bridge`]): the main agent, not a subagent.
     pub bridge: bool,
+    /// The caps on its own subagents, passed in its environment (see
+    /// [`crate::limits::Limits::claude_env`]): its `Agent` tool is off, so
+    /// they only matter if it ever runs one.
+    pub limits: crate::limits::Limits,
 }
 
 /// The `--mcp-config` JSON of `servers`. Names keep letters, digits, `-` and
@@ -569,6 +574,7 @@ impl Engine {
         let program = self::program(program);
         let mut child = tokio::process::Command::new(program)
             .args(args(&options, mode, resume))
+            .envs(options.limits.claude_env())
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1383,6 +1389,10 @@ pub(crate) struct ClaudeState {
     restart_told: bool,
     /// Whether the last prompt found a model or effort change waiting.
     deferred: bool,
+    /// The id of the last assistant message whose usage counts in
+    /// [`Agent::engine_spent`]: each content block comes as a message of
+    /// its own, with the same id and usage.
+    spend_message: Option<(String, u64)>,
     /// Where the bridge's subagent runs report; read by the turn running,
     /// or between turns (a background one can end any time).
     bridge: mpsc::UnboundedSender<BridgeDone>,
@@ -1399,6 +1409,7 @@ impl Default for ClaudeState {
             todos: TaskTodos::default(),
             generation: 0,
             restart_told: false,
+            spend_message: None,
             deferred: false,
             bridge,
             bridge_done,
@@ -1691,6 +1702,7 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> bool {
         let _ = tx.send(AgentEvent::TurnStarted);
+        self.begin_turn();
         // Claude Code runs without agentex's hooks, but agentex runs the
         // project's checks itself when a turn changed files (only in a git
         // repository: Claude Code's own edits aren't seen one by one).
@@ -1739,6 +1751,29 @@ impl Agent {
         ok && !cancel.is_cancelled()
     }
 
+    /// Counts what an assistant message of the main process spent (prompt
+    /// tokens not read from the cache, and output) toward the turn's
+    /// `max_turn_tokens`, before its `result` adds it to the usage. A
+    /// message seen again (one per content block) counts only what grew.
+    pub(crate) fn note_engine_spend(&mut self, message: &Value) {
+        let u = &message["usage"];
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        let tokens = n("input_tokens") + n("cache_creation_input_tokens") + n("output_tokens");
+        let id = message["id"].as_str().unwrap_or_default();
+        match &mut self.claude_state.spend_message {
+            Some((last, counted)) if !id.is_empty() && last == id => {
+                if tokens > *counted {
+                    self.engine_spent += tokens - *counted;
+                    *counted = tokens;
+                }
+            }
+            slot => {
+                self.engine_spent += tokens;
+                *slot = Some((id.to_string(), tokens));
+            }
+        }
+    }
+
     /// What its `claude` process is started with now.
     fn claude_options(&self) -> Options {
         let mut options = Options {
@@ -1750,6 +1785,11 @@ impl Agent {
                 .map(|m| m.configs().clone())
                 .unwrap_or_default(),
             bridge: self.subagent.is_none(),
+            // Its depth counts from here: what is left of agentex's.
+            limits: crate::limits::Limits {
+                max_spawn_depth: self.limits.max_spawn_depth.saturating_sub(self.depth),
+                ..self.limits
+            },
             ..self.claude_subagent.clone()
         };
         if self.subagent.is_none() {
@@ -1876,6 +1916,7 @@ impl Agent {
         let catalog = crate::subagents::discover(&self.cwd);
         let launch = crate::agent::parse_launch(input, &catalog)?;
         self.check_mcp_servers(&launch.profile)?;
+        self.check_spawn(0)?;
         let agent_id = self.subagents.new_id();
         let child = self.subagent_for(launch.description, launch.profile);
         crate::agent::list_claude_tasks(&self.subagents, &agent_id, &child);
@@ -1897,6 +1938,11 @@ impl Agent {
         }
         self.subagents
             .note_call(&agent_id, tool_use_id.as_deref().unwrap_or_default());
+        // Running from now, not from when its spawned run is first polled,
+        // so a parallel `agent` call right after it counts it. A message
+        // sent to it meanwhile waits in this inbox, which the run takes up.
+        self.subagents
+            .running(&agent_id, crate::followup::Inbox::default());
         Ok(Launched::Foreground(crate::agent::run_foreground(
             self.subagents.clone(),
             child,
@@ -2360,6 +2406,7 @@ impl Agent {
             "assistant" if !nested => {
                 let m = &msg["message"];
                 let u = &m["usage"];
+                self.note_engine_spend(m);
                 let context = [
                     "input_tokens",
                     "cache_creation_input_tokens",
@@ -2498,6 +2545,9 @@ impl Agent {
                 }
             }
             "result" => {
+                // The result's usage covers the messages counted so far.
+                self.engine_spent = 0;
+                self.claude_state.spend_message = None;
                 let u = &msg["usage"];
                 let n = |k: &str| u[k].as_u64().unwrap_or(0);
                 self.usage = Usage {
@@ -2773,6 +2823,30 @@ mod tests {
     }
 
     #[test]
+    fn claude_gets_the_caps_in_its_environment() {
+        let provider = crate::config::ProviderConfig::new(
+            "claude-code",
+            crate::config::ApiKind::ClaudeCode,
+            "claude",
+            "opus",
+        );
+        let main = Agent::new(provider, std::env::temp_dir()).with_limits(crate::limits::Limits {
+            max_concurrent_subagents: 3,
+            max_spawn_depth: 2,
+            max_turn_tokens: None,
+        });
+        let env = main.claude_options().limits.claude_env();
+        assert_eq!(env[0], ("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", "3".into()));
+        assert_eq!(env[1], ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "2".into()));
+        // A subagent's process counts its depth from its own: what is left.
+        let child = main.subagent_for("look".into(), crate::subagents::Profile::reviewer());
+        assert_eq!(child.depth, 1);
+        let env = child.claude_options().limits.claude_env();
+        assert_eq!(env[0].1, "3");
+        assert_eq!(env[1].1, "1");
+    }
+
+    #[test]
     fn args_follow_model_effort_mode_and_resume() {
         let a = args(
             &Options {
@@ -2810,6 +2884,7 @@ mod tests {
                 },
             )]),
             bridge: true,
+            limits: Default::default(),
         };
         let a = args(&options, Mode::Bypass, Some("abc"));
         assert!(a.windows(2).any(|w| w == ["--model", "opus"]));
