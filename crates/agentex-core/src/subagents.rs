@@ -386,7 +386,7 @@ impl Catalog {
 }
 
 /// The `isolation` parameter of the `agent` tool.
-pub(crate) const ISOLATION_DESCRIPTION: &str = "Set to \"worktree\" to run the agent in a new git worktree on a branch of its own from your current HEAD, so its edits can't collide with yours or with other agents' (useful for agents that edit in parallel). It starts from committed work only: commit what it needs first. If it changes nothing, the worktree and branch are removed; otherwise the result gives the worktree path and branch, and its changes reach your tree when you merge or cherry-pick that branch.";
+pub(crate) const ISOLATION_DESCRIPTION: &str = "Set to \"worktree\" to run the agent in a new git worktree on a branch of its own from your current HEAD, so its edits can't collide with yours or with other agents' (useful for agents that edit in parallel). It starts from committed work only: commit what it needs first. Its file edits outside the worktree are refused (except on Claude Code in bypass mode), and its shell commands run in the worktree, so your tree stays as you left it unless a command reaches outside on purpose. If it changes nothing, the worktree and branch are removed; otherwise the result gives the worktree path and branch, and its changes reach your tree when you merge or cherry-pick that branch.";
 
 pub(crate) const AGENT_DESCRIPTION: &str = "Launch a new agent to handle a task on its own. Each agent type has specific capabilities and tools available to it; specify subagent_type to pick one (general-purpose if omitted). It starts with a fresh context and returns only its final report.
 

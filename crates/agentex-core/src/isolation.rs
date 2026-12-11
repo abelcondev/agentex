@@ -135,35 +135,83 @@ impl Isolated {
         }
     }
 
-    /// Makes the worktree again after [`Self::settle`] removed it, on the
-    /// same folder and branch, from the same base, for a run that continues
-    /// the agent.
-    pub fn ensure(&mut self) -> Result<(), String> {
+    /// Whether `path` (absolute) lies inside the worktree, symlinks
+    /// resolved: the agent's file tools may change it.
+    pub fn contains(&self, path: &Path) -> bool {
+        use crate::permissions::{normalize, real_path};
+        real_path(&normalize(path)).starts_with(real_path(&normalize(&self.path)))
+    }
+
+    /// Makes the worktree again after [`Self::settle`] removed it, from the
+    /// same base, for a run that continues the agent. Its branch was deleted
+    /// with it, so a branch or folder of that name now belongs to someone
+    /// else (another agent may have been given the name): then it gets a new
+    /// unique name and folder, which the result reports, unless `same_place`
+    /// (a Claude Code agent, whose session is kept by folder): then it fails
+    /// saying why.
+    pub fn ensure(&mut self, same_place: bool) -> Result<(), String> {
         if !self.removed {
             return Ok(());
         }
         let repo = self.repo();
-        let path = self.path.to_string_lossy().into_owned();
-        let name = format!("refs/heads/{}", self.branch);
-        let exists = repo
-            .git(&["show-ref", "--verify", "--quiet", &name])
-            .is_ok();
-        let mut args = vec!["worktree", "add", "--quiet"];
-        if exists {
-            args.extend([path.as_str(), self.branch.as_str()]);
-        } else {
-            args.extend([
-                "--no-track",
-                "-b",
-                self.branch.as_str(),
-                path.as_str(),
-                self.base.as_str(),
-            ]);
+        let parent = self
+            .path
+            .parent()
+            .map(Path::to_path_buf)
+            .ok_or("the agent's worktree has no parent folder")?;
+        // `<project>-` from `<project>-<branch>`.
+        let stem = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(self.branch.as_str()))
+            .unwrap_or_default()
+            .to_string();
+        let folder = |b: &str| parent.join(format!("{stem}{b}"));
+        let taken = |b: &str| {
+            repo.git(&[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{b}"),
+            ])
+            .is_ok()
+                || repo
+                    .git(&["for-each-ref", "--count=1", &format!("refs/heads/{b}/")])
+                    .is_ok_and(|s| !s.trim().is_empty())
+                || folder(b).exists()
+        };
+        if same_place && taken(&self.branch) {
+            return Err(format!(
+                "its worktree was removed when it finished without changes, and its branch or folder {} is now someone else's, so it can't resume there; start a new agent instead",
+                self.branch
+            ));
         }
-        // A folder the worktree list still names, but is gone.
-        let _ = repo.git(&["worktree", "prune"]);
-        repo.git(&args)
-            .map_err(|e| format!("could not make the agent's worktree again: {e}"))?;
+        let branch = unique(&self.branch, taken);
+        let path = folder(&branch);
+        let path_arg = path.to_string_lossy().into_owned();
+        // --force only reaches a stale entry for this missing folder: the
+        // branch is new.
+        repo.git(&[
+            "worktree",
+            "add",
+            "--quiet",
+            "--force",
+            "--no-track",
+            "-b",
+            &branch,
+            &path_arg,
+            &self.base,
+        ])
+        .map_err(|e| format!("could not make the agent's worktree again: {e}"))?;
+        let sub = self
+            .cwd
+            .strip_prefix(&self.path)
+            .map(|rel| path.join(rel))
+            .unwrap_or_else(|_| path.clone());
+        self.cwd = if sub.is_dir() { sub } else { path.clone() };
+        self.path = path;
+        self.branch = branch;
         self.removed = false;
         Ok(())
     }
@@ -421,10 +469,56 @@ mod tests {
         assert!(!run(&proj, &["worktree", "list"]).contains("agent-look-around"));
         assert!(iso.note(&Settled::Removed).contains("removed"));
         // Continued later: made again where it was, from the same base.
-        iso.ensure().unwrap();
+        iso.ensure(false).unwrap();
         assert!(iso.path.join("feature.txt").is_file());
         assert_eq!(run(&iso.path, &["rev-parse", "HEAD"]).trim(), iso.base);
         assert_eq!(iso.settle(None), Settled::Removed);
+    }
+
+    #[test]
+    fn a_name_taken_meanwhile_gets_a_new_one_when_continued() {
+        let d = temp("taken");
+        let (proj, root) = repo(&d.0);
+        let mut iso = create(&proj.join("sub"), "Look around", Some(&root)).unwrap();
+        assert_eq!(iso.settle(None), Settled::Removed);
+        // Another agent gets the name, and makes a commit on it.
+        let mut other = create(&proj, "Look around", Some(&root)).unwrap();
+        assert_eq!(other.branch, iso.branch);
+        fs::write(other.path.join("theirs.txt"), "t\n").unwrap();
+        run(&other.path, &["add", "theirs.txt"]);
+        run(&other.path, &["commit", "-qm", "theirs"]);
+        // A Claude Code agent can only resume where it was: it says why.
+        let mut same = iso.clone();
+        let err = same.ensure(true).unwrap_err();
+        assert!(err.contains("start a new agent"), "{err}");
+        assert!(same.removed);
+        // Others move to a new name and folder, from their own base.
+        iso.ensure(false).unwrap();
+        assert_eq!(iso.branch, "agent-look-around-2");
+        assert_eq!(iso.path, root.join("proj-agent-look-around-2"));
+        assert_eq!(iso.cwd, iso.path.join("sub"));
+        assert_eq!(run(&iso.path, &["rev-parse", "HEAD"]).trim(), iso.base);
+        assert!(!iso.path.join("theirs.txt").exists());
+        // The other agent's work is untouched.
+        assert!(other.path.join("theirs.txt").is_file());
+        assert!(matches!(
+            other.settle(None),
+            Settled::Kept { commits: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn contains_only_the_worktree() {
+        let d = temp("contains");
+        let (proj, root) = repo(&d.0);
+        let iso = create(&proj, "Edit", Some(&root)).unwrap();
+        assert!(iso.contains(&iso.path.join("README")));
+        assert!(iso.contains(&iso.path.join("new/dir/file.rs")));
+        assert!(!iso.contains(&proj.join("README")));
+        assert!(!iso.contains(&iso.path.join("../proj/README")));
+        // A link inside that points out is outside.
+        std::os::unix::fs::symlink(&proj, iso.path.join("out")).unwrap();
+        assert!(!iso.contains(&iso.path.join("out/README")));
     }
 
     #[test]

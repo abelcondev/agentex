@@ -2659,6 +2659,10 @@ impl Agent {
             _ => {}
         }
         let (name, shown) = translate(req["tool_name"].as_str().unwrap_or(""), &input);
+        // An agent in a worktree of its own edits only there.
+        if let Some(reason) = self.outside_worktree(&name, &shown) {
+            return json!({ "behavior": "deny", "message": reason });
+        }
         if self.task_allows(&name, &shown) {
             return json!({ "behavior": "allow", "updatedInput": input });
         }

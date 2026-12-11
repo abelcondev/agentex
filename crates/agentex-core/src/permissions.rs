@@ -481,7 +481,7 @@ fn path_subjects(behavior: Behavior, value: &str, cwd: &Path) -> Vec<String> {
 }
 
 /// `path` with `.` and `..` collapsed, without touching the file system.
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for c in path.components() {
@@ -500,7 +500,7 @@ fn normalize(path: &Path) -> PathBuf {
 
 /// `path` (absolute and normalized) with the symlinks of its longest
 /// existing ancestor resolved; the missing rest is appended as is.
-fn real_path(path: &Path) -> PathBuf {
+pub(crate) fn real_path(path: &Path) -> PathBuf {
     let mut base = path;
     let mut rest = Vec::new();
     loop {

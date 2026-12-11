@@ -6694,6 +6694,54 @@ async fn isolated_subagents_get_a_worktree_removed_only_when_clean() {
 }
 
 #[tokio::test]
+async fn an_isolated_agent_cannot_edit_the_parents_tree() {
+    let dir = TempDir::new();
+    let proj = repo_in(dir.path());
+    let outside = proj.join("README");
+    let mock = MockProvider::routed(vec![
+        (
+            "You are running as a subagent",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "w1",
+                    "write",
+                    &format!(r#"{{"path": "{}", "content": "theirs"}}"#, outside.display()),
+                )])),
+                Routed::Sse(o_text_sse("could not")),
+            ],
+        ),
+        (
+            "",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "p1",
+                    "agent",
+                    r#"{"description": "reach out", "prompt": "Edit README.", "isolation": "worktree"}"#,
+                )])),
+                Routed::Sse(o_text_sse("done")),
+            ],
+        ),
+    ])
+    .await;
+    // Even in bypass mode.
+    let agent = agent(ApiKind::Openai, &mock.url, &proj, Mode::Bypass);
+    let (_agent, events) = run_turn(agent, "go", no_permissions).await;
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "one\n");
+    let child = mock
+        .requests()
+        .iter()
+        .map(|r| r.text())
+        .find(|b| b.contains("could not") || b.contains("Refused: you work in a git worktree"))
+        .unwrap_or_default();
+    assert!(
+        child.contains("Refused: you work in a git worktree of your own"),
+        "{events:#?}"
+    );
+    // It changed nothing, so its worktree is gone.
+    assert!(!dir.path().join("proj-agent-reach-out").exists());
+}
+
+#[tokio::test]
 async fn isolation_outside_git_fails_clearly() {
     let dir = TempDir::new();
     let mock = MockProvider::routed(vec![(
@@ -6811,12 +6859,17 @@ async fn an_isolated_background_agent_shows_its_branch_and_reports_its_worktree(
 /// nothing, one that adds `c.txt`) and logs each result to `bridge.log`;
 /// started in a subagent's worktree, it does the work.
 const FAKE_CLAUDE_ISOLATION: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, re, sys
 def out(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
 def ok(m):
     out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
 child = "-agent-" in os.path.basename(os.getcwd())
+if child:
+    # Each start of a child: where, and whether it resumes its session.
+    with open(os.path.join(os.path.dirname(os.getcwd()), "starts.log"), "a") as f:
+        f.write(os.path.basename(os.getcwd()) + (" resume" if "--resume" in sys.argv else " fresh") + "\n")
+last = ""
 for line in sys.stdin:
     m = json.loads(line)
     if m["type"] == "control_request":
@@ -6833,15 +6886,23 @@ for line in sys.stdin:
         out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": "child done"}], "usage": {"input_tokens": 1}}})
         out({"type": "result", "subtype": "success", "is_error": False, "result": "child done", "usage": {"input_tokens": 1, "output_tokens": 1}})
         continue
-    for rid, desc, prompt in [("m1", "look only", "Look."), ("m2", "add file", "Add c.txt.")]:
+    calls = [("m1", "agent", {"description": "look only", "prompt": "Look.", "isolation": "worktree"}),
+             ("m2", "agent", {"description": "add file", "prompt": "Add c.txt.", "isolation": "worktree"}),
+             # Continues the first, whose worktree was removed.
+             ("m3", "send_message", None)]
+    first = None
+    for rid, tool, args in calls:
+        if args is None:
+            args = {"to": re.search(r"agentId: (\S+)", first).group(1), "message": "Look again."}
         out({"type": "control_request", "request_id": rid, "request": {"subtype": "mcp_message", "server_name": "agentex",
              "message": {"jsonrpc": "2.0", "id": rid, "method": "tools/call",
-                         "params": {"name": "agent", "arguments": {"description": desc, "prompt": prompt, "isolation": "worktree"}}}}})
+                         "params": {"name": tool, "arguments": args}}}})
         while True:
             r = json.loads(sys.stdin.readline())
             if r["type"] == "control_response" and r["response"].get("request_id") == rid:
                 res = r["response"]["response"]["mcp_response"]["result"]
                 open("bridge.log", "a").write(json.dumps(res["content"][0]["text"]) + "\n")
+                first = first or res["content"][0]["text"]
                 break
             if r["type"] == "control_request":
                 ok(r)
@@ -6860,14 +6921,14 @@ async fn claude_code_bridge_agents_get_worktree_isolation_too() {
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = ProviderConfig::new("cc", ApiKind::ClaudeCode, script.to_str().unwrap(), "opus");
     let agent = Agent::new(cfg, proj.clone());
-    let (_, events) = run_turn(agent, "go", no_permissions).await;
+    let (_agent, events) = run_turn(agent, "go", no_permissions).await;
     let log = std::fs::read_to_string(proj.join("bridge.log"))
         .unwrap_or_else(|e| panic!("{e}: {events:#?}"));
     let results: Vec<String> = log
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(results.len(), 2, "{results:#?}");
+    assert_eq!(results.len(), 3, "{results:#?}");
     assert!(
         results[0].contains("worktree and branch agent-look-only were removed"),
         "{}",
@@ -6884,4 +6945,32 @@ async fn claude_code_bridge_agents_get_worktree_isolation_too() {
     assert_eq!(std::fs::read_to_string(kept.join("c.txt")).unwrap(), "c");
     assert!(!proj.join("c.txt").exists());
     assert_eq!(agentex_core::worktree::task_branch(&kept), None);
+    // Continued after its worktree was removed (in the background): made
+    // again in the same place, where its Claude Code session resumes, and
+    // removed again once it is done.
+    assert!(results[2].contains("resumed"), "{}", results[2]);
+    let log = dir.path().join("starts.log");
+    let wt = dir.path().join("proj-agent-look-only");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while (std::fs::read_to_string(&log)
+        .unwrap_or_default()
+        .lines()
+        .count()
+        < 3
+        || wt.exists())
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let starts = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        starts.lines().collect::<Vec<_>>(),
+        [
+            "proj-agent-look-only fresh",
+            "proj-agent-add-file fresh",
+            "proj-agent-look-only resume",
+        ],
+        "{starts}"
+    );
+    assert!(!dir.path().join("proj-agent-look-only").exists());
 }

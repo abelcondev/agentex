@@ -2832,6 +2832,10 @@ impl Agent {
     /// allowed for the session), then the mode's defaults. So deny always
     /// wins, ask beats allow, and allow rules don't loosen plan mode.
     fn verdict(&self, name: &str, input: &Value) -> Verdict {
+        // Before bypass mode: the parent's tree is not this agent's to change.
+        if let Some(reason) = self.outside_worktree(name, input) {
+            return Verdict::Deny(reason);
+        }
         if self.mode == Mode::Bypass {
             return Verdict::Allow;
         }
@@ -2911,6 +2915,30 @@ impl Agent {
             }
             _ => ask(),
         }
+    }
+
+    /// For an agent in a worktree of its own: why a file write or edit
+    /// outside it is refused (memory files aside). Its changes must stay on
+    /// its branch, out of the tree its parent works in.
+    pub(crate) fn outside_worktree(&self, name: &str, input: &Value) -> Option<String> {
+        let iso = self.isolated.as_ref()?;
+        let path = match name {
+            "write" | "edit" => input["path"].as_str(),
+            // Claude Code's names for edits agentex has no tool of its own for.
+            "MultiEdit" => input["file_path"].as_str(),
+            "NotebookEdit" => input["notebook_path"].as_str(),
+            _ => None,
+        }?;
+        let full = tools::resolve(&self.cwd, path);
+        if iso.contains(&full) || self.memory_file(name, input) {
+            return None;
+        }
+        Some(format!(
+            "Refused: you work in a git worktree of your own at {}, on branch {}, and {} is outside it. Edit the copy in your worktree (relative paths resolve there); the tree outside is not yours to change.",
+            iso.path.display(),
+            iso.branch,
+            full.display()
+        ))
     }
 
     /// Whether the call writes or edits a Markdown file in the memory directory.
@@ -3448,6 +3476,8 @@ struct SettledGuard {
     /// The one it was started with, until the engine says otherwise.
     set_model: String,
     started: Instant,
+    /// For an isolated agent: where its worktree may be left.
+    worktree: Option<String>,
     armed: bool,
 }
 
@@ -3467,6 +3497,13 @@ impl SettledGuard {
             model: child.task_model.clone(),
             set_model: child.provider.model.clone(),
             started,
+            worktree: child.isolated.as_ref().map(|iso| {
+                let path = iso.path.display();
+                format!(
+                    "[worktree: its worktree may be left at {path} on branch {}; check it with git -C {path} status, and remove it with git worktree remove {path} once you no longer need it]",
+                    iso.branch
+                )
+            }),
             armed: true,
         }
     }
@@ -3493,7 +3530,7 @@ impl Drop for SettledGuard {
                 model: &model,
                 status: Status::Failed,
                 result: "Its run went away without reporting back (it panicked or was dropped).",
-                worktree: None,
+                worktree: self.worktree.as_deref(),
                 tokens: 0,
                 tool_uses: 0,
                 duration_ms: self.started.elapsed().as_millis(),
@@ -3667,13 +3704,19 @@ pub(crate) fn run_subagent(
         let started = Instant::now();
         // A continued agent whose worktree was removed gets it back first.
         if let Some(mut iso) = child.isolated.take() {
+            // Claude Code keeps a session by its folder: it resumes only there.
+            let same_place = child.engine_session.is_some();
             let made = tokio::task::spawn_blocking(move || {
-                let r = iso.ensure();
+                let r = iso.ensure(same_place);
                 (iso, r)
             })
             .await;
             match made {
-                Ok((iso, Ok(()))) => child.isolated = Some(iso),
+                Ok((iso, Ok(()))) => {
+                    // Under a new name if the old one was taken.
+                    child.cwd = iso.cwd.clone();
+                    child.isolated = Some(iso);
+                }
                 Ok((iso, Err(e))) => {
                     child.isolated = Some(iso);
                     let o = tools::finish(Err(anyhow::anyhow!(e)));
@@ -3869,12 +3912,24 @@ async fn settle_worktree(child: &mut Agent) -> Option<String> {
     } else {
         None
     };
-    let (iso, settled) = tokio::task::spawn_blocking(move || {
+    let kept = iso.clone();
+    let Ok((iso, settled)) = tokio::task::spawn_blocking(move || {
         let settled = iso.settle(busy);
         (iso, settled)
     })
     .await
-    .ok()?;
+    else {
+        // It is kept as it was, whatever is in it.
+        let settled = crate::isolation::Settled::Kept {
+            branch: Some(kept.branch.clone()),
+            commits: 0,
+            changes: 0,
+            why: Some("checking it failed".into()),
+        };
+        let note = kept.note(&settled);
+        child.isolated = Some(kept);
+        return Some(note);
+    };
     if iso.removed && child.claude.is_some() {
         child.claude_stop_process();
     }
@@ -4042,12 +4097,21 @@ fn take_changes(agent: &mut Agent) -> (Vec<checkpoint::FileSnapshot>, Vec<String
         ),
         None => (Vec::new(), Vec::new()),
     };
-    // An isolated agent's changes are on its own branch, not in the parent's
-    // tree: rewinding the parent's turn leaves them alone.
-    if agent.isolated.is_some() {
-        return (Vec::new(), Vec::new());
+    // An isolated agent's changes in its worktree are on its own branch,
+    // not in the parent's tree: rewinding the parent's turn leaves them
+    // alone. Files it changed outside (memory files) go to the parent; its
+    // commands ran in the worktree.
+    match &agent.isolated {
+        Some(iso) => (
+            changes
+                .0
+                .into_iter()
+                .filter(|f| !iso.contains(&f.path))
+                .collect(),
+            Vec::new(),
+        ),
+        None => changes,
     }
-    changes
 }
 
 /// An `agent` call's arguments.
@@ -4945,6 +5009,60 @@ mod tests {
     }
 
     const TASK_MARK: &str = "This session is a task";
+
+    #[test]
+    fn an_isolated_agent_edits_only_its_worktree_and_keeps_its_changes() {
+        let dir = std::env::temp_dir().join(format!("agentex-iso-agent-{}", std::process::id()));
+        let wt = dir.join("proj-agent-x");
+        std::fs::create_dir_all(&wt).unwrap();
+        let wt = std::fs::canonicalize(&wt).unwrap();
+        let parent = wt.parent().unwrap().join("proj");
+        let mut agent = Agent::new(deepseek(), wt.clone());
+        agent.mode = Mode::Bypass;
+        agent.isolated = Some(crate::isolation::Isolated {
+            path: wt.clone(),
+            cwd: wt.clone(),
+            branch: "agent-x".into(),
+            base: "abc".into(),
+            git_dir: parent.join(".git"),
+            removed: false,
+        });
+        let inside = json!({ "path": "src/a.rs", "content": "x" });
+        assert!(matches!(agent.verdict("write", &inside), Verdict::Allow));
+        let out = json!({ "path": parent.join("a.rs"), "old_string": "a", "new_string": "b" });
+        let Verdict::Deny(reason) = agent.verdict("edit", &out) else {
+            panic!("allowed outside the worktree");
+        };
+        assert!(reason.contains("agent-x"), "{reason}");
+        let up = json!({ "file_path": "../proj/a.rs" });
+        assert!(agent.outside_worktree("MultiEdit", &up).is_some());
+        assert!(
+            agent
+                .outside_worktree("bash", &json!({ "command": "ls" }))
+                .is_none()
+        );
+
+        // Its snapshots in the worktree stay with it; outside ones go to
+        // the parent, whose rewind can restore them.
+        let snap = |path: PathBuf| checkpoint::FileSnapshot {
+            path,
+            before: checkpoint::Before::Missing,
+            taken_at: 0,
+        };
+        agent.checkpoints.push(checkpoint::Checkpoint {
+            id: 1,
+            prompt: String::new(),
+            created_at: 0,
+            message_index: None,
+            files: vec![snap(wt.join("a.rs")), snap(parent.join("MEMORY.md"))],
+            untracked: vec!["bash: make".into()],
+        });
+        let (files, untracked) = take_changes(&mut agent);
+        let paths: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(paths, [parent.join("MEMORY.md")]);
+        assert!(untracked.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn only_a_task_sessions_main_agent_is_told_what_done_means() {
