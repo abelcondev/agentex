@@ -65,7 +65,7 @@ In plan mode, you should:
 5. Design a concrete implementation strategy
 6. When ready, use exit_plan_mode to present your plan for approval
 
-Remember: DO NOT write or edit any files yet. This is a read-only exploration and planning phase.";
+Don't write or edit files yet: this is a read-only phase, and the user approves the plan before anything changes.";
 
 /// exit_plan_mode's error outside plan mode.
 pub const NOT_IN_PLAN_MODE: &str = "You are not in plan mode. This tool is only for exiting plan mode after writing a plan. If your plan was already approved, continue with implementation.";
@@ -150,11 +150,11 @@ pub fn reference(cwd: &Path, session_id: &str) -> Option<String> {
 }
 
 const ENTER_DESCRIPTION: &str = "\
-Use this tool proactively when you're about to start a non-trivial implementation task. Getting user sign-off on your approach before writing code prevents wasted effort and ensures alignment. This tool transitions you into plan mode where you can explore the codebase and design an implementation approach for user approval.
+Use this tool when you're about to start a non-trivial implementation task. Getting user sign-off on your approach before writing code prevents wasted effort and ensures alignment. This tool transitions you into plan mode where you can explore the codebase and design an implementation approach for user approval.
 
 ## When to Use This Tool
 
-**Prefer using enter_plan_mode** for implementation tasks unless they're simple. Use it when ANY of these conditions apply:
+Use it for implementation tasks that aren't simple, when any of these conditions apply:
 
 1. **New Feature Implementation**: Adding meaningful new functionality
    - Example: \"Add a logout button\" - where should it go? What should happen on click?
@@ -184,9 +184,9 @@ Use this tool proactively when you're about to start a non-trivial implementatio
    - If you would use ask_user_question to clarify the approach, use enter_plan_mode instead
    - Plan mode lets you explore first, then present options with context
 
-## When NOT to Use This Tool
+## When to Skip It
 
-Only skip enter_plan_mode for simple tasks:
+Skip enter_plan_mode for simple tasks:
 - Single-line or few-line fixes (typos, obvious bugs, small tweaks)
 - Adding a single function with clear requirements
 - Tasks where the user has given very specific, detailed instructions
@@ -204,7 +204,7 @@ In plan mode, you'll:
 
 ## Examples
 
-### GOOD - Use enter_plan_mode:
+### Use enter_plan_mode:
 User: \"Add user authentication to the app\"
 - Requires architectural decisions (session vs JWT, where to store tokens, middleware structure)
 
@@ -220,7 +220,7 @@ User: \"Add a delete button to the user profile\"
 User: \"Update the error handling in the API\"
 - Affects multiple files, user should approve the approach
 
-### BAD - Don't use enter_plan_mode:
+### Don't use enter_plan_mode:
 User: \"Fix the typo in the README\"
 - Straightforward, no planning needed
 
@@ -233,7 +233,6 @@ User: \"What files handle routing?\"
 ## Important Notes
 
 - The user approves your plan before you leave plan mode, so nothing is changed without their consent
-- If unsure whether to use it, err on the side of planning - it's better to get alignment upfront than to redo work
 - Users appreciate being consulted before significant changes are made to their codebase";
 
 const EXIT_DESCRIPTION: &str = "\
@@ -246,14 +245,14 @@ Use this tool when you are in plan mode and have finished writing your plan and 
 - If the user approves, plan mode ends and you can start implementing; otherwise you stay in plan mode and get their feedback
 
 ## When to Use This Tool
-IMPORTANT: Only use this tool when the task requires planning the implementation steps of a task that requires writing code. For research tasks where you're gathering information, searching files, reading files or in general trying to understand the codebase - do NOT use this tool.
+Use this tool only when you planned the implementation of a task that requires writing code: it asks the user to approve changes. For research tasks where you're gathering information, searching files, reading files or in general trying to understand the codebase, there is nothing to approve, so answer directly instead.
 
 ## Before Using This Tool
 Ensure your plan is complete and unambiguous:
 - If you have unresolved questions about requirements or approach, use ask_user_question before finalizing your plan
-- Once your plan is finalized, use THIS tool to request approval
+- Once your plan is finalized, use this tool to request approval
 
-**Important:** Do NOT use ask_user_question to ask \"Is this plan okay?\" or \"Should I proceed?\" - that's exactly what THIS tool does. exit_plan_mode inherently requests user approval of your plan.
+Don't use ask_user_question to ask \"Is this plan okay?\" or \"Should I proceed?\": exit_plan_mode already requests the user's approval of your plan.
 
 ## Examples
 
@@ -264,6 +263,13 @@ Ensure your plan is complete and unambiguous:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_descriptions_explain_instead_of_shouting() {
+        for text in [ENTERED, ENTER_DESCRIPTION, EXIT_DESCRIPTION] {
+            assert_eq!(crate::prompt::emphasis(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn parse_checks_the_plan() {
