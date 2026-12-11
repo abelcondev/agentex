@@ -65,7 +65,7 @@ In plan mode, you should:
 5. Design a concrete implementation strategy
 6. When ready, use exit_plan_mode to present your plan for approval
 
-Remember: DO NOT write or edit any files yet. This is a read-only exploration and planning phase.";
+Don't write or edit files yet: this is a read-only phase, and the user approves the plan before anything changes.";
 
 /// exit_plan_mode's error outside plan mode.
 pub const NOT_IN_PLAN_MODE: &str = "You are not in plan mode. This tool is only for exiting plan mode after writing a plan. If your plan was already approved, continue with implementation.";
@@ -150,91 +150,34 @@ pub fn reference(cwd: &Path, session_id: &str) -> Option<String> {
 }
 
 const ENTER_DESCRIPTION: &str = "\
-Use this tool proactively when you're about to start a non-trivial implementation task. Getting user sign-off on your approach before writing code prevents wasted effort and ensures alignment. This tool transitions you into plan mode where you can explore the codebase and design an implementation approach for user approval.
+Switch to plan mode, where you can only read and search, to agree on an approach with the user before writing code. You explore the codebase, then present a plan with exit_plan_mode, and the user approves it before anything changes.
 
 ## When to Use This Tool
 
-**Prefer using enter_plan_mode** for implementation tasks unless they're simple. Use it when ANY of these conditions apply:
+Use it when the approach is genuinely the user's call, so building the wrong thing first would waste their time:
 
-1. **New Feature Implementation**: Adding meaningful new functionality
-   - Example: \"Add a logout button\" - where should it go? What should happen on click?
-   - Example: \"Add form validation\" - what rules? What error messages?
-
-2. **Multiple Valid Approaches**: The task can be solved in several different ways
-   - Example: \"Add caching to the API\" - could use Redis, in-memory, file-based, etc.
-   - Example: \"Improve performance\" - many optimization strategies possible
-
-3. **Code Modifications**: Changes that affect existing behavior or structure
-   - Example: \"Update the login flow\" - what exactly should change?
-   - Example: \"Refactor this component\" - what's the target architecture?
-
-4. **Architectural Decisions**: The task requires choosing between patterns or technologies
+1. **Architecture or technology choices**: the task requires choosing between patterns or technologies
    - Example: \"Add real-time updates\" - WebSockets vs SSE vs polling
-   - Example: \"Implement state management\" - Redux vs Context vs custom solution
-
-5. **Multi-File Changes**: The task will likely touch more than 2-3 files
+   - Example: \"Add user authentication\" - sessions vs JWT, where tokens live
+2. **Materially different valid approaches**: reasonable readings of the request lead to different work
+   - Example: \"Add caching to the API\" - in-memory, Redis or files changes what the user runs
+3. **Large multi-file changes**: the change reshapes many files and is expensive to redo
    - Example: \"Refactor the authentication system\"
-   - Example: \"Add a new API endpoint with tests\"
+4. **Costly to undo**: data migrations, public API or schema changes, deletions
 
-6. **Unclear Requirements**: You need to explore before understanding the full scope
-   - Example: \"Make the app faster\" - need to profile and identify bottlenecks
-   - Example: \"Fix the bug in checkout\" - need to investigate root cause
+## When to Skip It
 
-7. **User Preferences Matter**: The implementation could reasonably go multiple ways
-   - If you would use ask_user_question to clarify the approach, use enter_plan_mode instead
-   - Plan mode lets you explore first, then present options with context
-
-## When NOT to Use This Tool
-
-Only skip enter_plan_mode for simple tasks:
-- Single-line or few-line fixes (typos, obvious bugs, small tweaks)
-- Adding a single function with clear requirements
-- Tasks where the user has given very specific, detailed instructions
-- Pure research/exploration tasks (use the agent tool instead)
+For everything else, do the work, and if you see a better way, say so in a sentence as you go:
+- Fixes, small features and changes with a clear path, even when they touch a few files
+- Tasks where the user has given specific, detailed instructions
+- Research and questions (\"What files handle routing?\"): answer directly
 
 ## What Happens in Plan Mode
 
-In plan mode, you'll:
-1. Thoroughly explore the codebase using glob, grep, and read
-2. Understand existing patterns and architecture
-3. Design an implementation approach
-4. Present your plan to the user for approval
-5. Use ask_user_question if you need to clarify approaches
-6. Exit plan mode with exit_plan_mode when ready to implement
-
-## Examples
-
-### GOOD - Use enter_plan_mode:
-User: \"Add user authentication to the app\"
-- Requires architectural decisions (session vs JWT, where to store tokens, middleware structure)
-
-User: \"Optimize the database queries\"
-- Multiple approaches possible, need to profile first, significant impact
-
-User: \"Implement dark mode\"
-- Architectural decision on theme system, affects many components
-
-User: \"Add a delete button to the user profile\"
-- Seems simple but involves: where to place it, confirmation dialog, API call, error handling, state updates
-
-User: \"Update the error handling in the API\"
-- Affects multiple files, user should approve the approach
-
-### BAD - Don't use enter_plan_mode:
-User: \"Fix the typo in the README\"
-- Straightforward, no planning needed
-
-User: \"Add a console.log to debug this function\"
-- Simple, obvious implementation
-
-User: \"What files handle routing?\"
-- Research task, not implementation planning
-
-## Important Notes
-
-- The user approves your plan before you leave plan mode, so nothing is changed without their consent
-- If unsure whether to use it, err on the side of planning - it's better to get alignment upfront than to redo work
-- Users appreciate being consulted before significant changes are made to their codebase";
+1. Explore the codebase using glob, grep, and read
+2. Design an implementation approach
+3. Use ask_user_question if a choice is the user's and the code can't settle it
+4. Present your plan with exit_plan_mode; the user approves it before you make changes";
 
 const EXIT_DESCRIPTION: &str = "\
 Use this tool when you are in plan mode and have finished writing your plan and are ready for user approval.
@@ -246,14 +189,14 @@ Use this tool when you are in plan mode and have finished writing your plan and 
 - If the user approves, plan mode ends and you can start implementing; otherwise you stay in plan mode and get their feedback
 
 ## When to Use This Tool
-IMPORTANT: Only use this tool when the task requires planning the implementation steps of a task that requires writing code. For research tasks where you're gathering information, searching files, reading files or in general trying to understand the codebase - do NOT use this tool.
+Use this tool only when you planned the implementation of a task that requires writing code: it asks the user to approve changes. For research tasks where you're gathering information, searching files, reading files or in general trying to understand the codebase, there is nothing to approve, so answer directly instead.
 
 ## Before Using This Tool
 Ensure your plan is complete and unambiguous:
-- If you have unresolved questions about requirements or approach, use ask_user_question before finalizing your plan
-- Once your plan is finalized, use THIS tool to request approval
+- If a question about requirements or approach is the user's to answer and the code can't settle it, use ask_user_question before finalizing your plan
+- Once your plan is finalized, use this tool to request approval
 
-**Important:** Do NOT use ask_user_question to ask \"Is this plan okay?\" or \"Should I proceed?\" - that's exactly what THIS tool does. exit_plan_mode inherently requests user approval of your plan.
+Don't use ask_user_question to ask \"Is this plan okay?\" or \"Should I proceed?\": exit_plan_mode already requests the user's approval of your plan.
 
 ## Examples
 
@@ -264,6 +207,13 @@ Ensure your plan is complete and unambiguous:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_descriptions_explain_instead_of_shouting() {
+        for text in [ENTERED, ENTER_DESCRIPTION, EXIT_DESCRIPTION] {
+            assert_eq!(crate::prompt::emphasis(text), None, "{text}");
+        }
+    }
 
     #[test]
     fn parse_checks_the_plan() {

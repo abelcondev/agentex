@@ -1925,7 +1925,7 @@ async fn web_search_native_and_rules() {
         [
             "turn_started",
             "call:web_search:rust 2026",
-            "ok:Web search results for query: \"rust 2026\"\n\nSummary:\nRust 1.100 is out.\n\nLinks:\n- [Rust Blog](https://blog.rust-lang.org/)\n\nREMINDER: You MUST include the sources above in your response to the user using markdown hyperlinks.",
+            "ok:Web search results for query: \"rust 2026\"\n\nSummary:\nRust 1.100 is out.\n\nLinks:\n- [Rust Blog](https://blog.rust-lang.org/)\n\nCite the sources above in your reply to the user as markdown links, so they can check them.",
             "call:web_search:secret plans",
             DENIED_BY_RULE,
             "text:done",
