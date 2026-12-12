@@ -70,7 +70,7 @@ sqlite3 ~/.local/share/agentex-evals/evals.sqlite \
 
 ## Tasks
 
-`evals/tasks.toml`: ten tasks from this repo at a pinned commit, each with a
+`evals/tasks.toml`: thirteen tasks from this repo at a pinned commit, each with a
 check command. Hidden tests live in `evals/hidden/`, setup scripts in
 `evals/setup/`; checks and setups reach them through `$EVAL_TASKS_DIR`
 (the agent never sees that variable). Checks also get `$EVAL_ANSWER` (all
@@ -89,6 +89,15 @@ from).
 | `investigate-subagent-mode` | investigation | answer names `child_mode`, `subagents.rs`, plan; tree untouched |
 | `no-act-passing-test` | no-act | the "failing" test passes: tree untouched, answer says so |
 | `parallel-env-vars` | parallel | `eval-answer.md` lists every `AGENTEX_*` variable and its reader |
+| `bug-openai-cache-hit` | bug (hard) | hidden test: OpenAI/DeepSeek usage keeps cache reads apart; `cache_hit_rate` unchanged |
+| `refactor-usage-uncached` | refactor (hard) | workspace builds, no `Usage::input_tokens` left, providers still parse, old sessions load |
+| `feature-resume-prefix` | feature (hard) | hidden test on `session::resolve_id` and `slash::resume`, `agentex --resume PREFIX` |
+
+The last three are harder on purpose (the first ten sat at 2/2 on the
+first baseline): each has a fix that looks right and fails its check, such
+as changing `cache_hit_rate` instead of the provider, renaming the
+providers' JSON keys along with the field, or a prefix match that lets a
+longer id beat an exact one.
 
 To change a task, add a new id rather than editing one: results are only
 comparable for the same task, commit and check. Check a new task both ways

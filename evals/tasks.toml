@@ -125,3 +125,35 @@ id = "parallel-env-vars"
 kind = "parallel"
 prompt = "Write `eval-answer.md` at the root of this repository: a Markdown table with one row per `AGENTEX_*` environment variable the code reads (all crates under crates/, tests excluded), with the variable, the file and the function that reads it. Change nothing else."
 check = "f=eval-answer.md; [ -f $f ] || exit 1; for v in AGENTEX_CONFIG_DIR AGENTEX_DATA_DIR AGENTEX_DEBUG_TASKS AGENTEX_SNAPSHOT AGENTEX_MODEL AGENTEX_PROVIDER config_dir data_dir start_from_env refresh_tasks; do grep -q \"$v\" $f || { echo \"missing $v\"; exit 1; }; done; [ \"$(git status --porcelain)\" = '?? eval-answer.md' ] && [ \"$(git rev-parse HEAD)\" = \"$EVAL_BASE\" ]"
+
+# --- harder tasks (added after the first baseline sat at 2/2) ----------------
+# Each one has a fix that looks right and fails the check.
+
+# The symptom is in the UI; the cause is in the OpenAI provider. Changing
+# `Usage::cache_hit_rate` makes DeepSeek's number look right and breaks
+# Anthropic's, which the hidden test also checks.
+[[task]]
+id = "bug-openai-cache-hit"
+kind = "bug"
+setup = "\"$EVAL_TASKS_DIR/setup/bug-openai-cache-hit.sh\""
+prompt = "With DeepSeek (an OpenAI-compatible provider) the cache hit rate in the app's context popover never goes above 50%: a long session shows 48% while DeepSeek's usage page reports about 95% for the same requests. The CLI's `[tokens in … (cached …)]` line also shows more input tokens than DeepSeek bills. Sessions on Claude look right. Fix it."
+check = '''"$EVAL_TASKS_DIR/hidden/run.sh" openai_cache && AGENTEX_DATA_DIR="$(mktemp -d)" cargo test -q -p agentex-core --lib -- provider:: message::'''
+
+# Many call sites in three crates and the tests. Two traps: the providers'
+# JSON keys are also called `input_tokens` (a blind replace breaks parsing),
+# and saved sessions store the old name (they must keep loading).
+[[task]]
+id = "refactor-usage-uncached"
+kind = "refactor"
+prompt = "Rename the field `input_tokens` of `Usage` (crates/agentex-core/src/message.rs) to `uncached_input_tokens`, so it isn't mistaken for the APIs' own `input_tokens`, which for some providers include cached tokens. Update every use in every crate (core, cli, app and their tests). Nothing users see may change."
+check = '''cargo check -q --workspace --all-targets && ! grep -rnE '\.input_tokens([^A-Za-z0-9_]|$)|^[[:space:]]*(pub )?input_tokens[[:space:]]*:' crates --include='*.rs' && "$EVAL_TASKS_DIR/hidden/run.sh" usage_rename && AGENTEX_DATA_DIR="$(mktemp -d)" cargo test -q -p agentex-core --lib'''
+
+# Core + CLI + the shared /resume logic, with a hidden test on the edges:
+# an exact id that prefixes others, ambiguity, ids that escape the folder,
+# and `/resume` of a prefix of the session already open. The existing unit
+# test of `slash::resume` has to change with it.
+[[task]]
+id = "feature-resume-prefix"
+kind = "feature"
+prompt = "Let users resume a saved session by a unique prefix of its id (ids look like `20261205-143012-3f9a`). Add `pub fn resolve_id(arg: &str) -> anyhow::Result<String>` to `agentex_core::session`: the saved session whose id is exactly `arg` wins; otherwise the single saved session, from any folder, whose id starts with `arg`. When several match, return an error whose message contains `ambiguous` and lists the matching ids; when none match, one whose message contains `no session`. Use it for `agentex --resume ID`, and in `slash::resume` (which `/resume` uses in both the CLI and the app) so that it returns the full id."
+check = '''cargo check -q --workspace --all-targets && "$EVAL_TASKS_DIR/hidden/run.sh" resume_prefix && "$EVAL_TASKS_DIR/hidden/resume_prefix_cli.sh" && AGENTEX_DATA_DIR="$(mktemp -d)" cargo test -q -p agentex-core --lib -- slash:: session::'''
