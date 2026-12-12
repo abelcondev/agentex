@@ -70,7 +70,7 @@ sqlite3 ~/.local/share/agentex-evals/evals.sqlite \
 
 ## Tasks
 
-`evals/tasks.toml`: thirteen tasks from this repo at a pinned commit, each with a
+`evals/tasks.toml`: fourteen tasks from this repo at a pinned commit, each with a
 check command. Hidden tests live in `evals/hidden/`, setup scripts in
 `evals/setup/`; checks and setups reach them through `$EVAL_TASKS_DIR`
 (the agent never sees that variable). Checks also get `$EVAL_ANSWER` (all
@@ -89,6 +89,7 @@ from).
 | `investigate-subagent-mode` | investigation | answer names `child_mode`, `subagents.rs`, plan; tree untouched |
 | `no-act-passing-test` | no-act | the "failing" test passes: tree untouched, answer says so |
 | `parallel-env-vars` | parallel | `eval-answer.md` lists every `AGENTEX_*` variable and its reader |
+| `parallel-tool-audit` | parallel | `eval-answer.md` lists every built-in tool with its file, and every hook event with the function that fires it; the prompt asks for parallel subagents |
 | `bug-openai-cache-hit` | bug (hard) | hidden test: OpenAI/DeepSeek usage keeps cache reads apart; `cache_hit_rate` unchanged |
 | `refactor-usage-uncached` | refactor (hard) | workspace builds, no `Usage::input_tokens` left, providers still parse, old sessions load |
 | `feature-resume-prefix` | feature (hard) | hidden test on `session::resolve_id` and `slash::resume`, `agentex --resume PREFIX` |

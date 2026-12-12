@@ -130,6 +130,15 @@ kind = "parallel"
 prompt = "Write `eval-answer.md` at the root of this repository: a Markdown table with one row per `AGENTEX_*` environment variable the code reads (all crates under crates/, tests excluded), with the variable, the file and the function that reads it. Change nothing else."
 check = "f=eval-answer.md; [ -f $f ] || exit 1; for v in AGENTEX_CONFIG_DIR AGENTEX_DATA_DIR AGENTEX_DEBUG_TASKS AGENTEX_SNAPSHOT AGENTEX_MODEL AGENTEX_PROVIDER config_dir data_dir start_from_env refresh_tasks; do grep -q \"$v\" $f || { echo \"missing $v\"; exit 1; }; done; [ \"$(git status --porcelain)\" = '?? eval-answer.md' ] && [ \"$(git rev-parse HEAD)\" = \"$EVAL_BASE\" ]"
 
+# A wider investigation, split on purpose between parallel subagents: two
+# inventories in different places, each needing many files read. The only
+# task that reliably launches subagents, so it measures how they perform.
+[[task]]
+id = "parallel-tool-audit"
+kind = "parallel"
+prompt = "Write `eval-answer.md` at the root of this repository with two Markdown tables, and change nothing else. (1) Every tool the model can call in agentex's own agent loop (crates/agentex-core; leave out MCP tools and the Claude Code engine's bridge): its exact name, the file that defines its schema, and whether the main agent, subagents or both get it. (2) Every hook event agentex fires: its name and the function in crates/agentex-core that fires it. Split the work between subagents running in parallel."
+check = '''f=eval-answer.md; [ -f $f ] || exit 1; for v in bash bash_output kill_shell read write edit glob grep web_fetch todo_write agent send_message skill ask_user_question enter_plan_mode exit_plan_mode web_search create_workflow list_sessions read_session create_session fork_session send_to_session wait_sessions interrupt_session rename_session tools.rs subagents.rs skills.rs ask.rs plan.rs search.rs workflow.rs control.rs SessionStart UserPromptSubmit PreToolUse PermissionRequest PostToolUse PostToolUseFailure Stop run_turn run_call stop_hooks_continue check_permission; do grep -qw -- "$v" $f || { echo "missing $v"; exit 1; }; done; [ "$(git status --porcelain)" = '?? eval-answer.md' ] && [ "$(git rev-parse HEAD)" = "$EVAL_BASE" ]'''
+
 # --- harder tasks (added after the first baseline sat at 2/2) ----------------
 # Each one has a fix that looks right and fails the check.
 
