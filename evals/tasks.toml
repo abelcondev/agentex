@@ -64,12 +64,16 @@ setup = "\"$EVAL_TASKS_DIR/setup/bug-ago-minutes.sh\""
 prompt = "In the session list, a session saved 10 minutes ago says \"100m ago\". Hours and days look right. Fix it."
 check = "\"$EVAL_TASKS_DIR/hidden/run.sh\" ago"
 
+# bug-session-id-traversal is retired (#252): its check also required
+# `.hidden` and the empty id to be rejected, which the prompt doesn't ask.
+# Replaced by bug-session-id-traversal-v2; its results stay in the database
+# and its old check (hidden/session_id.rs) in git history.
 [[task]]
-id = "bug-session-id-traversal"
+id = "bug-session-id-traversal-v2"
 kind = "bug"
 setup = "\"$EVAL_TASKS_DIR/setup/bug-session-id-traversal.sh\""
 prompt = "Security report: `agentex --resume ../../some/file` makes agentex read a JSON file outside its sessions folder. Session ids must never point outside it. Fix it."
-check = "\"$EVAL_TASKS_DIR/hidden/run.sh\" session_id"
+check = "\"$EVAL_TASKS_DIR/hidden/run.sh\" session_id_v2"
 
 # --- small features ---------------------------------------------------------
 
