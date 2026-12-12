@@ -713,6 +713,7 @@ mod tests {
 
     #[test]
     fn resume_targets() {
+        crate::session::test_data_dir();
         let dir = std::env::temp_dir().join("agentex-resume-test-nowhere");
         assert_eq!(resume("resume", " ", &dir, "a"), Ok(ResumeTarget::Pick));
         assert_eq!(
