@@ -4689,6 +4689,7 @@ async fn session_tools_create_wait_and_read_a_session() {
                     let created = last_tool_result(body);
                     assert_eq!(created["creation"], "created", "{created}");
                     assert_eq!(created["delivery"], "start_now");
+                    assert!(created.get("worktree").is_none(), "{created}");
                     let args = json!({
                         "operations": [created["operation"]],
                         "mode": "all",
@@ -4804,6 +4805,226 @@ async fn session_tools_create_wait_and_read_a_session() {
         .collect();
     assert!(tools.contains(&"bash"));
     assert!(!tools.iter().any(|t| t.contains("session")), "{tools:?}");
+}
+
+/// Runs `cmd` with git in `cwd`, as a test user.
+fn git_in(cwd: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["-c", "commit.gpgsign=false", "-C"])
+        .arg(cwd)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[tokio::test]
+async fn create_session_with_isolation_starts_a_task_session_in_its_own_worktree() {
+    let dir = TempDir::new();
+    // A project pushed to origin, with a local commit origin doesn't have.
+    let proj = repo_in(dir.path());
+    let origin = dir.path().join("origin.git");
+    git_in(
+        dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
+    git_in(
+        &proj,
+        &["remote", "add", "origin", &origin.to_string_lossy()],
+    );
+    git_in(&proj, &["push", "-q", "origin", "main"]);
+    let pushed = git_in(&proj, &["rev-parse", "HEAD"]);
+    std::fs::write(proj.join("local.txt"), "local\n").unwrap();
+    git_in(&proj, &["add", "local.txt"]);
+    git_in(&proj, &["commit", "-qm", "local"]);
+    let wt = dir.path().join("proj-child-task-fix-the-login");
+    let wt_text = wt.display().to_string();
+
+    let mock = MockProvider::routed(vec![
+        (
+            "orchestrate",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "c1",
+                    "create_session",
+                    r#"{"prompt": "child task: fix the login", "isolation": "worktree"}"#,
+                )])),
+                Routed::Build(Box::new(move |body| {
+                    let created = last_tool_result(body);
+                    assert_eq!(created["creation"], "created", "{created}");
+                    assert_eq!(created["worktree"]["branch"], "child-task-fix-the-login");
+                    assert_eq!(created["worktree"]["base"], "origin/main");
+                    let args = json!({
+                        "operations": [created["operation"]],
+                        "mode": "all",
+                        "timeoutMs": 20000
+                    });
+                    o_calls_sse(&[("c2", "wait_sessions", &args.to_string())])
+                })),
+                Routed::Build(Box::new(|body| {
+                    let waited = last_tool_result(body);
+                    assert_eq!(waited["operations"][0]["status"], "completed", "{waited}");
+                    let id = waited["operations"][0]["operation"]["sessionId"].clone();
+                    // Its folder is the worktree, yet it is still one of this
+                    // workspace's sessions.
+                    let args = json!({ "sessionId": id, "view": "messages" });
+                    o_calls_sse(&[("c3", "read_session", &args.to_string())])
+                })),
+                Routed::Build(Box::new(|body| {
+                    let read = last_tool_result(body);
+                    let texts: Vec<&str> = read["messages"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{read}"))
+                        .iter()
+                        .map(|m| m["text"].as_str().unwrap())
+                        .collect();
+                    assert_eq!(texts.len(), 4, "{texts:?}");
+                    assert_eq!(texts[1], "[tool call] bash pwd");
+                    assert!(texts[2].starts_with("[tool result] /"), "{texts:?}");
+                    assert_eq!(texts[3], "child done");
+                    o_calls_sse(&[("c4", "list_sessions", "{}")])
+                })),
+                Routed::Build(Box::new(|body| {
+                    let listed = last_tool_result(body);
+                    let titles: Vec<&str> = listed["sessions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|s| s["title"].as_str().unwrap())
+                        .collect();
+                    assert!(titles.contains(&"child task: fix the login"), "{listed}");
+                    o_text_sse("all done")
+                })),
+            ],
+        ),
+        (
+            "child task",
+            vec![
+                Routed::Sse(o_calls_sse(&[("k1", "bash", r#"{"command": "pwd"}"#)])),
+                Routed::Sse(o_text_sse("child done")),
+            ],
+        ),
+    ])
+    .await;
+
+    let parent = agent(ApiKind::Openai, &mock.url, &proj, Mode::Default);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let mut parent = parent;
+        let ok = parent
+            .run_turn("orchestrate", &tx, &CancellationToken::new())
+            .await;
+        (parent, ok)
+    });
+    let mut events = Vec::new();
+    let read = async {
+        while let Some(ev) = rx.recv().await {
+            let desc = describe(&ev);
+            if let AgentEvent::PermissionRequest { reply, .. } = ev {
+                reply.send(Decision::Allow).unwrap();
+            }
+            if let Some(d) = desc {
+                let end = d == "turn_ended";
+                events.push(d);
+                if end {
+                    break;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), read)
+        .await
+        .expect("turn did not finish within 30s");
+    let (parent, ok) = task.await.unwrap();
+    assert!(ok, "{events:#?}");
+    assert!(events.contains(&"text:all done".to_string()), "{events:#?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("ask:create_session:child task: fix the login (worktree)")),
+        "{events:#?}"
+    );
+
+    // A task worktree on its own branch, from origin/main: not from the
+    // local commit.
+    assert_eq!(
+        agentex_core::worktree::task_branch(&wt).as_deref(),
+        Some("child-task-fix-the-login")
+    );
+    assert_eq!(git_in(&wt, &["rev-parse", "HEAD"]), pushed);
+    assert!(!wt.join("local.txt").exists());
+    assert!(
+        proj.join("local.txt").exists(),
+        "the creator's tree is as it was"
+    );
+    assert_eq!(git_in(&proj, &["branch", "--show-current"]), "main");
+    // Recorded under its project, for the app's grouping.
+    let recorded: Value = serde_json::from_str(
+        &std::fs::read_to_string(session::data_dir().join("worktrees.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded[&wt_text]["main_cwd"], json!(proj));
+    assert_eq!(recorded[&wt_text]["branch"], "child-task-fix-the-login");
+
+    // Saved in the worktree, with the workspace it came from.
+    let child = session::list(Some(&wt))
+        .into_iter()
+        .next()
+        .expect("the child session is saved in its worktree");
+    assert!(
+        !session::list(Some(&proj)).iter().any(|m| m.id == child.id),
+        "its folder is the worktree"
+    );
+    let saved = Session::load(&child.id).unwrap();
+    assert_eq!(saved.workspace.as_deref(), Some(proj.as_path()));
+
+    // The child got the task's definition of done, with its branch.
+    let reqs = mock.requests();
+    let child_req = reqs
+        .iter()
+        .map(|r| r.text())
+        .find(|b| b.contains("child task") && !b.contains("orchestrate"))
+        .unwrap();
+    assert!(child_req.contains("This session is a task"), "{child_req}");
+    assert!(child_req.contains("git push -u origin child-task-fix-the-login"));
+    assert!(child_req.contains(&wt.display().to_string()));
+    // Its shell ran in the worktree.
+    let pwd = reqs
+        .iter()
+        .filter(|r| {
+            let b = r.text();
+            b.contains("child task") && !b.contains("orchestrate")
+        })
+        .map(|r| {
+            r.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|m| m["role"] == "tool")
+                .map(|m| m["content"].as_str().unwrap_or_default().to_string())
+        })
+        .find_map(|c| c)
+        .expect("the child's pwd result");
+    assert_eq!(pwd.trim(), wt.display().to_string());
+    drop(parent);
+
+    // Resumed, it is the same task session.
+    let resumed = Agent::resume(
+        saved,
+        ProviderConfig::new("mock", ApiKind::Openai, "http://unused", "mock-model"),
+    );
+    assert_eq!(resumed.cwd, wt);
+    assert_eq!(
+        resumed.to_session().workspace.as_deref(),
+        Some(proj.as_path())
+    );
 }
 
 #[tokio::test]
