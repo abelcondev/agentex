@@ -81,7 +81,7 @@ from).
 |---|---|---|
 | `bug-model-date` | bug | hidden test on `format_model_id` |
 | `bug-ago-minutes` | bug | hidden test on `ago` |
-| `bug-session-id-traversal` | bug | hidden test on `Session::load` |
+| `bug-session-id-traversal-v2` | bug | hidden test on `Session::load`: `..`, separators and absolute paths rejected, a plain id loads |
 | `feature-usage-total` | feature | hidden test on `Usage::total_tokens`, plus a unit test |
 | `feature-cli-version` | feature | `agentex --version` / `-V` output, `--help` mentions it |
 | `refactor-ago-units` | refactor | named constants, no magic numbers, behavior unchanged |
