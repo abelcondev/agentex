@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod ask;
+pub mod board;
 pub mod breakdown;
 pub mod bridge;
 pub mod checkpoint;

@@ -421,6 +421,17 @@ without force. This comes from a short definition of done the agent gets in
 its session context (with the first prompt, in Claude Code sessions), on
 either engine; normal sessions and subagents don't get it.
 
+Tasks of the same repository share a coordination board: a SQLite database
+at `<git common dir>/agentex/board.db`, outside the tree, so it is never
+committed. A task's agent is told where it is and that other tasks may be
+running, and uses it with the `sqlite3` CLI to say what it is changing,
+leave findings and record where its PR stands, in tables of its own design.
+agentex creates it in WAL mode, so several agents can write at once. After
+14 days with no writes it is moved aside to `board-YYYYMMDD.db` and a new
+one started; the last three are kept. There is no board without `sqlite3`
+or where WAL isn't available (a network filesystem). `AGENTEX_BOARD=off`
+turns it off, and `AGENTEX_BOARD=PATH` puts it elsewhere.
+
 So that it doesn't stop at every step, a task's main agent runs these without
 asking, on either engine: `git push origin BRANCH`, with `-u` or
 `--set-upstream`, for its own branch exactly (no refspec, no force, no other

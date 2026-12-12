@@ -1117,7 +1117,10 @@ impl Agent {
                     crate::prompt::context_parts(&self.cwd, self.memory.as_deref());
                 let task = self
                     .task()
-                    .map(|(branch, _)| crate::prompt::task_section(branch))
+                    .map(|(branch, _)| {
+                        let board = crate::board::ensure(&self.cwd);
+                        crate::prompt::task_section(branch, board.as_deref())
+                    })
                     .unwrap_or_default();
                 let text = format!(
                     "\n\n{}{text}{task}{}",
@@ -5009,6 +5012,7 @@ mod tests {
     }
 
     const TASK_MARK: &str = "This session is a task";
+    const BOARD_MARK: &str = "Coordination board:";
 
     #[test]
     fn an_isolated_agent_edits_only_its_worktree_and_keeps_its_changes() {
@@ -5075,6 +5079,18 @@ mod tests {
         assert_eq!(context.matches(TASK_MARK).count(), 1);
         assert!(context.contains("git push -u origin t`"));
         assert!(!crate::prompt::system_prompt().contains(TASK_MARK));
+        // With the repository's board, where sqlite3 can make one.
+        let board = crate::board::ensure(&wt);
+        if let Some(board) = &board {
+            assert_eq!(context.matches(BOARD_MARK).count(), 1);
+            assert!(context.contains(&format!("`{}`", board.display())));
+        }
+        assert!(!crate::prompt::system_prompt().contains(BOARD_MARK));
+        // Another session of the task builds the same context, so the
+        // provider's cache keeps it.
+        let mut again = Agent::new(deepseek(), wt.clone());
+        again.main_context();
+        assert_eq!(again.session_context, task.session_context);
         let general = subagents::Catalog::built_in()
             .find(subagents::GENERAL)
             .unwrap()
@@ -5082,12 +5098,14 @@ mod tests {
         let child = task.subagent_for("task".into(), general);
         let (context, _) = child.session_context.clone().unwrap();
         assert!(!context.contains(TASK_MARK));
+        assert!(!context.contains(BOARD_MARK));
         assert!(child.task().is_none());
         // The project's own checkout is a normal session.
         let mut normal = Agent::new(deepseek(), main_dir);
         normal.main_context();
         let (context, _) = normal.session_context.clone().unwrap();
         assert!(!context.contains(TASK_MARK));
+        assert!(!context.contains(BOARD_MARK));
     }
 
     #[test]
