@@ -30,7 +30,7 @@ use std::sync::Arc;
 
 use agentex_core::{
     Agent, AgentEvent, Command, Config, Decision, Followup, Mode, Prompt, ProviderConfig, Session,
-    SessionHandle,
+    SessionHandle, StartedSession,
     ask::{Answers, Question},
     checkpoint::Scope,
     compact,
@@ -561,8 +561,17 @@ impl AgentexApp {
         token: u64,
         cx: &mut Context<Self>,
     ) -> (SessionHandle, Task<()>) {
-        let (session, mut rx) = SessionHandle::spawn(rt, agent);
-        let task = cx.spawn(async move |this, cx| {
+        let (session, rx) = SessionHandle::spawn(rt, agent);
+        (session, Self::follow(rx, token, cx))
+    }
+
+    /// Hands a session's events to its conversation, `token`.
+    fn follow(
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+        token: u64,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
             while let Some(ev) = rx.recv().await {
                 if this
                     .update(cx, |this, cx| this.dispatch(token, ev, cx))
@@ -571,8 +580,72 @@ impl AgentexApp {
                     break;
                 }
             }
-        });
-        (session, task)
+        })
+    }
+
+    /// Shows a session the session tools started (create_session,
+    /// send_to_session) as a conversation of its own, working in the
+    /// background like one the user left: its turns stream into it and the
+    /// sidebar and Tasks panel see it run. A conversation of that session
+    /// already here goes on with it instead of its own agent.
+    fn adopt(&mut self, started: StartedSession, cx: &mut Context<Self>) {
+        let StartedSession {
+            session_id,
+            cwd,
+            provider,
+            mode,
+            history,
+            marks,
+            todos,
+            usage,
+            handle,
+            events,
+            ..
+        } = started;
+        self.next_token += 1;
+        let token = self.next_token;
+        let task = Self::follow(events, token, cx);
+        if self.session_id == session_id {
+            self.token = token;
+            self.session = handle;
+            self.events = task;
+        } else if let Some(c) = self.parked.iter_mut().find(|c| c.session_id == session_id) {
+            c.token = token;
+            c.session = handle;
+            c.events = task;
+        } else {
+            let items = items_from_history(&history, &marks, &cwd, cx);
+            self.parked.push(Conv {
+                token,
+                session: handle,
+                events: task,
+                session_id,
+                provider,
+                cwd,
+                mcp: None,
+                mode,
+                items,
+                todos,
+                usage,
+                turn_started: None,
+                expanded_groups: Default::default(),
+                views: Default::default(),
+                context_tokens: 0,
+                context_breakdown: Default::default(),
+                running: false,
+                pending: VecDeque::new(),
+                rewind_menu: None,
+                restore_input: None,
+                queued: Vec::new(),
+                questions: None,
+                plan: None,
+                card_row: 0,
+                focus_permission: false,
+                turn_failed: false,
+            });
+        }
+        self.refresh_sessions();
+        cx.notify();
     }
 
     /// Trades the open conversation's state with `c`'s.
@@ -636,6 +709,10 @@ impl AgentexApp {
                 cx.notify();
             }
             return;
+        }
+        // Not an event of the conversation it came through.
+        if let AgentEvent::SessionStarted(started) = ev {
+            return self.adopt(*started, cx);
         }
         if token == self.token {
             return self.on_event(ev, true, cx);
@@ -1168,6 +1245,7 @@ impl AgentexApp {
             AgentEvent::TurnStarted => self.note_turn(true),
             // Handled in `dispatch`; the others only inside `Subagent`.
             AgentEvent::Subagent { .. }
+            | AgentEvent::SessionStarted(_)
             | AgentEvent::SubagentStarted { .. }
             | AgentEvent::SubagentEnded { .. } => {}
             AgentEvent::FollowupSent { id, text, .. } => {

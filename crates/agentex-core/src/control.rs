@@ -18,7 +18,8 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{AgentEvent, Command, SessionHandle};
+use crate::agent::{AgentEvent, Command, Mode, SessionHandle, StartedSession};
+use crate::config::ProviderConfig;
 use crate::followup::Followup;
 use crate::message::{Block, Message, Role, Usage};
 use crate::provider::ToolSpec;
@@ -280,9 +281,50 @@ struct Live {
     /// Its usage when it started running here, and the latest it reported:
     /// what it spent here is the difference.
     usage: (Usage, Usage),
+    /// Where its events go on to, for a UI that shows the session (see
+    /// [`AgentEvent::SessionStarted`]); closed when that UI let it go.
+    view: mpsc::UnboundedSender<AgentEvent>,
+    /// The controlling session's events: the session's prompts for the
+    /// user, and its [`AgentEvent::SessionStarted`].
+    ui: mpsc::UnboundedSender<AgentEvent>,
+    /// What a UI needs to show it again: its folder, provider and mode as
+    /// it started running here.
+    about: (std::path::PathBuf, ProviderConfig, Mode),
 }
 
 impl Live {
+    /// Gives `ui` a new view of the session, with the conversation as it
+    /// was last saved.
+    fn reopen(&mut self, id: &str) {
+        let (view, events) = mpsc::unbounded_channel();
+        self.view = view;
+        let saved = Session::load(id).ok();
+        let (history, marks, todos, usage) = saved.map_or_else(Default::default, |s| {
+            let marks = s
+                .checkpoints
+                .iter()
+                .filter_map(|c| Some((c.message_index?, c.id)))
+                .collect();
+            (s.history, marks, s.todos, s.usage)
+        });
+        let (cwd, provider, mode) = self.about.clone();
+        let _ = self
+            .ui
+            .send(AgentEvent::SessionStarted(Box::new(StartedSession {
+                session_id: id.to_string(),
+                title: self.title.clone(),
+                cwd,
+                provider,
+                mode,
+                history,
+                marks,
+                todos,
+                usage,
+                handle: self.handle.clone(),
+                events,
+            })));
+    }
+
     fn status(&self) -> &'static str {
         if self.attention > 0 {
             "needs_attention"
@@ -397,8 +439,10 @@ impl Control {
         }
     }
 
-    /// Runs `agent` in the background, its events going through `ui` (the
-    /// calling session's events), and submits `prompt` to it.
+    /// Runs `agent` in the background and submits `prompt` to it. Its
+    /// prompts for the user go through `ui` (the calling session's events),
+    /// and the rest of its events to the UI that shows it, which `ui` gets
+    /// as an [`AgentEvent::SessionStarted`] first.
     pub(crate) fn launch(
         &self,
         agent: crate::Agent,
@@ -408,8 +452,28 @@ impl Control {
     ) -> Result<(String, &'static str)> {
         let id = agent.session_id.clone();
         let base = agent.usage;
+        let about = (agent.cwd.clone(), agent.provider.clone(), agent.mode);
+        let (history, marks, todos) = (
+            agent.history.clone(),
+            agent.checkpoint_marks(),
+            agent.todos().to_vec(),
+        );
         let rt = tokio::runtime::Handle::current();
         let (handle, events) = SessionHandle::spawn(&rt, agent);
+        let (view, view_events) = mpsc::unbounded_channel();
+        let _ = ui.send(AgentEvent::SessionStarted(Box::new(StartedSession {
+            session_id: id.clone(),
+            title: title.clone(),
+            cwd: about.0.clone(),
+            provider: about.1.clone(),
+            mode: about.2,
+            history,
+            marks,
+            todos,
+            usage: base,
+            handle: handle.clone(),
+            events: view_events,
+        })));
         self.state.lock().unwrap().live.insert(
             id.clone(),
             Live {
@@ -421,6 +485,9 @@ impl Control {
                 interrupted: false,
                 attention: 0,
                 usage: (base, base),
+                view,
+                ui: ui.clone(),
+                about,
             },
         );
         rt.spawn(Self::pump(self.downgrade(), id.clone(), events, ui));
@@ -435,6 +502,11 @@ impl Control {
         st.next += 1;
         let command = format!("cmd-{}", st.next);
         let live = st.live.get_mut(id)?;
+        // The UI that showed it let it go: hand it over again, before the
+        // prompt, so its events from this prompt on show.
+        if live.view.is_closed() {
+            live.reopen(id);
+        }
         let delivery = if live.status() == "idle" {
             "start_now"
         } else {
@@ -486,9 +558,11 @@ impl Control {
             let Some(live) = st.live.get_mut(&id) else {
                 return;
             };
-            match ev {
+            // Follow what changes its operations.
+            let mut changed = true;
+            match &ev {
                 AgentEvent::FollowupSent { id: pending, .. } => {
-                    if let Some(cmd) = live.pending.remove(&pending) {
+                    if let Some(cmd) = live.pending.remove(pending) {
                         if let Some(op) = st.ops.get_mut(&cmd) {
                             op.status = OpStatus::Running;
                         }
@@ -497,8 +571,8 @@ impl Control {
                         live.interrupted = false;
                     }
                 }
-                AgentEvent::Usage(u) => live.usage.1 = u,
-                AgentEvent::Error(e) if live.current.is_some() => live.error = Some(e),
+                AgentEvent::Usage(u) => live.usage.1 = *u,
+                AgentEvent::Error(e) if live.current.is_some() => live.error = Some(e.clone()),
                 AgentEvent::TurnEnded => {
                     if let Some(cmd) = live.current.take()
                         && let Some(op) = st.ops.get_mut(&cmd)
@@ -524,6 +598,15 @@ impl Control {
                         }
                     }
                 }
+                AgentEvent::PermissionRequest { .. }
+                | AgentEvent::Question { .. }
+                | AgentEvent::PlanApproval { .. }
+                | AgentEvent::HookReview { .. } => {}
+                _ => changed = false,
+            }
+            // Its prompts for the user go to the controlling session's UI;
+            // everything else to the UI that shows the session.
+            match ev {
                 AgentEvent::PermissionRequest {
                     tool,
                     summary,
@@ -575,10 +658,14 @@ impl Control {
                         reply: this.relay(&id, reply),
                     });
                 }
-                _ => continue,
+                ev => {
+                    let _ = live.view.send(ev);
+                }
             }
             drop(guard);
-            this.bump();
+            if changed {
+                this.bump();
+            }
         }
     }
 

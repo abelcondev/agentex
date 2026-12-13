@@ -290,6 +290,34 @@ pub enum AgentEvent {
     SubagentEnded {
         status: String,
     },
+    /// A session this one controls ([`crate::control`]: create_session,
+    /// send_to_session) runs in the background, in this process: a UI shows
+    /// it as a conversation of its own, from its `events`. Sent when the
+    /// session starts running here, and again when it gets a prompt after
+    /// the UI dropped those `events`.
+    SessionStarted(Box<StartedSession>),
+}
+
+/// A session started by the session tools, as [`AgentEvent::SessionStarted`]
+/// hands it to a UI.
+pub struct StartedSession {
+    pub session_id: String,
+    pub title: String,
+    pub cwd: PathBuf,
+    pub provider: ProviderConfig,
+    pub mode: Mode,
+    /// The conversation before the first event on `events`.
+    pub history: Vec<Message>,
+    /// Which history messages start a checkpoint, as
+    /// [`Agent::checkpoint_marks`].
+    pub marks: Vec<(usize, u32)>,
+    pub todos: Vec<Todo>,
+    pub usage: Usage,
+    pub handle: SessionHandle,
+    /// Everything the session does, as its own UI would see it, except its
+    /// permission prompts, questions, plan approvals and hook reviews: those
+    /// go to the controlling session's UI, which answers for it.
+    pub events: mpsc::UnboundedReceiver<AgentEvent>,
 }
 
 pub struct Agent {

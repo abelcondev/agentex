@@ -462,6 +462,7 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         AgentEvent::Subagent { .. }
         | AgentEvent::SubagentStarted { .. }
         | AgentEvent::SubagentEnded { .. } => return None,
+        AgentEvent::SessionStarted(s) => format!("session_started:{}", s.title),
     })
 }
 
@@ -4805,6 +4806,177 @@ async fn session_tools_create_wait_and_read_a_session() {
         .collect();
     assert!(tools.contains(&"bash"));
     assert!(!tools.iter().any(|t| t.contains("session")), "{tools:?}");
+}
+
+/// The described events waiting on `rx`.
+fn drain(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        out.extend(describe(&ev));
+    }
+    out
+}
+
+/// #267: a session create_session starts streams its turns to a view of its
+/// own (what the app shows as its chat), not only its prompts to the
+/// controlling session; a view that was let go is handed over again with
+/// the next prompt sent to it.
+#[tokio::test]
+async fn created_session_streams_its_turns_to_its_own_view() {
+    let dir = TempDir::new();
+    let child_id = Arc::new(Mutex::new(String::new()));
+    let (id_w, id_r) = (child_id.clone(), child_id.clone());
+    let mock = MockProvider::routed(vec![
+        (
+            "orchestrate",
+            vec![
+                Routed::Sse(o_calls_sse(&[(
+                    "c1",
+                    "create_session",
+                    r#"{"prompt": "child task: say hi"}"#,
+                )])),
+                Routed::Build(Box::new(move |body| {
+                    let created = last_tool_result(body);
+                    *id_w.lock().unwrap() = created["sessionId"].as_str().unwrap().to_string();
+                    let args = json!({
+                        "operations": [created["operation"]],
+                        "mode": "all",
+                        "timeoutMs": 20000
+                    });
+                    o_calls_sse(&[("c2", "wait_sessions", &args.to_string())])
+                })),
+                // Its prompt is where the UI lets the view go.
+                Routed::Sse(o_calls_sse(&[(
+                    "c3",
+                    "bash",
+                    r#"{"command": "echo between"}"#,
+                )])),
+                Routed::Build(Box::new(move |_| {
+                    let args = json!({
+                        "sessionId": *id_r.lock().unwrap(),
+                        "prompt": "child task: again"
+                    });
+                    o_calls_sse(&[("c4", "send_to_session", &args.to_string())])
+                })),
+                Routed::Build(Box::new(|body| {
+                    let sent = last_tool_result(body);
+                    let args = json!({
+                        "operations": [sent["operation"]],
+                        "mode": "all",
+                        "timeoutMs": 20000
+                    });
+                    o_calls_sse(&[("c5", "wait_sessions", &args.to_string())])
+                })),
+                Routed::Sse(o_text_sse("all done")),
+            ],
+        ),
+        (
+            "child task",
+            vec![
+                Routed::Sse(o_text_sse("child done")),
+                Routed::Sse(o_text_sse("again done")),
+            ],
+        ),
+    ])
+    .await;
+
+    let parent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let mut parent = parent;
+        let ok = parent
+            .run_turn("orchestrate", &tx, &CancellationToken::new())
+            .await;
+        (parent, ok)
+    });
+    let mut events = Vec::new();
+    let mut started = Vec::new();
+    let mut view = None;
+    let mut first_view = Vec::new();
+    let read = async {
+        while let Some(ev) = rx.recv().await {
+            let desc = describe(&ev);
+            match ev {
+                AgentEvent::SessionStarted(s) => {
+                    let s = *s;
+                    let texts: Vec<String> = s
+                        .history
+                        .iter()
+                        .flat_map(|m| m.content.iter())
+                        .filter_map(|b| match b {
+                            Block::Text { text } => Some(text.clone()),
+                            _ => None,
+                        })
+                        .collect();
+                    started.push((s.session_id, s.title, texts));
+                    view = Some(s.events);
+                }
+                AgentEvent::PermissionRequest { summary, reply, .. } => {
+                    // The first turn's events are all there by now: the
+                    // controlling session waited for it to end.
+                    if summary == "echo between" {
+                        let mut v = view.take().expect("a view of the session");
+                        first_view = drain(&mut v);
+                    }
+                    reply.send(Decision::Allow).unwrap();
+                }
+                _ => {}
+            }
+            if let Some(d) = desc {
+                let end = d == "turn_ended";
+                events.push(d);
+                if end {
+                    break;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), read)
+        .await
+        .expect("turn did not finish within 20s");
+    let (parent, ok) = task.await.unwrap();
+    assert!(ok, "{events:#?}");
+    let child = child_id.lock().unwrap().clone();
+    assert_ne!(child, parent.session_id);
+
+    // Its turn streamed to its view, not to the controlling session.
+    assert_eq!(
+        first_view,
+        [
+            "dequeued:child task: say hi",
+            "turn_started",
+            "text:child done",
+            "turn_ended"
+        ],
+        "{events:#?}"
+    );
+    assert!(
+        !events.iter().any(|e| e.contains("child done")),
+        "{events:#?}"
+    );
+    // Handed over twice: when it started, with nothing before its first
+    // prompt, and with the next prompt once the first view was let go, with
+    // the conversation so far.
+    assert_eq!(started.len(), 2, "{started:#?}");
+    assert_eq!(started[0].0, child);
+    assert_eq!(started[0].1, "child task: say hi");
+    assert!(started[0].2.is_empty(), "{started:#?}");
+    assert_eq!(started[1].0, child);
+    assert_eq!(started[1].2, ["child task: say hi", "child done"]);
+    let mut second = view.take().expect("a second view");
+    assert_eq!(
+        drain(&mut second),
+        [
+            "dequeued:child task: again",
+            "turn_started",
+            "text:again done",
+            "turn_ended"
+        ]
+    );
+    // And it is saved after each turn.
+    let saved = session::Session::load(&child).unwrap();
+    assert_eq!(saved.history.len(), 4, "{:#?}", saved.history);
+    assert!(saved.updated_at >= saved.created_at);
 }
 
 /// Runs `cmd` with git in `cwd`, as a test user.

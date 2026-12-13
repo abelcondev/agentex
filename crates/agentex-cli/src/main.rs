@@ -1313,10 +1313,12 @@ async fn show_events(
             }
             AgentEvent::Usage(u) => usage = Some(u),
             AgentEvent::ContextTokens(_) | AgentEvent::ContextBreakdown(_) => {}
-            // The transcripts of subagents are for a UI that opens them.
+            // The transcripts of subagents, and of the sessions the session
+            // tools start, are for a UI that opens them.
             AgentEvent::Subagent { .. }
             | AgentEvent::SubagentStarted { .. }
-            | AgentEvent::SubagentEnded { .. } => {}
+            | AgentEvent::SubagentEnded { .. }
+            | AgentEvent::SessionStarted(_) => {}
             AgentEvent::Compacted { summarized, kept } => {
                 println!(
                     "{DIM}[compacted: {summarized} earlier messages summarized, {kept} kept]{RESET}"
