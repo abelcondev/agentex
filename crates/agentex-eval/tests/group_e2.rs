@@ -45,7 +45,7 @@ fn mock_orchestra() -> (String, Arc<Mutex<Vec<String>>>) {
     };
     let creates = serde_json::json!({"tool_calls": [create(0, "a"), create(1, "b")]}).to_string();
     let bash = serde_json::json!({"tool_calls": [{"index": 0, "id": "b1", "type": "function",
-        "function": {"name": "bash", "arguments": serde_json::json!({"command": "bash work.sh"}).to_string()}}]})
+        "function": {"name": "bash", "arguments": serde_json::json!({"command": "bash work.sh && cargo --version"}).to_string()}}]})
     .to_string();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -208,6 +208,13 @@ merge_check = "test $(ls repo-*.txt | wc -l) -eq 2"
             .max();
         assert_eq!(told, Some(1), "{detail}");
     }
+    // Each worktree's cargo got a target dir of its own, after the
+    // clone's slot 0.
+    let slots = log("cargo-slots.tsv");
+    let mut got: Vec<&str> = slots.lines().filter_map(|l| l.split('\t').nth(1)).collect();
+    got.sort();
+    assert_eq!(got, ["0", "1", "2"], "{slots}");
+    assert_eq!(r.main_commits, 0);
     // Without --keep the worktrees go with the clone; the logs stay.
     assert!(!dir.join("worktrees").exists() && !dir.join("repo").exists());
     let _ = std::fs::remove_dir_all(&root);

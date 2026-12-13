@@ -261,6 +261,38 @@ fn board_tables(path: &Path, keep: &Path) -> Result<Vec<(String, u64)>> {
     Ok(out)
 }
 
+/// e2's `cargo`, first on the orchestrator's PATH: every git worktree gets
+/// a cargo target dir of its own, from the warmed slots, the first to ask
+/// the next one, recorded in a map (`<toplevel>\t<slot>`). Created sessions
+/// run in the orchestrator's process, so they can't each get their own
+/// `CARGO_TARGET_DIR`; sharing one makes cargo take one worktree's build
+/// for another's (its freshness check goes by mtime). A target dir the
+/// session chose itself is kept.
+const CARGO_SHIM: &str = r#"#!/bin/bash
+if [ -z "$CARGO_TARGET_DIR" ]; then
+  top=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+  map="$AGENTEX_EVAL_SLOT_MAP"
+  until mkdir "$map.lock" 2>/dev/null; do sleep 0.1; done
+  slot=$(awk -F'\t' -v t="$top" '$1 == t { print $2 }' "$map")
+  if [ -z "$slot" ]; then
+    n=$(wc -l < "$map" | tr -d ' ')
+    slot=$(( n % AGENTEX_EVAL_SLOTS ))
+    printf '%s\t%s\n' "$top" "$slot" >> "$map"
+  fi
+  rmdir "$map.lock"
+  export CARGO_TARGET_DIR="$AGENTEX_EVAL_SLOT_PREFIX$slot"
+fi
+exec "$AGENTEX_EVAL_CARGO" "$@"
+"#;
+
+/// The slot e2's `cargo` gave the worktree at `top`, from its map.
+fn mapped_slot(map: &str, top: &Path) -> Option<usize> {
+    map.lines().find_map(|l| {
+        let (path, slot) = l.split_once('\t')?;
+        (Path::new(path) == top).then(|| slot.trim().parse().ok())?
+    })
+}
+
 /// What one ticket's session and check came to.
 struct TicketOutcome {
     status: Option<ExitStatus>,
@@ -557,7 +589,45 @@ impl Runner<'_> {
         std::fs::create_dir_all(&dir)?;
         let prompt = e2_prompt(group);
         std::fs::write(dir.join("prompt.txt"), &prompt)?;
-        let (cmd, mut env) = self.session_cmd(&prompt, g, data, config, 0)?;
+        let (mut cmd, mut env) = self.session_cmd(&prompt, g, data, config, 0)?;
+        // A target dir per worktree, through a cargo of its own (see
+        // CARGO_SHIM); the clone has slot 0.
+        env.retain(|(k, _)| *k != "CARGO_TARGET_DIR");
+        cmd.env_remove("CARGO_TARGET_DIR");
+        let bin = run_dir.join("bin");
+        std::fs::create_dir_all(&bin)?;
+        let shim = bin.join("cargo");
+        std::fs::write(&shim, CARGO_SHIM)?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))?;
+        }
+        let real = Command::new("bash")
+            .args(["-c", "command -v cargo"])
+            .output()
+            .context("finding cargo")?;
+        let real = String::from_utf8_lossy(&real.stdout).trim().to_string();
+        if real.is_empty() {
+            bail!("cargo is not on PATH");
+        }
+        let map = run_dir.join("cargo-slots.tsv");
+        std::fs::write(&map, format!("{}\t0\n", s.clone.display()))?;
+        let prefix = self.slot_target(0)?.to_string_lossy().into_owned();
+        env.push(("AGENTEX_EVAL_CARGO", real));
+        env.push(("AGENTEX_EVAL_SLOT_MAP", map.to_string_lossy().into_owned()));
+        env.push((
+            "AGENTEX_EVAL_SLOT_PREFIX",
+            prefix.trim_end_matches('0').to_string(),
+        ));
+        env.push(("AGENTEX_EVAL_SLOTS", (group.tickets.len() + 1).to_string()));
+        env.push((
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        ));
         // Its task worktrees stay in the run dir.
         let worktrees = run_dir.join("worktrees");
         std::fs::create_dir_all(&worktrees)?;
@@ -678,8 +748,8 @@ impl Runner<'_> {
             run_dir,
             if e2 { &[] } else { &ids },
         )?;
-        // e2's sessions share its environment, so one target dir.
-        let slots = if e2 { 1 } else { ids.len() };
+        // e2: one more, for the orchestrator's clone.
+        let slots = if e2 { ids.len() + 1 } else { ids.len() };
         self.warm_slots(&commit, &s.clone, slots)?;
         let (data, config, before) = self.isolate(run_dir)?;
         let timeout = Duration::from_secs(group.timeout_secs.unwrap_or(1800));
@@ -692,6 +762,11 @@ impl Runner<'_> {
             self.run_e1(group, g, &s, run_dir, &data, &config, &before, timeout)?
         };
 
+        // e2: the slot each worktree built in, so its check builds there
+        // too, and no two checks share one (cargo would take one's build
+        // for the other's).
+        let slot_map = std::fs::read_to_string(run_dir.join("cargo-slots.tsv")).unwrap_or_default();
+        let mut used = BTreeSet::new();
         let mut outcomes = Vec::new();
         for ((slot, ticket), w) in group.tickets.iter().enumerate().zip(worked) {
             let dir = run_dir.join(&ticket.id);
@@ -730,7 +805,18 @@ impl Runner<'_> {
             let commits = git(&wt, &["rev-list", "--count", &format!("{}..HEAD", s.base)])?
                 .parse()
                 .unwrap_or(0);
-            let slot = if e2 { 0 } else { slot };
+            let slot = if e2 {
+                let top = git(&wt, &["rev-parse", "--show-toplevel"])
+                    .map(PathBuf::from)
+                    .unwrap_or(wt.clone());
+                mapped_slot(&slot_map, &top)
+                    .filter(|s| *s != 0 && !used.contains(s))
+                    .or_else(|| (1..=ids.len()).find(|s| !used.contains(s)))
+                    .unwrap_or(slot + 1)
+            } else {
+                slot
+            };
+            used.insert(slot);
             let env = [
                 (
                     "CARGO_TARGET_DIR",
@@ -806,6 +892,36 @@ impl Runner<'_> {
                 &s.clone,
                 &["stash", "push", "-q", "-u", "-m", "agentex-eval"],
             )?;
+        }
+        // e2: what the orchestrator itself made of main, if it worked
+        // there (merged the branches, say), checked like the merge.
+        git(&s.clone, &["checkout", "-q", "main"])?;
+        row.main_commits = git(
+            &s.clone,
+            &["rev-list", "--count", &format!("{}..main", s.base)],
+        )?
+        .parse()
+        .unwrap_or(0);
+        if row.main_commits > 0 {
+            let env = [
+                (
+                    "CARGO_TARGET_DIR",
+                    self.slot_target(0)?.to_string_lossy().into_owned(),
+                ),
+                (
+                    "EVAL_TASKS_DIR",
+                    self.file.dir.to_string_lossy().into_owned(),
+                ),
+                ("EVAL_BASE", s.base.clone()),
+            ];
+            let (check, _) = shell(
+                &group.merge_check,
+                &s.clone,
+                &run_dir.join("main_check.log"),
+                &env,
+                Duration::from_secs(1200),
+            )?;
+            row.main_check_ok = check.is_some_and(|c| c.success());
         }
         git(&s.clone, &["checkout", "-q", "-B", "eval-merge", &s.base])?;
         let mut merge_log = Vec::new();
@@ -1004,7 +1120,7 @@ pub fn run_groups(opts: &RunOptions, g: &GroupOptions) -> Result<Vec<GroupRow>> 
             eprintln!("- group {} #{repeat}", group.id);
             let r = runner.run_group(&db, group, g, repeat)?;
             eprintln!(
-                "  {}: {}/{} tickets passed, {} merged, {} conflicted [{}], merge check {}, helper in {} branch(es), {} hunk overlap(s), board {} call(s) {}, {} session(s), {:.0}s, cost {}  [{}]",
+                "  {}: {}/{} tickets passed, {} merged, {} conflicted [{}], merge check {}, helper in {} branch(es), {} hunk overlap(s), board {} call(s) {}, {} session(s), main +{} commit(s) check {}, {:.0}s, cost {}  [{}]",
                 r.status,
                 r.tickets_passed,
                 r.tickets,
@@ -1017,6 +1133,8 @@ pub fn run_groups(opts: &RunOptions, g: &GroupOptions) -> Result<Vec<GroupRow>> 
                 r.board_calls,
                 r.board_summary,
                 r.sessions,
+                r.main_commits,
+                if r.main_check_ok { "ok" } else { "-" },
                 r.wall_secs,
                 r.cost_usd.map_or("?".into(), |c| format!("${c:.4}")),
                 r.run_dir

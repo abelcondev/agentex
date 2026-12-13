@@ -135,13 +135,17 @@ const RUN_COLUMNS: [(&str, &str); 2] = [
 ];
 
 /// Columns added to `group_runs` after its first release.
-const GROUP_COLUMNS: [(&str, &str); 3] = [
+const GROUP_COLUMNS: [(&str, &str); 5] = [
     // Sessions the run saved: one per ticket in e1; the orchestrator and
     // every session it created in e2.
     ("sessions", "INTEGER NOT NULL DEFAULT 0"),
     // e2: the orchestrator's own output tokens and wait_sessions calls.
     ("orchestrator_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
     ("wait_calls", "INTEGER NOT NULL DEFAULT 0"),
+    // Commits on the clone's main past the base (e2: an orchestrator that
+    // merged the branches itself), and merge_check on that main.
+    ("main_commits", "INTEGER NOT NULL DEFAULT 0"),
+    ("main_check_ok", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn migrate(db: &Connection) -> Result<()> {
@@ -275,6 +279,8 @@ pub struct GroupRow {
     pub sessions: u64,
     pub orchestrator_output_tokens: u64,
     pub wait_calls: u64,
+    pub main_commits: u64,
+    pub main_check_ok: bool,
 }
 
 pub fn insert_group_run(db: &Connection, g: &GroupRow) -> Result<i64> {
@@ -284,10 +290,10 @@ pub fn insert_group_run(db: &Connection, g: &GroupRow) -> Result<i64> {
             conflicts, empty_branches, conflicted_files, merge_check_ok, helper_branches,
             shared_files, hunk_overlaps, input_tokens, output_tokens, cache_read_tokens, cost_usd,
             wall_secs, board_calls, board_tables, board_rows, board_summary, run_dir, sessions,
-            orchestrator_output_tokens, wait_calls)
+            orchestrator_output_tokens, wait_calls, main_commits, main_check_ok)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
             ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34,
-            ?35, ?36)",
+            ?35, ?36, ?37, ?38)",
         params![
             g.started_at,
             g.group_id,
@@ -325,6 +331,8 @@ pub fn insert_group_run(db: &Connection, g: &GroupRow) -> Result<i64> {
             g.sessions as i64,
             g.orchestrator_output_tokens as i64,
             g.wait_calls as i64,
+            g.main_commits as i64,
+            g.main_check_ok,
         ],
     )?;
     Ok(db.last_insert_rowid())

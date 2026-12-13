@@ -177,10 +177,14 @@ Steps 2 and 3 change; the rest is the same.
   each ticket's prompt under `## Ticket `<id>``. It says nothing about how
   the sessions should coordinate.
 - Its task worktrees go under the run dir (`AGENTEX_WORKTREES_DIR`). The
-  created sessions run in its process, so they share its environment:
-  one cargo target dir (slot 0) for all of them, and the board setting.
-  `-p` waits for the sessions it created (#259); its timeout is twice the
-  group's per-session one.
+  created sessions run in its process, so they share its environment,
+  board setting included. One `CARGO_TARGET_DIR` for all would make cargo
+  take one worktree's build for another's (it decides freshness by
+  mtime), so a `cargo` wrapper first on its `PATH` gives each worktree a
+  warmed slot of its own, first come first served (`cargo-slots.tsv`; the
+  clone has slot 0, so e2 warms one slot more than e1). Each ticket's
+  check then runs in its worktree's slot. `-p` waits for the sessions it
+  created (#259); its timeout is twice the group's per-session one.
 - Afterwards every session saved in the data dir is read. The
   orchestrator is the one in the clone that no session created; each
   other is matched to the ticket its first prompt names (the id that
@@ -193,6 +197,11 @@ Steps 2 and 3 change; the rest is the same.
 - Merges go onto a fresh `eval-merge` branch at the base, so whatever the
   orchestrator did on `main` doesn't change them (anything it left
   uncommitted there is stashed and listed in `clone-uncommitted.txt`).
+  An orchestrator may integrate the branches itself (the pilot merged all
+  four into `main` and removed the duplicated helper): `main_commits`
+  counts its commits on `main` past the base, and when there are any,
+  `merge_check` also runs on that `main` (`main_check_ok`,
+  `main_check.log`). Group success stays the branches' merge, as in e1.
 - Tokens, cost and board calls are summed over every session of the run,
   the orchestrator included; wall time is the orchestrator's. `sessions`
   counts them, and `orchestrator_output_tokens` and `wait_calls`
