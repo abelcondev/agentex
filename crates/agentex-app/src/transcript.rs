@@ -41,8 +41,6 @@ pub(crate) enum Item {
         summary: String,
         /// For write/edit: what the call changes.
         diff: Box<Option<DiffView>>,
-        /// For an agent call: its agent type's color.
-        color: Option<String>,
         output: Option<(String, bool)>,
         /// Computed once when a result arrives: (folded preview, line count).
         output_view: Box<Option<(String, usize)>>,
@@ -66,8 +64,7 @@ pub(crate) enum Item {
 }
 
 impl Item {
-    /// A prompt as a message the user sent while a turn ran, or to a
-    /// subagent.
+    /// A prompt as a message the user sent while a turn ran.
     pub(crate) fn user(text: String, images: Vec<Arc<Image>>) -> Self {
         Item::User {
             text: text.into(),
@@ -88,24 +85,11 @@ pub(crate) struct Live {
     pub(crate) failed: bool,
     /// When the running turn started, for "Worked for …".
     pub(crate) started: Option<std::time::Instant>,
-    /// Streamed text was kept out of its views (see [`apply`]); they are
-    /// built again from the text before the transcript shows.
-    pub(crate) stale: bool,
 }
 
 /// Applies the events that make a transcript to its `items` and `live`
-/// state: the main conversation's and an opened subagent's go through here,
-/// so they read the same. Other events (cards, usage, rewinds…) are the
-/// caller's. With `lazy` (a transcript nobody looks at) streamed text only
-/// grows the text, not its markdown view, which is not worth redrawing per
-/// token.
-pub(crate) fn apply(
-    items: &mut Vec<Item>,
-    live: &mut Live,
-    ev: &AgentEvent,
-    lazy: bool,
-    cx: &mut App,
-) {
+/// state. Other events (cards, usage, rewinds…) are the caller's.
+pub(crate) fn apply(items: &mut Vec<Item>, live: &mut Live, ev: &AgentEvent, cx: &mut App) {
     match ev {
         AgentEvent::TurnStarted => {
             live.running = true;
@@ -128,11 +112,7 @@ pub(crate) fn apply(
         AgentEvent::TextDelta(t) => match items.last_mut() {
             Some(Item::Assistant { view, text }) => {
                 text.push_str(t);
-                if lazy {
-                    live.stale = true;
-                } else {
-                    view.update(cx, |s, cx| s.push_str(t, cx));
-                }
+                view.update(cx, |s, cx| s.push_str(t, cx));
             }
             _ => {
                 let view = cx.new(|cx| TextViewState::markdown(t, cx));
@@ -154,7 +134,6 @@ pub(crate) fn apply(
             name,
             summary,
             diff,
-            color,
             ..
         } => {
             let diff = diff.as_deref().and_then(|d| DiffView::new(d, true, cx));
@@ -163,7 +142,6 @@ pub(crate) fn apply(
                 name: name.clone(),
                 summary: summary.clone(),
                 diff: Box::new(diff),
-                color: color.clone(),
                 output: None,
                 output_view: Box::new(None),
                 output_expanded: false,
@@ -538,12 +516,12 @@ fn file_icon(path: &str) -> (Lucide, Hsla) {
 impl AgentexApp {
     /// The transcript's rows, laid out ZCode's way.
     pub(crate) fn render_transcript(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let kinds: Vec<Kind> = self.shown_items().iter().map(Item::kind).collect();
-        let mut rows: Vec<AnyElement> = layout(&kinds, self.shown_running())
+        let kinds: Vec<Kind> = self.items.iter().map(Item::kind).collect();
+        let mut rows: Vec<AnyElement> = layout(&kinds, self.running)
             .into_iter()
             .map(|row| self.render_row(row, &kinds, cx))
             .collect();
-        if self.shown_running() && !self.tool_in_flight() {
+        if self.running && !self.tool_in_flight() {
             let p = style::palette(cx);
             rows.push(
                 h_flex()
@@ -560,7 +538,7 @@ impl AgentexApp {
 
     /// Whether a tool call is waiting for its result: its row has a spinner.
     fn tool_in_flight(&self) -> bool {
-        self.shown_items()
+        self.items
             .iter()
             .rev()
             .take_while(|item| !matches!(item, Item::User { .. }))
@@ -569,7 +547,7 @@ impl AgentexApp {
 
     fn render_row(&self, row: Row, kinds: &[Kind], cx: &mut Context<Self>) -> AnyElement {
         match row {
-            Row::Item(ix) => self.render_item(ix, &self.shown_items()[ix], cx),
+            Row::Item(ix) => self.render_item(ix, &self.items[ix], cx),
             Row::Tools(range) => self.render_tool_group(range, cx),
             Row::Work { user, range } => self.render_work(user, range, kinds, cx),
         }
@@ -584,7 +562,7 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = style::palette(cx);
-        let (elapsed, open) = match &self.shown_items()[user] {
+        let (elapsed, open) = match &self.items[user] {
             Item::User {
                 elapsed, show_work, ..
             } => (*elapsed, *show_work),
@@ -625,7 +603,7 @@ impl AgentexApp {
                 .xsmall(),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(Item::User { show_work, .. }) = this.shown_items_mut().get_mut(user) {
+                if let Some(Item::User { show_work, .. }) = this.items.get_mut(user) {
                     *show_work = !*show_work;
                     cx.notify();
                 }
@@ -649,13 +627,9 @@ impl AgentexApp {
     fn render_tool_group(&self, range: Range<usize>, cx: &mut Context<Self>) -> AnyElement {
         let p = style::palette(cx);
         let start = range.start;
-        let items = self.shown_items();
-        let live = self.shown_running() && range.end == items.len();
-        let open = live
-            || match self.views.shown() {
-                Some(v) => v.expanded_groups.contains(&start),
-                None => self.expanded_groups.contains(&start),
-            };
+        let items = &self.items;
+        let live = self.running && range.end == items.len();
+        let open = live || self.expanded_groups.contains(&start);
         let summary = summarize_tools(items[range.clone()].iter().filter_map(|i| match i {
             Item::Tool { name, .. } => Some(name.as_str()),
             _ => None,
@@ -690,7 +664,7 @@ impl AgentexApp {
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let groups = this.shown_groups_mut();
+                        let groups = &mut this.expanded_groups;
                         if !groups.remove(&start) {
                             groups.insert(start);
                         }
@@ -724,7 +698,7 @@ impl AgentexApp {
                 let group = SharedString::from(format!("assistant-{ix}"));
                 let copy = text.clone();
                 // Fork from after this answer: before the next prompt.
-                let fork_at = self.shown_items()[ix + 1..].iter().find_map(|i| match i {
+                let fork_at = self.items[ix + 1..].iter().find_map(|i| match i {
                     Item::User { checkpoint, .. } => Some(*checkpoint),
                     _ => None,
                 });
@@ -748,8 +722,7 @@ impl AgentexApp {
                                     }),
                             )
                             .when(
-                                self.views.shown().is_none()
-                                    && !self.running
+                                !self.running
                                     && fork_at != Some(None),
                                 |row| {
                                     row.child(
@@ -808,7 +781,7 @@ impl AgentexApp {
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(Item::Thinking { expanded, .. }) =
-                        this.shown_items_mut().get_mut(ix)
+                        this.items.get_mut(ix)
                     {
                         *expanded = !*expanded;
                         cx.notify();
@@ -820,7 +793,6 @@ impl AgentexApp {
                 name,
                 summary,
                 diff,
-                color: agent_color,
                 output,
                 output_view,
                 output_expanded,
@@ -837,7 +809,7 @@ impl AgentexApp {
                 let failed = matches!(output, Some((_, true)));
                 let verb_color = if failed { theme.danger } else { p.muted };
                 let file = matches!(name.as_str(), "read" | "write" | "edit");
-                let done = output.is_some() || !self.shown_running();
+                let done = output.is_some() || !self.running;
                 let mut row = h_flex()
                     .id(("tool", ix))
                     .w_full()
@@ -848,9 +820,6 @@ impl AgentexApp {
                         div()
                             .flex_none()
                             .text_color(verb_color)
-                            .when_some(agent_color.as_deref().and_then(type_color), |d, c| {
-                                d.text_color(c)
-                            })
                             .child(tool_verb(name, done).to_string()),
                     );
                 if file {
@@ -904,47 +873,12 @@ impl AgentexApp {
                     row = row.child(Spinner::new().xsmall().color(p.faint));
                 }
                 let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
-                    if let Some(Item::Tool { expanded, .. }) = this.shown_items_mut().get_mut(ix) {
+                    if let Some(Item::Tool { expanded, .. }) = this.items.get_mut(ix) {
                         *expanded = !*expanded;
                         cx.notify();
                     }
                 };
-                // An agent call whose transcript exists opens it; the
-                // chevron at its end shows or hides the report.
-                let opens = (name == tools::AGENT_TOOL)
-                    .then(|| self.agent_of_call(call_id).map(String::from))
-                    .flatten();
-                let row = match opens {
-                    Some(agent) => row
-                        .child(div().flex_1())
-                        .child(
-                            div()
-                                .id(("tool-chevron", ix))
-                                .flex_none()
-                                .text_color(p.faint)
-                                .hover(|d| d.text_color(p.text))
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Show or hide the report").build(window, cx)
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    toggle(this, cx)
-                                }))
-                                .child(
-                                    Icon::new(if *expanded {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .xsmall(),
-                                ),
-                        )
-                        .tooltip(|window, cx| Tooltip::new("Open this agent").build(window, cx))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_agent(&agent, window, cx)
-                        })),
-                    None => row.on_click(cx.listener(move |this, _, _, cx| toggle(this, cx))),
-                };
+                let row = row.on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)));
                 let mut col = v_flex().w_full().gap_1().child(row);
                 if let (Some(d), true) = (diff.as_ref(), *expanded) {
                     col = col.child(d.render(cx));
@@ -1024,7 +958,7 @@ impl AgentexApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     let (expanded, saved, pending) = this
-                                        .shown_items()
+                                        .items
                                         .get(ix)
                                         .map(|item| match item {
                                             Item::Tool {
@@ -1045,7 +979,7 @@ impl AgentexApp {
                                             output_expanded,
                                             full_load_pending,
                                             ..
-                                        }) = this.shown_items_mut().get_mut(ix)
+                                        }) = this.items.get_mut(ix)
                                         {
                                             *full_load_pending = true;
                                             *output_expanded = true;
@@ -1093,7 +1027,7 @@ impl AgentexApp {
                                     } else if !pending
                                         && let Some(Item::Tool {
                                             output_expanded, ..
-                                        }) = this.shown_items_mut().get_mut(ix)
+                                        }) = this.items.get_mut(ix)
                                     {
                                         *output_expanded = !*output_expanded;
                                         cx.notify();
@@ -1270,22 +1204,6 @@ impl AgentexApp {
     }
 }
 
-/// The color of an agent type's `color` name.
-pub(crate) fn type_color(name: &str) -> Option<gpui::Hsla> {
-    let hex = match name {
-        "red" => 0xef4444,
-        "blue" => 0x3b82f6,
-        "green" => 0x22c55e,
-        "yellow" => 0xeab308,
-        "purple" => 0xa855f7,
-        "orange" => 0xf97316,
-        "pink" => 0xec4899,
-        "cyan" => 0x06b6d4,
-        _ => return None,
-    };
-    Some(gpui::rgb(hex).into())
-}
-
 /// Rebuilds transcript items from a saved history.
 /// The transcript of `history`; `marks` are the `(message index, checkpoint
 /// id)` of the prompts it can be rewound to.
@@ -1353,9 +1271,6 @@ pub(crate) fn items_from_history(
                     id: id.clone(),
                     name: name.clone(),
                     summary: tools::summarize_in(name, input, cwd),
-                    color: (name == tools::AGENT_TOOL)
-                        .then(|| agentex_core::subagents::color(cwd, input))
-                        .flatten(),
                     // The file has changed since; rebuild from the call's arguments.
                     diff: Box::new(
                         diff::from_input(name, input).and_then(|d| DiffView::new(&d, false, cx)),

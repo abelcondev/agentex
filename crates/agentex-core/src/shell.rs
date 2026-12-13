@@ -379,11 +379,11 @@ struct ShellsState {
     next: u32,
     /// Shells not read to their end or killed by the model, ended or not.
     running: BTreeMap<String, Background>,
-    /// Notifications of shells that ended, by shell id, for the main agent.
+    /// Notifications of shells that ended, by shell id, for the agent.
     done: Vec<(String, String)>,
     /// Wakes the session loop, so a notification that arrives while no turn
-    /// runs starts one. Only the main agent's shells have it: a subagent's
-    /// end with it, and nobody could be told.
+    /// runs starts one. Only the shells of an agent a session runs have it:
+    /// without a session, nobody could be told.
     wake: Option<mpsc::WeakUnboundedSender<Command>>,
     /// Bumped when a shell starts, has output, ends or is forgotten.
     signal: Option<crate::tasks::Signal>,
@@ -1035,7 +1035,7 @@ mod tests {
 
     #[tokio::test]
     async fn shells_without_a_session_say_nothing() {
-        // A subagent's shells have no wake: nobody could be told.
+        // Shells without a session have no wake: nobody could be told.
         let shells = Shells::default();
         shells.start("echo hi", &std::env::temp_dir()).unwrap();
         tokio::time::sleep(Duration::from_millis(400)).await;

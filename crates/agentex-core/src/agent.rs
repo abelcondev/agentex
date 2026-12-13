@@ -982,12 +982,6 @@ impl Agent {
         self.state.shells.has_finished()
     }
 
-    /// Whether a notification waits for the model. Running shells don't
-    /// count: a dev server may run for the whole session.
-    pub fn background_busy(&self) -> bool {
-        self.state.shells.has_finished()
-    }
-
     /// Requests and tool calls until the model stops asking for tools, the
     /// turn is cancelled or a request fails. Returns false when a request
     /// failed.

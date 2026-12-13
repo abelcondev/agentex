@@ -672,7 +672,6 @@ impl AgentexApp {
         self.nav_forward.retain(|s| s != id);
         self.inbox.forget(id);
         self.forget_attention(id);
-        self.saved_views.retain(|(saved, _)| saved != id);
         if self
             .renaming
             .as_ref()

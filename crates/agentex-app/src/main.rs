@@ -1,6 +1,5 @@
 //! agentex desktop app: a minimal GPUI front end for agentex-core.
 
-mod agent_view;
 mod attention;
 mod bell;
 mod cards;
@@ -99,12 +98,16 @@ actions!(
     ]
 );
 
-/// The conversations whose subagent transcripts are kept after they are left.
-const MAX_SAVED_VIEWS: usize = 10;
-
 /// How far from the end of the transcript, in pixels, still counts as
 /// following it: new output keeps it scrolled to the end.
 const FOLLOW_SLACK: f32 = 48.;
+
+/// Whether a transcript is scrolled to (or near) its end.
+pub(crate) fn at_bottom(scroll: &ScrollHandle) -> bool {
+    let max = scroll.max_offset().y;
+    let offset = -scroll.offset().y;
+    max - offset <= px(FOLLOW_SLACK)
+}
 
 /// The window's key context, the chat composer's and the permission card's.
 const APP_CONTEXT: &str = "Agentex";
@@ -255,17 +258,8 @@ struct AgentexApp {
     turn_started: Option<std::time::Instant>,
     /// Tool groups opened by a click, by their first item.
     expanded_groups: std::collections::HashSet<usize>,
-    /// The subagents seen and the one open, if any.
-    views: agent_view::Views,
-    /// The views of conversations left while idle, to come back with them;
-    /// the newest last.
-    saved_views: VecDeque<(String, agent_view::Views)>,
-    /// The one timer that moves an open agent's elapsed time.
-    agent_tick: Option<Task<()>>,
     /// The one timer that moves a waiting follow-up's "… (12m)".
     queued_tick: Option<Task<()>>,
-    /// When Esc last left an agent: another one right after is not a Stop.
-    esc_back: Option<std::time::Instant>,
     /// Tokens the conversation takes in the context window now.
     context_tokens: u64,
     /// What the context holds, by source (none from the Claude Code engine).
@@ -352,7 +346,6 @@ struct Conv {
     usage: Usage,
     turn_started: Option<std::time::Instant>,
     expanded_groups: std::collections::HashSet<usize>,
-    views: agent_view::Views,
     context_tokens: u64,
     context_breakdown: agentex_core::breakdown::Breakdown,
     running: bool,
@@ -423,7 +416,6 @@ impl AgentexApp {
             .with_mcp(mcp.clone())
             .with_web_search(config.web_search.clone())
             .with_memory(config.memory)
-            .with_limits(config.limits)
             .with_permissions(permissions)
             .with_hooks(hooks);
         let session_id = agent.session_id.clone();
@@ -486,11 +478,7 @@ impl AgentexApp {
             context_breakdown: Default::default(),
             turn_started: None,
             expanded_groups: Default::default(),
-            views: Default::default(),
-            saved_views: VecDeque::new(),
-            agent_tick: None,
             queued_tick: None,
-            esc_back: None,
             placeholder: "",
             running: false,
             pending: VecDeque::new(),
@@ -588,7 +576,6 @@ impl AgentexApp {
             usage,
             turn_started,
             expanded_groups,
-            views,
             context_tokens,
             context_breakdown,
             running,
@@ -607,30 +594,6 @@ impl AgentexApp {
     /// Hands an event to the conversation it came from: the open one, or a
     /// parked one, swapped in just for it.
     fn dispatch(&mut self, token: u64, ev: AgentEvent, cx: &mut Context<Self>) {
-        // A subagent's events only touch its views: no swap for a parked
-        // conversation, and a redraw only when something shows.
-        if let AgentEvent::Subagent {
-            agent_id,
-            call_id,
-            event,
-        } = ev
-        {
-            let views = if token == self.token {
-                Some(&mut self.views)
-            } else {
-                self.parked
-                    .iter_mut()
-                    .find(|c| c.token == token)
-                    .map(|c| &mut c.views)
-            };
-            if let Some(views) = views
-                && views.on_subagent(agent_id, call_id, None, *event, cx)
-                && token == self.token
-            {
-                cx.notify();
-            }
-            return;
-        }
         if token == self.token {
             return self.on_event(ev, true, cx);
         }
@@ -655,11 +618,15 @@ impl AgentexApp {
         let cwd = cwd.unwrap_or_else(|| self.cwd.clone());
         self.collapsed_projects.remove(&cwd);
         let mcp = self.mcp_for(&cwd);
-        let mut agent = Agent::new(self.provider.clone(), cwd);
+        // The model last used, in any chat (see `Config::save_last_used`).
+        let provider = Config::load()
+            .and_then(|c| c.provider(None))
+            .unwrap_or_else(|_| self.provider.clone());
+        let mut agent = Agent::new(provider.clone(), cwd);
         // The saved default: a mode picked in the composer was that
         // conversation's only.
         agent.set_mode(self.config.default_mode);
-        self.install(agent, self.provider.clone(), mcp, cx);
+        self.install(agent, provider, mcp, cx);
     }
 
     /// The MCP servers for `cwd`: the open conversation's or a parked one's
@@ -689,7 +656,6 @@ impl AgentexApp {
             .with_mcp(mcp.clone())
             .with_web_search(self.config.web_search.clone())
             .with_memory(self.config.memory)
-            .with_limits(self.config.limits)
             .with_permissions(permissions)
             .with_hooks(hooks);
         let mut items =
@@ -717,7 +683,6 @@ impl AgentexApp {
             usage,
             turn_started: None,
             expanded_groups: Default::default(),
-            views: Default::default(),
             context_tokens,
             context_breakdown: Default::default(),
             running: false,
@@ -733,7 +698,6 @@ impl AgentexApp {
         };
         self.swap_conv(&mut conv);
         self.leave(conv);
-        self.restore_views();
         self.after_switch(cx);
     }
 
@@ -743,33 +707,6 @@ impl AgentexApp {
             self.parked.push(old);
         } else {
             old.session.cancel();
-            // Its subagents' transcripts wait for the session to come back.
-            if !old.views.agents.is_empty() {
-                self.saved_views.retain(|(id, _)| *id != old.session_id);
-                self.saved_views.push_back((old.session_id, old.views));
-                while self.saved_views.len() > MAX_SAVED_VIEWS {
-                    self.saved_views.pop_front();
-                }
-            }
-        }
-    }
-
-    /// Gives the open conversation the transcripts it had when it was left.
-    /// Its agents are gone (the session started again), so they are only
-    /// to read.
-    fn restore_views(&mut self) {
-        if let Some(at) = self
-            .saved_views
-            .iter()
-            .position(|(id, _)| *id == self.session_id)
-        {
-            let (_, mut views) = self.saved_views.remove(at).expect("found");
-            views.path.clear();
-            views.news = false;
-            for v in views.agents.values_mut() {
-                v.detached = true;
-            }
-            self.views = views;
         }
     }
 
@@ -846,9 +783,6 @@ impl AgentexApp {
             cx.notify();
             return;
         }
-        // The composer always talks to the main agent: back to the main
-        // conversation, where its reply shows.
-        self.close_agents(0, window, cx);
         // Said here, so the prompt and its images stay in the composer.
         if !self.attachments.is_empty() && !self.provider.supports_images() {
             self.items.push(Item::Error(format!(
@@ -1054,6 +988,10 @@ impl AgentexApp {
             text,
             images: attached.into_iter().map(|a| a.source).collect(),
         }));
+        // New chats start on the model last used.
+        if let Err(e) = Config::save_last_used(&self.provider) {
+            eprintln!("could not save the model last used: {e:#}");
+        }
         // A new task shows in the sidebar at once, so it can be left and
         // gone back to while it works.
         self.refresh_sessions();
@@ -1133,23 +1071,28 @@ impl AgentexApp {
 
     /// Whether the transcript is scrolled to (or near) its end.
     fn at_bottom(&self) -> bool {
-        agent_view::at_bottom(self.shown_scroll())
+        at_bottom(&self.scroll)
+    }
+
+    /// Runs `f` on the tool row of call `id`, wherever it is now: the open
+    /// transcript or a parked conversation's.
+    pub(crate) fn with_tool_item(&mut self, id: &str, mut f: impl FnMut(&mut Item)) {
+        let is_call = |item: &Item| matches!(item, Item::Tool { id: tid, .. } if tid == id);
+        let lists =
+            std::iter::once(&mut self.items).chain(self.parked.iter_mut().map(|c| &mut c.items));
+        for items in lists {
+            if let Some(item) = items.iter_mut().rev().find(|item| is_call(item)) {
+                f(item);
+                return;
+            }
+        }
     }
 
     /// Applies an event to the open conversation's state. `open` is false for
     /// a parked one swapped in: the view on screen is another's, so it keeps
     /// its scroll, composer and side pane.
     fn on_event(&mut self, ev: AgentEvent, open: bool, cx: &mut Context<Self>) {
-        // The main conversation's own scroll, which stays where it was while
-        // an agent shows.
-        let follow = open && agent_view::at_bottom(&self.scroll);
-        if matches!(
-            ev,
-            AgentEvent::TextDelta(_) | AgentEvent::TurnEnded | AgentEvent::Error(_)
-        ) && !self.views.path.is_empty()
-        {
-            self.views.news = true;
-        }
+        let follow = open && at_bottom(&self.scroll);
         let ended = matches!(ev, AgentEvent::TurnEnded);
         // Streamed text and output change no task's state.
         let restate = !matches!(
@@ -1160,17 +1103,12 @@ impl AgentexApp {
             running: self.running,
             failed: self.turn_failed,
             started: self.turn_started.take(),
-            stale: false,
         };
-        transcript::apply(&mut self.items, &mut live, &ev, false, cx);
+        transcript::apply(&mut self.items, &mut live, &ev, cx);
         (self.running, self.turn_failed, self.turn_started) =
             (live.running, live.failed, live.started);
         match ev {
             AgentEvent::TurnStarted => self.note_turn(true),
-            // Handled in `dispatch`; the others only inside `Subagent`.
-            AgentEvent::Subagent { .. }
-            | AgentEvent::SubagentStarted { .. }
-            | AgentEvent::SubagentEnded { .. } => {}
             AgentEvent::FollowupSent { id, text, .. } => {
                 let images = match self.queued.iter().position(|q| q.id == id) {
                     Some(at) => self
@@ -1218,7 +1156,6 @@ impl AgentexApp {
                 diff,
                 allow_always,
                 project_rules,
-                subagent,
                 reply,
             } => {
                 let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
@@ -1233,7 +1170,6 @@ impl AgentexApp {
                     } else {
                         cards::AGENTEX_RULES
                     },
-                    subagent,
                     reply: PermissionReply::Tool(reply),
                 });
                 if self.pending.len() == 1 {
@@ -1249,7 +1185,6 @@ impl AgentexApp {
                     allow_always: false,
                     project_rules: Vec::new(),
                     rules_file: cards::AGENTEX_RULES,
-                    subagent: None,
                     reply: PermissionReply::HookTrust(reply),
                 });
                 if self.pending.len() == 1 {
@@ -1387,10 +1322,9 @@ impl AgentexApp {
     }
 
     /// Whether the user sees the conversation an event is for: it's the open
-    /// one, shown (not Settings, not inside an agent's transcript), in the
-    /// active window.
+    /// one, shown (not Settings), in the active window.
     fn seen(&self, open: bool) -> bool {
-        open && self.window_active && self.settings.is_none() && self.views.path.is_empty()
+        open && self.window_active && self.settings.is_none()
     }
 
     /// A turn ended: if the user didn't see it, it goes in the inbox and
@@ -1420,9 +1354,7 @@ impl AgentexApp {
         if self.seen(true) {
             self.held.remove(&self.session_id);
         }
-        if self.settings.is_none()
-            && self.views.path.is_empty()
-            && self.inbox.mark_read(&self.session_id)
+        if self.settings.is_none() && self.inbox.mark_read(&self.session_id)
         {
             cx.notify();
         }
@@ -1771,7 +1703,7 @@ impl AgentexApp {
         cx.spawn(async move |this, cx| {
             let report = task.await;
             let _ = this.update(cx, |this, cx| {
-                let follow = agent_view::at_bottom(&this.scroll);
+                let follow = at_bottom(&this.scroll);
                 let mut updated = Self::fill_status_card(&mut this.items, card_id, &report);
                 for conversation in &mut this.parked {
                     updated |= Self::fill_status_card(&mut conversation.items, card_id, &report);
@@ -2240,7 +2172,7 @@ impl AgentexApp {
             ),
         })
         .when(self.settings.is_none(), |row| {
-            let home = !self.shown_agent().is_some() && self.items.is_empty() && !self.running;
+            let home = self.items.is_empty() && !self.running;
             row.child(menu).when(!home, |row| row.children(git_popover))
         })
         .child(div().flex_1())
@@ -2382,18 +2314,7 @@ impl Render for AgentexApp {
 
         h_flex()
             .key_context(APP_CONTEXT)
-            .on_action(cx.listener(|this, _: &Stop, window, cx| {
-                // Esc leaves an open agent; the Stop button stops the turn.
-                if this.views.shown().is_some() {
-                    this.esc_back = Some(std::time::Instant::now());
-                    this.close_agents(0, window, cx)
-                } else if this
-                    .esc_back
-                    .is_none_or(|t| t.elapsed() > std::time::Duration::from_millis(500))
-                {
-                    this.stop(cx)
-                }
-            }))
+            .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
             .on_action(cx.listener(|this, _: &CycleMode, _, cx| this.cycle_mode(cx)))
             .on_action(
                 cx.listener(|this, _: &NewSession, window, cx| this.new_task_in(None, window, cx)),

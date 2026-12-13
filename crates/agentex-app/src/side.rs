@@ -10,7 +10,6 @@ use std::time::Duration;
 
 use agentex_core::checkpoint::{Before, FileSnapshot};
 use agentex_core::model_name::{format_model_id, model_display_name};
-use agentex_core::subagents;
 use agentex_core::tasks::{TaskInfo, TaskKind};
 
 use super::*;
@@ -1103,8 +1102,8 @@ impl AgentexApp {
                         .child(Icon::new(Lucide::ListTodo).size_6().text_color(p.faint))
                         .child(div().text_sm().child("Nothing is running"))
                         .child(div().text_xs().text_color(p.faint).child(
-                            "Agents and subagents, background shells and workflow runs \
-                             show up here while they work, with the shells an agent \
+                            "Background shells, and Claude Code's subagents and workflow \
+                             runs, show up here while they work, with the shells an agent \
                              started nested under it. Finished ones stay for a while.",
                         )),
                 )
@@ -1231,12 +1230,10 @@ impl AgentexApp {
         let mono = cx.theme().mono_font_family.clone();
         let open = self.side.open_tasks.contains(&t.id);
         let (id, stop_id) = (t.id.clone(), t.id.clone());
-        // An agent of this session has a transcript to open; any other task
-        // opens its output here.
-        let transcript = t.kind == TaskKind::Agent && self.views.agents.contains_key(&t.id);
-        let expands = !transcript && matches!(t.kind, TaskKind::Agent | TaskKind::Shell);
-        // The line under the title: a shell's command, an agent's role, type
-        // and model, and where a row listed on its own comes from.
+        // An agent or a shell opens its output here.
+        let expands = matches!(t.kind, TaskKind::Agent | TaskKind::Shell);
+        // The line under the title: a shell's command, an agent's type and
+        // model, and where a row listed on its own comes from.
         let detail: Option<(String, bool)> = match t.kind {
             TaskKind::Shell => {
                 let mut bits = Vec::new();
@@ -1255,7 +1252,7 @@ impl AgentexApp {
                     bits.push(format!("from {from}"));
                 }
                 if !t.agent_type.is_empty() {
-                    bits.push(subagents::role_label(&t.agent_type));
+                    bits.push(t.agent_type.clone());
                 }
                 if !t.model.is_empty() {
                     bits.push(
@@ -1265,10 +1262,6 @@ impl AgentexApp {
                             .cloned()
                             .unwrap_or_else(|| format_model_id(&t.model)),
                     );
-                }
-                // An agent in a worktree of its own: the branch its work is on.
-                if !t.branch.is_empty() {
-                    bits.push(t.branch.clone());
                 }
                 (!bits.is_empty()).then(|| (bits.join(" · "), false))
             }
@@ -1305,13 +1298,7 @@ impl AgentexApp {
             .cursor_pointer()
             .hover(|r| r.bg(p.hover))
             .when(open, |r| r.bg(p.hover))
-            .when(transcript, |row| {
-                row.tooltip(|window, cx| Tooltip::new("Open this agent").build(window, cx))
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if transcript {
-                    return this.open_agent(&id, window, cx);
-                }
+            .on_click(cx.listener(move |this, _, _, cx| {
                 if !expands {
                     return;
                 }

@@ -1,22 +1,21 @@
 //! The settings view, like ZCode's: a list of sections on the left and the
-//! chosen one on the right. Providers, the model of each agent, permission
-//! rules, plugins, memory and appearance can be changed here; MCP servers, skills and hooks are listed,
-//! with a way to open the file that defines them.
+//! chosen one on the right. Providers, permission rules, plugins, memory,
+//! tasks and appearance can be changed here; MCP servers, skills and hooks
+//! are listed, with a way to open the file that defines them. A chat's model
+//! is picked in the chat, not here.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentex_core::{
     Config, Mode, ProviderConfig,
-    config::{self, AgentModel, Appearance, Sounds},
+    config::{self, Appearance, Sounds},
     hooks::{Hook, Hooks},
     mcp::{Mcp, ServerConfig, ServerState},
     memory,
-    model_name::{format_model_id, model_display_name},
     permissions::{self, Behavior, Permissions, Rule, Saved},
     plugins::{self, Plugins},
     skills::{self, Catalog},
-    subagents::{self, Profile, Source},
 };
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
@@ -33,7 +32,7 @@ use gpui_kit::*;
 use crate::composer::{MODE_MENU, mode_info};
 use crate::icons::Lucide;
 use crate::notify;
-use crate::providers::{ProvidersEvent, ProvidersPage, display_name};
+use crate::providers::{ProvidersEvent, ProvidersPage};
 use crate::sidebar::folder_name;
 use crate::style::{self, Palette};
 use crate::update::{self, State, Updater};
@@ -41,8 +40,8 @@ use crate::update::{self, State, Updater};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
     Providers,
-    Agents,
     Permissions,
+    Tasks,
     Mcp,
     Plugins,
     Skills,
@@ -78,13 +77,12 @@ impl Group {
         match self {
             Group::Agents => &[
                 Section::Providers,
-                Section::Agents,
                 Section::Skills,
                 Section::Memory,
                 Section::Mcp,
                 Section::Plugins,
             ],
-            Group::Code => &[Section::Permissions, Section::Hooks],
+            Group::Code => &[Section::Permissions, Section::Hooks, Section::Tasks],
             Group::App => &[Section::Appearance, Section::Notifications, Section::About],
         }
     }
@@ -94,7 +92,7 @@ impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Section::Providers => "Model settings",
-            Section::Agents => "Agents",
+            Section::Tasks => "Tasks",
             Section::Permissions => "Permissions",
             Section::Mcp => "MCP servers",
             Section::Plugins => "Plugins",
@@ -110,7 +108,7 @@ impl Section {
     fn icon(self) -> Icon {
         Icon::new(match self {
             Section::Providers => Lucide::Bot,
-            Section::Agents => Lucide::Users,
+            Section::Tasks => Lucide::FolderGit,
             Section::Permissions => Lucide::Shield,
             Section::Mcp => Lucide::Server,
             Section::Plugins => Lucide::Puzzle,
@@ -128,15 +126,15 @@ impl Section {
             Section::Providers => {
                 "The model APIs agentex talks to, with keys kept in the macOS Keychain, and the subscriptions it runs through their own CLI."
             }
-            Section::Agents => {
-                "The model and reasoning effort of each agent: the main agent you talk to, and the subagents it delegates to."
+            Section::Tasks => {
+                "Tasks run in git worktrees of their own, on a branch each, so several can go at once."
             }
             Section::Permissions => {
                 "How much agentex may do without asking, and the rules that allow, ask or deny tool calls."
             }
             Section::Mcp => "Model Context Protocol servers whose tools the agent can use.",
             Section::Plugins => {
-                "Plugins bundle skills, commands, agents, hooks and MCP servers. Built-in ones ship with agentex and start off. Changes apply to new sessions."
+                "Plugins bundle skills, commands, hooks and MCP servers. Built-in ones ship with agentex and start off. Changes apply to new sessions."
             }
             Section::Skills => "Instructions the agent loads when a task calls for them.",
             Section::Hooks => "Commands that run on agent events, such as before a tool call.",
@@ -196,10 +194,8 @@ struct Data {
     skills: Catalog,
     hooks: Result<Hooks, String>,
     memory_files: Vec<String>,
-    /// The config file as it is now, for the agents' models.
+    /// The config file as it is now, for the providers page.
     config: Result<Config, String>,
-    /// The subagent types of the project.
-    agent_types: Vec<Profile>,
 }
 
 impl Data {
@@ -226,7 +222,6 @@ impl Data {
             hooks: Hooks::load(cwd).map_err(|e| format!("{e:#}")),
             memory_files,
             config: Config::load().map_err(|e| format!("{e:#}")),
-            agent_types: subagents::discover(cwd).profiles,
         }
     }
 }
@@ -434,63 +429,6 @@ impl SettingsView {
             }
             Err(e) => self.message = Some((format!("{e:#}"), true)),
         }
-        cx.notify();
-    }
-
-    /// Saves the model and effort of subagent type `name`.
-    fn set_agent(&mut self, name: String, agent: AgentModel, cx: &mut Context<Self>) {
-        self.message = Some(match Config::save_agent(&name, &agent) {
-            Ok(()) => (
-                format!("Saved {name}. It applies to the next agent launched."),
-                false,
-            ),
-            Err(e) => (format!("{e:#}"), true),
-        });
-        self.reload(cx);
-        cx.notify();
-    }
-
-    /// Makes `provider/model` the orchestrator's: the default for new
-    /// sessions.
-    fn set_orchestrator(&mut self, value: String, cx: &mut Context<Self>) {
-        let result = self
-            .data
-            .config
-            .as_ref()
-            .map_err(|e| anyhow::anyhow!("{e}"))
-            .and_then(|config| {
-                let (name, model) = value.split_once('/').unwrap_or((&value, ""));
-                let mut p = config
-                    .providers
-                    .get(name)
-                    .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("unknown provider '{name}'"))?;
-                if !model.is_empty() {
-                    p.model = model.to_string();
-                }
-                Config::save_selection(&p)
-            });
-        self.message = Some(match result {
-            Ok(()) => (
-                format!("New sessions start on {value}. The composer switches the current one."),
-                false,
-            ),
-            Err(e) => (format!("{e:#}"), true),
-        });
-        self.reload(cx);
-        cx.notify();
-    }
-
-    fn set_orchestrator_effort(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
-        let result = match &self.data.config {
-            Ok(config) => Config::save_effort(&config.default, effort.as_deref()),
-            Err(e) => Err(anyhow::anyhow!("{e}")),
-        };
-        self.message = match result {
-            Ok(()) => None,
-            Err(e) => Some((format!("{e:#}"), true)),
-        };
-        self.reload(cx);
         cx.notify();
     }
 
@@ -1197,265 +1135,10 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn render_agents(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let config = match &self.data.config {
-            Ok(c) => c.clone(),
-            Err(e) => {
-                return div()
-                    .text_sm()
-                    .text_color(p.danger)
-                    .child(e.clone())
-                    .into_any_element();
-            }
-        };
-        // Every model enabled for a provider, as `provider/model`, with the
-        // name to show for it and its raw id.
-        let models: Vec<(String, String, String)> = config
-            .providers
-            .values()
-            .flat_map(|p| {
-                p.offered_models().into_iter().map(move |m| {
-                    let label =
-                        format!("{} · {}", model_display_name(p, &m), display_name(&p.name));
-                    (format!("{}/{m}", p.name), label, m)
-                })
-            })
-            .collect();
-        let default = config.providers.get(&config.default).cloned();
-        let provider_of = |value: Option<&str>| {
-            value
-                .and_then(|v| config.providers.get(v.split('/').next().unwrap_or(v)))
-                .or(default.as_ref())
-                .cloned()
-        };
-        // A `provider/model` that is not enabled anywhere (a model turned
-        // off since, or a provider that is gone): its name, by the provider
-        // it names or, without one, by the id alone.
-        let off_list = |value: &str| -> (String, String) {
-            let (name, id) = value.split_once('/').unwrap_or((&config.default, value));
-            let label = config
-                .providers
-                .get(name)
-                .map_or_else(|| format_model_id(id), |p| model_display_name(p, id));
-            (format!("{label} · {}", display_name(name)), id.to_string())
-        };
-
-        // The orchestrator: the default provider, model and effort.
-        let mut rows: Vec<AnyElement> = Vec::new();
-        if let Some(d) = &default {
-            let current = format!("{}/{}", d.name, d.model);
-            // The orchestrator's own model, when it is not enabled: shown
-            // checked, so what new sessions start on stays visible.
-            let unlisted =
-                (!models.iter().any(|(value, _, _)| *value == current)).then(|| off_list(&current));
-            let label = models
-                .iter()
-                .find(|(value, _, _)| *value == current)
-                .map_or_else(
-                    || {
-                        unlisted
-                            .as_ref()
-                            .map_or_else(|| current.clone(), |(l, _)| l.clone())
-                    },
-                    |(_, label, _)| label.clone(),
-                );
-            let options: Vec<(String, String, bool)> = models
-                .iter()
-                .map(|(value, label, id)| (label.clone(), id.clone(), *value == current))
-                .chain(unlisted.iter().map(|(l, id)| (l.clone(), id.clone(), true)))
-                .collect();
-            let values: Vec<String> = models
-                .iter()
-                .map(|(value, _, _)| value.clone())
-                .chain(unlisted.iter().map(|_| current.clone()))
-                .collect();
-            let model = picker(
-                "agent-model-orchestrator",
-                label,
-                options,
-                move |this: &mut Self, ix, cx| this.set_orchestrator(values[ix].clone(), cx),
-                cx,
-            );
-            let efforts: Vec<Option<String>> = std::iter::once(None)
-                .chain(d.efforts().iter().map(|e| Some(e.to_string())))
-                .collect();
-            let effort = picker(
-                "agent-effort-orchestrator",
-                effort_label(d.effort.as_deref(), "Default"),
-                efforts
-                    .iter()
-                    .map(|e| {
-                        (
-                            effort_label(e.as_deref(), "Default"),
-                            String::new(),
-                            *e == d.effort,
-                        )
-                    })
-                    .collect(),
-                move |this: &mut Self, ix, cx| {
-                    this.set_orchestrator_effort(efforts[ix].clone(), cx)
-                },
-                cx,
-            );
-            rows.push(
-                agent_row(
-                    "orchestrator",
-                    0,
-                    "Main agent",
-                    "Talks with you and delegates; new sessions start on it.",
-                    model,
-                    effort,
-                    p,
-                )
-                .into_any_element(),
-            );
-        }
-
-        let roles = [
-            (
-                subagents::EXPLORE,
-                "Explorer",
-                "Searches the code; read-only.",
-            ),
-            (
-                subagents::GENERAL,
-                "Implementer",
-                "Implements what you agree on.",
-            ),
-        ];
-        let custom = self
-            .data
-            .agent_types
-            .iter()
-            .filter(|t| t.source != Source::BuiltIn);
-        let types: Vec<(String, String, String, Option<String>)> = roles
-            .iter()
-            .map(|(name, title, hint)| {
-                let file = self
-                    .data
-                    .agent_types
-                    .iter()
-                    .find(|t| t.name == *name)
-                    .and_then(|t| t.model.clone());
-                (name.to_string(), title.to_string(), hint.to_string(), file)
-            })
-            .chain(custom.map(|t| {
-                let hint = t.description.lines().next().unwrap_or("").to_string();
-                (t.name.clone(), t.name.clone(), hint, t.model.clone())
-            }))
-            .collect();
-        // A custom agent that replaces a built-in shows once, as its role.
-        let mut seen = std::collections::HashSet::new();
-        for (name, title, hint, file_model) in types {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            let ix = rows.len();
-            let set = config.agents.get(&name).cloned().unwrap_or_default();
-            // A model the agent is set to that is not enabled anywhere:
-            // shown checked, by the name it would have, so the choice in
-            // force is visible and can be changed.
-            let unlisted = set
-                .model
-                .as_ref()
-                .filter(|m| !models.iter().any(|(value, _, _)| value == *m))
-                .map(|m| off_list(m));
-            let label = match (&set.model, &file_model) {
-                (Some(m), _) => models.iter().find(|(value, _, _)| value == m).map_or_else(
-                    || {
-                        unlisted
-                            .as_ref()
-                            .map_or_else(|| m.clone(), |(l, _)| l.clone())
-                    },
-                    |(_, label, _)| label.clone(),
-                ),
-                (None, Some(m)) => format!("{m} (agent file)"),
-                (None, None) => "Inherit".to_string(),
-            };
-            let values: Vec<Option<String>> = std::iter::once(None)
-                .chain(models.iter().map(|(value, _, _)| Some(value.clone())))
-                .chain(
-                    set.model
-                        .iter()
-                        .filter(|_| unlisted.is_some())
-                        .cloned()
-                        .map(Some),
-                )
-                .collect();
-            let options: Vec<(String, String, bool)> = values
-                .iter()
-                .map(|v| match v {
-                    None => ("Inherit".to_string(), String::new(), set.model.is_none()),
-                    Some(m) => match models.iter().find(|(value, _, _)| value == m) {
-                        Some((_, label, id)) => {
-                            (label.clone(), id.clone(), set.model.as_ref() == Some(m))
-                        }
-                        None => {
-                            let (label, id) = off_list(m);
-                            (label, id, set.model.as_ref() == Some(m))
-                        }
-                    },
-                })
-                .collect();
-            let (n, s) = (name.clone(), set.clone());
-            let model = picker(
-                ("agent-model", ix),
-                label,
-                options,
-                move |this: &mut Self, i, cx| {
-                    let agent = AgentModel {
-                        model: values[i].clone(),
-                        ..s.clone()
-                    };
-                    this.set_agent(n.clone(), agent, cx)
-                },
-                cx,
-            );
-            let efforts: Vec<Option<String>> = std::iter::once(None)
-                .chain(
-                    provider_of(set.model.as_deref().or(file_model.as_deref()))
-                        .map(|p| p.efforts().iter().map(|e| Some(e.to_string())).collect())
-                        .unwrap_or_else(Vec::new),
-                )
-                .collect();
-            let (n, s) = (name.clone(), set.clone());
-            let effort = picker(
-                ("agent-effort", ix),
-                effort_label(set.effort.as_deref(), "Inherit"),
-                efforts
-                    .iter()
-                    .map(|e| {
-                        (
-                            effort_label(e.as_deref(), "Inherit"),
-                            String::new(),
-                            *e == set.effort,
-                        )
-                    })
-                    .collect(),
-                move |this: &mut Self, i, cx| {
-                    let agent = AgentModel {
-                        effort: efforts[i].clone(),
-                        ..s.clone()
-                    };
-                    this.set_agent(n.clone(), agent, cx)
-                },
-                cx,
-            );
-            rows.push(
-                agent_row(
-                    SharedString::from(format!("agent-{name}")),
-                    ix,
-                    title,
-                    hint,
-                    model,
-                    effort,
-                    p,
-                )
-                .into_any_element(),
-            );
-        }
+    fn render_tasks(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let keep_on = self.keep_current_on;
-        let keep_row = card(p).child(
+        card(p)
+            .child(
             row("keep-current-row", 0, p)
                 .child(
                     v_flex()
@@ -1473,14 +1156,7 @@ impl SettingsView {
                             this.set_keep_current(*on, cx)
                         })),
                 ),
-        );
-        v_flex()
-            .gap_2()
-            .child(card(p).children(rows))
-            .child(div().text_xs().text_color(p.muted).child(
-                "Inherit runs a subagent on its agent file's model, else on the session's. Saved in [agents] of ~/.config/agentex/config.toml; a change applies to the next agent launched.",
-            ))
-            .child(div().pt_4().child(keep_row))
+            )
             .into_any_element()
     }
 
@@ -1816,7 +1492,7 @@ impl Render for SettingsView {
         let section = self.section;
         let body = match section {
             Section::Providers => self.providers.clone().into_any_element(),
-            Section::Agents => self.render_agents(&p, cx),
+            Section::Tasks => self.render_tasks(&p, cx),
             Section::Permissions => self.render_permissions(&p, cx),
             Section::Mcp => self.render_mcp(&p),
             Section::Plugins => self.render_plugins(&p, cx),
@@ -1967,99 +1643,6 @@ fn sound_label(value: &str) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| value.to_string())
-}
-
-/// An effort for a picker: `fallback` when unset.
-fn effort_label(effort: Option<&str>, fallback: &str) -> String {
-    match effort {
-        Some(e) => {
-            let mut c = e.chars();
-            c.next()
-                .map(|f| f.to_uppercase().chain(c).collect())
-                .unwrap_or_default()
-        }
-        None => fallback.to_string(),
-    }
-}
-
-/// A dropdown of `options` (`title`, `detail`, `checked`): the detail (the
-/// raw model id, say) shows under the title when there is one; `on_pick`
-/// gets the index.
-fn picker(
-    id: impl Into<ElementId>,
-    label: String,
-    options: Vec<(String, String, bool)>,
-    on_pick: impl Fn(&mut SettingsView, usize, &mut Context<SettingsView>) + 'static,
-    cx: &mut Context<SettingsView>,
-) -> AnyElement {
-    let this = cx.entity().downgrade();
-    let on_pick = std::rc::Rc::new(on_pick);
-    Button::new(id)
-        .outline()
-        .small()
-        .w_full()
-        .label(label)
-        .dropdown_caret(true)
-        .dropdown_menu(move |menu, _, cx| {
-            let faint = style::palette(cx).faint;
-            let mut menu = menu.min_w(px(220.)).max_h(px(360.)).scrollable(true);
-            for (ix, (title, detail, checked)) in options.iter().enumerate() {
-                let this = this.clone();
-                let on_pick = on_pick.clone();
-                let (title, detail) = (title.clone(), detail.clone());
-                menu = menu.item(
-                    PopupMenuItem::element(move |_, _| {
-                        v_flex()
-                            .w_full()
-                            .py_0p5()
-                            .child(div().text_sm().truncate().child(title.clone()))
-                            .when(!detail.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(faint)
-                                        .truncate()
-                                        .child(detail.clone()),
-                                )
-                            })
-                    })
-                    .checked(*checked)
-                    .on_click(move |_, _, cx| {
-                        let _ = this.update(cx, |this, cx| on_pick(this, ix, cx));
-                    }),
-                );
-            }
-            menu
-        })
-        .into_any_element()
-}
-
-/// A row of the Agents section: the agent, then its model and effort.
-fn agent_row(
-    id: impl Into<ElementId>,
-    ix: usize,
-    title: impl Into<SharedString>,
-    hint: impl Into<SharedString>,
-    model: AnyElement,
-    effort: AnyElement,
-    p: &Palette,
-) -> Stateful<Div> {
-    row(id, ix, p)
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(div().text_sm().child(title.into()))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(p.muted)
-                        .truncate()
-                        .child(hint.into()),
-                ),
-        )
-        .child(div().w(px(240.)).child(model))
-        .child(div().w(px(104.)).child(effort))
 }
 
 fn card(p: &Palette) -> Div {
