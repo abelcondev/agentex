@@ -923,12 +923,6 @@ impl Background {
         running && self.stop.send(id.to_string()).is_ok()
     }
 
-    /// Feeds a `system` message, as the process would.
-    #[cfg(test)]
-    pub(crate) fn feed(&self, msg: &Value) -> bool {
-        self.message(msg)
-    }
-
     /// A task ended by itself: Claude Code tells the model in a turn of its
     /// own a moment later, which is waited for.
     fn ended(&self) {

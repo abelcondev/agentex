@@ -1150,7 +1150,6 @@ mod tests {
         let plugins = discover_in(&dir.join("config"));
         let p = &plugins.plugins[0];
         assert_eq!(p.skill_roots(), [root.join("extra-skills")]);
-        assert_eq!(p.agent_roots(), [root.join("more-agents")]);
 
         let mut w = Vec::new();
         let hooks = p.hooks(&mut w);

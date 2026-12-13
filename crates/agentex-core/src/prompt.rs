@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn the_prompts_explain_instead_of_shouting() {
-        for text in [BASE, PARTNER, SUBAGENT, PLAN_ON, PLAN_OFF, TASK] {
+        for text in [BASE, PARTNER, DELEGATING, PLAN_ON, PLAN_OFF, TASK] {
             assert_eq!(emphasis(text), None, "{text}");
         }
         assert_eq!(emphasis("You MUST do it"), Some("MUST"));
