@@ -141,7 +141,8 @@ A group run:
    line when the harness has it).
 3. Runs one `agentex --provider P --mode bypass -p "<prefix> <prompt>"` per
    ticket, all at once, sharing one data dir copy (empty by default).
-   `--board off` sets `AGENTEX_BOARD=off` for them. Each ticket has its own
+   They get `AGENTEX_BOARD=on`, or `off` with `--board off` (agentex's
+   default is off). Each ticket has its own
    cargo target dir (`<work>/cargo-target-slot<N>`, warmed once per commit
    by the task file's `warmup`, about 3 GB each), so sessions don't queue
    on cargo's build lock.

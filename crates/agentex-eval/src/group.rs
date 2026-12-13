@@ -12,7 +12,7 @@
 //!
 //! Arm `e1` is the only one so far: one session per ticket, no
 //! orchestrator. `board` picks whether sessions get the board
-//! (`AGENTEX_BOARD=off` turns it off).
+//! (`AGENTEX_BOARD=on` or `off`; agentex's default is off).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -64,7 +64,7 @@ pub struct GroupOptions {
     pub arm: String,
 }
 
-/// The env var that turns the board off.
+/// The env var that turns the board on or off.
 const BOARD_ENV: &str = "AGENTEX_BOARD";
 
 const IDENTITY: [&str; 4] = [
@@ -409,9 +409,11 @@ impl Runner<'_> {
                 // origin is the run's bare repository; GitHub stays out.
                 ("GH_TOKEN", "agentex-eval-disabled".into()),
             ];
-            if g.board == Board::Off {
-                env.push((BOARD_ENV, "off".into()));
-            }
+            // The board is opt-in in agentex: each arm says so explicitly.
+            env.push((
+                BOARD_ENV,
+                if g.board == Board::Off { "off" } else { "on" }.into(),
+            ));
             cmds.push((cmd, s.worktrees[slot].clone(), dir.join("agent.log"), env));
         }
         eprintln!(
