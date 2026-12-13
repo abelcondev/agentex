@@ -158,7 +158,7 @@ impl Section {
     }
 
     /// Whether its selector goes in the shared page header. Hooks has room
-    /// there; Permissions puts it with the rules, after its session-only Mode.
+    /// there; Permissions puts it with the rules, after the default mode.
     fn scope_in_header(self) -> bool {
         self.supports_scope() && matches!(self, Section::Hooks)
     }
@@ -167,7 +167,8 @@ impl Section {
 pub enum SettingsEvent {
     /// A provider was saved: switch to it.
     Use(ProviderConfig),
-    SetMode(Mode),
+    /// The mode new sessions start in was saved.
+    DefaultMode(Mode),
     /// The saved permission rules changed.
     Permissions(Permissions),
     Appearance(Appearance),
@@ -233,8 +234,8 @@ impl Data {
 pub struct SettingsView {
     pub section: Section,
     cwd: PathBuf,
-    /// The session's mode; kept up to date by the app.
-    pub mode: Mode,
+    /// The mode new sessions start in (`default_mode`).
+    default_mode: Mode,
     appearance: Appearance,
     memory_on: bool,
     /// `keep_tasks_current`: main merged into idle task branches.
@@ -266,7 +267,6 @@ impl SettingsView {
         config: Config,
         current: String,
         cwd: PathBuf,
-        mode: Mode,
         mcp: Option<Arc<Mcp>>,
         updater: Entity<Updater>,
         window: &mut Window,
@@ -274,6 +274,7 @@ impl SettingsView {
     ) -> Self {
         let appearance = config.appearance;
         let memory_on = config.memory;
+        let default_mode = config.default_mode;
         let keep_current_on = config.keep_tasks_current;
         let sounds = config.sounds.clone();
         let mcp_config = config
@@ -293,7 +294,7 @@ impl SettingsView {
         Self {
             section: Section::Providers,
             cwd,
-            mode,
+            default_mode,
             appearance,
             memory_on,
             keep_current_on,
@@ -406,6 +407,18 @@ impl SettingsView {
                 self.memory_on = on;
                 self.message = Some(("Applies to new sessions.".into(), false));
                 cx.emit(SettingsEvent::Memory(on));
+            }
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+        cx.notify();
+    }
+
+    fn set_default_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        match Config::save_default_mode(mode) {
+            Ok(()) => {
+                self.default_mode = mode;
+                self.message = Some(("Applies to new sessions.".into(), false));
+                cx.emit(SettingsEvent::DefaultMode(mode));
             }
             Err(e) => self.message = Some((format!("{e:#}"), true)),
         }
@@ -634,7 +647,7 @@ impl SettingsView {
         let scope = self.scope;
         let modes = card(p).children(MODE_MENU.into_iter().enumerate().map(|(ix, m)| {
             let (title, text, icon) = mode_info(m);
-            let selected = m == self.mode;
+            let selected = m == self.default_mode;
             row(("mode", ix), ix, p)
                 .cursor_pointer()
                 .hover(|d| d.bg(p.hover))
@@ -649,11 +662,7 @@ impl SettingsView {
                 .when(selected, |r| {
                     r.child(Icon::new(IconName::Check).small().text_color(p.text))
                 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.mode = m;
-                    cx.emit(SettingsEvent::SetMode(m));
-                    cx.notify();
-                }))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_default_mode(m, cx)))
         }));
 
         let add_button = |behavior: Behavior| {
@@ -769,12 +778,12 @@ impl SettingsView {
             .child(
                 v_flex()
                     .gap_2()
-                    .child(subheading("Mode", None, p))
+                    .child(subheading("Default mode", None, p))
                     .child(
                         div()
                             .text_xs()
                             .text_color(p.faint)
-                            .child("This session only."),
+                            .child("New sessions start in it. The composer's mode menu changes only its own session."),
                     )
                     .child(modes),
             )

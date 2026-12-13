@@ -420,7 +420,11 @@ impl AgentexApp {
         let mcp = Mcp::start(&rt, &config.mcp_servers, &cwd);
         let (permissions, rules_error) = load_permissions(&cwd);
         let (hooks, hooks_error) = load_hooks(&cwd);
-        let agent = Agent::new(provider.clone(), cwd.clone())
+        let mut agent = Agent::new(provider.clone(), cwd.clone());
+        // New sessions start in the mode Settings saved.
+        let mode = config.default_mode;
+        agent.set_mode(mode);
+        let agent = agent
             .with_mcp(mcp.clone())
             .with_web_search(config.web_search.clone())
             .with_memory(config.memory)
@@ -447,7 +451,7 @@ impl AgentexApp {
             provider,
             cwd,
             mcp,
-            mode: Mode::Default,
+            mode,
             session,
             session_id,
             sessions: session::list(None),
@@ -659,7 +663,9 @@ impl AgentexApp {
         self.collapsed_projects.remove(&cwd);
         let mcp = self.mcp_for(&cwd);
         let mut agent = Agent::new(self.provider.clone(), cwd);
-        agent.set_mode(self.mode);
+        // The saved default: a mode picked in the composer was that
+        // conversation's only.
+        agent.set_mode(self.config.default_mode);
         self.install(agent, self.provider.clone(), mcp, cx);
     }
 
@@ -1625,11 +1631,10 @@ impl AgentexApp {
             let config = Config::load().unwrap_or_else(|_| self.config.clone());
             let current = self.provider.name.clone();
             let rt = self.rt.clone();
-            let (cwd, mode, mcp) = (self.cwd.clone(), self.mode, self.mcp.clone());
+            let (cwd, mcp) = (self.cwd.clone(), self.mcp.clone());
             let updater = self.updater.clone();
-            let view = cx.new(|cx| {
-                SettingsView::new(rt, config, current, cwd, mode, mcp, updater, window, cx)
-            });
+            let view =
+                cx.new(|cx| SettingsView::new(rt, config, current, cwd, mcp, updater, window, cx));
             let sub = cx.subscribe_in(&view, window, |this, _, ev: &SettingsEvent, window, cx| {
                 match ev {
                     SettingsEvent::Use(p) => {
@@ -1639,7 +1644,7 @@ impl AgentexApp {
                         this.provider = p.clone();
                         this.session.send(Command::SetProvider(p.clone()));
                     }
-                    SettingsEvent::SetMode(m) => this.set_mode(*m, cx),
+                    SettingsEvent::DefaultMode(m) => this.config.default_mode = *m,
                     SettingsEvent::Permissions(p) => {
                         this.session.send(Command::SetPermissions(p.clone()))
                     }
@@ -2330,20 +2335,14 @@ impl Render for AgentexApp {
         }
         let p = style::palette(cx);
         let main: AnyElement = match &self.settings {
-            Some(view) => {
-                if view.read(cx).mode != self.mode {
-                    let mode = self.mode;
-                    view.update(cx, |v, _| v.mode = mode);
-                }
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .border_t_1()
-                    .border_color(p.border)
-                    .child(view.clone())
-                    .into_any_element()
-            }
+            Some(view) => div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .border_t_1()
+                .border_color(p.border)
+                .child(view.clone())
+                .into_any_element(),
             None if self.side.open => {
                 let expanded = self.side.expanded;
                 let (pane, _) = side_split(

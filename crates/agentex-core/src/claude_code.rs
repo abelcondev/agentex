@@ -522,6 +522,11 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
         "stdio",
         "--permission-mode",
         mode_flag(mode),
+        // Without it Claude Code refuses to switch to bypassPermissions
+        // mid-session (`bypass_not_launched`) and keeps asking, while the
+        // app says Full access. It only makes bypass available: the mode
+        // above still decides.
+        "--allow-dangerously-skip-permissions",
         "--setting-sources",
         "",
         "--strict-mcp-config",
@@ -2660,7 +2665,9 @@ impl Agent {
         if let Some(reason) = self.outside_worktree(&name, &shown) {
             return json!({ "behavior": "deny", "message": reason });
         }
-        if self.task_allows(&name, &shown) {
+        // Bypass never asks, as in agentex's own loop, even where Claude Code
+        // would (its own safety checks, a mode change it has not applied).
+        if self.mode == Mode::Bypass || self.task_allows(&name, &shown) {
             return json!({ "behavior": "allow", "updatedInput": input });
         }
         let suggestions = &req["permission_suggestions"];
@@ -2968,6 +2975,8 @@ mod tests {
         assert!(!a.iter().any(|x| x.starts_with("--tools")));
         assert!(!a.contains(&"--append-system-prompt".to_string()));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
+        // So a switch to Full access mid-session takes.
+        assert!(a.contains(&"--allow-dangerously-skip-permissions".to_string()));
         // Clean: no settings files, only agentex's MCP servers.
         assert!(a.windows(2).any(|w| w == ["--setting-sources", ""]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));

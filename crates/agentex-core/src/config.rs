@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::agent::Mode;
 use crate::followup::Followup;
 use crate::mcp::ServerConfig;
 
@@ -141,6 +142,8 @@ struct FileConfig {
     appearance: Appearance,
     check_updates: Option<bool>,
     keep_tasks_current: Option<bool>,
+    /// A mode name, as `/mode` takes it.
+    default_mode: Option<String>,
     #[serde(default)]
     sounds: Sounds,
     #[serde(default)]
@@ -237,6 +240,10 @@ pub struct Config {
     /// (`keep_tasks_current = false` turns it off); see
     /// [`crate::keep_current`]. The CLI ignores it.
     pub keep_tasks_current: bool,
+    /// The mode the app's new sessions start in (`default_mode = "bypass"`,
+    /// any name `/mode` takes); `Ask` when unset or unknown. The CLI ignores
+    /// it: it takes `--mode`.
+    pub default_mode: Mode,
     /// The app's notification sounds; the CLI ignores them.
     pub sounds: Sounds,
     /// Model and effort per subagent type, by type name (`[agents]`).
@@ -488,6 +495,11 @@ impl Config {
             memory: file.memory.unwrap_or(true),
             check_updates: file.check_updates.unwrap_or(true),
             keep_tasks_current: file.keep_tasks_current.unwrap_or(true),
+            default_mode: file
+                .default_mode
+                .as_deref()
+                .and_then(Mode::parse)
+                .unwrap_or(Mode::Default),
             appearance: file.appearance,
             sounds: file.sounds,
             agents: file.agents,
@@ -524,6 +536,14 @@ impl Config {
         let path = config_path();
         let mut doc = read_doc(&path)?;
         doc["check_updates"] = toml_edit::value(on);
+        write_doc(&path, &doc)
+    }
+
+    /// Writes `default_mode = "<mode>"` to the config file, keeping the rest.
+    pub fn save_default_mode(mode: Mode) -> Result<()> {
+        let path = config_path();
+        let mut doc = read_doc(&path)?;
+        doc["default_mode"] = toml_edit::value(mode.id());
         write_doc(&path, &doc)
     }
 
@@ -1229,6 +1249,7 @@ mod tests {
             appearance: Default::default(),
             check_updates: true,
             keep_tasks_current: true,
+            default_mode: Mode::Default,
             sounds: Default::default(),
             agents: Default::default(),
             limits: Default::default(),

@@ -6679,3 +6679,83 @@ async fn claude_code_bridge_agents_get_worktree_isolation_too() {
     );
     assert!(!dir.path().join("proj-agent-look-only").exists());
 }
+
+// Claude Code engine: Full access never asks (#276).
+
+/// A fake `claude` that runs one Bash call per prompt, asking first outside
+/// bypassPermissions; the call's output says the mode it ran in.
+fn mode_claude(dir: &TempDir, mode: Mode) -> Agent {
+    let mut agent = fake_claude(dir, include_str!("fixtures/fake_claude.py"));
+    agent.mode = mode;
+    agent
+}
+
+fn allow_all(_: &str, _: &CancellationToken) -> Option<Decision> {
+    Some(Decision::Allow)
+}
+
+fn asked(events: &[String]) -> bool {
+    events.iter().any(|e| e.starts_with("ask:"))
+}
+
+#[tokio::test]
+async fn claude_code_full_access_never_asks_even_after_a_mode_change() {
+    let dir = TempDir::new();
+    // Started in Full access, as a new session with that default does.
+    let agent = mode_claude(&dir, Mode::Bypass);
+    let (mut agent, events) = run_turn(agent, "one", allow_all).await;
+    assert!(!asked(&events), "{events:?}");
+    assert!(
+        events.contains(&"ok:mode=bypassPermissions".to_string()),
+        "{events:?}"
+    );
+
+    // Back to Ask mid-session: the engine asks again.
+    agent.set_mode(Mode::Default);
+    let (mut agent, events) = run_turn(agent, "two", allow_all).await;
+    assert!(asked(&events), "{events:?}");
+    assert!(
+        events.contains(&"ok:mode=default".to_string()),
+        "{events:?}"
+    );
+
+    // And Full access again: Claude Code really switches, nothing asks.
+    agent.set_mode(Mode::Bypass);
+    let (_, events) = run_turn(agent, "three", allow_all).await;
+    assert!(!asked(&events), "{events:?}");
+    assert!(
+        events.contains(&"ok:mode=bypassPermissions".to_string()),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn claude_code_switch_to_full_access_from_ask_takes() {
+    // The case of the issue: a session started in Ask, switched to Full
+    // access. Claude Code refuses that unless started to allow it.
+    let dir = TempDir::new();
+    let agent = mode_claude(&dir, Mode::Default);
+    let (mut agent, events) = run_turn(agent, "one", allow_all).await;
+    assert!(asked(&events), "{events:?}");
+    agent.set_mode(Mode::Bypass);
+    let (_, events) = run_turn(agent, "two", allow_all).await;
+    assert!(!asked(&events), "{events:?}");
+    assert!(
+        events.contains(&"ok:mode=bypassPermissions".to_string()),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn native_full_access_never_asks_even_after_a_mode_change() {
+    let dir = TempDir::new();
+    let mock = mock_calls(&[("bash", r#"{"command":"echo hi"}"#)]).await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (mut agent, events) = run_turn(agent, "one", allow_all).await;
+    assert!(asked(&events), "{events:?}");
+    let mock = mock_calls(&[("bash", r#"{"command":"echo hi"}"#)]).await;
+    agent.provider.base_url = mock.url.clone();
+    agent.set_mode(Mode::Bypass);
+    let (_, events) = run_turn(agent, "two", allow_all).await;
+    assert!(!asked(&events), "{events:?}");
+}
