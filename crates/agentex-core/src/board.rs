@@ -5,8 +5,11 @@
 //! it) and design their own tables. Issue #228.
 //!
 //! Its path goes in a task's definition of done ([`crate::prompt::task_section`]),
-//! so normal sessions and subagents don't get it, and the system prompt and
-//! tools stay the same for every session.
+//! at the end of the context of a session another one started with
+//! `create_session`, and once in the first create_session result of the
+//! session that started it ([`orchestrator_line`]). Other sessions and
+//! subagents don't get it, and the system prompt and tools stay the same
+//! for every session.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -174,6 +177,22 @@ fn shell_word(path: &Path) -> String {
 pub fn line(path: &Path) -> String {
     format!(
         "- Coordination board: `{}`, a SQLite database shared by every session working on this repository, each in its own worktree. Other sessions may be on related tasks right now. Use it to say what you are changing, leave findings others could use and record where your PR stands, and check it before touching shared files. There is no fixed schema: look at what is there (`.tables`) and add what you need. Use `sqlite3 -cmd '.timeout 5000' {}`.",
+        path.display(),
+        shell_word(path)
+    )
+}
+
+/// How [`orchestrator_line`] starts: a session that has it in its history
+/// was told already.
+pub const ORCHESTRATOR_MARK: &str = "Coordination board: the sessions you create";
+
+/// For the session that starts others with create_session: the board at
+/// `path` the sessions it creates are told about, and that it can use too.
+/// It goes once at the end of its first create_session result, not in its
+/// context, which was built before it started coordinating.
+pub fn orchestrator_line(path: &Path) -> String {
+    format!(
+        "{ORCHESTRATOR_MARK} are told about `{}`, a SQLite database shared by every session working on this repository, where they can say what they are changing and leave findings for the others. You can use it too, to assign work or read their notes. There is no fixed schema: look at what is there (`.tables`). Use `sqlite3 -cmd '.timeout 5000' {}`.",
         path.display(),
         shell_word(path)
     )
@@ -366,5 +385,15 @@ mod tests {
         let with = crate::prompt::task_section("t", Some(p));
         assert!(with.ends_with(&format!("\n\n{l}")));
         assert!(!crate::prompt::task_section("t", None).contains("Coordination board"));
+    }
+
+    #[test]
+    fn the_orchestrator_line_names_the_path_once() {
+        let l = orchestrator_line(Path::new("/repo/.git/agentex/board.db"));
+        assert!(l.starts_with(ORCHESTRATOR_MARK));
+        assert_eq!(l.matches("`/repo/.git/agentex/board.db`").count(), 1);
+        assert!(l.ends_with("`sqlite3 -cmd '.timeout 5000' /repo/.git/agentex/board.db`."));
+        assert_eq!(l.lines().count(), 1);
+        assert_eq!(crate::prompt::emphasis(&l), None);
     }
 }

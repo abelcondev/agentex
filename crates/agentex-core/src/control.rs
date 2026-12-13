@@ -1018,6 +1018,7 @@ pub(crate) fn fork(parent: &Session, at: &str) -> Result<Session> {
         todos: Vec::new(),
         engine_session: None,
         workspace: parent.workspace.clone(),
+        coordinated: parent.coordinated,
         history,
     })
 }
@@ -1145,6 +1146,7 @@ mod tests {
             todos: Vec::new(),
             engine_session: None,
             workspace: None,
+            coordinated: false,
         }
     }
 

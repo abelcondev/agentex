@@ -57,6 +57,12 @@ pub struct Session {
     /// workspace's sessions for the session control tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<PathBuf>,
+    /// Started by another session with `create_session`, so part of work
+    /// several sessions do at once: its context gets the coordination
+    /// board's line when the board is on (see [`crate::board`]). Saved so
+    /// a resume builds the same context.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub coordinated: bool,
 }
 
 /// A session without its history, for listings.
@@ -388,6 +394,7 @@ mod tests {
             todos: Vec::new(),
             engine_session: None,
             workspace: None,
+            coordinated: false,
         };
         assert_eq!(s.title, "fix the bug");
         s.save().unwrap();
