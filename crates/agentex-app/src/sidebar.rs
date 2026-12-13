@@ -7,7 +7,6 @@ use std::rc::Rc;
 use gpui_kit::component::{
     Icon, WindowExt,
     button::ButtonVariant,
-    hover_card::HoverCard,
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     spinner::Spinner,
 };
@@ -265,13 +264,6 @@ impl AgentexApp {
             .iter()
             .map(|cwd| crate::worktree::path_key(cwd))
             .collect();
-        // A row that left the list can't still hold its card or menu shut.
-        let keep =
-            |id: &String| id == &self.session_id || self.sessions.iter().any(|s| &s.id == id);
-        let hover_off = self.hover_off.take().filter(keep);
-        let menu_open = self.menu_open.take().filter(keep);
-        self.hover_off = hover_off;
-        self.menu_open = menu_open;
     }
 
     /// Whether any conversation in `cwd`, open or parked, works or waits
@@ -1206,18 +1198,12 @@ impl AgentexApp {
         let menu =
             (!placeholder && !renaming).then(|| Self::session_menu(cx, meta.id.clone(), end));
         let row = self.render_session_row_body(meta, menu.clone(), p, cx);
-        // The same tree every frame, with the same ids: the card, the ⋯ menu
-        // and the right-click menu keep their state across renders, so a
-        // menu that opens stays open and a card that closes stays closed.
-        let card = self
-            .session_hover_card(meta, self.card_hidden(&meta.id))
-            .trigger(row);
-        // The right-click menu wraps the row from outside the card: a menu
-        // inside the trigger would go down with the card's own re-render.
+        // The same tree every frame, with the same ids: the ⋯ menu and the
+        // right-click menu keep their state across renders.
         let host = div()
             .id(SharedString::from(format!("session-context-{}", meta.id)))
             .w_full()
-            .child(card);
+            .child(row);
         match menu {
             Some(builder) => host
                 .context_menu(move |menu, window, cx| builder(menu, window, cx))
@@ -1231,51 +1217,6 @@ impl AgentexApp {
         self.renaming
             .as_ref()
             .is_some_and(|(renaming, _)| renaming == id)
-    }
-
-    /// Whether the row's hover card must stay away: a rename owns the row,
-    /// the ⋯ button was entered, or the row's menu is open.
-    fn card_hidden(&self, id: &str) -> bool {
-        self.is_renaming(id)
-            || self.hover_off.as_deref() == Some(id)
-            || self.menu_open.as_deref() == Some(id)
-    }
-
-    /// Closes the row's hover card and keeps it closed until the pointer
-    /// leaves the row.
-    fn suppress_hover(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.hover_off.as_deref() != Some(id) {
-            self.hover_off = Some(id.to_string());
-            cx.notify();
-        }
-    }
-
-    /// The row's menu opened or closed: no card over the row or its menu.
-    fn menu_change(&mut self, id: &str, open: bool, cx: &mut Context<Self>) {
-        let next = open.then(|| id.to_string());
-        if self.menu_open != next {
-            self.menu_open = next;
-            cx.notify();
-        }
-    }
-
-    /// The pointer left a row, so its hover card may open there again.
-    fn hover_left(&mut self, id: &str, cx: &mut Context<Self>) {
-        let mut changed = false;
-        if self.hover_off.as_deref() == Some(id) {
-            self.hover_off = None;
-            changed = true;
-        }
-        // A menu only counts while its row is hovered. The ⋯ menu reports
-        // its own close; the right-click menu has no close event, and while
-        // it is open the pointer is on it rather than on the row.
-        if self.menu_open.as_deref() == Some(id) {
-            self.menu_open = None;
-            changed = true;
-        }
-        if changed {
-            cx.notify();
-        }
     }
 
     /// Rename, Fork, Update from main and End task (for a worktree task) and
@@ -1347,24 +1288,16 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = meta.id.clone();
-        let hover_id = meta.id.clone();
-        let hover_right = meta.id.clone();
         let selected = meta.id == self.session_id && self.settings.is_none();
         let status = self.status_at(&meta.id, Some(&meta.cwd));
         let unread = self.inbox.unread(&meta.id).is_some();
         let group = SharedString::from(format!("session-{}", meta.id));
         if let Some((_, input)) = self.renaming.as_ref().filter(|(r, _)| *r == meta.id) {
-            let hover_rename = meta.id.clone();
             return div()
                 .id(SharedString::from(format!("session-rename-{}", meta.id)))
                 .pl(px(28.))
                 .pr_1()
                 .py_0p5()
-                .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                    if !*hovering {
-                        this.hover_left(&hover_rename, cx);
-                    }
-                }))
                 .child(Input::new(input).small())
                 .into_any_element();
         }
@@ -1388,16 +1321,19 @@ impl AgentexApp {
                     .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(title_of(meta)),
             )
-            .when(self.worktrees.linked(&meta.cwd).is_some(), |row| {
-                row.child(
-                    Icon::new(Lucide::GitBranch)
-                        .xsmall()
-                        .text_color(p.faint)
-                        .when(
-                            self.worktrees.linked(&meta.cwd).is_some_and(|w| !w.exists),
-                            |d| d.opacity(0.4),
-                        ),
-                )
+            // Where the task works, always shown: its own worktree (faded
+            // once that folder is gone; for the new task, once "New worktree"
+            // is picked) or the project folder itself.
+            .child({
+                let linked = self.worktrees.linked(&meta.cwd);
+                let draft = meta.id == self.session_id && self.worktree_draft().is_some();
+                Icon::new(crate::task_worktree::checkout_icon(
+                    linked.is_some() || draft,
+                ))
+                .xsmall()
+                .flex_none()
+                .text_color(p.faint)
+                .when(linked.is_some_and(|w| !w.exists), |d| d.opacity(0.4))
             })
             .child(
                 h_flex()
@@ -1419,11 +1355,8 @@ impl AgentexApp {
                     }),
             );
         // The ⋯ menu, and the same one on the row's right-click (added by
-        // `render_session_row`, outside the hover card's trigger).
+        // `render_session_row`).
         let row = if let Some(button_menu) = menu {
-            let hover_menu = meta.id.clone();
-            let menu_row = meta.id.clone();
-            let hover_button = meta.id.clone();
             row.child(
                 div()
                     .id(SharedString::from(format!("session-menu-slot-{}", meta.id)))
@@ -1431,211 +1364,29 @@ impl AgentexApp {
                     .right_1()
                     .invisible()
                     .group_hover(group, |s| s.visible())
-                    .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                        if *hovering {
-                            this.suppress_hover(&hover_menu, cx);
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.suppress_hover(&hover_button, cx);
-                        }),
-                    )
                     .child(
                         Button::new(SharedString::from(format!("session-menu-{}", meta.id)))
                             .ghost()
                             .xsmall()
                             .icon(IconName::Ellipsis)
                             .on_click(|_, _, cx| cx.stop_propagation())
-                            .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx))
-                            .on_open_change(cx.listener(move |this, open: &bool, _, cx| {
-                                this.menu_change(&menu_row, *open, cx);
-                            })),
+                            .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
                     ),
             )
         } else {
             row
         };
-        let row = row
-            .w_full()
-            .relative()
-            .on_hover(cx.listener(move |this, hovering: &bool, _, cx| {
-                if !*hovering {
-                    this.hover_left(&hover_id, cx);
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, _, _, cx| {
-                    // The menu opens on this press; either way the card goes
-                    // and stays away until the pointer leaves the row.
-                    this.suppress_hover(&hover_right, cx);
-                    this.menu_change(&hover_right, true, cx);
-                }),
-            )
-            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                // A right-click opens the menu on this row; it must not also
-                // switch to the task.
-                if ev.standard_click() {
-                    this.open_from_list(&id, cx);
-                }
-            }));
+        let row =
+            row.w_full()
+                .relative()
+                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    // A right-click opens the menu on this row; it must not also
+                    // switch to the task.
+                    if ev.standard_click() {
+                        this.open_from_list(&id, cx);
+                    }
+                }));
         row.into_any_element()
-    }
-
-    fn session_hover_card(&self, meta: &SessionMeta, hidden: bool) -> HoverCard {
-        let folder = self.worktrees.info(&meta.cwd);
-        let linked = folder.and_then(|f| f.linked.clone());
-        let title = title_of(meta).to_string();
-        let project =
-            folder.map_or_else(|| folder_name(&meta.cwd), |f| folder_name(&f.project_cwd));
-        let branch = linked
-            .as_ref()
-            .map(|w| w.branch.clone())
-            .or_else(|| folder.and_then(|f| f.branch.clone()));
-        let removed = linked.as_ref().is_some_and(|w| !w.exists);
-        let path = linked.map(|_| middle_truncate(&meta.cwd.display().to_string(), 58));
-        let model = (!meta.model.is_empty()).then(|| meta.model.clone());
-        // The task's state, or else its pull request's.
-        let state = match self.status_at(&meta.id, Some(&meta.cwd)) {
-            Some(s) => Some((Some(s), self.status_detail(&meta.id, s))),
-            None => self
-                .pr_for(&meta.cwd)
-                .map(|pr| (None, pr.describe()))
-                .or_else(|| self.main_note(&meta.cwd).map(|n| (None, n))),
-        };
-        HoverCard::new(SharedString::from(format!("session-hover-{}", meta.id)))
-            .anchor(Anchor::LeftCenter)
-            .open_delay(std::time::Duration::from_millis(500))
-            .close_delay(std::time::Duration::from_millis(120))
-            // The card brings its own surface: the popover's padding, fill
-            // and ring would draw a second frame around it.
-            .appearance(false)
-            .trigger_style(div().w_full().style().clone())
-            .content(move |_, _, cx| {
-                // Nothing to show while the row owns its hover, but the card
-                // stays mounted so its trigger keeps its state.
-                if hidden {
-                    return div().into_any_element();
-                }
-                SessionCardData {
-                    title: title.clone(),
-                    project: project.clone(),
-                    branch: branch.clone(),
-                    removed,
-                    path: path.clone(),
-                    model: model.clone(),
-                    state: state.clone(),
-                }
-                .render(style::palette(cx))
-                .into_any_element()
-            })
-    }
-}
-
-/// Shortens a path around its middle without touching the filesystem.
-fn middle_truncate(path: &str, max: usize) -> String {
-    if path.chars().count() <= max {
-        return path.to_string();
-    }
-    let keep = (max.saturating_sub(1)) / 2;
-    let start: String = path.chars().take(keep).collect();
-    let end: String = path.chars().rev().take(keep).collect();
-    format!("{start}…{}", end.chars().rev().collect::<String>())
-}
-
-/// Read-only task details. Every value was captured during sidebar refresh.
-#[derive(Clone)]
-struct SessionCardData {
-    title: String,
-    project: String,
-    branch: Option<String>,
-    removed: bool,
-    path: Option<String>,
-    model: Option<String>,
-    /// The state's icon (none: a pull request's line) and words.
-    state: Option<(Option<Status>, String)>,
-}
-
-impl SessionCardData {
-    fn render(self, p: Palette) -> gpui::Stateful<gpui::Div> {
-        let icon_row = |icon: Lucide, text: String, faint: bool| {
-            h_flex()
-                .gap_1p5()
-                .text_xs()
-                .text_color(if faint { p.faint } else { p.muted })
-                .child(Icon::new(icon).xsmall().text_color(p.faint).flex_none())
-                .child(div().min_w_0().truncate().child(text))
-        };
-        // Small and content-fitted: a long title wraps, nothing else grows.
-        let mut card = v_flex()
-            .max_w(px(320.))
-            .gap_1p5()
-            .p(px(10.))
-            .bg(p.raised)
-            .border_1()
-            .border_color(p.border)
-            .rounded_lg()
-            .shadow_md()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(p.text)
-                    .child(self.title),
-            );
-        if let Some((status, text)) = self.state {
-            let (icon, color) = match status {
-                Some(s) => s.icon(&p),
-                None => (Lucide::GitPullRequest, p.muted),
-            };
-            card = card.child(
-                h_flex()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(p.text)
-                    .child(Icon::new(icon).xsmall().text_color(color).flex_none())
-                    .child(div().min_w_0().child(text)),
-            );
-        }
-        card = card.child(icon_row(Lucide::Folder, self.project, false));
-        if let Some(branch) = self.branch {
-            let mut line = h_flex()
-                .gap_1p5()
-                .text_xs()
-                .text_color(p.muted)
-                .child(
-                    Icon::new(Lucide::GitBranch)
-                        .xsmall()
-                        .text_color(p.faint)
-                        .flex_none(),
-                )
-                .child(div().min_w_0().truncate().child(branch));
-            if self.removed {
-                line = line.child(
-                    div()
-                        .flex_none()
-                        .text_color(p.faint)
-                        .child("· worktree removed"),
-                );
-            }
-            card = card.child(line);
-        }
-        if let Some(path) = self.path {
-            card = card.child(
-                div()
-                    .pl(px(18.))
-                    .text_xs()
-                    .text_color(p.faint)
-                    .truncate()
-                    .child(path),
-            );
-        }
-        if let Some(model) = self.model {
-            card = card.child(icon_row(Lucide::Cpu, model, true));
-        }
-        card.id("session-hover-card")
     }
 }
 
@@ -1665,7 +1416,7 @@ mod tests {
 
     use agentex_core::session::SessionMeta;
 
-    use super::{folder_name, middle_truncate, projects, projects_with_worktrees, title_of};
+    use super::{folder_name, projects, projects_with_worktrees, title_of};
     use crate::worktree::WorktreeMap;
     use crate::worktree::fixtures::{cleanup, git, nested_worktrees};
 
@@ -1738,12 +1489,6 @@ mod tests {
         let hidden = [PathBuf::from("/w/one")];
         let got = projects(&sessions, Path::new("/w/one"), "", &hidden, None);
         assert!(got.is_empty());
-    }
-
-    #[test]
-    fn hover_paths_are_middle_truncated() {
-        assert_eq!(middle_truncate("/short/path", 20), "/short/path");
-        assert_eq!(middle_truncate("/abcdefghij/klmnopqrst", 11), "/abcd…pqrst");
     }
 
     #[test]

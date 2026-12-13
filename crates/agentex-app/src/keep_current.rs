@@ -40,9 +40,6 @@ pub(crate) struct MainSync {
     /// Task worktrees (by folder key) blocked by main: a conflict, or a
     /// merge that could not be undone.
     trouble: HashMap<PathBuf, Trouble>,
-    /// Task worktrees whose branch agentex last brought up to date, and from
-    /// what (`origin/main`).
-    updated: HashMap<PathBuf, String>,
     /// The task worktree being merged into now, if any per repository.
     updating: HashSet<PathBuf>,
     /// Blocked task worktrees whose turn just ended, being read again: not
@@ -96,19 +93,15 @@ impl MainSync {
         let had = self.trouble.get(key).cloned();
         match outcome {
             Outcome::Conflict { files, .. } => {
-                self.updated.remove(key);
                 self.trouble
                     .insert(key.to_path_buf(), Trouble::Conflict(files.clone()));
             }
             Outcome::Broken { .. } => {
-                self.updated.remove(key);
                 self.trouble.insert(key.to_path_buf(), Trouble::Broken);
             }
-            Outcome::Updated { base, .. } => {
-                self.trouble.remove(key);
-                self.updated.insert(key.to_path_buf(), base.clone());
-            }
-            Outcome::Current | Outcome::Skipped(Skip::Merged | Skip::NotTask) => {
+            Outcome::Updated { .. }
+            | Outcome::Current
+            | Outcome::Skipped(Skip::Merged | Skip::NotTask) => {
                 self.trouble.remove(key);
             }
             // Dirty, mid-merge or a refused merge: whatever was known holds.
@@ -210,14 +203,6 @@ impl AgentexApp {
     pub(crate) fn main_trouble(&self, cwd: &Path) -> Option<&Trouble> {
         let key = &self.worktrees.info(cwd)?.key;
         self.main_sync.trouble(key)
-    }
-
-    /// What the hover card says of a task's branch and main when nothing
-    /// else is to say.
-    pub(crate) fn main_note(&self, cwd: &Path) -> Option<String> {
-        let key = &self.worktrees.info(cwd)?.key;
-        let base = self.main_sync.updated.get(key)?;
-        Some(format!("{base} merged in by agentex"))
     }
 
     /// Whether main is being merged into the task in `cwd`.
@@ -655,7 +640,6 @@ mod tests {
         assert!(s.note(key, &Outcome::Current));
         assert!(s.trouble(key).is_none());
         assert!(!s.note(key, &updated()));
-        assert_eq!(s.updated.get(key).map(String::as_str), Some("origin/main"));
         s.note(key, &conflict());
         assert!(s.note(key, &updated()));
         assert!(s.trouble(key).is_none());
