@@ -164,6 +164,13 @@ pub(crate) fn digit_row(key: &str, len: usize) -> Option<usize> {
     (n <= len).then(|| n - 1)
 }
 
+/// Whether Enter or "Confirm" on the plan card approves it: only with
+/// Approve highlighted and no feedback typed, so typed feedback is never
+/// dropped. "1" and clicking Approve still approve.
+pub(crate) fn plan_confirm_approves(row: usize, typed: bool) -> bool {
+    row == 0 && !typed
+}
+
 /// The card around permission, question and plan prompts.
 fn card(p: &Palette) -> Div {
     v_flex()
@@ -529,6 +536,9 @@ impl AgentexApp {
             // As in ZCode, Enter on a multiple-choice question moves on.
             return self.advance_questions(window, cx);
         }
+        if self.pending.is_empty() && self.questions.is_none() && self.plan.is_some() {
+            return self.confirm_plan(window, cx);
+        }
         self.activate_row(self.card_row, window, cx);
     }
 
@@ -847,11 +857,17 @@ impl AgentexApp {
     pub(crate) fn render_plan(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let pending = self.plan.as_ref()?;
         let p = style::palette(cx);
-        let row = self.card_row.min(1);
         let typed = pending
             .feedback
             .as_ref()
             .is_some_and(|f| !f.read(cx).value().trim().is_empty());
+        // Typed feedback is what Enter and Confirm send, so it is the
+        // highlighted row.
+        let row = if plan_confirm_approves(self.card_row, typed) {
+            0
+        } else {
+            1
+        };
         Some(
             card(&p)
                 .key_context(PLAN_CONTEXT)
@@ -908,13 +924,13 @@ impl AgentexApp {
                                 .rounded(px(12.))
                                 .text_sm()
                                 .map(|r| {
-                                    if typed || row == 1 {
+                                    if row == 1 {
                                         r.bg(p.selected)
                                     } else {
                                         r.hover(|r| r.bg(p.hover))
                                     }
                                 })
-                                .child(number(2, typed || row == 1, &p))
+                                .child(number(2, row == 1, &p))
                                 .child(
                                     div()
                                         .flex_1()
@@ -946,10 +962,11 @@ impl AgentexApp {
                                 .primary()
                                 .small()
                                 .label("Confirm")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    let approve = this.card_row == 0;
-                                    this.answer_plan(approve, window, cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.confirm_plan(window, cx)
+                                    }),
+                                ),
                         ),
                 ),
         )
@@ -1108,8 +1125,19 @@ mod tests {
 
     use super::{
         Decision, PendingPermission, PermissionReply, Waiting, agent_name, digit_row, oneshot,
-        queued_label, step,
+        plan_confirm_approves, queued_label, step,
     };
+
+    #[test]
+    fn typed_plan_feedback_is_never_dropped_by_confirm() {
+        // Approve highlighted, nothing typed: Enter and Confirm approve.
+        assert!(plan_confirm_approves(0, false));
+        // Feedback typed (e.g. after clicking into the field): keep planning.
+        assert!(!plan_confirm_approves(0, true));
+        assert!(!plan_confirm_approves(1, true));
+        // The feedback row picked, even empty: keep planning.
+        assert!(!plan_confirm_approves(1, false));
+    }
 
     #[test]
     fn queued_labels_say_what_they_wait_for() {

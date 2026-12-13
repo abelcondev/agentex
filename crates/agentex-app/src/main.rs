@@ -1529,6 +1529,18 @@ impl AgentexApp {
         self.after_card(window, cx);
     }
 
+    /// Enter or "Confirm" on the plan card: approves only with Approve
+    /// highlighted and no feedback typed; otherwise keeps planning with it.
+    fn confirm_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self
+            .plan
+            .as_ref()
+            .and_then(|p| p.feedback.as_ref())
+            .is_some_and(|f| !f.read(cx).value().trim().is_empty());
+        let approve = cards::plan_confirm_approves(self.card_row, typed);
+        self.answer_plan(approve, window, cx);
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
         if self.running {
             self.session.cancel();
@@ -2289,8 +2301,15 @@ impl Render for AgentexApp {
                 InputState::new(window, cx).placeholder("Tell the model what to change…")
             });
             let sub = cx.subscribe_in(&feedback, window, |this, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    this.answer_plan(false, window, cx);
+                match ev {
+                    InputEvent::PressEnter { .. } => this.answer_plan(false, window, cx),
+                    // Clicking into the field picks its row, so the card's
+                    // highlight, Enter and Confirm agree on what is sent.
+                    InputEvent::Focus => {
+                        this.card_row = 1;
+                        cx.notify();
+                    }
+                    _ => {}
                 }
             });
             self._subscriptions.push(sub);
