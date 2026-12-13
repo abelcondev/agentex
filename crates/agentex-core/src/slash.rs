@@ -583,6 +583,7 @@ mod tests {
             appearance: Default::default(),
             check_updates: true,
             keep_tasks_current: true,
+            default_mode: Mode::Default,
             sounds: Default::default(),
             agents: Default::default(),
             limits: Default::default(),
