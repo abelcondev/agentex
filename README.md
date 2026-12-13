@@ -299,6 +299,14 @@ rebased or squashed); otherwise it is kept, with any commits not pushed.
 Ending refuses if the worktree changed since it was checked. The task's
 conversation stays in the list.
 
+In the app, task branches are kept current with `main`: when `origin/main`
+moves, agentex merges it into each idle task branch (and pushes it when it
+has an open pull request); a merge that conflicts is undone and goes to the
+task's agent. It never rewrites history and only touches branches agentex
+made for a task. `keep_tasks_current = false` in `config.toml` turns it off
+(read when the app starts); **Update from main** in a task's menu does the
+same at once either way.
+
 ### Keyboard shortcuts (app)
 
 | Keys | Action |

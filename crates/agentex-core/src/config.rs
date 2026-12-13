@@ -521,14 +521,6 @@ impl Config {
         write_doc(&path, &doc)
     }
 
-    /// Writes `keep_tasks_current = <on>` to the config file, keeping the rest.
-    pub fn save_keep_tasks_current(on: bool) -> Result<()> {
-        let path = config_path();
-        let mut doc = read_doc(&path)?;
-        doc["keep_tasks_current"] = toml_edit::value(on);
-        write_doc(&path, &doc)
-    }
-
     /// Writes the `[sounds]` table to the config file, keeping the rest.
     pub fn save_sounds(sounds: &Sounds) -> Result<()> {
         save_sounds_to(&config_path(), sounds)

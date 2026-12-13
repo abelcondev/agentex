@@ -1,6 +1,6 @@
 //! The settings view, like ZCode's: a list of sections on the left and the
-//! chosen one on the right. Providers, permission rules, plugins, memory,
-//! tasks and appearance can be changed here; MCP servers, skills and hooks
+//! chosen one on the right. Providers, permission rules, plugins, memory
+//! and appearance can be changed here; MCP servers, skills and hooks
 //! are listed, with a way to open the file that defines them. A chat's model
 //! is picked in the chat, not here.
 
@@ -41,7 +41,6 @@ use crate::update::{self, State, Updater};
 pub enum Section {
     Providers,
     Permissions,
-    Tasks,
     Mcp,
     Plugins,
     Skills,
@@ -82,7 +81,7 @@ impl Group {
                 Section::Mcp,
                 Section::Plugins,
             ],
-            Group::Code => &[Section::Permissions, Section::Hooks, Section::Tasks],
+            Group::Code => &[Section::Permissions, Section::Hooks],
             Group::App => &[Section::Appearance, Section::Notifications, Section::About],
         }
     }
@@ -92,7 +91,6 @@ impl Section {
     pub fn label(self) -> &'static str {
         match self {
             Section::Providers => "Model settings",
-            Section::Tasks => "Tasks",
             Section::Permissions => "Permissions",
             Section::Mcp => "MCP servers",
             Section::Plugins => "Plugins",
@@ -108,7 +106,6 @@ impl Section {
     fn icon(self) -> Icon {
         Icon::new(match self {
             Section::Providers => Lucide::Bot,
-            Section::Tasks => Lucide::FolderGit,
             Section::Permissions => Lucide::Shield,
             Section::Mcp => Lucide::Server,
             Section::Plugins => Lucide::Puzzle,
@@ -125,9 +122,6 @@ impl Section {
         match self {
             Section::Providers => {
                 "The model APIs agentex talks to, with keys kept in the macOS Keychain, and the subscriptions it runs through their own CLI."
-            }
-            Section::Tasks => {
-                "Tasks run in git worktrees of their own, on a branch each, so several can go at once."
             }
             Section::Permissions => {
                 "How much agentex may do without asking, and the rules that allow, ask or deny tool calls."
@@ -171,7 +165,6 @@ pub enum SettingsEvent {
     Permissions(Permissions),
     Appearance(Appearance),
     Memory(bool),
-    KeepTasksCurrent(bool),
     Sounds(Sounds),
     /// Install the downloaded update.
     RestartToUpdate,
@@ -233,8 +226,6 @@ pub struct SettingsView {
     default_mode: Mode,
     appearance: Appearance,
     memory_on: bool,
-    /// `keep_tasks_current`: main merged into idle task branches.
-    keep_current_on: bool,
     sounds: Sounds,
     /// The macOS system sounds, to pick from.
     system_sounds: Vec<String>,
@@ -270,7 +261,6 @@ impl SettingsView {
         let appearance = config.appearance;
         let memory_on = config.memory;
         let default_mode = config.default_mode;
-        let keep_current_on = config.keep_tasks_current;
         let sounds = config.sounds.clone();
         let mcp_config = config
             .mcp_servers
@@ -292,7 +282,6 @@ impl SettingsView {
             default_mode,
             appearance,
             memory_on,
-            keep_current_on,
             sounds,
             system_sounds: notify::system_sounds(),
             mcp,
@@ -414,18 +403,6 @@ impl SettingsView {
                 self.default_mode = mode;
                 self.message = Some(("Applies to new sessions.".into(), false));
                 cx.emit(SettingsEvent::DefaultMode(mode));
-            }
-            Err(e) => self.message = Some((format!("{e:#}"), true)),
-        }
-        cx.notify();
-    }
-
-    fn set_keep_current(&mut self, on: bool, cx: &mut Context<Self>) {
-        match Config::save_keep_tasks_current(on) {
-            Ok(()) => {
-                self.keep_current_on = on;
-                self.message = None;
-                cx.emit(SettingsEvent::KeepTasksCurrent(on));
             }
             Err(e) => self.message = Some((format!("{e:#}"), true)),
         }
@@ -1135,31 +1112,6 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn render_tasks(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let keep_on = self.keep_current_on;
-        card(p)
-            .child(
-            row("keep-current-row", 0, p)
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .child(div().text_sm().child("Keep tasks current with main"))
-                        .child(div().text_xs().text_color(p.muted).child(
-                            "When origin's main moves, merge it into each idle task branch (pushed when it has an open pull request). A conflict is undone and goes to the task's agent.",
-                        )),
-                )
-                .child(
-                    Switch::new("keep-current-switch")
-                        .checked(keep_on)
-                        .small()
-                        .on_click(cx.listener(|this, on: &bool, _, cx| {
-                            this.set_keep_current(*on, cx)
-                        })),
-                ),
-            )
-            .into_any_element()
-    }
-
     fn render_notifications(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let on = self.sounds.enabled;
         let cues = [
@@ -1492,7 +1444,6 @@ impl Render for SettingsView {
         let section = self.section;
         let body = match section {
             Section::Providers => self.providers.clone().into_any_element(),
-            Section::Tasks => self.render_tasks(&p, cx),
             Section::Permissions => self.render_permissions(&p, cx),
             Section::Mcp => self.render_mcp(&p),
             Section::Plugins => self.render_plugins(&p, cx),

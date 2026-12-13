@@ -14,7 +14,7 @@
 //! runs, a prompt to that task waits ([`MainSync::blocks_submit`]). The
 //! push happens after the worktree is given back.
 //!
-//! On by default (`keep_tasks_current` in the config, Settings › Agents):
+//! On by default (`keep_tasks_current = false` in config.toml turns it off):
 //! the merge never rewrites history and only touches branches agentex made
 //! for a task. "Update from main" in a task's menu does the same at once,
 //! with the setting on or off.
@@ -300,16 +300,6 @@ impl AgentexApp {
                 });
             })
             .detach();
-        }
-    }
-
-    /// The setting was turned off: forget what blocked tasks; a later
-    /// "Update from main" finds it again.
-    pub(crate) fn forget_main_trouble(&mut self) {
-        let keys: Vec<PathBuf> = self.main_sync.trouble.keys().cloned().collect();
-        self.main_sync.trouble.clear();
-        for key in keys {
-            self.restate_worktree(&key);
         }
     }
 

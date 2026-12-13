@@ -1577,14 +1577,6 @@ impl AgentexApp {
                         apply_appearance(*look, window, cx);
                     }
                     SettingsEvent::Memory(on) => this.config.memory = *on,
-                    SettingsEvent::KeepTasksCurrent(on) => {
-                        this.config.keep_tasks_current = *on;
-                        if *on {
-                            this.refresh_main(cx);
-                        } else {
-                            this.forget_main_trouble();
-                        }
-                    }
                     SettingsEvent::Sounds(s) => this.config.sounds = s.clone(),
                     SettingsEvent::RestartToUpdate => this.restart_to_update(window, cx),
                 }
