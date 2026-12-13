@@ -109,22 +109,25 @@ with a reference solution it must pass.
 
 A group is a set of tickets on one commit that touch the same files, worked
 on at the same time by separate task sessions and then merged. It measures
-what single tasks can't: conflicts, duplicated work, and whether the
-sessions coordinate through the board (issue #228).
+what single tasks can't: conflicts and duplicated work (issue #228). A
+SQLite coordination board shared by the sessions was tried with these
+groups and removed: it made no difference to conflicts or duplication and
+cost more tokens (see #228). Labels with `board-on`/`board-off` in the
+results database come from that period; their `group_runs` rows still
+have the board columns, which newer rows leave at `off`, 0 and empty.
 
 ```sh
 cargo build --release -p agentex-cli -p agentex-eval
 W=/Volumes/ExternalSSD/agentex-evals-work   # a disk with ~15 GB free
-target/release/agentex-eval group --provider deepseek --label board-on  --work $W
-target/release/agentex-eval group --provider deepseek --label board-off --work $W --board off
-target/release/agentex-eval report board-off board-on
+target/release/agentex-eval group --provider deepseek --label groups-base --work $W
+target/release/agentex-eval group --provider deepseek --label groups-new  --work $W
+target/release/agentex-eval report groups-base groups-new
 ```
 
 `group` takes the same flags as `run` (`--only` picks groups, `--repeat`,
-`--keep`, `--dry-run`...), plus `--board on|off` (default on) and `--arm
-e1|e2` (default `e1`: one session per ticket, no orchestrator; `e2`: one
-orchestrator session that starts the task sessions itself, see below). Use
-one label per arm and board setting.
+`--keep`, `--dry-run`...), plus `--arm e1|e2` (default `e1`: one session
+per ticket, no orchestrator; `e2`: one orchestrator session that starts
+the task sessions itself, see below). Use one label per arm.
 
 A group run:
 
@@ -133,16 +136,13 @@ A group run:
    pruning everything not reachable from it (later history, hidden tests).
    Its `origin` is a bare repository in the run dir, so pushes work and
    stay there; `gh` is disabled, so sessions stop at pushed, verified
-   commits. The coordination board lives in the clone's `.git`, so each
-   run starts with an empty one and the source repository is never touched.
+   commits. The source repository is never touched.
 2. Adds one worktree per ticket, on a branch named after the ticket and
    marked `branch.<ticket>.agentex-task=true`, as `agentex --task` does:
-   each session is a real task session (the TASK section, and the board
-   line when the harness has it).
+   each session is a real task session (with the TASK section).
 3. Runs one `agentex --provider P --mode bypass -p "<prefix> <prompt>"` per
    ticket, all at once, sharing one data dir copy (empty by default).
-   They get `AGENTEX_BOARD=on`, or `off` with `--board off` (agentex's
-   default is off). Each ticket has its own
+   Each ticket has its own
    cargo target dir (`<work>/cargo-target-slot<N>`, warmed once per commit
    by the task file's `warmup`, about 3 GB each), so sessions don't queue
    on cargo's build lock.
@@ -156,14 +156,13 @@ A group run:
    `<group>/<ticket>`, kind `group`, with `group_run_id`; the task report
    leaves them out). Logs stay in the run dir: per ticket `agent.log`,
    `check.log`, `answer.txt`, `session.json`, `branch.diff`; for the group
-   `merge.log`, `merge_check.log` and `board.db`, a copy of the board
-   (and with `e2`, `orchestrator/` and `sessions.tsv`).
+   `merge.log` and `merge_check.log` (and with `e2`, `orchestrator/` and
+   `sessions.tsv`).
 
 ### Arm e2: an orchestrator
 
 ```sh
-target/release/agentex-eval group --arm e2 --provider deepseek --label groups-e2-board-on  --work $W
-target/release/agentex-eval group --arm e2 --provider deepseek --label groups-e2-board-off --work $W --board off
+target/release/agentex-eval group --arm e2 --provider deepseek --label groups-e2 --work $W
 ```
 
 Steps 2 and 3 change; the rest is the same.
@@ -177,8 +176,7 @@ Steps 2 and 3 change; the rest is the same.
   each ticket's prompt under `## Ticket `<id>``. It says nothing about how
   the sessions should coordinate.
 - Its task worktrees go under the run dir (`AGENTEX_WORKTREES_DIR`). The
-  created sessions run in its process, so they share its environment,
-  board setting included. One `CARGO_TARGET_DIR` for all would make cargo
+  created sessions run in its process, so they share its environment. One `CARGO_TARGET_DIR` for all would make cargo
   take one worktree's build for another's (it decides freshness by
   mtime), so a `cargo` wrapper first on its `PATH` gives each worktree a
   warmed slot of its own, first come first served (`cargo-slots.tsv`; the
@@ -186,7 +184,7 @@ Steps 2 and 3 change; the rest is the same.
   check then runs in its worktree's slot. `-p` waits for the sessions it
   created (#259); its timeout is twice the group's per-session one.
 - Afterwards every session saved in the data dir is read. The
-  orchestrator is the one in the clone that no session created; each
+  orchestrator is the first session in the clone; each
   other is matched to the ticket its first prompt names (the id that
   appears first, as a whole word), and its branch is the one checked out
   in its worktree. When several sessions name the same ticket, the one
@@ -202,7 +200,7 @@ Steps 2 and 3 change; the rest is the same.
   counts its commits on `main` past the base, and when there are any,
   `merge_check` also runs on that `main` (`main_check_ok`,
   `main_check.log`). Group success stays the branches' merge, as in e1.
-- Tokens, cost and board calls are summed over every session of the run,
+- Tokens and cost are summed over every session of the run,
   the orchestrator included; wall time is the orchestrator's. `sessions`
   counts them, and `orchestrator_output_tokens` and `wait_calls`
   (wait_sessions calls) give the orchestrator's share. Per ticket, `runs`
@@ -214,8 +212,7 @@ conflicted files (`ticket:path`), branches whose added lines match the
 group's `duplicate_pattern` (more than one means the shared helper was
 written twice), files changed by more than one branch, overlapping or
 adjacent hunk pairs between branches, tokens and cost summed over the
-sessions, wall time of the longest session, and board use: `sqlite3` bash
-calls over all sessions, plus the board's tables and row counts.
+sessions, and wall time of the longest session.
 `report A B` shows a groups table after the tasks table.
 
 A group in `evals/tasks.toml`:

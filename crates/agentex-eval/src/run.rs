@@ -415,7 +415,6 @@ impl<'a> Runner<'a> {
                     tool_calls: 0,
                     session_id: None,
                     run_dir: run_dir.to_string_lossy().into_owned(),
-                    board_calls: 0,
                     group_run_id: None,
                 }
             }
@@ -540,7 +539,6 @@ impl<'a> Runner<'a> {
             tool_calls: s.tool_calls,
             session_id: (!s.session_id.is_empty()).then(|| s.session_id.clone()),
             run_dir: run_dir.to_string_lossy().into_owned(),
-            board_calls: s.board_calls,
             group_run_id: None,
         })
     }

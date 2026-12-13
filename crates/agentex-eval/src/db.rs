@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS group_runs (
     -- e1: one session per ticket, all at once; e2: one orchestrator session
     -- that starts a task session per ticket
     arm TEXT NOT NULL,
-    -- on | off: AGENTEX_BOARD=off for off
+    -- unused: the coordination board was tried and removed (#228); rows
+    -- since then have 'off' here and 0 or '' in the board_* columns
     board TEXT NOT NULL,
     provider TEXT NOT NULL,
     engine TEXT NOT NULL,
@@ -81,7 +82,7 @@ CREATE TABLE IF NOT EXISTS group_runs (
     cost_usd REAL,
     -- the longest session
     wall_secs REAL NOT NULL,
-    -- sqlite3 bash calls, all sessions; tables and rows in the kept board
+    -- unused since the board was removed (#228), see `board`
     board_calls INTEGER NOT NULL,
     board_tables INTEGER NOT NULL,
     board_rows INTEGER NOT NULL,
@@ -127,11 +128,12 @@ pub fn open(path: &Path) -> Result<Connection> {
     Ok(db)
 }
 
-/// Columns added to `runs` after its first release.
-const RUN_COLUMNS: [(&str, &str); 2] = [
+/// Columns added to `runs` after its first release. Databases from before
+/// the board's removal (#228) also have `board_calls`, unused, with a
+/// default.
+const RUN_COLUMNS: [(&str, &str); 1] = [
     // The group run a ticket's run belongs to; NULL for tasks.
     ("group_run_id", "INTEGER"),
-    ("board_calls", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 /// Columns added to `group_runs` after its first release.
@@ -197,7 +199,6 @@ pub struct RunRow {
     pub tool_calls: u64,
     pub session_id: Option<String>,
     pub run_dir: String,
-    pub board_calls: u64,
     pub group_run_id: Option<i64>,
 }
 
@@ -206,9 +207,9 @@ pub fn insert_run(db: &Connection, r: &RunRow) -> Result<i64> {
         "INSERT INTO runs (started_at, task, kind, provider, engine, model, label, harness_rev,
             task_commit, repeat, status, success, agent_exit, cost_usd, input_tokens,
             output_tokens, cache_read_tokens, cache_hit_rate, wall_secs, subagents, tool_calls,
-            session_id, run_dir, board_calls, group_run_id)
+            session_id, run_dir, group_run_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
         params![
             r.started_at,
             r.task,
@@ -233,7 +234,6 @@ pub fn insert_run(db: &Connection, r: &RunRow) -> Result<i64> {
             r.tool_calls as i64,
             r.session_id,
             r.run_dir,
-            r.board_calls as i64,
             r.group_run_id,
         ],
     )?;
@@ -246,7 +246,6 @@ pub struct GroupRow {
     pub started_at: String,
     pub group_id: String,
     pub arm: String,
-    pub board: String,
     pub provider: String,
     pub engine: String,
     pub model: String,
@@ -271,10 +270,6 @@ pub struct GroupRow {
     pub cache_read_tokens: u64,
     pub cost_usd: Option<f64>,
     pub wall_secs: f64,
-    pub board_calls: u64,
-    pub board_tables: u64,
-    pub board_rows: u64,
-    pub board_summary: String,
     pub run_dir: String,
     pub sessions: u64,
     pub orchestrator_output_tokens: u64,
@@ -284,6 +279,8 @@ pub struct GroupRow {
 }
 
 pub fn insert_group_run(db: &Connection, g: &GroupRow) -> Result<i64> {
+    // The board columns are NOT NULL without a default in existing
+    // databases, so they get fixed values.
     db.execute(
         "INSERT INTO group_runs (started_at, group_id, arm, board, provider, engine, model, label,
             harness_rev, group_commit, repeat, status, success, tickets, tickets_passed, merged,
@@ -291,14 +288,13 @@ pub fn insert_group_run(db: &Connection, g: &GroupRow) -> Result<i64> {
             shared_files, hunk_overlaps, input_tokens, output_tokens, cache_read_tokens, cost_usd,
             wall_secs, board_calls, board_tables, board_rows, board_summary, run_dir, sessions,
             orchestrator_output_tokens, wait_calls, main_commits, main_check_ok)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34,
-            ?35, ?36, ?37, ?38)",
+         VALUES (?1, ?2, ?3, 'off', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+            ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, 0, 0, 0, '', ?28, ?29, ?30,
+            ?31, ?32, ?33)",
         params![
             g.started_at,
             g.group_id,
             g.arm,
-            g.board,
             g.provider,
             g.engine,
             g.model,
@@ -323,10 +319,6 @@ pub fn insert_group_run(db: &Connection, g: &GroupRow) -> Result<i64> {
             g.cache_read_tokens as i64,
             g.cost_usd,
             g.wall_secs,
-            g.board_calls as i64,
-            g.board_tables as i64,
-            g.board_rows as i64,
-            g.board_summary,
             g.run_dir,
             g.sessions as i64,
             g.orchestrator_output_tokens as i64,
@@ -527,16 +519,13 @@ pub struct GroupSummary {
     pub cost_usd: Option<f64>,
     pub output_tokens: f64,
     pub wall_secs: f64,
-    /// Runs where some session ran sqlite3.
-    pub board_used: u64,
-    pub board_calls: f64,
 }
 
 fn group_summaries(db: &Connection, label: &str) -> Result<Vec<(String, String, GroupSummary)>> {
     let mut stmt = db.prepare(
         "SELECT group_id, provider, COUNT(*), SUM(success), AVG(tickets), AVG(tickets_passed),
             AVG(conflicts), SUM(helper_branches > 1), AVG(hunk_overlaps), AVG(cost_usd),
-            AVG(output_tokens), AVG(wall_secs), SUM(board_calls > 0), AVG(board_calls)
+            AVG(output_tokens), AVG(wall_secs)
          FROM group_runs WHERE label = ?1 AND status != 'error'
          GROUP BY group_id, provider ORDER BY group_id, provider",
     )?;
@@ -555,8 +544,6 @@ fn group_summaries(db: &Connection, label: &str) -> Result<Vec<(String, String, 
                 cost_usd: r.get(9)?,
                 output_tokens: r.get(10)?,
                 wall_secs: r.get(11)?,
-                board_used: r.get::<_, i64>(12)? as u64,
-                board_calls: r.get(13)?,
             },
         ))
     })?;
@@ -585,7 +572,7 @@ pub fn group_report(db: &Connection, base: &str, other: &str) -> Result<Option<S
     let mut out = vec![
         format!("groups: {base} → {other} (means per group run)"),
         format!(
-            "{:<20} {:<10} {:>9} {:>13} {:>13} {:>9} {:>11} {:>17} {:>15} {:>13} {:>9} {:>13}",
+            "{:<20} {:<10} {:>9} {:>13} {:>13} {:>9} {:>11} {:>17} {:>15} {:>13}",
             "group",
             "provider",
             "success",
@@ -595,9 +582,7 @@ pub fn group_report(db: &Connection, base: &str, other: &str) -> Result<Option<S
             "overlaps",
             "cost",
             "output tok",
-            "wall",
-            "board",
-            "board calls"
+            "wall"
         ),
     ];
     for (g, p) in keys {
@@ -610,7 +595,7 @@ pub fn group_report(db: &Connection, base: &str, other: &str) -> Result<Option<S
             )
         };
         out.push(format!(
-            "{g:<20} {p:<10} {:>9} {:>13} {:>13} {:>9} {:>11} {:>17} {:>15} {:>13} {:>9} {:>13}",
+            "{g:<20} {p:<10} {:>9} {:>13} {:>13} {:>9} {:>11} {:>17} {:>15} {:>13}",
             pair(&|s| format!("{}/{}", s.successes, s.runs)),
             pair(&|s| format!("{:.1}/{:.0}", s.tickets_passed, s.tickets)),
             pair(&|s| format!("{:.1}", s.conflicts)),
@@ -619,12 +604,10 @@ pub fn group_report(db: &Connection, base: &str, other: &str) -> Result<Option<S
             pair(&|s| s.cost_usd.map_or("?".into(), |c| format!("${c:.3}"))),
             pair(&|s| format!("{:.0}", s.output_tokens)),
             pair(&|s| format!("{:.0}s", s.wall_secs)),
-            pair(&|s| format!("{}/{}", s.board_used, s.runs)),
-            pair(&|s| format!("{:.1}", s.board_calls)),
         ));
     }
     out.push(
-        "conflicts: branches that conflicted on merge; dup: runs where several branches wrote the shared helper; overlaps: overlapping hunk pairs between branches; board: runs where a session ran sqlite3".into(),
+        "conflicts: branches that conflicted on merge; dup: runs where several branches wrote the shared helper; overlaps: overlapping hunk pairs between branches".into(),
     );
     for label in [base, other] {
         let errors: i64 = db.query_row(
@@ -781,7 +764,6 @@ mod tests {
             tool_calls: 3,
             session_id: None,
             run_dir: "/tmp".into(),
-            board_calls: 0,
             group_run_id: None,
         }
     }
@@ -815,12 +797,11 @@ mod tests {
         assert_eq!(labels(&db).unwrap().len(), 1);
     }
 
-    fn group(label: &str, success: bool, helper_branches: u64, board_calls: u64) -> GroupRow {
+    fn group(label: &str, success: bool, helper_branches: u64) -> GroupRow {
         GroupRow {
             started_at: now(),
             group_id: "g".into(),
             arm: "e1".into(),
-            board: "on".into(),
             provider: "deepseek".into(),
             label: label.into(),
             status: if success { "ok" } else { "failed" }.into(),
@@ -833,7 +814,6 @@ mod tests {
             cost_usd: Some(0.5),
             output_tokens: 1000,
             wall_secs: 60.0,
-            board_calls,
             ..Default::default()
         }
     }
@@ -841,9 +821,9 @@ mod tests {
     #[test]
     fn group_runs_report_beside_tasks_and_stay_out_of_task_totals() {
         let db = open(Path::new(":memory:")).unwrap();
-        let off = insert_group_run(&db, &group("off", false, 2, 0)).unwrap();
-        insert_group_run(&db, &group("on", true, 1, 5)).unwrap();
-        insert_group_run(&db, &group("on", true, 1, 0)).unwrap();
+        let off = insert_group_run(&db, &group("off", false, 2)).unwrap();
+        insert_group_run(&db, &group("on", true, 1)).unwrap();
+        insert_group_run(&db, &group("on", true, 1)).unwrap();
         let mut ticket = row("g/t1", "off", true, 0.1, 0);
         ticket.group_run_id = Some(off);
         insert_run(&db, &ticket).unwrap();
@@ -852,7 +832,6 @@ mod tests {
         assert!(!text.contains("TOTAL"), "{text}");
         assert!(text.contains("0/1 → 2/2"), "{text}");
         assert!(text.contains("1/1 → 0/2"), "{text}"); // duplicated helper
-        assert!(text.contains("0/1 → 1/2"), "{text}"); // board used
         assert!(text.contains("3.0/4 → 4.0/4"), "{text}");
         // With task runs too, both tables.
         insert_run(&db, &row("t1", "on", true, 0.01, 0)).unwrap();
@@ -875,13 +854,41 @@ mod tests {
         }
         let db = open(&path).unwrap();
         insert_run(&db, &row("t1", "x", true, 0.0, 0)).unwrap();
+        drop(db);
+        open(&path).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A database written while the board existed (#228): `runs` has
+    /// `board_calls`, `group_runs` its NOT NULL board columns. It still
+    /// opens, takes new rows of both kinds and reports.
+    #[test]
+    fn databases_from_the_board_era_still_open_and_take_rows() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "ALTER TABLE runs ADD COLUMN group_run_id INTEGER;
+             ALTER TABLE runs ADD COLUMN board_calls INTEGER NOT NULL DEFAULT 0;",
+        )
+        .unwrap();
+        migrate(&db).unwrap();
+        let id = insert_group_run(&db, &group("g", true, 1)).unwrap();
+        let mut ticket = row("g/t1", "g", true, 0.1, 0);
+        ticket.group_run_id = Some(id);
+        insert_run(&db, &ticket).unwrap();
+        let (board, calls, summary): (String, i64, String) = db
+            .query_row(
+                "SELECT board, board_calls, board_summary FROM group_runs",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((board.as_str(), calls, summary.as_str()), ("off", 0, ""));
         let calls: i64 = db
             .query_row("SELECT board_calls FROM runs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(calls, 0);
-        drop(db);
-        open(&path).unwrap();
-        let _ = std::fs::remove_dir_all(dir);
+        assert!(report(&db, "g", "g").unwrap().contains("groups:"));
     }
 
     #[test]

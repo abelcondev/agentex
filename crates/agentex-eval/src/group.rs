@@ -7,15 +7,13 @@
 //! agentex task branch, so every session is a real task session. Then it
 //! runs one `agentex -p` per ticket concurrently, checks each branch, merges
 //! them in ticket order and runs the group's `merge_check`. Nothing touches
-//! the source repository, and the coordination board, which lives in the
-//! git common dir, is the clone's own.
+//! the source repository.
 //!
 //! Arm `e1`: one session per ticket, no orchestrator. Arm `e2`: one
 //! orchestrator session in the clone, given every ticket, which starts the
 //! task sessions itself (create_session with worktree isolation); each
 //! ticket's branch is found from the created session whose first prompt
-//! names it. `board` picks whether sessions get the board
-//! (`AGENTEX_BOARD=on` or `off`; agentex's default is off).
+//! names it.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,30 +28,6 @@ use crate::run::{RunOptions, Runner, git, shell, slug, spawn_logged};
 use crate::stats;
 use crate::tasks::Group;
 
-/// Whether the sessions of a group run get the coordination board.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Board {
-    On,
-    Off,
-}
-
-impl Board {
-    pub fn parse(s: &str) -> Result<Self> {
-        match s {
-            "on" => Ok(Self::On),
-            "off" => Ok(Self::Off),
-            _ => bail!("--board is on or off, not {s:?}"),
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::On => "on",
-            Self::Off => "off",
-        }
-    }
-}
-
 /// How the sessions are started. `e1`: one per ticket, all at once, no
 /// orchestrator. `e2`: one orchestrator session given every ticket, which
 /// starts a task session per ticket with create_session.
@@ -63,12 +37,8 @@ pub const ARMS: [&str; 2] = ["e1", "e2"];
 pub struct GroupOptions {
     /// Group ids to run; all when empty.
     pub only: Vec<String>,
-    pub board: Board,
     pub arm: String,
 }
-
-/// The env var that turns the board on or off.
-const BOARD_ENV: &str = "AGENTEX_BOARD";
 
 const IDENTITY: [&str; 4] = [
     "-c",
@@ -170,7 +140,7 @@ fn scratch(repo: &Path, commit: &str, run_dir: &Path, tickets: &[String]) -> Res
             ],
         )?;
         // What `agentex --task` and the app's "New task in worktree" set:
-        // the session treats the folder as a task (TASK section, board).
+        // the session treats the folder as a task (its TASK section).
         git(
             &clone,
             &["config", &format!("branch.{id}.agentex-task"), "true"],
@@ -233,32 +203,6 @@ pub fn adds_match(diff: &str, pattern: &Regex) -> bool {
     diff.lines()
         .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
         .any(|l| pattern.is_match(&l[1..]))
-}
-
-/// Tables and their row counts in the board at `path`, and a compact copy
-/// of it at `keep`.
-fn board_tables(path: &Path, keep: &Path) -> Result<Vec<(String, u64)>> {
-    let db = rusqlite::Connection::open(path)?;
-    db.busy_timeout(Duration::from_secs(5))?;
-    let names: Vec<String> = db
-        .prepare(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
-             ORDER BY name",
-        )?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut out = Vec::new();
-    for name in names {
-        let rows: i64 = db.query_row(
-            &format!("SELECT COUNT(*) FROM \"{}\"", name.replace('"', "\"\"")),
-            [],
-            |r| r.get(0),
-        )?;
-        out.push((name, rows as u64));
-    }
-    let _ = std::fs::remove_file(keep);
-    db.execute("VACUUM INTO ?1", [path_str(keep)?])?;
-    Ok(out)
 }
 
 /// e2's `cargo`, first on the orchestrator's PATH: every git worktree gets
@@ -414,14 +358,13 @@ impl Runner<'_> {
             chrono::Local::now().format("%Y%m%d-%H%M%S"),
             slug(&group.id),
             slug(&self.opts.provider),
-            g.board.name()
+            g.arm
         ));
         std::fs::create_dir_all(&run_dir)?;
         let mut row = GroupRow {
             started_at: db::now(),
             group_id: group.id.clone(),
             arm: g.arm.clone(),
-            board: g.board.name().into(),
             provider: self.opts.provider.clone(),
             engine: self.engine().into(),
             model: self.opts.model.clone().unwrap_or_default(),
@@ -452,7 +395,7 @@ impl Runner<'_> {
         if !self.opts.keep {
             for e in std::fs::read_dir(&run_dir)?.flatten() {
                 let p = e.path();
-                // Logs, sessions and the board copy stay; the clone, its
+                // Logs and sessions stay; the clone, its
                 // worktrees, origin and the data copy go.
                 let logs =
                     p.ends_with("orchestrator") || group.tickets.iter().any(|t| p.ends_with(&t.id));
@@ -469,7 +412,6 @@ impl Runner<'_> {
     fn session_cmd(
         &self,
         prompt: &str,
-        g: &GroupOptions,
         data: &Path,
         config: &Path,
         slot: usize,
@@ -481,8 +423,7 @@ impl Runner<'_> {
         }
         cmd.args(["-p", prompt]);
         cmd.env_remove("AGENTEX_PROVIDER")
-            .env_remove("AGENTEX_MODEL")
-            .env_remove(BOARD_ENV);
+            .env_remove("AGENTEX_MODEL");
         let env = vec![
             ("AGENTEX_DATA_DIR", data.to_string_lossy().into_owned()),
             ("AGENTEX_CONFIG_DIR", config.to_string_lossy().into_owned()),
@@ -492,11 +433,6 @@ impl Runner<'_> {
             ),
             // origin is the run's bare repository; GitHub stays out.
             ("GH_TOKEN", "agentex-eval-disabled".into()),
-            // The board is opt-in in agentex: each arm says so explicitly.
-            (
-                BOARD_ENV,
-                if g.board == Board::Off { "off" } else { "on" }.into(),
-            ),
         ];
         Ok((cmd, env))
     }
@@ -506,7 +442,6 @@ impl Runner<'_> {
     fn run_e1(
         &self,
         group: &Group,
-        g: &GroupOptions,
         s: &Scratch,
         run_dir: &Path,
         data: &Path,
@@ -521,15 +456,11 @@ impl Runner<'_> {
             } else {
                 format!("{}\n\n{}", group.prompt_prefix.trim_end(), ticket.prompt)
             };
-            let (cmd, env) = self.session_cmd(&prompt, g, data, config, slot)?;
+            let (cmd, env) = self.session_cmd(&prompt, data, config, slot)?;
             let log = run_dir.join(&ticket.id).join("agent.log");
             cmds.push((cmd, s.worktrees[slot].clone(), log, env));
         }
-        eprintln!(
-            "  {} session(s) at once, board {}",
-            cmds.len(),
-            g.board.name()
-        );
+        eprintln!("  {} session(s) at once", cmds.len());
         let ran: Vec<Result<(Option<ExitStatus>, Duration)>> = std::thread::scope(|scope| {
             let handles: Vec<_> = cmds
                 .into_iter()
@@ -577,7 +508,6 @@ impl Runner<'_> {
     fn run_e2(
         &self,
         group: &Group,
-        g: &GroupOptions,
         s: &Scratch,
         run_dir: &Path,
         data: &Path,
@@ -589,7 +519,7 @@ impl Runner<'_> {
         std::fs::create_dir_all(&dir)?;
         let prompt = e2_prompt(group);
         std::fs::write(dir.join("prompt.txt"), &prompt)?;
-        let (mut cmd, mut env) = self.session_cmd(&prompt, g, data, config, 0)?;
+        let (mut cmd, mut env) = self.session_cmd(&prompt, data, config, 0)?;
         // A target dir per worktree, through a cargo of its own (see
         // CARGO_SHIM); the clone has slot 0.
         env.retain(|(k, _)| *k != "CARGO_TARGET_DIR");
@@ -635,11 +565,7 @@ impl Runner<'_> {
             "AGENTEX_WORKTREES_DIR",
             worktrees.canonicalize()?.to_string_lossy().into_owned(),
         ));
-        eprintln!(
-            "  one orchestrator for {} tickets, board {}",
-            group.tickets.len(),
-            g.board.name()
-        );
+        eprintln!("  one orchestrator for {} tickets", group.tickets.len());
         // Its sessions run in its process, so it gets the time of all of
         // them: twice a session's.
         let (status, wall) =
@@ -658,12 +584,11 @@ impl Runner<'_> {
             let st = stats::stats(&session);
             totals.sessions.push(st.clone());
             let same = |p: &Path| p.canonicalize().ok().as_deref() == Some(s.clone.as_path());
-            // The orchestrator: the session in the clone nobody created.
-            if same(&session.cwd) && !session.coordinated {
-                if totals.orchestrator.is_none() {
-                    std::fs::copy(&path, dir.join("session.json"))?;
-                    totals.orchestrator = Some(st);
-                }
+            // The orchestrator: the first session in the clone (sessions
+            // come oldest first); the ones it created come after it.
+            if same(&session.cwd) && totals.orchestrator.is_none() {
+                std::fs::copy(&path, dir.join("session.json"))?;
+                totals.orchestrator = Some(st);
                 continue;
             }
             let prompt = stats::first_prompt(&session);
@@ -757,9 +682,9 @@ impl Runner<'_> {
             std::fs::create_dir_all(run_dir.join(&ticket.id))?;
         }
         let (worked, totals) = if e2 {
-            self.run_e2(group, g, &s, run_dir, &data, &config, &before, timeout)?
+            self.run_e2(group, &s, run_dir, &data, &config, &before, timeout)?
         } else {
-            self.run_e1(group, g, &s, run_dir, &data, &config, &before, timeout)?
+            self.run_e1(group, &s, run_dir, &data, &config, &before, timeout)?
         };
 
         // e2: the slot each worktree built in, so its check builds there
@@ -976,27 +901,6 @@ impl Runner<'_> {
         )?;
         row.merge_check_ok = check.is_some_and(|c| c.success());
 
-        // The board the sessions shared, if they made one.
-        let common = git(
-            &s.clone,
-            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?;
-        let board = Path::new(&common).join("agentex/board.db");
-        if board.exists() {
-            match board_tables(&board, &run_dir.join("board.db")) {
-                Ok(tables) => {
-                    row.board_tables = tables.len() as u64;
-                    row.board_rows = tables.iter().map(|t| t.1).sum();
-                    row.board_summary = tables
-                        .iter()
-                        .map(|(t, n)| format!("{t}:{n}"))
-                        .collect::<Vec<_>>()
-                        .join(",");
-                }
-                Err(e) => row.board_summary = format!("unreadable: {e}"),
-            }
-        }
-
         // Ticket rows.
         let mut tickets = Vec::new();
         for (ticket, o) in group.tickets.iter().zip(outcomes) {
@@ -1048,7 +952,6 @@ impl Runner<'_> {
                 tool_calls: o.stats.tool_calls,
                 session_id: (!o.stats.session_id.is_empty()).then(|| o.stats.session_id.clone()),
                 run_dir: o.dir.to_string_lossy().into_owned(),
-                board_calls: o.stats.board_calls,
                 group_run_id: None,
             });
         }
@@ -1062,7 +965,6 @@ impl Runner<'_> {
             row.input_tokens += st.input_tokens;
             row.output_tokens += st.output_tokens;
             row.cache_read_tokens += st.cache_read_tokens;
-            row.board_calls += st.board_calls;
         }
         row.sessions = totals.sessions.len() as u64;
         if let Some(o) = &totals.orchestrator {
@@ -1104,13 +1006,12 @@ pub fn run_groups(opts: &RunOptions, g: &GroupOptions) -> Result<Vec<GroupRow>> 
     let db = db::open(&opts.db)?;
     db::touch_label(&db, &opts.label, opts.note.as_deref())?;
     eprintln!(
-        "{} group(s) x {} on {} ({}), arm {}, board {}, harness {}, label {}",
+        "{} group(s) x {} on {} ({}), arm {}, harness {}, label {}",
         groups.len(),
         opts.repeat,
         opts.provider,
         runner.engine(),
         g.arm,
-        g.board.name(),
         runner.rev(),
         opts.label
     );
@@ -1120,7 +1021,7 @@ pub fn run_groups(opts: &RunOptions, g: &GroupOptions) -> Result<Vec<GroupRow>> 
             eprintln!("- group {} #{repeat}", group.id);
             let r = runner.run_group(&db, group, g, repeat)?;
             eprintln!(
-                "  {}: {}/{} tickets passed, {} merged, {} conflicted [{}], merge check {}, helper in {} branch(es), {} hunk overlap(s), board {} call(s) {}, {} session(s), main +{} commit(s) check {}, {:.0}s, cost {}  [{}]",
+                "  {}: {}/{} tickets passed, {} merged, {} conflicted [{}], merge check {}, helper in {} branch(es), {} hunk overlap(s), {} session(s), main +{} commit(s) check {}, {:.0}s, cost {}  [{}]",
                 r.status,
                 r.tickets_passed,
                 r.tickets,
@@ -1130,8 +1031,6 @@ pub fn run_groups(opts: &RunOptions, g: &GroupOptions) -> Result<Vec<GroupRow>> 
                 if r.merge_check_ok { "ok" } else { "failed" },
                 r.helper_branches,
                 r.hunk_overlaps,
-                r.board_calls,
-                r.board_summary,
                 r.sessions,
                 r.main_commits,
                 if r.main_check_ok { "ok" } else { "-" },
@@ -1243,13 +1142,5 @@ diff --git a/b.txt b/b.txt
         assert!(p.contains("isolation \"worktree\""));
         assert!(p.contains("`Ticket: <id>`"));
         assert!(p.ends_with("## Ticket `a`\n\nDo a.\n\n## Ticket `b`\n\nDo b."));
-        assert!(!p.to_lowercase().contains("board"));
-    }
-
-    #[test]
-    fn board_switch_parses() {
-        assert_eq!(Board::parse("off").unwrap(), Board::Off);
-        assert_eq!(Board::parse("on").unwrap().name(), "on");
-        assert!(Board::parse("yes").is_err());
     }
 }

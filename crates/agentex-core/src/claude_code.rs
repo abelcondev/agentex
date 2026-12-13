@@ -2123,11 +2123,10 @@ impl Agent {
             return None;
         }
         let (branch, _) = self.task()?;
-        let board = crate::board::ensure(&self.cwd);
         Some(format!(
             "{}{}\n</system-reminder>",
             crate::prompt::REMINDER_TAG,
-            crate::prompt::task_section(branch, board.as_deref()).replacen("\n\n", "\n", 1)
+            crate::prompt::task_section(branch).replacen("\n\n", "\n", 1)
         ))
     }
 
@@ -2942,9 +2941,6 @@ mod tests {
         let reminder = task.claude_task_reminder().unwrap();
         assert!(reminder.starts_with(crate::prompt::REMINDER_TAG));
         assert_eq!(reminder.matches("This session is a task").count(), 1);
-        if crate::board::ensure(&task.cwd).is_some() {
-            assert_eq!(reminder.matches("Coordination board:").count(), 1);
-        }
         // The system prompt stays the one every session shares.
         let o = task.claude_options();
         assert_eq!(o.append_prompt.as_deref(), Some(crate::prompt::PARTNER));
