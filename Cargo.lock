@@ -251,6 +251,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "dirs 6.0.0",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

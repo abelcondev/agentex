@@ -19,3 +19,4 @@ dirs = "6"
 rusqlite = { version = "0.44", features = ["bundled"] }
 toml = "0.8"
 toml_edit = "0.22"
+regex = "1"
