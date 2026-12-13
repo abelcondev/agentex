@@ -233,12 +233,10 @@ struct AgentexApp {
     /// the session when it ends, so the file goes once it has, and the task
     /// stays out of the list meanwhile.
     deleting: std::collections::HashSet<String>,
-    /// The "New task in worktree" dialog, while it is open or working.
-    task_form: Option<task_worktree::TaskForm>,
+    /// "New worktree" picked in the open fresh task's composer.
+    worktree_draft: Option<task_worktree::WorktreeDraft>,
     /// Task worktrees being checked or removed by End task.
     ending: std::collections::HashSet<PathBuf>,
-    /// Which of the app's dialogs is on top; every dialog marks itself.
-    dialog_top: task_worktree::DialogTop,
     /// The task search field, while it is open.
     sidebar_search: Option<Entity<InputState>>,
     /// The session being renamed in the sidebar, and its name field.
@@ -470,9 +468,8 @@ impl AgentexApp {
             git_header_pending: false,
             git_menu_pending: false,
             deleting: Default::default(),
-            task_form: None,
+            worktree_draft: None,
             ending: Default::default(),
-            dialog_top: Default::default(),
             sidebar_search: None,
             renaming: None,
             nav_back: Vec::new(),
@@ -835,6 +832,11 @@ impl AgentexApp {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_string();
         if text.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        // "New worktree": the prompt goes once the worktree is made.
+        if self.worktree_draft().is_some() {
+            self.create_task_worktree(text, window, cx);
             return;
         }
         // Main is being merged into this task's branch: the prompt stays in
@@ -2405,7 +2407,7 @@ impl Render for AgentexApp {
                 cx.listener(|this, _: &NewSession, window, cx| this.new_task_in(None, window, cx)),
             )
             .on_action(cx.listener(|this, _: &NewWorktreeTask, window, cx| {
-                this.open_task_form(None, window, cx)
+                this.new_worktree_task(None, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenFolder, _, cx| this.open_folder(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))

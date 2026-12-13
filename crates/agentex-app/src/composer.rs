@@ -206,6 +206,7 @@ impl AgentexApp {
                         .max_w(px(720.))
                         .gap_2()
                         .children(self.render_card(cx))
+                        .children(self.render_worktree_status(&style::palette(cx)))
                         .child(self.render_composer(true, narrow, cx)),
                 )
                 .into_any_element();
@@ -338,7 +339,8 @@ impl AgentexApp {
             .children(self.render_popup(home, cx))
     }
 
-    /// The project picker and git branch over the home screen's composer.
+    /// Over the home screen's composer: the project picker, then where the
+    /// task works (here, or a new worktree) and on what branch.
     fn render_project_strip(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let current = self.cwd.clone();
@@ -389,7 +391,10 @@ impl AgentexApp {
                                         .map(|folder| folder.key.clone())
                                         == target_key;
                                     if !same {
-                                        this.new_task_in(Some(target.clone()), window, cx)
+                                        // The checkout choice carries over.
+                                        let worktree = this.worktree_draft().is_some();
+                                        this.new_task_in(Some(target.clone()), window, cx);
+                                        this.set_worktree_mode(worktree, cx);
                                     }
                                 });
                             }),
@@ -411,20 +416,7 @@ impl AgentexApp {
             .border_b_1()
             .border_color(p.border)
             .child(picker)
-            .children(
-                self.git_header
-                    .as_ref()
-                    .and_then(|(cwd, h)| (cwd == &self.cwd).then(|| h.branch.clone()))
-                    .map(|branch| {
-                        h_flex()
-                            .gap_1p5()
-                            .px_2()
-                            .text_sm()
-                            .text_color(p.muted)
-                            .child(Icon::new(Lucide::GitBranch).small())
-                            .child(div().max_w(px(220.)).truncate().child(branch))
-                    }),
-            )
+            .child(self.render_worktree_select(p, cx))
     }
 
     /// The row under the prompt.

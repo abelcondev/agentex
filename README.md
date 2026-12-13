@@ -369,8 +369,11 @@ conversation rewind the prompt goes back into the message box. In the CLI,
 To run several tasks at once without them touching each other or your
 checkout, start each in its own git worktree:
 
-- App: **New task in worktree** (⇧⌘N, or a project's ⋯ menu), paste the
-  ticket or describe the task, **Start task** (⌘↵).
+- App: pick **New worktree** instead of **Local** above the home composer
+  (or open a chat with it picked: **New task in worktree**, ⇧⌘N, or a
+  project's ⋯ menu), then paste the ticket or describe the task and send.
+  The worktree is made when you send; leaving the chat before it's ready
+  removes it again.
 - CLI: `agentex --task "TEXT"` (`--task -` reads the text from stdin).
 
 agentex fetches `origin`, adds a worktree on a new branch from the remote's
