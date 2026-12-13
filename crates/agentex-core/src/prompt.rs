@@ -63,12 +63,17 @@ Leave the merge to the user, and push only this branch, without force: other bra
 If the repository has no remote or gh can't reach it, stop at verified commits and say so.";
 
 /// The definition of done for a task session on `branch`, as a context
-/// section (starting with a blank line). Only the main agent of a session
-/// whose folder is a task worktree gets it ([`crate::worktree::task_branch`]),
-/// in its session context or first prompt, never in the system prompt,
-/// which stays the same for every session.
-pub fn task_section(branch: &str) -> String {
-    format!("\n\n{}", TASK.replace("{branch}", branch))
+/// section (starting with a blank line), with the repository's
+/// coordination board when there is one ([`crate::board::ensure`]). Only
+/// the main agent of a session whose folder is a task worktree gets it
+/// ([`crate::worktree::task_branch`]), in its session context or first
+/// prompt, never in the system prompt, which stays the same for every
+/// session.
+pub fn task_section(branch: &str, board: Option<&Path>) -> String {
+    let board = board
+        .map(|p| format!("\n\n{}", crate::board::line(p)))
+        .unwrap_or_default();
+    format!("\n\n{}{board}", TASK.replace("{branch}", branch))
 }
 
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
