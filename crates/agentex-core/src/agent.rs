@@ -1840,15 +1840,36 @@ impl Agent {
         }
     }
 
+    /// Whether it has the session control tools: a main agent, not a
+    /// session another one controls.
+    pub(crate) fn has_session_tools(&self) -> bool {
+        self.subagent.is_none() && self.session_tools
+    }
+
+    /// wait_sessions, which runs without the agent: the Claude Code bridge
+    /// answers it when it is done.
+    pub(crate) fn wait_sessions(
+        &self,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> impl std::future::Future<Output = anyhow::Result<String>> + Send + 'static {
+        let control = self.control.clone();
+        async move {
+            Ok(serde_json::to_string_pretty(
+                &control.wait(&input, &cancel).await?,
+            )?)
+        }
+    }
+
     /// Runs a session control tool (see [`crate::control`]).
-    async fn session_tool(
+    pub(crate) async fn session_tool(
         &mut self,
         name: &str,
         input: &Value,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> anyhow::Result<String> {
-        if self.subagent.is_some() || !self.session_tools {
+        if !self.has_session_tools() {
             anyhow::bail!("Session control is unavailable in this execution context.");
         }
         let own = self.session_id.clone();
@@ -1865,9 +1886,7 @@ impl Agent {
                 control::list(&self.control, &self.cwd, (&own, &title), input)
             }
             control::READ => control::read(&self.control, &self.cwd, &own, input),
-            control::WAIT => Ok(serde_json::to_string_pretty(
-                &self.control.wait(input, cancel).await?,
-            )?),
+            control::WAIT => self.wait_sessions(input.clone(), cancel.clone()).await,
             control::CREATE => {
                 let prompt = control::str_arg(input, "prompt")?.to_string();
                 let isolated = crate::isolation::requested(input)?;
@@ -2834,7 +2853,7 @@ impl Agent {
     /// the user before the user is asked. A PermissionRequest hook may
     /// change `input`.
     #[allow(clippy::too_many_arguments)]
-    async fn check_permission(
+    pub(crate) async fn check_permission(
         &mut self,
         name: &str,
         input: &mut Value,

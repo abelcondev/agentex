@@ -532,10 +532,7 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
     args.push(mcp_config(&options.mcp_servers, options.bridge).to_string());
     args.extend(["--disallowedTools".into(), "Agent".into()]);
     if options.bridge {
-        args.extend([
-            "--allowedTools".into(),
-            format!("{},{}", crate::bridge::AGENT, crate::bridge::SEND),
-        ]);
+        args.extend(["--allowedTools".into(), crate::bridge::allowed()]);
     }
     let model = options.model.trim();
     if !model.is_empty() && model != "default" {
@@ -1475,7 +1472,11 @@ pub fn translate(name: &str, input: &Value) -> (String, Value) {
         crate::bridge::SEND => crate::subagents::SEND_TOOL,
         "BashOutput" => "bash_output",
         "KillShell" | "KillBash" => "kill_shell",
-        other => return (other.to_string(), input),
+        // The bridge's session control tools, under agentex's names.
+        other => match crate::bridge::control_tool(other) {
+            Some(tool) => tool,
+            None => return (other.to_string(), input),
+        },
     };
     (name.to_string(), input)
 }
@@ -1835,13 +1836,18 @@ impl Agent {
     }
 
     /// The bridge's tools: agentex's `agent`, listing this project's agent
-    /// types, and `send_message`.
+    /// types, and `send_message`; and the session control tools, for a
+    /// session that has them.
     fn bridge_tools(&self) -> Vec<crate::provider::ToolSpec> {
         let catalog = crate::subagents::discover(&self.cwd);
-        vec![
+        let mut tools = vec![
             catalog.agent_spec(&crate::tools::specs()),
             crate::subagents::send_spec(),
-        ]
+        ];
+        if self.has_session_tools() {
+            tools.extend(crate::control::specs());
+        }
+        tools
     }
 
     /// Answers a message to the bridge: at once, or when the subagent it
@@ -1862,7 +1868,43 @@ impl Agent {
                 tool_use_id,
             } => {
                 let call_id = tool_use_id.clone().unwrap_or_default();
-                let outcome = if tool == crate::subagents::SEND_TOOL {
+                let outcome = if crate::control::is_tool(&tool) {
+                    let mut input = input;
+                    let summary = crate::tools::summarize_in(&tool, &input, &self.cwd);
+                    // Asked here, as agentex's engine asks: Claude Code
+                    // runs the bridge's tools without asking.
+                    let refused = self
+                        .check_permission(&tool, &mut input, &summary, None, None, turn.tx, cancel)
+                        .await;
+                    match refused {
+                        Some(reason) => Err(anyhow::anyhow!(reason)),
+                        // It can take minutes: answered when it is done, so
+                        // the process's other requests are answered meanwhile.
+                        None if tool == crate::control::WAIT => {
+                            let wait = self.wait_sessions(input, cancel.clone());
+                            let bridge = turn.bridge.clone();
+                            let generation = self.claude_state.generation;
+                            tokio::spawn(async move {
+                                let (content, is_error) = match wait.await {
+                                    Ok(text) => (text, false),
+                                    Err(e) => (format!("{e:#}"), true),
+                                };
+                                let _ = bridge.send(BridgeDone {
+                                    request_id,
+                                    rpc_id: id,
+                                    done: crate::agent::ForegroundDone {
+                                        content,
+                                        is_error,
+                                        adopted: Default::default(),
+                                    },
+                                    generation,
+                                });
+                            });
+                            return Ok(());
+                        }
+                        None => self.session_tool(&tool, &input, turn.tx, cancel).await,
+                    }
+                } else if tool == crate::subagents::SEND_TOOL {
                     self.send_message(&call_id, &input, turn.tx)
                 } else {
                     match self.bridge_agent(&input, tool_use_id, turn, cancel).await {
@@ -2657,6 +2699,10 @@ impl Agent {
             "ExitPlanMode" => return self.claude_plan(id, input, tx, cancel).await,
             // Planning first is always fine.
             "EnterPlanMode" => return json!({ "behavior": "allow", "updatedInput": input }),
+            // The bridge asks about it, with agentex's rules.
+            n if crate::bridge::control_tool(n).is_some() => {
+                return json!({ "behavior": "allow", "updatedInput": input });
+            }
             _ => {}
         }
         let (name, shown) = translate(req["tool_name"].as_str().unwrap_or(""), &input);
@@ -3012,11 +3058,13 @@ mod tests {
             config["mcpServers"]["agentex"],
             json!({ "type": "sdk", "name": "agentex" })
         );
-        assert!(a.windows(2).any(|w| w
-            == [
-                "--allowedTools",
-                "mcp__agentex__agent,mcp__agentex__send_message"
-            ]));
+        let at = a.iter().position(|x| x == "--allowedTools").unwrap();
+        assert!(
+            a[at + 1].starts_with("mcp__agentex__agent,mcp__agentex__send_message,"),
+            "{}",
+            a[at + 1]
+        );
+        assert!(a[at + 1].contains("mcp__agentex__create_session"));
         assert!(
             a.windows(2)
                 .any(|w| w == ["--permission-mode", "bypassPermissions"])
@@ -3037,6 +3085,10 @@ mod tests {
         assert_eq!(i["path"], "x");
         assert_eq!(translate("Bash", &json!({})).0, "bash");
         assert_eq!(translate("mcp__x__y", &json!({ "q": 1 })).0, "mcp__x__y");
+        assert_eq!(
+            translate("mcp__agentex__wait_sessions", &json!({})).0,
+            "wait_sessions"
+        );
     }
 
     #[test]
