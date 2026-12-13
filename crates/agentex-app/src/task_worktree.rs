@@ -190,70 +190,110 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// The "Local / New worktree" select in the home composer's strip and,
-    /// in "New worktree" mode, the branch the task gets.
-    pub(crate) fn render_worktree_select(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let draft = self.worktree_draft();
-        let this = cx.entity().downgrade();
-        let on = draft.is_some();
-        let select = Button::new("worktree-mode")
-            .ghost()
-            .small()
-            .icon(if on {
-                Lucide::FolderGit2
-            } else {
-                Lucide::Folder
-            })
-            .label(if on { "New worktree" } else { "Local" })
-            .dropdown_caret(true)
-            .disabled(self.creating_worktree())
-            .tooltip(if on {
-                "Work in a new worktree on its own branch"
-            } else {
-                "Work in this folder"
-            })
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.check_side(Side::Right).min_w(px(200.));
-                for (value, label, icon) in [
-                    (false, "Local", Lucide::Folder),
-                    (true, "New worktree", Lucide::FolderGit2),
-                ] {
-                    let this = this.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .icon(icon)
-                            .checked(value == on)
-                            .on_click(move |_, _, cx| {
-                                let _ =
-                                    this.update(cx, |this, cx| this.set_worktree_mode(value, cx));
-                            }),
-                    );
-                }
-                menu
-            });
-        let branch = match draft {
-            Some(d) => Some(match &d.base {
-                Some(base) => format!("new branch from {base}"),
-                None => "new branch".to_string(),
-            }),
-            None => self
+    /// The composer's checkout chip: where the chat works, as an icon
+    /// (`FolderGit` for a worktree, `Monitor` for the project folder
+    /// itself) and the branch. On a fresh chat (`pick`) its menu picks
+    /// local or a new worktree; afterwards it shows the full branch and path
+    /// and offers to open or copy the folder. It never switches branches.
+    pub(crate) fn render_checkout_chip(
+        &self,
+        pick: bool,
+        narrow: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let draft = self.worktree_draft().filter(|_| pick);
+        let linked = self.worktrees.linked(&self.cwd);
+        let worktree = draft.is_some() || linked.is_some();
+        let branch = match (draft, &linked) {
+            (Some(_), _) => Some("new branch".to_string()),
+            (None, Some(w)) => Some(w.branch.clone()),
+            // The live header, else the branch the last refresh saw.
+            (None, None) => self
                 .git_header
                 .as_ref()
-                .and_then(|(cwd, h)| (cwd == &self.cwd).then(|| h.branch.clone())),
+                .and_then(|(cwd, h)| (cwd == &self.cwd).then(|| h.branch.clone()))
+                .or_else(|| {
+                    self.worktrees
+                        .info(&self.cwd)
+                        .and_then(|f| f.branch.clone())
+                }),
+        }
+        .filter(|b| !b.is_empty());
+        let icon = checkout_icon(worktree);
+        let path = self.cwd.display().to_string();
+        let tooltip = match (draft, &branch) {
+            (Some(d), _) => format!(
+                "A new branch from {}, in its own folder",
+                d.base.as_deref().unwrap_or("the main branch")
+            ),
+            (None, Some(b)) => format!("{b}\n{path}"),
+            (None, None) => path.clone(),
         };
-        h_flex()
-            .gap_2()
-            .child(select)
-            .children(branch.map(|branch| {
-                h_flex()
-                    .gap_1p5()
-                    .px_2()
-                    .text_sm()
-                    .text_color(p.muted)
-                    .child(Icon::new(Lucide::GitBranch).small())
-                    .child(div().max_w(px(260.)).truncate().child(branch))
-            }))
-            .into_any_element()
+        let mut chip = Button::new("checkout-chip")
+            .ghost()
+            .small()
+            .icon(icon)
+            .tooltip(tooltip);
+        if !narrow && let Some(b) = &branch {
+            chip = chip.label(short_branch(b, CHIP_BRANCH_CHARS));
+        }
+        let this = cx.entity().downgrade();
+        let chip = if pick {
+            let on = draft.is_some();
+            chip.dropdown_caret(!narrow)
+                .disabled(self.creating_worktree())
+                .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                    let mut menu = menu.check_side(Side::Right).min_w(px(200.));
+                    for (value, label) in [(false, "Local"), (true, "New worktree")] {
+                        let this = this.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label)
+                                .icon(checkout_icon(value))
+                                .checked(value == on)
+                                .on_click(move |_, _, cx| {
+                                    let _ = this
+                                        .update(cx, |this, cx| this.set_worktree_mode(value, cx));
+                                }),
+                        );
+                    }
+                    menu
+                })
+        } else {
+            let dir = self.cwd.clone();
+            // A worktree removed since: nothing to open there.
+            let gone = linked.as_ref().is_some_and(|w| !w.exists);
+            chip.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
+                let faint = style::palette(cx).muted;
+                let mut menu = menu.min_w(px(260.)).max_w(px(420.));
+                if let Some(b) = branch.clone() {
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| div().text_sm().child(b.clone()))
+                            .icon(Lucide::GitBranch)
+                            .disabled(true),
+                    );
+                }
+                let shown = path.clone();
+                let (open, copy) = (dir.clone(), path.clone());
+                menu.item(
+                    PopupMenuItem::element(move |_, _| {
+                        div().text_xs().text_color(faint).child(shown.clone())
+                    })
+                    .icon(icon)
+                    .disabled(true),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Open folder")
+                        .icon(Lucide::FolderOpen)
+                        .disabled(gone)
+                        .on_click(move |_, _, cx| cx.open_with_system(&open)),
+                )
+                .item(PopupMenuItem::new("Copy path").icon(Lucide::Copy).on_click(
+                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())),
+                ))
+            })
+        };
+        chip.into_any_element()
     }
 
     /// Over the home composer: the worktree being made, or why it wasn't.
@@ -451,5 +491,46 @@ impl AgentexApp {
             });
         })
         .detach();
+    }
+}
+
+/// How many characters of a branch the composer chip shows.
+const CHIP_BRANCH_CHARS: usize = 28;
+
+/// Where a chat works, as an icon: its own worktree, or the project folder.
+pub(crate) fn checkout_icon(worktree: bool) -> Lucide {
+    if worktree {
+        Lucide::FolderGit
+    } else {
+        Lucide::Monitor
+    }
+}
+
+/// `branch` cut to `max` characters, ending in "…" when cut.
+fn short_branch(branch: &str, max: usize) -> String {
+    if branch.chars().count() <= max {
+        return branch.to_string();
+    }
+    let kept: String = branch.chars().take(max.saturating_sub(1)).collect();
+    format!("{kept}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checkout_icon, short_branch};
+    use crate::icons::Lucide;
+
+    #[test]
+    fn long_branches_are_cut_with_an_ellipsis() {
+        assert_eq!(short_branch("main", 28), "main");
+        assert_eq!(short_branch("abcdef", 6), "abcdef");
+        assert_eq!(short_branch("abcdefg", 6), "abcde…");
+        assert_eq!(short_branch("ñandú-ñandú", 5).chars().count(), 5);
+    }
+
+    #[test]
+    fn worktrees_and_local_folders_have_their_own_icons() {
+        assert!(matches!(checkout_icon(true), Lucide::FolderGit));
+        assert!(matches!(checkout_icon(false), Lucide::Monitor));
     }
 }

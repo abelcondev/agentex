@@ -329,7 +329,7 @@ impl AgentexApp {
                             },
                         ),
                     ))
-                    .child(self.render_composer_bar(&p, narrow, cx)),
+                    .child(self.render_composer_bar(&p, home, narrow, cx)),
             );
         div()
             .key_context(context.as_str())
@@ -339,8 +339,7 @@ impl AgentexApp {
             .children(self.render_popup(home, cx))
     }
 
-    /// Over the home screen's composer: the project picker, then where the
-    /// task works (here, or a new worktree) and on what branch.
+    /// Over the home screen's composer: the project picker.
     fn render_project_strip(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
         let current = self.cwd.clone();
@@ -416,13 +415,13 @@ impl AgentexApp {
             .border_b_1()
             .border_color(p.border)
             .child(picker)
-            .child(self.render_worktree_select(p, cx))
     }
 
     /// The row under the prompt.
     fn render_composer_bar(
         &self,
         p: &Palette,
+        home: bool,
         narrow: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -658,6 +657,10 @@ impl AgentexApp {
                     .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
             )
             .child(mode_menu)
+            .child(shrink_button(
+                self.render_checkout_chip(home, narrow, cx),
+                narrow,
+            ))
             .child(div().flex_1().min_w_0())
             .when(self.running, |row| {
                 row.child(shrink_button(
