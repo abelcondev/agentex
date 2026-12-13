@@ -4358,6 +4358,8 @@ pub struct SessionHandle {
     closing: Arc<AtomicBool>,
     claude_tasks: crate::claude_code::Background,
     tasks_changed: crate::tasks::Signal,
+    /// The sessions it started or messaged with the session tools.
+    control: Control,
 }
 
 /// The turn the session loop is in: the token that stops it and, for that
@@ -4421,6 +4423,7 @@ impl SessionHandle {
         let flag = working.clone();
         let stop = closing.clone();
         let claude_tasks = agent.claude_state.background.clone();
+        let control = agent.control.clone();
         let signal = crate::tasks::Signal::default();
         shells.set_signal(signal.clone());
         subagents.set_signal(signal.clone());
@@ -4683,6 +4686,7 @@ impl SessionHandle {
                 closing,
                 claude_tasks,
                 tasks_changed: signal,
+                control,
             },
             ev_rx,
         )
@@ -4776,6 +4780,31 @@ impl SessionHandle {
     /// it before reading `background_busy`, so no change is missed.
     pub fn background_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.claude_tasks.watch()
+    }
+
+    /// Whether a session this one started or messaged (create_session,
+    /// send_to_session) is still running, has prompts queued or waits for
+    /// the user. Not part of [`Self::background_busy`]: those sessions
+    /// don't report back in a turn of this one.
+    pub fn sessions_running(&self) -> bool {
+        self.control.running()
+    }
+
+    /// Changes when one of those sessions starts or ends a turn: take it
+    /// before reading [`Self::sessions_running`].
+    pub fn sessions_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.control.changes()
+    }
+
+    /// What those sessions spent while running here. Their usage is saved
+    /// in their own session files, not in this one's.
+    pub fn sessions_usage(&self) -> Usage {
+        self.control.usage()
+    }
+
+    /// Stops the running turns of those sessions.
+    pub fn cancel_sessions(&self) {
+        self.control.cancel_all();
     }
 
     /// Whether a background shell still runs: when it ends, a turn tells the
