@@ -2,6 +2,8 @@
 
 Acordado el 2026-12-10. Sustituye el plan de la épica #212 (#213–#221).
 
+> Actualización (#272, 2026-12-13): agentex ya no tiene subagentes propios. Se quitaron el tool `agent` y `send_message`, los tipos Explore, general-purpose y reviewer, los agentes custom y de plugins, `/review`, los topes de subagentes (`[limits]`), el aislamiento en worktree y los modelos por agente (`[agents]`, Settings › Agents). En Claude Code delega Claude con su propio tool `Agent`; en los proveedores API no hay tool de subagente. El modelo es del chat y se cambia a mitad de sesión. Las filas de abajo sobre subagentes, reviewer, topes y aislamiento quedan como historia.
+
 ## Por qué cambiamos de rumbo
 
 Hasta ahora fuimos sumando estructura alrededor del modelo: un orquestador "partner" que delega por obligación, roles fijos (Explore, Implementer, reviewer, consultant), un pipeline `/expert` copiado de ZCode y, en la épica #212, un clasificador FIX/CHANGE, un almacén de planes, un contrato para implementers y un verifier en subagente.
