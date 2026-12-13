@@ -51,6 +51,12 @@ pub struct Session {
     /// session that runs on one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_session: Option<String>,
+    /// For a session `create_session` started in a task worktree of its own
+    /// (`isolation: "worktree"`): the folder of the session that created
+    /// it. Its `cwd` is the worktree, so this is what keeps it one of that
+    /// workspace's sessions for the session control tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<PathBuf>,
 }
 
 /// A session without its history, for listings.
@@ -210,17 +216,44 @@ pub fn remove(id: &str) -> Result<()> {
 /// Saved sessions, most recently updated first; only those for `cwd` if given.
 /// Unreadable files are skipped.
 pub fn list(cwd: Option<&Path>) -> Vec<SessionMeta> {
-    let Ok(entries) = std::fs::read_dir(sessions_dir()) else {
-        return Vec::new();
-    };
-    let mut out: Vec<SessionMeta> = entries
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+    let mut out: Vec<SessionMeta> = read_all()
+        .into_iter()
         .filter(|m: &SessionMeta| cwd.is_none_or(|c| m.cwd == c))
         .collect();
     out.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
     out
+}
+
+/// The saved sessions of the workspace `cwd`, as the session control tools
+/// see it: those in `cwd`, and those a session there created in a worktree
+/// of their own (see [`Session::workspace`]). Most recently updated first.
+pub fn list_workspace(cwd: &Path) -> Vec<SessionMeta> {
+    #[derive(Deserialize)]
+    struct Entry {
+        #[serde(flatten)]
+        meta: SessionMeta,
+        #[serde(default)]
+        workspace: Option<PathBuf>,
+    }
+    let mut out: Vec<SessionMeta> = read_all()
+        .into_iter()
+        .filter(|e: &Entry| e.meta.cwd == cwd || e.workspace.as_deref() == Some(cwd))
+        .map(|e| e.meta)
+        .collect();
+    out.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+    out
+}
+
+/// Every saved session as `T`; unreadable files are skipped.
+fn read_all<T: serde::de::DeserializeOwned>() -> Vec<T> {
+    let Ok(entries) = std::fs::read_dir(sessions_dir()) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+        .collect()
 }
 
 /// The most recently updated session for `cwd`.
@@ -354,6 +387,7 @@ mod tests {
             rewind_notices: Vec::new(),
             todos: Vec::new(),
             engine_session: None,
+            workspace: None,
         };
         assert_eq!(s.title, "fix the bug");
         s.save().unwrap();
@@ -372,6 +406,24 @@ mod tests {
         assert!(list(Some(Path::new("/elsewhere"))).is_empty());
         assert_eq!(latest(Path::new("/tmp/proj")).unwrap().id, s.id);
         assert!(Session::load("../etc").is_err());
+
+        // A session created in a worktree of its own stays one of its
+        // creator's workspace, and keeps that across a save.
+        let mut t = s.clone();
+        t.id = new_id();
+        t.cwd = PathBuf::from("/tmp/proj-fix-it");
+        t.workspace = Some(PathBuf::from("/tmp/proj"));
+        t.save().unwrap();
+        let back = Session::load(&t.id).unwrap();
+        assert_eq!(back.workspace.as_deref(), Some(Path::new("/tmp/proj")));
+        let ids: Vec<String> = list_workspace(Path::new("/tmp/proj"))
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        assert!(ids.contains(&s.id) && ids.contains(&t.id), "{ids:?}");
+        assert_eq!(list(Some(Path::new("/tmp/proj"))).len(), 1);
+        assert_eq!(list_workspace(Path::new("/tmp/proj-fix-it")).len(), 1);
+        assert!(list_workspace(Path::new("/elsewhere")).is_empty());
         assert!(dir.join("sessions").is_dir());
     }
 }

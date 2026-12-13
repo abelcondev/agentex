@@ -342,6 +342,19 @@ fn plural(n: usize, what: &str) -> String {
     }
 }
 
+/// Whether a tool call's `isolation` asks for a worktree: `"worktree"`, or
+/// nothing (absent or empty) for none. Shared by the `agent` tool and
+/// `create_session`.
+pub(crate) fn requested(input: &serde_json::Value) -> anyhow::Result<bool> {
+    use serde_json::Value;
+    Ok(match &input["isolation"] {
+        Value::Null => false,
+        Value::String(s) if s.trim().is_empty() => false,
+        Value::String(s) if s.trim() == "worktree" => true,
+        other => anyhow::bail!("Unknown isolation: {other}. The only isolation is \"worktree\"."),
+    })
+}
+
 /// [`create`] off the async runtime's threads.
 pub(crate) async fn create_async(
     cwd: PathBuf,

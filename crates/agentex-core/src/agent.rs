@@ -398,6 +398,9 @@ pub struct Agent {
     /// The engine's own id for the conversation (Claude Code's session id),
     /// to resume it.
     pub(crate) engine_session: Option<String>,
+    /// The folder of the session that created this one in a task worktree
+    /// of its own; see [`Session::workspace`].
+    pub(crate) workspace: Option<PathBuf>,
     /// For a subagent on Claude Code: its prompt and tools.
     pub(crate) claude_subagent: crate::claude_code::Options,
     /// What it keeps of Claude Code besides the process: its background
@@ -496,6 +499,7 @@ impl Agent {
             session_tools: true,
             claude: None,
             engine_session: None,
+            workspace: None,
             claude_subagent: Default::default(),
             claude_state: Default::default(),
             closing: Arc::new(AtomicBool::new(false)),
@@ -612,6 +616,7 @@ impl Agent {
         agent.checkpoints = session.checkpoints;
         agent.rewind_notices = session.rewind_notices;
         agent.engine_session = session.engine_session;
+        agent.workspace = session.workspace;
         agent
     }
 
@@ -669,6 +674,7 @@ impl Agent {
             rewind_notices: self.rewind_notices.clone(),
             todos: self.state.todos.clone(),
             engine_session: self.engine_session.clone(),
+            workspace: self.workspace.clone(),
         }
     }
 
@@ -1846,6 +1852,7 @@ impl Agent {
             )?),
             control::CREATE => {
                 let prompt = control::str_arg(input, "prompt")?.to_string();
+                let isolated = crate::isolation::requested(input)?;
                 let mut provider = self.provider.clone();
                 if let Some(m) = input["model"]
                     .as_str()
@@ -1855,24 +1862,56 @@ impl Agent {
                     let config = crate::config::Config::load()?;
                     provider = crate::slash::resolve(&config, &self.provider, m);
                 }
-                let mut agent = self.sibling(Agent::new(provider, self.cwd.clone()));
+                // A task session: its own worktree and branch, which make
+                // it one (see [`Self::task`]).
+                let made = if isolated {
+                    Some(control::task_worktree(self.cwd.clone(), prompt.clone()).await?)
+                } else {
+                    None
+                };
+                let cwd = made.as_ref().map_or(&self.cwd, |m| &m.path).clone();
+                let mut agent = self.sibling(Agent::new(provider, cwd));
+                agent.workspace = made.is_some().then(|| self.cwd.clone());
                 agent.mode = match self.mode {
                     Mode::Plan => self.pre_plan_mode,
                     m => m,
                 };
                 let id = agent.session_id.clone();
                 let title = session::title_from(&[Message::user_text(prompt.clone())]);
-                let (command, delivery) = self.control.launch(agent, title, prompt, tx.clone())?;
-                Ok(control::admitted(&id, &command, delivery, true))
+                match self.control.launch(agent, title, prompt, tx.clone()) {
+                    Ok((command, delivery)) => Ok(control::admitted(
+                        &id,
+                        &command,
+                        delivery,
+                        true,
+                        made.as_ref(),
+                    )),
+                    Err(e) => {
+                        // Nothing ran in it: take it away again.
+                        if let Some(made) = made {
+                            let _ = tokio::task::spawn_blocking(move || {
+                                crate::worktree::discard(&made)
+                            })
+                            .await;
+                        }
+                        Err(e)
+                    }
+                }
             }
             control::SEND => {
                 let id = target()?;
                 not_own(id, "send to")?;
                 let prompt = control::str_arg(input, "prompt")?.to_string();
                 if let Some((command, delivery)) = self.control.submit(id, prompt.clone()) {
-                    return Ok(control::admitted(id, &command, delivery, false));
+                    return Ok(control::admitted(id, &command, delivery, false, None));
                 }
                 let saved = control::load(id, &self.cwd)?;
+                if !saved.cwd.is_dir() {
+                    anyhow::bail!(
+                        "session {id}'s folder {} is gone (its task may have ended), so it can't run again",
+                        saved.cwd.display()
+                    );
+                }
                 let provider = match crate::config::Config::load()
                     .ok()
                     .and_then(|c| c.providers.get(&saved.provider).cloned())
@@ -1889,7 +1928,7 @@ impl Agent {
                 let title = saved.title.clone();
                 let agent = self.sibling(Agent::resume(saved, provider));
                 let (command, delivery) = self.control.launch(agent, title, prompt, tx.clone())?;
-                Ok(control::admitted(id, &command, delivery, false))
+                Ok(control::admitted(id, &command, delivery, false, None))
             }
             control::FORK => {
                 if self.closing.load(Ordering::SeqCst) {
@@ -4140,12 +4179,7 @@ pub(crate) fn parse_launch(input: &Value, catalog: &subagents::Catalog) -> anyho
             names.join(", ")
         )
     })?;
-    let isolated = match &input["isolation"] {
-        Value::Null => false,
-        Value::String(s) if s.trim().is_empty() => false,
-        Value::String(s) if s.trim() == "worktree" => true,
-        other => anyhow::bail!("Unknown isolation: {other}. The only isolation is \"worktree\"."),
-    };
+    let isolated = crate::isolation::requested(input)?;
     Ok(Launch {
         isolated,
         description: input["description"]

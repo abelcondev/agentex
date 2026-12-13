@@ -54,6 +54,10 @@ pub fn read_only(name: &str) -> bool {
 /// ZCode's instructions for every session control tool.
 const RULES: &str = "\n\nTarget an existing session by its sessionId. When you do not know the id, find it with list_sessions by title substring; never infer identity from a title or a path.\nCreate or send work only when authorized by the user or an existing delegation. Keep the target session's permissions; this tool never approves its later permission requests.\nAccepted or queued means admitted, not completed. Wait for the returned operation, and surface needs_attention to the user.";
 
+/// The `isolation` parameter of create_session, worded like the `agent`
+/// tool's ([`crate::subagents::ISOLATION_DESCRIPTION`]).
+pub(crate) const ISOLATION_DESCRIPTION: &str = "Set to \"worktree\" to start the session as a task: in a new git worktree on a branch of its own from the remote's default branch (origin/main, fetched first; your HEAD when there is no origin), so its edits can't collide with yours or with other sessions' (useful for sessions that work in parallel). It starts from what is on origin, not from your uncommitted or unpushed work. It runs as a task session: it carries its prompt to a pull request on its branch, its file edits and shell commands happen in the worktree, and the worktree stays until the task is ended. The result gives the worktree path and branch.";
+
 const SESSION_ID: &str = "The target session id, as list_sessions or another tool result gave it. Take it from a tool result or the user, never invent one.";
 
 pub(crate) fn specs() -> Vec<ToolSpec> {
@@ -112,7 +116,8 @@ pub(crate) fn specs() -> Vec<ToolSpec> {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string", "description": "The first prompt of the new session." },
-                    "model": { "type": "string", "description": "A model, either a model of the current provider or `provider/model`. Omit it to use this session's model." }
+                    "model": { "type": "string", "description": "A model, either a model of the current provider or `provider/model`. Omit it to use this session's model." },
+                    "isolation": { "type": "string", "enum": ["worktree"], "description": ISOLATION_DESCRIPTION }
                 },
                 "required": ["prompt"],
                 "additionalProperties": false
@@ -194,6 +199,9 @@ pub fn summarize(name: &str, input: &Value) -> String {
     match name {
         LIST => s("query"),
         READ => format!("{} ({})", s("sessionId"), s("view")),
+        CREATE if input["isolation"].as_str() == Some("worktree") => {
+            format!("{} (worktree)", short(s("prompt")))
+        }
         CREATE => short(s("prompt")),
         FORK => format!("{} at {}", s("sessionId"), s("atMessage")),
         SEND => format!("to {}: {}", s("sessionId"), short(s("prompt"))),
@@ -731,7 +739,7 @@ pub(crate) fn list(
     let (own, own_title) = own;
     let (offset, limit) = page(input)?;
     let query = input["query"].as_str().unwrap_or_default().to_lowercase();
-    let saved = session::list(Some(cwd));
+    let saved = session::list_workspace(cwd);
     let mut rows: Vec<Value> = Vec::new();
     let mut row = |id: &str, title: &str, updated: Option<u64>| {
         if !title.to_lowercase().contains(&query) {
@@ -773,10 +781,11 @@ pub(crate) fn list(
     Ok(serde_json::to_string_pretty(&out)?)
 }
 
-/// Loads session `id`, which must belong to the workspace `cwd`.
+/// Loads session `id`, which must belong to the workspace `cwd`: run there,
+/// or created from there in a worktree of its own.
 pub(crate) fn load(id: &str, cwd: &std::path::Path) -> Result<Session> {
     let s = Session::load(id)?;
-    if s.cwd != cwd {
+    if s.cwd != cwd && s.workspace.as_deref() != Some(cwd) {
         bail!(
             "session {id} belongs to another workspace ({}); only this workspace's sessions can be controlled",
             s.cwd.display()
@@ -964,21 +973,69 @@ pub(crate) fn fork(parent: &Session, at: &str) -> Result<Session> {
         rewind_notices: vec![session::fork_notice_at(&parent.id, at)],
         todos: Vec::new(),
         engine_session: None,
+        workspace: parent.workspace.clone(),
         history,
     })
 }
 
-/// The result of create_session or send_to_session.
-pub(crate) fn admitted(id: &str, command: &str, delivery: &str, created: bool) -> String {
+/// create_session's `isolation: "worktree"`: a task worktree for a session
+/// whose first prompt is `prompt`, from the repository holding `cwd`, made
+/// and recorded as a task's ([`crate::worktree::create`] and
+/// [`crate::worktree::record`]), so the session in it is a task session.
+pub(crate) async fn task_worktree(
+    cwd: std::path::PathBuf,
+    prompt: String,
+) -> Result<crate::worktree::Created> {
+    use crate::worktree;
+    // Unit tests leave the user's config out.
+    let root = (!cfg!(test)).then(crate::config::worktrees_dir).flatten();
+    tokio::task::spawn_blocking(move || {
+        if worktree::Repo::of(&cwd).is_err() {
+            bail!(
+                "isolation \"worktree\" needs a git repository, and {} is not in one; create the session without isolation",
+                cwd.display()
+            );
+        }
+        let made = worktree::create(&cwd, &prompt, root.as_deref())
+            .map_err(|e| anyhow!("could not make the session's worktree: {e}"))?;
+        if let Ok(main) = worktree::main_checkout(&made.path) {
+            worktree::record(&made.path, &main, &made.branch);
+        }
+        Ok(made)
+    })
+    .await
+    .map_err(|e| anyhow!("could not make the session's worktree: {e}"))?
+}
+
+/// The result of create_session or send_to_session; `worktree` is the task
+/// worktree create_session made for the session.
+pub(crate) fn admitted(
+    id: &str,
+    command: &str,
+    delivery: &str,
+    created: bool,
+    worktree: Option<&crate::worktree::Created>,
+) -> String {
     let operation = json!({ "sessionId": id, "commandId": command });
     let v = if created {
-        json!({
+        let mut v = json!({
             "creation": "created",
             "firstInput": "accepted",
             "delivery": delivery,
             "sessionId": id,
             "operation": operation
-        })
+        });
+        if let Some(w) = worktree {
+            v["worktree"] = json!({
+                "path": w.path,
+                "branch": w.branch,
+                "base": w.base,
+            });
+            if let Some(note) = &w.note {
+                v["worktree"]["note"] = note.clone().into();
+            }
+        }
+        v
     } else {
         json!({
             "admission": "accepted",
@@ -1043,6 +1100,7 @@ mod tests {
             rewind_notices: Vec::new(),
             todos: Vec::new(),
             engine_session: None,
+            workspace: None,
         }
     }
 
@@ -1067,6 +1125,42 @@ mod tests {
         for bad in ["m1", "m2", "m4", "m9", "3", "x"] {
             assert!(fork(&p, bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn create_offers_worktree_isolation() {
+        let specs = specs();
+        let create = specs.iter().find(|s| s.name == CREATE).unwrap();
+        let isolation = &create.schema["properties"]["isolation"];
+        assert_eq!(isolation["enum"], json!(["worktree"]));
+        assert!(
+            isolation["description"]
+                .as_str()
+                .unwrap()
+                .contains("origin/main")
+        );
+        assert_eq!(create.schema["required"], json!(["prompt"]));
+        assert_eq!(
+            summarize(
+                CREATE,
+                &json!({ "prompt": "fix it", "isolation": "worktree" })
+            ),
+            "fix it (worktree)"
+        );
+        assert_eq!(summarize(CREATE, &json!({ "prompt": "fix it" })), "fix it");
+    }
+
+    #[tokio::test]
+    async fn a_task_worktree_needs_a_repository() {
+        let dir = std::env::temp_dir().join(format!("agentex-ctl-nogit-{}", session::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let err = task_worktree(dir.clone(), "fix it".into())
+            .await
+            .unwrap_err()
+            .to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("needs a git repository"), "{err}");
+        assert!(err.contains("without isolation"), "{err}");
     }
 
     #[test]
