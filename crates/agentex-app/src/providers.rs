@@ -531,7 +531,7 @@ impl ProvidersPage {
         } else {
             self.message = Some((
                 format!(
-                    "Saved {}. The orchestrator stays {}; change it in Settings › Agents.",
+                    "Saved {}. The main agent stays on {}; change it in Settings › Agents.",
                     display_name(&saved.name),
                     display_name(&self.config.default)
                 ),

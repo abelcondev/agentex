@@ -1,6 +1,6 @@
 //! The bridge that gives a Claude Code session agentex's subagents.
 //!
-//! When the session runs on Claude Code, Claude is the orchestrator and its
+//! When the session runs on Claude Code, Claude is the main agent and its
 //! own `Agent` tool could only start more Claude. agentex turns that tool
 //! off and passes `claude` an in-process MCP server named `agentex` instead
 //! (an SDK server: `{"type": "sdk"}` in `--mcp-config`). Its JSON-RPC
@@ -12,11 +12,6 @@
 //! the subagent like agentex's own `agent` tool does, on the model set for
 //! its type (`[agents]` in the config), with its tool calls shown under the
 //! Claude Code tool row and its permission prompts sent to the user.
-//!
-//! A session that has them (not one another session controls) also gets
-//! agentex's session control tools ([`crate::control`]): `create_session`,
-//! `wait_sessions` and the rest, run by the agentex engine's own code, with
-//! agentex's permission rules and prompts.
 
 use serde_json::{Value, json};
 
@@ -35,20 +30,9 @@ pub fn claude_name(name: &str) -> String {
     format!("{PREFIX}{name}")
 }
 
-/// The session control tool Claude Code's tool `name` is, if it is one.
-pub fn control_tool(name: &str) -> Option<&str> {
-    name.strip_prefix(PREFIX)
-        .filter(|n| crate::control::is_tool(n))
-}
-
-/// The server's tools Claude Code runs without asking (`--allowedTools`):
-/// agentex asks about a session control call itself, with its own rules.
+/// The server's tools Claude Code runs without asking (`--allowedTools`).
 pub fn allowed() -> String {
-    [AGENT.to_string(), SEND.to_string()]
-        .into_iter()
-        .chain(crate::control::TOOLS.iter().map(|t| claude_name(t)))
-        .collect::<Vec<_>>()
-        .join(",")
+    format!("{AGENT},{SEND}")
 }
 
 /// What to do with an `mcp_message`.
@@ -176,18 +160,9 @@ mod tests {
     }
 
     #[test]
-    fn names_of_the_session_tools() {
-        assert_eq!(
-            control_tool("mcp__agentex__create_session"),
-            Some("create_session")
-        );
-        assert_eq!(control_tool("mcp__agentex__agent"), None);
-        assert_eq!(control_tool("create_session"), None);
-        let allowed = allowed();
-        assert!(allowed.starts_with("mcp__agentex__agent,mcp__agentex__send_message,"));
-        for t in crate::control::TOOLS {
-            assert!(allowed.contains(&claude_name(t)), "{allowed}");
-        }
+    fn allowed_tools() {
+        assert_eq!(allowed(), "mcp__agentex__agent,mcp__agentex__send_message");
+        assert_eq!(claude_name("agent"), AGENT);
     }
 
     #[test]

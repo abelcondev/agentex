@@ -273,7 +273,7 @@ async fn run() -> Result<()> {
                      lines typed while the agent works are sent as followup = \"queue\" (the\n\
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
                      commands: /help [command]  /status  /init [notes]  /new  /resume [ID|latest]\n          /continue  /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
-                     /skill [NAME [TASK]]  /workflow [TASK]  /dwf [list|cancel [ID]|resume ID]\n          \
+                     /skill [NAME [TASK]]  /review [focus]\n          \
                      /model [list|provider|provider/model|model]  /effort [list|LEVEL]\n          \
                      /mode [ask|edits|plan|bypass]  /plugins [list|enable|disable ID]"
                 );
@@ -552,17 +552,9 @@ async fn run() -> Result<()> {
                 // Ctrl+C: what still ran is stopped (main kills the shells).
                 println!("\n{RED}[cancelled]{RESET}");
                 session.cancel();
-                session.cancel_sessions();
                 let _ = std::io::stdout().flush();
                 agentex_core::shell::kill_background_shells();
                 std::process::exit(130);
-            }
-            let u = session.sessions_usage();
-            if u != Default::default() {
-                println!(
-                    "{DIM}[sessions it ran: tokens in {} (cached {}) · out {}]{RESET}",
-                    u.input_tokens, u.cache_read_tokens, u.output_tokens
-                );
             }
             break;
         }
@@ -572,8 +564,8 @@ async fn run() -> Result<()> {
 
 /// Background agents and shells report in turns of their own: shows them
 /// until the session is idle with nothing left to report, waiting for the
-/// ones still running (as `claude -p` does), and for the sessions it
-/// started or messaged (create_session, send_to_session) that still run. Returns true on Ctrl+C. Checking between
+/// ones still running (as `claude -p` does). Returns true on Ctrl+C.
+/// Checking between
 /// turns isn't enough: the loop takes the notifications and starts their
 /// turn without a pause, so the queue looks empty while that turn runs.
 async fn finish_background(
@@ -585,21 +577,15 @@ async fn finish_background(
         // Before reading the state: a Claude Code task that ends without a
         // turn changes it with no event.
         let mut changes = session.background_changes();
-        let mut sessions = session.sessions_changes();
         // Read before draining: events are sent before the loop goes idle.
         let idle = !session.working();
         if let Ok(ev) = events.try_recv() {
             show_events(Some(ev), session, events, stdin, None).await?;
-        } else if idle
-            && !session.background_busy()
-            && !session.shells_running()
-            && !session.sessions_running()
-        {
+        } else if idle && !session.background_busy() && !session.shells_running() {
             return Ok(false);
         } else {
             // Working, or a background agent or shell still runs: its end
-            // starts a turn. A session it started ends without one. Ctrl+C
-            // gives up on all of it.
+            // starts a turn. Ctrl+C gives up on all of it.
             tokio::select! {
                 ev = events.recv() => match ev {
                     Some(ev) => show_events(Some(ev), session, events, stdin, None).await?,
@@ -607,7 +593,6 @@ async fn finish_background(
                 },
                 _ = session.idle(), if !idle => {}
                 _ = changes.changed() => {}
-                _ = sessions.changed() => {}
                 r = stdin.read(false) => {
                     if matches!(r?, Read::Interrupt) {
                         return Ok(true);

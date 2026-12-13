@@ -845,7 +845,7 @@ impl AgentexApp {
             cx.notify();
             return;
         }
-        // The composer always talks to the orchestrator: back to the main
+        // The composer always talks to the main agent: back to the main
         // conversation, where its reply shows.
         self.close_agents(0, window, cx);
         // Said here, so the prompt and its images stay in the composer.

@@ -108,10 +108,7 @@ merge_check = "test -f repo-a.txt && test -f repo-b.txt"
         work: root.join("work"),
         keep: false,
     };
-    let g = group::GroupOptions {
-        only: vec![],
-        arm: "e1".into(),
-    };
+    let g = group::GroupOptions { only: vec![] };
     let results = group::run_groups(&opts, &g).unwrap();
     assert_eq!(results.len(), 1);
     let r = &results[0];

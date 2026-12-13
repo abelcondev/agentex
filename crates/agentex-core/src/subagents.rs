@@ -67,15 +67,6 @@ pub(crate) const NEVER: &[&str] = &[
     crate::ask::TOOL,
     crate::plan::ENTER_TOOL,
     crate::plan::EXIT_TOOL,
-    crate::workflow::TOOL,
-    crate::control::LIST,
-    crate::control::READ,
-    crate::control::CREATE,
-    crate::control::FORK,
-    crate::control::SEND,
-    crate::control::WAIT,
-    crate::control::INTERRUPT,
-    crate::control::RENAME,
 ];
 
 const EXPLORE_TOOLS: &[&str] = &[
@@ -667,9 +658,7 @@ struct State {
     wake: Option<mpsc::WeakUnboundedSender<Command>>,
     /// Stops the background runs (on /new, or when the session ends).
     cancel: CancellationToken,
-    /// The workflow runs going on in the background, by run id.
-    workflows: HashMap<String, CancellationToken>,
-    /// Background agents and workflow runs, running or ended, for a UI.
+    /// Background agents, running or ended, for a UI.
     tasks: Vec<Task>,
     /// The background tasks of Claude Code subagents: agent id, description
     /// and the tasks themselves.
@@ -683,32 +672,15 @@ struct State {
     isolated: HashMap<String, String>,
     /// Bumped when the task list changes.
     signal: Option<crate::tasks::Signal>,
-    /// Workflow agents running now: they count toward
-    /// `max_concurrent_subagents` with the registered ones.
-    workflow_agents: usize,
-    /// Bumped by a reset, so a workflow agent from before it doesn't
-    /// uncount one from after.
-    generation: u64,
-    /// Woken when a running subagent stops: workflow agents wait on it for
-    /// a free slot.
-    freed: Arc<tokio::sync::Notify>,
 }
 
 impl State {
-    /// Subagents running: registered ones (in the background or the
-    /// foreground of a turn), and workflow agents.
-    fn running(&self) -> (usize, usize) {
-        let registered = self
-            .slots
+    /// Subagents running, in the background or the foreground of a turn.
+    fn running(&self) -> usize {
+        self.slots
             .values()
             .filter(|s| matches!(s, Slot::Running(_)))
-            .count();
-        (registered, self.workflow_agents)
-    }
-
-    /// Tells the workflow agents waiting for a slot that one may be free.
-    fn freed(&self) {
-        self.freed.notify_waiters();
+            .count()
     }
 
     fn bump(&self) {
@@ -729,23 +701,6 @@ struct Task {
     /// The last thing its run produced, for its row in Tasks when it has no
     /// transcript to open.
     output: String,
-}
-
-/// A workflow agent counted as running: see [`Registry::workflow_agent`].
-pub(crate) struct WorkflowAgent {
-    registry: Registry,
-    generation: u64,
-}
-
-impl Drop for WorkflowAgent {
-    fn drop(&mut self) {
-        let mut s = self.registry.0.lock().unwrap_or_else(|e| e.into_inner());
-        // A reset since it started counted it out already.
-        if s.generation == self.generation {
-            s.workflow_agents = s.workflow_agents.saturating_sub(1);
-            s.freed();
-        }
-    }
 }
 
 impl Registry {
@@ -794,53 +749,18 @@ impl Registry {
         s.cancel = CancellationToken::new();
         s.slots.clear();
         s.done.clear();
-        s.workflows.clear();
         s.calls.clear();
         s.isolated.clear();
         s.tasks.clear();
         s.claude.clear();
         s.shells.clear();
-        s.workflow_agents = 0;
-        s.generation += 1;
-        s.freed();
         s.bump();
     }
 
-    /// Subagents running now: registered ones (in the background or the
-    /// foreground of a turn), and workflow agents.
-    pub fn running_count(&self) -> (usize, usize) {
+    /// Subagents running now, in the background or the foreground of a
+    /// turn.
+    pub fn running_count(&self) -> usize {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).running()
-    }
-
-    /// Waits until fewer than `cap` subagents run in the session, then
-    /// counts a workflow agent as running until the guard is dropped. The
-    /// session's limit is shared: workflow agents wait for a slot, while the
-    /// `agent` tool refuses at once, so nothing waits on itself.
-    pub async fn workflow_agent(&self, cap: usize) -> WorkflowAgent {
-        let freed = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .freed
-            .clone();
-        loop {
-            // Listening before looking: a slot freed in between still wakes it.
-            let notified = freed.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
-                let (registered, workflow) = s.running();
-                if registered + workflow < cap.max(1) {
-                    s.workflow_agents += 1;
-                    return WorkflowAgent {
-                        registry: self.clone(),
-                        generation: s.generation,
-                    };
-                }
-            }
-            notified.await;
-        }
     }
 
     /// The inbox of agent `id` if it is marked running.
@@ -882,7 +802,7 @@ impl Registry {
         s.bump();
     }
 
-    /// Records a run of background agent `id` (or workflow run `id`)
+    /// Records a run of background agent `id`
     /// starting; the token stops it, and so does a reset.
     pub fn start_task(
         &self,
@@ -980,7 +900,6 @@ impl Registry {
             t.info.ended_ms = crate::session::now_ms();
         }
         s.slots.insert(id.to_string(), Slot::Idle(Box::new(agent)));
-        s.freed();
         s.bump();
         Parked::Done(messages, settled)
     }
@@ -1000,7 +919,6 @@ impl Registry {
             t.info.ended_ms = crate::session::now_ms();
         }
         s.slots.remove(id);
-        s.freed();
         if let Some(text) = tell {
             s.done.push(Finished {
                 text,
@@ -1031,7 +949,7 @@ impl Registry {
         }
     }
 
-    /// The background agents and workflow runs, oldest first, with the
+    /// The background agents, oldest first, with the
     /// background tasks of the agents.
     pub fn tasks(&self) -> Vec<crate::tasks::TaskInfo> {
         let s = self.0.lock().unwrap();
@@ -1127,51 +1045,6 @@ impl Registry {
         }
     }
 
-    /// Records workflow run `id` as running; the token stops it.
-    pub fn start_workflow(&self, id: &str, name: &str) -> CancellationToken {
-        let token = self.start_task(id, crate::tasks::TaskKind::Workflow, name);
-        self.0
-            .lock()
-            .unwrap()
-            .workflows
-            .insert(id.to_string(), token.clone());
-        token
-    }
-
-    /// Records that workflow run `id` ended, with the notification for the
-    /// main agent, and wakes the session. Nothing if a reset forgot it.
-    pub fn end_workflow(&self, id: &str, finished: Finished) {
-        let wake = {
-            let mut s = self.0.lock().unwrap();
-            if s.workflows.remove(id).is_none() {
-                return;
-            }
-            s.done.push(finished);
-            s.wake.as_ref().and_then(|w| w.upgrade())
-        };
-        if let Some(w) = wake {
-            let _ = w.send(Command::RunPending);
-        }
-    }
-
-    /// Stops workflow run `id`; false if it isn't running.
-    pub fn cancel_workflow(&self, id: &str) -> bool {
-        match self.0.lock().unwrap().workflows.get(id) {
-            Some(t) => {
-                t.cancel();
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// The workflow runs going on, by id.
-    pub fn running_workflows(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.0.lock().unwrap().workflows.keys().cloned().collect();
-        ids.sort();
-        ids
-    }
-
     /// Marks agent `id` as running now, with `inbox` for the messages that
     /// join it: a background run, or the foreground one of a turn.
     pub fn running(&self, id: &str, inbox: Inbox) {
@@ -1194,23 +1067,20 @@ impl Registry {
     }
 
     /// Whether a subagent may be changing the parent's working tree: one
-    /// runs in it (not in a worktree of its own), a notification is
-    /// waiting, or a workflow runs.
+    /// runs in it (not in a worktree of its own) or a notification is
+    /// waiting.
     pub fn busy_in_tree(&self) -> bool {
         let s = self.0.lock().unwrap();
         s.slots
             .iter()
             .any(|(id, slot)| matches!(slot, Slot::Running(_)) && !s.isolated.contains_key(id))
             || !s.done.is_empty()
-            || !s.workflows.is_empty()
     }
 
     /// Whether any subagent runs in the background.
     pub fn busy(&self) -> bool {
         let s = self.0.lock().unwrap();
-        s.slots.values().any(|s| matches!(s, Slot::Running(_)))
-            || !s.done.is_empty()
-            || !s.workflows.is_empty()
+        s.slots.values().any(|s| matches!(s, Slot::Running(_))) || !s.done.is_empty()
     }
 
     /// Records a background run that stopped: parks its agent, keeps its
@@ -1238,7 +1108,6 @@ impl Registry {
             let f = finished(&mut agent);
             agent.inbox = None;
             s.slots.insert(id.to_string(), Slot::Idle(Box::new(agent)));
-            s.freed();
             s.done.push(f);
             (s.wake.as_ref().and_then(|w| w.upgrade()), messages)
         };
@@ -1260,13 +1129,13 @@ impl Registry {
     /// a stopped one, takes it out and marks it running with a new inbox;
     /// the caller runs it on the message.
     /// A stopped agent runs again only if `admit` lets it, given the
-    /// subagents running (registered, workflow agents); refused, it stays
+    /// subagents running; refused, it stays
     /// parked and the error says why.
     pub fn send(
         &self,
         id: &str,
         message: &str,
-        admit: impl FnOnce(usize, usize) -> std::result::Result<(), String>,
+        admit: impl FnOnce(usize) -> std::result::Result<(), String>,
     ) -> Result<Reached> {
         let mut s = self.0.lock().unwrap();
         crate::debug_tasks!(
@@ -1284,8 +1153,7 @@ impl Registry {
                 Ok(Reached::Running)
             }
             Some(Slot::Idle(_)) => {
-                let (registered, workflow) = s.running();
-                admit(registered, workflow).map_err(anyhow::Error::msg)?;
+                admit(s.running()).map_err(anyhow::Error::msg)?;
                 let inbox = Inbox::default();
                 let Some(Slot::Idle(agent)) =
                     s.slots.insert(id.to_string(), Slot::Running(inbox.clone()))
@@ -1807,12 +1675,12 @@ mod tests {
     fn a_parked_agent_resumes_only_within_the_caps() {
         let r = with_parked("agent_1");
         r.running("agent_2", Inbox::default());
-        assert_eq!(r.running_count(), (1, 0));
+        assert_eq!(r.running_count(), 1);
         let limits = crate::limits::Limits {
             max_concurrent_subagents: 1,
             ..Default::default()
         };
-        let admit = |reg: usize, wf: usize| limits.check_spawn(0, reg + wf, wf, 0);
+        let admit = |running: usize| limits.check_spawn(0, running, 0);
         let Err(e) = r.send("agent_1", "more", admit) else {
             panic!("over the cap")
         };
@@ -1821,63 +1689,11 @@ mod tests {
             "{e}"
         );
         // Refused, it stays parked: it runs once there is room.
-        assert_eq!(r.running_count(), (1, 0));
-        let Ok(Reached::Idle(..)) = r.send("agent_1", "more", |_, _| Ok(())) else {
+        assert_eq!(r.running_count(), 1);
+        let Ok(Reached::Idle(..)) = r.send("agent_1", "more", |_| Ok(())) else {
             panic!("room now")
         };
-        assert_eq!(r.running_count(), (2, 0));
-    }
-
-    #[tokio::test]
-    async fn workflow_agents_share_the_sessions_limit() {
-        let r = Registry::default();
-        r.running("agent_1", Inbox::default());
-        // Cap 2: one registered agent leaves one slot.
-        let first = r.workflow_agent(2).await;
-        assert_eq!(r.running_count(), (1, 1));
-        // The `agent` tool is refused, and told a workflow holds a slot.
-        let limits = crate::limits::Limits {
-            max_concurrent_subagents: 2,
-            ..Default::default()
-        };
-        let e = limits.check_spawn(0, 2, 1, 0).unwrap_err();
-        assert!(e.contains("1 of them for a workflow run"), "{e}");
-        // Another workflow agent waits for a slot...
-        let waiting = {
-            let r = r.clone();
-            tokio::spawn(async move { r.workflow_agent(2).await })
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(!waiting.is_finished());
-        // ...and gets the one the first frees.
-        drop(first);
-        let second = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
-            .await
-            .expect("a freed slot wakes it")
-            .unwrap();
-        assert_eq!(r.running_count(), (1, 1));
-        // A registered agent that stops frees a slot too.
-        let waiting = {
-            let r = r.clone();
-            tokio::spawn(async move { r.workflow_agent(2).await })
-        };
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(!waiting.is_finished());
-        r.failed("agent_1", "failed", None);
-        let third = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
-            .await
-            .expect("a stopped agent wakes it")
-            .unwrap();
-        assert_eq!(r.running_count(), (0, 2));
-        // A reset counts them out; dropping them after it changes nothing
-        // for the agents started since.
-        r.reset();
-        let after = r.workflow_agent(2).await;
-        drop(second);
-        drop(third);
-        assert_eq!(r.running_count(), (0, 1));
-        drop(after);
-        assert_eq!(r.running_count(), (0, 0));
+        assert_eq!(r.running_count(), 2);
     }
 
     #[test]
@@ -1981,7 +1797,7 @@ mod tests {
         use crate::tasks::TaskKind;
         let r = Registry::default();
         let agent = r.start_task("agent_1", TaskKind::Agent, "find bugs");
-        let run = r.start_workflow("run_1", "review");
+        let run = r.start_task("agent_2", TaskKind::Agent, "review");
         let tasks = r.tasks();
         assert_eq!(tasks.len(), 2);
         assert!(tasks.iter().all(|t| t.running));

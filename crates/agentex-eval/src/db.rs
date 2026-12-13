@@ -44,8 +44,7 @@ CREATE TABLE IF NOT EXISTS group_runs (
     id INTEGER PRIMARY KEY,
     started_at TEXT NOT NULL,
     group_id TEXT NOT NULL,
-    -- e1: one session per ticket, all at once; e2: one orchestrator session
-    -- that starts a task session per ticket
+    -- always 'e1': one session per ticket, all at once
     arm TEXT NOT NULL,
     -- unused: the coordination board was tried and removed (#228); rows
     -- since then have 'off' here and 0 or '' in the board_* columns
@@ -136,18 +135,13 @@ const RUN_COLUMNS: [(&str, &str); 1] = [
     ("group_run_id", "INTEGER"),
 ];
 
-/// Columns added to `group_runs` after its first release.
-const GROUP_COLUMNS: [(&str, &str); 5] = [
-    // Sessions the run saved: one per ticket in e1; the orchestrator and
-    // every session it created in e2.
+/// Columns added to `group_runs` after its first release. Databases from
+/// before the orchestrator arm's removal (#269) also have
+/// `orchestrator_output_tokens`, `wait_calls`, `main_commits` and
+/// `main_check_ok`, unused, with defaults.
+const GROUP_COLUMNS: [(&str, &str); 1] = [
+    // Sessions the run saved: one per ticket.
     ("sessions", "INTEGER NOT NULL DEFAULT 0"),
-    // e2: the orchestrator's own output tokens and wait_sessions calls.
-    ("orchestrator_output_tokens", "INTEGER NOT NULL DEFAULT 0"),
-    ("wait_calls", "INTEGER NOT NULL DEFAULT 0"),
-    // Commits on the clone's main past the base (e2: an orchestrator that
-    // merged the branches itself), and merge_check on that main.
-    ("main_commits", "INTEGER NOT NULL DEFAULT 0"),
-    ("main_check_ok", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn migrate(db: &Connection) -> Result<()> {
@@ -272,10 +266,6 @@ pub struct GroupRow {
     pub wall_secs: f64,
     pub run_dir: String,
     pub sessions: u64,
-    pub orchestrator_output_tokens: u64,
-    pub wait_calls: u64,
-    pub main_commits: u64,
-    pub main_check_ok: bool,
 }
 
 pub fn insert_group_run(db: &Connection, g: &GroupRow) -> Result<i64> {
@@ -286,11 +276,9 @@ pub fn insert_group_run(db: &Connection, g: &GroupRow) -> Result<i64> {
             harness_rev, group_commit, repeat, status, success, tickets, tickets_passed, merged,
             conflicts, empty_branches, conflicted_files, merge_check_ok, helper_branches,
             shared_files, hunk_overlaps, input_tokens, output_tokens, cache_read_tokens, cost_usd,
-            wall_secs, board_calls, board_tables, board_rows, board_summary, run_dir, sessions,
-            orchestrator_output_tokens, wait_calls, main_commits, main_check_ok)
+            wall_secs, board_calls, board_tables, board_rows, board_summary, run_dir, sessions)
          VALUES (?1, ?2, ?3, 'off', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, 0, 0, 0, '', ?28, ?29, ?30,
-            ?31, ?32, ?33)",
+            ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, 0, 0, 0, '', ?28, ?29)",
         params![
             g.started_at,
             g.group_id,
@@ -321,10 +309,6 @@ pub fn insert_group_run(db: &Connection, g: &GroupRow) -> Result<i64> {
             g.wall_secs,
             g.run_dir,
             g.sessions as i64,
-            g.orchestrator_output_tokens as i64,
-            g.wait_calls as i64,
-            g.main_commits as i64,
-            g.main_check_ok,
         ],
     )?;
     Ok(db.last_insert_rowid())
@@ -888,6 +872,47 @@ mod tests {
             .query_row("SELECT board_calls FROM runs", [], |r| r.get(0))
             .unwrap();
         assert_eq!(calls, 0);
+        assert!(report(&db, "g", "g").unwrap().contains("groups:"));
+    }
+
+    /// A database written while the orchestrator arm existed (#269):
+    /// `group_runs` has `orchestrator_output_tokens`, `wait_calls`,
+    /// `main_commits` and `main_check_ok`. It still opens and takes rows,
+    /// with those columns at their defaults.
+    #[test]
+    fn databases_from_the_orchestrator_era_still_open_and_take_rows() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "ALTER TABLE group_runs ADD COLUMN sessions INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE group_runs ADD COLUMN orchestrator_output_tokens INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE group_runs ADD COLUMN wait_calls INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE group_runs ADD COLUMN main_commits INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE group_runs ADD COLUMN main_check_ok INTEGER NOT NULL DEFAULT 0;",
+        )
+        .unwrap();
+        migrate(&db).unwrap();
+        let mut g = group("g", true, 1);
+        g.sessions = 4;
+        insert_group_run(&db, &g).unwrap();
+        let row: (String, i64, i64, i64, i64, i64) = db
+            .query_row(
+                "SELECT arm, sessions, orchestrator_output_tokens, wait_calls, main_commits,
+                    main_check_ok FROM group_runs",
+                [],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row, ("e1".into(), 4, 0, 0, 0, 0));
         assert!(report(&db, "g", "g").unwrap().contains("groups:"));
     }
 

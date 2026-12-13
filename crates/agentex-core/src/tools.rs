@@ -36,11 +36,8 @@ pub enum ToolKind {
 pub fn kind(name: &str) -> ToolKind {
     match name {
         "write" | "edit" => ToolKind::Edit,
-        // Starts subagents in bypass mode: the user confirms the script.
-        "bash" | crate::workflow::TOOL => ToolKind::Exec,
+        "bash" => ToolKind::Exec,
         "web_fetch" => ToolKind::Network,
-        // Starts or changes other sessions: asks, like ZCode.
-        n if crate::control::is_tool(n) && !crate::control::read_only(n) => ToolKind::Exec,
         _ => ToolKind::ReadOnly,
     }
 }
@@ -152,7 +149,6 @@ pub const AGENT_TOOL: &str = "agent";
 
 pub fn specs() -> Vec<ToolSpec> {
     let mut specs = base_specs();
-    specs.extend(crate::control::specs());
     let agent = crate::subagents::Catalog::built_in().agent_spec(&specs);
     specs.insert(0, agent);
     specs
@@ -162,7 +158,6 @@ pub fn specs() -> Vec<ToolSpec> {
 fn base_specs() -> Vec<ToolSpec> {
     vec![
         crate::subagents::send_spec(),
-        crate::workflow::spec(),
         ToolSpec {
             name: "bash".into(),
             description: "Run a shell command with bash in the working directory. Use for builds, tests, git and other CLI tools. Output (stdout+stderr) is capped at 30000 chars; output over 80 lines or 64 KiB keeps failures with context and the tail, with a path to the full output for read with offset/limit. Prefer the read/glob/grep tools over cat/find/grep. For commands that keep running (dev servers, watchers) set run_in_background: it returns a shell id at once, and you are notified when it exits (with the end of its output); read the output sooner with bash_output and stop it with kill_shell.".into(),
@@ -375,7 +370,6 @@ pub fn summarize(name: &str, input: &Value) -> String {
         crate::ask::TOOL => crate::ask::summarize(input),
         crate::skills::TOOL => s("skill"),
         crate::plan::ENTER_TOOL => String::new(),
-        crate::workflow::TOOL => crate::workflow::summarize(input),
         crate::plan::EXIT_TOOL => input["plan"]
             .as_str()
             .and_then(|p| p.lines().find(|l| !l.trim().is_empty()))
@@ -402,7 +396,6 @@ pub fn summarize(name: &str, input: &Value) -> String {
             }
             text
         }
-        n if crate::control::is_tool(n) => crate::control::summarize(n, input),
         crate::subagents::SEND_TOOL => {
             let what = match input["summary"].as_str().filter(|t| !t.trim().is_empty()) {
                 Some(t) => t.to_string(),

@@ -129,7 +129,7 @@ impl Section {
                 "The model APIs agentex talks to, with keys kept in the macOS Keychain, and the subscriptions it runs through their own CLI."
             }
             Section::Agents => {
-                "The model and reasoning effort of each agent: the orchestrator you talk to, and the subagents it delegates to."
+                "The model and reasoning effort of each agent: the main agent you talk to, and the subagents it delegates to."
             }
             Section::Permissions => {
                 "How much agentex may do without asking, and the rules that allow, ask or deny tool calls."
@@ -1292,7 +1292,7 @@ impl SettingsView {
                 agent_row(
                     "orchestrator",
                     0,
-                    "Orchestrator",
+                    "Main agent",
                     "Talks with you and delegates; new sessions start on it.",
                     model,
                     effort,

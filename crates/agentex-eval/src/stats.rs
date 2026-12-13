@@ -20,8 +20,6 @@ pub struct SessionStats {
     /// main session's usage.
     pub subagents: u64,
     pub tool_calls: u64,
-    /// `wait_sessions` calls.
-    pub wait_calls: u64,
     /// Every text the main agent wrote, in order.
     pub answer: String,
 }
@@ -52,9 +50,6 @@ pub fn stats(session: &Session) -> SessionStats {
                     if name == agentex_core::tools::AGENT_TOOL {
                         s.subagents += 1;
                     }
-                    if name == "wait_sessions" {
-                        s.wait_calls += 1;
-                    }
                 }
                 Block::Text { text } if m.role == Role::Assistant => texts.push(text.as_str()),
                 _ => {}
@@ -82,45 +77,6 @@ fn session_files(data_dir: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
         .collect()
-}
-
-/// Every session saved under `data_dir` since `before`, oldest first.
-pub fn new_sessions(data_dir: &Path, before: &HashSet<String>) -> Result<Vec<(PathBuf, Session)>> {
-    let mut out = Vec::new();
-    for path in session_files(data_dir) {
-        let id = path.file_stem().unwrap().to_string_lossy().into_owned();
-        if before.contains(&id) {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path)?;
-        let session: Session =
-            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        out.push((path, session));
-    }
-    out.sort_by_key(|(_, s)| s.created_at);
-    Ok(out)
-}
-
-/// The text of a session's first prompt: its first user message's visible
-/// text.
-pub fn first_prompt(session: &Session) -> String {
-    session
-        .history
-        .iter()
-        .find(|m| m.role == Role::User)
-        .map(|m| {
-            m.content
-                .iter()
-                .filter_map(|b| match b {
-                    Block::Text { text } if !agentex_core::session::is_hidden(text) => {
-                        Some(text.as_str())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
 }
 
 /// The session the run made: new since `before`, in `cwd`, the earliest
