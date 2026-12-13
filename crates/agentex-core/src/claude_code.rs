@@ -1348,7 +1348,8 @@ impl Default for ClaudeState {
 }
 
 /// Opens the conversation a chat had before it switched to Claude Code.
-const CARRIED: &str = "This chat ran on another model until now. Its conversation before the message above:";
+const CARRIED: &str =
+    "This chat ran on another model until now. Its conversation before the message above:";
 
 /// At most this much of that conversation goes, its end.
 const CARRIED_CHARS: usize = 120_000;
@@ -2569,7 +2570,10 @@ mod tests {
         // Claude delegates with its own Agent tool: it is told when to.
         assert!(prompt.contains(crate::prompt::DELEGATING));
         let a = args(&o, Mode::Default, None);
-        assert!(!a.iter().any(|x| x == "--disallowedTools" || x == "--allowedTools"));
+        assert!(
+            !a.iter()
+                .any(|x| x == "--disallowedTools" || x == "--allowedTools")
+        );
         assert_eq!(translate("Agent", &json!({})).0, crate::tools::AGENT_TOOL);
     }
 

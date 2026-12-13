@@ -1243,7 +1243,11 @@ mod tests {
         save_last_used_to(&path, &chat).unwrap();
         let next = start(&path);
         assert_eq!(
-            (next.name.as_str(), next.model.as_str(), next.effort.as_deref()),
+            (
+                next.name.as_str(),
+                next.model.as_str(),
+                next.effort.as_deref()
+            ),
             ("b", "b2", Some("high"))
         );
         // Used again as it is: nothing to write.

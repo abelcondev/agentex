@@ -1152,9 +1152,7 @@ async fn show_events(
                 } else {
                     format!("[p]roject: always allow {} / ", project_rules.join(", "))
                 };
-                print!(
-                    "{CYAN}? allow {tool}: {summary}{RESET}  [y]es / {always}{project}[n]o: "
-                );
+                print!("{CYAN}? allow {tool}: {summary}{RESET}  [y]es / {always}{project}[n]o: ");
                 std::io::stdout().flush()?;
                 // End of input (closed or redirected stdin, Ctrl+D) means
                 // nobody can answer: deny. Only an empty line allows.

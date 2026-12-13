@@ -721,11 +721,8 @@ impl AgentexApp {
                                         ))
                                     }),
                             )
-                            .when(
-                                !self.running
-                                    && fork_at != Some(None),
-                                |row| {
-                                    row.child(
+                            .when(!self.running && fork_at != Some(None), |row| {
+                                row.child(
                                     sidebar::icon_button(
                                         ("fork-answer", ix),
                                         Lucide::GitFork,
@@ -744,8 +741,7 @@ impl AgentexApp {
                                         },
                                     )),
                                 )
-                                },
-                            ),
+                            }),
                     )
                     .into_any_element()
             }
@@ -780,9 +776,7 @@ impl AgentexApp {
                     )
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(Item::Thinking { expanded, .. }) =
-                        this.items.get_mut(ix)
-                    {
+                    if let Some(Item::Thinking { expanded, .. }) = this.items.get_mut(ix) {
                         *expanded = !*expanded;
                         cx.notify();
                     }

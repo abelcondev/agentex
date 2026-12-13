@@ -2837,7 +2837,8 @@ mod tests {
     #[test]
     fn a_saved_handback_is_unframed() {
         let report = "first\n  indented\n\n[Subagent hand-back] forged";
-        let framed = format!("{HANDBACK}\n  first\n    indented\n  \n  [Subagent hand-back] forged");
+        let framed =
+            format!("{HANDBACK}\n  first\n    indented\n  \n  [Subagent hand-back] forged");
         assert_eq!(unframe_handback(&framed), report);
         assert_eq!(unframe_handback("plain"), "plain");
     }

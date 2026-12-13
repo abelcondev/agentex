@@ -2787,7 +2787,11 @@ async fn api_providers_get_no_subagent_tool() {
     for gone in ["agent", "send_message"].iter().chain(REMOVED_TOOLS) {
         assert!(!tools.contains(gone), "{gone} offered: {tools:?}");
     }
-    assert!(!reqs[0].prompt().contains("subagent"), "{}", reqs[0].prompt());
+    assert!(
+        !reqs[0].prompt().contains("subagent"),
+        "{}",
+        reqs[0].prompt()
+    );
 }
 
 #[tokio::test]
@@ -4983,7 +4987,10 @@ async fn an_api_chat_switches_model_mid_session_and_keeps_the_conversation() {
     next.effort = Some("high".into());
     agent.set_provider(next);
     let (agent, events) = run_turn(agent, "Which number?", no_permissions).await;
-    assert!(events.contains(&"text:It was 42.".to_string()), "{events:#?}");
+    assert!(
+        events.contains(&"text:It was 42.".to_string()),
+        "{events:#?}"
+    );
 
     // The second turn went to the new model, with the whole conversation.
     assert_eq!(first.requests().len(), 1);
@@ -5032,7 +5039,12 @@ for line in sys.stdin:
 
 /// The text of the agent's last reply.
 fn last_reply(agent: &Agent) -> String {
-    let m = agent.history.iter().rev().find(|m| m.role == Role::Assistant).unwrap();
+    let m = agent
+        .history
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .unwrap();
     m.content
         .iter()
         .filter_map(|b| match b {
@@ -5068,19 +5080,29 @@ async fn a_claude_code_chat_switches_model_mid_session_and_resumes_its_conversat
     // it needs no copy of it.
     let starts = log_lines(&dir, "starts.log");
     assert_eq!(starts.len(), 2, "{starts:?}");
-    assert_eq!(starts[0], json!({ "model": "opus", "effort": null, "resume": null }));
-    assert_eq!(starts[1], json!({ "model": "sonnet", "effort": "low", "resume": "cc-1" }));
+    assert_eq!(
+        starts[0],
+        json!({ "model": "opus", "effort": null, "resume": null })
+    );
+    assert_eq!(
+        starts[1],
+        json!({ "model": "sonnet", "effort": "low", "resume": "cc-1" })
+    );
     let prompts = log_lines(&dir, "prompts.log");
     assert_eq!(prompts[1], "Which number?");
     let saved = agent.to_session();
-    assert_eq!((saved.model.as_str(), saved.effort.as_deref()), ("sonnet", Some("low")));
+    assert_eq!(
+        (saved.model.as_str(), saved.effort.as_deref()),
+        ("sonnet", Some("low"))
+    );
     assert_eq!(saved.engine_session.as_deref(), Some("cc-1"));
 }
 
 #[tokio::test]
 async fn a_chat_switches_between_an_api_provider_and_claude_code_both_ways() {
     let dir = TempDir::new();
-    let api = MockProvider::start(vec![o_reply_text("Noted: 42."), o_reply_text("Still 42.")]).await;
+    let api =
+        MockProvider::start(vec![o_reply_text("Noted: 42."), o_reply_text("Still 42.")]).await;
     let agent = agent(ApiKind::Openai, &api.url, dir.path(), Mode::Default);
     let api_provider = agent.provider.clone();
     let (mut agent, _) = run_turn(agent, "Remember 42.", no_permissions).await;
@@ -5103,16 +5125,27 @@ async fn a_chat_switches_between_an_api_provider_and_claude_code_both_ways() {
     let prompts = log_lines(&dir, "prompts.log");
     assert_eq!(prompts[1], "And now?");
     // The carried conversation is for Claude only, not the transcript.
-    assert!(!agent.history.iter().any(|m| m.content.iter().any(
-        |b| matches!(b, Block::Text { text } if text.contains("ran on another model"))
-    )));
+    assert!(!agent.history.iter().any(|m| {
+        m.content
+            .iter()
+            .any(|b| matches!(b, Block::Text { text } if text.contains("ran on another model")))
+    }));
 
     // Back to the API provider: it gets Claude Code's turns from the history.
     agent.set_provider(api_provider);
     let (_agent, events) = run_turn(agent, "Sure?", no_permissions).await;
-    assert!(events.contains(&"text:Still 42.".to_string()), "{events:#?}");
+    assert!(
+        events.contains(&"text:Still 42.".to_string()),
+        "{events:#?}"
+    );
     let body = api.requests()[1].text();
-    for said in ["Remember 42.", "Which number?", "on opus", "And now?", "Sure?"] {
+    for said in [
+        "Remember 42.",
+        "Which number?",
+        "on opus",
+        "And now?",
+        "Sure?",
+    ] {
         assert!(body.contains(said), "{said} missing: {body}");
     }
 }

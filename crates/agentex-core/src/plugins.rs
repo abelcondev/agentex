@@ -1269,7 +1269,9 @@ mod tests {
         let kit = discover_in(&config).find("kit").unwrap().clone();
         let problems = kit.problems(&cwd);
         assert!(
-            problems.iter().any(|w| w.contains("agents are not supported")),
+            problems
+                .iter()
+                .any(|w| w.contains("agents are not supported")),
             "{problems:?}"
         );
 

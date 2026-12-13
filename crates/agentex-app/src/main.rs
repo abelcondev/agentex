@@ -1354,8 +1354,7 @@ impl AgentexApp {
         if self.seen(true) {
             self.held.remove(&self.session_id);
         }
-        if self.settings.is_none() && self.inbox.mark_read(&self.session_id)
-        {
+        if self.settings.is_none() && self.inbox.mark_read(&self.session_id) {
             cx.notify();
         }
     }
