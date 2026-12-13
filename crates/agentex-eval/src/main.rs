@@ -12,7 +12,7 @@ agentex-eval run --provider NAME --label LABEL [--model ID] [--repeat N]
                  [--only ID,ID] [--tasks FILE] [--note TEXT] [--agentex BIN]
                  [--harness-rev REV] [--repo DIR] [--work DIR] [--data-source DIR]
                  [--config-source DIR] [--keep-agent-models] [--keep] [--dry-run]
-agentex-eval group --provider NAME --label LABEL [--board on|off] [--arm e1] [--only GROUP,GROUP]
+agentex-eval group --provider NAME --label LABEL [--board on|off] [--arm e1|e2] [--only GROUP,GROUP]
                  and the same other flags as run
 agentex-eval report BASE_LABEL OTHER_LABEL      tasks, and groups when there are group runs
 agentex-eval labels
@@ -108,7 +108,7 @@ fn real_main() -> Result<()> {
         "group" => cmd_run(&args, &repo, db_path, true),
         "report" => {
             let [base, other] = args.positional.as_slice() else {
-                bail!("usage: agentex-eval group --provider NAME --label LABEL [--board on|off] [--arm e1] [--only GROUP,GROUP]
+                bail!("usage: agentex-eval group --provider NAME --label LABEL [--board on|off] [--arm e1|e2] [--only GROUP,GROUP]
                  and the same other flags as run
 agentex-eval report BASE_LABEL OTHER_LABEL      tasks, and groups when there are group runs");
             };
@@ -189,7 +189,7 @@ fn cmd_run(args: &Args, repo: &Path, db_path: PathBuf, groups: bool) -> Result<(
     }
     if groups && !group::ARMS.contains(&group_opts.arm.as_str()) {
         bail!(
-            "arm {} is not supported yet (only {})",
+            "arm {} is not supported (only {})",
             group_opts.arm,
             group::ARMS.join(", ")
         );

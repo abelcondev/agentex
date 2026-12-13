@@ -401,6 +401,12 @@ pub struct Agent {
     /// The folder of the session that created this one in a task worktree
     /// of its own; see [`Session::workspace`].
     pub(crate) workspace: Option<PathBuf>,
+    /// Started by another session's create_session; see
+    /// [`Session::coordinated`].
+    pub(crate) coordinated: bool,
+    /// Whether this session was told about the board in a create_session
+    /// result (see [`Self::orchestrator_board`]).
+    board_told: bool,
     /// For a subagent on Claude Code: its prompt and tools.
     pub(crate) claude_subagent: crate::claude_code::Options,
     /// What it keeps of Claude Code besides the process: its background
@@ -500,6 +506,8 @@ impl Agent {
             claude: None,
             engine_session: None,
             workspace: None,
+            coordinated: false,
+            board_told: false,
             claude_subagent: Default::default(),
             claude_state: Default::default(),
             closing: Arc::new(AtomicBool::new(false)),
@@ -617,6 +625,7 @@ impl Agent {
         agent.rewind_notices = session.rewind_notices;
         agent.engine_session = session.engine_session;
         agent.workspace = session.workspace;
+        agent.coordinated = session.coordinated;
         agent
     }
 
@@ -675,6 +684,7 @@ impl Agent {
             todos: self.state.todos.clone(),
             engine_session: self.engine_session.clone(),
             workspace: self.workspace.clone(),
+            coordinated: self.coordinated,
         }
     }
 
@@ -1121,13 +1131,18 @@ impl Agent {
                 }
                 let (text, skills) =
                     crate::prompt::context_parts(&self.cwd, self.memory.as_deref());
-                let task = self
-                    .task()
-                    .map(|(branch, _)| {
+                // A task session gets the board in its task section; a
+                // session another one created, the board's line alone.
+                let task = match self.task() {
+                    Some((branch, _)) => {
                         let board = crate::board::ensure(&self.cwd);
                         crate::prompt::task_section(branch, board.as_deref())
-                    })
-                    .unwrap_or_default();
+                    }
+                    None if self.coordinated => crate::board::ensure(&self.cwd)
+                        .map(|p| format!("\n\n{}", crate::board::line(&p)))
+                        .unwrap_or_default(),
+                    None => String::new(),
+                };
                 let text = format!(
                     "\n\n{}{text}{task}{}",
                     crate::prompt::PARTNER,
@@ -1894,6 +1909,7 @@ impl Agent {
                 let cwd = made.as_ref().map_or(&self.cwd, |m| &m.path).clone();
                 let mut agent = self.sibling(Agent::new(provider, cwd));
                 agent.workspace = made.is_some().then(|| self.cwd.clone());
+                agent.coordinated = true;
                 agent.mode = match self.mode {
                     Mode::Plan => self.pre_plan_mode,
                     m => m,
@@ -1901,13 +1917,14 @@ impl Agent {
                 let id = agent.session_id.clone();
                 let title = session::title_from(&[Message::user_text(prompt.clone())]);
                 match self.control.launch(agent, title, prompt, tx.clone()) {
-                    Ok((command, delivery)) => Ok(control::admitted(
-                        &id,
-                        &command,
-                        delivery,
-                        true,
-                        made.as_ref(),
-                    )),
+                    Ok((command, delivery)) => {
+                        let mut result =
+                            control::admitted(&id, &command, delivery, true, made.as_ref());
+                        if let Some(line) = self.orchestrator_board() {
+                            result = format!("{result}\n\n{line}");
+                        }
+                        Ok(result)
+                    }
                     Err(e) => {
                         // Nothing ran in it: take it away again.
                         if let Some(made) = made {
@@ -2002,6 +2019,25 @@ impl Agent {
             }
             _ => anyhow::bail!("unknown tool '{name}'"),
         }
+    }
+
+    /// The board's line for this session as it starts coordinating others,
+    /// if the board is on and it wasn't told yet: by an earlier call of
+    /// this turn, or in its history (a resumed session).
+    fn orchestrator_board(&mut self) -> Option<String> {
+        let told = self.board_told
+            || self.history.iter().any(|m| {
+                m.content.iter().any(|b| {
+                    matches!(b, Block::ToolResult { content, .. }
+                    if content.contains(crate::board::ORCHESTRATOR_MARK))
+                })
+            });
+        if told {
+            return None;
+        }
+        let path = crate::board::ensure(&self.cwd)?;
+        self.board_told = true;
+        Some(crate::board::orchestrator_line(&path))
     }
 
     /// `agent` set up as a session this one controls: this session's
@@ -5148,6 +5184,25 @@ mod tests {
         assert_eq!(paths, [parent.join("MEMORY.md")]);
         assert!(untracked.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_created_session_stays_coordinated_when_resumed() {
+        let (_, wt) = task_repo("coordinated");
+        let mut created = Agent::new(deepseek(), wt);
+        created.coordinated = true;
+        let saved = created.to_session();
+        assert!(saved.coordinated);
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: Session = serde_json::from_str(&json).unwrap();
+        assert!(Agent::resume(back, deepseek()).coordinated);
+        // Sessions nobody created don't write the field, and load as not
+        // coordinated.
+        created.coordinated = false;
+        let json = serde_json::to_string(&created.to_session()).unwrap();
+        assert!(!json.contains("\"coordinated\""));
+        let back: Session = serde_json::from_str(&json).unwrap();
+        assert!(!back.coordinated);
     }
 
     #[test]
