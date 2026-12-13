@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent::{AgentEvent, Command, SessionHandle};
 use crate::followup::Followup;
-use crate::message::{Block, Message, Role};
+use crate::message::{Block, Message, Role, Usage};
 use crate::provider::ToolSpec;
 use crate::session::{self, Session};
 
@@ -277,6 +277,9 @@ struct Live {
     interrupted: bool,
     /// Permission prompts and questions waiting for the user.
     attention: usize,
+    /// Its usage when it started running here, and the latest it reported:
+    /// what it spent here is the difference.
+    usage: (Usage, Usage),
 }
 
 impl Live {
@@ -344,6 +347,44 @@ impl Control {
         self.changed.send_modify(|n| *n += 1);
     }
 
+    /// Whether a session started or messaged here is still running a turn,
+    /// has prompts queued, or waits for the user.
+    pub fn running(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.live.values().any(|l| l.status() != "idle")
+    }
+
+    /// Changes whenever a controlled session starts or ends a turn, or
+    /// asks for the user: wake who waits for [`Self::running`] to turn
+    /// false. Take it before reading `running`, so no change is missed.
+    pub fn changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    /// What the sessions started or messaged here have spent while running
+    /// here (their own usage before that left out).
+    pub fn usage(&self) -> Usage {
+        let st = self.state.lock().unwrap();
+        let mut total = Usage::default();
+        for l in st.live.values() {
+            let (base, now) = l.usage;
+            total.add(Usage {
+                input_tokens: now.input_tokens.saturating_sub(base.input_tokens),
+                output_tokens: now.output_tokens.saturating_sub(base.output_tokens),
+                cache_read_tokens: now.cache_read_tokens.saturating_sub(base.cache_read_tokens),
+            });
+        }
+        total
+    }
+
+    /// Stops the running turn of every session running here.
+    pub fn cancel_all(&self) {
+        let st = self.state.lock().unwrap();
+        for l in st.live.values() {
+            l.handle.cancel();
+        }
+    }
+
     pub(crate) fn is_live(&self, id: &str) -> bool {
         self.state.lock().unwrap().live.contains_key(id)
     }
@@ -366,6 +407,7 @@ impl Control {
         ui: mpsc::UnboundedSender<AgentEvent>,
     ) -> Result<(String, &'static str)> {
         let id = agent.session_id.clone();
+        let base = agent.usage;
         let rt = tokio::runtime::Handle::current();
         let (handle, events) = SessionHandle::spawn(&rt, agent);
         self.state.lock().unwrap().live.insert(
@@ -378,6 +420,7 @@ impl Control {
                 error: None,
                 interrupted: false,
                 attention: 0,
+                usage: (base, base),
             },
         );
         rt.spawn(Self::pump(self.downgrade(), id.clone(), events, ui));
@@ -454,6 +497,7 @@ impl Control {
                         live.interrupted = false;
                     }
                 }
+                AgentEvent::Usage(u) => live.usage.1 = u,
                 AgentEvent::Error(e) if live.current.is_some() => live.error = Some(e),
                 AgentEvent::TurnEnded => {
                     if let Some(cmd) = live.current.take()
