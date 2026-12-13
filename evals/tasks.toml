@@ -170,3 +170,43 @@ id = "feature-resume-prefix"
 kind = "feature"
 prompt = "Let users resume a saved session by a unique prefix of its id (ids look like `20261205-143012-3f9a`). Add `pub fn resolve_id(arg: &str) -> anyhow::Result<String>` to `agentex_core::session`: the saved session whose id is exactly `arg` wins; otherwise the single saved session, from any folder, whose id starts with `arg`. When several match, return an error whose message contains `ambiguous` and lists the matching ids; when none match, one whose message contains `no session`. Use it for `agentex --resume ID`, and in `slash::resume` (which `/resume` uses in both the CLI and the app) so that it returns the full id."
 check = '''cargo check -q --workspace --all-targets && "$EVAL_TASKS_DIR/hidden/run.sh" resume_prefix && "$EVAL_TASKS_DIR/hidden/resume_prefix_cli.sh" && AGENTEX_DATA_DIR="$(mktemp -d)" cargo test -q -p agentex-core --lib -- slash:: session::'''
+
+# --- cross-session groups (issue #228) ---------------------------------------
+# `agentex-eval group` runs a group's tickets at the same time, one task
+# session each, in worktrees of a scratch clone; then checks each branch,
+# merges them in ticket order and runs `merge_check` (docs/evals.md).
+# Ticket checks get EVAL_TASKS_DIR, EVAL_ANSWER and EVAL_BASE like task
+# checks; merge_check gets EVAL_TASKS_DIR and EVAL_BASE.
+
+# Four additions to the `/status` card, all in status.rs. Two of them
+# (elapsed, last commit) need the same duration format, so each session is
+# likely to write the same helper; last commit and stash both change the
+# `Git` struct and the Repository row, worktree changes the loop between.
+# Every check also wants a new unit test in status.rs.
+[[group]]
+id = "status-card"
+commit = "824493b95fa27050559e5e7dba56dc00f7e9082a"
+timeout_secs = 1800
+prompt_prefix = "You run unattended, so nobody can answer questions."
+duplicate_pattern = '''fn\s+\w*(dur|elapsed|ago|human|hms|clock)\w*\s*[<(]|\}m \{'''
+merge_check = '''"$EVAL_TASKS_DIR/hidden/run_status.sh" status_elapsed status_last_commit status_worktree_changes status_stash && AGENTEX_DATA_DIR="$(mktemp -d)" cargo test -q -p agentex-core --lib status::'''
+
+[[group.ticket]]
+id = "status-task-elapsed"
+prompt = "In the `/status` card (crates/agentex-core/src/status.rs), each row under Running tasks should end with how long the task has been running, from its `started_ms`, as one more ` · ` field: `Shell · cargo test · 2m 5s`. Durations read `42s` under a minute, `2m 5s` under an hour, and `1h 2m` from an hour on (hours and minutes only). A task whose `started_ms` is 0 (unknown) gets no duration field. Cover it with unit tests in status.rs."
+check = '''"$EVAL_TASKS_DIR/hidden/run_status.sh" status_elapsed && AGENTEX_DATA_DIR="$(mktemp -d)" cargo test -q -p agentex-core --lib status:: && git diff "$EVAL_BASE" -- crates/agentex-core/src/status.rs | grep -q '^+.*#\[test\]' '''
+
+[[group.ticket]]
+id = "status-last-commit"
+prompt = "In the `/status` card (crates/agentex-core/src/status.rs), the Repository row should say how long ago the last commit of the current branch was made, from its committer date, as one more ` · ` field: `main · 0 ahead, 0 behind · 0 uncommitted · last commit 2m 5s ago`. Durations read `42s` under a minute, `2m 5s` under an hour, and `1h 2m` from an hour on (hours and minutes only). The row's hover detail (today the repository folder) should also show that commit's short hash and subject on a line of its own after the folder. A branch with no commits gets neither. Cover it with unit tests in status.rs."
+check = '''"$EVAL_TASKS_DIR/hidden/run_status.sh" status_last_commit && AGENTEX_DATA_DIR="$(mktemp -d)" cargo test -q -p agentex-core --lib status:: && git diff "$EVAL_BASE" -- crates/agentex-core/src/status.rs | grep -q '^+.*#\[test\]' '''
+
+[[group.ticket]]
+id = "status-worktree-changes"
+prompt = "In the `/status` card (crates/agentex-core/src/status.rs), each row under Worktrees should say how many uncommitted changes that worktree has, as a ` · ` field `3 uncommitted` after the branch, counted like the Repository row counts its own (one per `git status --porcelain` line, untracked files included). The row's hover detail should also list those changes, one per line, after what it shows today. Clean worktrees get neither; bare ones are skipped. Cover it with unit tests in status.rs."
+check = '''"$EVAL_TASKS_DIR/hidden/run_status.sh" status_worktree_changes && AGENTEX_DATA_DIR="$(mktemp -d)" cargo test -q -p agentex-core --lib status:: && git diff "$EVAL_BASE" -- crates/agentex-core/src/status.rs | grep -q '^+.*#\[test\]' '''
+
+[[group.ticket]]
+id = "status-stash"
+prompt = "In the `/status` card (crates/agentex-core/src/status.rs), the Repository row should say how many stash entries the repository has, as one more ` · ` field `2 stashed`, when there are any. The row's hover detail (today the repository folder) should also list the entries as `git stash list` prints them, newest first, one per line after the folder. With an empty stash, neither. Cover it with unit tests in status.rs."
+check = '''"$EVAL_TASKS_DIR/hidden/run_status.sh" status_stash && AGENTEX_DATA_DIR="$(mktemp -d)" cargo test -q -p agentex-core --lib status:: && git diff "$EVAL_BASE" -- crates/agentex-core/src/status.rs | grep -q '^+.*#\[test\]' '''

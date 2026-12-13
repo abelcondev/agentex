@@ -105,6 +105,100 @@ comparable for the same task, commit and check. Check a new task both ways
 before using it: with an agent that does nothing the check must fail, and
 with a reference solution it must pass.
 
+## Groups: several sessions at once
+
+A group is a set of tickets on one commit that touch the same files, worked
+on at the same time by separate task sessions and then merged. It measures
+what single tasks can't: conflicts, duplicated work, and whether the
+sessions coordinate through the board (issue #228).
+
+```sh
+cargo build --release -p agentex-cli -p agentex-eval
+W=/Volumes/ExternalSSD/agentex-evals-work   # a disk with ~15 GB free
+target/release/agentex-eval group --provider deepseek --label board-on  --work $W
+target/release/agentex-eval group --provider deepseek --label board-off --work $W --board off
+target/release/agentex-eval report board-off board-on
+```
+
+`group` takes the same flags as `run` (`--only` picks groups, `--repeat`,
+`--keep`, `--dry-run`...), plus `--board on|off` (default on) and `--arm`
+(only `e1` so far: one session per ticket, no orchestrator; an orchestrator
+arm comes once `create_session` can start task worktrees). Use one label
+per arm.
+
+A group run:
+
+1. Clones the repository (`git clone --no-hardlinks`) into the run dir at
+   the group's commit, as branch `main`, keeping no other branch and
+   pruning everything not reachable from it (later history, hidden tests).
+   Its `origin` is a bare repository in the run dir, so pushes work and
+   stay there; `gh` is disabled, so sessions stop at pushed, verified
+   commits. The coordination board lives in the clone's `.git`, so each
+   run starts with an empty one and the source repository is never touched.
+2. Adds one worktree per ticket, on a branch named after the ticket and
+   marked `branch.<ticket>.agentex-task=true`, as `agentex --task` does:
+   each session is a real task session (the TASK section, and the board
+   line when the harness has it).
+3. Runs one `agentex --provider P --mode bypass -p "<prefix> <prompt>"` per
+   ticket, all at once, sharing one data dir copy (empty by default).
+   `--board off` sets `AGENTEX_BOARD=off` for them. Each ticket has its own
+   cargo target dir (`<work>/cargo-target-slot<N>`, warmed once per commit
+   by the task file's `warmup`, about 3 GB each), so sessions don't queue
+   on cargo's build lock.
+4. Per ticket: what the session left uncommitted is stashed (and listed in
+   `uncommitted.txt`), then the ticket's `check` runs on the committed
+   branch, with `EVAL_TASKS_DIR`, `EVAL_ANSWER` and `EVAL_BASE`.
+5. Merges the branches into `main` in ticket order; a conflict is
+   recorded, aborted and skipped. Then the group's `merge_check` runs on
+   the result.
+6. Records one row in `group_runs` and one row per ticket in `runs` (task
+   `<group>/<ticket>`, kind `group`, with `group_run_id`; the task report
+   leaves them out). Logs stay in the run dir: per ticket `agent.log`,
+   `check.log`, `answer.txt`, `session.json`, `branch.diff`; for the group
+   `merge.log`, `merge_check.log` and `board.db`, a copy of the board.
+
+`group_runs` holds, per run: success (every ticket check, every merge and
+`merge_check`), tickets passed, branches merged, conflicted and empty,
+conflicted files (`ticket:path`), branches whose added lines match the
+group's `duplicate_pattern` (more than one means the shared helper was
+written twice), files changed by more than one branch, overlapping or
+adjacent hunk pairs between branches, tokens and cost summed over the
+sessions, wall time of the longest session, and board use: `sqlite3` bash
+calls over all sessions, plus the board's tables and row counts.
+`report A B` shows a groups table after the tasks table.
+
+A group in `evals/tasks.toml`:
+
+```toml
+[[group]]
+id = "status-card"
+commit = "824493b…"           # the file's commit when unset
+timeout_secs = 1800           # per session
+prompt_prefix = "…"
+duplicate_pattern = '…'       # regex on added lines: the shared helper
+merge_check = "…"             # in the clone, after the merges
+[[group.ticket]]
+id = "status-task-elapsed"    # also the branch name
+prompt = "…"
+check = "…"                   # in the ticket's worktree
+```
+
+| Group | Tickets | Success |
+|---|---|---|
+| `status-card` | four additions to the `/status` card (status.rs): running tasks' elapsed time; the last commit's age on the Repository row; uncommitted changes per worktree; stash entries on the Repository row | each: its hidden test (`hidden/run_status.sh`), the `status::` unit tests and a new `#[test]` in status.rs; together: all four hidden tests on the merged tree |
+
+`status-card` is shaped so that coordination matters: two tickets need the
+same duration format (`42s`, `2m 5s`, `1h 2m`), so each session is likely
+to write the same helper; last commit and stash both add a field to the
+`Git` struct, a line to `git()` and to the Repository row, and worktree
+changes edits the loop between them. Every ticket also adds a test, and
+the existing tests build `Git` literally. Its checks were verified both
+ways: each fails on the untouched commit and passes with a reference
+solution; `merge_check` passes with the four reference solutions merged
+and fails with only one. The references are not in the repository.
+
+As with tasks, change a group by adding a new id.
+
 ## Commit verification
 
 The same database records how each agent commit was verified: `tests`,
