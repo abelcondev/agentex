@@ -28,14 +28,15 @@ const IDLE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const ARCHIVES: usize = 3;
 
 /// Where the board of the repository holding `cwd` goes, given the value of
-/// `AGENTEX_BOARD`: that path when set, else
-/// `<git common dir>/agentex/board.db`. `None` when it is `off` or outside
-/// git.
+/// `AGENTEX_BOARD`. The board is opt-in while #228 measures it: unset or
+/// `off` gives `None`; `on` gives `<git common dir>/agentex/board.db`
+/// (`None` outside git); any other value is the board's path.
 fn path(cwd: &Path, setting: Option<&OsStr>) -> Option<PathBuf> {
     match setting.filter(|p| !p.is_empty()) {
+        None => return None,
         Some(p) if p == "off" => return None,
+        Some(p) if p == "on" => {}
         Some(p) => return Some(PathBuf::from(p)),
-        None => {}
     }
     let common = crate::worktree::git(
         cwd,
@@ -49,7 +50,7 @@ fn path(cwd: &Path, setting: Option<&OsStr>) -> Option<PathBuf> {
 /// The board of the repository holding `cwd`, ready for agents to use:
 /// archived first if it has been idle for two weeks, created if missing,
 /// and in WAL mode, so several sessions can write at once. `None` when
-/// `AGENTEX_BOARD=off`, outside git, without a working `sqlite3`, or where
+/// the board is off (the default), outside git, without a working `sqlite3`, or where
 /// WAL isn't available (a network filesystem): agents couldn't rely on it.
 /// It runs `sqlite3`, so call it once per session.
 pub fn ensure(cwd: &Path) -> Option<PathBuf> {
@@ -182,6 +183,11 @@ pub fn line(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    /// `AGENTEX_BOARD=on`: the board is opt-in.
+    fn on() -> Option<&'static OsStr> {
+        Some(OsStr::new("on"))
+    }
+
     fn has_sqlite() -> bool {
         Command::new("sqlite3")
             .arg("-version")
@@ -210,17 +216,18 @@ mod tests {
         let tmp = scratch("share");
         let (main, wt) = crate::worktree::task_fixture(&tmp);
         let common = std::fs::canonicalize(main.join(".git")).unwrap();
-        let from_main = path(&main, None).unwrap();
+        let from_main = path(&main, on()).unwrap();
         std::fs::create_dir(main.join("src")).unwrap();
         assert_eq!(
             std::fs::canonicalize(from_main.parent().unwrap().parent().unwrap()).unwrap(),
             common
         );
         assert!(from_main.ends_with("agentex/board.db"));
-        assert_eq!(path(&wt, None), Some(from_main.clone()));
-        assert_eq!(path(&main.join("src"), None), Some(from_main.clone()));
-        assert_eq!(path(&tmp, None), None, "outside git");
+        assert_eq!(path(&wt, on()), Some(from_main.clone()));
+        assert_eq!(path(&main.join("src"), on()), Some(from_main.clone()));
+        assert_eq!(path(&tmp, on()), None, "outside git");
         assert_eq!(path(&wt, Some(OsStr::new("off"))), None);
+        assert_eq!(path(&wt, None), None, "off unless asked for");
         assert_eq!(
             path(&wt, Some(OsStr::new("/elsewhere/b.db"))),
             Some(PathBuf::from("/elsewhere/b.db"))
@@ -233,7 +240,7 @@ mod tests {
         if !has_sqlite() {
             return;
         }
-        let made = ensure_with(&wt, None, SystemTime::now()).unwrap();
+        let made = ensure_with(&wt, on(), SystemTime::now()).unwrap();
         assert_eq!(made, from_main);
         let mode = sqlite(&made, "PRAGMA journal_mode;").unwrap();
         assert_eq!(mode.trim(), "wal");
@@ -254,7 +261,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ensure_with(&main, None, SystemTime::now()),
+            ensure_with(&main, on(), SystemTime::now()),
             Some(made.clone())
         );
         assert_eq!(sqlite(&made, "SELECT t FROM notes;").unwrap().trim(), "hi");
