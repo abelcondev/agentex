@@ -7195,3 +7195,180 @@ async fn claude_code_bridge_agents_get_worktree_isolation_too() {
     );
     assert!(!dir.path().join("proj-agent-look-only").exists());
 }
+
+/// A `claude` that, as the main agent (in `proj`), lists the bridge's tools,
+/// creates a task session through it (`isolation: "worktree"`) and waits for
+/// it, logging each answer to `main.log`; started in the session's worktree,
+/// it lists its own bridge tools to `child.log` beside the project and
+/// answers.
+const FAKE_CLAUDE_SESSIONS: &str = r#"#!/usr/bin/env python3
+import json, os, sys, time
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+def ok(m):
+    out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+child = os.path.basename(os.getcwd()) != "proj"
+def rpc(rid, method, params):
+    out({"type": "control_request", "request_id": rid, "request": {"subtype": "mcp_message", "server_name": "agentex",
+         "message": {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}}})
+    while True:
+        r = json.loads(sys.stdin.readline())
+        if r["type"] == "control_response" and r["response"].get("request_id") == rid:
+            return r["response"]["response"]["mcp_response"]
+        if r["type"] == "control_request":
+            ok(r)
+def call(rid, tool, args):
+    out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [
+        {"type": "tool_use", "id": "t" + rid, "name": "mcp__agentex__" + tool, "input": args}]}})
+    res = rpc(rid, "tools/call", {"name": tool, "arguments": args, "_meta": {"claudecode/toolUseId": "t" + rid}})["result"]
+    text = res["content"][0]["text"]
+    out({"type": "user", "parent_tool_use_id": None, "message": {"content": [
+        {"type": "tool_result", "tool_use_id": "t" + rid, "content": text, "is_error": res["isError"]}]}})
+    open("main.log", "a").write(json.dumps({"tool": tool, "error": res["isError"], "text": text}) + "\n")
+    return text
+def done(text, m):
+    out({"type": "stream_event", "parent_tool_use_id": None, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}})
+    out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": text}], "usage": {"input_tokens": 1}}})
+    out({"type": "result", "subtype": "success", "is_error": False, "result": text, "usage": {"input_tokens": 1, "output_tokens": 1},
+         "user_message_uuids": [m["uuid"]]})
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "control_request":
+        ok(m)
+        continue
+    if m["type"] != "user":
+        continue
+    out({"type": "system", "subtype": "init", "session_id": "cc-child" if child else "cc-main"})
+    out({"type": "user", "uuid": m["uuid"], "isReplay": True, "parent_tool_use_id": None, "message": m["message"]})
+    names = [t["name"] for t in rpc("l", "tools/list", {})["result"]["tools"]]
+    if child:
+        open(os.path.join(os.path.dirname(os.getcwd()), "child.log"), "a").write(
+            json.dumps({"cwd": os.getcwd(), "tools": names}) + "\n")
+        # Still running when wait_sessions is called.
+        time.sleep(1)
+        done("child done", m)
+        continue
+    open("main.log", "a").write(json.dumps({"tools": names}) + "\n")
+    created = json.loads(call("1", "create_session", {"prompt": "child task: say hi", "isolation": "worktree"}))
+    call("2", "wait_sessions", {"operations": [created["operation"]], "mode": "all", "timeoutMs": 20000})
+    done("main done", m)
+"#;
+
+#[tokio::test]
+async fn claude_code_bridge_creates_and_waits_for_a_task_session() {
+    use std::os::unix::fs::PermissionsExt;
+    isolate_sessions();
+    let dir = TempDir::new();
+    let proj = repo_in(dir.path());
+    let script = dir.path().join("fake-claude");
+    std::fs::write(&script, FAKE_CLAUDE_SESSIONS).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = ProviderConfig::new("cc", ApiKind::ClaudeCode, script.to_str().unwrap(), "opus");
+    let parent = Agent::new(cfg, proj.clone());
+    // Not [`run_turn`]: the session it created keeps the events open.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        let mut parent = parent;
+        let ok = parent
+            .run_turn("orchestrate", &tx, &CancellationToken::new())
+            .await;
+        (parent, ok)
+    });
+    let mut events = Vec::new();
+    let read = async {
+        while let Some(ev) = rx.recv().await {
+            let desc = describe(&ev);
+            if let AgentEvent::PermissionRequest { reply, .. } = ev {
+                reply.send(Decision::Allow).unwrap();
+            }
+            if let Some(d) = desc {
+                let end = d == "turn_ended";
+                events.push(d);
+                if end {
+                    break;
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(30), read)
+        .await
+        .unwrap_or_else(|_| panic!("turn did not finish within 30s: {events:#?}"));
+    let (_parent, ok) = task.await.unwrap();
+    assert!(ok, "{events:#?}");
+    let log = std::fs::read_to_string(proj.join("main.log"))
+        .unwrap_or_else(|e| panic!("{e}: {events:#?}"));
+    let lines: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{lines:#?}");
+
+    // The bridge lists the session tools, with agentex's schemas.
+    let tools: Vec<&str> = lines[0]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_str().unwrap())
+        .collect();
+    for t in agentex_core::control::TOOLS {
+        assert!(tools.contains(t), "{tools:?}");
+    }
+    assert!(tools.contains(&"agent") && tools.contains(&"send_message"));
+
+    // Asked about as on agentex's engine, shown under agentex's name.
+    assert!(
+        events.contains(&"call:create_session:child task: say hi (worktree)".to_string()),
+        "{events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("ask:create_session:child task: say hi (worktree)")),
+        "{events:#?}"
+    );
+    assert!(
+        !events.iter().any(|e| e.starts_with("ask:wait_sessions")),
+        "{events:#?}"
+    );
+
+    let created: Value = serde_json::from_str(lines[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(lines[1]["error"], false, "{lines:#?}");
+    assert_eq!(created["creation"], "created", "{created}");
+    let wt = dir.path().join("proj-child-task-say-hi");
+    assert_eq!(created["worktree"]["path"], wt.display().to_string());
+    assert_eq!(
+        agentex_core::worktree::task_branch(&wt).as_deref(),
+        Some("child-task-say-hi")
+    );
+
+    // wait_sessions came back when the session's turn ended.
+    let waited: Value = serde_json::from_str(lines[2]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(waited["status"], "completed", "{waited}");
+    assert_eq!(waited["operations"][0]["status"], "completed", "{waited}");
+    assert!(
+        events.contains(&"text:main done".to_string()),
+        "{events:#?}"
+    );
+
+    // The session ran on Claude Code too, in its worktree, without the
+    // session tools.
+    let child: Value = serde_json::from_str(
+        std::fs::read_to_string(dir.path().join("child.log"))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::canonicalize(child["cwd"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&wt).unwrap()
+    );
+    let child_tools = child["tools"].as_array().unwrap();
+    assert!(child_tools.contains(&json!("agent")), "{child}");
+    assert!(!child_tools.contains(&json!("create_session")), "{child}");
+    // A task session of this workspace, saved in its worktree.
+    let saved = session::list_workspace(&proj)
+        .into_iter()
+        .find(|m| m.title == "child task: say hi")
+        .expect("the created session is one of the workspace's");
+    assert_eq!(saved.provider, "cc");
+}
