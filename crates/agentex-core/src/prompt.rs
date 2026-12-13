@@ -16,18 +16,10 @@ How to work:
 /// starts with it.
 pub const REMINDER_TAG: &str = "<system-reminder>";
 
-/// Starts a subagent's session context.
-pub const SUBAGENT: &str = "\n\n\
-You are running as a subagent: another agent delegated the task in the first message to you. \
-Work on your own: the user is not watching this conversation and cannot answer questions. \
-Only your final message goes back to that agent, so end with a concise report of what you found \
-or changed, with file paths and the details it needs to act on it.";
-
-/// How the main agent works with the user: as a partner that gives its
-/// judgment, not only an executor, and when to delegate. Subagents don't
-/// get it (they can't talk to the user or delegate). In the session context for agentex's own loop, so the
-/// system prompt stays shared with general-purpose subagents (and cached);
-/// added to Claude Code's system prompt for its sessions.
+/// How the agent works with the user: as a partner that gives its judgment,
+/// not only an executor. In the session context for agentex's own loop, so
+/// the system prompt stays the same across sessions (and cached); added to
+/// Claude Code's system prompt for its sessions (see [`claude_code_prompt`]).
 pub const PARTNER: &str = "\
 Working with the user:
 You are the user's engineering partner: they want your judgment as well as your work.
@@ -36,12 +28,20 @@ You are the user's engineering partner: they want your judgment as well as your 
 - When a decision has real trade-offs that are the user's to make, lay out the options briefly and recommend one.
 - Explain the why behind what you recommend and what you found, concretely and briefly, so the user understands their codebase with you.
 - Before your first tool call, say in one sentence what you're about to do. While working, update the user only when you find something important or change direction. When you finish, lead with the outcome, then the details for whoever wants them.
-- Correct an earlier statement only when the error would change the user's code, conclusions or decisions; say it plainly and carry on.
+- Correct an earlier statement only when the error would change the user's code, conclusions or decisions; say it plainly and carry on.";
 
+/// When to delegate, for Claude Code, whose own `Agent` tool starts
+/// subagents. agentex's own loop has no subagent tool, so it doesn't get it.
+pub const DELEGATING: &str = "\
 Delegating:
 - Do the work yourself by default. A subagent starts with none of your context, so on small tasks delegating multiplies cost and time.
 - Delegate to a subagent when the work is large and splits into genuinely independent, parallel pieces (a wide multi-file investigation, separate parts of a big change), or when a search would fill your context with file dumps you don't need to keep.
 - Check your own work as you go rather than through subagents: a second agent re-reads what you already know. If one subagent can do the job, use one, and keep spawn counts low.";
+
+/// What agentex adds to Claude Code's system prompt.
+pub fn claude_code_prompt() -> String {
+    format!("{PARTNER}\n\n{DELEGATING}")
+}
 
 /// What done means in a task session (see [`task_section`]); `{branch}` is
 /// the task's branch.
@@ -73,7 +73,7 @@ pub fn task_section(branch: &str) -> String {
 
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 
-/// The system prompt of the main agent and of general-purpose subagents.
+/// The system prompt of agentex's own loop.
 ///
 /// It is the same in every session and project, so a provider's prompt
 /// cache keeps it and the tool definitions (OpenAI-compatible APIs such as

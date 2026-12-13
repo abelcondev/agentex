@@ -113,7 +113,7 @@ impl Outcome {
 /// What the model is told when a background shell ends: ZCode's summary
 /// wording and the tail of its output.
 fn notification(id: &str, command: &str, outcome: &Outcome, buf: &OutputBuf) -> String {
-    use crate::subagents::escape;
+    use crate::tasks::escape;
     let (status, ending) = outcome.status();
     // Only what the model has not read: the rest it already has.
     let unread = &buf.text[buf.read.max(buf.start) - buf.start..];
@@ -131,7 +131,7 @@ fn notification(id: &str, command: &str, outcome: &Outcome, buf: &OutputBuf) -> 
         tail.trim_end()
     });
     [
-        crate::subagents::NOTIFICATION.to_string(),
+        crate::tasks::NOTIFICATION.to_string(),
         format!("<task-id>{}</task-id>", escape(id)),
         format!("<status>{status}</status>"),
         format!(

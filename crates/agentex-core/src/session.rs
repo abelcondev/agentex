@@ -259,9 +259,9 @@ pub fn fork_notice(parent: &str, prompt: Option<&str>) -> String {
 
 /// Whether a user text block is for the model only: hook context, a rewind
 /// or fork notice, what a /command or skill added to the prompt, or a
-/// background agent's notification.
+/// background task's notification.
 pub fn is_hidden(text: &str) -> bool {
-    crate::subagents::is_notification(text)
+    crate::tasks::is_notification(text)
         || crate::hooks::is_context(text)
         || crate::checkpoint::is_notice(text)
         || text.starts_with(FORK_PREFIX)
