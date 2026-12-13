@@ -23,6 +23,7 @@ icon_assets!(
         GitFork,
         GitPullRequest,
         FolderGit,
+        FolderGit2,
         Braces,
         FileCode,
         Pencil,

@@ -202,8 +202,8 @@ fn describe_push(
     }
 }
 
-/// An alert to open in the window that asked: its mark, title and text.
-type Alert = (task_worktree::DialogMark, String, String);
+/// An alert to open in the window that asked: its title and text.
+type Alert = (String, String);
 
 impl AgentexApp {
     /// What blocks the task in `cwd`, as last found.
@@ -461,7 +461,6 @@ impl AgentexApp {
         }
         manual.then(|| {
             (
-                self.dialog_top.next(),
                 format!("Update from main · {}", sidebar::folder_name(cwd)),
                 line,
             )
@@ -506,9 +505,7 @@ impl AgentexApp {
             return;
         }
         if self.main_sync.repo_busy(&repo) {
-            let mark = self.dialog_top.next();
             window.open_alert_dialog(cx, move |alert, _, _| {
-                mark.mark();
                 alert.title("Update from main").description(
                     "agentex is updating this project's tasks from main right now; try again in a moment.",
                 )
@@ -597,12 +594,11 @@ impl AgentexApp {
 
 /// Opens `alert` in the window that asked, if any.
 fn open_alert(window: Option<AnyWindowHandle>, alert: Option<Alert>, cx: &mut AsyncApp) {
-    let (Some(window), Some((mark, title, line))) = (window, alert) else {
+    let (Some(window), Some((title, line))) = (window, alert) else {
         return;
     };
     let _ = cx.update_window(window, |_, window, cx| {
         window.open_alert_dialog(cx, move |alert, _, _| {
-            mark.mark();
             alert.title(title.clone()).description(line.clone())
         });
     });

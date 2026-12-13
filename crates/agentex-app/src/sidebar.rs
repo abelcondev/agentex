@@ -363,6 +363,8 @@ impl AgentexApp {
         // An unsaved fresh task is not worth another empty row: keep it and
         // make sure its project is visible.
         if self.is_empty_new_task() && target == self.cwd {
+            // A plain new task works here: back to "Local".
+            self.set_worktree_mode(false, cx);
             self.collapsed_projects.remove(&target);
             self.unhide_project(&target, cx);
             if self.settings.take().is_some() {
@@ -587,9 +589,7 @@ impl AgentexApp {
         let this = cx.entity().downgrade();
         let target = cwd.to_path_buf();
         let (name, count) = (folder_name(cwd), tasks);
-        let mark = self.dialog_top.next();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            mark.mark();
             let (this, target) = (this.clone(), target.clone());
             alert
                 .title(format!("Delete all tasks in {name}?"))
@@ -828,11 +828,9 @@ impl AgentexApp {
                             &p,
                         )
                         .child(div().text_xs().text_color(p.faint).child("⇧⌘N"))
-                        .on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.open_task_form(None, window, cx)
-                            }),
-                        ),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.new_worktree_task(None, window, cx)
+                        })),
                     )
                     .child(
                         nav_row("open-folder", IconName::FolderOpen, "Open folder", &p)
@@ -1075,11 +1073,11 @@ impl AgentexApp {
             let (hide, delete, task) = (this.clone(), this.clone(), this.clone());
             let (a, b, c) = (menu_cwd.clone(), menu_cwd.clone(), menu_cwd.clone());
             menu.item(
-                PopupMenuItem::new("New task in worktree…")
+                PopupMenuItem::new("New task in worktree")
                     .icon(Lucide::GitBranch)
                     .on_click(move |_, window, cx| {
                         let _ = task.update(cx, |this, cx| {
-                            this.open_task_form(Some(c.clone()), window, cx)
+                            this.new_worktree_task(Some(c.clone()), window, cx)
                         });
                     }),
             )
