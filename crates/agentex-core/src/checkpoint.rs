@@ -197,7 +197,7 @@ fn read_before(path: &Path) -> Before {
 
 /// Adds `file` to `files` unless an older snapshot of its path is there;
 /// replaces a newer one.
-pub fn keep_oldest(files: &mut Vec<FileSnapshot>, file: FileSnapshot) {
+fn keep_oldest(files: &mut Vec<FileSnapshot>, file: FileSnapshot) {
     match files.iter_mut().find(|f| f.path == file.path) {
         Some(f) if file.taken_at < f.taken_at => *f = file,
         Some(_) => {}
@@ -205,7 +205,7 @@ pub fn keep_oldest(files: &mut Vec<FileSnapshot>, file: FileSnapshot) {
     }
 }
 
-/// Takes in the file changes and untracked calls a subagent, workflow or
+/// Takes in the file changes and untracked calls a subagent or a
 /// background agent made. Each snapshot joins the checkpoint of the turn it
 /// was taken in (a background agent can finish turns later), keeping the
 /// oldest per file, so rewinding restores what was there first whatever

@@ -37,7 +37,7 @@ Conclusión: el camino es **un bucle principal fuerte con contexto progresivo, l
 | reviewer | Obligatorio tras trabajo no trivial | Pasa a revisión a demanda (`/review`), un solo reviewer, guiado por `REVIEW.md` de la rama base |
 | consultant | Obligatorio en decisiones caras | Quitar del built-in |
 | `/expert` (expert.rs, ~1500 líneas) | Pipeline fijo clarify→decompose→execute→critic | Retirar (proceso fijo puro) |
-| `/workflow` (workflow.rs) | Script de orquestación escrito por el modelo, opt-in | Mantener: el modelo decide cómo coordinar (como el Workflow de Claude Code) |
+| `/workflow` (workflow.rs) | Script de orquestación escrito por el modelo, opt-in | Retirado en #269, con las herramientas de control de sesiones (`create_session`, `wait_sessions`…): solo quedan los subagentes nativos |
 | Stop hooks (hooks.rs) | Existen, con tope | Base para las comprobaciones baratas al terminar |
 | Skills | Existen | Base del contexto progresivo y de `verify` |
 | Plan mode + `exit_plan_mode` | Aprobación del plan | Es la aprobación obligatoria que se queda; mejorar su tarjeta si hace falta |
@@ -80,7 +80,7 @@ Cada fase se mide contra la Fase 0 antes de fusionarla.
 
 ## Lo que no cambia
 
-- El humano habla solo con el orquestador; panel de Tasks; subagentes en segundo plano.
+- El humano habla con cada chat directamente (una tarea por chat, abierta con New task in worktree); panel de Tasks; subagentes en segundo plano.
 - Mezclar modelos por agente sigue siendo posible con agentes custom (`model:`); deja de ser un reparto obligado.
 - Plan mode y permisos: las aprobaciones obligatorias se quedan.
 - La disciplina de caché: system prompt y tools idénticos; lo que varía va en reminders.
@@ -91,3 +91,4 @@ Cada fase se mide contra la Fase 0 antes de fusionarla.
 - `/expert` se retira del todo. — Abel, 2026-12-10
 - El consultant se quita de los tipos built-in. — Abel, 2026-12-10
 - La épica #212 se cierra según la tabla y se abre una épica nueva con estas fases. — Abel, 2026-12-10
+- Se retira la capa de orquestación (control de sesiones entre chats, `/workflow` y `/dwf`, el arm e2 de las evals): costaba seguirla en la práctica. Cada tarea se abre con New task in worktree y se habla con ese chat; la única delegación que queda es el tool `agent` nativo, igual en todos los motores y modelos (#269). — Abel, 2026-12-13

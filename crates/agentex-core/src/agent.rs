@@ -18,7 +18,6 @@ use crate::ask::{Answers, Question};
 use crate::checkpoint::{self, Action, Checkpoint, Scope};
 use crate::compact::Trigger;
 use crate::config::{ProviderConfig, SearchApi};
-use crate::control::{self, Control};
 use crate::followup::{Followup, Inbox, Pending};
 use crate::hooks::{self, Event as HookEvent, Hooks, Permission, RequestDecision};
 use crate::image::ImageSource;
@@ -30,7 +29,6 @@ use crate::provider::{self, Request, StreamEvent, ToolSpec};
 use crate::session::{self, Session};
 use crate::subagents::{self, Finished, Parked, Profile, Reached, Registry, Settled, Status};
 use crate::tools::{self, AGENT_TOOL, Todo, ToolKind, ToolState};
-use crate::workflow::{self, Dwf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -295,7 +293,7 @@ pub enum AgentEvent {
 pub struct Agent {
     /// Id of the saved session file; changes on [`Agent::clear`].
     pub session_id: String,
-    /// The title rename_session set; `None` derives it from the first prompt.
+    /// The title the user set; `None` derives it from the first prompt.
     title: Option<String>,
     created_at: u64,
     pub provider: ProviderConfig,
@@ -388,19 +386,11 @@ pub struct Agent {
     /// own for a custom agent with `memory`. Markdown writes there need no
     /// permission.
     memory: Option<PathBuf>,
-    /// The sessions the session control tools started or messaged.
-    control: Control,
-    /// Whether it has the session control tools (not a session another one
-    /// controls).
-    session_tools: bool,
     /// The `claude` process of a Claude Code session, while it runs.
     pub(crate) claude: Option<crate::claude_code::Engine>,
     /// The engine's own id for the conversation (Claude Code's session id),
     /// to resume it.
     pub(crate) engine_session: Option<String>,
-    /// The folder of the session that created this one in a task worktree
-    /// of its own; see [`Session::workspace`].
-    pub(crate) workspace: Option<PathBuf>,
     /// For a subagent on Claude Code: its prompt and tools.
     pub(crate) claude_subagent: crate::claude_code::Options,
     /// What it keeps of Claude Code besides the process: its background
@@ -495,11 +485,8 @@ impl Agent {
             subagents: Registry::default(),
             memory_enabled: false,
             memory: None,
-            control: Control::default(),
-            session_tools: true,
             claude: None,
             engine_session: None,
-            workspace: None,
             claude_subagent: Default::default(),
             claude_state: Default::default(),
             closing: Arc::new(AtomicBool::new(false)),
@@ -534,12 +521,10 @@ impl Agent {
     /// Whether it may start one more subagent now, with `pending` launched
     /// in this step and not running yet: the first cap hit, as a tool error.
     pub(crate) fn check_spawn(&self, pending: usize) -> anyhow::Result<()> {
-        let (registered, workflow) = self.subagents.running_count();
         self.limits
             .check_spawn(
                 self.depth,
-                registered + workflow + pending,
-                workflow,
+                self.subagents.running_count() + pending,
                 self.turn_spent(),
             )
             .map_err(anyhow::Error::msg)
@@ -616,7 +601,6 @@ impl Agent {
         agent.checkpoints = session.checkpoints;
         agent.rewind_notices = session.rewind_notices;
         agent.engine_session = session.engine_session;
-        agent.workspace = session.workspace;
         agent
     }
 
@@ -674,7 +658,6 @@ impl Agent {
             rewind_notices: self.rewind_notices.clone(),
             todos: self.state.todos.clone(),
             engine_session: self.engine_session.clone(),
-            workspace: self.workspace.clone(),
         }
     }
 
@@ -887,16 +870,6 @@ impl Agent {
             self.pending_context
                 .extend(hooks::context_text(HookEvent::SessionStart, &out.contexts));
         }
-        // /dwf runs here, without the model.
-        if let Some(command) = crate::workflow::parse_dwf(&prompt) {
-            let text = match command {
-                Ok(c) => self.dwf_command(c, tx),
-                Err(usage) => usage,
-            };
-            let _ = tx.send(AgentEvent::Notice(text));
-            let _ = tx.send(AgentEvent::TurnEnded);
-            return true;
-        }
         let out = self
             .run_hooks(
                 HookEvent::UserPromptSubmit,
@@ -934,7 +907,6 @@ impl Agent {
         // model load a skill, `/<name> [args]` loads it here.
         if let Some(text) = crate::prompt::init_command(&prompt, &self.cwd)
             .or_else(|| crate::skills::manual(&prompt))
-            .or_else(|| crate::workflow::workflow_command(&prompt))
         {
             content.push(Block::Text { text });
         } else {
@@ -1080,9 +1052,6 @@ impl Agent {
             }
             self.specs = tools::specs();
             self.specs.extend(mcp.specs());
-        }
-        if !self.session_tools {
-            self.specs.retain(|s| !control::is_tool(&s.name));
         }
         self.refresh_agent_spec();
         let ok = self.run_loop(system, tx, cancel).await;
@@ -1613,179 +1582,6 @@ impl Agent {
         results
     }
 
-    /// Runs the subagents of workflows: see [`ChildTemplate::workflow_child`].
-    fn workflow_spawner(&self, tx: &mpsc::UnboundedSender<AgentEvent>) -> workflow::Spawner {
-        let template = self.child_template();
-        let registry = self.subagents.clone();
-        let tx = tx.clone();
-        let next = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        Arc::new(
-            move |req: workflow::ChildRequest, cancel: CancellationToken| {
-                let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let child = template.workflow_child(&req);
-                let tx = tx.clone();
-                let registry = registry.clone();
-                let cap = template.limits.max_concurrent_subagents;
-                Box::pin(async move {
-                    // A slot of the session's own: it waits while the
-                    // session's subagents fill max_concurrent_subagents.
-                    let _running = tokio::select! {
-                        g = registry.workflow_agent(cap) => g,
-                        _ = cancel.cancelled() => return workflow::ChildOutcome {
-                            text: Err("Cancelled.".into()),
-                            tool_uses: 0,
-                            usage: Usage::default(),
-                            files: Vec::new(),
-                            untracked: Vec::new(),
-                        },
-                    };
-                    let id = format!("{WORKFLOW_AGENT}{n}");
-                    let mut done =
-                        run_subagent(child, req.prompt, id, req.progress, None, tx, cancel).await;
-                    let (files, untracked) = take_changes(&mut done.agent);
-                    let text = match (done.status, done.report) {
-                        (Status::Completed, Some(r)) => Ok(r),
-                        (Status::Killed, _) => Err("Cancelled.".to_string()),
-                        (Status::Completed, None) => Ok(String::new()),
-                        (_, _) => Err(done.content),
-                    };
-                    workflow::ChildOutcome {
-                        text,
-                        tool_uses: done.tool_uses,
-                        usage: std::mem::take(&mut done.agent.usage),
-                        files,
-                        untracked,
-                    }
-                })
-            },
-        )
-    }
-
-    /// create_workflow: checks the script and starts it in the background.
-    fn create_workflow(
-        &mut self,
-        call_id: &str,
-        input: &Value,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-    ) -> anyhow::Result<String> {
-        if self.subagent.is_some() {
-            anyhow::bail!("unknown tool '{}'", workflow::TOOL);
-        }
-        let launch = workflow::parse_launch(input, &self.cwd)?;
-        let (run, body) = workflow::prepare(launch, &self.cwd, &self.session_id)?;
-        let text = workflow::launched(&run);
-        self.launch_workflow(run, body, Vec::new(), call_id.to_string(), tx);
-        Ok(text)
-    }
-
-    /// Runs workflow `run` in the background; when it ends the model gets
-    /// a notification.
-    fn launch_workflow(
-        &self,
-        run: workflow::Run,
-        body: String,
-        cache: Vec<(String, Value, u64)>,
-        call_id: String,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-    ) {
-        let registry = self.subagents.clone();
-        let token = registry.start_workflow(&run.id, &run.name);
-        let spawn = self.workflow_spawner(tx);
-        let caps = workflow::Caps {
-            limits: self.limits,
-            depth: self.depth,
-        };
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let started = Instant::now();
-            let id = run.id.clone();
-            let ended = workflow::execute(run, body, cache, spawn, caps, token).await;
-            let _ = tx.send(AgentEvent::Notice(format!(
-                "Workflow \u{201c}{}\u{201d} {}",
-                ended.run.name,
-                ended.run.status.id()
-            )));
-            registry.end_task(&id, ended.run.status.id());
-            let text = workflow::notification(&ended.run, &call_id, started.elapsed().as_millis());
-            registry.end_workflow(
-                &id,
-                Finished {
-                    text,
-                    usage: ended.usage,
-                    files: ended.files,
-                    untracked: ended.untracked,
-                },
-            );
-        });
-    }
-
-    /// `/dwf [list|cancel [runId]|resume <runId>]`: the text for the user.
-    fn dwf_command(&mut self, command: Dwf, tx: &mpsc::UnboundedSender<AgentEvent>) -> String {
-        let running = self.subagents.running_workflows();
-        match command {
-            Dwf::List => {
-                let runs: Vec<_> = workflow::list()
-                    .into_iter()
-                    .filter(|r| r.session_id == self.session_id || running.contains(&r.id))
-                    .collect();
-                workflow::format_list(&runs, &running)
-            }
-            Dwf::Cancel(None) => match running.as_slice() {
-                [] => "No workflow run is in flight.".into(),
-                [id] => {
-                    self.subagents.cancel_workflow(id);
-                    format!("Cancelling workflow run {id}.")
-                }
-                ids => format!(
-                    "Several workflow runs are in flight; name one with /dwf cancel <runId>:\n{}",
-                    ids.iter()
-                        .map(|id| match workflow::load(id) {
-                            Ok(r) => format!("- {id} · {}", r.name),
-                            Err(_) => format!("- {id}"),
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                ),
-            },
-            Dwf::Cancel(Some(id)) => {
-                if self.subagents.cancel_workflow(&id) {
-                    format!("Cancelling workflow run {id}.")
-                } else {
-                    match workflow::load(&id) {
-                        Ok(r) => format!("Workflow run {id} is not running ({}).", r.status.id()),
-                        Err(e) => format!("{e:#}"),
-                    }
-                }
-            }
-            Dwf::Resume(id) => {
-                let old = match workflow::load(&id) {
-                    Ok(r) => r,
-                    Err(e) => return format!("{e:#}"),
-                };
-                if let Some(why) = workflow::refuse_resume(&old, &self.cwd, &running) {
-                    return why;
-                }
-                match workflow::prepare_resume(&old, &self.session_id) {
-                    Ok((run, body)) => {
-                        let text = format!(
-                            "Resumed workflow run {id} as {} in the background; finished agent calls come from its cache.",
-                            run.id
-                        );
-                        self.launch_workflow(
-                            run,
-                            body,
-                            workflow::cache_of(&old),
-                            format!("dwf_resume_{id}"),
-                            tx,
-                        );
-                        text
-                    }
-                    Err(e) => format!("Cannot resume {id}: {e:#}"),
-                }
-            }
-        }
-    }
-
     /// Runs send_message: guides a running agent (in the background, or in
     /// the foreground of this turn), or resumes a stopped one in the
     /// background, where a task notification tells the caller when it ends.
@@ -1802,9 +1598,7 @@ impl Agent {
         // A stopped agent that would run again must fit the caps; it stays
         // parked if it doesn't.
         let (limits, depth, spent) = (self.limits, self.depth, self.turn_spent());
-        let admit = |registered: usize, workflow: usize| {
-            limits.check_spawn(depth, registered + workflow, workflow, spent)
-        };
+        let admit = |running: usize| limits.check_spawn(depth, running, spent);
         match self.subagents.send(&to, &message, admit)? {
             Reached::Running => Ok(subagents::delivered(&to)),
             Reached::Idle(agent, inbox) => {
@@ -1820,201 +1614,6 @@ impl Agent {
                 Ok(subagents::resumed(&to))
             }
         }
-    }
-
-    /// Whether it has the session control tools: a main agent, not a
-    /// session another one controls.
-    pub(crate) fn has_session_tools(&self) -> bool {
-        self.subagent.is_none() && self.session_tools
-    }
-
-    /// wait_sessions, which runs without the agent: the Claude Code bridge
-    /// answers it when it is done.
-    pub(crate) fn wait_sessions(
-        &self,
-        input: Value,
-        cancel: CancellationToken,
-    ) -> impl std::future::Future<Output = anyhow::Result<String>> + Send + 'static {
-        let control = self.control.clone();
-        async move {
-            Ok(serde_json::to_string_pretty(
-                &control.wait(&input, &cancel).await?,
-            )?)
-        }
-    }
-
-    /// Runs a session control tool (see [`crate::control`]).
-    pub(crate) async fn session_tool(
-        &mut self,
-        name: &str,
-        input: &Value,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-    ) -> anyhow::Result<String> {
-        if !self.has_session_tools() {
-            anyhow::bail!("Session control is unavailable in this execution context.");
-        }
-        let own = self.session_id.clone();
-        let target = || control::str_arg(input, "sessionId");
-        let not_own = |id: &str, what: &str| {
-            if id == own {
-                anyhow::bail!("You cannot {what} your own session.");
-            }
-            Ok(())
-        };
-        match name {
-            control::LIST => {
-                let title = self.title.clone().unwrap_or_else(|| self.derived_title());
-                control::list(&self.control, &self.cwd, (&own, &title), input)
-            }
-            control::READ => control::read(&self.control, &self.cwd, &own, input),
-            control::WAIT => self.wait_sessions(input.clone(), cancel.clone()).await,
-            control::CREATE => {
-                let prompt = control::str_arg(input, "prompt")?.to_string();
-                let isolated = crate::isolation::requested(input)?;
-                let mut provider = self.provider.clone();
-                if let Some(m) = input["model"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|m| !m.is_empty())
-                {
-                    let config = crate::config::Config::load()?;
-                    provider = crate::slash::resolve(&config, &self.provider, m);
-                }
-                // A task session: its own worktree and branch, which make
-                // it one (see [`Self::task`]).
-                let made = if isolated {
-                    Some(control::task_worktree(self.cwd.clone(), prompt.clone()).await?)
-                } else {
-                    None
-                };
-                let cwd = made.as_ref().map_or(&self.cwd, |m| &m.path).clone();
-                let mut agent = self.sibling(Agent::new(provider, cwd));
-                agent.workspace = made.is_some().then(|| self.cwd.clone());
-                agent.mode = match self.mode {
-                    Mode::Plan => self.pre_plan_mode,
-                    m => m,
-                };
-                let id = agent.session_id.clone();
-                let title = session::title_from(&[Message::user_text(prompt.clone())]);
-                match self.control.launch(agent, title, prompt, tx.clone()) {
-                    Ok((command, delivery)) => Ok(control::admitted(
-                        &id,
-                        &command,
-                        delivery,
-                        true,
-                        made.as_ref(),
-                    )),
-                    Err(e) => {
-                        // Nothing ran in it: take it away again.
-                        if let Some(made) = made {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                crate::worktree::discard(&made)
-                            })
-                            .await;
-                        }
-                        Err(e)
-                    }
-                }
-            }
-            control::SEND => {
-                let id = target()?;
-                not_own(id, "send to")?;
-                let prompt = control::str_arg(input, "prompt")?.to_string();
-                if let Some((command, delivery)) = self.control.submit(id, prompt.clone()) {
-                    return Ok(control::admitted(id, &command, delivery, false, None));
-                }
-                let saved = control::load(id, &self.cwd)?;
-                if !saved.cwd.is_dir() {
-                    anyhow::bail!(
-                        "session {id}'s folder {} is gone (its task may have ended), so it can't run again",
-                        saved.cwd.display()
-                    );
-                }
-                let provider = match crate::config::Config::load()
-                    .ok()
-                    .and_then(|c| c.providers.get(&saved.provider).cloned())
-                {
-                    Some(p) => ProviderConfig {
-                        model: saved.model.clone(),
-                        ..p
-                    },
-                    None => anyhow::bail!(
-                        "session {id} uses provider '{}', which is not configured",
-                        saved.provider
-                    ),
-                };
-                let title = saved.title.clone();
-                let agent = self.sibling(Agent::resume(saved, provider));
-                let (command, delivery) = self.control.launch(agent, title, prompt, tx.clone())?;
-                Ok(control::admitted(id, &command, delivery, false, None))
-            }
-            control::FORK => {
-                if self.closing.load(Ordering::SeqCst) {
-                    anyhow::bail!("the session is closing");
-                }
-                let id = target()?;
-                let at = control::str_arg(input, "atMessage")?;
-                let parent = if id == own {
-                    self.to_session()
-                } else {
-                    control::load(id, &self.cwd)?
-                };
-                let fork = control::fork(&parent, at)?;
-                fork.save()?;
-                // A close may have landed while the fork was being saved.
-                if self.closing.load(Ordering::SeqCst) {
-                    let _ = session::remove(&fork.id);
-                    anyhow::bail!("the session is closing");
-                }
-                Ok(serde_json::to_string_pretty(&json!({
-                    "status": "created",
-                    "sessionId": fork.id,
-                    "title": fork.title,
-                }))?)
-            }
-            control::INTERRUPT => {
-                let id = target()?;
-                not_own(id, "interrupt")?;
-                self.control
-                    .interrupt(id, control::str_arg(input, "expectedExecutionId")?)?;
-                Ok(json!({ "status": "applied" }).to_string())
-            }
-            control::RENAME => {
-                let id = target()?;
-                let title = control::str_arg(input, "title")?;
-                if title.chars().count() > 1024 {
-                    anyhow::bail!("the title is longer than 1024 characters");
-                }
-                if id == own {
-                    self.title = Some(title.to_string());
-                    self.save()?;
-                } else if !self.control.rename(id, title) {
-                    let mut s = control::load(id, &self.cwd)?;
-                    s.title = title.to_string();
-                    s.custom_title = Some(title.to_string());
-                    s.save()?;
-                }
-                Ok(json!({ "status": "applied" }).to_string())
-            }
-            _ => anyhow::bail!("unknown tool '{name}'"),
-        }
-    }
-
-    /// `agent` set up as a session this one controls: this session's
-    /// permission rules, hooks, MCP servers, search and memory settings, but
-    /// not what the user allowed for this session, nor the session tools.
-    fn sibling(&self, mut agent: Agent) -> Agent {
-        agent.permissions = self.permissions.clone();
-        agent.hooks = self.hooks.clone();
-        agent.mcp = self.mcp.clone();
-        agent.search_api = self.search_api.clone();
-        agent.http = self.http.clone();
-        agent.ask_lock = self.ask_lock.clone();
-        agent.session_tools = false;
-        agent.limits = self.limits;
-        agent.specs.retain(|s| !control::is_tool(&s.name));
-        agent.with_memory(self.memory_enabled)
     }
 
     /// Runs the skill tool for a subagent that may load only some skills.
@@ -2101,8 +1700,7 @@ impl Agent {
         self.claude_state.background.touch();
     }
 
-    /// What a subagent takes from this agent, to build one later (from a
-    /// workflow run in the background, too).
+    /// What a subagent takes from this agent, to build one later.
     pub(crate) fn child_template(&self) -> ChildTemplate {
         ChildTemplate {
             provider: self.provider.clone(),
@@ -2297,12 +1895,6 @@ impl Agent {
                 tools::finish(self.filtered_skill(input))
             }
             None if name == subagents::SEND_TOOL => tools::finish(self.send_message(id, input, tx)),
-            None if name == crate::workflow::TOOL => {
-                tools::finish(self.create_workflow(id, input, tx))
-            }
-            None if control::is_tool(name) => {
-                tools::finish(self.session_tool(name, input, tx, cancel).await)
-            }
             None if name == crate::plan::ENTER_TOOL => {
                 if self.mode != Mode::Plan {
                     self.set_mode(Mode::Plan);
@@ -3111,39 +2703,6 @@ pub(crate) struct ChildTemplate {
 }
 
 impl ChildTemplate {
-    /// A subagent for a workflow (ZCode's workflow child): its agent type
-    /// or general-purpose, in bypass (yolo) mode, without subagents or
-    /// session tools, limited to the tools it asks for.
-    pub(crate) fn workflow_child(&self, req: &workflow::ChildRequest) -> Agent {
-        let catalog = subagents::discover(&self.cwd);
-        let mut profile = req
-            .agent_type
-            .as_deref()
-            .and_then(|t| catalog.find(t))
-            .or_else(|| catalog.find(subagents::GENERAL))
-            .cloned()
-            .expect("general-purpose is built in");
-        if let Some(m) = &req.model {
-            profile.model = Some(m.clone());
-        }
-        if req.max_turns.is_some() {
-            profile.max_turns = req.max_turns;
-        }
-        profile.memory = None;
-        let label = req.label.clone().unwrap_or_else(|| "workflow agent".into());
-        let mut child = self.subagent(label, profile.clone());
-        child.mode = Mode::Bypass;
-        let (system, context) = profile.prompts(&self.cwd, None);
-        child.subagent_system = system;
-        child.session_context = Some((context, crate::prompt::today()));
-        if let Some(tools) = &req.tools {
-            child
-                .specs
-                .retain(|s| tools.iter().any(|t| t.eq_ignore_ascii_case(&s.name)));
-        }
-        child
-    }
-
     /// A fresh agent for a subagent of type `profile`.
     pub(crate) fn subagent(&self, description: String, profile: Profile) -> Agent {
         self.subagent_at(description, profile, &self.cwd)
@@ -3373,9 +2932,6 @@ fn text_since(history: &[Message], mark: (usize, usize)) -> Option<String> {
     let text = text.join("\n");
     (!text.trim().is_empty()).then_some(text)
 }
-
-/// The id prefix of a workflow's children.
-const WORKFLOW_AGENT: &str = "workflow_agent_";
 
 /// What a subagent run gives back.
 pub(crate) struct SubagentDone {
@@ -3805,9 +3361,6 @@ pub(crate) fn run_subagent(
                 background: progress.is_none(),
             }));
         }
-        // A workflow's children don't wait for their tasks: nothing lists
-        // them, so nobody could stop them.
-        let waits = !id.starts_with(WORKFLOW_AGENT);
         let run = async move {
             // The text of the turn Claude Code started by itself, if one ran.
             let mut last_turn = None;
@@ -3818,7 +3371,7 @@ pub(crate) fn run_subagent(
                 let mut ok = child
                     .run_claude_code(prompt, Vec::new(), &child_tx, &cancel)
                     .await;
-                if ok && waits {
+                if ok {
                     let (done, last) = claude_tasks_finish(&mut child, &child_tx, &cancel).await;
                     last_turn = last;
                     ok = done;
@@ -3827,10 +3380,6 @@ pub(crate) fn run_subagent(
                 // it, not unseen in a process nobody reads.
                 if cancel.is_cancelled() || (!ok && child.claude_state.background.running()) {
                     child.claude_stop_process();
-                } else if !waits {
-                    // A workflow's child waits for nothing, and nothing reads
-                    // its process again: what it left running ends with it.
-                    end_orphan_claude_tasks(&mut child);
                 }
                 ok
             } else {
@@ -4347,7 +3896,7 @@ pub enum Command {
     Current(oneshot::Sender<(Mode, ProviderConfig)>),
     /// The id of the session's file right now (it changes on clear and fork).
     Id(oneshot::Sender<String>),
-    /// Sets the session's title (rename_session).
+    /// Sets the session's title (the user renamed it).
     Rename(String),
     /// Sends the waiting follow-ups, and the notifications of background
     /// agents and shells that ended, if no turn is running (sent by
@@ -4374,8 +3923,6 @@ pub struct SessionHandle {
     closing: Arc<AtomicBool>,
     claude_tasks: crate::claude_code::Background,
     tasks_changed: crate::tasks::Signal,
-    /// The sessions it started or messaged with the session tools.
-    control: Control,
 }
 
 /// The turn the session loop is in: the token that stops it and, for that
@@ -4439,7 +3986,6 @@ impl SessionHandle {
         let flag = working.clone();
         let stop = closing.clone();
         let claude_tasks = agent.claude_state.background.clone();
-        let control = agent.control.clone();
         let signal = crate::tasks::Signal::default();
         shells.set_signal(signal.clone());
         subagents.set_signal(signal.clone());
@@ -4702,7 +4248,6 @@ impl SessionHandle {
                 closing,
                 claude_tasks,
                 tasks_changed: signal,
-                control,
             },
             ev_rx,
         )
@@ -4798,31 +4343,6 @@ impl SessionHandle {
         self.claude_tasks.watch()
     }
 
-    /// Whether a session this one started or messaged (create_session,
-    /// send_to_session) is still running, has prompts queued or waits for
-    /// the user. Not part of [`Self::background_busy`]: those sessions
-    /// don't report back in a turn of this one.
-    pub fn sessions_running(&self) -> bool {
-        self.control.running()
-    }
-
-    /// Changes when one of those sessions starts or ends a turn: take it
-    /// before reading [`Self::sessions_running`].
-    pub fn sessions_changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.control.changes()
-    }
-
-    /// What those sessions spent while running here. Their usage is saved
-    /// in their own session files, not in this one's.
-    pub fn sessions_usage(&self) -> Usage {
-        self.control.usage()
-    }
-
-    /// Stops the running turns of those sessions.
-    pub fn cancel_sessions(&self) {
-        self.control.cancel_all();
-    }
-
     /// Whether a background shell still runs: when it ends, a turn tells the
     /// model. Not part of [`Self::background_busy`], which the app uses to
     /// ask before leaving: a dev server may run for the whole session.
@@ -4858,7 +4378,7 @@ impl SessionHandle {
     }
 
     /// What runs in the background, oldest first: shells, background
-    /// agents and workflow runs, including those that ended, and Claude
+    /// agents, including those that ended, and Claude
     /// Code's own tasks in its sessions. Without their output: read that
     /// with [`Self::task_output`].
     pub fn tasks(&self) -> Vec<crate::tasks::TaskInfo> {
@@ -4913,7 +4433,7 @@ mod tests {
         let e = main.send_message("c1", &input, &tx).unwrap_err();
         assert!(e.to_string().contains("max_turn_tokens = 100"), "{e}");
         // Still parked, not running.
-        assert_eq!(main.subagents.running_count(), (0, 0));
+        assert_eq!(main.subagents.running_count(), 0);
     }
 
     #[test]
@@ -5234,11 +4754,7 @@ mod tests {
         assert!(!task.running && task.status == "failed" && task.failed());
         // Its agent went with it: a message sent to it fails, instead of
         // joining a run that is not there.
-        assert!(
-            registry
-                .send("agent_1", "any news?", |_, _| Ok(()))
-                .is_err()
-        );
+        assert!(registry.send("agent_1", "any news?", |_| Ok(())).is_err());
     }
 
     #[tokio::test]
@@ -5271,11 +4787,7 @@ mod tests {
         assert!(panicked.is_err());
         let task = &registry.tasks()[0];
         assert!(!task.running && task.status == "failed" && task.failed());
-        assert!(
-            registry
-                .send("agent_1", "any news?", |_, _| Ok(()))
-                .is_err()
-        );
+        assert!(registry.send("agent_1", "any news?", |_| Ok(())).is_err());
         // The notification the run would have sent comes from the guard.
         let finished = registry.take_finished();
         assert_eq!(finished.len(), 1, "the main agent was not told");
@@ -5442,9 +4954,7 @@ for line in sys.stdin:
         }
         assert!(held, "the fake claude never took the prompt");
         assert!(matches!(
-            registry
-                .send("agent_1", "any news?", |_, _| Ok(()))
-                .unwrap(),
+            registry.send("agent_1", "any news?", |_| Ok(())).unwrap(),
             Reached::Running
         ));
         std::fs::write(dir.join("go.txt"), "go\n").unwrap();
@@ -5501,9 +5011,7 @@ for line in sys.stdin:
         let wait = std::time::Duration::from_secs(20);
         tokio::time::timeout(wait, request).await.unwrap().unwrap();
         assert!(matches!(
-            registry
-                .send("agent_1", "any news?", |_, _| Ok(()))
-                .unwrap(),
+            registry.send("agent_1", "any news?", |_| Ok(())).unwrap(),
             Reached::Running
         ));
         go.send(()).unwrap();
@@ -5532,7 +5040,7 @@ for line in sys.stdin:
         let task = &registry.tasks()[0];
         assert!(!task.running && task.status == "finished", "{task:?}");
         // And it can still be messaged.
-        assert!(registry.send("agent_1", "and now?", |_, _| Ok(())).is_ok());
+        assert!(registry.send("agent_1", "and now?", |_| Ok(())).is_ok());
     }
 
     #[test]

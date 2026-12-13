@@ -16,8 +16,7 @@ agent, without the browser, emulator, document or presentation plugins.
 `bash` (with `bash_output`/`kill_shell` for background commands), `read`,
 `write`, `edit`, `glob`, `grep`, `todo_write`, `web_fetch`,
 [`web_search`](#web-search), `ask_user_question`, [`skill`](#skills), `agent` and
-`send_message` ([subagents](#subagents)), the [session tools](#session-tools),
-plus the tools of any configured
+`send_message` ([subagents](#subagents)), plus the tools of any configured
 [MCP servers](#mcp-servers-optional). `glob` and
 `grep` respect `.gitignore`. `edit` and `write` require the file to have been
 read first.
@@ -45,8 +44,7 @@ foreground subagents.
 As in ZCode, `subagent_type` picks the kind of agent:
 
 - `general-purpose` (the default): every tool but `agent`, `send_message`,
-  `ask_user_question`, the plan mode tools and the session tools, and the
-  main system prompt;
+  `ask_user_question` and the plan mode tools, and the main system prompt;
 - `Explore`: a read-only search agent (`bash`, `read`, `glob`, `grep`,
   `web_fetch`, `web_search`, `todo_write`) with a prompt of its own and no
   AGENTS.md;
@@ -148,7 +146,7 @@ model = "deepseek/deepseek-flash"
 effort = "low"
 ```
 
-In the app, Settings › Agents sets them: the orchestrator (the provider,
+In the app, Settings › Agents sets them: the main agent (the provider,
 model and effort new sessions start on), the explorer (`Explore`), the
 implementer (`general-purpose`), then the
 custom and plugin agents of the project, each with a model (or Inherit) and
@@ -161,7 +159,7 @@ instead: plugins written for Claude Code name them. A subagent on
 `claude-code` runs on a `claude` process of its own, with its agent file's
 prompt added to Claude Code's and its tools narrowed to the ones both have.
 
-#### The orchestrator is a partner
+#### The main agent is a partner
 
 The main agent (with any provider, Claude Code included) is told to work as
 the user's engineering partner, not only an executor: it delivers what was
@@ -200,32 +198,6 @@ comes from the base branch's `.agentex/agents/reviewer.md`, else yours
 one; either way it stays read-only (write and edit are taken away).
 `[agents.reviewer]` sets its model. Attached images are not passed on, and a
 skill named `review` is not run by `/review` (load it with `/skill review`).
-
-### Session tools
-
-As in ZCode, the main agent can orchestrate the other sessions of its
-workspace (the folder it runs in):
-
-- `list_sessions` (`query` filters by title), `read_session` (`view`
-  `summary` or `messages`; each message has an id like `m3`);
-- `create_session` (`prompt`, optional `model`) and `send_to_session`
-  (`sessionId`, `prompt`) start work in another session, and return an
-  operation that `wait_sessions` (`operations`, `mode` `any` or `all`,
-  `timeoutMs`, 30s by default) waits for;
-- `fork_session` copies a session up to a message (an assistant reply that
-  calls no tool) into a new one, without sending anything;
-- `interrupt_session` stops the run `list_sessions` or `wait_sessions` reported
-  (`expectedExecutionId`); `rename_session` sets a title.
-
-Listing, reading and waiting never ask; the others follow the permission
-rules like `bash` (they ask by default, and plan mode refuses them). A session
-the agent creates or sends to runs in the background of the same process,
-with its own mode (a new one gets the caller's) and its own permissions: its
-permission prompts and questions come up in the calling session, saying
-which session asks, and `wait_sessions` reports `needs_attention` meanwhile.
-An agent can't send to or interrupt its own session. Subagents and the
-sessions being controlled don't get these tools; the controlled sessions stop
-with the session that started them.
 
 ### Web search
 
@@ -489,7 +461,8 @@ conversation):
 - **Files**: the project tree (respecting .gitignore); click a file to
   preview it with syntax highlighting. Clicking a path in a read/write/edit
   row of the transcript opens it here.
-- **Tasks**: background shells, background agents and workflow runs, with
+- **Tasks**: background shells, background agents (and Claude Code's own
+  background tasks), with
   their status, a shell's latest output, and Stop.
 
 ### / commands and @ mentions
@@ -584,13 +557,13 @@ rules and MCP servers stay out; the only MCP servers it gets are agentex's
 login, its built-in tools and the project's CLAUDE.md still apply. Your
 Claude Code setup is untouched outside agentex.
 
-Claude orchestrates with agentex's subagents. Its own `Agent` tool is off;
+Claude delegates to agentex's subagents. Its own `Agent` tool is off;
 in its place agentex passes an in-process MCP server, `agentex`, with the
 `agent` and `send_message` tools (an SDK server: its messages travel on the
 same stdin/stdout as the rest, no port or extra process). An `agent` call
 runs like agentex's own: the subagent types are agentex's (built-ins, yours,
 the project's, plugins'), each on the model set for it in
-[`[agents]`](#a-model-and-effort-per-agent), so Claude Opus can orchestrate
+[`[agents]`](#a-model-and-effort-per-agent), so Claude Opus can lead
 on your subscription while DeepSeek implements. Its tool calls show under
 the call, its permission prompts reach you, several run at once, and a
 background one's notification goes to Claude as the next message. A
@@ -666,17 +639,10 @@ An `agent` call over a cap fails with a tool error that names the limit and
 what to do instead (wait for a running agent, or do the work directly); so
 does a `send_message` that would run a stopped agent again, which stays
 stopped. Every running subagent counts toward `max_concurrent_subagents`:
-background and foreground ones, and workflow agents. The limit is shared by
-the session: workflow agents wait for a free slot, while the `agent` tool is
-refused at once (saying when a workflow holds the slots). `max_turn_tokens` counts the
+background and foreground ones. `max_turn_tokens` counts the
 prompt tokens not read from the cache plus the output tokens of the turn,
 its finished subagents' included; once a turn has spent it, no new subagent
-starts (the turn itself goes on). A workflow's `agent()` calls follow the
-same caps: workflows now run at most `max_concurrent_subagents` agents at
-once (default 4, whatever their `max_concurrency`; a resumed run is capped by
-the current limit), and a call past
-the spawn depth or past `max_turn_tokens` spent by the run fails in the
-script. agentex's own subagents don't start subagents, so depth only
+starts (the turn itself goes on). agentex's own subagents don't start subagents, so depth only
 matters as 0 (off) or more. Claude Code sessions use the same caps in
 agentex's `agent` tool, and get them as `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`
 and `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` in the `claude` process's

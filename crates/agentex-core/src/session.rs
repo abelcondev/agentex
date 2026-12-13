@@ -22,7 +22,7 @@ pub struct Session {
     /// Short label: the custom title if set, else the first user prompt.
     #[serde(default)]
     pub title: String,
-    /// The title rename_session set, kept over the derived one.
+    /// The title the user set, kept over the derived one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_title: Option<String>,
     pub provider: String,
@@ -51,12 +51,6 @@ pub struct Session {
     /// session that runs on one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_session: Option<String>,
-    /// For a session `create_session` started in a task worktree of its own
-    /// (`isolation: "worktree"`): the folder of the session that created
-    /// it. Its `cwd` is the worktree, so this is what keeps it one of that
-    /// workspace's sessions for the session control tools.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace: Option<PathBuf>,
 }
 
 /// A session without its history, for listings.
@@ -224,26 +218,6 @@ pub fn list(cwd: Option<&Path>) -> Vec<SessionMeta> {
     out
 }
 
-/// The saved sessions of the workspace `cwd`, as the session control tools
-/// see it: those in `cwd`, and those a session there created in a worktree
-/// of their own (see [`Session::workspace`]). Most recently updated first.
-pub fn list_workspace(cwd: &Path) -> Vec<SessionMeta> {
-    #[derive(Deserialize)]
-    struct Entry {
-        #[serde(flatten)]
-        meta: SessionMeta,
-        #[serde(default)]
-        workspace: Option<PathBuf>,
-    }
-    let mut out: Vec<SessionMeta> = read_all()
-        .into_iter()
-        .filter(|e: &Entry| e.meta.cwd == cwd || e.workspace.as_deref() == Some(cwd))
-        .map(|e| e.meta)
-        .collect();
-    out.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
-    out
-}
-
 /// Every saved session as `T`; unreadable files are skipped.
 fn read_all<T: serde::de::DeserializeOwned>() -> Vec<T> {
     let Ok(entries) = std::fs::read_dir(sessions_dir()) else {
@@ -277,19 +251,6 @@ pub fn fork_notice(parent: &str, prompt: Option<&str>) -> String {
         FORK_PREFIX,
         &format!("parentSessionId: {parent}"),
         &point,
-        "No workspace checkpoint was restored for this fork.",
-        "Continue from this fork. Do not assume messages after the fork point happened in this session.",
-    ]
-    .join("\n")
-}
-
-/// What the model is told in a session fork_session made at message `at`
-/// (an id from read_session).
-pub fn fork_notice_at(parent: &str, at: &str) -> String {
-    [
-        FORK_PREFIX,
-        &format!("parentSessionId: {parent}"),
-        &format!("The fork point is just after message {at} of that session."),
         "No workspace checkpoint was restored for this fork.",
         "Continue from this fork. Do not assume messages after the fork point happened in this session.",
     ]
@@ -387,7 +348,6 @@ mod tests {
             rewind_notices: Vec::new(),
             todos: Vec::new(),
             engine_session: None,
-            workspace: None,
         };
         assert_eq!(s.title, "fix the bug");
         s.save().unwrap();
@@ -407,35 +367,22 @@ mod tests {
         assert_eq!(latest(Path::new("/tmp/proj")).unwrap().id, s.id);
         assert!(Session::load("../etc").is_err());
 
-        // A session created in a worktree of its own stays one of its
-        // creator's workspace, and keeps that across a save.
-        let mut t = s.clone();
-        t.id = new_id();
-        t.cwd = PathBuf::from("/tmp/proj-fix-it");
-        t.workspace = Some(PathBuf::from("/tmp/proj"));
-        t.save().unwrap();
-        let back = Session::load(&t.id).unwrap();
-        assert_eq!(back.workspace.as_deref(), Some(Path::new("/tmp/proj")));
-        let ids: Vec<String> = list_workspace(Path::new("/tmp/proj"))
-            .into_iter()
-            .map(|m| m.id)
-            .collect();
-        assert!(ids.contains(&s.id) && ids.contains(&t.id), "{ids:?}");
-        assert_eq!(list(Some(Path::new("/tmp/proj"))).len(), 1);
-        assert_eq!(list_workspace(Path::new("/tmp/proj-fix-it")).len(), 1);
-        assert!(list_workspace(Path::new("/elsewhere")).is_empty());
         assert!(dir.join("sessions").is_dir());
     }
 
     /// Sessions saved while the coordination board existed (#228) carry a
-    /// `coordinated` flag; they still load, and it is dropped on save.
+    /// `coordinated` flag, and those create_session started in a worktree
+    /// (before #269) a `workspace`; they still load, and both are dropped
+    /// on save.
     #[test]
-    fn a_session_saved_with_the_old_coordinated_flag_loads() {
+    fn a_session_saved_with_old_orchestration_keys_loads() {
         let json = r#"{"id":"s1","cwd":"/tmp/proj","provider":"deepseek","model":"m",
-            "mode":"default","created_at":1,"updated_at":2,"coordinated":true}"#;
+            "mode":"default","created_at":1,"updated_at":2,"coordinated":true,
+            "workspace":"/tmp/other"}"#;
         let s: Session = serde_json::from_str(json).unwrap();
         assert_eq!(s.id, "s1");
-        assert!(!serde_json::to_string(&s).unwrap().contains("coordinated"));
+        let saved = serde_json::to_string(&s).unwrap();
+        assert!(!saved.contains("coordinated") && !saved.contains("workspace"));
         let meta: SessionMeta = serde_json::from_str(json).unwrap();
         assert_eq!(meta.id, "s1");
     }

@@ -1193,8 +1193,8 @@ mod tests {
     }
 
     #[test]
-    fn saving_a_provider_leaves_the_orchestrator_alone() {
-        let path = tmp("orchestrator");
+    fn saving_a_provider_leaves_the_default_alone() {
+        let path = tmp("default-provider");
         std::fs::write(
             &path,
             "default = \"zai\"\n\n[providers.zai]\napi = \"anthropic\"\nbase_url = \"u\"\nmodel = \"m\"\n",

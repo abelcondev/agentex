@@ -12,7 +12,7 @@ agentex-eval run --provider NAME --label LABEL [--model ID] [--repeat N]
                  [--only ID,ID] [--tasks FILE] [--note TEXT] [--agentex BIN]
                  [--harness-rev REV] [--repo DIR] [--work DIR] [--data-source DIR]
                  [--config-source DIR] [--keep-agent-models] [--keep] [--dry-run]
-agentex-eval group --provider NAME --label LABEL [--arm e1|e2] [--only GROUP,GROUP]
+agentex-eval group --provider NAME --label LABEL [--only GROUP,GROUP]
                  and the same other flags as run
 agentex-eval report BASE_LABEL OTHER_LABEL      tasks, and groups when there are group runs
 agentex-eval labels
@@ -108,9 +108,11 @@ fn real_main() -> Result<()> {
         "group" => cmd_run(&args, &repo, db_path, true),
         "report" => {
             let [base, other] = args.positional.as_slice() else {
-                bail!("usage: agentex-eval group --provider NAME --label LABEL [--arm e1|e2] [--only GROUP,GROUP]
+                bail!(
+                    "usage: agentex-eval group --provider NAME --label LABEL [--only GROUP,GROUP]
                  and the same other flags as run
-agentex-eval report BASE_LABEL OTHER_LABEL      tasks, and groups when there are group runs");
+agentex-eval report BASE_LABEL OTHER_LABEL      tasks, and groups when there are group runs"
+                );
             };
             println!("{}", db::report(&db::open(&db_path)?, base, other)?);
             Ok(())
@@ -181,17 +183,9 @@ fn cmd_run(args: &Args, repo: &Path, db_path: PathBuf, groups: bool) -> Result<(
         .unwrap_or_default();
     let group_opts = group::GroupOptions {
         only: if groups { only.clone() } else { Vec::new() },
-        arm: args.get("arm").unwrap_or("e1").to_string(),
     };
-    if !groups && args.get("arm").is_some() {
-        bail!("--arm is for `agentex-eval group`");
-    }
-    if groups && !group::ARMS.contains(&group_opts.arm.as_str()) {
-        bail!(
-            "arm {} is not supported (only {})",
-            group_opts.arm,
-            group::ARMS.join(", ")
-        );
+    if args.get("arm").is_some() {
+        bail!("--arm was removed (#269): every group run is one session per ticket (e1)");
     }
     let opts = run::RunOptions {
         tasks_file: args
@@ -260,10 +254,9 @@ fn cmd_group(opts: &run::RunOptions, g: &group::GroupOptions, dry_run: bool) -> 
     if dry_run {
         let runner = run::Runner::new(opts)?;
         println!(
-            "provider {} ({}), arm {}, harness {}, label {}, agentex {}",
+            "provider {} ({}), harness {}, label {}, agentex {}",
             opts.provider,
             runner.engine(),
-            g.arm,
             runner.rev(),
             opts.label,
             opts.agentex.display()

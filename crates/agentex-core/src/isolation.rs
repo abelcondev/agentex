@@ -343,8 +343,7 @@ fn plural(n: usize, what: &str) -> String {
 }
 
 /// Whether a tool call's `isolation` asks for a worktree: `"worktree"`, or
-/// nothing (absent or empty) for none. Shared by the `agent` tool and
-/// `create_session`.
+/// nothing (absent or empty) for none.
 pub(crate) fn requested(input: &serde_json::Value) -> anyhow::Result<bool> {
     use serde_json::Value;
     Ok(match &input["isolation"] {

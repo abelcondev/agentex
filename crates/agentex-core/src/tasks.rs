@@ -1,6 +1,7 @@
 //! What runs in the background of a session, for a UI to list and stop:
-//! shells started with `run_in_background`, background subagents and
-//! workflow runs, and the background tasks of Claude Code itself. See [`crate::SessionHandle::tasks`].
+//! shells started with `run_in_background`, background subagents, and the
+//! background tasks of Claude Code itself (its own workflows among them).
+//! See [`crate::SessionHandle::tasks`].
 //!
 //! With `AGENTEX_DEBUG_TASKS` set, [`debug_tasks!`] prints what a run and a
 //! Tasks list see, for when a list does not show everything a session has.

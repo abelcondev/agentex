@@ -173,7 +173,7 @@ impl AgentexApp {
         let home = !in_agent && self.items.is_empty() && !self.running;
         // Inside an agent too, the composer talks to the main agent.
         let placeholder = if in_agent {
-            "Message the orchestrator…"
+            "Message the main agent…"
         } else if home {
             "Ask agentex anything, / for commands"
         } else {
