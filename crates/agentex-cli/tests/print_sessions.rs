@@ -114,7 +114,6 @@ fn run(dir: &Path, url: &str, env: &[(&str, &str)]) -> (String, Duration) {
         .env("AGENTEX_DATA_DIR", dir.join("data"))
         .env("AGENTEX_WORKTREES_DIR", dir.join("worktrees"))
         .env("AGENTEX_MOCK_KEY", "k")
-        .env_remove("AGENTEX_BOARD")
         .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -172,62 +171,41 @@ fn print_mode_waits_for_created_sessions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const BOARD: &str = "Coordination board:";
-const ORCHESTRATOR: &str = "Coordination board: the sessions you create";
 const TASK: &str = "This session is a task";
 
-/// With the board on, a created session gets the board's line in its
-/// context, once, whether it is a task session (in its task section) or
-/// not; the orchestrator gets its own line once, in the first
-/// create_session result. With it off, nobody does.
+/// Of two sessions created at once, the one with `isolation: "worktree"` is
+/// a task session (its context has the task section, once); the other, in
+/// the same folder, isn't.
 #[test]
-fn created_sessions_and_their_orchestrator_get_the_board_once() {
-    if Command::new("sqlite3").arg("-version").output().is_err() {
-        return;
-    }
-    for board in ["on", "off"] {
-        let dir = temp(&format!("board-{board}"));
-        std::fs::create_dir_all(dir.join("work")).unwrap();
-        let work = dir.join("work");
-        git(&work, &["init", "-q", "-b", "main"]);
-        std::fs::write(work.join("a.txt"), "a").unwrap();
-        git(&work, &["add", "."]);
-        git(
-            &work,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-qm",
-                "a",
-            ],
-        );
-        let (url, bodies) = mock_provider(Duration::ZERO, CREATE_TWO);
-        let (out, _) = run(&dir, &url, &[("AGENTEX_BOARD", board)]);
-        let bodies = bodies.lock().unwrap().clone();
-        let children: Vec<&String> = bodies
-            .iter()
-            .filter(|b| !b.contains("\"create_session\""))
-            .collect();
-        assert_eq!(children.len(), 2, "{out}");
-        let task = children.iter().find(|b| b.contains(TASK)).expect("a task");
-        let plain = children.iter().find(|b| !b.contains(TASK)).expect("plain");
-        let results = bodies
-            .iter()
-            .find(|b| b.contains("\"create_session\"") && b.contains("\"tool_call_id\""))
-            .expect("the orchestrator's second request");
-        if board == "on" {
-            assert_eq!(task.matches(BOARD).count(), 1, "{task}");
-            assert_eq!(plain.matches(BOARD).count(), 1, "{plain}");
-            assert_eq!(results.matches(ORCHESTRATOR).count(), 1, "{results}");
-            assert!(dir.join("work/.git/agentex/board.db").exists());
-        } else {
-            for b in &bodies {
-                assert!(!b.contains(BOARD), "{b}");
-            }
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+fn a_session_created_in_a_worktree_is_a_task() {
+    let dir = temp("created-task");
+    std::fs::create_dir_all(dir.join("work")).unwrap();
+    let work = dir.join("work");
+    git(&work, &["init", "-q", "-b", "main"]);
+    std::fs::write(work.join("a.txt"), "a").unwrap();
+    git(&work, &["add", "."]);
+    git(
+        &work,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "a",
+        ],
+    );
+    let (url, bodies) = mock_provider(Duration::ZERO, CREATE_TWO);
+    let (out, _) = run(&dir, &url, &[]);
+    let bodies = bodies.lock().unwrap().clone();
+    let children: Vec<&String> = bodies
+        .iter()
+        .filter(|b| !b.contains("\"create_session\""))
+        .collect();
+    assert_eq!(children.len(), 2, "{out}");
+    let task = children.iter().find(|b| b.contains(TASK)).expect("a task");
+    assert_eq!(task.matches(TASK).count(), 1, "{task}");
+    assert!(children.iter().any(|b| !b.contains(TASK)), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

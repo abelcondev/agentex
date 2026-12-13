@@ -57,12 +57,6 @@ pub struct Session {
     /// workspace's sessions for the session control tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace: Option<PathBuf>,
-    /// Started by another session with `create_session`, so part of work
-    /// several sessions do at once: its context gets the coordination
-    /// board's line when the board is on (see [`crate::board`]). Saved so
-    /// a resume builds the same context.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub coordinated: bool,
 }
 
 /// A session without its history, for listings.
@@ -394,7 +388,6 @@ mod tests {
             todos: Vec::new(),
             engine_session: None,
             workspace: None,
-            coordinated: false,
         };
         assert_eq!(s.title, "fix the bug");
         s.save().unwrap();
@@ -432,5 +425,18 @@ mod tests {
         assert_eq!(list_workspace(Path::new("/tmp/proj-fix-it")).len(), 1);
         assert!(list_workspace(Path::new("/elsewhere")).is_empty());
         assert!(dir.join("sessions").is_dir());
+    }
+
+    /// Sessions saved while the coordination board existed (#228) carry a
+    /// `coordinated` flag; they still load, and it is dropped on save.
+    #[test]
+    fn a_session_saved_with_the_old_coordinated_flag_loads() {
+        let json = r#"{"id":"s1","cwd":"/tmp/proj","provider":"deepseek","model":"m",
+            "mode":"default","created_at":1,"updated_at":2,"coordinated":true}"#;
+        let s: Session = serde_json::from_str(json).unwrap();
+        assert_eq!(s.id, "s1");
+        assert!(!serde_json::to_string(&s).unwrap().contains("coordinated"));
+        let meta: SessionMeta = serde_json::from_str(json).unwrap();
+        assert_eq!(meta.id, "s1");
     }
 }

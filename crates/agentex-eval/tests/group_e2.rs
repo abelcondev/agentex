@@ -13,7 +13,6 @@ mod common;
 use std::io::Write;
 use std::net::TcpListener;
 use std::path::Path;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use agentex_eval::{group, run};
@@ -144,7 +143,6 @@ merge_check = "test $(ls repo-*.txt | wc -l) -eq 2"
     };
     let g = group::GroupOptions {
         only: vec![],
-        board: group::Board::On,
         arm: "e2".into(),
     };
     let results = group::run_groups(&opts, &g).unwrap();
@@ -188,25 +186,14 @@ merge_check = "test $(ls repo-*.txt | wc -l) -eq 2"
     // The orchestrator got every ticket and the id line to use.
     let prompt = log("orchestrator/prompt.txt");
     assert!(prompt.starts_with("Unattended.") && prompt.contains("## Ticket `b`"));
-    // With the board on, the task sessions got its line and the
-    // orchestrator its own, once.
-    if Command::new("sqlite3").arg("-version").output().is_ok() {
-        let bodies = bodies.lock().unwrap().clone();
-        let tasks = bodies
-            .iter()
-            .filter(|b| b.contains("This session is a task"))
-            .filter(|b| b.matches("Coordination board:").count() == 1)
-            .count();
-        assert!(tasks >= 2, "{detail}");
-        let told = bodies
-            .iter()
-            .filter(|b| b.contains("\"create_session\"") && b.contains("\"role\":\"tool\""))
-            .map(|b| {
-                b.matches("Coordination board: the sessions you create")
-                    .count()
-            })
-            .max();
-        assert_eq!(told, Some(1), "{detail}");
+    // The created sessions are task sessions, each on its ticket's branch.
+    let bodies = bodies.lock().unwrap().clone();
+    for id in ["a", "b"] {
+        assert!(
+            bodies.iter().any(|b| b.contains("This session is a task")
+                && b.contains(&format!("on branch `ticket-{id}`"))),
+            "{id}: {detail}"
+        );
     }
     // Each worktree's cargo got a target dir of its own, after the
     // clone's slot 0.

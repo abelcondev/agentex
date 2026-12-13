@@ -1,6 +1,6 @@
 //! A group run with the real `agentex` binary against a mock provider: the
 //! scratch clone and its bare origin, task worktrees, concurrent sessions,
-//! ticket checks, merges, duplicated work, the board and the database rows.
+//! ticket checks, merges, duplicated work and the database rows.
 //!
 //! Needs `target/<profile>/agentex`; skipped when it is missing.
 
@@ -16,7 +16,7 @@ use common::{agentex_bin, git, head, mock_provider_recording};
 
 /// What each session runs: its own file with a helper, the same line of
 /// shared.txt (so the second merge conflicts), a commit, a push, a file
-/// left uncommitted, then a note on the board.
+/// left uncommitted.
 const WORK: &str = r#"set -e
 n=$(basename "$PWD")
 printf '%s\nfn fmt_duration(secs: u64) {}\n' "$n" > "$n.txt"
@@ -25,17 +25,9 @@ git add -A
 git -c user.name=a -c user.email=a@a commit -qm "$n"
 git push -q -u origin HEAD
 echo left > uncommitted.txt
-mkdir -p "$(git rev-parse --path-format=absolute --git-common-dir)/agentex"
 "#;
 
-const COMMAND: &str = r#"bash work.sh && sqlite3 -cmd '.timeout 5000' "$(git rev-parse --path-format=absolute --git-common-dir)/agentex/board.db" "CREATE TABLE IF NOT EXISTS notes(who); INSERT INTO notes VALUES('$(basename "$PWD")')""#;
-
-fn has_sqlite3() -> bool {
-    Command::new("sqlite3")
-        .arg("-version")
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
+const COMMAND: &str = "bash work.sh";
 
 #[test]
 fn runs_a_group_end_to_end_with_a_mock_provider() {
@@ -118,7 +110,6 @@ merge_check = "test -f repo-a.txt && test -f repo-b.txt"
     };
     let g = group::GroupOptions {
         only: vec![],
-        board: group::Board::Off,
         arm: "e1".into(),
     };
     let results = group::run_groups(&opts, &g).unwrap();
@@ -145,17 +136,11 @@ merge_check = "test -f repo-a.txt && test -f repo-b.txt"
     assert!(!r.merge_check_ok, "{detail}");
     assert_eq!(r.helper_branches, 2, "{detail}");
     assert_eq!((r.shared_files, r.hunk_overlaps), (1, 1), "{detail}");
-    assert_eq!((r.board.as_str(), r.arm.as_str()), ("off", "e1"));
+    assert_eq!(r.arm, "e1");
     assert_eq!(r.model, "m");
     // Two sessions, two calls each (bash, then the answer).
     assert_eq!(r.output_tokens, 200, "{detail}");
     assert!(r.cost_usd.is_some());
-    assert_eq!(r.board_calls, 2, "{detail}");
-    if has_sqlite3() {
-        assert_eq!((r.board_tables, r.board_rows), (1, 2), "{detail}");
-        assert_eq!(r.board_summary, "notes:2");
-        assert!(dir.join("board.db").exists());
-    }
     // Each session ran as a task session on its ticket's branch.
     let bodies = bodies.lock().unwrap().clone();
     for id in ["a", "b"] {
