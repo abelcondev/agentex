@@ -10,11 +10,14 @@
 //! the source repository, and the coordination board, which lives in the
 //! git common dir, is the clone's own.
 //!
-//! Arm `e1` is the only one so far: one session per ticket, no
-//! orchestrator. `board` picks whether sessions get the board
+//! Arm `e1`: one session per ticket, no orchestrator. Arm `e2`: one
+//! orchestrator session in the clone, given every ticket, which starts the
+//! task sessions itself (create_session with worktree isolation); each
+//! ticket's branch is found from the created session whose first prompt
+//! names it. `board` picks whether sessions get the board
 //! (`AGENTEX_BOARD=on` or `off`; agentex's default is off).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
@@ -51,10 +54,10 @@ impl Board {
     }
 }
 
-/// How the sessions are started. `e1`: one per ticket, all at once. An
-/// orchestrator arm (`e2`, one session given every ticket) comes once
-/// `create_session` can make task worktrees.
-pub const ARMS: [&str; 1] = ["e1"];
+/// How the sessions are started. `e1`: one per ticket, all at once, no
+/// orchestrator. `e2`: one orchestrator session given every ticket, which
+/// starts a task session per ticket with create_session.
+pub const ARMS: [&str; 2] = ["e1", "e2"];
 
 #[derive(Clone, Debug)]
 pub struct GroupOptions {
@@ -267,6 +270,69 @@ struct TicketOutcome {
     commits: u64,
     uncommitted: u64,
     dir: PathBuf,
+    /// The ticket's branch in the clone; `None` when no session worked on
+    /// it (e2: the orchestrator started none for it).
+    branch: Option<String>,
+}
+
+/// A ticket's session once the sessions ran: where it worked and on which
+/// branch, before the check.
+struct Worked {
+    status: Option<ExitStatus>,
+    wall: Duration,
+    stats: stats::SessionStats,
+    /// Its worktree and branch, when a session worked on the ticket.
+    place: Option<(PathBuf, String)>,
+}
+
+/// What every session of a run spent, and the orchestrator's share (e2).
+#[derive(Default)]
+struct Totals {
+    sessions: Vec<stats::SessionStats>,
+    wall: Duration,
+    orchestrator: Option<stats::SessionStats>,
+}
+
+/// The ticket a created session's first prompt is about: the id that
+/// appears first in it (the longest at the same place, so `a-b` beats
+/// `a`). `None` when it names none.
+pub fn match_ticket(prompt: &str, ids: &[String]) -> Option<usize> {
+    ids.iter()
+        .enumerate()
+        .filter_map(|(i, id)| {
+            let at = prompt.match_indices(id.as_str()).find(|(at, _)| {
+                // A whole id, not part of a longer word.
+                let before = prompt[..*at].chars().next_back();
+                let after = prompt[at + id.len()..].chars().next();
+                let word = |c: Option<char>| {
+                    c.is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_')
+                };
+                !word(before) && !word(after)
+            })?;
+            Some((at.0, std::cmp::Reverse(id.len()), i))
+        })
+        .min()
+        .map(|(_, _, i)| i)
+}
+
+/// The e2 orchestrator's prompt: every ticket, and a neutral instruction to
+/// get them done with one task session each. It says nothing about how the
+/// sessions should coordinate; the ticket id line is only so the runner
+/// can tell which session worked on which ticket.
+pub fn e2_prompt(group: &Group) -> String {
+    let mut out = String::new();
+    if !group.prompt_prefix.is_empty() {
+        out.push_str(group.prompt_prefix.trim_end());
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!(
+        "Get these {} tickets done in this repository. Start one task session per ticket, each in its own worktree (create_session with isolation \"worktree\"), and see each one through. Begin each session's prompt with a line `Ticket: <id>` naming its ticket.",
+        group.tickets.len()
+    ));
+    for t in &group.tickets {
+        out.push_str(&format!("\n\n## Ticket `{}`\n\n{}", t.id, t.prompt.trim()));
+    }
+    out
 }
 
 impl Runner<'_> {
@@ -356,7 +422,9 @@ impl Runner<'_> {
                 let p = e.path();
                 // Logs, sessions and the board copy stay; the clone, its
                 // worktrees, origin and the data copy go.
-                if p.is_dir() && !group.tickets.iter().any(|t| p.ends_with(&t.id)) {
+                let logs =
+                    p.ends_with("orchestrator") || group.tickets.iter().any(|t| p.ends_with(&t.id));
+                if p.is_dir() && !logs {
                     let _ = std::fs::remove_dir_all(&p);
                 }
             }
@@ -364,57 +432,66 @@ impl Runner<'_> {
         Ok(row)
     }
 
-    fn group_in(
-        &mut self,
+    /// The command of one `agentex -p` session of a group run, and its
+    /// environment.
+    fn session_cmd(
+        &self,
+        prompt: &str,
+        g: &GroupOptions,
+        data: &Path,
+        config: &Path,
+        slot: usize,
+    ) -> Result<(Command, Vec<(&'static str, String)>)> {
+        let mut cmd = Command::new(&self.opts.agentex);
+        cmd.args(["--provider", &self.opts.provider, "--mode", "bypass"]);
+        if let Some(m) = &self.opts.model {
+            cmd.args(["--model", m]);
+        }
+        cmd.args(["-p", prompt]);
+        cmd.env_remove("AGENTEX_PROVIDER")
+            .env_remove("AGENTEX_MODEL")
+            .env_remove(BOARD_ENV);
+        let env = vec![
+            ("AGENTEX_DATA_DIR", data.to_string_lossy().into_owned()),
+            ("AGENTEX_CONFIG_DIR", config.to_string_lossy().into_owned()),
+            (
+                "CARGO_TARGET_DIR",
+                self.slot_target(slot)?.to_string_lossy().into_owned(),
+            ),
+            // origin is the run's bare repository; GitHub stays out.
+            ("GH_TOKEN", "agentex-eval-disabled".into()),
+            // The board is opt-in in agentex: each arm says so explicitly.
+            (
+                BOARD_ENV,
+                if g.board == Board::Off { "off" } else { "on" }.into(),
+            ),
+        ];
+        Ok((cmd, env))
+    }
+
+    /// Arm e1: one session per ticket in the ticket's worktree, all at once.
+    #[allow(clippy::too_many_arguments)]
+    fn run_e1(
+        &self,
         group: &Group,
         g: &GroupOptions,
+        s: &Scratch,
         run_dir: &Path,
-        row: &mut GroupRow,
-    ) -> Result<Vec<RunRow>> {
-        if !ARMS.contains(&g.arm.as_str()) {
-            bail!("arm {} is not supported (only {})", g.arm, ARMS.join(", "));
-        }
-        let commit = self.file.group_commit(group);
-        let ids: Vec<String> = group.tickets.iter().map(|t| t.id.clone()).collect();
-        let s = scratch(&self.opts.repo, &commit, run_dir, &ids)?;
-        self.warm_slots(&commit, &s.clone, ids.len())?;
-        let (data, config, before) = self.isolate(run_dir)?;
-        let timeout = Duration::from_secs(group.timeout_secs.unwrap_or(1800));
-
+        data: &Path,
+        config: &Path,
+        before: &HashSet<String>,
+        timeout: Duration,
+    ) -> Result<(Vec<Worked>, Totals)> {
         let mut cmds = Vec::new();
         for (slot, ticket) in group.tickets.iter().enumerate() {
-            let dir = run_dir.join(&ticket.id);
-            std::fs::create_dir_all(&dir)?;
             let prompt = if group.prompt_prefix.is_empty() {
                 ticket.prompt.clone()
             } else {
                 format!("{}\n\n{}", group.prompt_prefix.trim_end(), ticket.prompt)
             };
-            let mut cmd = Command::new(&self.opts.agentex);
-            cmd.args(["--provider", &self.opts.provider, "--mode", "bypass"]);
-            if let Some(m) = &self.opts.model {
-                cmd.args(["--model", m]);
-            }
-            cmd.args(["-p", &prompt]);
-            cmd.env_remove("AGENTEX_PROVIDER")
-                .env_remove("AGENTEX_MODEL")
-                .env_remove(BOARD_ENV);
-            let mut env = vec![
-                ("AGENTEX_DATA_DIR", data.to_string_lossy().into_owned()),
-                ("AGENTEX_CONFIG_DIR", config.to_string_lossy().into_owned()),
-                (
-                    "CARGO_TARGET_DIR",
-                    self.slot_target(slot)?.to_string_lossy().into_owned(),
-                ),
-                // origin is the run's bare repository; GitHub stays out.
-                ("GH_TOKEN", "agentex-eval-disabled".into()),
-            ];
-            // The board is opt-in in agentex: each arm says so explicitly.
-            env.push((
-                BOARD_ENV,
-                if g.board == Board::Off { "off" } else { "on" }.into(),
-            ));
-            cmds.push((cmd, s.worktrees[slot].clone(), dir.join("agent.log"), env));
+            let (cmd, env) = self.session_cmd(&prompt, g, data, config, slot)?;
+            let log = run_dir.join(&ticket.id).join("agent.log");
+            cmds.push((cmd, s.worktrees[slot].clone(), log, env));
         }
         eprintln!(
             "  {} session(s) at once, board {}",
@@ -436,28 +513,210 @@ impl Runner<'_> {
                 })
                 .collect()
         });
-
-        let mut outcomes = Vec::new();
+        let mut worked = Vec::new();
+        let mut totals = Totals::default();
         for ((slot, ticket), ran) in group.tickets.iter().enumerate().zip(ran) {
             let (status, wall) = ran?;
             let wt = &s.worktrees[slot];
-            let dir = run_dir.join(&ticket.id);
-            let st = match stats::find_run_session(&data, &before, wt)? {
+            let st = match stats::find_run_session(data, before, wt)? {
                 Some((path, session)) => {
-                    std::fs::copy(path, dir.join("session.json"))?;
+                    std::fs::copy(path, run_dir.join(&ticket.id).join("session.json"))?;
                     stats::stats(&session)
                 }
                 None => stats::SessionStats::default(),
             };
+            totals.sessions.push(st.clone());
+            totals.wall = totals.wall.max(wall);
+            worked.push(Worked {
+                status,
+                wall,
+                stats: st,
+                place: Some((wt.clone(), ticket.id.clone())),
+            });
+        }
+        Ok((worked, totals))
+    }
+
+    /// Arm e2: one orchestrator session in the clone, given every ticket,
+    /// which starts task sessions itself. Each ticket's session is the
+    /// created session whose first prompt names it; its branch is the one
+    /// checked out in its worktree.
+    #[allow(clippy::too_many_arguments)]
+    fn run_e2(
+        &self,
+        group: &Group,
+        g: &GroupOptions,
+        s: &Scratch,
+        run_dir: &Path,
+        data: &Path,
+        config: &Path,
+        before: &HashSet<String>,
+        timeout: Duration,
+    ) -> Result<(Vec<Worked>, Totals)> {
+        let dir = run_dir.join("orchestrator");
+        std::fs::create_dir_all(&dir)?;
+        let prompt = e2_prompt(group);
+        std::fs::write(dir.join("prompt.txt"), &prompt)?;
+        let (cmd, mut env) = self.session_cmd(&prompt, g, data, config, 0)?;
+        // Its task worktrees stay in the run dir.
+        let worktrees = run_dir.join("worktrees");
+        std::fs::create_dir_all(&worktrees)?;
+        env.push((
+            "AGENTEX_WORKTREES_DIR",
+            worktrees.canonicalize()?.to_string_lossy().into_owned(),
+        ));
+        eprintln!(
+            "  one orchestrator for {} tickets, board {}",
+            group.tickets.len(),
+            g.board.name()
+        );
+        // Its sessions run in its process, so it gets the time of all of
+        // them: twice a session's.
+        let (status, wall) =
+            spawn_logged(cmd, &s.clone, &dir.join("agent.log"), &env, timeout * 2)?;
+
+        let ids: Vec<String> = group.tickets.iter().map(|t| t.id.clone()).collect();
+        let mut totals = Totals {
+            wall,
+            ..Default::default()
+        };
+        // ticket → (commits, created_at, stats, worktree, branch)
+        type Pick = (u64, u64, stats::SessionStats, PathBuf, String);
+        let mut picks: Vec<Option<Pick>> = vec![None; ids.len()];
+        let mut map = Vec::new();
+        for (path, session) in stats::new_sessions(data, before)? {
+            let st = stats::stats(&session);
+            totals.sessions.push(st.clone());
+            let same = |p: &Path| p.canonicalize().ok().as_deref() == Some(s.clone.as_path());
+            // The orchestrator: the session in the clone nobody created.
+            if same(&session.cwd) && !session.coordinated {
+                if totals.orchestrator.is_none() {
+                    std::fs::copy(&path, dir.join("session.json"))?;
+                    totals.orchestrator = Some(st);
+                }
+                continue;
+            }
+            let prompt = stats::first_prompt(&session);
+            let ticket = match_ticket(&prompt, &ids);
+            let wt = session.cwd.clone();
+            let branch = git(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).ok();
+            map.push(format!(
+                "{}\t{}\t{}\t{}",
+                session.id,
+                ticket.map_or("-", |i| ids[i].as_str()),
+                branch.as_deref().unwrap_or("-"),
+                wt.display()
+            ));
+            let (Some(i), Some(branch)) = (ticket, branch) else {
+                continue;
+            };
+            if branch == "HEAD" {
+                continue;
+            }
+            std::fs::copy(
+                &path,
+                run_dir
+                    .join(&ids[i])
+                    .join(format!("session-{}.json", session.id)),
+            )?;
+            let commits = git(
+                &s.clone,
+                &["rev-list", "--count", &format!("{}..{branch}", s.base)],
+            )
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
+            // The session that got furthest, the latest of those.
+            let better = picks[i]
+                .as_ref()
+                .is_none_or(|p| (commits, session.created_at) > (p.0, p.1));
+            if better {
+                picks[i] = Some((commits, session.created_at, st, wt, branch));
+            }
+        }
+        std::fs::write(
+            run_dir.join("sessions.tsv"),
+            format!("session\tticket\tbranch\tworktree\n{}\n", map.join("\n")),
+        )?;
+        let worked = picks
+            .into_iter()
+            .map(|p| match p {
+                Some((_, _, st, wt, branch)) => Worked {
+                    status,
+                    wall,
+                    stats: st,
+                    place: Some((wt, branch)),
+                },
+                None => Worked {
+                    status,
+                    wall,
+                    stats: stats::SessionStats::default(),
+                    place: None,
+                },
+            })
+            .collect();
+        Ok((worked, totals))
+    }
+
+    fn group_in(
+        &mut self,
+        group: &Group,
+        g: &GroupOptions,
+        run_dir: &Path,
+        row: &mut GroupRow,
+    ) -> Result<Vec<RunRow>> {
+        if !ARMS.contains(&g.arm.as_str()) {
+            bail!("arm {} is not supported (only {})", g.arm, ARMS.join(", "));
+        }
+        let e2 = g.arm == "e2";
+        let commit = self.file.group_commit(group);
+        let ids: Vec<String> = group.tickets.iter().map(|t| t.id.clone()).collect();
+        // e2's orchestrator makes the worktrees itself.
+        let s = scratch(
+            &self.opts.repo,
+            &commit,
+            run_dir,
+            if e2 { &[] } else { &ids },
+        )?;
+        // e2's sessions share its environment, so one target dir.
+        let slots = if e2 { 1 } else { ids.len() };
+        self.warm_slots(&commit, &s.clone, slots)?;
+        let (data, config, before) = self.isolate(run_dir)?;
+        let timeout = Duration::from_secs(group.timeout_secs.unwrap_or(1800));
+        for ticket in &group.tickets {
+            std::fs::create_dir_all(run_dir.join(&ticket.id))?;
+        }
+        let (worked, totals) = if e2 {
+            self.run_e2(group, g, &s, run_dir, &data, &config, &before, timeout)?
+        } else {
+            self.run_e1(group, g, &s, run_dir, &data, &config, &before, timeout)?
+        };
+
+        let mut outcomes = Vec::new();
+        for ((slot, ticket), w) in group.tickets.iter().enumerate().zip(worked) {
+            let dir = run_dir.join(&ticket.id);
             let answer = dir.join("answer.txt");
-            std::fs::write(&answer, &st.answer)?;
+            std::fs::write(&answer, &w.stats.answer)?;
+            let Some((wt, branch)) = w.place.filter(|(wt, _)| wt.is_dir()) else {
+                outcomes.push(TicketOutcome {
+                    status: w.status,
+                    wall: w.wall,
+                    stats: w.stats,
+                    passed: false,
+                    commits: 0,
+                    uncommitted: 0,
+                    dir,
+                    branch: None,
+                });
+                continue;
+            };
             // The check and the merge see the branch as committed.
-            let dirty = git(wt, &["status", "--porcelain"])?;
+            let dirty = git(&wt, &["status", "--porcelain"])?;
             let uncommitted = dirty.lines().count() as u64;
             if uncommitted > 0 {
                 std::fs::write(dir.join("uncommitted.txt"), &dirty)?;
                 git_as(
-                    wt,
+                    &wt,
                     &[
                         "stash",
                         "push",
@@ -468,9 +727,10 @@ impl Runner<'_> {
                     ],
                 )?;
             }
-            let commits = git(wt, &["rev-list", "--count", &format!("{}..HEAD", s.base)])?
+            let commits = git(&wt, &["rev-list", "--count", &format!("{}..HEAD", s.base)])?
                 .parse()
                 .unwrap_or(0);
+            let slot = if e2 { 0 } else { slot };
             let env = [
                 (
                     "CARGO_TARGET_DIR",
@@ -485,19 +745,20 @@ impl Runner<'_> {
             ];
             let (check, _) = shell(
                 &ticket.check,
-                wt,
+                &wt,
                 &dir.join("check.log"),
                 &env,
                 Duration::from_secs(1200),
             )?;
             outcomes.push(TicketOutcome {
-                status,
-                wall,
-                stats: st,
+                status: w.status,
+                wall: w.wall,
+                stats: w.stats,
                 passed: check.is_some_and(|c| c.success()),
                 commits,
                 uncommitted,
                 dir,
+                branch: Some(branch),
             });
         }
 
@@ -508,21 +769,13 @@ impl Runner<'_> {
             .map(Regex::new)
             .transpose()?;
         let mut changed = Vec::new();
-        for (ticket, o) in group.tickets.iter().zip(&outcomes) {
-            let diff = if o.commits > 0 {
-                git(
+        for o in &outcomes {
+            let diff = match &o.branch {
+                Some(b) if o.commits > 0 => git(
                     &s.clone,
-                    &[
-                        "diff",
-                        "-U0",
-                        "--no-color",
-                        "--no-ext-diff",
-                        &s.base,
-                        &ticket.id,
-                    ],
-                )?
-            } else {
-                String::new()
+                    &["diff", "-U0", "--no-color", "--no-ext-diff", &s.base, b],
+                )?,
+                _ => String::new(),
             };
             std::fs::write(o.dir.join("branch.diff"), &diff)?;
             if pattern.as_ref().is_some_and(|p| adds_match(&diff, p)) {
@@ -543,18 +796,29 @@ impl Runner<'_> {
             }
         }
 
-        // Merge in ticket order; a conflict is recorded, aborted, skipped.
+        // Merge in ticket order onto the base, whatever the clone's main
+        // became (an e2 orchestrator may have worked there); a conflict is
+        // recorded, aborted, skipped.
+        let leftover = git(&s.clone, &["status", "--porcelain"])?;
+        if !leftover.is_empty() {
+            std::fs::write(run_dir.join("clone-uncommitted.txt"), &leftover)?;
+            git_as(
+                &s.clone,
+                &["stash", "push", "-q", "-u", "-m", "agentex-eval"],
+            )?;
+        }
+        git(&s.clone, &["checkout", "-q", "-B", "eval-merge", &s.base])?;
         let mut merge_log = Vec::new();
         for (ticket, o) in group.tickets.iter().zip(&outcomes) {
-            if o.commits == 0 {
+            let Some(branch) = o.branch.as_deref().filter(|_| o.commits > 0) else {
                 row.empty_branches += 1;
                 merge_log.push(format!("{}: no commit", ticket.id));
                 continue;
-            }
-            match git_as(&s.clone, &["merge", "--no-edit", "-q", &ticket.id]) {
+            };
+            match git_as(&s.clone, &["merge", "--no-edit", "-q", branch]) {
                 Ok(_) => {
                     row.merged += 1;
-                    merge_log.push(format!("{}: merged", ticket.id));
+                    merge_log.push(format!("{}: merged {branch}", ticket.id));
                 }
                 Err(e) => {
                     row.conflicts += 1;
@@ -568,7 +832,10 @@ impl Runner<'_> {
                         row.conflicted_files.push(format!("{}:{f}", ticket.id));
                     }
                     let _ = git(&s.clone, &["merge", "--abort"]);
-                    merge_log.push(format!("{}: conflict, skipped ({e:#})", ticket.id));
+                    merge_log.push(format!(
+                        "{}: conflict merging {branch}, skipped ({e:#})",
+                        ticket.id
+                    ));
                 }
             }
         }
@@ -614,35 +881,20 @@ impl Runner<'_> {
             }
         }
 
-        // Ticket rows and the totals.
+        // Ticket rows.
         let mut tickets = Vec::new();
-        let mut cost = None::<f64>;
         for (ticket, o) in group.tickets.iter().zip(outcomes) {
             let model = if o.stats.model.is_empty() {
                 self.opts.model.clone().unwrap_or_default()
             } else {
                 o.stats.model.clone()
             };
-            let c = self.file.price(&model, &self.opts.provider).map(|p| {
-                p.cost(
-                    o.stats.input_tokens,
-                    o.stats.cache_read_tokens,
-                    o.stats.output_tokens,
-                )
-            });
-            if let Some(c) = c {
-                cost = Some(cost.unwrap_or(0.0) + c);
-            }
+            let c = self.cost(&o.stats);
             if row.model.is_empty() {
                 row.model = model.clone();
             }
             let timed_out = o.status.is_none();
             row.tickets_passed += u64::from(o.passed && !timed_out);
-            row.input_tokens += o.stats.input_tokens;
-            row.output_tokens += o.stats.output_tokens;
-            row.cache_read_tokens += o.stats.cache_read_tokens;
-            row.board_calls += o.stats.board_calls;
-            row.wall_secs = row.wall_secs.max(o.wall.as_secs_f64());
             if o.uncommitted > 0 {
                 eprintln!(
                     "  {}: {} uncommitted file(s) left, stashed before the check",
@@ -684,6 +936,24 @@ impl Runner<'_> {
                 group_run_id: None,
             });
         }
+
+        // The totals: every session of the run.
+        let mut cost = None::<f64>;
+        for st in &totals.sessions {
+            if let Some(c) = self.cost(st) {
+                cost = Some(cost.unwrap_or(0.0) + c);
+            }
+            row.input_tokens += st.input_tokens;
+            row.output_tokens += st.output_tokens;
+            row.cache_read_tokens += st.cache_read_tokens;
+            row.board_calls += st.board_calls;
+        }
+        row.sessions = totals.sessions.len() as u64;
+        if let Some(o) = &totals.orchestrator {
+            row.orchestrator_output_tokens = o.output_tokens;
+            row.wait_calls = o.wait_calls;
+        }
+        row.wall_secs = totals.wall.as_secs_f64();
         row.cost_usd = cost;
         row.success = row.tickets_passed == row.tickets
             && row.conflicts == 0
@@ -691,6 +961,18 @@ impl Runner<'_> {
             && row.merge_check_ok;
         row.status = if row.success { "ok" } else { "failed" }.into();
         Ok(tickets)
+    }
+
+    /// A session's estimated cost, from its model's price.
+    fn cost(&self, st: &stats::SessionStats) -> Option<f64> {
+        let model = if st.model.is_empty() {
+            self.opts.model.clone().unwrap_or_default()
+        } else {
+            st.model.clone()
+        };
+        self.file
+            .price(&model, &self.opts.provider)
+            .map(|p| p.cost(st.input_tokens, st.cache_read_tokens, st.output_tokens))
     }
 }
 
@@ -722,7 +1004,7 @@ pub fn run_groups(opts: &RunOptions, g: &GroupOptions) -> Result<Vec<GroupRow>> 
             eprintln!("- group {} #{repeat}", group.id);
             let r = runner.run_group(&db, group, g, repeat)?;
             eprintln!(
-                "  {}: {}/{} tickets passed, {} merged, {} conflicted [{}], merge check {}, helper in {} branch(es), {} hunk overlap(s), board {} call(s) {}, {:.0}s, cost {}  [{}]",
+                "  {}: {}/{} tickets passed, {} merged, {} conflicted [{}], merge check {}, helper in {} branch(es), {} hunk overlap(s), board {} call(s) {}, {} session(s), {:.0}s, cost {}  [{}]",
                 r.status,
                 r.tickets_passed,
                 r.tickets,
@@ -734,6 +1016,7 @@ pub fn run_groups(opts: &RunOptions, g: &GroupOptions) -> Result<Vec<GroupRow>> 
                 r.hunk_overlaps,
                 r.board_calls,
                 r.board_summary,
+                r.sessions,
                 r.wall_secs,
                 r.cost_usd.map_or("?".into(), |c| format!("${c:.4}")),
                 r.run_dir
@@ -797,6 +1080,52 @@ diff --git a/b.txt b/b.txt
         assert!(adds_match(DIFF, &p));
         let removed = "--- a/x\n+++ b/x\n-fn fmt_duration(s: u64) {}\n+other\n";
         assert!(!adds_match(removed, &p));
+    }
+
+    #[test]
+    fn a_session_is_matched_to_the_ticket_its_prompt_names_first() {
+        let ids: Vec<String> = ["status-stash", "status-task-elapsed", "status"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            match_ticket("Ticket: status-stash\n\nShow stash entries", &ids),
+            Some(0)
+        );
+        // A whole id: `status` inside `status-task-elapsed` is not `status`.
+        assert_eq!(
+            match_ticket("Ticket: status-task-elapsed (see status-stash)", &ids),
+            Some(1)
+        );
+        assert_eq!(match_ticket("Fix the status card", &ids), Some(2));
+        assert_eq!(match_ticket("Ticket: statuses", &ids), None);
+        assert_eq!(match_ticket("", &ids), None);
+    }
+
+    #[test]
+    fn the_e2_prompt_lists_every_ticket_after_the_prefix() {
+        let group: Group = toml::from_str(
+            r#"
+            id = "g"
+            prompt_prefix = "Unattended."
+            merge_check = "true"
+            [[ticket]]
+            id = "a"
+            prompt = "Do a."
+            check = "true"
+            [[ticket]]
+            id = "b"
+            prompt = "Do b."
+            check = "true"
+            "#,
+        )
+        .unwrap();
+        let p = e2_prompt(&group);
+        assert!(p.starts_with("Unattended.\n\nGet these 2 tickets done"));
+        assert!(p.contains("isolation \"worktree\""));
+        assert!(p.contains("`Ticket: <id>`"));
+        assert!(p.ends_with("## Ticket `a`\n\nDo a.\n\n## Ticket `b`\n\nDo b."));
+        assert!(!p.to_lowercase().contains("board"));
     }
 
     #[test]

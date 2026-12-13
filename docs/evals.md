@@ -121,10 +121,10 @@ target/release/agentex-eval report board-off board-on
 ```
 
 `group` takes the same flags as `run` (`--only` picks groups, `--repeat`,
-`--keep`, `--dry-run`...), plus `--board on|off` (default on) and `--arm`
-(only `e1` so far: one session per ticket, no orchestrator; an orchestrator
-arm comes once `create_session` can start task worktrees). Use one label
-per arm.
+`--keep`, `--dry-run`...), plus `--board on|off` (default on) and `--arm
+e1|e2` (default `e1`: one session per ticket, no orchestrator; `e2`: one
+orchestrator session that starts the task sessions itself, see below). Use
+one label per arm and board setting.
 
 A group run:
 
@@ -149,14 +149,55 @@ A group run:
 4. Per ticket: what the session left uncommitted is stashed (and listed in
    `uncommitted.txt`), then the ticket's `check` runs on the committed
    branch, with `EVAL_TASKS_DIR`, `EVAL_ANSWER` and `EVAL_BASE`.
-5. Merges the branches into `main` in ticket order; a conflict is
-   recorded, aborted and skipped. Then the group's `merge_check` runs on
+5. Merges the branches in ticket order onto a branch at the base; a
+   conflict is recorded, aborted and skipped. Then the group's `merge_check` runs on
    the result.
 6. Records one row in `group_runs` and one row per ticket in `runs` (task
    `<group>/<ticket>`, kind `group`, with `group_run_id`; the task report
    leaves them out). Logs stay in the run dir: per ticket `agent.log`,
    `check.log`, `answer.txt`, `session.json`, `branch.diff`; for the group
-   `merge.log`, `merge_check.log` and `board.db`, a copy of the board.
+   `merge.log`, `merge_check.log` and `board.db`, a copy of the board
+   (and with `e2`, `orchestrator/` and `sessions.tsv`).
+
+### Arm e2: an orchestrator
+
+```sh
+target/release/agentex-eval group --arm e2 --provider deepseek --label groups-e2-board-on  --work $W
+target/release/agentex-eval group --arm e2 --provider deepseek --label groups-e2-board-off --work $W --board off
+```
+
+Steps 2 and 3 change; the rest is the same.
+
+- No worktrees are made up front. One `agentex -p` runs in the clone
+  (on `main`), given every ticket (`orchestrator/prompt.txt`): the
+  group's prefix, then "Get these N tickets done in this repository. Start
+  one task session per ticket, each in its own worktree (create_session
+  with isolation "worktree"), and see each one through. Begin each
+  session's prompt with a line `Ticket: <id>` naming its ticket.", then
+  each ticket's prompt under `## Ticket `<id>``. It says nothing about how
+  the sessions should coordinate.
+- Its task worktrees go under the run dir (`AGENTEX_WORKTREES_DIR`). The
+  created sessions run in its process, so they share its environment:
+  one cargo target dir (slot 0) for all of them, and the board setting.
+  `-p` waits for the sessions it created (#259); its timeout is twice the
+  group's per-session one.
+- Afterwards every session saved in the data dir is read. The
+  orchestrator is the one in the clone that no session created; each
+  other is matched to the ticket its first prompt names (the id that
+  appears first, as a whole word), and its branch is the one checked out
+  in its worktree. When several sessions name the same ticket, the one
+  whose branch has the most commits wins (the latest on a tie); a ticket
+  no session names has no branch, so it fails and counts as empty.
+  `sessions.tsv` lists every created session with its ticket, branch and
+  worktree.
+- Merges go onto a fresh `eval-merge` branch at the base, so whatever the
+  orchestrator did on `main` doesn't change them (anything it left
+  uncommitted there is stashed and listed in `clone-uncommitted.txt`).
+- Tokens, cost and board calls are summed over every session of the run,
+  the orchestrator included; wall time is the orchestrator's. `sessions`
+  counts them, and `orchestrator_output_tokens` and `wait_calls`
+  (wait_sessions calls) give the orchestrator's share. Per ticket, `runs`
+  holds its matched session.
 
 `group_runs` holds, per run: success (every ticket check, every merge and
 `merge_check`), tickets passed, branches merged, conflicted and empty,
