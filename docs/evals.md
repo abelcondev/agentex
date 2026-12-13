@@ -41,8 +41,9 @@ limits): try a change with `--only` and one repeat before a full set.
    `AGENTEX_DATA_DIR` and `AGENTEX_CONFIG_DIR`. The real data dir is never
    used. Empty is the default so results don't depend on your memories,
    plugins or sessions. `[agents.*] model`
-   overrides are removed from the copy, so subagents run on the provider
-   under test (`--keep-agent-models` keeps them).
+   overrides are removed from the copy, so the subagents of harness
+   revisions that still had them (before #272) run on the provider under
+   test (`--keep-agent-models` keeps them).
 4. `agentex --provider P --mode bypass -p "<prefix> <prompt>"`, with a
    timeout. Pushing to `origin` and `gh` are disabled in its environment.
 5. The task's `check` in the worktree; exit 0 is success.

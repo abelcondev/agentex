@@ -18,7 +18,7 @@ These need the user's explicit OK, naming the item ("fusiona #191"), because the
 
 Starts when the user says so (e.g. "me voy, modo autónomo") and ends when they say so or come back and start giving instructions. The agent may then also merge and release:
 
-- **Merge** when `core` and `app (local)` are green and a `/review` of the PR has no unresolved important findings.
+- **Merge** when `core` and `app (local)` are green and a code review of the PR done with Claude Code (e.g. its `/code-review`) has no unresolved important findings.
 - **Release** by the repo's process: a PR that bumps `version` in `Cargo.toml` (and `Cargo.lock`), titled `Release X.Y.Z`; once merged, push the tag `vX.Y.Z` from that commit on `main`. `.github/workflows/release.yml` builds and publishes it and fails if the tag and `Cargo.toml` disagree.
 - Destructive steps still wait for the user.
 - When the user is back, summarize what was done, with links, and what is pending.
@@ -26,7 +26,7 @@ Starts when the user says so (e.g. "me voy, modo autónomo") and ends when they 
 ## How work is done
 
 - **One git worktree per task**, on its own branch from `origin/main`, so tasks run in parallel without touching each other. The user's main checkout is theirs: agents don't switch its branch or work in it.
-- **Long work runs in the background** (subagents, CI watches), so the user can keep talking to the agent. A subagent commits locally; the agent that owns the task pushes.
+- **Long work runs in the background** (the coding agent's own subagents, such as Claude Code's, and CI watches), so the user can keep talking to the agent. A subagent commits locally; the agent that owns the task pushes.
 - **Before asking to merge**, run `scripts/app-check.sh` from the task's worktree once the PR's head is pushed: it builds, lints and tests `agentex-app` locally and posts the `app (local)` status, because the hosted macOS runner only runs on `main`. A merge needs `core` and `app (local)` green.
 - **QA with a copy of the user's data**: point `AGENTEX_DATA_DIR` at a copy of `~/.local/share/agentex`, never the real one. Prompts sent during QA still reach real providers and cost money.
 - **No agent attribution**: no `Co-Authored-By` for an AI, no "Generated with …" lines in commits or PRs; the repo is public and commits are the user's.

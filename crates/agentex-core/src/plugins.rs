@@ -25,8 +25,8 @@
 //!   `<plugin>:<skill>`;
 //! - commands: `commands/*.md` and the manifest's `commands` paths, run as
 //!   `/<plugin>:<command>` (they load like skills);
-//! - agents: `agents/*.md` and the manifest's `agents` paths, as subagent
-//!   types named `<plugin>:<agent>`;
+//! - agents: not run (agentex has no subagents of its own); a plugin that
+//!   has some gets a warning;
 //! - hooks: `hooks/hooks.json` and the manifest's `hooks` (an object, a path
 //!   or a list), in Claude Code's JSON format;
 //! - MCP servers: `.mcp.json` and the manifest's `mcpServers`, named
@@ -486,10 +486,6 @@ impl Plugin {
         self.roots("commands", &mut Vec::new())
     }
 
-    pub fn agent_roots(&self) -> Vec<PathBuf> {
-        self.roots("agents", &mut Vec::new())
-    }
-
     /// The variables hooks and MCP servers get. Creates the data folder,
     /// as ZCode does for an enabled plugin.
     fn vars(&self) -> Vec<(String, String)> {
@@ -779,8 +775,14 @@ impl Plugin {
                 ));
             }
         }
-        for kind in ["skills", "commands", "agents"] {
+        for kind in ["skills", "commands"] {
             self.roots(kind, &mut w);
+        }
+        if !self.roots("agents", &mut w).is_empty() {
+            w.push(format!(
+                "plugin {}: agents are not supported (agentex has no subagents of its own) and are ignored",
+                self.id
+            ));
         }
         self.hooks(&mut w);
         self.mcp_servers(cwd, &mut w);
@@ -868,12 +870,11 @@ fn list(plugins: &Plugins) -> String {
             let hooks = p.hooks(&mut Vec::new()).len();
             lines.push(format!("{} {}", if p.enabled { "✓" } else { "○" }, p.id));
             lines.push(format!(
-                "  {} | v{} | {} skill | {} command | {} agent | {} hook | {}",
+                "  {} | v{} | {} skill | {} command | {} hook | {}",
                 if p.enabled { "enabled" } else { "disabled" },
                 p.version,
                 count(p.skill_roots(), false),
                 count(p.command_roots(), true),
-                count(p.agent_roots(), true),
                 hooks,
                 if mcp.is_empty() {
                     "no mcp".to_string()
@@ -1149,7 +1150,6 @@ mod tests {
         let plugins = discover_in(&dir.join("config"));
         let p = &plugins.plugins[0];
         assert_eq!(p.skill_roots(), [root.join("extra-skills")]);
-        assert_eq!(p.agent_roots(), [root.join("more-agents")]);
 
         let mut w = Vec::new();
         let hooks = p.hooks(&mut w);
@@ -1207,7 +1207,7 @@ mod tests {
         assert!(text.contains("Plugins: 1/1 enabled."), "{text}");
         assert!(text.contains("✓ kit@inline"), "{text}");
         assert!(
-            text.contains("v0.3.0 | 0 skill | 1 command | 0 agent | 0 hook | no mcp"),
+            text.contains("v0.3.0 | 0 skill | 1 command | 0 hook | no mcp"),
             "{text}"
         );
 
@@ -1232,7 +1232,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_skills_commands_and_agents_are_namespaced() {
+    fn plugin_skills_and_commands_are_namespaced_and_agents_ignored() {
         let dir = tmp("catalogs");
         let config = dir.join("config");
         let root = config.join("plugins/kit");
@@ -1266,13 +1266,14 @@ mod tests {
         assert_eq!(skills.find("kit:hello").unwrap().description, "Say hello");
         assert_eq!(skills.find("kit:ship").unwrap().description, "Ships it");
 
-        let agents = crate::subagents::discover_in(&cwd, &config);
-        let a = agents.find("kit:checker").expect("plugin agent");
-        assert_eq!(
-            a.source,
-            crate::subagents::Source::Plugin("kit@inline".into())
+        let kit = discover_in(&config).find("kit").unwrap().clone();
+        let problems = kit.problems(&cwd);
+        assert!(
+            problems
+                .iter()
+                .any(|w| w.contains("agents are not supported")),
+            "{problems:?}"
         );
-        assert_eq!(a.permission_mode, None);
 
         // A disabled plugin brings nothing.
         write(
@@ -1283,11 +1284,6 @@ mod tests {
             crate::skills::discover_in(&cwd, &dir.join("home"), &config)
                 .skills
                 .is_empty()
-        );
-        assert!(
-            crate::subagents::discover_in(&cwd, &config)
-                .find("kit:checker")
-                .is_none()
         );
     }
 

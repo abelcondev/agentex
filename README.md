@@ -15,9 +15,8 @@ agent, without the browser, emulator, document or presentation plugins.
 
 `bash` (with `bash_output`/`kill_shell` for background commands), `read`,
 `write`, `edit`, `glob`, `grep`, `todo_write`, `web_fetch`,
-[`web_search`](#web-search), `ask_user_question`, [`skill`](#skills), `agent` and
-`send_message` ([subagents](#subagents)), plus the tools of any configured
-[MCP servers](#mcp-servers-optional). `glob` and
+[`web_search`](#web-search), `ask_user_question`, [`skill`](#skills), plus
+the tools of any configured [MCP servers](#mcp-servers-optional). `glob` and
 `grep` respect `.gitignore`. `edit` and `write` require the file to have been
 read first.
 
@@ -34,170 +33,27 @@ unanswered, not as a refusal.
 
 ### Subagents
 
-`agent` runs a subagent: a nested agent loop with its own context, the same
-mode and permissions, which returns only its final report to the parent.
-Several `agent` calls in one response run at the same time. Launching one
-never asks; the subagent's own calls follow the usual permission rules, and
-their prompts say which subagent is asking. Cancelling the turn cancels its
-foreground subagents.
+agentex has no subagents of its own: on API providers (DeepSeek, Z.ai,
+Anthropic's API…) there is no subagent tool, and the agent does the work
+itself. In [Claude Code](#claude-code-your-claude-subscription) sessions
+Claude delegates with its own `Agent` tool, as in Claude Code: a subagent's
+tool calls show under its row, and its run is listed in the Tasks panel while
+it works. Agent files (`.agentex/agents/`, `~/.config/agentex/agents/`) are
+not read, and a plugin's agents are ignored with a warning.
 
-As in ZCode, `subagent_type` picks the kind of agent:
+#### The agent is a partner
 
-- `general-purpose` (the default): every tool but `agent`, `send_message`,
-  `ask_user_question` and the plan mode tools, and the main system prompt;
-- `Explore`: a read-only search agent (`bash`, `read`, `glob`, `grep`,
-  `web_fetch`, `web_search`, `todo_write`) with a prompt of its own and no
-  AGENTS.md;
-- custom agents: Markdown files in `~/.config/agentex/agents/` (yours) or
-  `.agentex/agents/` in the working directory (the project's, which win over
-  yours; both win over a built-in of the same name). The body is the system
-  prompt, followed by the environment and the project's AGENTS.md:
-
-  ```markdown
-  ---
-  name: reviewer
-  description: Reviews a diff for bugs. Use after making changes.
-  model: deepseek/deepseek-chat   # or a model of the current provider; default: inherit
-  effort: low                     # reasoning effort, see /effort
-  tools: Read, Grep, Bash         # default: all; also a YAML list
-  disallowedTools: WebFetch
-  color: purple
-  maxTurns: 20
-  ---
-  You review code changes...
-  ```
-
-  Tool names match agentex's or ZCode's (`Read` = `read`, `WebFetch` =
-  `web_fetch`); `Bash(git diff:*)` names `bash`, `mcp__github__*` the tools
-  of one MCP server and `mcp` all of them. A file that can't be loaded is
-  reported when the session starts; values a field doesn't take are ignored.
-
-  The other fields, as in ZCode:
-
-  - `color`: red, blue, green, yellow, purple, orange, pink or cyan, for the
-    `agent` call in the app and the CLI (general-purpose is blue, Explore
-    cyan).
-  - `permissionMode`: `acceptEdits`, `plan`, or `bypassPermissions`
-    (`dontAsk` is the same). Bypass doesn't apply while you are in Ask mode.
-    As in ZCode, a declared mode applies even in plan mode; agents that
-    declare none inherit the session's mode, plan included. Only your own
-    agents can set it: a project's agent can't give itself permissions.
-  - `maxTurns`: the most model requests a run makes; an agent stopped by it
-    returns what it has, marked as partial.
-  - `skills`: the only skills it may load (the others aren't listed to it).
-  - `mcpServers`: the only MCP servers whose tools it gets; launching it
-    fails while one of them isn't running.
-  - `background: true`: it always runs in the background.
-  - `injectAgentsMd: false`: leave the project's AGENTS.md out of its
-    prompt.
-
-  - `memory: user|project|local`: its own persistent memory (see
-    [Memory](#memory)), in `~/.local/share/agentex/agent-memory/<name>/`,
-    `.agentex/agent-memory/<name>/` or `.agentex/agent-memory-local/<name>/`.
-    Its `MEMORY.md` goes into its prompt, and it gets write and edit even if
-    `tools` leaves them out (not if `disallowedTools` names them).
-
-The `agent` tool's description lists the types with their tools, so the model
-picks one. With `run_in_background: true` the call returns at once with the
-agent's id, and the agent works on while the conversation goes on; when it
-stops, a `<task-notification>` with its report reaches the model: with the
-next tool results if a turn is running, otherwise in a turn of its own (the
-CLI shows it at its prompt; `-p` waits for background agents before
-exiting). Its permission prompts still reach you. `/new` and closing the
-session stop background agents.
-
-With `isolation: "worktree"` (either engine) the agent works in a git worktree
-of its own, on a new branch `agent-<description>` from the session's current
-HEAD (committed work only), next to the project like a task's worktree, so
-agents editing in parallel don't collide. It is not a task: no task rules,
-keep-current or definition of done. When it stops having changed nothing, its
-worktree and branch are removed. Otherwise both are kept and its result (or
-notification) gives the path and branch; the Tasks panel shows the branch.
-Removing a clean worktree also deletes the files git ignores in it (build
-output). Its file edits outside the worktree are refused (memory files aside;
-Claude Code in bypass mode doesn't ask, so it isn't checked), and its commands
-run in the worktree. Its changes stay out of the session's working tree, so
-the session's project checks neither run for them nor wait for the agent; the main agent reviews the
-branch and merges or cherry-picks it, and the checks then run on that change
-as on any other. Remove the worktree with `git worktree remove <path>` when
-done. Continuing an agent whose worktree was removed makes it again from
-the same commit; if its name was taken meanwhile, it gets a new one (a Claude
-Code agent, which resumes only in its old folder, says so and stops instead).
-Outside a git repository the call fails and says so.
-
-#### A model and effort per agent
-
-`[agents."<type>"]` in the config file sets the model and effort of a
-subagent type, over what its agent file says; either may be left out. Keys
-are type names: the built-ins, your and the project's agents, and plugin
-agents (`<plugin>:<agent>`). `model` is a provider (its configured model),
-`provider/model`, or a model of the session's provider:
-
-```toml
-[agents.general-purpose]          # the implementer
-model = "deepseek/deepseek-v4-pro"
-effort = "high"
-
-[agents.reviewer]                 # the reviewer /review runs
-model = "claude-code/opus"
-
-[agents.Explore]
-model = "deepseek/deepseek-flash"
-effort = "low"
-```
-
-In the app, Settings › Agents sets them: the main agent (the provider,
-model and effort new sessions start on), the explorer (`Explore`), the
-implementer (`general-purpose`), then the
-custom and plugin agents of the project, each with a model (or Inherit) and
-an effort.
-
-Unset, a subagent runs on the model its agent file names, else on the
-session's. A Claude alias (`opus`, `sonnet`, `haiku`) or model id in an
-agent file, on a provider that can't take it, runs on the session's model
-instead: plugins written for Claude Code name them. A subagent on
-`claude-code` runs on a `claude` process of its own, with its agent file's
-prompt added to Claude Code's and its tools narrowed to the ones both have.
-
-#### The main agent is a partner
-
-The main agent (with any provider, Claude Code included) is told to work as
-the user's engineering partner, not only an executor: it delivers what was
-asked at the intended scope, says in one sentence when it sees a problem or a
+The agent (with any provider, Claude Code included) is told to work as the
+user's engineering partner, not only an executor: it delivers what was asked
+at the intended scope, says in one sentence when it sees a problem or a
 better way and carries on (it stops for your answer only when the difference
 is material), lays out real trade-offs and recommends one, and keeps you
-posted only on findings and changes of direction. It does the work itself by
-default and delegates only large, independent, parallel work or searches that
-would bloat its context, never to check its own work.
-Subagents don't get this: they report to the main
-agent. It is part of the session context (and of Claude Code's system
+posted only on findings and changes of direction. Claude Code is also told
+to do the work itself by default and delegate only large, independent,
+parallel work or searches that would bloat its context, never to check its
+own work. It is part of the session context (and of Claude Code's system
 prompt), not a setting. How well a model follows it varies: Claude does;
 DeepSeek often goes straight to the change.
-
-Every `agent` result carries the agent's id. `send_message` (`to`,
-`message`) continues an agent that stopped, with its context, in the
-background (a notification follows), or adds a message to a running
-background agent's work at its next step.
-
-#### /review
-
-Review runs when you ask for it, not when the model decides: `reviewer` is
-not one of the types the model picks. `/review [what to focus on]` starts one
-read-only reviewer (Explore's tools) in the background on everything that
-differs from the base branch (origin's default branch, else `main` or
-`master`): the branch's commits, the uncommitted changes and new untracked
-files. Its findings, ranked by severity with file and line, reach the main
-agent as a notification, which relays them. It runs the same with Claude
-Code sessions.
-
-A `REVIEW.md` guides it, read from the base branch (`git show
-<base>:REVIEW.md`), never from the working tree, so a change can't rewrite
-the rules it is reviewed by. For the same reason a project's own reviewer
-comes from the base branch's `.agentex/agents/reviewer.md`, else yours
-(`~/.config/agentex/agents/` with `name: reviewer`) replaces the built-in
-one; either way it stays read-only (write and edit are taken away).
-`[agents.reviewer]` sets its model. Attached images are not passed on, and a
-skill named `review` is not run by `/review` (load it with `/skill review`).
 
 ### Web search
 
@@ -297,6 +153,17 @@ permission mode mid-session:
 In the app they also work while a turn runs and take effect once it ends
 (like the mode button); in the CLI they wait for the turn to end.
 
+The model and effort belong to the chat: the composer's model picker,
+`/model` and `/effort` switch the open chat only, mid-session, and the
+conversation goes on on the new model, on any provider. Switching between
+Claude Code models resumes Claude's own conversation (`--resume`); switching
+from an API provider to Claude Code starts a Claude conversation that gets
+the chat so far (its end, up to 120,000 characters) with the next message,
+and switching from Claude Code to an API provider sends the chat's history
+as usual. The chat is saved with its model and effort, and reopening it
+picks them up again. A new chat starts on the model last used: the one of
+the last chat you sent a message in, or the last one picked.
+
 ### /help and /resume
 
 - `/help` lists the slash commands with their usage, then the folder's
@@ -394,9 +261,9 @@ comments. It stops for decisions that are yours, or when the same check still
 fails after three rounds. It never merges and pushes only its own branch,
 without force. This comes from a short definition of done the agent gets in
 its session context (with the first prompt, in Claude Code sessions), on
-either engine; normal sessions and subagents don't get it.
+either engine; normal sessions don't get it.
 
-So that it doesn't stop at every step, a task's main agent runs these without
+So that it doesn't stop at every step, a task's agent runs these without
 asking, on either engine: `git push origin BRANCH`, with `-u` or
 `--set-upstream`, for its own branch exactly (no refspec, no force, no other
 remote); `git ls-remote --heads origin BRANCH`; `gh pr checks`, `gh pr view`
@@ -432,6 +299,14 @@ rebased or squashed); otherwise it is kept, with any commits not pushed.
 Ending refuses if the worktree changed since it was checked. The task's
 conversation stays in the list.
 
+In the app, task branches are kept current with `main`: when `origin/main`
+moves, agentex merges it into each idle task branch (and pushes it when it
+has an open pull request); a merge that conflicts is undone and goes to the
+task's agent. It never rewrites history and only touches branches agentex
+made for a task. `keep_tasks_current = false` in `config.toml` turns it off
+(read when the app starts); **Update from main** in a task's menu does the
+same at once either way.
+
 ### Keyboard shortcuts (app)
 
 | Keys | Action |
@@ -464,8 +339,8 @@ conversation):
 - **Files**: the project tree (respecting .gitignore); click a file to
   preview it with syntax highlighting. Clicking a path in a read/write/edit
   row of the transcript opens it here.
-- **Tasks**: background shells, background agents (and Claude Code's own
-  background tasks), with
+- **Tasks**: background shells and Claude Code's own background tasks (its
+  subagents and workflows), with
   their status, a shell's latest output, and Stop.
 
 ### / commands and @ mentions
@@ -545,13 +420,14 @@ diffs and permission cards. `model = "default"` keeps Claude Code's own
 choice; `base_url` is the executable (`claude`). Sessions resume Claude's
 conversation (`--resume`). Claude's questions and plans use agentex's
 question and plan cards (an approved plan goes back to the mode from before
-plan mode), a subagent's tool calls show under its row, `/compact` runs
+plan mode), Claude's own subagents (its `Agent` tool) run as in Claude Code
+with their tool calls under their row, `/compact` runs
 Claude Code's own compaction, and nearing a usage limit shows a notice. Fork
 and rewind are not available in these sessions; agentex's hooks, skills and
 memory don't apply. The project's [checks](#project-checks) do: agentex runs
 them when a Claude Code turn changed files (in a git repository; outside one
 it can't tell) and sends a failure back as the next message, 3 failing rounds
-at most. `/review` works the same as in any session.
+at most.
 
 Claude Code starts clean: none of your Claude Code settings files are read
 (`--setting-sources ""`), so your Claude Code plugins, hooks, permission
@@ -559,19 +435,6 @@ rules and MCP servers stay out; the only MCP servers it gets are agentex's
 (`[mcp_servers]` and the enabled plugins', with `--strict-mcp-config`). Your
 login, its built-in tools and the project's CLAUDE.md still apply. Your
 Claude Code setup is untouched outside agentex.
-
-Claude delegates to agentex's subagents. Its own `Agent` tool is off;
-in its place agentex passes an in-process MCP server, `agentex`, with the
-`agent` and `send_message` tools (an SDK server: its messages travel on the
-same stdin/stdout as the rest, no port or extra process). An `agent` call
-runs like agentex's own: the subagent types are agentex's (built-ins, yours,
-the project's, plugins'), each on the model set for it in
-[`[agents]`](#a-model-and-effort-per-agent), so Claude Opus can lead
-on your subscription while DeepSeek implements. Its tool calls show under
-the call, its permission prompts reach you, several run at once, and a
-background one's notification goes to Claude as the next message. A
-subagent that runs on `claude-code` itself gets its own `claude` process,
-without the bridge.
 
 ```sh
 agentex --provider claude-code --model sonnet
@@ -626,30 +489,7 @@ added to the conversation instead of changes to the prompt, so every request
 only extends the previous one. With DeepSeek a session reads 97-99% of each
 request's input from the cache.
 
-### Limits on subagents
-
-The harness, not the prompt, caps how many subagents run. `[limits]` in the
-config file (all optional):
-
-```toml
-[limits]
-max_concurrent_subagents = 4   # running at once (default 4, at least 1)
-max_spawn_depth = 2            # how deep they nest (default 2; 0 turns subagents off)
-max_turn_tokens = 2000000      # optional; unset means no cap
-```
-
-An `agent` call over a cap fails with a tool error that names the limit and
-what to do instead (wait for a running agent, or do the work directly); so
-does a `send_message` that would run a stopped agent again, which stays
-stopped. Every running subagent counts toward `max_concurrent_subagents`:
-background and foreground ones. `max_turn_tokens` counts the
-prompt tokens not read from the cache plus the output tokens of the turn,
-its finished subagents' included; once a turn has spent it, no new subagent
-starts (the turn itself goes on). agentex's own subagents don't start subagents, so depth only
-matters as 0 (off) or more. Claude Code sessions use the same caps in
-agentex's `agent` tool, and get them as `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`
-and `CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH` in the `claude` process's
-environment.
+### Resource signals
 
 On the native engines the model also sees resource signals, as reminders in
 the conversation (never in the system prompt): how long a turn has run,
@@ -781,13 +621,11 @@ checks = ["cargo test -q", "cargo clippy -q --all-targets -- -D warnings"]
 timeout = 600   # seconds per check (default 600)
 ```
 
-When the main agent ends a turn that changed files, agentex runs them in
+When the agent ends a turn that changed files, agentex runs them in
 order in the project directory. If one fails, its exit status and the end of
 its output (stdout and stderr together) go back to the model and the turn
 goes on; after 3 failing rounds in one turn agentex stops and shows you what
-still fails, and the model is told with your next prompt. While background
-agents are still working the checks wait, and run at the end of the turn
-their notification starts, so they never see a half-written tree. A turn that changed
+still fails, and the model is told with your next prompt. A turn that changed
 nothing runs no checks: in a git repository "changed" means `git status`
 (ignored files left out), the listed files' sizes and times, or HEAD moved
 since the turn started; outside git, that write or edit changed a file.
@@ -843,8 +681,8 @@ description: Start the app against a copy of the data and check a change end to 
 
 As in ZCode, a plugin is a folder with a manifest in
 `.zcode-plugin/plugin.json` (or `.claude-plugin/plugin.json`, or
-`.codex-plugin/plugin.json`) bundling skills, commands, agents, hooks and MCP
-servers. Only local plugins, no marketplace: agentex loads every folder in
+`.codex-plugin/plugin.json`) bundling skills, commands, hooks and MCP
+servers (agents in a plugin are ignored, with a warning). Only local plugins, no marketplace: agentex loads every folder in
 `~/.config/agentex/plugins/` and the ones listed in the config:
 
 ```toml
@@ -863,8 +701,6 @@ What it brings, from the same places as in ZCode and Claude Code:
   `my-plugin:<name>`;
 - `commands/<name>.md` (and `commands` paths): `/my-plugin:<name> [args]`,
   loaded like a skill;
-- `agents/<name>.md` (and `agents` paths): subagent types named
-  `my-plugin:<name>` (their `permissionMode` is ignored);
 - `hooks/hooks.json` (and the manifest's `hooks`): hooks in Claude Code's JSON
   format (`{"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type":
   "command", "command": "${CLAUDE_PLUGIN_ROOT}/check.sh"}]}]}}`); they run
@@ -916,8 +752,7 @@ per memory. The session context explains how to use it and carries the index
 (its first 200 lines and 25 KB), so what was saved in one session is known in
 the next. The agent saves memories with the ordinary write and edit tools;
 Markdown files in that directory are written without asking, even in plan
-mode, unless a deny or ask rule matches. Subagents don't see the project's
-memory; custom agents can have their own (`memory` in their frontmatter).
+mode, unless a deny or ask rule matches.
 
 `memory = false` in the config turns it off.
 

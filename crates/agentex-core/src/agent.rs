@@ -1,11 +1,8 @@
 //! The agent loop: send history, stream the reply, run requested tools behind a
-//! permission check, repeat until the model stops asking for tools. The
-//! `agent` tool runs this same loop as a subagent with its own context.
+//! permission check, repeat until the model stops asking for tools.
 
 use std::collections::HashSet;
-use std::future::Future;
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -27,8 +24,7 @@ use crate::permissions::{self, Behavior, Permissions, Rule};
 use crate::plan::PlanReply;
 use crate::provider::{self, Request, StreamEvent, ToolSpec};
 use crate::session::{self, Session};
-use crate::subagents::{self, Finished, Parked, Profile, Reached, Registry, Settled, Status};
-use crate::tools::{self, AGENT_TOOL, Todo, ToolKind, ToolState};
+use crate::tools::{self, Todo, ToolKind, ToolState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -126,10 +122,6 @@ pub enum AgentEvent {
         input: Value,
         /// For write/edit: the unified diff the call would apply.
         diff: Option<String>,
-        /// For an agent call: its agent type's color (`color` in the
-        /// frontmatter: red, blue, green, yellow, purple, orange, pink or
-        /// cyan).
-        color: Option<String>,
     },
     /// Output of a running tool call, as it is produced (whole lines for
     /// bash). The `ToolResult` that follows still carries all of it.
@@ -156,9 +148,6 @@ pub enum AgentEvent {
         /// The rules "always allow in this project" would save, like
         /// `bash(git status:*)`; empty when that choice is not offered.
         project_rules: Vec<String>,
-        /// The description of the subagent making the call; `None` for the
-        /// main agent.
-        subagent: Option<String>,
         reply: oneshot::Sender<Decision>,
     },
     /// The model asks the user these questions (ask_user_question). Reply
@@ -261,33 +250,6 @@ pub enum AgentEvent {
     ContextBreakdown(crate::breakdown::Breakdown),
     Error(String),
     TurnEnded,
-    /// An event of subagent `agent_id`, for a UI that opens its transcript:
-    /// everything it does (text, tool calls, results, its turns…) except its
-    /// usage and permission prompts, which come as for the main agent. The
-    /// compact lines on the parent's `agent` call row come as well. A
-    /// subagent's own subagents arrive wrapped twice.
-    Subagent {
-        agent_id: String,
-        /// The `agent` call that started it.
-        call_id: Option<String>,
-        event: Box<AgentEvent>,
-    },
-    /// Only inside [`AgentEvent::Subagent`]: a run of the subagent starts,
-    /// on `prompt` (the first run's, or a message that resumed it).
-    SubagentStarted {
-        description: String,
-        /// Its agent type's color.
-        color: Option<String>,
-        prompt: String,
-        /// Whether it runs in the background (it can be stopped while it
-        /// runs).
-        background: bool,
-    },
-    /// Only inside [`AgentEvent::Subagent`]: the run ended; `status` is
-    /// `completed`, `failed` or `killed`.
-    SubagentEnded {
-        status: String,
-    },
 }
 
 pub struct Agent {
@@ -326,24 +288,12 @@ pub struct Agent {
     /// The title before the first compaction removed the first prompt.
     compacted_title: String,
     http: reqwest::Client,
-    /// Held while a permission prompt is open, so parallel subagents ask
-    /// one at a time.
+    /// Held while a permission prompt is open, so parallel calls ask one at
+    /// a time.
     ask_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Set for a subagent: the description its parent gave it.
-    pub(crate) subagent: Option<String>,
-    /// A subagent's agent type color.
-    subagent_color: Option<String>,
-    /// A subagent's agent type (its profile's name).
-    subagent_type: String,
-    /// A subagent launched with `isolation: "worktree"`: its own worktree,
-    /// which is its cwd (see [`crate::isolation`]).
-    pub(crate) isolated: Option<crate::isolation::Isolated>,
-    /// A subagent's system prompt, from its profile.
-    subagent_system: String,
     /// The session context sent at the start of the first user message
     /// (see [`crate::prompt::context`]), and the date it gave. Made at the
-    /// first request and kept, so the conversation's prefix stays cached;
-    /// a subagent's comes from its profile.
+    /// first request and kept, so the conversation's prefix stays cached.
     session_context: Option<(String, String)>,
     /// The task's branch and the commands it runs without asking, when the
     /// main agent works in a task worktree (see [`Agent::task`]); looked up
@@ -351,17 +301,9 @@ pub struct Agent {
     task: std::sync::OnceLock<Option<(String, Permissions)>>,
     /// Characters of the skills listing in the session context.
     context_skills: usize,
-    /// A subagent's limit of model requests per run (`maxTurns`), and
-    /// whether the last run stopped at it.
-    max_turns: Option<usize>,
-    hit_max_turns: bool,
     /// Whether write or edit changed a file in this turn; tells the project
     /// checks a turn changed files outside a git repository.
     turn_edited: bool,
-    /// Checks put off because background agents were still working: the
-    /// fingerprint and edits of the turn that changed things, for the turn
-    /// that ends once they are done.
-    checks_deferred: Option<(Option<u64>, bool)>,
     /// What the model is told with the next prompt, either engine, after the
     /// checks still failed at the last round.
     pub(crate) checks_reminder: Option<String>,
@@ -370,20 +312,9 @@ pub struct Agent {
     /// (see [`crate::keep_current`]). Kept across `/clear`: it is about the
     /// branch, not the conversation.
     pub(crate) update_reminder: Option<String>,
-    /// The only skills a subagent may load; `None` for all.
-    skill_filter: Option<Vec<String>>,
-    /// Messages sent during the turn; guides join it (the main agent's, from
-    /// the user, and a background subagent's, from send_message).
+    /// Messages the user sent during the turn; they join it as guides.
     pub(crate) inbox: Option<Inbox>,
-    /// The model the engine says it runs on (Claude Code's `init`), when it
-    /// says one: what its Tasks row shows, over the model it was set to.
-    pub(crate) task_model: Arc<Mutex<Option<String>>>,
-    /// The session's subagents (main agent only).
-    pub(crate) subagents: Registry,
-    /// Whether persistent memory is on (`memory` in the config).
-    memory_enabled: bool,
-    /// This agent's memory directory: the project's for the main agent, its
-    /// own for a custom agent with `memory`. Markdown writes there need no
+    /// The project's memory directory. Markdown writes there need no
     /// permission.
     memory: Option<PathBuf>,
     /// The `claude` process of a Claude Code session, while it runs.
@@ -391,25 +322,14 @@ pub struct Agent {
     /// The engine's own id for the conversation (Claude Code's session id),
     /// to resume it.
     pub(crate) engine_session: Option<String>,
-    /// For a subagent on Claude Code: its prompt and tools.
-    pub(crate) claude_subagent: crate::claude_code::Options,
     /// What it keeps of Claude Code besides the process: its background
     /// tasks and todos.
     pub(crate) claude_state: crate::claude_code::ClaudeState,
     /// Set while the session is closing (see [`SessionHandle::close`]): it is
     /// being deleted, so it must not save itself again.
     closing: Arc<AtomicBool>,
-    /// How deep it is: 0 for the main agent, 1 for its subagents.
-    pub(crate) depth: usize,
-    /// The caps on the subagents it starts (`[limits]`).
-    pub(crate) limits: crate::limits::Limits,
-    /// When the current turn (or subagent run) started, and the usage then:
-    /// for the elapsed-time reminders and the turn's spend.
+    /// When the current turn started: for the elapsed-time reminders.
     turn_started: Instant,
-    pub(crate) turn_usage: Usage,
-    /// What the engine reported spending in this turn that is not in
-    /// `usage` yet (Claude Code's messages before its `result`).
-    pub(crate) engine_spent: u64,
     /// How many of the context thresholds the model was told about (see
     /// [`crate::limits::context_signal`]).
     context_reported: usize,
@@ -464,70 +384,27 @@ impl Agent {
                 .build()
                 .unwrap_or_default(),
             ask_lock: Arc::default(),
-            subagent: None,
-            subagent_color: None,
-            subagent_type: String::new(),
-            isolated: None,
-            subagent_system: String::new(),
             session_id,
             session_context: None,
             task: std::sync::OnceLock::new(),
             context_skills: 0,
-            max_turns: None,
-            hit_max_turns: false,
             turn_edited: false,
-            checks_deferred: None,
             checks_reminder: None,
             update_reminder: None,
-            skill_filter: None,
             inbox: None,
-            task_model: Arc::default(),
-            subagents: Registry::default(),
-            memory_enabled: false,
             memory: None,
             claude: None,
             engine_session: None,
-            claude_subagent: Default::default(),
             claude_state: Default::default(),
             closing: Arc::new(AtomicBool::new(false)),
-            depth: 0,
-            limits: Default::default(),
             turn_started: Instant::now(),
-            turn_usage: Usage::default(),
-            engine_spent: 0,
             context_reported: 0,
         }
     }
 
-    /// Sets the caps on the subagents it starts (`[limits]` in the config).
-    pub fn with_limits(mut self, limits: crate::limits::Limits) -> Self {
-        self.limits = limits;
-        self
-    }
-
-    /// Marks the start of a turn: its clock and spend start from now.
+    /// Marks the start of a turn: its clock starts from now.
     pub(crate) fn begin_turn(&mut self) {
         self.turn_started = Instant::now();
-        self.turn_usage = self.usage;
-        self.engine_spent = 0;
-    }
-
-    /// The tokens this turn has spent so far, as `max_turn_tokens` counts
-    /// them: its own requests and its finished subagents'.
-    pub(crate) fn turn_spent(&self) -> u64 {
-        crate::limits::spent(&self.turn_usage, &self.usage) + self.engine_spent
-    }
-
-    /// Whether it may start one more subagent now, with `pending` launched
-    /// in this step and not running yet: the first cap hit, as a tool error.
-    pub(crate) fn check_spawn(&self, pending: usize) -> anyhow::Result<()> {
-        self.limits
-            .check_spawn(
-                self.depth,
-                self.subagents.running_count() + pending,
-                self.turn_spent(),
-            )
-            .map_err(anyhow::Error::msg)
     }
 
     /// Adds the resource reminders due before the next request: how long a
@@ -549,7 +426,6 @@ impl Agent {
 
     /// Turns persistent memory on or off (see [`crate::memory`]).
     pub fn with_memory(mut self, enabled: bool) -> Self {
-        self.memory_enabled = enabled;
         self.memory = enabled.then(|| crate::memory::project_root(&self.cwd));
         self
     }
@@ -604,6 +480,21 @@ impl Agent {
         agent
     }
 
+    /// Switches the chat to another provider, model or effort; the
+    /// conversation goes on. Leaving Claude Code ends its process: its own
+    /// conversation would miss the turns run elsewhere, so a later switch
+    /// back starts a fresh one that gets the conversation from the history
+    /// (see [`Self::claude_code_turn`]).
+    pub fn set_provider(&mut self, provider: ProviderConfig) {
+        use crate::config::ApiKind::ClaudeCode;
+        if self.provider.api == ClaudeCode && provider.api != ClaudeCode {
+            self.claude = None;
+            self.engine_session = None;
+            self.claude_state.background.clear();
+        }
+        self.provider = provider;
+    }
+
     /// Switches mode. Entering plan mode remembers the mode an approved plan
     /// goes back to.
     pub fn set_mode(&mut self, mode: Mode) {
@@ -618,7 +509,6 @@ impl Agent {
         self.history.clear();
         self.session_context = None;
         // The checks' state belongs to the conversation being cleared.
-        self.checks_deferred = None;
         self.checks_reminder = None;
         self.session_id = session::new_id();
         // The shells handle is shared with the SessionHandle: keep it.
@@ -635,7 +525,6 @@ impl Agent {
         self.checkpoints.clear();
         self.rewind_notices.clear();
         self.compacted_title.clear();
-        self.subagents.reset();
         self.claude = None;
         self.engine_session = None;
     }
@@ -648,6 +537,7 @@ impl Agent {
             custom_title: self.title.clone(),
             provider: self.provider.name.clone(),
             model: self.provider.model.clone(),
+            effort: self.provider.effort.clone(),
             mode: self.mode,
             pre_plan_mode: (self.mode == Mode::Plan).then_some(self.pre_plan_mode),
             created_at: self.created_at,
@@ -669,9 +559,7 @@ impl Agent {
     /// Saves the session; empty conversations are not written, nor is one
     /// that is closing (its file is being deleted).
     pub fn save(&self) -> anyhow::Result<()> {
-        // A subagent shares its parent's session id: its parent saves.
-        if self.closing.load(Ordering::SeqCst) || self.history.is_empty() || self.subagent.is_some()
-        {
+        if self.closing.load(Ordering::SeqCst) || self.history.is_empty() {
             return Ok(());
         }
         self.to_session().save()
@@ -823,12 +711,6 @@ impl Agent {
             text: prompt,
             images,
         } = prompt.into();
-        // /review runs here, for either engine, without the model.
-        if let Some(focus) = crate::review::parse(&prompt) {
-            let focus = focus.to_string();
-            self.review_command(&focus, images.len(), tx);
-            return true;
-        }
         if let Some(r) = crate::keep_current::take_reminder_async(&self.cwd).await {
             self.update_reminder = Some(r);
         }
@@ -849,9 +731,6 @@ impl Agent {
         if let Some(source) = self.session_start.take() {
             for w in crate::skills::discover(&self.cwd).warnings {
                 let _ = tx.send(AgentEvent::Notice(format!("Skill not loaded: {w}")));
-            }
-            for w in subagents::discover(&self.cwd).warnings {
-                let _ = tx.send(AgentEvent::Notice(format!("Agent not loaded: {w}")));
             }
             for w in crate::plugins::warnings(&self.cwd) {
                 let _ = tx.send(AgentEvent::Notice(format!("Plugin: {w}")));
@@ -931,10 +810,10 @@ impl Agent {
                 &out.contexts,
             ));
         content.extend(contexts.map(|text| Block::Text { text }));
-        // Background agents that stopped since the last turn, as their own
+        // Background shells that ended since the last turn, as their own
         // message before the prompt's checkpoint: they arrived before it, so
-        // rewinding the prompt keeps them (the registry no longer has them).
-        let notifications = self.take_notifications(tx);
+        // rewinding the prompt keeps them.
+        let notifications = self.take_notifications();
         if !notifications.is_empty() {
             self.history.push(Message {
                 role: Role::User,
@@ -952,66 +831,8 @@ impl Agent {
         self.finish_turn(tx, cancel).await
     }
 
-    /// `/review [focus]`: starts one reviewer in the background on the
-    /// changes against the base branch (see [`crate::review`]); its report
-    /// reaches the model as a notification, like any background agent's.
-    fn review_command(
-        &mut self,
-        focus: &str,
-        images: usize,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-    ) {
-        let _ = tx.send(AgentEvent::TurnStarted);
-        if crate::skills::discover(&self.cwd)
-            .find(crate::review::SKILL)
-            .is_some()
-        {
-            let _ = tx.send(AgentEvent::Notice(
-                "/review is agentex's built-in review; your skill `review` loads with /skill review."
-                    .into(),
-            ));
-        }
-        if images > 0 {
-            let _ = tx.send(AgentEvent::Notice(
-                "/review leaves the attached images out: the reviewer gets only the changes and the text after /review."
-                    .into(),
-            ));
-        }
-        let text = match crate::review::task(&self.cwd, focus) {
-            Err(why) => why,
-            Ok(task) => {
-                // The project's reviewer comes from the base branch, like
-                // REVIEW.md, so the change can't choose its own reviewer.
-                let profile = subagents::review_profile(
-                    &crate::config::config_dir(),
-                    task.reviewer.as_deref(),
-                );
-                let agent_id = self.subagents.new_id();
-                let child = self.subagent_for(crate::review::DESCRIPTION.into(), profile);
-                list_claude_tasks(&self.subagents, &agent_id, &child);
-                let inbox = Inbox::default();
-                self.subagents.running(&agent_id, inbox.clone());
-                spawn_background(
-                    self.subagents.clone(),
-                    child,
-                    task.prompt,
-                    agent_id.clone(),
-                    String::new(),
-                    inbox,
-                    tx.clone(),
-                );
-                format!(
-                    "Reviewing the changes against {} ({agent_id}, in the background); the findings come back here when it ends.",
-                    task.base
-                )
-            }
-        };
-        let _ = tx.send(AgentEvent::Notice(text));
-        let _ = tx.send(AgentEvent::TurnEnded);
-    }
-
-    /// Runs a turn that tells the model about the background agents and
-    /// shells that ended. Returns false when it failed or was cancelled.
+    /// Runs a turn that tells the model about the background shells that
+    /// ended. Returns false when it failed or was cancelled.
     pub async fn run_notifications(
         &mut self,
         tx: &mpsc::UnboundedSender<AgentEvent>,
@@ -1021,7 +842,7 @@ impl Agent {
             return self.claude_code_notifications(tx, cancel).await;
         }
         let _ = tx.send(AgentEvent::TurnStarted);
-        let content = self.take_notifications(tx);
+        let content = self.take_notifications();
         if content.is_empty() {
             let _ = tx.send(AgentEvent::TurnEnded);
             return true;
@@ -1053,7 +874,6 @@ impl Agent {
             self.specs = tools::specs();
             self.specs.extend(mcp.specs());
         }
-        self.refresh_agent_spec();
         let ok = self.run_loop(system, tx, cancel).await;
         if let Err(e) = self.save() {
             let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
@@ -1068,9 +888,6 @@ impl Agent {
     /// can edit it without reading it again, unless only part of it was
     /// loaded.
     fn main_context(&mut self) {
-        if self.subagent.is_some() {
-            return;
-        }
         let today = crate::prompt::today();
         match &mut self.session_context {
             Some((_, date)) => {
@@ -1106,13 +923,9 @@ impl Agent {
     }
 
     /// The task this session carries to a PR: its branch, and the commands
-    /// that needs without asking ([`permissions::task_rules`]). Only the
-    /// main agent of a session in a task worktree has one; subagents work
-    /// on it but leave pushing and the PR to it.
+    /// that needs without asking ([`permissions::task_rules`]). Only a
+    /// session in a task worktree has one.
     pub(crate) fn task(&self) -> Option<&(String, Permissions)> {
-        if self.subagent.is_some() {
-            return None;
-        }
         self.task
             .get_or_init(|| {
                 crate::worktree::task_branch(&self.cwd).map(|branch| {
@@ -1152,54 +965,21 @@ impl Agent {
         }
     }
 
-    /// Lists the project's agent types in the `agent` tool.
-    fn refresh_agent_spec(&mut self) {
-        if let Some(i) = self.specs.iter().position(|s| s.name == AGENT_TOOL) {
-            self.specs[i] = subagents::discover(&self.cwd).agent_spec(&self.specs);
-        }
+    /// The notifications of the background shells that ended, as text for
+    /// the model.
+    pub(crate) fn take_notifications(&mut self) -> Vec<Block> {
+        self.state
+            .shells
+            .take_finished()
+            .into_iter()
+            .map(|text| Block::Text { text })
+            .collect()
     }
 
-    /// The notifications of the background agents that stopped and the
-    /// background shells that ended, as text for the model; the usage and
-    /// file changes of the agents join this agent's.
-    pub(crate) fn take_notifications(
-        &mut self,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-    ) -> Vec<Block> {
-        if self.subagent.is_some() {
-            return Vec::new();
-        }
-        let mut blocks = Vec::new();
-        let done = self.subagents.take_finished();
-        if !done.is_empty() {
-            for f in done {
-                self.usage.add(f.usage);
-                checkpoint::adopt(&mut self.checkpoints, f.files, f.untracked);
-                blocks.push(Block::Text { text: f.text });
-            }
-            let _ = tx.send(AgentEvent::Usage(self.usage));
-            let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
-        }
-        blocks.extend(
-            self.state
-                .shells
-                .take_finished()
-                .into_iter()
-                .map(|text| Block::Text { text }),
-        );
-        blocks
-    }
-
-    /// Whether a notification waits for the model: a background agent or
-    /// shell ended and it has not been told.
+    /// Whether a notification waits for the model: a background shell
+    /// ended and it has not been told.
     pub(crate) fn has_notifications(&self) -> bool {
-        self.subagents.has_finished() || self.state.shells.has_finished()
-    }
-
-    /// Whether a background agent is running or has a notification waiting.
-    /// Running shells don't count: a dev server may run for the whole session.
-    pub fn background_busy(&self) -> bool {
-        self.subagents.busy() || self.state.shells.has_finished()
+        self.state.shells.has_finished()
     }
 
     /// Requests and tool calls until the model stops asking for tools, the
@@ -1212,23 +992,10 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> bool {
         let mut stop_continuations = 0;
-        // The mode can change mid-turn (enter_plan_mode, an approved plan).
-        let mut system_mode = self.mode;
-        let mut requests = 0;
-        self.hit_max_turns = false;
         self.begin_turn();
         let mut clock = crate::limits::Clock::default();
         let mut checks = self.start_checks().await;
         loop {
-            if self.max_turns.is_some_and(|max| requests >= max) {
-                self.hit_max_turns = true;
-                break;
-            }
-            requests += 1;
-            if self.mode != system_mode && self.subagent.is_none() {
-                system_mode = self.mode;
-                self.refresh_agent_spec();
-            }
             if crate::compact::needed(&self.provider, self.context_tokens) {
                 let _ = self.compact(tx, cancel, Trigger::Auto).await;
                 if cancel.is_cancelled() {
@@ -1298,9 +1065,7 @@ impl Agent {
             self.context_tokens = out.context_tokens;
             let _ = tx.send(AgentEvent::Usage(self.usage));
             let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
-            if self.subagent.is_none() {
-                let _ = tx.send(AgentEvent::ContextBreakdown(breakdown));
-            }
+            let _ = tx.send(AgentEvent::ContextBreakdown(breakdown));
 
             let calls: Vec<(String, String, Value)> = out
                 .blocks
@@ -1330,11 +1095,9 @@ impl Agent {
                 _ => {}
             }
             if calls.is_empty() {
-                // Stop hooks are for the main agent's turn.
-                if self.subagent.is_none()
-                    && self
-                        .stop_hooks_continue(stop_continuations, tx, cancel)
-                        .await
+                if self
+                    .stop_hooks_continue(stop_continuations, tx, cancel)
+                    .await
                 {
                     stop_continuations += 1;
                     continue;
@@ -1353,15 +1116,6 @@ impl Agent {
             let mut results = Vec::with_capacity(calls.len());
             let mut calls = calls.into_iter().peekable();
             while let Some(call) = calls.next() {
-                if self.is_agent_call(&call) && !truncated && !cancel.is_cancelled() {
-                    // Consecutive subagents run at the same time.
-                    let mut group = vec![call];
-                    while let Some(next) = calls.next_if(|c| self.is_agent_call(c)) {
-                        group.push(next);
-                    }
-                    results.extend(self.run_subagents(group, tx, cancel).await);
-                    continue;
-                }
                 if !self.parallel_ok(&call) || truncated || cancel.is_cancelled() {
                     results.push(self.run_call(call, truncated, tx, cancel).await);
                     continue;
@@ -1378,7 +1132,7 @@ impl Agent {
                 // Messages the user sent to guide the turn go with the
                 // results, as ZCode sends them.
                 results.extend(self.take_guides(tx, cancel).await);
-                results.extend(self.take_notifications(tx));
+                results.extend(self.take_notifications());
             }
             self.history.push(Message {
                 role: Role::User,
@@ -1401,24 +1155,6 @@ impl Agent {
         let Some(inbox) = self.inbox.clone() else {
             return Vec::new();
         };
-        if self.subagent.is_some() {
-            // From the agent that launched it (send_message), not the user;
-            // a UI that shows its transcript is told.
-            return inbox
-                .take_guides()
-                .into_iter()
-                .map(|g| {
-                    let _ = tx.send(AgentEvent::FollowupSent {
-                        id: g.id,
-                        text: g.prompt.text.clone(),
-                        guided: true,
-                    });
-                    Block::Text {
-                        text: subagents::wrap_guide(&g.prompt.text),
-                    }
-                })
-                .collect();
-        }
         let mut blocks = Vec::new();
         for g in inbox.take_guides() {
             let text = g.prompt.text.clone();
@@ -1453,288 +1189,6 @@ impl Agent {
             });
         }
         blocks
-    }
-
-    /// Whether a call launches a subagent. A subagent's own `agent` calls
-    /// are not (it doesn't have the tool), so they fail as unknown tools.
-    fn is_agent_call(&self, (_, name, _): &(String, String, Value)) -> bool {
-        name == AGENT_TOOL && self.subagent.is_none()
-    }
-
-    /// Runs `agent` calls: each passes the permission check, then all the
-    /// allowed foreground ones run at the same time, and background ones
-    /// start. Results come back in call order.
-    async fn run_subagents(
-        &mut self,
-        group: Vec<(String, String, Value)>,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-    ) -> Vec<Block> {
-        let catalog = subagents::discover(&self.cwd);
-        let mut outcomes: Vec<Option<(String, bool)>> = Vec::with_capacity(group.len());
-        let mut runs = Vec::new();
-        for (id, name, input) in &group {
-            let summary = tools::summarize_in(name, input, &self.cwd);
-            let _ = tx.send(AgentEvent::ToolCall {
-                id: id.clone(),
-                name: name.clone(),
-                summary: summary.clone(),
-                input: input.clone(),
-                diff: None,
-                color: subagents::color(&self.cwd, input),
-            });
-            let launch = if input.get("__invalid_json").is_some() {
-                Err(anyhow::anyhow!(
-                    "tool input was not valid JSON (possibly truncated); retry the call"
-                ))
-            } else {
-                parse_launch(input, &catalog)
-            };
-            let launch = launch.and_then(|l| {
-                self.check_mcp_servers(&l.profile)?;
-                Ok(l)
-            });
-            // The foreground agents launched before it in this step run
-            // once all are launched: they count already.
-            let pending = runs.len();
-            let launch = launch.and_then(|l| {
-                self.check_spawn(pending)?;
-                Ok(l)
-            });
-            let launch = match launch {
-                Ok(l) => l,
-                Err(e) => {
-                    let o = tools::finish(Err(e));
-                    outcomes.push(Some((o.content, o.is_error)));
-                    continue;
-                }
-            };
-            if let Some(reason) = self
-                .check_permission(name, &mut input.clone(), &summary, None, None, tx, cancel)
-                .await
-            {
-                let o = tools::ToolOutput::error(reason);
-                outcomes.push(Some((o.content, o.is_error)));
-                continue;
-            }
-            let child = match self.launch_child(&launch).await {
-                Ok(child) => child,
-                Err(e) => {
-                    let o = tools::finish(Err(e));
-                    outcomes.push(Some((o.content, o.is_error)));
-                    continue;
-                }
-            };
-            let agent_id = self.subagents.new_id();
-            list_claude_tasks(&self.subagents, &agent_id, &child);
-            if launch.background {
-                let inbox = Inbox::default();
-                self.subagents.running(&agent_id, inbox.clone());
-                self.subagents.note_call(&agent_id, id);
-                spawn_background(
-                    self.subagents.clone(),
-                    child,
-                    launch.prompt,
-                    agent_id.clone(),
-                    id.clone(),
-                    inbox,
-                    tx.clone(),
-                );
-                outcomes.push(Some((subagents::launched(&agent_id), false)));
-                continue;
-            }
-            self.subagents.note_call(&agent_id, id);
-            runs.push(run_foreground(
-                self.subagents.clone(),
-                child,
-                launch.prompt,
-                agent_id,
-                Some(id.clone()),
-                tx.clone(),
-                cancel.clone(),
-            ));
-            outcomes.push(None);
-        }
-        let mut finished = futures::future::join_all(runs).await.into_iter();
-        let mut results = Vec::with_capacity(group.len());
-        for ((id, _, _), outcome) in group.into_iter().zip(outcomes) {
-            let (content, is_error) = match outcome {
-                Some(o) => o,
-                None => {
-                    let done = finished.next().expect("one run per launch");
-                    // Parked already, so send_message can continue it.
-                    self.adopt_parts(done.adopted);
-                    let _ = tx.send(AgentEvent::Usage(self.usage));
-                    let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
-                    (done.content, done.is_error)
-                }
-            };
-            results.push(tool_result(
-                id,
-                content,
-                is_error,
-                Vec::new(),
-                None,
-                None,
-                tx,
-            ));
-        }
-        results
-    }
-
-    /// Runs send_message: guides a running agent (in the background, or in
-    /// the foreground of this turn), or resumes a stopped one in the
-    /// background, where a task notification tells the caller when it ends.
-    pub(crate) fn send_message(
-        &mut self,
-        call_id: &str,
-        input: &Value,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-    ) -> anyhow::Result<String> {
-        if self.subagent.is_some() {
-            anyhow::bail!("unknown tool '{}'", subagents::SEND_TOOL);
-        }
-        let (to, message) = subagents::parse_send(input)?;
-        // A stopped agent that would run again must fit the caps; it stays
-        // parked if it doesn't.
-        let (limits, depth, spent) = (self.limits, self.depth, self.turn_spent());
-        let admit = |running: usize| limits.check_spawn(depth, running, spent);
-        match self.subagents.send(&to, &message, admit)? {
-            Reached::Running => Ok(subagents::delivered(&to)),
-            Reached::Idle(agent, inbox) => {
-                spawn_background(
-                    self.subagents.clone(),
-                    *agent,
-                    message,
-                    to.clone(),
-                    call_id.to_string(),
-                    inbox,
-                    tx.clone(),
-                );
-                Ok(subagents::resumed(&to))
-            }
-        }
-    }
-
-    /// Runs the skill tool for a subagent that may load only some skills.
-    fn filtered_skill(&self, input: &Value) -> anyhow::Result<String> {
-        let allowed = self.skill_filter.as_deref().unwrap_or_default();
-        let wanted = input["skill"].as_str().unwrap_or_default().trim();
-        let wanted = wanted.strip_prefix('/').unwrap_or(wanted);
-        if !allowed.iter().any(|s| s == wanted) {
-            anyhow::bail!(
-                "Unknown skill: {wanted}. This agent may load only: {}",
-                allowed.join(", ")
-            );
-        }
-        crate::skills::run(input, &self.cwd)
-    }
-
-    /// Fails when `profile` names an MCP server that can't be used.
-    pub(crate) fn check_mcp_servers(&self, profile: &Profile) -> anyhow::Result<()> {
-        for name in profile.mcp_servers.iter().flatten() {
-            let problem = match &self.mcp {
-                None => Some(format!("MCP server '{name}' is not configured")),
-                Some(mcp) => mcp.unavailable(name),
-            };
-            if let Some(p) = problem {
-                anyhow::bail!("agent type {} needs it: {p}", profile.name);
-            }
-        }
-        Ok(())
-    }
-
-    /// A fresh agent for a subagent of type `profile`: its model, mode,
-    /// tools and system prompt, and this agent's permissions, hooks and MCP
-    /// servers; empty history and tool state.
-    pub(crate) fn subagent_for(&self, description: String, profile: Profile) -> Agent {
-        self.child_template().subagent(description, profile)
-    }
-
-    /// The subagent an `agent` call launches: with `isolation: "worktree"`,
-    /// in a new worktree of its own (see [`crate::isolation`]), else in this
-    /// agent's folder.
-    pub(crate) async fn launch_child(&self, launch: &Launch) -> anyhow::Result<Agent> {
-        if !launch.isolated {
-            return Ok(self.subagent_for(launch.description.clone(), launch.profile.clone()));
-        }
-        // Unit tests leave the user's config out.
-        let root = (!cfg!(test)).then(crate::config::worktrees_dir).flatten();
-        let iso =
-            crate::isolation::create_async(self.cwd.clone(), launch.description.clone(), root)
-                .await
-                .map_err(|e| anyhow::anyhow!(e))?;
-        let mut child = self.child_template().subagent_at(
-            launch.description.clone(),
-            launch.profile.clone(),
-            &iso.cwd,
-        );
-        child.isolated = Some(iso);
-        Ok(child)
-    }
-
-    /// The model it runs on: the one the engine reported, else the one it
-    /// was set to. For the Tasks row and the notification.
-    pub(crate) fn actual_model(&self) -> String {
-        self.task_model
-            .lock()
-            .unwrap()
-            .clone()
-            .unwrap_or_else(|| self.provider.model.clone())
-    }
-
-    /// Remembers the model the engine says it runs on (Claude Code resolves
-    /// an alias, or a model set elsewhere, to another one). Its Tasks row
-    /// shows it, so it is told when it changes.
-    pub(crate) fn note_model(&self, model: &str) {
-        if model.is_empty() {
-            return;
-        }
-        let mut slot = self.task_model.lock().unwrap();
-        if slot.as_deref() == Some(model) {
-            return;
-        }
-        *slot = Some(model.to_string());
-        drop(slot);
-        crate::debug_tasks!("model of this run: {model}");
-        self.claude_state.background.touch();
-    }
-
-    /// What a subagent takes from this agent, to build one later.
-    pub(crate) fn child_template(&self) -> ChildTemplate {
-        ChildTemplate {
-            provider: self.provider.clone(),
-            cwd: self.cwd.clone(),
-            session_id: self.session_id.clone(),
-            mode: self.mode,
-            hooks: self.hooks.clone(),
-            always_allow: self.always_allow.clone(),
-            permissions: self.permissions.clone(),
-            specs: self.specs.clone(),
-            search_api: self.search_api.clone(),
-            mcp: self.mcp.clone(),
-            http: self.http.clone(),
-            ask_lock: self.ask_lock.clone(),
-            memory_enabled: self.memory_enabled,
-            depth: self.depth,
-            limits: self.limits,
-        }
-    }
-
-    /// Takes over what a finished subagent added: its usage, its file
-    /// changes, and the tools and rules the user allowed for the session or
-    /// project while it ran. The subagent keeps the rest, so it can go on.
-    pub(crate) fn adopt_parts(&mut self, adopted: Adopted) {
-        self.usage.add(adopted.usage);
-        // Its file changes and untracked calls belong to the parent's turn,
-        // so rewinding the turn undoes them too.
-        checkpoint::adopt(&mut self.checkpoints, adopted.files, adopted.untracked);
-        self.always_allow.extend(adopted.always_allow);
-        for rule in adopted.allow {
-            if !self.permissions.allow.contains(&rule) {
-                self.permissions.allow.push(rule);
-            }
-        }
     }
 
     /// Runs one tool call behind PreToolUse hooks and the permission check,
@@ -1772,7 +1226,6 @@ impl Agent {
             summary: summary.clone(),
             input: input.clone(),
             diff: diff.clone(),
-            color: None,
         });
         let mut contexts = hooks::tool_context_lines(HookEvent::PreToolUse, &name, &pre.contexts);
         let (content, is_error, images, full_output, total_lines) = if cancel.is_cancelled() {
@@ -1891,10 +1344,6 @@ impl Agent {
             None if name == crate::ask::TOOL => {
                 tools::finish(ask_user(id, input, tx, cancel).await)
             }
-            None if name == crate::skills::TOOL && self.skill_filter.is_some() => {
-                tools::finish(self.filtered_skill(input))
-            }
-            None if name == subagents::SEND_TOOL => tools::finish(self.send_message(id, input, tx)),
             None if name == crate::plan::ENTER_TOOL => {
                 if self.mode != Mode::Plan {
                     self.set_mode(Mode::Plan);
@@ -2138,18 +1587,14 @@ impl Agent {
         true
     }
 
-    /// What the project checks need at the start of the main agent's turn;
-    /// `None` when none are declared (or for a subagent), so nothing runs.
+    /// What the project checks need at the start of a turn; `None` when
+    /// none are declared, so nothing runs.
     pub(crate) async fn start_checks(&mut self) -> Option<Checks> {
-        let deferred = self.checks_deferred.take();
-        self.turn_edited = deferred.is_some_and(|(_, edited)| edited);
-        if self.subagent.is_some() || !self.hooks.has_checks() {
+        self.turn_edited = false;
+        if !self.hooks.has_checks() {
             return None;
         }
-        let before = match deferred {
-            Some((before, _)) => before,
-            None => crate::verify::fingerprint_async(&self.cwd).await,
-        };
+        let before = crate::verify::fingerprint_async(&self.cwd).await;
         Some(Checks {
             before,
             failed_rounds: 0,
@@ -2167,14 +1612,6 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Option<String> {
         if cancel.is_cancelled() {
-            return None;
-        }
-        // A background agent may be halfway through its edits: check once
-        // its work is in, at the end of the turn its notification starts,
-        // against this turn's starting point.
-        // One in a worktree of its own changes nothing here.
-        if self.subagents.busy_in_tree() {
-            self.checks_deferred = Some((checks.before, self.turn_edited));
             return None;
         }
         let now = crate::verify::fingerprint_async(&self.cwd).await;
@@ -2224,10 +1661,6 @@ impl Agent {
     /// a network call, it is allowed without asking.
     fn parallel_ok(&self, (_, name, input): &(String, String, Value)) -> bool {
         if !tools::parallel_safe(name) {
-            return false;
-        }
-        // The skill filter is checked in execute.
-        if name == crate::skills::TOOL && self.skill_filter.is_some() {
             return false;
         }
         // Tool hooks run one call at a time, in order.
@@ -2283,7 +1716,6 @@ impl Agent {
                 summary: tools::summarize_in(name, input, &self.cwd),
                 input: input.clone(),
                 diff: None,
-                color: None,
             });
             let (name, input, cwd) = (name.clone(), input.clone(), self.cwd.clone());
             tasks.push(if name == "web_fetch" {
@@ -2376,10 +1808,8 @@ impl Agent {
                 }
                 self.history = c.history;
                 // The prefix is new anyway: the next request makes a fresh
-                // session context (a subagent keeps its profile's).
-                if self.subagent.is_none() {
-                    self.session_context = None;
-                }
+                // session context.
+                self.session_context = None;
                 checkpoint::remap(&mut self.checkpoints, &c.new_index);
                 // Unknown until the next request reports it.
                 self.context_tokens = 0;
@@ -2482,10 +1912,6 @@ impl Agent {
     /// allowed for the session), then the mode's defaults. So deny always
     /// wins, ask beats allow, and allow rules don't loosen plan mode.
     fn verdict(&self, name: &str, input: &Value) -> Verdict {
-        // Before bypass mode: the parent's tree is not this agent's to change.
-        if let Some(reason) = self.outside_worktree(name, input) {
-            return Verdict::Deny(reason);
-        }
         if self.mode == Mode::Bypass {
             return Verdict::Allow;
         }
@@ -2567,30 +1993,6 @@ impl Agent {
         }
     }
 
-    /// For an agent in a worktree of its own: why a file write or edit
-    /// outside it is refused (memory files aside). Its changes must stay on
-    /// its branch, out of the tree its parent works in.
-    pub(crate) fn outside_worktree(&self, name: &str, input: &Value) -> Option<String> {
-        let iso = self.isolated.as_ref()?;
-        let path = match name {
-            "write" | "edit" => input["path"].as_str(),
-            // Claude Code's names for edits agentex has no tool of its own for.
-            "MultiEdit" => input["file_path"].as_str(),
-            "NotebookEdit" => input["notebook_path"].as_str(),
-            _ => None,
-        }?;
-        let full = tools::resolve(&self.cwd, path);
-        if iso.contains(&full) || self.memory_file(name, input) {
-            return None;
-        }
-        Some(format!(
-            "Refused: you work in a git worktree of your own at {}, on branch {}, and {} is outside it. Edit the copy in your worktree (relative paths resolve there); the tree outside is not yours to change.",
-            iso.path.display(),
-            iso.branch,
-            full.display()
-        ))
-    }
-
     /// Whether the call writes or edits a Markdown file in the memory directory.
     fn memory_file(&self, name: &str, input: &Value) -> bool {
         let (Some(root), "write" | "edit") = (&self.memory, name) else {
@@ -2614,7 +2016,7 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        // UIs show one prompt at a time; parallel subagents wait their turn.
+        // UIs show one prompt at a time; parallel calls wait their turn.
         let lock = self.ask_lock.clone();
         let _guard = tokio::select! {
             _ = cancel.cancelled() => return Some("The user denied this tool call.".into()),
@@ -2627,7 +2029,6 @@ impl Agent {
             diff,
             allow_always,
             project_rules: project_rules.iter().map(Rule::to_string).collect(),
-            subagent: self.subagent.clone(),
             reply,
         });
         let decision = tokio::select! {
@@ -2680,1121 +2081,17 @@ async fn ask_user(
     Ok(crate::ask::format_answers(&questions, &answers))
 }
 
-/// What a subagent takes from the agent that starts it: see
-/// [`Agent::child_template`].
-#[derive(Clone)]
-pub(crate) struct ChildTemplate {
-    provider: ProviderConfig,
-    cwd: PathBuf,
-    session_id: String,
-    mode: Mode,
-    hooks: Hooks,
-    always_allow: HashSet<String>,
-    permissions: Permissions,
-    pub(crate) specs: Vec<ToolSpec>,
-    search_api: Option<SearchApi>,
-    pub(crate) mcp: Option<Arc<Mcp>>,
-    http: reqwest::Client,
-    ask_lock: Arc<tokio::sync::Mutex<()>>,
-    memory_enabled: bool,
-    /// The depth of the agent that starts the subagents.
-    pub(crate) depth: usize,
-    pub(crate) limits: crate::limits::Limits,
-}
-
-impl ChildTemplate {
-    /// A fresh agent for a subagent of type `profile`.
-    pub(crate) fn subagent(&self, description: String, profile: Profile) -> Agent {
-        self.subagent_at(description, profile, &self.cwd)
-    }
-
-    /// [`Self::subagent`], working in `cwd` (its own worktree) instead of
-    /// the parent's folder. Its memory stays the project's.
-    pub(crate) fn subagent_at(&self, description: String, profile: Profile, cwd: &Path) -> Agent {
-        let mut child = Agent::new(self.subagent_provider(&profile), cwd.to_path_buf());
-        child.session_id = self.session_id.clone();
-        child.state.set_session(&child.session_id);
-        child.session_start = None;
-        child.hooks = self.hooks.clone();
-        // Collects what its write/edit calls change, for the parent's rewind.
-        child.checkpoints = vec![Checkpoint::new(0, "", 0)];
-        child.mode = subagents::child_mode(self.mode, profile.permission_mode);
-        child.always_allow = self.always_allow.clone();
-        child.permissions = self.permissions.clone();
-        let server_ok = |name: &str| match (&profile.mcp_servers, &self.mcp) {
-            (Some(servers), Some(mcp)) => mcp
-                .server_of(name)
-                .is_none_or(|s| servers.iter().any(|x| x == s)),
-            _ => true,
-        };
-        let memory = self.memory_enabled && profile.memory.is_some();
-        child.specs = self
-            .specs
-            .iter()
-            .filter(|s| profile.allows_with(&s.name, memory) && server_ok(&s.name))
-            .cloned()
-            .collect();
-        child.max_turns = profile.max_turns;
-        child.skill_filter = profile.skills.clone();
-        child.search_api = self.search_api.clone();
-        child.mcp = self.mcp.clone();
-        child.http = self.http.clone();
-        child.ask_lock = self.ask_lock.clone();
-        child.depth = self.depth + 1;
-        child.limits = self.limits;
-        // As in ZCode, subagents don't get the project's memory; a custom
-        // agent with `memory` gets its own.
-        child.memory_enabled = self.memory_enabled;
-        child.memory = profile
-            .memory
-            .filter(|_| self.memory_enabled)
-            .map(|scope| crate::memory::agent_root(scope, &profile.name, &self.cwd));
-        let memory = child
-            .memory
-            .as_ref()
-            .zip(profile.memory)
-            .map(|(root, scope)| {
-                crate::memory::ensure(root);
-                if let Some((_, true)) = crate::memory::load_index(root) {
-                    child.state.mark_read(root.join(crate::memory::INDEX));
-                }
-                crate::memory::agent_prompt(root, scope)
-            });
-        let (system, context) = profile.prompts(cwd, memory.as_deref());
-        child.subagent_system = system;
-        child.session_context = Some((context, crate::prompt::today()));
-        child.subagent = Some(description);
-        child.subagent_color = profile.color.clone();
-        child.subagent_type = profile.name.clone();
-        if child.provider.api == crate::config::ApiKind::ClaudeCode {
-            // Claude Code's own prompt and tools, narrowed like the profile.
-            child.claude_subagent.append_prompt = profile.prompt.clone();
-            if profile.tools.is_some() || !profile.disallowed.is_empty() {
-                child.claude_subagent.tools = Some(
-                    child
-                        .specs
-                        .iter()
-                        .filter_map(|s| crate::claude_code::claude_tool(&s.name))
-                        .map(String::from)
-                        .collect(),
-                );
-            }
-        }
-        child
-    }
-
-    /// The provider and model a subagent of type `profile` uses.
-    pub(crate) fn subagent_provider(&self, profile: &Profile) -> ProviderConfig {
-        // Unit tests leave the user's config out.
-        let config = (!cfg!(test))
-            .then(crate::config::Config::load)
-            .and_then(Result::ok);
-        subagent_provider(config.as_ref(), &self.provider, profile)
-    }
-}
-
-/// The provider, model and effort of a subagent of type `profile` whose
-/// parent runs on `parent`: `[agents."<type>"]` in the config, else the
-/// profile's own, else the parent's. A Claude alias (`opus`) or model id on
-/// a provider that can't take it inherits the parent's model: plugins
-/// written for Claude Code name them.
-pub(crate) fn subagent_provider(
-    config: Option<&crate::config::Config>,
-    parent: &ProviderConfig,
-    profile: &Profile,
-) -> ProviderConfig {
-    use crate::config::ApiKind;
-    let set = config.and_then(|c| c.agents.get(&profile.name));
-    let model = set
-        .and_then(|a| a.model.clone())
-        .or_else(|| profile.model.clone());
-    let effort = set
-        .and_then(|a| a.effort.clone())
-        .or_else(|| profile.effort.clone());
-    let model = model
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty() && *m != "inherit")
-        .map(String::from);
-    let mut p = match model {
-        None => parent.clone(),
-        Some(m) => {
-            let known = config.is_some_and(|c| {
-                c.providers.contains_key(&m)
-                    || m.split_once('/')
-                        .is_some_and(|(name, _)| c.providers.contains_key(name))
-            });
-            let lower = m.to_ascii_lowercase();
-            let alias = matches!(lower.as_str(), "opus" | "sonnet" | "haiku");
-            let claude_id = lower.starts_with("claude-");
-            let unfit = !known
-                && match parent.api {
-                    ApiKind::ClaudeCode => false,
-                    ApiKind::Anthropic => alias,
-                    ApiKind::Openai => alias || claude_id,
-                };
-            match config {
-                _ if unfit => parent.clone(),
-                Some(c) => crate::slash::resolve(c, parent, &m),
-                None => ProviderConfig {
-                    model: m,
-                    ..parent.clone()
-                },
-            }
-        }
-    };
-    if let Some(e) = effort {
-        p.effort = Some(e);
-    }
-    p
-}
-
-/// Keeps a Claude Code subagent going while its background tasks run: the
-/// turn Claude Code starts when one ends is run and read here. Stops when
-/// nothing is left to wait for, the run is cancelled, or a message reaches
-/// the inbox (the caller resumes the agent with it). Returns whether the
-/// turns ran to their end, and the text of the last unprompted turn.
-async fn claude_tasks_finish(
-    child: &mut Agent,
-    tx: &mpsc::UnboundedSender<AgentEvent>,
-    cancel: &CancellationToken,
-) -> (bool, Option<String>) {
-    let inbox = child.inbox.clone();
-    let mut ok = true;
-    let mut last = None;
-    if child.claude_state.background.running() {
-        let _ = tx.send(AgentEvent::Notice(
-            "Waiting for its background tasks to finish".into(),
-        ));
-    }
-    while ok && !cancel.is_cancelled() && child.claude_state.background.busy() {
-        // Before busy is read again: it can also turn false by time.
-        let mut changes = child.claude_state.background.watch();
-        if !child.claude_state.background.busy() {
-            break;
-        }
-        if inbox.as_ref().is_some_and(|i| !i.is_empty()) {
-            break;
-        }
-        let pushed = async {
-            match &inbox {
-                Some(i) => i.pushed().await,
-                None => std::future::pending().await,
-            }
-        };
-        tokio::select! {
-            _ = cancel.cancelled() => break,
-            idle = child.claude_idle() => {
-                let Some(idle) = idle else {
-                    // It crashed before it saw what it waited for.
-                    let _ = tx.send(AgentEvent::Error(
-                        "Claude Code stopped while its background tasks ran".into(),
-                    ));
-                    ok = false;
-                    break;
-                };
-                let mark = history_mark(&child.history);
-                ok = child.claude_unprompted(idle, tx, cancel).await;
-                if let Some(text) = text_since(&child.history, mark) {
-                    last = Some(text);
-                }
-            }
-            _ = changes.changed() => {}
-            // Checked above: a permit left by a message taken earlier only
-            // loops once more.
-            _ = pushed => {}
-        }
-    }
-    (ok, last)
-}
-
-/// Where a history ends: its length, and the length of its last message.
-fn history_mark(history: &[Message]) -> (usize, usize) {
-    (history.len(), history.last().map_or(0, |m| m.content.len()))
-}
-
-/// The text added to `history` since `mark`: a turn's blocks may have joined
-/// the message the mark was taken in.
-fn text_since(history: &[Message], mark: (usize, usize)) -> Option<String> {
-    let (len, blocks) = mark;
-    let mut text = Vec::new();
-    for (i, m) in history.iter().enumerate().skip(len.saturating_sub(1)) {
-        if m.role != Role::Assistant {
-            continue;
-        }
-        let skip = if i + 1 == len { blocks } else { 0 };
-        for b in m.content.iter().skip(skip) {
-            if let Block::Text { text: t } = b {
-                text.push(t.as_str());
-            }
-        }
-    }
-    let text = text.join("\n");
-    (!text.trim().is_empty()).then_some(text)
-}
-
-/// What a subagent run gives back.
-pub(crate) struct SubagentDone {
-    /// Its agent: for its usage and the permissions granted while it ran,
-    /// and to continue it.
-    pub(crate) agent: Agent,
-    /// The `agent` call's result: the framed report, how to continue the
-    /// agent, and stats.
-    pub(crate) content: String,
-    pub(crate) is_error: bool,
-    /// The report alone, if it gave one.
-    report: Option<String>,
-    status: Status,
-    tool_uses: usize,
-    /// For an isolated agent: what became of its worktree, for the parent.
-    /// Not in `content`: each caller puts it where its result has it.
-    worktree: Option<String>,
-}
-
-pub(crate) type SubagentRun = Pin<Box<dyn Future<Output = SubagentDone> + Send>>;
-
-/// What a finished subagent hands its parent: its usage, file changes and
-/// the permissions the user granted while it ran. See [`Agent::adopt_parts`].
-#[derive(Default)]
-pub(crate) struct Adopted {
-    usage: Usage,
-    files: Vec<checkpoint::FileSnapshot>,
-    untracked: Vec<String>,
-    always_allow: HashSet<String>,
-    allow: Vec<Rule>,
-}
-
-/// Takes from `child` what its parent adopts.
-fn take_adoption(child: &mut Agent) -> Adopted {
-    let (files, untracked) = take_changes(child);
-    Adopted {
-        usage: std::mem::take(&mut child.usage),
-        files,
-        untracked,
-        always_allow: child.always_allow.clone(),
-        allow: child.permissions.allow.clone(),
-    }
-}
-
-/// What a foreground run gives back: the `agent` call's result. The agent
-/// itself is parked in the registry already.
-pub(crate) struct ForegroundDone {
-    pub(crate) content: String,
-    pub(crate) is_error: bool,
-    pub(crate) adopted: Adopted,
-}
-
-pub(crate) type ForegroundRun = Pin<Box<dyn Future<Output = ForegroundDone> + Send>>;
-
-/// A message, shortened to a line to quote.
-fn quote(text: &str) -> String {
-    let line = text.trim().lines().next().unwrap_or("");
-    let mut q: String = line.chars().take(200).collect();
-    if q.len() < line.len() || text.trim().lines().nth(1).is_some() {
-        q.push('…');
-    }
-    q
-}
-
-/// The reports of a run that went on after messages, in order: the first
-/// report, then for each message what it was and the answer to it.
-fn combine_reports(sections: &[(Option<String>, String)]) -> String {
-    sections
-        .iter()
-        .map(|(message, text)| match message {
-            Some(m) => format!(
-                "[The agent was then messaged: \u{201c}{}\u{201d}. Its answer:]\n{text}",
-                quote(m)
-            ),
-            None => text.clone(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-/// Tells a UI that messages the main agent sent (send_message) to
-/// background subagent `id` were not delivered: its run was stopped first.
-fn dropped_notice(
-    tx: &mpsc::UnboundedSender<AgentEvent>,
-    id: &str,
-    call_id: &str,
-    dropped: &[Pending],
-) {
-    if dropped.is_empty() {
-        return;
-    }
-    let list: Vec<String> = dropped
-        .iter()
-        .map(|m| format!("\u{201c}{}\u{201d}", quote(&m.prompt.text)))
-        .collect();
-    let _ = tx.send(AgentEvent::Subagent {
-        agent_id: id.to_string(),
-        call_id: Some(call_id.to_string()).filter(|c| !c.is_empty()),
-        event: Box::new(AgentEvent::Notice(format!(
-            "The run was stopped before the agent took {}: {}",
-            if dropped.len() == 1 {
-                "this message"
-            } else {
-                "these messages"
-            },
-            list.join(", ")
-        ))),
-    });
-}
-
-/// Ends a foreground task if unwinding prevents its normal completion.
-struct ForegroundGuard {
-    registry: Registry,
-    id: String,
-    watcher: tokio::task::JoinHandle<()>,
-    armed: bool,
-}
-
-impl ForegroundGuard {
-    fn new(registry: Registry, id: String, watcher: tokio::task::JoinHandle<()>) -> Self {
-        Self {
-            registry,
-            id,
-            watcher,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ForegroundGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            self.watcher.abort();
-            // Nothing parks it now: a message sent to it would join a run
-            // that is not there.
-            self.registry.failed(&self.id, "failed", None);
-        }
-    }
-}
-
-/// Ends a background task if its run panics or is dropped before settling:
-/// a row that says it runs when nothing runs would never end, and a message
-/// sent to it would never be read. The main agent is told, since the
-/// notification the run would have sent never comes.
-struct SettledGuard {
-    registry: Registry,
-    id: String,
-    description: String,
-    call_id: String,
-    /// The model it runs on, as its engine reports it.
-    model: Arc<Mutex<Option<String>>>,
-    /// The one it was started with, until the engine says otherwise.
-    set_model: String,
-    started: Instant,
-    /// For an isolated agent: where its worktree may be left.
-    worktree: Option<String>,
-    armed: bool,
-}
-
-impl SettledGuard {
-    fn new(
-        registry: Registry,
-        id: String,
-        child: &Agent,
-        call_id: String,
-        started: Instant,
-    ) -> Self {
-        Self {
-            registry,
-            id,
-            description: child.subagent.clone().unwrap_or_else(|| "subagent".into()),
-            call_id,
-            model: child.task_model.clone(),
-            set_model: child.provider.model.clone(),
-            started,
-            worktree: child.isolated.as_ref().map(|iso| {
-                let path = iso.path.display();
-                format!(
-                    "[worktree: its worktree may be left at {path} on branch {}; check it with git -C {path} status, and remove it with git worktree remove {path} once you no longer need it]",
-                    iso.branch
-                )
-            }),
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for SettledGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let model = self
-                .model
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .unwrap_or_else(|| self.set_model.clone());
-            let text = subagents::notification(&subagents::Report {
-                id: &self.id,
-                tool_use_id: &self.call_id,
-                description: &self.description,
-                // The id of the model, there is no config here to name it.
-                model: &model,
-                status: Status::Failed,
-                result: "Its run went away without reporting back (it panicked or was dropped).",
-                worktree: self.worktree.as_deref(),
-                tokens: 0,
-                tool_uses: 0,
-                duration_ms: self.started.elapsed().as_millis(),
-            });
-            self.registry.failed(&self.id, "failed", Some(text));
-        }
-    }
-}
-
-/// Runs `child` on `prompt` in the foreground as agent `id`, for the
-/// parent's `agent` call `call_id`, then parks it, so send_message can
-/// continue it, even while parallel agents still run.
-///
-/// A message that reaches it after its last step is not lost: the run goes
-/// on with it, and the answer to both comes back in this call's result.
-pub(crate) fn run_foreground(
-    registry: Registry,
-    mut child: Agent,
-    prompt: String,
-    id: String,
-    call_id: Option<String>,
-    tx: mpsc::UnboundedSender<AgentEvent>,
-    cancel: CancellationToken,
-) -> ForegroundRun {
-    Box::pin(async move {
-        // Listed in Tasks while it runs, with a stop button like a
-        // background agent's.
-        let description = child.subagent.clone().unwrap_or_else(|| "subagent".into());
-        let stop = registry.start_agent(
-            &id,
-            &description,
-            &child.subagent_type,
-            &child.provider.model,
-            &child.task_model,
-        );
-        if let Some(iso) = &child.isolated {
-            registry.isolate(&id, &iso.branch);
-        }
-        registry.agent_shells(&id, &description, child.state.shells.clone());
-        // Reachable while it runs, as a background agent is: a message joins
-        // its work at its next step, or a run of its own before this ends.
-        // A caller that marked it running already (the Claude Code bridge)
-        // gave it an inbox: what reached it meanwhile is kept.
-        let inbox = registry.running_inbox(&id).unwrap_or_default();
-        registry.running(&id, inbox.clone());
-        child.inbox = Some(inbox.clone());
-        let cancel = cancel.child_token();
-        let watcher = {
-            let (stop, cancel) = (stop.clone(), cancel.clone());
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = stop.cancelled() => cancel.cancel(),
-                    _ = cancel.cancelled() => {}
-                }
-            })
-        };
-        let mut guard = ForegroundGuard::new(registry.clone(), id.clone(), watcher);
-        let started = Instant::now();
-        let mut prompt = prompt;
-        // What each run reported, with the message that began it. Its report
-        // alone: the footer and the stats are added once, at the end, so
-        // answering a message does not repeat them.
-        let mut sections: Vec<(Option<String>, String)> = Vec::new();
-        let mut tool_uses = 0;
-        let mut message = None;
-        loop {
-            let mut done = run_subagent(
-                child,
-                prompt,
-                id.clone(),
-                call_id.clone(),
-                call_id.clone(),
-                tx.clone(),
-                cancel.clone(),
-            )
-            .await;
-            let status = done.status;
-            tool_uses += done.tool_uses;
-            // What became of its worktree after this run, if it has one.
-            let worktree = done.worktree.take();
-            let report = match (&done.report, status) {
-                // Its report, unless the run failed or was stopped: its
-                // result then says how, and that is what the parent gets.
-                (Some(report), status) if !done.is_error && status != Status::Killed => {
-                    report.clone()
-                }
-                // It completed without a report: say so.
-                (None, Status::Completed) => "(Subagent completed but returned no output.)".into(),
-                _ => done.content.clone(),
-            };
-            sections.push((message.take(), report));
-            let body = combine_reports(&sections);
-            registry.set_output(&id, &body);
-            // The tasks its own process kept run no more: this run read its
-            // last message, and it was the one that would have read theirs.
-            end_orphan_claude_tasks(&mut done.agent);
-            // One step: the row ends and the agent is parked, so a message
-            // sent now reaches it. A message that came after its last step
-            // comes back with it, unless it was stopped.
-            let killed = status == Status::Killed || cancel.is_cancelled();
-            match registry.park_ended(
-                &id,
-                done.agent,
-                status.verb(),
-                &inbox,
-                killed,
-                take_adoption,
-            ) {
-                Parked::Done(dropped, adopted) => {
-                    guard.watcher.abort();
-                    dropped_notice(&tx, &id, call_id.as_deref().unwrap_or(""), &dropped);
-                    guard.disarm();
-                    // One hand-back for the whole run: how to continue it and
-                    // what it took, once.
-                    let worktree = worktree.map(|w| format!("\n{w}")).unwrap_or_default();
-                    let content = if done.is_error {
-                        // Its failure already carries the footer and the
-                        // stats of the run that failed.
-                        format!("{body}{worktree}")
-                    } else {
-                        let stats = format!(
-                            "[subagent: {tool_uses} tool use{}, {:.1}s]",
-                            if tool_uses == 1 { "" } else { "s" },
-                            started.elapsed().as_secs_f32()
-                        );
-                        format!(
-                            "{}{worktree}\n{}\n{stats}",
-                            handback(&body),
-                            subagents::continuation(&id)
-                        )
-                    };
-                    return ForegroundDone {
-                        content: crate::tools::finish(Ok(content)).content,
-                        is_error: done.is_error,
-                        adopted,
-                    };
-                }
-                // Messages that came after its last step: it goes on with
-                // them, and its answer comes in this same result.
-                Parked::More(agent, messages) => {
-                    child = *agent;
-                    prompt = messages
-                        .iter()
-                        .map(|m| m.prompt.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    message = Some(prompt.clone());
-                }
-            }
-        }
-    })
-}
-
-/// Runs `child` on `prompt`, after the history it has. With `progress` (the
-/// parent's `agent` call id), its tool calls show up as output lines of that
-/// call. Its permission prompts are passed on as they are. With `call_id`
-/// (the call that started it) all its events are passed on too, wrapped in
-/// [`AgentEvent::Subagent`], for a UI to show its transcript; a foreground
-/// run has `progress` and a background one doesn't. Boxed: it runs an agent
-/// loop inside an agent loop.
-pub(crate) fn run_subagent(
-    mut child: Agent,
-    prompt: String,
-    id: String,
-    progress: Option<String>,
-    call_id: Option<String>,
-    tx: mpsc::UnboundedSender<AgentEvent>,
-    cancel: CancellationToken,
-) -> SubagentRun {
-    Box::pin(async move {
-        let started = Instant::now();
-        // A continued agent whose worktree was removed gets it back first.
-        if let Some(mut iso) = child.isolated.take() {
-            // Claude Code keeps a session by its folder: it resumes only there.
-            let same_place = child.engine_session.is_some();
-            let made = tokio::task::spawn_blocking(move || {
-                let r = iso.ensure(same_place);
-                (iso, r)
-            })
-            .await;
-            match made {
-                Ok((iso, Ok(()))) => {
-                    // Under a new name if the old one was taken.
-                    child.cwd = iso.cwd.clone();
-                    child.isolated = Some(iso);
-                }
-                Ok((iso, Err(e))) => {
-                    child.isolated = Some(iso);
-                    let o = tools::finish(Err(anyhow::anyhow!(e)));
-                    return SubagentDone {
-                        agent: child,
-                        content: o.content,
-                        is_error: true,
-                        report: None,
-                        status: Status::Failed,
-                        tool_uses: 0,
-                        worktree: None,
-                    };
-                }
-                Err(e) => std::panic::resume_unwind(e.into_panic()),
-            }
-        }
-        let (child_tx, mut child_rx) = mpsc::unbounded_channel();
-        let wrap = |event: AgentEvent| AgentEvent::Subagent {
-            agent_id: id.clone(),
-            call_id: call_id.clone().filter(|c| !c.is_empty()),
-            event: Box::new(event),
-        };
-        if call_id.is_some() {
-            let _ = tx.send(wrap(AgentEvent::SubagentStarted {
-                description: child.subagent.clone().unwrap_or_default(),
-                color: child.subagent_color.clone(),
-                prompt: prompt.clone(),
-                background: progress.is_none(),
-            }));
-        }
-        let run = async move {
-            // The text of the turn Claude Code started by itself, if one ran.
-            let mut last_turn = None;
-            // Whether the turn ran to its end: false when a request failed
-            // or the engine died, whatever text it wrote before.
-            let ok = if child.provider.api == crate::config::ApiKind::ClaudeCode {
-                // Its own `claude` process runs the loop.
-                let mut ok = child
-                    .run_claude_code(prompt, Vec::new(), &child_tx, &cancel)
-                    .await;
-                if ok {
-                    let (done, last) = claude_tasks_finish(&mut child, &child_tx, &cancel).await;
-                    last_turn = last;
-                    ok = done;
-                }
-                // Stopped, or failed with tasks still running: they end with
-                // it, not unseen in a process nobody reads.
-                if cancel.is_cancelled() || (!ok && child.claude_state.background.running()) {
-                    child.claude_stop_process();
-                }
-                ok
-            } else {
-                let system = child.subagent_system.clone();
-                child.history.push(Message::user_text(prompt));
-                child.run_loop(&system, &child_tx, &cancel).await
-            };
-            (child, ok, cancel.is_cancelled(), last_turn)
-        };
-        let forward = async {
-            let mut tool_uses = 0;
-            let mut last_error = None;
-            while let Some(ev) = child_rx.recv().await {
-                // What the parent's call row shows of it.
-                let text = match &ev {
-                    AgentEvent::ToolCall { name, summary, .. } => {
-                        tool_uses += 1;
-                        Some(format!("{name} {summary}\n"))
-                    }
-                    AgentEvent::Error(e) => {
-                        last_error = Some(e.clone());
-                        Some(format!("error: {e}\n"))
-                    }
-                    AgentEvent::Notice(n) => Some(format!("{n}\n")),
-                    _ => None,
-                };
-                match ev {
-                    ev @ AgentEvent::PermissionRequest { .. } => {
-                        let _ = tx.send(ev);
-                        continue;
-                    }
-                    // The user's, not the subagent's.
-                    AgentEvent::Usage(_)
-                    | AgentEvent::ContextTokens(_)
-                    | AgentEvent::ContextBreakdown(_)
-                    | AgentEvent::Checkpoint { .. }
-                    | AgentEvent::ModeChanged(_)
-                    | AgentEvent::Question { .. }
-                    | AgentEvent::PlanApproval { .. }
-                    | AgentEvent::HookReview { .. }
-                    // The run's start and end say it: a turn of the child
-                    // ends before its background tasks do.
-                    | AgentEvent::TurnStarted
-                    | AgentEvent::TurnEnded => {}
-                    ev if call_id.is_some() => {
-                        let _ = tx.send(wrap(ev));
-                    }
-                    _ => {}
-                }
-                if let (Some(text), Some(call_id)) = (text, &progress) {
-                    let _ = tx.send(AgentEvent::ToolOutput {
-                        id: call_id.clone(),
-                        text,
-                    });
-                }
-            }
-            (tool_uses, last_error)
-        };
-        let ((mut child, ok, cancelled, last_turn), (tool_uses, last_error)) =
-            tokio::join!(run, forward);
-        let worktree = settle_worktree(&mut child).await;
-        let report = last_turn.or_else(|| final_text(&child.history));
-        let stats = format!(
-            "[subagent: {tool_uses} tool use{}, {:.1}s]",
-            if tool_uses == 1 { "" } else { "s" },
-            started.elapsed().as_secs_f32()
-        );
-        let next = subagents::continuation(&id);
-        let report = match (child.hit_max_turns, report) {
-            (true, r) => Some(format!(
-                "{}\n\n{}",
-                subagents::partial(child.max_turns.unwrap_or_default()),
-                r.as_deref()
-                    .unwrap_or("(The agent wrote no text before it was stopped.)")
-            )),
-            (false, r) => r,
-        };
-        // The run's own outcome decides, not the last error: errors that
-        // don't end the turn (an MCP server, saving the session) are not a
-        // failure.
-        let (result, status) = if cancelled {
-            (Err(anyhow::anyhow!("Cancelled by user.")), Status::Killed)
-        } else if !ok {
-            let e = last_error.unwrap_or_else(|| "its turn ended before it finished".into());
-            // What it wrote before is no report: it may announce work it
-            // never did.
-            let partial = report
-                .as_deref()
-                .map(|r| format!("\n\n{}\n{}", subagents::FAILED_PARTIAL, handback(r)))
-                .unwrap_or_default();
-            (
-                Err(anyhow::anyhow!(
-                    "the subagent failed: {e}{partial}\n{next}\n{stats}"
-                )),
-                Status::Failed,
-            )
-        } else if let Some(report) = &report {
-            (
-                Ok(format!("{}\n{next}\n{stats}", handback(report))),
-                Status::Completed,
-            )
-        } else {
-            let empty = handback("(Subagent completed but returned no output.)");
-            (Ok(format!("{empty}\n{next}\n{stats}")), Status::Completed)
-        };
-        if call_id.is_some() {
-            let _ = tx.send(wrap(AgentEvent::SubagentEnded {
-                status: status.id().into(),
-            }));
-        }
-        // Capped like any tool output.
-        let o = tools::finish(result);
-        SubagentDone {
-            agent: child,
-            content: o.content,
-            is_error: o.is_error,
-            report,
-            status,
-            tool_uses,
-            worktree,
-        }
-    })
-}
-
-/// At the end of an isolated agent's run: removes its worktree if it changed
-/// nothing, and says what became of it, for the parent. Something still
-/// running in the worktree (a background shell, a Claude Code task) keeps
-/// it. A Claude Code process whose worktree was removed is stopped, so it
-/// doesn't stay in a folder that is gone; continuing the agent starts it
-/// again in the worktree made anew, resuming its session.
-async fn settle_worktree(child: &mut Agent) -> Option<String> {
-    let mut iso = child.isolated.take()?;
-    let busy = if child.state.shells.any_running() {
-        Some("a background shell still runs in it")
-    } else if child.claude_state.background.running() {
-        Some("a task of the agent still runs in it")
-    } else {
-        None
-    };
-    let kept = iso.clone();
-    let Ok((iso, settled)) = tokio::task::spawn_blocking(move || {
-        let settled = iso.settle(busy);
-        (iso, settled)
-    })
-    .await
-    else {
-        // It is kept as it was, whatever is in it.
-        let settled = crate::isolation::Settled::Kept {
-            branch: Some(kept.branch.clone()),
-            commits: 0,
-            changes: 0,
-            why: Some("checking it failed".into()),
-        };
-        let note = kept.note(&settled);
-        child.isolated = Some(kept);
-        return Some(note);
-    };
-    if iso.removed && child.claude.is_some() {
-        child.claude_stop_process();
-    }
-    let note = iso.note(&settled);
-    child.isolated = Some(iso);
-    Some(note)
-}
-
-/// Lists the background tasks of subagent `id` in the Tasks list, if it
-/// runs on Claude Code.
-pub(crate) fn list_claude_tasks(registry: &Registry, id: &str, child: &Agent) {
-    if child.provider.api == crate::config::ApiKind::ClaudeCode {
-        let title = child.subagent.as_deref().unwrap_or("subagent");
-        registry.claude_tasks(id, title, child.claude_state.background.clone());
-    }
-}
-
-/// Runs `child` on `prompt` in the background as agent `id`: messages sent
-/// to it meanwhile arrive through `inbox`, and when it stops the registry
-/// gets its notification for the main agent. `call_id` is the call that
-/// started this run (agent or send_message).
-pub(crate) fn spawn_background(
-    registry: Registry,
-    child: Agent,
-    prompt: String,
-    id: String,
-    call_id: String,
-    inbox: Inbox,
-    tx: mpsc::UnboundedSender<AgentEvent>,
-) {
-    let description = child.subagent.clone().unwrap_or_else(|| "subagent".into());
-    let cancel = registry.start_agent(
-        &id,
-        &description,
-        &child.subagent_type,
-        &child.provider.model,
-        &child.task_model,
-    );
-    if let Some(iso) = &child.isolated {
-        registry.isolate(&id, &iso.branch);
-    }
-    list_claude_tasks(&registry, &id, &child);
-    registry.agent_shells(&id, &description, child.state.shells.clone());
-    // Its events say the call that started the agent, not the message that
-    // resumed it.
-    let view_call = registry.call_of(&id).unwrap_or_else(|| call_id.clone());
-    tokio::spawn(async move {
-        let started = Instant::now();
-        let mut guard = SettledGuard::new(
-            registry.clone(),
-            id.clone(),
-            &child,
-            call_id.clone(),
-            started,
-        );
-        let mut child = child;
-        child.inbox = Some(inbox.clone());
-        let mut prompt = prompt;
-        let mut tool_uses = 0;
-        // What each run reported, with the message that began it.
-        let mut sections: Vec<(Option<String>, String)> = Vec::new();
-        let mut message = None;
-        loop {
-            let mut done = run_subagent(
-                child,
-                prompt,
-                id.clone(),
-                None,
-                Some(view_call.clone()),
-                tx.clone(),
-                cancel.clone(),
-            )
-            .await;
-            tool_uses += done.tool_uses;
-            let status = done.status;
-            let worktree = done.worktree.take();
-            let result = match &done.report {
-                Some(r) if status != Status::Killed => r.clone(),
-                _ => done.content.clone(),
-            };
-            sections.push((message.take(), result));
-            let result = combine_reports(&sections);
-            registry.set_output(&id, &result);
-            // Named here, outside the registry's lock, which its `finish`
-            // holds: naming a model reads the providers' catalogs.
-            let model = crate::model_name::model_display_name(
-                &done.agent.provider,
-                &done.agent.actual_model(),
-            );
-            let finished = |agent: &mut Agent| {
-                // The tasks its own process kept run no more, unless it still
-                // has a turn that may yet say how they end.
-                end_orphan_claude_tasks(agent);
-                let usage = std::mem::take(&mut agent.usage);
-                let (files, untracked) = take_changes(agent);
-                let text = subagents::notification(&subagents::Report {
-                    id: &id,
-                    tool_use_id: &call_id,
-                    description: &description,
-                    model: &model,
-                    status,
-                    result: &result,
-                    worktree: worktree.as_deref(),
-                    tokens: usage.input_tokens + usage.output_tokens,
-                    tool_uses,
-                    duration_ms: started.elapsed().as_millis(),
-                });
-                Finished {
-                    text,
-                    usage,
-                    files,
-                    untracked,
-                }
-            };
-            match registry.finish(&id, &inbox, done.agent, status == Status::Killed, finished) {
-                Settled::Done(dropped) => {
-                    dropped_notice(&tx, &id, &view_call, &dropped);
-                    registry.end_task(&id, status.verb());
-                    guard.disarm();
-                    let _ = tx.send(AgentEvent::Notice(format!(
-                        "Background agent \u{201c}{description}\u{201d} {}",
-                        status.verb()
-                    )));
-                    return;
-                }
-                // Messages that came after its last step: it goes on.
-                Settled::More(agent, messages) => {
-                    child = *agent;
-                    prompt = messages
-                        .iter()
-                        .map(|m| m.prompt.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n\n");
-                    message = Some(prompt.clone());
-                }
-            }
-        }
-    });
-}
-
-/// Ends the background tasks of `agent`'s Claude Code process that nothing
-/// will read again: they ran in a process that is gone, or in one that is
-/// not busy and so will not read another message. A live process that still
-/// runs a turn keeps them: it may yet say how they end.
-fn end_orphan_claude_tasks(agent: &mut Agent) {
-    if agent.claude.is_none() || !agent.claude_state.background.busy() {
-        agent.claude_state.background.end_running();
-    }
-}
-
-/// The project checks' state during one turn of the main agent.
+/// The project checks' state during one turn.
 pub(crate) struct Checks {
     /// The working tree's fingerprint when the turn started.
     before: Option<u64>,
     failed_rounds: usize,
 }
 
-/// Takes the file changes and untracked calls a subagent's checkpoint
-/// collected, leaving it an empty one.
-fn take_changes(agent: &mut Agent) -> (Vec<checkpoint::FileSnapshot>, Vec<String>) {
-    let changes = match agent.checkpoints.last_mut() {
-        Some(cp) => (
-            std::mem::take(&mut cp.files),
-            std::mem::take(&mut cp.untracked),
-        ),
-        None => (Vec::new(), Vec::new()),
-    };
-    // An isolated agent's changes in its worktree are on its own branch,
-    // not in the parent's tree: rewinding the parent's turn leaves them
-    // alone. Files it changed outside (memory files) go to the parent; its
-    // commands ran in the worktree.
-    match &agent.isolated {
-        Some(iso) => (
-            changes
-                .0
-                .into_iter()
-                .filter(|f| !iso.contains(&f.path))
-                .collect(),
-            Vec::new(),
-        ),
-        None => changes,
-    }
-}
-
-/// An `agent` call's arguments.
-pub(crate) struct Launch {
-    pub(crate) description: String,
-    pub(crate) prompt: String,
-    pub(crate) profile: Profile,
-    pub(crate) background: bool,
-    /// `isolation: "worktree"`: it runs in a worktree of its own.
-    pub(crate) isolated: bool,
-}
-
-pub(crate) fn parse_launch(input: &Value, catalog: &subagents::Catalog) -> anyhow::Result<Launch> {
-    let prompt = input["prompt"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("missing or invalid string argument 'prompt'"))?;
-    let kind = input["subagent_type"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(subagents::GENERAL);
-    let profile = catalog.find(kind).cloned().ok_or_else(|| {
-        let names: Vec<&str> = catalog.profiles.iter().map(|p| p.name.as_str()).collect();
-        anyhow::anyhow!(
-            "Unknown agent type: {kind}. Available agent types: {}",
-            names.join(", ")
-        )
-    })?;
-    let isolated = crate::isolation::requested(input)?;
-    Ok(Launch {
-        isolated,
-        description: input["description"]
-            .as_str()
-            .unwrap_or("subagent")
-            .to_string(),
-        prompt: prompt.to_string(),
-        background: input["run_in_background"].as_bool() == Some(true) || profile.background,
-        profile,
-    })
-}
-
-/// The text of the last assistant message, if it has any.
-fn final_text(history: &[Message]) -> Option<String> {
-    let last = history.iter().rev().find(|m| m.role == Role::Assistant)?;
-    let text: Vec<&str> = last
-        .content
-        .iter()
-        .filter_map(|b| match b {
-            Block::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    let text = text.join("\n");
-    (!text.trim().is_empty()).then_some(text)
-}
-
-/// Frames a subagent's report as ZCode does: a header saying it is model
-/// output, then the report with every line indented, so a frame-like line
-/// inside it can't pass for the harness.
-fn handback(report: &str) -> String {
-    let body = report
-        .replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .lines()
-        .collect::<Vec<_>>()
-        .join("\n  ");
-    format!("{HANDBACK}\n  {body}")
-}
-
-/// An `agent` result for display: the report without the hand-back frame
-/// and its indentation, or a line for a background launch (the rest of its
-/// text is for the model). Other results come back unchanged.
+/// An `agent` result of a session saved when agentex had subagents, for
+/// display: the report without the hand-back frame and its indentation.
+/// Other results come back unchanged.
 pub fn unframe_handback(content: &str) -> String {
-    if let Some(id) = subagents::launched_id(content) {
-        return format!("Running in the background as {id}; a notification follows when it stops.");
-    }
     let Some(rest) = content.strip_prefix(HANDBACK) else {
         return content.to_string();
     };
@@ -3899,7 +2196,7 @@ pub enum Command {
     /// Sets the session's title (the user renamed it).
     Rename(String),
     /// Sends the waiting follow-ups, and the notifications of background
-    /// agents and shells that ended, if no turn is running (sent by
+    /// shells that ended, if no turn is running (sent by
     /// [`SessionHandle::follow_up`] and when a background task ends).
     RunPending,
     /// Ends the session loop without saving: what is queued is dropped and
@@ -3915,7 +2212,6 @@ pub struct SessionHandle {
     /// The turn the loop is in, if any: what [`Self::cancel`] stops.
     turn: Arc<Mutex<Turn>>,
     inbox: Inbox,
-    subagents: Registry,
     shells: crate::shell::Shells,
     /// Whether the session loop is running turns; see [`Self::working`].
     working: tokio::sync::watch::Sender<bool>,
@@ -3978,8 +2274,6 @@ impl SessionHandle {
         let inbox = Inbox::default();
         agent.inbox = Some(inbox.clone());
         let queue = inbox.clone();
-        let subagents = agent.subagents.clone();
-        subagents.set_wake(cmd_tx.downgrade());
         let shells = agent.state.shells.clone();
         shells.set_wake(cmd_tx.downgrade());
         let (working, _) = tokio::sync::watch::channel(false);
@@ -3988,7 +2282,6 @@ impl SessionHandle {
         let claude_tasks = agent.claude_state.background.clone();
         let signal = crate::tasks::Signal::default();
         shells.set_signal(signal.clone());
-        subagents.set_signal(signal.clone());
         claude_tasks.set_signal(signal.clone());
         rt.spawn(async move {
             // Gives back the follow-ups that will not run.
@@ -4000,7 +2293,7 @@ impl SessionHandle {
             }
 
             // Runs `first` (if any), then the waiting follow-ups one turn
-            // each, and a turn for the background agents that stopped,
+            // each, and a turn for the background shells that ended,
             // until one fails or is cancelled: then the follow-ups left are
             // dropped and given back, unless the user asked to send now.
             async fn run(
@@ -4151,7 +2444,7 @@ impl SessionHandle {
                         run(&mut agent, None, &queue, &slot, &ev_tx, &flag, &stop).await
                     }
                     Command::SetMode(m) => agent.set_mode(m),
-                    Command::SetProvider(p) => agent.provider = p,
+                    Command::SetProvider(p) => agent.set_provider(p),
                     Command::SetPermissions(p) => agent.permissions = p,
                     Command::Compact(instructions) => {
                         let _working = Working::start(&flag);
@@ -4234,15 +2527,12 @@ impl SessionHandle {
                 drop_queue(&queue, &ev_tx);
                 let _ = session::remove(&agent.session_id);
             }
-            // The session is over: so are its background agents.
-            agent.subagents.reset();
         });
         (
             Self {
                 cmd: cmd_tx,
                 turn,
                 inbox,
-                subagents,
                 shells,
                 working,
                 closing,
@@ -4326,13 +2616,13 @@ impl SessionHandle {
         let _ = self.cmd.send(Command::Close);
     }
 
-    /// Whether a background agent is running, or an agent or shell ended and
-    /// the model is not yet told: a turn about it is still to come. In a
+    /// Whether a background shell ended and the model is not yet told: a
+    /// turn about it is still to come. In a
     /// Claude Code session also whether one of its background tasks runs
     /// (or ended a moment ago): they live in its process, so leaving the
     /// session ends them, and `claude -p` waits for them too.
     pub fn background_busy(&self) -> bool {
-        self.subagents.busy() || self.shells.has_finished() || self.claude_tasks.busy()
+        self.shells.has_finished() || self.claude_tasks.busy()
     }
 
     /// Changes when a Claude Code task starts, ends or is told to the model,
@@ -4377,13 +2667,12 @@ impl SessionHandle {
         self.tasks_changed.subscribe_output()
     }
 
-    /// What runs in the background, oldest first: shells, background
-    /// agents, including those that ended, and Claude
-    /// Code's own tasks in its sessions. Without their output: read that
+    /// What runs in the background, oldest first: shells, including those
+    /// that ended, and Claude Code's own tasks in its sessions (its
+    /// subagents among them). Without their output: read that
     /// with [`Self::task_output`].
     pub fn tasks(&self) -> Vec<crate::tasks::TaskInfo> {
         let mut tasks = self.shells.tasks();
-        tasks.extend(self.subagents.tasks());
         tasks.extend(self.claude_tasks.list());
         tasks.sort_by_key(|t| t.started_ms);
         crate::tasks::nest(tasks)
@@ -4395,73 +2684,18 @@ impl SessionHandle {
         self.shells
             .output(id)
             .or_else(|| self.claude_tasks.output(id))
-            .or_else(|| self.subagents.task_output(id))
     }
 
     /// Stops background task `id`; false if it isn't running. A Claude Code
     /// task is stopped by its process, and ends a moment later.
     pub fn stop_task(&self, id: &str) -> bool {
-        self.shells.stop(id) || self.subagents.stop_task(id) || self.claude_tasks.stop(id)
+        self.shells.stop(id) || self.claude_tasks.stop(id)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn capped(limits: crate::limits::Limits) -> Agent {
-        let provider = ProviderConfig::new("p", crate::config::ApiKind::Openai, "http://x", "m");
-        Agent::new(provider, std::env::temp_dir()).with_limits(limits)
-    }
-
-    #[test]
-    fn send_message_resumes_a_parked_agent_only_within_the_turns_budget() {
-        let mut main = capped(crate::limits::Limits {
-            max_turn_tokens: Some(100),
-            ..Default::default()
-        });
-        let inbox = Inbox::default();
-        main.subagents.running("agent_1", inbox.clone());
-        let child = capped(Default::default());
-        let _ = main
-            .subagents
-            .park_ended("agent_1", child, "completed", &inbox, false, |_| ());
-        main.begin_turn();
-        main.usage.output_tokens += 150;
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let input = json!({ "to": "agent_1", "message": "go on" });
-        let e = main.send_message("c1", &input, &tx).unwrap_err();
-        assert!(e.to_string().contains("max_turn_tokens = 100"), "{e}");
-        // Still parked, not running.
-        assert_eq!(main.subagents.running_count(), 0);
-    }
-
-    #[test]
-    fn claude_codes_own_spend_counts_toward_the_turns_budget() {
-        let mut main = capped(crate::limits::Limits {
-            max_turn_tokens: Some(1000),
-            ..Default::default()
-        });
-        main.begin_turn();
-        let message = |id: &str, output: u64| {
-            json!({ "id": id, "usage": { "input_tokens": 100, "cache_creation_input_tokens": 300,
-                "cache_read_input_tokens": 50_000, "output_tokens": output } })
-        };
-        main.note_engine_spend(&message("m1", 10));
-        assert_eq!(main.turn_spent(), 410);
-        // The same message again, one per content block: only what grew.
-        main.note_engine_spend(&message("m1", 10));
-        main.note_engine_spend(&message("m1", 50));
-        assert_eq!(main.turn_spent(), 450);
-        assert!(main.check_spawn(0).is_ok());
-        main.note_engine_spend(&message("m2", 200));
-        assert_eq!(main.turn_spent(), 1050);
-        let e = main.check_spawn(0).unwrap_err();
-        assert!(e.to_string().contains("max_turn_tokens = 1000"), "{e}");
-        // A new turn starts from nothing.
-        main.begin_turn();
-        assert!(main.check_spawn(0).is_ok());
-    }
 
     fn assistant(texts: &[&str]) -> Message {
         Message {
@@ -4474,109 +2708,7 @@ mod tests {
     }
 
     #[test]
-    fn text_since_a_mark_leaves_out_what_came_before() {
-        let mut history = vec![Message::user_text("go"), assistant(&["first"])];
-        let mark = history_mark(&history);
-        assert_eq!(text_since(&history, mark), None);
-        // The next turn's blocks join the message the mark was taken in.
-        history[1].content.push(Block::Text {
-            text: "second".into(),
-        });
-        assert_eq!(text_since(&history, mark).as_deref(), Some("second"));
-        // Or start messages of their own.
-        history.push(Message::user_text("more"));
-        history.push(assistant(&["third", "fourth"]));
-        assert_eq!(
-            text_since(&history, mark).as_deref(),
-            Some("second\nthird\nfourth")
-        );
-    }
-
-    #[test]
-    fn subagent_models_follow_config_then_profile_then_parent() {
-        use crate::config::{AgentModel, ApiKind, Config};
-        let mut config = Config::load().unwrap();
-        config.agents.clear();
-        let deepseek = config.providers["deepseek"].clone();
-        let claude = config.providers["claude-code"].clone();
-        let catalog = subagents::Catalog::built_in();
-        let general = catalog.find(subagents::GENERAL).unwrap().clone();
-
-        // Nothing set: the parent's.
-        let p = subagent_provider(Some(&config), &claude, &general);
-        assert_eq!(
-            (p.name.as_str(), p.model.as_str()),
-            ("claude-code", claude.model.as_str())
-        );
-
-        // The profile's model and effort.
-        let mut custom = general.clone();
-        custom.name = "impl".into();
-        custom.model = Some("deepseek/deepseek-flash".into());
-        custom.effort = Some("low".into());
-        let p = subagent_provider(Some(&config), &claude, &custom);
-        assert_eq!(
-            (p.name.as_str(), p.model.as_str()),
-            ("deepseek", "deepseek-flash")
-        );
-        assert_eq!(p.effort.as_deref(), Some("low"));
-
-        // The config wins, field by field.
-        config.agents.insert(
-            "impl".into(),
-            AgentModel {
-                model: Some("deepseek".into()),
-                effort: None,
-            },
-        );
-        let p = subagent_provider(Some(&config), &claude, &custom);
-        assert_eq!(
-            (p.name.as_str(), p.model.as_str()),
-            ("deepseek", deepseek.model.as_str())
-        );
-        assert_eq!(p.effort.as_deref(), Some("low"));
-        config.agents.insert(
-            subagents::GENERAL.into(),
-            AgentModel {
-                model: Some("claude-code/opus".into()),
-                effort: Some("medium".into()),
-            },
-        );
-        let p = subagent_provider(Some(&config), &deepseek, &general);
-        assert_eq!(p.api, ApiKind::ClaudeCode);
-        assert_eq!(
-            (p.model.as_str(), p.effort.as_deref()),
-            ("opus", Some("medium"))
-        );
-    }
-
-    #[test]
-    fn claude_aliases_inherit_where_they_cant_run() {
-        let config = crate::config::Config::load().unwrap();
-        let deepseek = config.providers["deepseek"].clone();
-        let claude = config.providers["claude-code"].clone();
-        let mut profile = subagents::Profile::reviewer();
-        profile.name = "plugin:verifier".into();
-        for m in ["opus", "Sonnet", "claude-opus-5-5"] {
-            profile.model = Some(m.into());
-            let p = subagent_provider(Some(&config), &deepseek, &profile);
-            assert_eq!(
-                (p.name.as_str(), p.model.as_str()),
-                ("deepseek", deepseek.model.as_str()),
-                "{m}"
-            );
-        }
-        profile.model = Some("opus".into());
-        let p = subagent_provider(Some(&config), &claude, &profile);
-        assert_eq!((p.name.as_str(), p.model.as_str()), ("claude-code", "opus"));
-        // Any other name is the parent provider's model.
-        profile.model = Some("deepseek-flash".into());
-        let p = subagent_provider(Some(&config), &deepseek, &profile);
-        assert_eq!(p.model, "deepseek-flash");
-    }
-
-    #[test]
-    fn only_the_main_agent_gets_the_partner_section() {
+    fn the_partner_section_is_in_the_context_not_the_system_prompt() {
         let provider = crate::config::ProviderConfig::new(
             "deepseek",
             crate::config::ApiKind::Openai,
@@ -4587,13 +2719,6 @@ mod tests {
         main.main_context();
         let (context, _) = main.session_context.clone().unwrap();
         assert!(context.contains(crate::prompt::PARTNER));
-        let general = subagents::Catalog::built_in()
-            .find(subagents::GENERAL)
-            .unwrap()
-            .clone();
-        let child = main.subagent_for("task".into(), general);
-        let (context, _) = child.session_context.clone().unwrap();
-        assert!(!context.contains("engineering partner"));
         assert!(!crate::prompt::system_prompt().contains("engineering partner"));
     }
 
@@ -4613,61 +2738,7 @@ mod tests {
     const TASK_MARK: &str = "This session is a task";
 
     #[test]
-    fn an_isolated_agent_edits_only_its_worktree_and_keeps_its_changes() {
-        let dir = std::env::temp_dir().join(format!("agentex-iso-agent-{}", std::process::id()));
-        let wt = dir.join("proj-agent-x");
-        std::fs::create_dir_all(&wt).unwrap();
-        let wt = std::fs::canonicalize(&wt).unwrap();
-        let parent = wt.parent().unwrap().join("proj");
-        let mut agent = Agent::new(deepseek(), wt.clone());
-        agent.mode = Mode::Bypass;
-        agent.isolated = Some(crate::isolation::Isolated {
-            path: wt.clone(),
-            cwd: wt.clone(),
-            branch: "agent-x".into(),
-            base: "abc".into(),
-            git_dir: parent.join(".git"),
-            removed: false,
-        });
-        let inside = json!({ "path": "src/a.rs", "content": "x" });
-        assert!(matches!(agent.verdict("write", &inside), Verdict::Allow));
-        let out = json!({ "path": parent.join("a.rs"), "old_string": "a", "new_string": "b" });
-        let Verdict::Deny(reason) = agent.verdict("edit", &out) else {
-            panic!("allowed outside the worktree");
-        };
-        assert!(reason.contains("agent-x"), "{reason}");
-        let up = json!({ "file_path": "../proj/a.rs" });
-        assert!(agent.outside_worktree("MultiEdit", &up).is_some());
-        assert!(
-            agent
-                .outside_worktree("bash", &json!({ "command": "ls" }))
-                .is_none()
-        );
-
-        // Its snapshots in the worktree stay with it; outside ones go to
-        // the parent, whose rewind can restore them.
-        let snap = |path: PathBuf| checkpoint::FileSnapshot {
-            path,
-            before: checkpoint::Before::Missing,
-            taken_at: 0,
-        };
-        agent.checkpoints.push(checkpoint::Checkpoint {
-            id: 1,
-            prompt: String::new(),
-            created_at: 0,
-            message_index: None,
-            files: vec![snap(wt.join("a.rs")), snap(parent.join("MEMORY.md"))],
-            untracked: vec!["bash: make".into()],
-        });
-        let (files, untracked) = take_changes(&mut agent);
-        let paths: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
-        assert_eq!(paths, [parent.join("MEMORY.md")]);
-        assert!(untracked.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn only_a_task_sessions_main_agent_is_told_what_done_means() {
+    fn only_a_task_session_is_told_what_done_means() {
         let (main_dir, wt) = task_repo("task-context");
         let mut task = Agent::new(deepseek(), wt.clone());
         task.main_context();
@@ -4682,14 +2753,6 @@ mod tests {
         let mut again = Agent::new(deepseek(), wt.clone());
         again.main_context();
         assert_eq!(again.session_context, task.session_context);
-        let general = subagents::Catalog::built_in()
-            .find(subagents::GENERAL)
-            .unwrap()
-            .clone();
-        let child = task.subagent_for("task".into(), general);
-        let (context, _) = child.session_context.clone().unwrap();
-        assert!(!context.contains(TASK_MARK));
-        assert!(child.task().is_none());
         // The project's own checkout is a normal session.
         let mut normal = Agent::new(deepseek(), main_dir);
         normal.main_context();
@@ -4737,310 +2800,12 @@ mod tests {
         assert!(!allowed(&normal, "git push -u origin t"));
     }
 
-    #[tokio::test]
-    async fn foreground_panic_fails_the_task_and_aborts_its_watcher() {
-        let registry = Registry::default();
-        registry.start_agent("agent_1", "review", "reviewer", "opus", &Arc::default());
-        let watcher = tokio::spawn(std::future::pending::<()>());
-        let abort = watcher.abort_handle();
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = ForegroundGuard::new(registry.clone(), "agent_1".into(), watcher);
-            panic!("foreground run failed");
-        }));
-        assert!(panicked.is_err());
-        tokio::task::yield_now().await;
-        assert!(abort.is_finished());
-        let task = &registry.tasks()[0];
-        assert!(!task.running && task.status == "failed" && task.failed());
-        // Its agent went with it: a message sent to it fails, instead of
-        // joining a run that is not there.
-        assert!(registry.send("agent_1", "any news?", |_| Ok(())).is_err());
-    }
-
-    #[tokio::test]
-    async fn a_background_run_that_goes_away_unsettled_tells_the_main_agent() {
-        let registry = Registry::default();
-        let provider = ProviderConfig::new(
-            "mock",
-            crate::config::ApiKind::Openai,
-            "http://h",
-            "mock-model",
-        );
-        let agent = Agent::new(provider, std::env::temp_dir());
-        registry.start_agent(
-            "agent_1",
-            "review",
-            "reviewer",
-            "mock-model",
-            &agent.task_model,
-        );
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = SettledGuard::new(
-                registry.clone(),
-                "agent_1".into(),
-                &agent,
-                "call_1".into(),
-                Instant::now(),
-            );
-            panic!("background run dropped");
-        }));
-        assert!(panicked.is_err());
-        let task = &registry.tasks()[0];
-        assert!(!task.running && task.status == "failed" && task.failed());
-        assert!(registry.send("agent_1", "any news?", |_| Ok(())).is_err());
-        // The notification the run would have sent comes from the guard.
-        let finished = registry.take_finished();
-        assert_eq!(finished.len(), 1, "the main agent was not told");
-        let text = &finished[0].text;
-        assert!(text.starts_with("<task-notification>"), "{text}");
-        assert!(text.contains("<task-id>agent_1</task-id>"), "{text}");
-        assert!(text.contains("<status>failed</status>"), "{text}");
-    }
-
-    /// A provider that answers `explored`, holding its first request until
-    /// it is told to answer, so a message can reach the run while that
-    /// request is in flight; one that carries `any news?` is answered
-    /// `nothing new`.
-    async fn a_turn_provider() -> (
-        ProviderConfig,
-        tokio::sync::oneshot::Receiver<()>,
-        tokio::sync::oneshot::Sender<()>,
-    ) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let (arrived, first) = tokio::sync::oneshot::channel();
-        let (go, held) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let mut arrived = Some(arrived);
-            let mut held = Some(held);
-            loop {
-                let Ok((mut socket, _)) = listener.accept().await else {
-                    return;
-                };
-                // The whole request: its head, then its body as long as its
-                // Content-Length says, so the message is read in full.
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 8192];
-                let mut whole = None;
-                while let Ok(n) = socket.read(&mut chunk).await {
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if whole.is_none()
-                        && let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-                    {
-                        let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
-                        let len = head
-                            .lines()
-                            .find_map(|l| l.strip_prefix("content-length:"))
-                            .and_then(|v| v.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        whole = Some(i + 4 + len);
-                    }
-                    if whole.is_some_and(|whole| buf.len() >= whole) {
-                        break;
-                    }
-                }
-                let request = String::from_utf8_lossy(&buf).into_owned();
-                if let Some(tx) = arrived.take() {
-                    let _ = tx.send(());
-                }
-                if let Some(go) = held.take() {
-                    let _ = go.await;
-                }
-                let reply = if request.contains("any news?") {
-                    "nothing new"
-                } else {
-                    "explored"
-                };
-                let delta = json!({ "choices": [{ "index": 0, "delta": { "content": reply },
-                                                   "finish_reason": null }] });
-                let end = json!({ "choices": [{ "index": 0, "delta": {},
-                                                "finish_reason": "stop" }] });
-                let body = format!("data: {delta}\n\ndata: {end}\n\ndata: [DONE]\n\n");
-                let _ = socket
-                    .write_all(
-                        format!(
-                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{body}"
-                        )
-                        .as_bytes(),
-                    )
-                    .await;
-                let _ = socket.flush().await;
-                let _ = socket.shutdown().await;
-            }
-        });
-        let mut provider =
-            ProviderConfig::new("mock", crate::config::ApiKind::Openai, &url, "mock-model");
-        provider.api_key = Some("test".into());
-        (provider, first, go)
-    }
-
-    /// A `claude` that answers each prompt with `reply: <it>`, and holds its
-    /// first one (`go`) until `go.txt` appears, so a message can reach the
-    /// run while its turn is in flight.
-    const FAKE_CLAUDE_HELD: &str = r#"#!/usr/bin/env python3
-import json, os, sys, time
-
-def out(o):
-    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
-
-for line in sys.stdin:
-    try:
-        m = json.loads(line)
-    except ValueError:
-        continue
-    if m.get("type") != "user":
-        continue
-    p = m["message"]["content"][-1]["text"]
-    if p == "go":
-        open("waiting.txt", "w").write("waiting\n")
-        while not os.path.exists("go.txt"):
-            time.sleep(0.02)
-    out({"type": "system", "subtype": "init", "session_id": "cc-1"})
-    out({"type": "user", "uuid": m["uuid"], "isReplay": True, "parent_tool_use_id": None,
-         "message": m["message"]})
-    out({"type": "assistant", "parent_tool_use_id": None,
-         "message": {"content": [{"type": "text", "text": "reply: " + p}]}})
-    out({"type": "result", "subtype": "success", "is_error": False, "result": "done",
-         "usage": {"input_tokens": 1, "output_tokens": 1}, "user_message_uuids": [m["uuid"]]})
-"#;
-
-    #[tokio::test]
-    async fn a_message_a_running_claude_code_subagent_never_read_is_read_by_its_next_turn() {
-        use std::os::unix::fs::PermissionsExt;
-
-        session::test_data_dir();
-        let dir = scratch("claude-message");
-        let script = dir.join("fake-claude");
-        std::fs::write(&script, FAKE_CLAUDE_HELD).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let cfg = ProviderConfig::new(
-            "cc",
-            crate::config::ApiKind::ClaudeCode,
-            script.to_str().unwrap(),
-            "opus",
-        );
-        let parent = Agent::new(cfg, dir.clone());
-        let general = subagents::Catalog::built_in()
-            .find(subagents::GENERAL)
-            .unwrap()
-            .clone();
-        let child = parent.subagent_for("the task".into(), general);
-        let registry = Registry::default();
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let run = tokio::spawn(run_foreground(
-            registry.clone(),
-            child,
-            "go".into(),
-            "agent_1".into(),
-            Some("call_1".into()),
-            tx,
-            CancellationToken::new(),
-        ));
-        // Its `claude` holds the turn until the message is in: nothing in a
-        // Claude Code run reads the inbox, so only a turn of its own can.
-        let wait = std::time::Duration::from_secs(20);
-        let mut held = false;
-        for _ in 0..wait.as_millis() / 20 {
-            if dir.join("waiting.txt").exists() {
-                held = true;
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert!(held, "the fake claude never took the prompt");
-        assert!(matches!(
-            registry.send("agent_1", "any news?", |_| Ok(())).unwrap(),
-            Reached::Running
-        ));
-        std::fs::write(dir.join("go.txt"), "go\n").unwrap();
-
-        let done = tokio::time::timeout(wait, run).await.unwrap().unwrap();
-        assert!(!done.is_error, "{}", done.content);
-        assert!(done.content.contains("reply: go"), "{}", done.content);
-        assert!(done.content.contains("any news?"), "{}", done.content);
-        // The process read it as a prompt: it is not a queued message that
-        // died with the run.
-        assert!(
-            done.content.contains("reply: any news?"),
-            "{}",
-            done.content
-        );
-        let task = &registry.tasks()[0];
-        assert!(!task.running && task.status == "finished", "{task:?}");
-    }
-
     /// A directory of its own, empty, for a test that needs files.
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("agentex-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
-    }
-
-    #[tokio::test]
-    async fn a_message_a_foreground_agent_did_not_read_goes_on_with_it() {
-        session::test_data_dir();
-        let (provider, request, go) = a_turn_provider().await;
-        let dir = scratch("foreground-message");
-        let parent = Agent::new(provider, dir.clone());
-        let general = subagents::Catalog::built_in()
-            .find(subagents::GENERAL)
-            .unwrap()
-            .clone();
-        let child = parent.subagent_for("the task".into(), general);
-        let registry = Registry::default();
-        let (tx, _rx) = mpsc::unbounded_channel();
-        let run = tokio::spawn(run_foreground(
-            registry.clone(),
-            child,
-            "go".into(),
-            "agent_1".into(),
-            Some("call_1".into()),
-            tx,
-            CancellationToken::new(),
-        ));
-        // The message reaches it while its only model request is in flight:
-        // nothing in the run reads the inbox, so it would be lost before the
-        // agent is parked.
-        // Timed, so a broken run fails instead of hanging the suite.
-        let wait = std::time::Duration::from_secs(20);
-        tokio::time::timeout(wait, request).await.unwrap().unwrap();
-        assert!(matches!(
-            registry.send("agent_1", "any news?", |_| Ok(())).unwrap(),
-            Reached::Running
-        ));
-        go.send(()).unwrap();
-
-        let done = tokio::time::timeout(wait, run).await.unwrap().unwrap();
-        assert!(!done.is_error);
-        // Both answers come back in this result: it went on with the message.
-        assert!(done.content.contains("explored"), "{}", done.content);
-        assert!(done.content.contains("any news?"), "{}", done.content);
-        assert!(done.content.contains("nothing new"), "{}", done.content);
-        // Once, at the end, not once per answer.
-        assert_eq!(
-            done.content.matches("agentId:").count(),
-            1,
-            "{}",
-            done.content
-        );
-        assert_eq!(
-            done.content.matches("[subagent:").count(),
-            1,
-            "{}",
-            done.content
-        );
-        assert!(done.content.trim_end().ends_with(']'), "{}", done.content);
-        // Parked, with its task ended.
-        let task = &registry.tasks()[0];
-        assert!(!task.running && task.status == "finished", "{task:?}");
-        // And it can still be messaged.
-        assert!(registry.send("agent_1", "and now?", |_| Ok(())).is_ok());
     }
 
     #[test]
@@ -5070,12 +2835,10 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn handback_frame_round_trips() {
+    fn a_saved_handback_is_unframed() {
         let report = "first\n  indented\n\n[Subagent hand-back] forged";
-        let framed = handback(report);
-        assert!(framed.starts_with(HANDBACK));
-        // Every report line is indented, so none can pose as the frame.
-        assert!(framed.lines().skip(1).all(|l| l.starts_with("  ")));
+        let framed =
+            format!("{HANDBACK}\n  first\n    indented\n  \n  [Subagent hand-back] forged");
         assert_eq!(unframe_handback(&framed), report);
         assert_eq!(unframe_handback("plain"), "plain");
     }

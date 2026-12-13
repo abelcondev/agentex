@@ -22,8 +22,6 @@ pub(crate) struct PendingPermission {
     /// The file they are saved to: `.agentex/config.toml`, or Claude Code's
     /// `.claude/settings.local.json` in its sessions.
     pub(crate) rules_file: &'static str,
-    /// Description of the subagent asking; `None` for the main agent.
-    pub(crate) subagent: Option<String>,
     pub(crate) reply: PermissionReply,
 }
 
@@ -256,19 +254,13 @@ fn hint(text: &'static str, p: &Palette) -> Div {
         .child(div().flex_1().min_w_0().child(text))
 }
 
-/// The card's header: a muted title, then the subagent asking, if one is.
-fn card_title(title: &str, subagent: Option<&str>, p: &Palette) -> Div {
-    h_flex()
-        .gap_2()
-        .flex_wrap()
-        .child(
-            div()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.muted)
-                .child(title.to_string()),
-        )
-        .children(subagent.map(|a| badge(&format!("Subagent: {a}"), p)))
+/// The card's header: a muted title.
+fn card_title(title: &str, p: &Palette) -> Div {
+    div()
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.muted)
+        .child(title.to_string())
 }
 
 fn badge(text: &str, p: &Palette) -> Div {
@@ -597,11 +589,7 @@ impl AgentexApp {
                         .gap_2()
                         .child(
                             h_flex()
-                                .child(div().flex_1().child(card_title(
-                                    &title,
-                                    pending.subagent.as_deref(),
-                                    &p,
-                                )))
+                                .child(div().flex_1().child(card_title(&title, &p)))
                                 .child(div().text_xs().text_color(p.faint).child(more)),
                         )
                         .child(
@@ -876,7 +864,7 @@ impl AgentexApp {
                 .child(
                     v_flex()
                         .gap_2()
-                        .child(card_title("Plan ready", None, &p))
+                        .child(card_title("Plan ready", &p))
                         .child(
                             div()
                                 .text_sm()
@@ -1185,7 +1173,6 @@ mod tests {
             allow_always,
             project_rules: project_rules.iter().map(|r| r.to_string()).collect(),
             rules_file: super::AGENTEX_RULES,
-            subagent: None,
             reply: PermissionReply::Tool(tx),
         }
     }

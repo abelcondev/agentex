@@ -87,7 +87,7 @@ pub fn split_point(history: &[Message], context_window: u64) -> Option<usize> {
 
 /// Plain-text rendering of messages for the summarizer, with long tool output
 /// cut. Keeps the end if the whole thing exceeds `max_chars`.
-fn transcript(messages: &[Message], max_chars: usize) -> String {
+pub(crate) fn transcript(messages: &[Message], max_chars: usize) -> String {
     let mut out = String::new();
     for m in messages {
         for b in &m.content {

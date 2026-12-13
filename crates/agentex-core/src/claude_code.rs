@@ -294,10 +294,7 @@ pub async fn list_models(base_url: &str) -> Result<Vec<Model>> {
         model: String::new(),
         effort: None,
         append_prompt: None,
-        tools: None,
         mcp_servers: BTreeMap::new(),
-        bridge: false,
-        limits: Default::default(),
     };
     // Started like a session's engine, in the working directory it would
     // run in.
@@ -444,25 +441,16 @@ pub struct Options {
     /// `default` (or empty) leaves Claude Code's own choice.
     pub model: String,
     pub effort: Option<String>,
-    /// Added to Claude Code's system prompt: a subagent's own prompt.
+    /// Added to Claude Code's system prompt (`--append-system-prompt`).
     pub append_prompt: Option<String>,
-    /// The only built-in tools it gets (`--tools`); `None` for all.
-    pub tools: Option<Vec<String>>,
     /// agentex's MCP servers (the config's and the plugins'), the only ones
     /// it runs.
     pub mcp_servers: BTreeMap<String, ServerConfig>,
-    /// It gets agentex's subagents through the bridge (see
-    /// [`crate::bridge`]): the main agent, not a subagent.
-    pub bridge: bool,
-    /// The caps on its own subagents, passed in its environment (see
-    /// [`crate::limits::Limits::claude_env`]): its `Agent` tool is off, so
-    /// they only matter if it ever runs one.
-    pub limits: crate::limits::Limits,
 }
 
 /// The `--mcp-config` JSON of `servers`. Names keep letters, digits, `-` and
 /// `_` (`plugin:kit:db` → `plugin_kit_db`), as Claude Code takes them.
-pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>, bridge: bool) -> Value {
+pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>) -> Value {
     let mut out = serde_json::Map::new();
     for (name, s) in servers {
         let name: String = name
@@ -479,9 +467,6 @@ pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>, bridge: bool) -> Val
             name,
             json!({ "type": "stdio", "command": s.command, "args": s.args, "env": s.env }),
         );
-    }
-    if bridge {
-        out.insert(crate::bridge::SERVER.into(), crate::bridge::config());
     }
     json!({ "mcpServers": out })
 }
@@ -534,11 +519,7 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
     ]
     .map(String::from)
     .into();
-    args.push(mcp_config(&options.mcp_servers, options.bridge).to_string());
-    args.extend(["--disallowedTools".into(), "Agent".into()]);
-    if options.bridge {
-        args.extend(["--allowedTools".into(), crate::bridge::allowed()]);
-    }
+    args.push(mcp_config(&options.mcp_servers).to_string());
     let model = options.model.trim();
     if !model.is_empty() && model != "default" {
         args.extend(["--model".into(), model.into()]);
@@ -552,10 +533,6 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
         .filter(|p| !p.trim().is_empty())
     {
         args.extend(["--append-system-prompt".into(), p.into()]);
-    }
-    if let Some(tools) = &options.tools {
-        // An empty value means no built-in tools.
-        args.push(format!("--tools={}", tools.join(",")));
     }
     if let Some(id) = resume {
         args.extend(["--resume".into(), id.into()]);
@@ -576,7 +553,6 @@ impl Engine {
         let program = self::program(program);
         let mut child = tokio::process::Command::new(program)
             .args(args(&options, mode, resume))
-            .envs(options.limits.claude_env())
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -694,8 +670,7 @@ impl Engine {
 }
 
 /// A background task of Claude Code (its own `run_in_background` shells and
-/// agents, not agentex's), as its `system` messages describe it. The tasks of
-/// its subagents (the bridge's runs) are not shown.
+/// agents), as its `system` messages describe it.
 #[derive(Default)]
 struct BackgroundTask {
     info: TaskInfo,
@@ -920,35 +895,6 @@ impl Background {
         }
     }
 
-    /// Says the list changed without a task changing: the model its row
-    /// shows, which its run reports separately, is new.
-    pub(crate) fn touch(&self) {
-        self.bump();
-    }
-
-    /// Ends the tasks still running: the run that owned them is over, so
-    /// nothing will read its process again and nothing will tell them how
-    /// they ended. They end with it, not shown as running forever.
-    pub(crate) fn end_running(&self) {
-        let ended = {
-            let mut state = self.state.lock().unwrap();
-            let now = now_ms();
-            let mut ended = 0;
-            for t in &mut state.tasks {
-                if t.info.running {
-                    t.info.running = false;
-                    t.info.status = "ended".into();
-                    t.info.ended_ms = now;
-                    ended += 1;
-                }
-            }
-            ended
-        };
-        if ended > 0 {
-            self.bump();
-        }
-    }
-
     /// A receiver that sees every change from now on: take it before
     /// reading [`Self::busy`], and none is missed. [`Self::busy`] can also
     /// turn false by time passing; that is a change too.
@@ -977,12 +923,6 @@ impl Background {
         running && self.stop.send(id.to_string()).is_ok()
     }
 
-    /// Feeds a `system` message, as the process would.
-    #[cfg(test)]
-    pub(crate) fn feed(&self, msg: &Value) -> bool {
-        self.message(msg)
-    }
-
     /// A task ended by itself: Claude Code tells the model in a turn of its
     /// own a moment later, which is waited for.
     fn ended(&self) {
@@ -999,7 +939,7 @@ impl Background {
     }
 
     /// Forgets the tasks: the process they ran in is gone.
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         *self.state.lock().unwrap() = BackgroundState::default();
         self.bump();
     }
@@ -1391,33 +1331,28 @@ pub(crate) struct ClaudeState {
     restart_told: bool,
     /// Whether the last prompt found a model or effort change waiting.
     deferred: bool,
-    /// The id of the last assistant message whose usage counts in
-    /// [`Agent::engine_spent`]: each content block comes as a message of
-    /// its own, with the same id and usage.
-    spend_message: Option<(String, u64)>,
-    /// Where the bridge's subagent runs report; read by the turn running,
-    /// or between turns (a background one can end any time).
-    bridge: mpsc::UnboundedSender<BridgeDone>,
-    bridge_done: mpsc::UnboundedReceiver<BridgeDone>,
 }
 
 impl Default for ClaudeState {
     fn default() -> Self {
         let (background, stops) = Background::new();
-        let (bridge, bridge_done) = mpsc::unbounded_channel();
         Self {
             background,
             stops,
             todos: TaskTodos::default(),
             generation: 0,
             restart_told: false,
-            spend_message: None,
             deferred: false,
-            bridge,
-            bridge_done,
         }
     }
 }
+
+/// Opens the conversation a chat had before it switched to Claude Code.
+const CARRIED: &str =
+    "This chat ran on another model until now. Its conversation before the message above:";
+
+/// At most this much of that conversation goes, its end.
+const CARRIED_CHARS: usize = 120_000;
 
 /// The JSON of a user message with `text` and `images`, and its `uuid`.
 fn user_message(text: &str, images: &[ImageSource], uuid: &str) -> Value {
@@ -1470,11 +1405,10 @@ pub fn translate(name: &str, input: &Value) -> (String, Value) {
         "AskUserQuestion" => crate::ask::TOOL,
         "EnterPlanMode" => crate::plan::ENTER_TOOL,
         "ExitPlanMode" => crate::plan::EXIT_TOOL,
-        "Task" | "Agent" | crate::bridge::AGENT => {
+        "Task" | "Agent" => {
             // Its `prompt` would show as the row's summary otherwise.
             crate::tools::AGENT_TOOL
         }
-        crate::bridge::SEND => crate::subagents::SEND_TOOL,
         "BashOutput" => "bash_output",
         "KillShell" | "KillBash" => "kill_shell",
         other => return (other.to_string(), input),
@@ -1637,34 +1571,6 @@ fn is_tool_results(m: &Message) -> bool {
 /// process: collects the history and sends events.
 struct Turn<'a> {
     tx: &'a mpsc::UnboundedSender<AgentEvent>,
-    /// Where the bridge's subagent runs report when they finish.
-    bridge: mpsc::UnboundedSender<BridgeDone>,
-}
-
-/// What a session finds out between turns.
-pub(crate) enum Idle {
-    /// A line from the process.
-    Line(String),
-    /// A bridge subagent ended.
-    Bridge(Box<BridgeDone>),
-}
-
-/// A subagent the bridge started.
-enum Launched {
-    /// Its run, to answer the call when it finishes.
-    Foreground(crate::agent::ForegroundRun),
-    /// It runs in the background as this agent id.
-    Background(String),
-}
-
-/// A bridge `agent` call that finished: the control request and JSON-RPC id
-/// to answer.
-pub(crate) struct BridgeDone {
-    request_id: String,
-    rpc_id: Value,
-    done: crate::agent::ForegroundDone,
-    /// The process whose request it answers.
-    generation: u64,
 }
 
 impl Agent {
@@ -1753,51 +1659,18 @@ impl Agent {
         ok && !cancel.is_cancelled()
     }
 
-    /// Counts what an assistant message of the main process spent (prompt
-    /// tokens not read from the cache, and output) toward the turn's
-    /// `max_turn_tokens`, before its `result` adds it to the usage. A
-    /// message seen again (one per content block) counts only what grew.
-    pub(crate) fn note_engine_spend(&mut self, message: &Value) {
-        let u = &message["usage"];
-        let n = |k: &str| u[k].as_u64().unwrap_or(0);
-        let tokens = n("input_tokens") + n("cache_creation_input_tokens") + n("output_tokens");
-        let id = message["id"].as_str().unwrap_or_default();
-        match &mut self.claude_state.spend_message {
-            Some((last, counted)) if !id.is_empty() && last == id => {
-                if tokens > *counted {
-                    self.engine_spent += tokens - *counted;
-                    *counted = tokens;
-                }
-            }
-            slot => {
-                self.engine_spent += tokens;
-                *slot = Some((id.to_string(), tokens));
-            }
-        }
-    }
-
     /// What its `claude` process is started with now.
     fn claude_options(&self) -> Options {
-        let mut options = Options {
+        Options {
             model: self.provider.model.clone(),
             effort: self.provider.effort.clone(),
+            append_prompt: Some(crate::prompt::claude_code_prompt()),
             mcp_servers: self
                 .mcp
                 .as_ref()
                 .map(|m| m.configs().clone())
                 .unwrap_or_default(),
-            bridge: self.subagent.is_none(),
-            // Its depth counts from here: what is left of agentex's.
-            limits: crate::limits::Limits {
-                max_spawn_depth: self.limits.max_spawn_depth.saturating_sub(self.depth),
-                ..self.limits
-            },
-            ..self.claude_subagent.clone()
-        };
-        if self.subagent.is_none() {
-            options.append_prompt = Some(crate::prompt::PARTNER.to_string());
         }
-        options
     }
 
     /// Starts the process if needed, or again if the model or effort changed.
@@ -1836,155 +1709,7 @@ impl Agent {
         Ok(engine)
     }
 
-    /// The bridge's tools: agentex's `agent`, listing this project's agent
-    /// types, and `send_message`.
-    fn bridge_tools(&self) -> Vec<crate::provider::ToolSpec> {
-        let catalog = crate::subagents::discover(&self.cwd);
-        vec![
-            catalog.agent_spec(&crate::tools::specs()),
-            crate::subagents::send_spec(),
-        ]
-    }
-
-    /// Answers a message to the bridge: at once, or when the subagent it
-    /// starts finishes (see [`Self::bridge_finished`]).
-    async fn bridge_message(
-        &mut self,
-        request_id: String,
-        message: &Value,
-        turn: &Turn<'_>,
-        cancel: &CancellationToken,
-    ) -> Result<()> {
-        let reply = match crate::bridge::handle(message, &self.bridge_tools()) {
-            crate::bridge::Reply::Now(v) => v,
-            crate::bridge::Reply::Call {
-                id,
-                tool,
-                input,
-                tool_use_id,
-            } => {
-                let call_id = tool_use_id.clone().unwrap_or_default();
-                let outcome = if tool == crate::subagents::SEND_TOOL {
-                    self.send_message(&call_id, &input, turn.tx)
-                } else {
-                    match self.bridge_agent(&input, tool_use_id, turn, cancel).await {
-                        Ok(Launched::Foreground(started)) => {
-                            let bridge = turn.bridge.clone();
-                            let generation = self.claude_state.generation;
-                            tokio::spawn(async move {
-                                let done = started.await;
-                                let _ = bridge.send(BridgeDone {
-                                    request_id,
-                                    rpc_id: id,
-                                    done,
-                                    generation,
-                                });
-                            });
-                            return Ok(());
-                        }
-                        Ok(Launched::Background(agent_id)) => {
-                            Ok(crate::subagents::launched(&agent_id))
-                        }
-                        Err(e) => Err(e),
-                    }
-                };
-                match outcome {
-                    Ok(text) => crate::bridge::result(id, &text, false),
-                    Err(e) => crate::bridge::result(id, &format!("{e:#}"), true),
-                }
-            }
-        };
-        self.claude
-            .as_mut()
-            .expect("running")
-            .respond(&request_id, json!({ "mcp_response": reply }))
-            .await
-    }
-
-    /// Starts the subagent an `agent` call asks for.
-    async fn bridge_agent(
-        &mut self,
-        input: &Value,
-        tool_use_id: Option<String>,
-        turn: &Turn<'_>,
-        cancel: &CancellationToken,
-    ) -> Result<Launched> {
-        // Subagents get agentex's MCP tools too.
-        if let Some(mcp) = self.mcp.clone() {
-            mcp.wait().await;
-            self.specs = crate::tools::specs();
-            self.specs.extend(mcp.specs());
-        }
-        let catalog = crate::subagents::discover(&self.cwd);
-        let launch = crate::agent::parse_launch(input, &catalog)?;
-        self.check_mcp_servers(&launch.profile)?;
-        self.check_spawn(0)?;
-        let child = self.launch_child(&launch).await?;
-        let agent_id = self.subagents.new_id();
-        crate::agent::list_claude_tasks(&self.subagents, &agent_id, &child);
-        if launch.background {
-            let inbox = crate::followup::Inbox::default();
-            self.subagents.running(&agent_id, inbox.clone());
-            self.subagents
-                .note_call(&agent_id, tool_use_id.as_deref().unwrap_or_default());
-            crate::agent::spawn_background(
-                self.subagents.clone(),
-                child,
-                launch.prompt,
-                agent_id.clone(),
-                tool_use_id.clone().unwrap_or_default(),
-                inbox,
-                turn.tx.clone(),
-            );
-            return Ok(Launched::Background(agent_id));
-        }
-        self.subagents
-            .note_call(&agent_id, tool_use_id.as_deref().unwrap_or_default());
-        // Running from now, not from when its spawned run is first polled,
-        // so a parallel `agent` call right after it counts it. A message
-        // sent to it meanwhile waits in this inbox, which the run takes up.
-        self.subagents
-            .running(&agent_id, crate::followup::Inbox::default());
-        Ok(Launched::Foreground(crate::agent::run_foreground(
-            self.subagents.clone(),
-            child,
-            launch.prompt,
-            agent_id,
-            tool_use_id,
-            turn.tx.clone(),
-            cancel.clone(),
-        )))
-    }
-
-    /// Answers the `agent` call of a subagent run that finished, and keeps
-    /// the agent for send_message.
-    async fn bridge_finished(
-        &mut self,
-        finished: BridgeDone,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-    ) -> Result<()> {
-        let BridgeDone {
-            request_id,
-            rpc_id,
-            done,
-            generation,
-        } = finished;
-        // Parked by its run already.
-        self.adopt_parts(done.adopted);
-        let _ = tx.send(AgentEvent::Usage(self.usage));
-        let reply = crate::bridge::result(rpc_id, &done.content, done.is_error);
-        match self.claude.as_mut() {
-            // Not the process that asked: it is gone with its requests.
-            Some(engine) if generation == self.claude_state.generation => {
-                engine
-                    .respond(&request_id, json!({ "mcp_response": reply }))
-                    .await
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// Tells Claude Code about the background agents that stopped, in a turn
+    /// Tells Claude Code about the background shells that ended, in a turn
     /// of their own; see [`Agent::run_notifications`].
     pub(crate) async fn claude_code_notifications(
         &mut self,
@@ -1992,7 +1717,7 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> bool {
         let text: Vec<String> = self
-            .take_notifications(tx)
+            .take_notifications()
             .into_iter()
             .filter_map(|b| match b {
                 Block::Text { text } => Some(text),
@@ -2040,8 +1765,9 @@ impl Agent {
         // The checks that still failed last turn go with the next message,
         // for Claude only; a task's definition of done with its first.
         let reminders: Vec<String> = if record {
-            self.claude_task_reminder()
+            self.claude_carried_conversation()
                 .into_iter()
+                .chain(self.claude_task_reminder())
                 .chain(self.checks_reminder.take())
                 .chain(self.update_reminder.take())
                 .collect()
@@ -2066,10 +1792,7 @@ impl Agent {
         if record {
             self.record_prompt(text, images);
         }
-        let turn = Turn {
-            tx,
-            bridge: self.claude_state.bridge.clone(),
-        };
+        let turn = Turn { tx };
         self.claude_read_turn(None, &turn, cancel).await
     }
 
@@ -2079,7 +1802,7 @@ impl Agent {
     /// repeat it; Claude Code keeps it in its conversation (a resumed one
     /// already has it).
     pub(crate) fn claude_task_reminder(&self) -> Option<String> {
-        if self.history.iter().any(|m| m.role == Role::User) {
+        if self.history.iter().any(|m| m.role == Role::User) && !self.claude_lacks_history() {
             return None;
         }
         let (branch, _) = self.task()?;
@@ -2087,6 +1810,26 @@ impl Agent {
             "{}{}\n</system-reminder>",
             crate::prompt::REMINDER_TAG,
             crate::prompt::task_section(branch).replacen("\n\n", "\n", 1)
+        ))
+    }
+
+    /// Whether the chat has a conversation Claude Code's own does not: it
+    /// was switched to Claude Code from another provider (see
+    /// [`Agent::set_provider`]).
+    fn claude_lacks_history(&self) -> bool {
+        self.engine_session.is_none() && self.history.iter().any(|m| m.role == Role::User)
+    }
+
+    /// The conversation so far, for a Claude Code conversation that starts
+    /// in the middle of the chat, after a switch from another provider.
+    fn claude_carried_conversation(&self) -> Option<String> {
+        if !self.claude_lacks_history() {
+            return None;
+        }
+        Some(format!(
+            "{}\n{CARRIED}\n{}\n</system-reminder>",
+            crate::prompt::REMINDER_TAG,
+            crate::compact::transcript(&self.history, CARRIED_CHARS).trim()
         ))
     }
 
@@ -2101,12 +1844,11 @@ impl Agent {
             }
     }
 
-    /// Waits for what happens while no turn runs: a line Claude Code writes
-    /// or a bridge subagent that ended, and carries out the requests to
-    /// stop its tasks meanwhile. `None` when the process ended (or there is
+    /// Waits for what happens while no turn runs: a line Claude Code writes,
+    /// and carries out the requests to stop its tasks meanwhile. `None` when the process ended (or there is
     /// none): it is dropped, and started again by the next prompt. Cancel
     /// safe: the session loop races it with its commands.
-    pub(crate) async fn claude_idle(&mut self) -> Option<Idle> {
+    pub(crate) async fn claude_idle(&mut self) -> Option<String> {
         loop {
             let Some(engine) = self.claude.as_mut() else {
                 return std::future::pending().await;
@@ -2117,24 +1859,15 @@ impl Agent {
                         .request(json!({ "subtype": "stop_task", "task_id": id }))
                         .await;
                 }
-                Some(done) = self.claude_state.bridge_done.recv() => {
-                    return Some(Idle::Bridge(Box::new(done)));
-                }
                 line = engine.lines.recv() => {
                     if line.is_none() {
                         self.claude = None;
                         self.claude_state.background.clear();
                     }
-                    return line.map(Idle::Line);
+                    return line;
                 }
             }
         }
-    }
-
-    /// Kills the process and forgets its tasks: the agent is being stopped.
-    pub(crate) fn claude_stop_process(&mut self) {
-        self.claude = None;
-        self.claude_state.background.clear();
     }
 
     /// Handles what [`Self::claude_idle`] returned. Claude Code starts a
@@ -2144,29 +1877,14 @@ impl Agent {
     /// turn failed or was cancelled.
     pub(crate) async fn claude_unprompted(
         &mut self,
-        idle: Idle,
+        line: String,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> bool {
-        let line = match idle {
-            Idle::Bridge(done) => {
-                return match self.bridge_finished(*done, tx).await {
-                    Ok(()) => true,
-                    Err(e) => {
-                        let _ = tx.send(AgentEvent::Error(format!("{e:#}")));
-                        false
-                    }
-                };
-            }
-            Idle::Line(line) => line,
-        };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             return true;
         };
-        let turn = Turn {
-            tx,
-            bridge: self.claude_state.bridge.clone(),
-        };
+        let turn = Turn { tx };
         if !Self::opens_turn(&msg) {
             return match self.claude_message(&msg, &turn, cancel).await {
                 Ok(_) => true,
@@ -2211,10 +1929,6 @@ impl Agent {
             }
             let engine = self.claude.as_mut().expect("started above");
             let line = tokio::select! {
-                Some(done) = self.claude_state.bridge_done.recv() => {
-                    self.bridge_finished(done, turn.tx).await?;
-                    continue;
-                }
                 Some(id) = self.claude_state.stops.0.recv() => {
                     engine.request(json!({ "subtype": "stop_task", "task_id": id })).await?;
                     continue;
@@ -2329,11 +2043,6 @@ impl Agent {
                 }
             }
             "system" if msg["subtype"] == "init" => {
-                // The model it really runs on: an alias, or a model set
-                // elsewhere, resolves to this one.
-                if let Some(model) = msg["model"].as_str() {
-                    self.note_model(model);
-                }
                 if let Some(id) = msg["session_id"].as_str()
                     && self.engine_session.as_deref() != Some(id)
                 {
@@ -2429,7 +2138,6 @@ impl Agent {
             "assistant" if !nested => {
                 let m = &msg["message"];
                 let u = &m["usage"];
-                self.note_engine_spend(m);
                 let context = [
                     "input_tokens",
                     "cache_creation_input_tokens",
@@ -2483,9 +2191,6 @@ impl Agent {
                                 id: id.clone(),
                                 summary: crate::tools::summarize_in(&name, &input, &self.cwd),
                                 diff: crate::diff::for_call(&name, &input, &self.cwd),
-                                color: (name == crate::tools::AGENT_TOOL)
-                                    .then(|| crate::subagents::color(&self.cwd, &input))
-                                    .flatten(),
                                 name: name.clone(),
                                 input: input.clone(),
                             });
@@ -2554,11 +2259,6 @@ impl Agent {
                         .expect("running")
                         .respond(&id, response)
                         .await?;
-                } else if req["subtype"] == "mcp_message"
-                    && req["server_name"] == crate::bridge::SERVER
-                {
-                    self.bridge_message(id, &req["message"], turn, cancel)
-                        .await?;
                 } else {
                     self.claude
                         .as_mut()
@@ -2568,9 +2268,6 @@ impl Agent {
                 }
             }
             "result" => {
-                // The result's usage covers the messages counted so far.
-                self.engine_spent = 0;
-                self.claude_state.spend_message = None;
                 let u = &msg["usage"];
                 let n = |k: &str| u[k].as_u64().unwrap_or(0);
                 self.usage = Usage {
@@ -2661,10 +2358,6 @@ impl Agent {
             _ => {}
         }
         let (name, shown) = translate(req["tool_name"].as_str().unwrap_or(""), &input);
-        // An agent in a worktree of its own edits only there.
-        if let Some(reason) = self.outside_worktree(&name, &shown) {
-            return json!({ "behavior": "deny", "message": reason });
-        }
         // Bypass never asks, as in agentex's own loop, even where Claude Code
         // would (its own safety checks, a mode change it has not applied).
         if self.mode == Mode::Bypass || self.task_allows(&name, &shown) {
@@ -2678,7 +2371,6 @@ impl Agent {
             diff: crate::diff::for_call(&name, &shown, &self.cwd),
             allow_always: !suggested_rules(suggestions).is_empty(),
             project_rules: suggested_rules(suggestions),
-            subagent: None,
             reply,
         });
         let decision = tokio::select! {
@@ -2864,7 +2556,7 @@ mod tests {
     }
 
     #[test]
-    fn the_main_agent_is_a_partner_and_gets_the_bridge() {
+    fn claude_code_is_a_partner_and_keeps_its_own_agent_tool() {
         let provider = crate::config::ProviderConfig::new(
             "claude-code",
             crate::config::ApiKind::ClaudeCode,
@@ -2873,22 +2565,16 @@ mod tests {
         );
         let main = Agent::new(provider, std::env::temp_dir());
         let o = main.claude_options();
-        assert_eq!(o.append_prompt.as_deref(), Some(crate::prompt::PARTNER));
-        assert!(o.bridge);
-        let reviewer = crate::subagents::Profile::reviewer();
-        let child = main.subagent_for("review".into(), reviewer);
-        let o = child.claude_options();
-        assert!(!o.bridge);
-        let prompt = o.append_prompt.unwrap();
-        assert!(prompt.contains("reviewer") && !prompt.contains("partner"));
-        assert!(o.tools.unwrap().contains(&"Read".to_string()));
-        // The bridge delegates only to agentex's subagents: no session
-        // control or workflow tools (#269).
-        let names: Vec<String> = main.bridge_tools().into_iter().map(|t| t.name).collect();
-        assert_eq!(
-            names,
-            [crate::tools::AGENT_TOOL, crate::subagents::SEND_TOOL]
+        let prompt = o.append_prompt.clone().unwrap();
+        assert!(prompt.starts_with(crate::prompt::PARTNER));
+        // Claude delegates with its own Agent tool: it is told when to.
+        assert!(prompt.contains(crate::prompt::DELEGATING));
+        let a = args(&o, Mode::Default, None);
+        assert!(
+            !a.iter()
+                .any(|x| x == "--disallowedTools" || x == "--allowedTools")
         );
+        assert_eq!(translate("Agent", &json!({})).0, crate::tools::AGENT_TOOL);
     }
 
     #[test]
@@ -2908,7 +2594,7 @@ mod tests {
         assert_eq!(reminder.matches("This session is a task").count(), 1);
         // The system prompt stays the one every session shares.
         let o = task.claude_options();
-        assert_eq!(o.append_prompt.as_deref(), Some(crate::prompt::PARTNER));
+        assert_eq!(o.append_prompt, Some(crate::prompt::claude_code_prompt()));
         // Its commands are answered with agentex's matcher.
         let bash = |cmd: &str| json!({ "command": cmd });
         assert!(task.task_allows("bash", &bash("git push -u origin t")));
@@ -2923,42 +2609,18 @@ mod tests {
         task.set_mode(Mode::Plan);
         assert!(!task.task_allows("bash", &bash("git push -u origin t")));
         task.record_prompt("go", &[]);
+        // A chat switched from another provider: Claude Code's own
+        // conversation has not heard either yet.
+        assert!(task.claude_task_reminder().is_some());
+        let carried = task.claude_carried_conversation().unwrap();
+        assert!(carried.contains("## User\ngo"), "{carried}");
+        // Once it has its own conversation, neither again.
+        task.engine_session = Some("cc-1".into());
         assert_eq!(task.claude_task_reminder(), None);
-        let general = crate::subagents::Catalog::built_in()
-            .find(crate::subagents::GENERAL)
-            .unwrap()
-            .clone();
-        let child = Agent::new(claude.clone(), task.cwd.clone());
-        let child = child.subagent_for("task".into(), general);
-        assert_eq!(child.claude_task_reminder(), None);
-        assert!(!child.task_allows("bash", &bash("git push -u origin t")));
+        assert_eq!(task.claude_carried_conversation(), None);
         let normal = Agent::new(claude, main_dir);
         assert_eq!(normal.claude_task_reminder(), None);
         assert!(!normal.task_allows("bash", &bash("git push -u origin t")));
-    }
-
-    #[test]
-    fn claude_gets_the_caps_in_its_environment() {
-        let provider = crate::config::ProviderConfig::new(
-            "claude-code",
-            crate::config::ApiKind::ClaudeCode,
-            "claude",
-            "opus",
-        );
-        let main = Agent::new(provider, std::env::temp_dir()).with_limits(crate::limits::Limits {
-            max_concurrent_subagents: 3,
-            max_spawn_depth: 2,
-            max_turn_tokens: None,
-        });
-        let env = main.claude_options().limits.claude_env();
-        assert_eq!(env[0], ("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", "3".into()));
-        assert_eq!(env[1], ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "2".into()));
-        // A subagent's process counts its depth from its own: what is left.
-        let child = main.subagent_for("look".into(), crate::subagents::Profile::reviewer());
-        assert_eq!(child.depth, 1);
-        let env = child.claude_options().limits.claude_env();
-        assert_eq!(env[0].1, "3");
-        assert_eq!(env[1].1, "1");
     }
 
     #[test]
@@ -2972,7 +2634,6 @@ mod tests {
             None,
         );
         assert!(!a.contains(&"--model".to_string()));
-        assert!(!a.iter().any(|x| x.starts_with("--tools")));
         assert!(!a.contains(&"--append-system-prompt".to_string()));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
         // So a switch to Full access mid-session takes.
@@ -2984,14 +2645,12 @@ mod tests {
             a.windows(2)
                 .any(|w| w == ["--mcp-config", r#"{"mcpServers":{}}"#])
         );
-        // Its own Agent tool is always off; no bridge for a subagent.
-        assert!(a.windows(2).any(|w| w == ["--disallowedTools", "Agent"]));
-        assert!(!a.contains(&"--allowedTools".to_string()));
+        // Its own Agent tool stays on: it is how Claude delegates.
+        assert!(!a.contains(&"--disallowedTools".to_string()));
         let options = Options {
             model: "opus".into(),
             effort: Some("high".into()),
             append_prompt: Some("You review code.".into()),
-            tools: Some(vec!["Read".into(), "Grep".into()]),
             mcp_servers: BTreeMap::from([(
                 "plugin:kit:db".to_string(),
                 ServerConfig {
@@ -3000,8 +2659,6 @@ mod tests {
                     env: BTreeMap::new(),
                 },
             )]),
-            bridge: true,
-            limits: Default::default(),
         };
         let a = args(&options, Mode::Bypass, Some("abc"));
         assert!(a.windows(2).any(|w| w == ["--model", "opus"]));
@@ -3010,19 +2667,13 @@ mod tests {
             a.windows(2)
                 .any(|w| w == ["--append-system-prompt", "You review code."])
         );
-        assert!(a.contains(&"--tools=Read,Grep".to_string()));
         let at = a.iter().position(|x| x == "--mcp-config").unwrap();
         let config: Value = serde_json::from_str(&a[at + 1]).unwrap();
         assert_eq!(
             config["mcpServers"]["plugin_kit_db"],
             json!({ "type": "stdio", "command": "db-mcp", "args": ["--ro"], "env": {} })
         );
-        assert_eq!(
-            config["mcpServers"]["agentex"],
-            json!({ "type": "sdk", "name": "agentex" })
-        );
-        let at = a.iter().position(|x| x == "--allowedTools").unwrap();
-        assert_eq!(a[at + 1], "mcp__agentex__agent,mcp__agentex__send_message");
+        assert_eq!(config["mcpServers"].as_object().unwrap().len(), 1);
         assert!(
             a.windows(2)
                 .any(|w| w == ["--permission-mode", "bypassPermissions"])

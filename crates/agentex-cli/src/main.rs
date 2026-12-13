@@ -33,20 +33,6 @@ const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
 const RESET: &str = "\x1b[0m";
 
-/// The terminal color for an agent type's `color`.
-fn ansi_color(name: &str) -> &'static str {
-    match name {
-        "red" => RED,
-        "green" => GREEN,
-        "yellow" => "\x1b[33m",
-        "blue" => "\x1b[34m",
-        "purple" => "\x1b[35m",
-        "orange" => "\x1b[38;5;208m",
-        "pink" => "\x1b[38;5;213m",
-        _ => CYAN,
-    }
-}
-
 /// Stdin, read line by line, and Ctrl+C. Listening for Ctrl+C replaces the
 /// default SIGINT handler for good, so one listener lives as long as the
 /// process and every wait for input also stops on Ctrl+C.
@@ -273,7 +259,7 @@ async fn run() -> Result<()> {
                      lines typed while the agent works are sent as followup = \"queue\" (the\n\
                      default: next turn) or \"guide\" (into the running turn) says in the config\n\n\
                      commands: /help [command]  /status  /init [notes]  /new  /resume [ID|latest]\n          /continue  /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
-                     /skill [NAME [TASK]]  /review [focus]\n          \
+                     /skill [NAME [TASK]]\n          \
                      /model [list|provider|provider/model|model]  /effort [list|LEVEL]\n          \
                      /mode [ask|edits|plan|bypass]  /plugins [list|enable|disable ID]"
                 );
@@ -343,6 +329,9 @@ async fn run() -> Result<()> {
             if std::env::var("AGENTEX_MODEL").is_err() {
                 p.model = s.model.clone();
             }
+            if s.effort.is_some() {
+                p.effort = s.effort.clone();
+            }
             p
         }
         _ => config.provider(provider.as_deref())?,
@@ -378,7 +367,7 @@ async fn run() -> Result<()> {
                 stdin.clear();
                 print!("\n{CYAN}›{RESET} ");
                 std::io::stdout().flush()?;
-                // A background agent can start a turn while this waits.
+                // A background task can start a turn while this waits.
                 // Ctrl+C here exits, as it did before any turn.
                 let line = tokio::select! {
                     line = stdin.next_line() => line?,
@@ -562,7 +551,7 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-/// Background agents and shells report in turns of their own: shows them
+/// Background shells and tasks report in turns of their own: shows them
 /// until the session is idle with nothing left to report, waiting for the
 /// ones still running (as `claude -p` does). Returns true on Ctrl+C.
 /// Checking between
@@ -584,7 +573,7 @@ async fn finish_background(
         } else if idle && !session.background_busy() && !session.shells_running() {
             return Ok(false);
         } else {
-            // Working, or a background agent or shell still runs: its end
+            // Working, or a background shell or task still runs: its end
             // starts a turn. Ctrl+C gives up on all of it.
             tokio::select! {
                 ev = events.recv() => match ev {
@@ -619,7 +608,6 @@ fn equip(agent: Agent, config: &Config, mcp: &mut Option<Arc<Mcp>>) -> Result<Ag
         .with_mcp(mcp.clone())
         .with_web_search(config.web_search.clone())
         .with_memory(config.memory)
-        .with_limits(config.limits)
         .with_permissions(permissions)
         .with_hooks(hooks))
 }
@@ -991,7 +979,7 @@ async fn run_turn(
 }
 
 /// [`run_turn`], starting with an event that arrived while the agent was
-/// idle: a background agent that stopped (its turn follows) or asks for a
+/// idle: a background task that ended (its turn follows) or asks for a
 /// permission.
 async fn show_events(
     mut first: Option<AgentEvent>,
@@ -1098,12 +1086,10 @@ async fn show_events(
                 name,
                 summary,
                 diff,
-                color,
                 ..
             } => {
                 streamed = false;
-                let ansi = color.as_deref().map_or(CYAN, ansi_color);
-                let header = format!("{ansi}● {name}{RESET} {summary}");
+                let header = format!("{CYAN}● {name}{RESET} {summary}");
                 println!("\n{header}");
                 open_calls.insert(id.clone(), header);
                 last_header = Some(id);
@@ -1153,7 +1139,6 @@ async fn show_events(
                 summary,
                 allow_always,
                 project_rules,
-                subagent,
                 reply,
                 ..
             } => {
@@ -1167,13 +1152,7 @@ async fn show_events(
                 } else {
                     format!("[p]roject: always allow {} / ", project_rules.join(", "))
                 };
-                let from = match subagent {
-                    Some(a) => format!(" (subagent: {a})"),
-                    None => String::new(),
-                };
-                print!(
-                    "{CYAN}? allow {tool}{from}: {summary}{RESET}  [y]es / {always}{project}[n]o: "
-                );
+                print!("{CYAN}? allow {tool}: {summary}{RESET}  [y]es / {always}{project}[n]o: ");
                 std::io::stdout().flush()?;
                 // End of input (closed or redirected stdin, Ctrl+D) means
                 // nobody can answer: deny. Only an empty line allows.
@@ -1298,10 +1277,6 @@ async fn show_events(
             }
             AgentEvent::Usage(u) => usage = Some(u),
             AgentEvent::ContextTokens(_) | AgentEvent::ContextBreakdown(_) => {}
-            // The transcripts of subagents are for a UI that opens them.
-            AgentEvent::Subagent { .. }
-            | AgentEvent::SubagentStarted { .. }
-            | AgentEvent::SubagentEnded { .. } => {}
             AgentEvent::Compacted { summarized, kept } => {
                 println!(
                     "{DIM}[compacted: {summarized} earlier messages summarized, {kept} kept]{RESET}"
@@ -1332,7 +1307,7 @@ async fn show_events(
 }
 
 /// Whether the last line read ended on Ctrl+C; then the turn, if one is
-/// `running`, is cancelled (an idle prompt from a background agent only gets
+/// `running`, is cancelled (an idle prompt from a background task only gets
 /// its "no").
 fn interrupt(stdin: &mut Input, session: &SessionHandle, running: bool) -> bool {
     let hit = stdin.take_interrupted();

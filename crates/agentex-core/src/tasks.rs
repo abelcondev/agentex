@@ -1,6 +1,6 @@
 //! What runs in the background of a session, for a UI to list and stop:
-//! shells started with `run_in_background`, background subagents, and the
-//! background tasks of Claude Code itself (its own workflows among them).
+//! shells started with `run_in_background`, and the background tasks of
+//! Claude Code itself (its subagents and workflows among them).
 //! See [`crate::SessionHandle::tasks`].
 //!
 //! With `AGENTEX_DEBUG_TASKS` set, [`debug_tasks!`] prints what a run and a
@@ -15,6 +15,21 @@ macro_rules! debug_tasks {
             eprintln!("agentex tasks: {}", format_args!($($t)*));
         }
     };
+}
+
+/// Opens what the model is told when a background task ends.
+pub(crate) const NOTIFICATION: &str = "<task-notification>";
+
+/// Whether a user text block is a task notification.
+pub fn is_notification(text: &str) -> bool {
+    text.starts_with(NOTIFICATION)
+}
+
+/// `s` for a value inside a notification's tags.
+pub(crate) fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,9 +76,6 @@ pub struct TaskInfo {
     pub agent_type: String,
     /// The model an agent runs on; empty if unknown.
     pub model: String,
-    /// The branch of an agent's own worktree (`isolation: "worktree"`);
-    /// empty when it works in the session's folder.
-    pub branch: String,
 }
 
 impl TaskInfo {

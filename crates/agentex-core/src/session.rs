@@ -27,6 +27,10 @@ pub struct Session {
     pub custom_title: Option<String>,
     pub provider: String,
     pub model: String,
+    /// The reasoning effort picked for the chat; `None` (and sessions saved
+    /// before it was kept) takes the provider's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub mode: Mode,
     /// In plan mode: the mode an approved plan goes back to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -259,9 +263,9 @@ pub fn fork_notice(parent: &str, prompt: Option<&str>) -> String {
 
 /// Whether a user text block is for the model only: hook context, a rewind
 /// or fork notice, what a /command or skill added to the prompt, or a
-/// background agent's notification.
+/// background task's notification.
 pub fn is_hidden(text: &str) -> bool {
-    crate::subagents::is_notification(text)
+    crate::tasks::is_notification(text)
         || crate::hooks::is_context(text)
         || crate::checkpoint::is_notice(text)
         || text.starts_with(FORK_PREFIX)
@@ -334,6 +338,7 @@ mod tests {
             title: title_from(&history),
             provider: "anthropic".into(),
             model: "m".into(),
+            effort: Some("high".into()),
             mode: Mode::Plan,
             pre_plan_mode: Some(Mode::AcceptEdits),
             created_at: 1,

@@ -146,23 +146,8 @@ struct FileConfig {
     default_mode: Option<String>,
     #[serde(default)]
     sounds: Sounds,
-    #[serde(default)]
-    agents: BTreeMap<String, AgentModel>,
     /// Where task worktrees are made; see [`worktrees_dir`].
     worktrees_dir: Option<PathBuf>,
-    #[serde(default)]
-    limits: crate::limits::Limits,
-}
-
-/// The model and effort of a subagent type (`[agents."<type>"]`), over what
-/// its agent file says. Either may be left out.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentModel {
-    /// `provider`, `provider/model`, or a model of the session's provider.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effort: Option<String>,
 }
 
 /// The app's sounds when a task in the background ends or needs the user
@@ -246,10 +231,6 @@ pub struct Config {
     pub default_mode: Mode,
     /// The app's notification sounds; the CLI ignores them.
     pub sounds: Sounds,
-    /// Model and effort per subagent type, by type name (`[agents]`).
-    pub agents: BTreeMap<String, AgentModel>,
-    /// The caps on subagents (`[limits]`); see [`crate::limits`].
-    pub limits: crate::limits::Limits,
 }
 
 /// A plain provider: no Anthropic-only extras.
@@ -454,6 +435,10 @@ pub fn config_dir() -> PathBuf {
 
 impl Config {
     pub fn load() -> Result<Self> {
+        Self::load_from(&config_path())
+    }
+
+    fn load_from(path: &Path) -> Result<Self> {
         let presets = presets();
         // DeepSeek when its key is in the environment, else the Claude subscription.
         let detected = presets
@@ -466,9 +451,8 @@ impl Config {
             .map_or_else(|| "claude-code".to_string(), |p| p.name.clone());
         let mut providers: BTreeMap<String, ProviderConfig> =
             presets.into_iter().map(|p| (p.name.clone(), p)).collect();
-        let path = config_path();
         let file: FileConfig = if path.exists() {
-            let text = std::fs::read_to_string(&path)?;
+            let text = std::fs::read_to_string(path)?;
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
         } else {
             FileConfig::default()
@@ -502,17 +486,7 @@ impl Config {
                 .unwrap_or(Mode::Default),
             appearance: file.appearance,
             sounds: file.sounds,
-            agents: file.agents,
-            limits: file.limits.normalized(),
         })
-    }
-
-    /// Writes `[agents."<name>"]`, or removes it when both are `None`.
-    pub fn save_agent(name: &str, agent: &AgentModel) -> Result<()> {
-        let path = config_path();
-        let mut doc = read_doc(&path)?;
-        set_agent(&mut doc, name, agent);
-        write_doc(&path, &doc)
     }
 
     /// Writes `followup = "<mode>"` to the config file, keeping the rest.
@@ -547,14 +521,6 @@ impl Config {
         write_doc(&path, &doc)
     }
 
-    /// Writes `keep_tasks_current = <on>` to the config file, keeping the rest.
-    pub fn save_keep_tasks_current(on: bool) -> Result<()> {
-        let path = config_path();
-        let mut doc = read_doc(&path)?;
-        doc["keep_tasks_current"] = toml_edit::value(on);
-        write_doc(&path, &doc)
-    }
-
     /// Writes the `[sounds]` table to the config file, keeping the rest.
     pub fn save_sounds(sounds: &Sounds) -> Result<()> {
         save_sounds_to(&config_path(), sounds)
@@ -581,32 +547,26 @@ impl Config {
     /// Saves `effort` as provider `name`'s reasoning effort, keeping its
     /// configured model and everything else of the entry.
     pub fn save_effort(name: &str, effort: Option<&str>) -> Result<()> {
-        let mut p = Config::load()?
-            .providers
-            .get(name)
-            .cloned()
-            .ok_or_else(|| anyhow!("unknown provider '{name}'"))?;
-        p.effort = effort.map(str::to_string);
-        save_provider_to(&config_path(), &p, false, Unlisted::Keep)
+        save_effort_to(&config_path(), name, effort)
     }
 
     /// Makes `p` (with its model) the default for new sessions: writes
     /// `default`, and the provider's entry only when its model changed.
     pub fn save_selection(p: &ProviderConfig) -> Result<()> {
-        let path = config_path();
-        let configured = Config::load()?
-            .providers
-            .get(&p.name)
-            .map(|c| c.model.clone());
-        if configured.as_deref() == Some(p.model.as_str()) {
-            let mut doc = read_doc(&path)?;
-            doc["default"] = toml_edit::value(p.name.as_str());
-            write_doc(&path, &doc)
-        } else {
-            // `/model provider/other-id` may name a model the list does not
-            // have: it is kept and enabled, not replaced.
-            save_provider_to(&path, p, true, Unlisted::Keep)
+        save_selection_to(&config_path(), p)
+    }
+
+    /// Makes a chat's provider, model and effort what new chats start on:
+    /// the last model used. Writes only what changed, and nothing while
+    /// `AGENTEX_PROVIDER` or `AGENTEX_MODEL` override the file.
+    pub fn save_last_used(p: &ProviderConfig) -> Result<()> {
+        if ["AGENTEX_PROVIDER", "AGENTEX_MODEL"]
+            .iter()
+            .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+        {
+            return Ok(());
         }
+        save_last_used_to(&config_path(), p)
     }
 
     /// Removes `[providers.<name>]` from the config file and its Keychain
@@ -776,48 +736,64 @@ fn save_sounds_to(path: &Path, sounds: &Sounds) -> Result<()> {
     write_doc(path, &doc)
 }
 
-/// Sets `[agents."<name>"]` in `doc`: the fields given, the others removed;
-/// the table goes when neither is set (and `[agents]` when it is empty).
-fn set_agent(doc: &mut toml_edit::DocumentMut, name: &str, agent: &AgentModel) {
-    let clear = agent.model.is_none() && agent.effort.is_none();
-    if !doc.contains_table("agents") {
-        if clear {
-            return;
-        }
-        let mut t = toml_edit::Table::new();
-        t.set_implicit(true);
-        doc["agents"] = toml_edit::Item::Table(t);
-    }
-    let agents = doc["agents"].as_table_mut().expect("a table");
-    if clear {
-        agents.remove(name);
+/// Tables older versions wrote that nothing reads any more: per-agent models
+/// (`[agents]`) and subagent caps (`[limits]`), from when agentex had its own
+/// subagents. A config that has them loads (they are ignored), and the next
+/// save drops them.
+const OBSOLETE: &[&str] = &["agents", "limits"];
+
+fn save_effort_to(path: &Path, name: &str, effort: Option<&str>) -> Result<()> {
+    let mut p = Config::load_from(path)?
+        .providers
+        .get(name)
+        .cloned()
+        .ok_or_else(|| anyhow!("unknown provider '{name}'"))?;
+    p.effort = effort.map(str::to_string);
+    save_provider_to(path, &p, false, Unlisted::Keep)
+}
+
+fn save_selection_to(path: &Path, p: &ProviderConfig) -> Result<()> {
+    let configured = Config::load_from(path)?
+        .providers
+        .get(&p.name)
+        .map(|c| c.model.clone());
+    if configured.as_deref() == Some(p.model.as_str()) {
+        let mut doc = read_doc(path)?;
+        doc["default"] = toml_edit::value(p.name.as_str());
+        write_doc(path, &doc)
     } else {
-        if !agents.contains_table(name) {
-            agents[name] = toml_edit::table();
-        }
-        let t = agents[name].as_table_mut().expect("a table");
-        for (key, value) in [("model", &agent.model), ("effort", &agent.effort)] {
-            match value {
-                Some(v) => t[key] = toml_edit::value(v.as_str()),
-                None => {
-                    t.remove(key);
-                }
-            }
-        }
-    }
-    if agents.is_empty() {
-        doc.remove("agents");
+        // `/model provider/other-id` may name a model the list does not
+        // have: it is kept and enabled, not replaced.
+        save_provider_to(path, p, true, Unlisted::Keep)
     }
 }
 
+fn save_last_used_to(path: &Path, p: &ProviderConfig) -> Result<()> {
+    let config = Config::load_from(path)?;
+    let saved = config.providers.get(&p.name);
+    if config.default != p.name || saved.is_none_or(|s| s.model != p.model) {
+        save_selection_to(path, p)?;
+    }
+    if saved.is_none_or(|s| s.effort != p.effort) {
+        save_effort_to(path, &p.name, p.effort.as_deref())?;
+    }
+    Ok(())
+}
+
+/// Reads a config file for editing, without the [`OBSOLETE`] tables.
 pub(crate) fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
     };
-    text.parse()
-        .with_context(|| format!("parsing {}", path.display()))
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("parsing {}", path.display()))?;
+    for key in OBSOLETE {
+        doc.remove(key);
+    }
+    Ok(doc)
 }
 
 /// Writes through a temporary file so a crash never leaves half a config.
@@ -967,38 +943,19 @@ mod tests {
     }
 
     #[test]
-    fn agents_parse_and_save() {
-        let file: FileConfig = toml::from_str(
-            "[agents.general-purpose]\nmodel = \"deepseek/deepseek-v4-pro\"\neffort = \"high\"\n[agents.\"seckert:impl\"]\neffort = \"low\"\n",
-        )
-        .unwrap();
-        let g = &file.agents["general-purpose"];
-        assert_eq!(g.model.as_deref(), Some("deepseek/deepseek-v4-pro"));
-        assert_eq!(g.effort.as_deref(), Some("high"));
-        assert_eq!(file.agents["seckert:impl"].model, None);
-
-        let mut doc: toml_edit::DocumentMut = "# mine\nmemory = false\n".parse().unwrap();
-        let reviewer = AgentModel {
-            model: Some("claude-code/opus".into()),
-            effort: None,
-        };
-        set_agent(&mut doc, "reviewer", &reviewer);
-        set_agent(
-            &mut doc,
-            "seckert:impl",
-            &AgentModel {
-                model: None,
-                effort: Some("low".into()),
-            },
+    fn an_old_config_with_agents_and_limits_loads_and_drops_them_on_save() {
+        let old = "# mine\nmemory = false\n[agents.general-purpose]\nmodel = \"deepseek/deepseek-v4-pro\"\neffort = \"high\"\n[agents.reviewer]\nmodel = \"claude-code/opus\"\n[limits]\nmax_concurrent_subagents = 2\n";
+        let file: FileConfig = toml::from_str(old).unwrap();
+        assert_eq!(file.memory, Some(false));
+        let path = tmp("obsolete");
+        std::fs::write(&path, old).unwrap();
+        let mut doc = read_doc(&path).unwrap();
+        doc["memory"] = toml_edit::value(true);
+        write_doc(&path, &doc).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "# mine\nmemory = true\n"
         );
-        let file: FileConfig = toml::from_str(&doc.to_string()).unwrap();
-        assert_eq!(file.agents["reviewer"], reviewer);
-        assert_eq!(file.agents["seckert:impl"].effort.as_deref(), Some("low"));
-        assert!(doc.to_string().starts_with("# mine\nmemory = false\n"));
-
-        set_agent(&mut doc, "reviewer", &AgentModel::default());
-        set_agent(&mut doc, "seckert:impl", &AgentModel::default());
-        assert_eq!(doc.to_string(), "# mine\nmemory = false\n");
     }
 
     #[test]
@@ -1251,11 +1208,49 @@ mod tests {
             keep_tasks_current: true,
             default_mode: Mode::Default,
             sounds: Default::default(),
-            agents: Default::default(),
-            limits: Default::default(),
         };
         assert!(config("zai").has_default());
         assert!(!config("gone").has_default());
+    }
+
+    #[test]
+    fn the_last_model_used_is_what_new_chats_start_on() {
+        let path = tmp("last-used");
+        let _ = std::fs::remove_file(&path);
+        let mut a = ProviderConfig::new("a", ApiKind::Openai, "http://a", "a1");
+        a.models = vec![ModelEntry::new("a1")];
+        let mut b = ProviderConfig::new("b", ApiKind::Anthropic, "http://b", "b1");
+        b.models = vec![ModelEntry::new("b1"), ModelEntry::new("b2")];
+        save_provider_to(&path, &a, true, Unlisted::Keep).unwrap();
+        save_provider_to(&path, &b, false, Unlisted::Keep).unwrap();
+        let start = |path: &Path| Config::load_from(path).unwrap().provider(None).unwrap();
+        assert_eq!(start(&path).name, "a");
+
+        // A chat on b's other model, with an effort of its own.
+        let chat = ProviderConfig {
+            model: "b2".into(),
+            effort: Some("high".into()),
+            ..b.clone()
+        };
+        save_last_used_to(&path, &chat).unwrap();
+        let next = start(&path);
+        assert_eq!(
+            (
+                next.name.as_str(),
+                next.model.as_str(),
+                next.effort.as_deref()
+            ),
+            ("b", "b2", Some("high"))
+        );
+        // Used again as it is: nothing to write.
+        let text = std::fs::read_to_string(&path).unwrap();
+        save_last_used_to(&path, &chat).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // Back to a chat on a.
+        save_last_used_to(&path, &a).unwrap();
+        assert_eq!(start(&path).model, "a1");
+        assert_eq!(Config::load_from(&path).unwrap().providers["b"].model, "b2");
     }
 
     #[test]
@@ -1312,18 +1307,5 @@ mod tests {
             assert!(saved.models.is_empty(), "{text}");
             assert_eq!(saved.effort.as_deref(), Some("high"));
         }
-    }
-
-    #[test]
-    fn limits_come_from_their_table() {
-        let file: FileConfig = toml::from_str("default = \"x\"").unwrap();
-        assert_eq!(file.limits, crate::limits::Limits::default());
-        let file: FileConfig =
-            toml::from_str("[limits]\nmax_concurrent_subagents = 0\nmax_turn_tokens = 900000")
-                .unwrap();
-        let limits = file.limits.normalized();
-        assert_eq!(limits.max_concurrent_subagents, 1);
-        assert_eq!(limits.max_spawn_depth, crate::limits::DEFAULT_MAX_DEPTH);
-        assert_eq!(limits.max_turn_tokens, Some(900_000));
     }
 }

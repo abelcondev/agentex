@@ -169,12 +169,8 @@ impl AgentexApp {
         };
         // Below this the mode and model labels no longer fit: icons only.
         let narrow = conversation < 480.;
-        let in_agent = self.shown_agent().is_some();
-        let home = !in_agent && self.items.is_empty() && !self.running;
-        // Inside an agent too, the composer talks to the main agent.
-        let placeholder = if in_agent {
-            "Message the main agent…"
-        } else if home {
+        let home = self.items.is_empty() && !self.running;
+        let placeholder = if home {
             "Ask agentex anything, / for commands"
         } else {
             "Ask for follow-up changes"
@@ -214,12 +210,11 @@ impl AgentexApp {
         let rows = self.render_transcript(cx);
         let p = style::palette(cx);
         let at_bottom = self.at_bottom();
-        let scroll = self.shown_scroll().clone();
+        let scroll = self.scroll.clone();
         v_flex()
             .flex_1()
             .min_h_0()
             .w_full()
-            .children(self.render_breadcrumb(cx))
             .child(
                 div()
                     .relative()
@@ -263,7 +258,7 @@ impl AgentexApp {
                                         .bg(p.panel)
                                         .tooltip("Scroll to bottom")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.shown_scroll().scroll_to_bottom();
+                                            this.scroll.scroll_to_bottom();
                                             cx.notify();
                                         })),
                                 ),
@@ -278,9 +273,9 @@ impl AgentexApp {
                     .px_6()
                     .pb_4()
                     .gap_2()
-                    .children(self.render_todos(cx).filter(|_| !in_agent))
+                    .children(self.render_todos(cx))
                     .children(self.render_card(cx))
-                    .children(self.render_queued(cx).filter(|_| !in_agent))
+                    .children(self.render_queued(cx))
                     .child(self.render_composer(false, narrow, cx)),
             )
             .into_any_element()
@@ -616,7 +611,7 @@ impl AgentexApp {
         };
         let can_send =
             !self.input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
-        let send = if self.running && !can_send && self.views.shown().is_none() {
+        let send = if self.running && !can_send {
             // ZCode's stop: a small filled square in the round button.
             div()
                 .id("stop")
