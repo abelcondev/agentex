@@ -329,6 +329,9 @@ async fn run() -> Result<()> {
             if std::env::var("AGENTEX_MODEL").is_err() {
                 p.model = s.model.clone();
             }
+            if s.effort.is_some() {
+                p.effort = s.effort.clone();
+            }
             p
         }
         _ => config.provider(provider.as_deref())?,

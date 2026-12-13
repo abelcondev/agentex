@@ -435,6 +435,10 @@ pub fn config_dir() -> PathBuf {
 
 impl Config {
     pub fn load() -> Result<Self> {
+        Self::load_from(&config_path())
+    }
+
+    fn load_from(path: &Path) -> Result<Self> {
         let presets = presets();
         // DeepSeek when its key is in the environment, else the Claude subscription.
         let detected = presets
@@ -447,9 +451,8 @@ impl Config {
             .map_or_else(|| "claude-code".to_string(), |p| p.name.clone());
         let mut providers: BTreeMap<String, ProviderConfig> =
             presets.into_iter().map(|p| (p.name.clone(), p)).collect();
-        let path = config_path();
         let file: FileConfig = if path.exists() {
-            let text = std::fs::read_to_string(&path)?;
+            let text = std::fs::read_to_string(path)?;
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
         } else {
             FileConfig::default()
@@ -552,32 +555,26 @@ impl Config {
     /// Saves `effort` as provider `name`'s reasoning effort, keeping its
     /// configured model and everything else of the entry.
     pub fn save_effort(name: &str, effort: Option<&str>) -> Result<()> {
-        let mut p = Config::load()?
-            .providers
-            .get(name)
-            .cloned()
-            .ok_or_else(|| anyhow!("unknown provider '{name}'"))?;
-        p.effort = effort.map(str::to_string);
-        save_provider_to(&config_path(), &p, false, Unlisted::Keep)
+        save_effort_to(&config_path(), name, effort)
     }
 
     /// Makes `p` (with its model) the default for new sessions: writes
     /// `default`, and the provider's entry only when its model changed.
     pub fn save_selection(p: &ProviderConfig) -> Result<()> {
-        let path = config_path();
-        let configured = Config::load()?
-            .providers
-            .get(&p.name)
-            .map(|c| c.model.clone());
-        if configured.as_deref() == Some(p.model.as_str()) {
-            let mut doc = read_doc(&path)?;
-            doc["default"] = toml_edit::value(p.name.as_str());
-            write_doc(&path, &doc)
-        } else {
-            // `/model provider/other-id` may name a model the list does not
-            // have: it is kept and enabled, not replaced.
-            save_provider_to(&path, p, true, Unlisted::Keep)
+        save_selection_to(&config_path(), p)
+    }
+
+    /// Makes a chat's provider, model and effort what new chats start on:
+    /// the last model used. Writes only what changed, and nothing while
+    /// `AGENTEX_PROVIDER` or `AGENTEX_MODEL` override the file.
+    pub fn save_last_used(p: &ProviderConfig) -> Result<()> {
+        if ["AGENTEX_PROVIDER", "AGENTEX_MODEL"]
+            .iter()
+            .any(|v| std::env::var_os(v).is_some_and(|v| !v.is_empty()))
+        {
+            return Ok(());
         }
+        save_last_used_to(&config_path(), p)
     }
 
     /// Removes `[providers.<name>]` from the config file and its Keychain
@@ -752,6 +749,44 @@ fn save_sounds_to(path: &Path, sounds: &Sounds) -> Result<()> {
 /// subagents. A config that has them loads (they are ignored), and the next
 /// save drops them.
 const OBSOLETE: &[&str] = &["agents", "limits"];
+
+fn save_effort_to(path: &Path, name: &str, effort: Option<&str>) -> Result<()> {
+    let mut p = Config::load_from(path)?
+        .providers
+        .get(name)
+        .cloned()
+        .ok_or_else(|| anyhow!("unknown provider '{name}'"))?;
+    p.effort = effort.map(str::to_string);
+    save_provider_to(path, &p, false, Unlisted::Keep)
+}
+
+fn save_selection_to(path: &Path, p: &ProviderConfig) -> Result<()> {
+    let configured = Config::load_from(path)?
+        .providers
+        .get(&p.name)
+        .map(|c| c.model.clone());
+    if configured.as_deref() == Some(p.model.as_str()) {
+        let mut doc = read_doc(path)?;
+        doc["default"] = toml_edit::value(p.name.as_str());
+        write_doc(path, &doc)
+    } else {
+        // `/model provider/other-id` may name a model the list does not
+        // have: it is kept and enabled, not replaced.
+        save_provider_to(path, p, true, Unlisted::Keep)
+    }
+}
+
+fn save_last_used_to(path: &Path, p: &ProviderConfig) -> Result<()> {
+    let config = Config::load_from(path)?;
+    let saved = config.providers.get(&p.name);
+    if config.default != p.name || saved.is_none_or(|s| s.model != p.model) {
+        save_selection_to(path, p)?;
+    }
+    if saved.is_none_or(|s| s.effort != p.effort) {
+        save_effort_to(path, &p.name, p.effort.as_deref())?;
+    }
+    Ok(())
+}
 
 /// Reads a config file for editing, without the [`OBSOLETE`] tables.
 pub(crate) fn read_doc(path: &Path) -> Result<toml_edit::DocumentMut> {
@@ -1184,6 +1219,42 @@ mod tests {
         };
         assert!(config("zai").has_default());
         assert!(!config("gone").has_default());
+    }
+
+    #[test]
+    fn the_last_model_used_is_what_new_chats_start_on() {
+        let path = tmp("last-used");
+        let _ = std::fs::remove_file(&path);
+        let mut a = ProviderConfig::new("a", ApiKind::Openai, "http://a", "a1");
+        a.models = vec![ModelEntry::new("a1")];
+        let mut b = ProviderConfig::new("b", ApiKind::Anthropic, "http://b", "b1");
+        b.models = vec![ModelEntry::new("b1"), ModelEntry::new("b2")];
+        save_provider_to(&path, &a, true, Unlisted::Keep).unwrap();
+        save_provider_to(&path, &b, false, Unlisted::Keep).unwrap();
+        let start = |path: &Path| Config::load_from(path).unwrap().provider(None).unwrap();
+        assert_eq!(start(&path).name, "a");
+
+        // A chat on b's other model, with an effort of its own.
+        let chat = ProviderConfig {
+            model: "b2".into(),
+            effort: Some("high".into()),
+            ..b.clone()
+        };
+        save_last_used_to(&path, &chat).unwrap();
+        let next = start(&path);
+        assert_eq!(
+            (next.name.as_str(), next.model.as_str(), next.effort.as_deref()),
+            ("b", "b2", Some("high"))
+        );
+        // Used again as it is: nothing to write.
+        let text = std::fs::read_to_string(&path).unwrap();
+        save_last_used_to(&path, &chat).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+        // Back to a chat on a.
+        save_last_used_to(&path, &a).unwrap();
+        assert_eq!(start(&path).model, "a1");
+        assert_eq!(Config::load_from(&path).unwrap().providers["b"].model, "b2");
     }
 
     #[test]

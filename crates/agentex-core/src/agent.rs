@@ -480,6 +480,21 @@ impl Agent {
         agent
     }
 
+    /// Switches the chat to another provider, model or effort; the
+    /// conversation goes on. Leaving Claude Code ends its process: its own
+    /// conversation would miss the turns run elsewhere, so a later switch
+    /// back starts a fresh one that gets the conversation from the history
+    /// (see [`Self::claude_code_turn`]).
+    pub fn set_provider(&mut self, provider: ProviderConfig) {
+        use crate::config::ApiKind::ClaudeCode;
+        if self.provider.api == ClaudeCode && provider.api != ClaudeCode {
+            self.claude = None;
+            self.engine_session = None;
+            self.claude_state.background.clear();
+        }
+        self.provider = provider;
+    }
+
     /// Switches mode. Entering plan mode remembers the mode an approved plan
     /// goes back to.
     pub fn set_mode(&mut self, mode: Mode) {
@@ -522,6 +537,7 @@ impl Agent {
             custom_title: self.title.clone(),
             provider: self.provider.name.clone(),
             model: self.provider.model.clone(),
+            effort: self.provider.effort.clone(),
             mode: self.mode,
             pre_plan_mode: (self.mode == Mode::Plan).then_some(self.pre_plan_mode),
             created_at: self.created_at,
@@ -2434,7 +2450,7 @@ impl SessionHandle {
                         run(&mut agent, None, &queue, &slot, &ev_tx, &flag, &stop).await
                     }
                     Command::SetMode(m) => agent.set_mode(m),
-                    Command::SetProvider(p) => agent.provider = p,
+                    Command::SetProvider(p) => agent.set_provider(p),
                     Command::SetPermissions(p) => agent.permissions = p,
                     Command::Compact(instructions) => {
                         let _working = Working::start(&flag);

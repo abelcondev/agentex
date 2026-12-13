@@ -27,6 +27,10 @@ pub struct Session {
     pub custom_title: Option<String>,
     pub provider: String,
     pub model: String,
+    /// The reasoning effort picked for the chat; `None` (and sessions saved
+    /// before it was kept) takes the provider's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     pub mode: Mode,
     /// In plan mode: the mode an approved plan goes back to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,6 +338,7 @@ mod tests {
             title: title_from(&history),
             provider: "anthropic".into(),
             model: "m".into(),
+            effort: Some("high".into()),
             mode: Mode::Plan,
             pre_plan_mode: Some(Mode::AcceptEdits),
             created_at: 1,

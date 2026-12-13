@@ -939,7 +939,7 @@ impl Background {
     }
 
     /// Forgets the tasks: the process they ran in is gone.
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         *self.state.lock().unwrap() = BackgroundState::default();
         self.bump();
     }
@@ -1346,6 +1346,12 @@ impl Default for ClaudeState {
         }
     }
 }
+
+/// Opens the conversation a chat had before it switched to Claude Code.
+const CARRIED: &str = "This chat ran on another model until now. Its conversation before the message above:";
+
+/// At most this much of that conversation goes, its end.
+const CARRIED_CHARS: usize = 120_000;
 
 /// The JSON of a user message with `text` and `images`, and its `uuid`.
 fn user_message(text: &str, images: &[ImageSource], uuid: &str) -> Value {
@@ -1758,8 +1764,9 @@ impl Agent {
         // The checks that still failed last turn go with the next message,
         // for Claude only; a task's definition of done with its first.
         let reminders: Vec<String> = if record {
-            self.claude_task_reminder()
+            self.claude_carried_conversation()
                 .into_iter()
+                .chain(self.claude_task_reminder())
                 .chain(self.checks_reminder.take())
                 .chain(self.update_reminder.take())
                 .collect()
@@ -1794,7 +1801,7 @@ impl Agent {
     /// repeat it; Claude Code keeps it in its conversation (a resumed one
     /// already has it).
     pub(crate) fn claude_task_reminder(&self) -> Option<String> {
-        if self.history.iter().any(|m| m.role == Role::User) {
+        if self.history.iter().any(|m| m.role == Role::User) && !self.claude_lacks_history() {
             return None;
         }
         let (branch, _) = self.task()?;
@@ -1802,6 +1809,26 @@ impl Agent {
             "{}{}\n</system-reminder>",
             crate::prompt::REMINDER_TAG,
             crate::prompt::task_section(branch).replacen("\n\n", "\n", 1)
+        ))
+    }
+
+    /// Whether the chat has a conversation Claude Code's own does not: it
+    /// was switched to Claude Code from another provider (see
+    /// [`Agent::set_provider`]).
+    fn claude_lacks_history(&self) -> bool {
+        self.engine_session.is_none() && self.history.iter().any(|m| m.role == Role::User)
+    }
+
+    /// The conversation so far, for a Claude Code conversation that starts
+    /// in the middle of the chat, after a switch from another provider.
+    fn claude_carried_conversation(&self) -> Option<String> {
+        if !self.claude_lacks_history() {
+            return None;
+        }
+        Some(format!(
+            "{}\n{CARRIED}\n{}\n</system-reminder>",
+            crate::prompt::REMINDER_TAG,
+            crate::compact::transcript(&self.history, CARRIED_CHARS).trim()
         ))
     }
 
@@ -2578,7 +2605,15 @@ mod tests {
         task.set_mode(Mode::Plan);
         assert!(!task.task_allows("bash", &bash("git push -u origin t")));
         task.record_prompt("go", &[]);
+        // A chat switched from another provider: Claude Code's own
+        // conversation has not heard either yet.
+        assert!(task.claude_task_reminder().is_some());
+        let carried = task.claude_carried_conversation().unwrap();
+        assert!(carried.contains("## User\ngo"), "{carried}");
+        // Once it has its own conversation, neither again.
+        task.engine_session = Some("cc-1".into());
         assert_eq!(task.claude_task_reminder(), None);
+        assert_eq!(task.claude_carried_conversation(), None);
         let normal = Agent::new(claude, main_dir);
         assert_eq!(normal.claude_task_reminder(), None);
         assert!(!normal.task_allows("bash", &bash("git push -u origin t")));

@@ -336,6 +336,9 @@ pub fn resumed_provider(
     match config.provider(Some(&saved.provider)) {
         Ok(mut p) => {
             p.model = saved.model.clone();
+            if saved.effort.is_some() {
+                p.effort = saved.effort.clone();
+            }
             p
         }
         Err(_) => current.clone(),

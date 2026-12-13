@@ -363,7 +363,7 @@ fn isolate_sessions() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let dir = std::env::temp_dir().join(format!("agentex-e2e-data-{}", std::process::id()));
-        // The user's config (models per agent, plugins, providers) stays out.
+        // The user's config (plugins, providers) stays out.
         let config =
             std::env::temp_dir().join(format!("agentex-e2e-config-{}", std::process::id()));
         // SAFETY: runs once, first thing in every test, before any test reads
@@ -4965,4 +4965,154 @@ async fn native_full_access_never_asks_even_after_a_mode_change() {
     agent.set_mode(Mode::Bypass);
     let (_, events) = run_turn(agent, "two", allow_all).await;
     assert!(!asked(&events), "{events:?}");
+}
+
+// --- Switching model mid-session (#272) ---------------------------------------
+
+#[tokio::test]
+async fn an_api_chat_switches_model_mid_session_and_keeps_the_conversation() {
+    let dir = TempDir::new();
+    let first = MockProvider::start(vec![o_reply_text("Noted: 42.")]).await;
+    let second = MockProvider::start(vec![o_reply_text("It was 42.")]).await;
+    let agent = agent(ApiKind::Openai, &first.url, dir.path(), Mode::Default);
+    let (mut agent, _) = run_turn(agent, "Remember 42.", no_permissions).await;
+
+    let mut next = agent.provider.clone();
+    next.base_url = second.url.clone();
+    next.model = "other-model".into();
+    next.effort = Some("high".into());
+    agent.set_provider(next);
+    let (agent, events) = run_turn(agent, "Which number?", no_permissions).await;
+    assert!(events.contains(&"text:It was 42.".to_string()), "{events:#?}");
+
+    // The second turn went to the new model, with the whole conversation.
+    assert_eq!(first.requests().len(), 1);
+    let reqs = second.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body["model"], "other-model");
+    let body = reqs[0].text();
+    for said in ["Remember 42.", "Noted: 42.", "Which number?"] {
+        assert!(body.contains(said), "{said} missing: {body}");
+    }
+    // The chat keeps its model and effort.
+    let saved = agent.to_session();
+    assert_eq!(saved.model, "other-model");
+    assert_eq!(saved.effort.as_deref(), Some("high"));
+    let config = agentex_core::Config::load().unwrap();
+    let resumed = agentex_core::slash::resumed_provider(&config, &saved, &agent.provider);
+    assert_eq!(resumed.effort.as_deref(), Some("high"));
+}
+
+/// A `claude` that logs how it was started (`starts.log`) and each prompt
+/// it gets (`prompts.log`), and answers with the model it runs on.
+const FAKE_CLAUDE_MODELS: &str = r#"#!/usr/bin/env python3
+import json, sys
+def out(o):
+    sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
+args = sys.argv[1:]
+def flag(name):
+    return args[args.index(name) + 1] if name in args else None
+open("starts.log", "a").write(json.dumps({"model": flag("--model"), "effort": flag("--effort"), "resume": flag("--resume")}) + "\n")
+session = flag("--resume") or "cc-1"
+for line in sys.stdin:
+    m = json.loads(line)
+    if m["type"] == "control_request":
+        out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
+        continue
+    if m["type"] != "user":
+        continue
+    content = m["message"]["content"]
+    text = content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
+    open("prompts.log", "a").write(json.dumps(text) + "\n")
+    out({"type": "system", "subtype": "init", "session_id": session})
+    reply = "on %s" % flag("--model")
+    out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": reply}], "usage": {"input_tokens": 10}}})
+    out({"type": "result", "subtype": "success", "is_error": False, "result": reply, "usage": {"input_tokens": 10, "output_tokens": 5}})
+"#;
+
+/// The text of the agent's last reply.
+fn last_reply(agent: &Agent) -> String {
+    let m = agent.history.iter().rev().find(|m| m.role == Role::Assistant).unwrap();
+    m.content
+        .iter()
+        .filter_map(|b| match b {
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn log_lines(dir: &TempDir, name: &str) -> Vec<Value> {
+    std::fs::read_to_string(dir.path().join(name))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_claude_code_chat_switches_model_mid_session_and_resumes_its_conversation() {
+    let dir = TempDir::new();
+    let agent = fake_claude(&dir, FAKE_CLAUDE_MODELS);
+    let (mut agent, _) = run_turn(agent, "Remember 42.", no_permissions).await;
+    assert_eq!(last_reply(&agent), "on opus");
+
+    let mut next = agent.provider.clone();
+    next.model = "sonnet".into();
+    next.effort = Some("low".into());
+    agent.set_provider(next);
+    let (agent, _) = run_turn(agent, "Which number?", no_permissions).await;
+    assert_eq!(last_reply(&agent), "on sonnet");
+
+    // Started again on the new model, resuming Claude Code's conversation:
+    // it needs no copy of it.
+    let starts = log_lines(&dir, "starts.log");
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert_eq!(starts[0], json!({ "model": "opus", "effort": null, "resume": null }));
+    assert_eq!(starts[1], json!({ "model": "sonnet", "effort": "low", "resume": "cc-1" }));
+    let prompts = log_lines(&dir, "prompts.log");
+    assert_eq!(prompts[1], "Which number?");
+    let saved = agent.to_session();
+    assert_eq!((saved.model.as_str(), saved.effort.as_deref()), ("sonnet", Some("low")));
+    assert_eq!(saved.engine_session.as_deref(), Some("cc-1"));
+}
+
+#[tokio::test]
+async fn a_chat_switches_between_an_api_provider_and_claude_code_both_ways() {
+    let dir = TempDir::new();
+    let api = MockProvider::start(vec![o_reply_text("Noted: 42."), o_reply_text("Still 42.")]).await;
+    let agent = agent(ApiKind::Openai, &api.url, dir.path(), Mode::Default);
+    let api_provider = agent.provider.clone();
+    let (mut agent, _) = run_turn(agent, "Remember 42.", no_permissions).await;
+
+    // To Claude Code: a fresh conversation of its own, told the chat's.
+    let claude = fake_claude(&dir, FAKE_CLAUDE_MODELS).provider.clone();
+    agent.set_provider(claude);
+    let (agent, _) = run_turn(agent, "Which number?", no_permissions).await;
+    assert_eq!(last_reply(&agent), "on opus");
+    let starts = log_lines(&dir, "starts.log");
+    assert_eq!(starts[0]["resume"], Value::Null);
+    let prompts = log_lines(&dir, "prompts.log");
+    let first = prompts[0].as_str().unwrap();
+    assert!(first.starts_with("Which number?"), "{first}");
+    for said in ["ran on another model", "Remember 42.", "Noted: 42."] {
+        assert!(first.contains(said), "{said} missing: {first}");
+    }
+    // Only once: Claude Code keeps it from then on.
+    let (mut agent, _) = run_turn(agent, "And now?", no_permissions).await;
+    let prompts = log_lines(&dir, "prompts.log");
+    assert_eq!(prompts[1], "And now?");
+    // The carried conversation is for Claude only, not the transcript.
+    assert!(!agent.history.iter().any(|m| m.content.iter().any(
+        |b| matches!(b, Block::Text { text } if text.contains("ran on another model"))
+    )));
+
+    // Back to the API provider: it gets Claude Code's turns from the history.
+    agent.set_provider(api_provider);
+    let (_agent, events) = run_turn(agent, "Sure?", no_permissions).await;
+    assert!(events.contains(&"text:Still 42.".to_string()), "{events:#?}");
+    let body = api.requests()[1].text();
+    for said in ["Remember 42.", "Which number?", "on opus", "And now?", "Sure?"] {
+        assert!(body.contains(said), "{said} missing: {body}");
+    }
 }
