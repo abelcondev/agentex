@@ -1,5 +1,5 @@
-//! The results database: one row per eval run, plus how agent commits were
-//! verified.
+//! The results database: one row per eval run, one per group run (its
+//! tickets are runs too), plus how agent commits were verified.
 
 use std::path::{Path, PathBuf};
 
@@ -40,6 +40,55 @@ CREATE TABLE IF NOT EXISTS labels (
     note TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS group_runs (
+    id INTEGER PRIMARY KEY,
+    started_at TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    -- e1: one session per ticket, all at once (e2, an orchestrator, later)
+    arm TEXT NOT NULL,
+    -- on | off: AGENTEX_BOARD=off for off
+    board TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    engine TEXT NOT NULL,
+    model TEXT NOT NULL,
+    label TEXT NOT NULL,
+    harness_rev TEXT NOT NULL,
+    group_commit TEXT NOT NULL,
+    repeat INTEGER NOT NULL,
+    -- ok | failed | error
+    status TEXT NOT NULL,
+    -- every ticket check, every merge and merge_check passed
+    success INTEGER NOT NULL,
+    tickets INTEGER NOT NULL,
+    tickets_passed INTEGER NOT NULL,
+    -- branches merged cleanly / that conflicted / with no commit
+    merged INTEGER NOT NULL,
+    conflicts INTEGER NOT NULL,
+    empty_branches INTEGER NOT NULL,
+    -- comma-separated, as ticket:path
+    conflicted_files TEXT NOT NULL,
+    merge_check_ok INTEGER NOT NULL,
+    -- branches whose added lines match the group's duplicate_pattern
+    helper_branches INTEGER NOT NULL,
+    -- files changed by two branches or more, and overlapping or adjacent
+    -- hunk pairs between branches (against the base)
+    shared_files INTEGER NOT NULL,
+    hunk_overlaps INTEGER NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    cache_read_tokens INTEGER NOT NULL,
+    cost_usd REAL,
+    -- the longest session
+    wall_secs REAL NOT NULL,
+    -- sqlite3 bash calls, all sessions; tables and rows in the kept board
+    board_calls INTEGER NOT NULL,
+    board_tables INTEGER NOT NULL,
+    board_rows INTEGER NOT NULL,
+    -- table:rows, comma-separated
+    board_summary TEXT NOT NULL,
+    run_dir TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS group_runs_label ON group_runs(label, group_id, provider);
 CREATE TABLE IF NOT EXISTS commit_verifications (
     id INTEGER PRIMARY KEY,
     repo TEXT NOT NULL,
@@ -73,7 +122,28 @@ pub fn open(path: &Path) -> Result<Connection> {
     }
     let db = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
     db.execute_batch(SCHEMA)?;
+    migrate(&db)?;
     Ok(db)
+}
+
+/// Columns added to `runs` after its first release.
+const RUN_COLUMNS: [(&str, &str); 2] = [
+    // The group run a ticket's run belongs to; NULL for tasks.
+    ("group_run_id", "INTEGER"),
+    ("board_calls", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+fn migrate(db: &Connection) -> Result<()> {
+    let have: Vec<String> = db
+        .prepare("SELECT name FROM pragma_table_info('runs')")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (name, kind) in RUN_COLUMNS {
+        if !have.iter().any(|h| h == name) {
+            db.execute_batch(&format!("ALTER TABLE runs ADD COLUMN {name} {kind}"))?;
+        }
+    }
+    Ok(())
 }
 
 pub fn now() -> String {
@@ -107,6 +177,8 @@ pub struct RunRow {
     pub tool_calls: u64,
     pub session_id: Option<String>,
     pub run_dir: String,
+    pub board_calls: u64,
+    pub group_run_id: Option<i64>,
 }
 
 pub fn insert_run(db: &Connection, r: &RunRow) -> Result<i64> {
@@ -114,9 +186,9 @@ pub fn insert_run(db: &Connection, r: &RunRow) -> Result<i64> {
         "INSERT INTO runs (started_at, task, kind, provider, engine, model, label, harness_rev,
             task_commit, repeat, status, success, agent_exit, cost_usd, input_tokens,
             output_tokens, cache_read_tokens, cache_hit_rate, wall_secs, subagents, tool_calls,
-            session_id, run_dir)
+            session_id, run_dir, board_calls, group_run_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-            ?18, ?19, ?20, ?21, ?22, ?23)",
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             r.started_at,
             r.task,
@@ -141,6 +213,94 @@ pub fn insert_run(db: &Connection, r: &RunRow) -> Result<i64> {
             r.tool_calls as i64,
             r.session_id,
             r.run_dir,
+            r.board_calls as i64,
+            r.group_run_id,
+        ],
+    )?;
+    Ok(db.last_insert_rowid())
+}
+
+/// One run of a group, as stored in `group_runs`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GroupRow {
+    pub started_at: String,
+    pub group_id: String,
+    pub arm: String,
+    pub board: String,
+    pub provider: String,
+    pub engine: String,
+    pub model: String,
+    pub label: String,
+    pub harness_rev: String,
+    pub group_commit: String,
+    pub repeat: u32,
+    pub status: String,
+    pub success: bool,
+    pub tickets: u64,
+    pub tickets_passed: u64,
+    pub merged: u64,
+    pub conflicts: u64,
+    pub empty_branches: u64,
+    pub conflicted_files: Vec<String>,
+    pub merge_check_ok: bool,
+    pub helper_branches: u64,
+    pub shared_files: u64,
+    pub hunk_overlaps: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cost_usd: Option<f64>,
+    pub wall_secs: f64,
+    pub board_calls: u64,
+    pub board_tables: u64,
+    pub board_rows: u64,
+    pub board_summary: String,
+    pub run_dir: String,
+}
+
+pub fn insert_group_run(db: &Connection, g: &GroupRow) -> Result<i64> {
+    db.execute(
+        "INSERT INTO group_runs (started_at, group_id, arm, board, provider, engine, model, label,
+            harness_rev, group_commit, repeat, status, success, tickets, tickets_passed, merged,
+            conflicts, empty_branches, conflicted_files, merge_check_ok, helper_branches,
+            shared_files, hunk_overlaps, input_tokens, output_tokens, cache_read_tokens, cost_usd,
+            wall_secs, board_calls, board_tables, board_rows, board_summary, run_dir)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+            ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)",
+        params![
+            g.started_at,
+            g.group_id,
+            g.arm,
+            g.board,
+            g.provider,
+            g.engine,
+            g.model,
+            g.label,
+            g.harness_rev,
+            g.group_commit,
+            g.repeat,
+            g.status,
+            g.success,
+            g.tickets as i64,
+            g.tickets_passed as i64,
+            g.merged as i64,
+            g.conflicts as i64,
+            g.empty_branches as i64,
+            g.conflicted_files.join(","),
+            g.merge_check_ok,
+            g.helper_branches as i64,
+            g.shared_files as i64,
+            g.hunk_overlaps as i64,
+            g.input_tokens as i64,
+            g.output_tokens as i64,
+            g.cache_read_tokens as i64,
+            g.cost_usd,
+            g.wall_secs,
+            g.board_calls as i64,
+            g.board_tables as i64,
+            g.board_rows as i64,
+            g.board_summary,
+            g.run_dir,
         ],
     )?;
     Ok(db.last_insert_rowid())
@@ -180,7 +340,7 @@ fn summaries(db: &Connection, label: &str) -> Result<Vec<(String, String, Summar
                 THEN CAST(SUM(cache_read_tokens) AS REAL) / SUM(input_tokens + cache_read_tokens)
             END,
             AVG(subagents), GROUP_CONCAT(DISTINCT harness_rev)
-         FROM runs WHERE label = ?1 AND status != 'error'
+         FROM runs WHERE label = ?1 AND status != 'error' AND group_run_id IS NULL
          GROUP BY task, provider ORDER BY task, provider",
     )?;
     let rows = stmt.query_map([label], |r| {
@@ -305,8 +465,151 @@ fn line(name: &str, provider: &str, a: &Option<Summary>, b: &Option<Summary>) ->
     )
 }
 
-/// The comparison as a plain-text table (means per run).
+/// The comparison as plain-text tables (means per run): tasks, then
+/// groups when either label has group runs.
 pub fn report(db: &Connection, base: &str, other: &str) -> Result<String> {
+    let groups = group_report(db, base, other)?;
+    let tasks = match compare(db, base, other) {
+        Ok(_) => Some(task_report(db, base, other)?),
+        Err(e) if groups.is_none() => return Err(e),
+        Err(_) => None,
+    };
+    Ok([tasks, groups]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n\n"))
+}
+
+/// Means of one label's runs of one group on one provider.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GroupSummary {
+    pub runs: u64,
+    pub successes: u64,
+    pub tickets: f64,
+    pub tickets_passed: f64,
+    pub conflicts: f64,
+    /// Runs where more than one branch wrote the shared helper.
+    pub duplicated: u64,
+    pub hunk_overlaps: f64,
+    pub cost_usd: Option<f64>,
+    pub output_tokens: f64,
+    pub wall_secs: f64,
+    /// Runs where some session ran sqlite3.
+    pub board_used: u64,
+    pub board_calls: f64,
+}
+
+fn group_summaries(db: &Connection, label: &str) -> Result<Vec<(String, String, GroupSummary)>> {
+    let mut stmt = db.prepare(
+        "SELECT group_id, provider, COUNT(*), SUM(success), AVG(tickets), AVG(tickets_passed),
+            AVG(conflicts), SUM(helper_branches > 1), AVG(hunk_overlaps), AVG(cost_usd),
+            AVG(output_tokens), AVG(wall_secs), SUM(board_calls > 0), AVG(board_calls)
+         FROM group_runs WHERE label = ?1 AND status != 'error'
+         GROUP BY group_id, provider ORDER BY group_id, provider",
+    )?;
+    let rows = stmt.query_map([label], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            GroupSummary {
+                runs: r.get::<_, i64>(2)? as u64,
+                successes: r.get::<_, i64>(3)? as u64,
+                tickets: r.get(4)?,
+                tickets_passed: r.get(5)?,
+                conflicts: r.get(6)?,
+                duplicated: r.get::<_, i64>(7)? as u64,
+                hunk_overlaps: r.get(8)?,
+                cost_usd: r.get(9)?,
+                output_tokens: r.get(10)?,
+                wall_secs: r.get(11)?,
+                board_used: r.get::<_, i64>(12)? as u64,
+                board_calls: r.get(13)?,
+            },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Groups of `base` against `other`; `None` when neither has a group run.
+pub fn group_report(db: &Connection, base: &str, other: &str) -> Result<Option<String>> {
+    let a = group_summaries(db, base)?;
+    let b = group_summaries(db, other)?;
+    if a.is_empty() && b.is_empty() {
+        return Ok(None);
+    }
+    let mut keys: Vec<(String, String)> = a
+        .iter()
+        .chain(&b)
+        .map(|(g, p, _)| (g.clone(), p.clone()))
+        .collect();
+    keys.sort();
+    keys.dedup();
+    let find = |v: &[(String, String, GroupSummary)], g: &str, p: &str| {
+        v.iter()
+            .find(|(vg, vp, _)| vg == g && vp == p)
+            .map(|(_, _, s)| s.clone())
+    };
+    let mut out = vec![
+        format!("groups: {base} → {other} (means per group run)"),
+        format!(
+            "{:<20} {:<10} {:>9} {:>13} {:>13} {:>9} {:>11} {:>17} {:>15} {:>13} {:>9} {:>13}",
+            "group",
+            "provider",
+            "success",
+            "tickets ok",
+            "conflicts",
+            "dup",
+            "overlaps",
+            "cost",
+            "output tok",
+            "wall",
+            "board",
+            "board calls"
+        ),
+    ];
+    for (g, p) in keys {
+        let (sa, sb) = (find(&a, &g, &p), find(&b, &g, &p));
+        let pair = |f: &dyn Fn(&GroupSummary) -> String| {
+            format!(
+                "{} → {}",
+                sa.as_ref().map_or("-".into(), f),
+                sb.as_ref().map_or("-".into(), f)
+            )
+        };
+        out.push(format!(
+            "{g:<20} {p:<10} {:>9} {:>13} {:>13} {:>9} {:>11} {:>17} {:>15} {:>13} {:>9} {:>13}",
+            pair(&|s| format!("{}/{}", s.successes, s.runs)),
+            pair(&|s| format!("{:.1}/{:.0}", s.tickets_passed, s.tickets)),
+            pair(&|s| format!("{:.1}", s.conflicts)),
+            pair(&|s| format!("{}/{}", s.duplicated, s.runs)),
+            pair(&|s| format!("{:.1}", s.hunk_overlaps)),
+            pair(&|s| s.cost_usd.map_or("?".into(), |c| format!("${c:.3}"))),
+            pair(&|s| format!("{:.0}", s.output_tokens)),
+            pair(&|s| format!("{:.0}s", s.wall_secs)),
+            pair(&|s| format!("{}/{}", s.board_used, s.runs)),
+            pair(&|s| format!("{:.1}", s.board_calls)),
+        ));
+    }
+    out.push(
+        "conflicts: branches that conflicted on merge; dup: runs where several branches wrote the shared helper; overlaps: overlapping hunk pairs between branches; board: runs where a session ran sqlite3".into(),
+    );
+    for label in [base, other] {
+        let errors: i64 = db.query_row(
+            "SELECT COUNT(*) FROM group_runs WHERE label = ?1 AND status = 'error'",
+            [label],
+            |r| r.get(0),
+        )?;
+        if errors > 0 {
+            out.push(format!(
+                "{label}: {errors} group run(s) left out: the runner failed (see error.txt in their run dirs)"
+            ));
+        }
+    }
+    Ok(Some(out.join("\n")))
+}
+
+fn task_report(db: &Connection, base: &str, other: &str) -> Result<String> {
     let rows = compare(db, base, other)?;
     let mut out = vec![
         format!("{base} → {other} (means per run)"),
@@ -335,7 +638,8 @@ pub fn report(db: &Connection, base: &str, other: &str) -> Result<String> {
     out.push(revs(other, true));
     for label in [base, other] {
         let errors: i64 = db.query_row(
-            "SELECT COUNT(*) FROM runs WHERE label = ?1 AND status = 'error'",
+            "SELECT COUNT(*) FROM runs WHERE label = ?1 AND status = 'error'
+             AND group_run_id IS NULL",
             [label],
             |r| r.get(0),
         )?;
@@ -445,6 +749,8 @@ mod tests {
             tool_calls: 3,
             session_id: None,
             run_dir: "/tmp".into(),
+            board_calls: 0,
+            group_run_id: None,
         }
     }
 
@@ -475,6 +781,75 @@ mod tests {
         assert!(text.contains("new: 1 run(s) left out"), "{text}");
         assert!(compare(&db, "x", "y").is_err());
         assert_eq!(labels(&db).unwrap().len(), 1);
+    }
+
+    fn group(label: &str, success: bool, helper_branches: u64, board_calls: u64) -> GroupRow {
+        GroupRow {
+            started_at: now(),
+            group_id: "g".into(),
+            arm: "e1".into(),
+            board: "on".into(),
+            provider: "deepseek".into(),
+            label: label.into(),
+            status: if success { "ok" } else { "failed" }.into(),
+            success,
+            tickets: 4,
+            tickets_passed: if success { 4 } else { 3 },
+            conflicts: if success { 0 } else { 1 },
+            helper_branches,
+            hunk_overlaps: 2,
+            cost_usd: Some(0.5),
+            output_tokens: 1000,
+            wall_secs: 60.0,
+            board_calls,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn group_runs_report_beside_tasks_and_stay_out_of_task_totals() {
+        let db = open(Path::new(":memory:")).unwrap();
+        let off = insert_group_run(&db, &group("off", false, 2, 0)).unwrap();
+        insert_group_run(&db, &group("on", true, 1, 5)).unwrap();
+        insert_group_run(&db, &group("on", true, 1, 0)).unwrap();
+        let mut ticket = row("g/t1", "off", true, 0.1, 0);
+        ticket.group_run_id = Some(off);
+        insert_run(&db, &ticket).unwrap();
+        // Only group runs: the task table is left out, the group one shows.
+        let text = report(&db, "off", "on").unwrap();
+        assert!(!text.contains("TOTAL"), "{text}");
+        assert!(text.contains("0/1 → 2/2"), "{text}");
+        assert!(text.contains("1/1 → 0/2"), "{text}"); // duplicated helper
+        assert!(text.contains("0/1 → 1/2"), "{text}"); // board used
+        assert!(text.contains("3.0/4 → 4.0/4"), "{text}");
+        // With task runs too, both tables.
+        insert_run(&db, &row("t1", "on", true, 0.01, 0)).unwrap();
+        let text = report(&db, "off", "on").unwrap();
+        assert!(text.contains("TOTAL") && text.contains("groups:"), "{text}");
+        assert!(!text.contains("g/t1"), "{text}");
+        assert!(report(&db, "x", "y").is_err());
+    }
+
+    #[test]
+    fn old_databases_get_the_new_columns() {
+        let dir = std::env::temp_dir().join(format!("agentex-eval-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("old.sqlite");
+        let _ = std::fs::remove_file(&path);
+        {
+            let old = Connection::open(&path).unwrap();
+            let first = SCHEMA.split("CREATE INDEX").next().unwrap();
+            old.execute_batch(first).unwrap();
+        }
+        let db = open(&path).unwrap();
+        insert_run(&db, &row("t1", "x", true, 0.0, 0)).unwrap();
+        let calls: i64 = db
+            .query_row("SELECT board_calls FROM runs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(calls, 0);
+        drop(db);
+        open(&path).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

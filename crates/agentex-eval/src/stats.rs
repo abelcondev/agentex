@@ -20,6 +20,9 @@ pub struct SessionStats {
     /// main session's usage.
     pub subagents: u64,
     pub tool_calls: u64,
+    /// `bash` calls that run `sqlite3`: how much the session used the
+    /// coordination board (issue #228).
+    pub board_calls: u64,
     /// Every text the main agent wrote, in order.
     pub answer: String,
 }
@@ -45,10 +48,18 @@ pub fn stats(session: &Session) -> SessionStats {
     for m in &session.history {
         for b in &m.content {
             match b {
-                Block::ToolUse { name, .. } => {
+                Block::ToolUse { name, input, .. } => {
                     s.tool_calls += 1;
                     if name == agentex_core::tools::AGENT_TOOL {
                         s.subagents += 1;
+                    }
+                    if name.eq_ignore_ascii_case("bash")
+                        && input
+                            .get("command")
+                            .and_then(|c| c.as_str())
+                            .is_some_and(|c| c.contains("sqlite3"))
+                    {
+                        s.board_calls += 1;
                     }
                 }
                 Block::Text { text } if m.role == Role::Assistant => texts.push(text.as_str()),
@@ -124,7 +135,8 @@ mod tests {
                     {"type": "text", "text": "Looking."},
                     {"type": "tool_use", "id": "a", "name": "agent", "input": {}},
                     {"type": "tool_use", "id": "b", "name": "agent", "input": {}},
-                    {"type": "tool_use", "id": "c", "name": "bash", "input": {}}
+                    {"type": "tool_use", "id": "c", "name": "bash", "input": {}},
+                    {"type": "tool_use", "id": "d", "name": "bash", "input": {"command": "sqlite3 -cmd '.timeout 5000' b.db .tables"}}
                 ]},
                 {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "a", "content": "x"}]},
                 {"role": "assistant", "content": [{"type": "text", "text": "It is child_mode."}]}
@@ -133,7 +145,8 @@ mod tests {
         let session: Session = serde_json::from_value(json).unwrap();
         let s = stats(&session);
         assert_eq!(s.subagents, 2);
-        assert_eq!(s.tool_calls, 3);
+        assert_eq!(s.tool_calls, 4);
+        assert_eq!(s.board_calls, 1);
         assert_eq!(s.answer, "Looking.\n\nIt is child_mode.");
         assert_eq!(s.cache_hit_rate(), Some(0.75));
         assert_eq!(s.model, "deepseek-flash");

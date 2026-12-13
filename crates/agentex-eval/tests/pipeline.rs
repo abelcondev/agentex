@@ -7,90 +7,12 @@
 
 #![cfg(unix)]
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod common;
+
+use std::path::Path;
 
 use agentex_eval::{db, run};
-
-fn sse(delta: &str, finish: &str) -> String {
-    format!(
-        "data: {{\"choices\":[{{\"index\":0,\"delta\":{delta},\"finish_reason\":null}}]}}\n\n\
-         data: {{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"{finish}\"}}]}}\n\n\
-         data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":1000,\"completion_tokens\":50,\"prompt_cache_hit_tokens\":800}}}}\n\n\
-         data: [DONE]\n\n"
-    )
-}
-
-fn read_body(sock: &mut TcpStream) -> String {
-    let mut reader = BufReader::new(sock);
-    let mut length = 0;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
-            break;
-        }
-        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = v.trim().parse().unwrap_or(0);
-        }
-    }
-    let mut body = vec![0; length];
-    let _ = reader.read_exact(&mut body);
-    String::from_utf8_lossy(&body).into_owned()
-}
-
-/// Asks for one bash call, then answers once it has a tool result.
-fn mock_provider() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    std::thread::spawn(move || {
-        for mut sock in listener.incoming().flatten() {
-            let body = read_body(&mut sock);
-            let reply = if body.contains("\"role\":\"tool\"") {
-                sse(
-                    r#"{"content":"Done. The setting is AGENTEX_DATA_DIR."}"#,
-                    "stop",
-                )
-            } else {
-                sse(
-                    r#"{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"bash","arguments":"{\"command\":\"echo fixed > out.txt\"}"}}]}"#,
-                    "tool_calls",
-                )
-            };
-            let head =
-                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
-            let _ = sock.write_all(head.as_bytes());
-            let _ = sock.write_all(reply.as_bytes());
-        }
-    });
-    url
-}
-
-fn agentex_bin() -> Option<PathBuf> {
-    // The test runs from target/<profile>/deps/ or, with cargo's newer
-    // layout, deeper under target/<profile>/build/: the first ancestor
-    // holding the binary.
-    let exe = std::env::current_exe().ok()?;
-    exe.ancestors()
-        .skip(1)
-        .take(6)
-        .map(|dir| dir.join("agentex"))
-        .find(|bin| bin.is_file())
-}
-
-fn git(dir: &Path, args: &[&str]) {
-    let ok = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-        .args(args)
-        .output()
-        .unwrap()
-        .status
-        .success();
-    assert!(ok, "git {args:?}");
-}
+use common::{agentex_bin, git, head, mock_provider};
 
 #[test]
 fn runs_a_task_end_to_end_with_a_mock_provider() {
@@ -106,13 +28,7 @@ fn runs_a_task_end_to_end_with_a_mock_provider() {
     std::fs::write(repo.join("README"), "hi\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "init"]);
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["rev-parse", "HEAD"])
-        .output()
-        .unwrap();
-    let commit = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let commit = head(&repo);
 
     let evals = root.join("evals");
     std::fs::create_dir_all(&evals).unwrap();

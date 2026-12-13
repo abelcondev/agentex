@@ -49,7 +49,7 @@ pub struct RunOptions {
 pub type RunResult = RunRow;
 
 /// `name` with `[^A-Za-z0-9._-]` replaced, for paths.
-fn slug(name: &str) -> String {
+pub(crate) fn slug(name: &str) -> String {
     name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
@@ -61,7 +61,7 @@ fn slug(name: &str) -> String {
         .collect()
 }
 
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -147,7 +147,7 @@ pub fn strip_agent_models(config: &str) -> Result<String> {
 
 /// Runs `script` with bash in `dir`, output to `log`, with a deadline.
 /// Returns its status (None when killed at the deadline) and its time.
-fn shell(
+pub(crate) fn shell(
     script: &str,
     dir: &Path,
     log: &Path,
@@ -159,7 +159,7 @@ fn shell(
     spawn_logged(cmd, dir, log, env, timeout)
 }
 
-fn spawn_logged(
+pub(crate) fn spawn_logged(
     mut cmd: Command,
     dir: &Path,
     log: &Path,
@@ -221,13 +221,13 @@ fn forbidden_data_dirs() -> Vec<PathBuf> {
 }
 
 pub struct Runner<'a> {
-    opts: &'a RunOptions,
-    file: TaskFile,
+    pub(crate) opts: &'a RunOptions,
+    pub(crate) file: TaskFile,
     rev: String,
     engine: String,
     config_text: String,
     target_dir: PathBuf,
-    warmed: HashSet<String>,
+    pub(crate) warmed: HashSet<String>,
 }
 
 impl<'a> Runner<'a> {
@@ -349,7 +349,7 @@ impl<'a> Runner<'a> {
     }
 
     /// The run's data and config dirs, fresh copies.
-    fn isolate(&self, run_dir: &Path) -> Result<(PathBuf, PathBuf, HashSet<String>)> {
+    pub(crate) fn isolate(&self, run_dir: &Path) -> Result<(PathBuf, PathBuf, HashSet<String>)> {
         let data = run_dir.join("data");
         match &self.opts.data_source {
             Some(source) => copy_dir(source, &data)?,
@@ -415,6 +415,8 @@ impl<'a> Runner<'a> {
                     tool_calls: 0,
                     session_id: None,
                     run_dir: run_dir.to_string_lossy().into_owned(),
+                    board_calls: 0,
+                    group_run_id: None,
                 }
             }
         };
@@ -538,6 +540,8 @@ impl<'a> Runner<'a> {
             tool_calls: s.tool_calls,
             session_id: (!s.session_id.is_empty()).then(|| s.session_id.clone()),
             run_dir: run_dir.to_string_lossy().into_owned(),
+            board_calls: s.board_calls,
+            group_run_id: None,
         })
     }
 

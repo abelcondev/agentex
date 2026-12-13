@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use agentex_eval::{db, run, verify};
+use agentex_eval::{db, group, run, verify};
 use anyhow::{Context, Result, bail};
 
 const HELP: &str = "agentex-eval: eval runner for the agentex harness (docs/evals.md)
@@ -12,7 +12,9 @@ agentex-eval run --provider NAME --label LABEL [--model ID] [--repeat N]
                  [--only ID,ID] [--tasks FILE] [--note TEXT] [--agentex BIN]
                  [--harness-rev REV] [--repo DIR] [--work DIR] [--data-source DIR]
                  [--config-source DIR] [--keep-agent-models] [--keep] [--dry-run]
-agentex-eval report BASE_LABEL OTHER_LABEL
+agentex-eval group --provider NAME --label LABEL [--board on|off] [--arm e1] [--only GROUP,GROUP]
+                 and the same other flags as run
+agentex-eval report BASE_LABEL OTHER_LABEL      tasks, and groups when there are group runs
 agentex-eval labels
 agentex-eval verified COMMIT --by tests|verify|review|none [--detail TEXT] [--repo DIR]
 agentex-eval scan [RANGE] [--repo DIR]         record Verified-by: trailers (default HEAD~50..HEAD)
@@ -102,10 +104,13 @@ fn real_main() -> Result<()> {
         None => repo_root(&cwd).unwrap_or(cwd.clone()),
     };
     match command.as_str() {
-        "run" => cmd_run(&args, &repo, db_path),
+        "run" => cmd_run(&args, &repo, db_path, false),
+        "group" => cmd_run(&args, &repo, db_path, true),
         "report" => {
             let [base, other] = args.positional.as_slice() else {
-                bail!("usage: agentex-eval report BASE_LABEL OTHER_LABEL");
+                bail!("usage: agentex-eval group --provider NAME --label LABEL [--board on|off] [--arm e1] [--only GROUP,GROUP]
+                 and the same other flags as run
+agentex-eval report BASE_LABEL OTHER_LABEL      tasks, and groups when there are group runs");
             };
             println!("{}", db::report(&db::open(&db_path)?, base, other)?);
             Ok(())
@@ -163,20 +168,37 @@ fn real_main() -> Result<()> {
     }
 }
 
-fn cmd_run(args: &Args, repo: &Path, db_path: PathBuf) -> Result<()> {
+/// `run` (tasks) or, with `groups`, `group`.
+fn cmd_run(args: &Args, repo: &Path, db_path: PathBuf, groups: bool) -> Result<()> {
     let repeat = match args.get("repeat") {
         Some(n) => n.parse().context("--repeat")?,
         None => 1,
     };
     let exe = std::env::current_exe()?;
+    let only: Vec<String> = args
+        .get("only")
+        .map(|s| s.split(',').map(|t| t.trim().to_string()).collect())
+        .unwrap_or_default();
+    let group_opts = group::GroupOptions {
+        only: if groups { only.clone() } else { Vec::new() },
+        board: group::Board::parse(args.get("board").unwrap_or("on"))?,
+        arm: args.get("arm").unwrap_or("e1").to_string(),
+    };
+    if !groups && (args.get("board").is_some() || args.get("arm").is_some()) {
+        bail!("--board and --arm are for `agentex-eval group`");
+    }
+    if groups && !group::ARMS.contains(&group_opts.arm.as_str()) {
+        bail!(
+            "arm {} is not supported yet (only {})",
+            group_opts.arm,
+            group::ARMS.join(", ")
+        );
+    }
     let opts = run::RunOptions {
         tasks_file: args
             .path("tasks")
             .unwrap_or_else(|| repo.join("evals/tasks.toml")),
-        only: args
-            .get("only")
-            .map(|s| s.split(',').map(|t| t.trim().to_string()).collect())
-            .unwrap_or_default(),
+        only: if groups { Vec::new() } else { only },
         provider: args.require("provider")?.to_string(),
         model: args.get("model").map(String::from),
         label: args.require("label")?.to_string(),
@@ -200,6 +222,9 @@ fn cmd_run(args: &Args, repo: &Path, db_path: PathBuf) -> Result<()> {
         }),
         keep: args.has("--keep"),
     };
+    if groups {
+        return cmd_group(&opts, &group_opts, args.has("--dry-run"));
+    }
     if args.has("--dry-run") {
         let runner = run::Runner::new(&opts)?;
         println!(
@@ -226,6 +251,45 @@ fn cmd_run(args: &Args, repo: &Path, db_path: PathBuf) -> Result<()> {
     let cost: f64 = results.iter().filter_map(|r| r.cost_usd).sum();
     println!(
         "{ok}/{} succeeded, ${cost:.4} estimated, label {}",
+        results.len(),
+        opts.label
+    );
+    Ok(())
+}
+
+fn cmd_group(opts: &run::RunOptions, g: &group::GroupOptions, dry_run: bool) -> Result<()> {
+    if dry_run {
+        let runner = run::Runner::new(opts)?;
+        println!(
+            "provider {} ({}), arm {}, board {}, harness {}, label {}, agentex {}",
+            opts.provider,
+            runner.engine(),
+            g.arm,
+            g.board.name(),
+            runner.rev(),
+            opts.label,
+            opts.agentex.display()
+        );
+        let file = agentex_eval::tasks::TaskFile::load(&opts.tasks_file)?;
+        for group in file.select_groups(&g.only)? {
+            println!(
+                "  {:<28} {} ticket(s) x{} at {}",
+                group.id,
+                group.tickets.len(),
+                opts.repeat,
+                file.group_commit(group)
+            );
+            for t in &group.tickets {
+                println!("    {}", t.id);
+            }
+        }
+        return Ok(());
+    }
+    let results = group::run_groups(opts, g)?;
+    let ok = results.iter().filter(|r| r.success).count();
+    let cost: f64 = results.iter().filter_map(|r| r.cost_usd).sum();
+    println!(
+        "{ok}/{} group run(s) succeeded, ${cost:.4} estimated, label {}",
         results.len(),
         opts.label
     );
