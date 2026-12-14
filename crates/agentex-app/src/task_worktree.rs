@@ -29,8 +29,18 @@ pub(crate) struct WorktreeDraft {
     creating: Option<u64>,
     /// Why the last attempt failed.
     error: Option<String>,
-    /// The branch's name, when not made from the first prompt (an issue's).
-    pub(crate) branch: Option<String>,
+    /// An issue's branch, and the prompt it is for: used only when that
+    /// prompt is the one sent, else the branch is made from the prompt.
+    pub(crate) issue: Option<(String, String)>,
+}
+
+/// The name of a new worktree's branch for first prompt `text`: the issue's
+/// branch when `text` is still the issue's prompt, else the prompt's slug.
+pub(crate) fn draft_branch(issue: Option<&(String, String)>, text: &str) -> String {
+    match issue {
+        Some((branch, prompt)) if prompt.trim() == text.trim() => branch.clone(),
+        _ => task_wt::slug(text),
+    }
 }
 
 impl AgentexApp {
@@ -100,7 +110,7 @@ impl AgentexApp {
             base: None,
             creating: None,
             error: None,
-            branch: None,
+            issue: None,
         });
         // Said in the strip: no claim of origin/main where it falls back.
         let session = self.session_id.clone();
@@ -152,7 +162,7 @@ impl AgentexApp {
         draft.creating = Some(id);
         draft.error = None;
         let project = draft.project.clone();
-        let name = draft.branch.clone().unwrap_or_else(|| task_wt::slug(&text));
+        let name = draft_branch(draft.issue.as_ref(), &text);
         let made = cx.background_executor().spawn(async move {
             let root = agentex_core::config::worktrees_dir();
             task_wt::create_named(&project, &name, root.as_deref())
@@ -318,22 +328,21 @@ impl AgentexApp {
     }
 
     /// Whether the open chat is the project's local chat, which doesn't
-    /// change files ([`issues::local_read_only`]); a fresh chat set to make
-    /// a worktree counts as one.
+    /// change files, as its agent decides it ([`issues::local_read_only`]);
+    /// a fresh chat set to make a worktree is not.
     pub(crate) fn local_read_only(&self) -> bool {
-        let worktree =
-            self.worktree_draft().is_some() || self.worktrees.linked(&self.cwd).is_some();
-        let on_branch = |b: &String| !b.is_empty();
-        let git = self
-            .git_header
-            .as_ref()
-            .is_some_and(|(cwd, h)| cwd == &self.cwd && on_branch(&h.branch))
-            || self
-                .worktrees
-                .info(&self.cwd)
-                .and_then(|f| f.branch.as_ref())
-                .is_some_and(on_branch);
-        issues::local_read_only(worktree, git, self.local_edits_allowed())
+        self.worktree_draft().is_none()
+            && issues::local_read_only(self.main_checkout(), self.local_edits_allowed())
+    }
+
+    /// Whether the open folder is its project's main checkout (not a linked
+    /// worktree, not outside git); read once per folder.
+    fn main_checkout(&self) -> bool {
+        *self
+            .main_checkout
+            .borrow_mut()
+            .entry(self.cwd.clone())
+            .or_insert_with(|| agentex_core::worktree::is_main_checkout(&self.cwd))
     }
 
     /// Whether the user lets a session on the open folder's project's main
@@ -735,7 +744,7 @@ fn short_branch(branch: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ending, checkout_icon, end_task_lines, short_branch};
+    use super::{Ending, checkout_icon, draft_branch, end_task_lines, short_branch};
     use crate::icons::Lucide;
     use agentex_core::worktree::EndCheck;
     use std::path::PathBuf;
@@ -809,5 +818,21 @@ mod tests {
     fn worktrees_and_local_folders_have_their_own_icons() {
         assert!(matches!(checkout_icon(true), Lucide::FolderGit));
         assert!(matches!(checkout_icon(false), Lucide::Monitor));
+    }
+
+    #[test]
+    fn the_issue_branch_is_used_only_for_the_issue_prompt() {
+        let issue = (
+            "fix-it-287".to_string(),
+            "Work on GitHub issue #287: Fix it".to_string(),
+        );
+        assert_eq!(
+            draft_branch(Some(&issue), "Work on GitHub issue #287: Fix it"),
+            "fix-it-287"
+        );
+        // The composer's text was replaced: the branch is the new task's.
+        let other = draft_branch(Some(&issue), "Rename the sidebar");
+        assert_ne!(other, "fix-it-287");
+        assert_eq!(other, draft_branch(None, "Rename the sidebar"));
     }
 }

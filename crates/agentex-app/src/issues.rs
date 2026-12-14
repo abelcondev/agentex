@@ -589,11 +589,12 @@ pub(crate) fn work_prompt(number: u64, title: &str, body: Option<&str>, comments
     text
 }
 
-/// Whether a chat is the project's local chat, which doesn't change files:
-/// it is on a git checkout (`git`) that is not a `worktree`, and the user
-/// doesn't allow edits there (`local_edits`).
-pub(crate) fn local_read_only(worktree: bool, git: bool, local_edits: bool) -> bool {
-    !worktree && git && !local_edits
+/// Whether a chat is the project's local chat, which doesn't change files,
+/// as its agent decides it (`Agent::local_read_only`): it runs on the
+/// project's `main_checkout` (not a linked worktree, not outside git), and
+/// the user doesn't allow edits there (`local_edits`).
+pub(crate) fn local_read_only(main_checkout: bool, local_edits: bool) -> bool {
+    main_checkout && !local_edits
 }
 
 /// What "Work on this" does with an issue.
@@ -814,9 +815,10 @@ impl AgentexApp {
         match self.work_on_for(issue.number) {
             WorkOn::Composer => {
                 // A fresh chat set to make a worktree: its branch is the
-                // issue's, so the issue's card finds it.
+                // issue's if this prompt is sent, so the issue's card finds it.
                 if let Some(draft) = self.worktree_draft_mut() {
-                    draft.branch = Some(issue_card::issue_branch(issue.number, &issue.title));
+                    let branch = issue_card::issue_branch(issue.number, &issue.title);
+                    draft.issue = Some((branch, text.clone()));
                 }
                 self.input.update(cx, |s, cx| {
                     s.set_value(text, window, cx);
@@ -1518,23 +1520,19 @@ mod tests {
 
     #[test]
     fn work_on_this_uses_a_worktree_from_the_local_chat() {
-        // The local chat: the project's checkout, edits not allowed there.
-        let local = local_read_only(false, true, false);
+        // The local chat: the project's main checkout, edits not allowed.
+        let local = local_read_only(true, false);
         assert!(local);
         assert_eq!(work_on(local, false), WorkOn::MakeWorktree);
         assert_eq!(work_on(local, true), WorkOn::OpenWorktree);
-        // A worktree's chat does the work: the issue goes in its composer.
-        let worktree = local_read_only(true, true, false);
+        // A worktree's chat (or a folder outside git) does the work: the
+        // issue goes in its composer.
+        let worktree = local_read_only(false, false);
         assert_eq!(work_on(worktree, false), WorkOn::Composer);
         assert_eq!(work_on(worktree, true), WorkOn::Composer);
-        // So does the local chat when the project allows edits there, and a
-        // folder outside git.
+        // So does the local chat when the project allows edits there.
         assert_eq!(
-            work_on(local_read_only(false, true, true), false),
-            WorkOn::Composer
-        );
-        assert_eq!(
-            work_on(local_read_only(false, false, false), false),
+            work_on(local_read_only(true, true), false),
             WorkOn::Composer
         );
     }

@@ -309,7 +309,7 @@ impl AgentexApp {
         }
         self.new_worktree_task(Some(project), window, cx);
         if let Some(draft) = self.worktree_draft_mut() {
-            draft.branch = Some(issue_branch(number, title));
+            draft.issue = Some((issue_branch(number, title), prompt.clone()));
         }
         self.create_task_worktree(prompt, window, cx);
     }

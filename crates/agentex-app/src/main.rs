@@ -233,6 +233,9 @@ struct AgentexApp {
     /// checkout change files (`local_edits`), for the composer's chip; read
     /// once per folder, again after a settings change.
     local_edits: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
+    /// Per folder, whether it is its project's main checkout (see
+    /// `local_read_only`); read once per folder.
+    main_checkout: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
     git_header_pending: bool,
     git_menu_pending: bool,
     /// Tasks deleted while their agent still worked: a cancelled turn saves
@@ -473,6 +476,7 @@ impl AgentexApp {
             git_cwd: None,
             git_header: None,
             local_edits: Default::default(),
+            main_checkout: Default::default(),
             git_header_pending: false,
             git_menu_pending: false,
             deleting: Default::default(),
