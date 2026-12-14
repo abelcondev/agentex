@@ -38,16 +38,18 @@ pub(crate) fn filed_by(item: &Item) -> Vec<FiledIssue> {
     }
 }
 
-/// The issues `command` filed, from its `output`: when it runs
-/// `gh issue create`, every issue link alone on its line (as gh prints the
-/// new issue's), in order and each once. A link inside other text (an
-/// error, an echoed body) is not one.
+/// The issues `command` filed, from its `output`: the issue links alone on
+/// their line (as gh prints the new issue's), in order and each once, at
+/// most one per `gh issue create` in the command (a later `gh issue list`
+/// prints existing ones). A link inside other text (an error, an echoed
+/// body) is not one.
 pub(crate) fn filed_issues(command: &str, output: &str) -> Vec<FiledIssue> {
-    if !creates_issue(command) {
-        return Vec::new();
-    }
+    let calls = issue_creates(command);
     let mut filed: Vec<FiledIssue> = Vec::new();
     for issue in output.lines().filter_map(issue_link) {
+        if filed.len() == calls {
+            break;
+        }
         if !filed.contains(&issue) {
             filed.push(issue);
         }
@@ -55,17 +57,21 @@ pub(crate) fn filed_issues(command: &str, output: &str) -> Vec<FiledIssue> {
     filed
 }
 
-/// Whether `command` runs `gh issue create` (also with flags before
-/// `issue`, such as `gh -R owner/repo issue create`).
-fn creates_issue(command: &str) -> bool {
-    let words = shell_words(command);
-    (0..words.len()).any(|i| {
-        words[i] == "gh"
-            && words[i + 1..]
-                .windows(2)
-                .take(4)
-                .any(|pair| pair == ["issue", "create"])
-    })
+/// How many times `command` runs `gh issue create` (also with flags before
+/// `issue`, such as `gh -R owner/repo issue create`), word by word: quotes
+/// aren't read, so a stray apostrophe can't hide a call, and one in a
+/// quoted string counts too.
+fn issue_creates(command: &str) -> usize {
+    let words: Vec<&str> = command.split_whitespace().collect();
+    (0..words.len())
+        .filter(|&i| {
+            words[i] == "gh"
+                && words[i + 1..]
+                    .windows(2)
+                    .take(4)
+                    .any(|pair| pair == ["issue", "create"])
+        })
+        .count()
 }
 
 /// The issue `line` is the link of (`https://<host>/<owner>/<repo>/issues/<n>`,
@@ -85,65 +91,6 @@ fn issue_link(line: &str) -> Option<FiledIssue> {
         }
         _ => None,
     }
-}
-
-/// A shell command's words, with quotes removed: enough for telling what
-/// it runs, not for running anything.
-fn shell_words(command: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut chars = command.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\'' => {
-                in_word = true;
-                for ch in chars.by_ref() {
-                    if ch == '\'' {
-                        break;
-                    }
-                    word.push(ch);
-                }
-            }
-            '"' => {
-                in_word = true;
-                while let Some(ch) = chars.next() {
-                    match ch {
-                        '"' => break,
-                        '\\' => match chars.next() {
-                            Some(e @ ('"' | '\\' | '$' | '`')) => word.push(e),
-                            Some(e) => {
-                                word.push('\\');
-                                word.push(e);
-                            }
-                            None => {}
-                        },
-                        ch => word.push(ch),
-                    }
-                }
-            }
-            '\\' => {
-                in_word = true;
-                if let Some(ch) = chars.next() {
-                    word.push(ch);
-                }
-            }
-            c if c.is_whitespace() || matches!(c, ';' | '|' | '&') => {
-                if in_word {
-                    words.push(std::mem::take(&mut word));
-                    in_word = false;
-                }
-            }
-            c => {
-                in_word = true;
-                word.push(c);
-            }
-        }
-    }
-    if in_word {
-        words.push(word);
-    }
-    words
 }
 
 /// The branch an issue's worktree gets: its title's slug, then its number
@@ -448,7 +395,18 @@ mod tests {
         assert_eq!(numbers("cd repo && gh issue create -t x -b y", OUT), [287]);
         assert!(numbers("gh issue view 287", OUT).is_empty());
         assert!(numbers("echo gh issue list", OUT).is_empty());
-        assert!(numbers("echo 'gh issue create'", OUT).is_empty());
+        // Existing issues a later command lists make no card.
+        assert_eq!(
+            numbers(
+                "gh issue create -t x -b y && gh issue list --json url --jq '.[].url'",
+                "https://github.com/o/r/issues/5\nhttps://github.com/o/r/issues/3\nhttps://github.com/o/r/issues/2\n",
+            ),
+            [5]
+        );
+        // An apostrophe in a heredoc body doesn't hide the call.
+        let heredoc =
+            "cat > /tmp/body.md <<'EOF'\nIt's broken\nEOF\ngh issue create -t Fix -F /tmp/body.md";
+        assert_eq!(numbers(heredoc, OUT), [287]);
     }
 
     #[test]
