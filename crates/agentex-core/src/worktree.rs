@@ -359,6 +359,13 @@ pub struct Created {
 /// `origin/main`, so a later push makes a branch of its own; it is marked
 /// as a task branch, which lets [`end`] delete it once merged.
 pub fn create(cwd: &Path, text: &str, root: Option<&Path>) -> Result<Created, String> {
+    create_named(cwd, &slug(text), root)
+}
+
+/// [`create`] with the branch named `name` (made unique) rather than after
+/// the task's text: an issue's worktree is named after the issue. `name`
+/// must be a plain branch name, as [`slug`] makes.
+pub fn create_named(cwd: &Path, name: &str, root: Option<&Path>) -> Result<Created, String> {
     let repo = Repo::of(cwd)?;
     let mut note = None;
     let base = if has_origin(cwd) {
@@ -390,7 +397,7 @@ pub fn create(cwd: &Path, text: &str, root: Option<&Path>) -> Result<Created, St
             .ok_or("the project has no parent folder to put worktrees in")?,
     };
     let folder = |branch: &str| root.join(format!("{project}-{branch}"));
-    let branch = unique(&slug(text), |b| branch_taken(cwd, b) || folder(b).exists());
+    let branch = unique(name, |b| branch_taken(cwd, b) || folder(b).exists());
     let path = folder(&branch);
     std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     let path_arg = path.to_string_lossy().into_owned();
@@ -518,6 +525,20 @@ impl EndCheck {
 
     pub fn safe(&self) -> bool {
         self.risks().is_empty()
+    }
+
+    /// Whether ending after `newer` (a check made later, e.g. once the
+    /// worktree's agent was stopped) loses only what this one said would
+    /// be lost: the same risks, ignored files only if there were some, the
+    /// same branch deleted or kept with no more unpushed commits. A user who
+    /// agreed to this check has then agreed to `newer` too.
+    pub fn covers(&self, newer: &EndCheck) -> bool {
+        self.path == newer.path
+            && self.branch == newer.branch
+            && self.risks() == newer.risks()
+            && (self.ignored > 0 || newer.ignored == 0)
+            && self.branch_to_delete() == newer.branch_to_delete()
+            && newer.unpushed <= self.unpushed
     }
 
     /// The branch deleted when the task ends: one agentex made for a task,
@@ -1015,6 +1036,29 @@ mod tests {
         assert_eq!(check.risks(), vec!["1 commit on no branch".to_string()]);
         assert!(end(&check, false).is_err());
         assert!(c.path.is_dir());
+    }
+
+    #[test]
+    fn a_later_check_is_covered_only_when_it_loses_no_more() {
+        let f = Fixture::new("covers");
+        let c = f.create("Covers");
+        let first = check_end(&c.path).unwrap();
+        assert!(first.covers(&check_end(&c.path).unwrap()));
+        // A new commit: the branch is no longer merged, so it is kept.
+        commit(&c.path, "late.txt", "late\n");
+        let committed = check_end(&c.path).unwrap();
+        assert!(!first.covers(&committed));
+        // A new uncommitted change is a new risk.
+        fs::write(c.path.join("new.txt"), "x\n").unwrap();
+        let dirty = check_end(&c.path).unwrap();
+        assert!(!committed.covers(&dirty));
+        // Files git ignores, where there were none, are deleted too.
+        let mut none = first.clone();
+        none.ignored = 0;
+        let mut some = first.clone();
+        some.ignored = 2;
+        assert!(!none.covers(&some));
+        assert!(some.covers(&none));
     }
 
     #[test]
