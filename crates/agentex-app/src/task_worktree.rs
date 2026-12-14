@@ -221,11 +221,17 @@ impl AgentexApp {
         .filter(|b| !b.is_empty());
         let icon = checkout_icon(worktree);
         let path = self.cwd.display().to_string();
+        // The project's local chat: a git checkout that is not a worktree,
+        // where sessions don't change files unless the project allows it.
+        let no_edits = !worktree && branch.is_some() && !self.local_edits_allowed();
         let tooltip = match (draft, &branch) {
             (Some(d), _) => format!(
                 "A new branch from {}, in its own folder",
                 d.base.as_deref().unwrap_or("the main branch")
             ),
+            (None, Some(b)) if no_edits => {
+                format!("{b}\n{path}\nLocal checkout: no edits. Code in a worktree.")
+            }
             (None, Some(b)) => format!("{b}\n{path}"),
             (None, None) => path.clone(),
         };
@@ -236,6 +242,9 @@ impl AgentexApp {
             .tooltip(tooltip);
         if !narrow && let Some(b) = &branch {
             chip = chip.label(short_branch(b, CHIP_BRANCH_CHARS));
+        }
+        if no_edits {
+            chip = chip.child(Icon::new(Lucide::PencilOff).xsmall());
         }
         let this = cx.entity().downgrade();
         let chip = if pick {
@@ -294,6 +303,18 @@ impl AgentexApp {
             })
         };
         chip.into_any_element()
+    }
+
+    /// Whether the open folder's settings let a session on the project's
+    /// main checkout change files (`local_edits`); read once per folder.
+    fn local_edits_allowed(&self) -> bool {
+        *self
+            .local_edits
+            .borrow_mut()
+            .entry(self.cwd.clone())
+            .or_insert_with(|| {
+                agentex_core::Permissions::load(&self.cwd).is_ok_and(|p| p.local_edits)
+            })
     }
 
     /// Over the home composer: the worktree being made, or why it wasn't.

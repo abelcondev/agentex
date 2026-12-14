@@ -225,6 +225,10 @@ struct AgentexApp {
     git_loading: bool,
     git_cwd: Option<PathBuf>,
     git_header: Option<(PathBuf, worktree::GitHeader)>,
+    /// Per folder, whether its settings let a session on the project's main
+    /// checkout change files (`local_edits`), for the composer's chip; read
+    /// once per folder, again after a settings change.
+    local_edits: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
     git_header_pending: bool,
     git_menu_pending: bool,
     /// Tasks deleted while their agent still worked: a cancelled turn saves
@@ -454,6 +458,7 @@ impl AgentexApp {
             git_loading: false,
             git_cwd: None,
             git_header: None,
+            local_edits: Default::default(),
             git_header_pending: false,
             git_menu_pending: false,
             deleting: Default::default(),
@@ -1571,6 +1576,7 @@ impl AgentexApp {
                     }
                     SettingsEvent::DefaultMode(m) => this.config.default_mode = *m,
                     SettingsEvent::Permissions(p) => {
+                        this.local_edits.borrow_mut().clear();
                         this.session.send(Command::SetPermissions(p.clone()))
                     }
                     SettingsEvent::Appearance(look) => {

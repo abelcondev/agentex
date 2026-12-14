@@ -6,7 +6,9 @@ from `set_permission_mode` requests, which it refuses for bypassPermissions
 unless started with `--allow-dangerously-skip-permissions` (or
 `--dangerously-skip-permissions`). Each prompt runs one Bash call (two if
 the prompt says "twice"): outside bypassPermissions it asks with a
-`can_use_tool` request first.
+`can_use_tool` request first. A prompt that says "edit" runs a Write call
+instead, asking first outside bypassPermissions and acceptEdits, as the
+real CLI does, and writes the file if allowed.
 """
 import json
 import sys
@@ -57,32 +59,47 @@ def on_control(msg):
         control_response(rid)
 
 
-def bash_call(key):
+def tool_call(key, name, tool_input, skips):
     tool_id = f"toolu_{key}"
-    tool_input = {"command": "python3 - <<'EOF'\nprint(1)\nEOF"}
     send({"type": "assistant", "parent_tool_use_id": None, "session_id": SESSION,
           "message": {"id": f"msg_{key}", "role": "assistant", "model": "fake",
-                      "content": [{"type": "tool_use", "id": tool_id, "name": "Bash",
+                      "content": [{"type": "tool_use", "id": tool_id, "name": name,
                                    "input": tool_input}]}})
     allowed = True
-    if mode != "bypassPermissions":
+    message = "denied"
+    if mode not in skips:
         rid = f"perm_{key}"
         send({"type": "control_request", "request_id": rid,
-              "request": {"subtype": "can_use_tool", "tool_name": "Bash",
+              "request": {"subtype": "can_use_tool", "tool_name": name,
                           "input": tool_input, "tool_use_id": tool_id,
                           "permission_suggestions": []}})
         while True:
             reply = read()
             if reply.get("type") == "control_response" and \
                     reply["response"].get("request_id") == rid:
-                allowed = reply["response"]["response"].get("behavior") == "allow"
+                answer = reply["response"]["response"]
+                allowed = answer.get("behavior") == "allow"
+                message = answer.get("message", message)
                 break
             if reply.get("type") == "control_request":
                 on_control(reply)
+    if allowed and name == "Write":
+        with open(tool_input["file_path"], "w") as f:
+            f.write(tool_input["content"])
     send({"type": "user", "parent_tool_use_id": None, "session_id": SESSION,
           "message": {"role": "user", "content": [
               {"type": "tool_result", "tool_use_id": tool_id,
-               "content": f"mode={mode}" if allowed else "denied", "is_error": not allowed}]}})
+               "content": f"mode={mode}" if allowed else message, "is_error": not allowed}]}})
+
+
+def bash_call(key):
+    tool_call(key, "Bash", {"command": "python3 - <<'EOF'\nprint(1)\nEOF"},
+              ("bypassPermissions",))
+
+
+def write_call(key):
+    tool_call(key, "Write", {"file_path": "edited.txt", "content": "x"},
+              ("bypassPermissions", "acceptEdits"))
 
 
 def turn(msg):
@@ -91,8 +108,9 @@ def turn(msg):
     uuid = msg.get("uuid")
     send(dict(msg, session_id=SESSION))
     send({"type": "system", "subtype": "init", "session_id": SESSION, "model": "fake"})
-    for n in range(2 if "twice" in json.dumps(msg.get("message")) else 1):
-        bash_call(f"{calls}_{n}")
+    text = json.dumps(msg.get("message"))
+    for n in range(2 if "twice" in text else 1):
+        (write_call if "edit" in text else bash_call)(f"{calls}_{n}")
     send({"type": "assistant", "parent_tool_use_id": None, "session_id": SESSION,
           "message": {"id": f"msg_{calls}b", "role": "assistant", "model": "fake",
                       "content": [{"type": "text", "text": "done"}]}})

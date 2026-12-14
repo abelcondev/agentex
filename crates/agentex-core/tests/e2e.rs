@@ -2305,7 +2305,13 @@ async fn checks_run_only_after_turns_that_changed_files() {
     ));
     let mock = MockProvider::start(replies).await;
     let hooks = Hooks::from_hooks(vec![hook(HookEvent::Check, None, "touch ran")]);
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass).with_hooks(hooks);
+    // A main checkout: edits must be allowed there.
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass)
+        .with_hooks(hooks)
+        .with_permissions(Permissions {
+            local_edits: true,
+            ..Permissions::default()
+        });
     let (agent, events) = run_turn(agent, "look", no_permissions).await;
     assert!(!events.iter().any(|e| e.contains("checks")), "{events:?}");
     assert!(!dir.path().join("ran").exists());
@@ -5269,4 +5275,136 @@ async fn claude_code_switch_to_full_access_mid_turn_takes_at_once() {
         events.contains(&"ok:mode=bypassPermissions".to_string()),
         "{events:?}"
     );
+}
+
+// --- The local chat can't change files (#285) ----------------------------------
+
+/// `dir` as a project's main checkout: a git repository with one commit.
+fn main_checkout(dir: &Path) {
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["commit", "-q", "--allow-empty", "-m", "first"],
+    ] {
+        let ok = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+            .arg(dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
+    }
+}
+
+const LOCAL_REFUSED: &str = "error:Refused: this is the project's local checkout";
+
+#[tokio::test]
+async fn the_local_chat_refuses_edits_and_asks_before_commands_even_in_full_access() {
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    let calls = [
+        ("write", r#"{"path": "new.txt", "content": "x"}"#),
+        ("bash", r#"{"command": "git status --short && git log -1"}"#),
+        ("bash", r#"{"command": "echo x > made.txt"}"#),
+    ];
+    let mock = mock_calls(&calls).await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    assert!(a.local_read_only());
+    // The command that writes is refused by the user.
+    let (_, events) = run_turn(a, "go", |ev, _| {
+        ev.starts_with("ask:").then_some(Decision::Deny)
+    })
+    .await;
+    assert!(
+        events.iter().any(|e| e.starts_with(LOCAL_REFUSED)),
+        "{events:#?}"
+    );
+    assert!(!dir.path().join("new.txt").exists());
+    // Reading runs without asking; the rest asks once, with nothing to
+    // remember, and the model hears why.
+    let asks: Vec<&String> = events.iter().filter(|e| e.starts_with("ask:")).collect();
+    assert_eq!(asks, ["ask:bash:echo x > made.txt [once]"], "{events:#?}");
+    assert!(!dir.path().join("made.txt").exists());
+    assert!(
+        events.iter().any(|e| e.starts_with(
+            "error:The user denied this tool call. This is the project's local checkout"
+        )),
+        "{events:#?}"
+    );
+
+    // The project's setting turns it off.
+    let mock = mock_calls(&calls[..1]).await;
+    let a =
+        agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass).with_permissions(Permissions {
+            local_edits: true,
+            ..Permissions::default()
+        });
+    assert!(!a.local_read_only());
+    let (_, events) = run_turn(a, "go", no_permissions).await;
+    assert!(dir.path().join("new.txt").exists(), "{events:#?}");
+}
+
+#[tokio::test]
+async fn a_folder_outside_git_is_not_a_local_chat() {
+    let dir = TempDir::new();
+    let mock = mock_calls(&[("write", r#"{"path": "new.txt", "content": "x"}"#)]).await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    assert!(!a.local_read_only());
+    run_turn(a, "go", no_permissions).await;
+    assert!(dir.path().join("new.txt").exists());
+}
+
+#[tokio::test]
+async fn a_local_claude_code_session_never_runs_in_full_access() {
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    // Full access: Claude Code is started in `default`, so its edits and
+    // commands come to agentex, which refuses the edit.
+    let agent = mode_claude(&dir, Mode::Bypass);
+    let (agent, events) = run_turn(agent, "edit it", allow_all).await;
+    assert!(!asked(&events), "{events:?}");
+    assert!(
+        events.iter().any(|e| e.starts_with(LOCAL_REFUSED)),
+        "{events:?}"
+    );
+    assert!(!dir.path().join("edited.txt").exists());
+    // A command that isn't known to only read asks, once, and runs in
+    // `default` though the session is in Full access.
+    let (mut agent, events) = run_turn(agent, "run it", allow_all).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("ask:bash:") && e.ends_with("[once]")),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&"ok:mode=default".to_string()),
+        "{events:?}"
+    );
+    // The session keeps its mode: Claude Code's report of `default` is no
+    // switch.
+    assert_eq!(agent.mode, Mode::Bypass);
+
+    // Accept edits runs as `default` too: the edit still comes to agentex.
+    agent.set_mode(Mode::AcceptEdits);
+    let (agent, events) = run_turn(agent, "edit it", allow_all).await;
+    assert!(
+        events.iter().any(|e| e.starts_with(LOCAL_REFUSED)),
+        "{events:?}"
+    );
+    assert!(!dir.path().join("edited.txt").exists());
+
+    // With edits allowed in the project, Full access is Claude Code's own.
+    let mut agent = agent.with_permissions(Permissions {
+        local_edits: true,
+        ..Permissions::default()
+    });
+    agent.set_mode(Mode::Bypass);
+    let (_, events) = run_turn(agent, "edit it", allow_all).await;
+    assert!(!asked(&events), "{events:?}");
+    assert!(
+        events.contains(&"ok:mode=bypassPermissions".to_string()),
+        "{events:?}"
+    );
+    assert!(dir.path().join("edited.txt").exists());
 }

@@ -253,6 +253,28 @@ pub(crate) fn task_key(branch: &str) -> String {
     format!("branch.{branch}.agentex-task")
 }
 
+/// Whether `cwd` is in a project's main checkout: the working tree of a
+/// git repository that is not a linked worktree. A session there is the
+/// project's local chat, which doesn't change files (see
+/// [`crate::permissions::local_command`]). `false` outside git, where
+/// there is no worktree to code in instead, and for a bare repository.
+pub fn is_main_checkout(cwd: &Path) -> bool {
+    let Ok(out) = git(
+        cwd,
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--is-inside-work-tree",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    ) else {
+        return false;
+    };
+    let mut lines = out.lines();
+    lines.next() == Some("true") && lines.next() == lines.next()
+}
+
 /// The branch of the task worktree holding `cwd`: a linked worktree whose
 /// branch [`create`] marked as a task's. `None` for anything else (the
 /// project's own checkout, a worktree the user made, a detached HEAD, no
@@ -721,6 +743,23 @@ pub fn end(check: &EndCheck, force: bool) -> Result<Ended, String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn only_a_repositorys_own_checkout_is_its_main_one() {
+        let dir = std::env::temp_dir().join(format!("agentex-main-co-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (main, wt) = task_fixture(&dir);
+        assert!(is_main_checkout(&main));
+        let sub = main.join("src");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(is_main_checkout(&sub));
+        assert!(!is_main_checkout(&wt));
+        let plain = dir.join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert!(!is_main_checkout(&plain));
+        assert!(!is_main_checkout(&main.join(".git")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn slug_takes_the_first_line_with_words() {
