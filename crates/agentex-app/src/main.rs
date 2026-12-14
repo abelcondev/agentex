@@ -209,8 +209,10 @@ struct AgentexApp {
     sessions: Vec<SessionMeta>,
     sidebar_open: bool,
     sidebar_width: Pixels,
-    /// Projects whose sessions the sidebar hides.
-    collapsed_projects: std::collections::HashSet<PathBuf>,
+    /// Sessions `/clear` moved to History, as saved.
+    archived: std::collections::HashSet<String>,
+    /// Whether the sidebar's History section is open.
+    history_open: bool,
     /// Folders the task list leaves out, as saved; a folder comes back when
     /// it is opened or a task is made in it.
     hidden_folders: Vec<PathBuf>,
@@ -444,7 +446,8 @@ impl AgentexApp {
             sessions: session::list(None),
             sidebar_open: true,
             sidebar_width: style::SIDEBAR_WIDTH,
-            collapsed_projects: Default::default(),
+            archived: sidebar::archived_sessions(),
+            history_open: false,
             hidden_folders,
             worktrees: Default::default(),
             project_hidden: Default::default(),
@@ -523,6 +526,11 @@ impl AgentexApp {
         this.refresh_sessions();
         let current = this.cwd.clone();
         this.unhide_project(&current, cx);
+        // A project has one local chat, a worktree one agent: opening the
+        // folder opens it.
+        if let Some(id) = this.chat_of(&worktree::path_key(&current), false) {
+            this.open_session(&id, cx);
+        }
         this.watch_prs(cx);
         let deferred = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -616,7 +624,6 @@ impl AgentexApp {
     /// the open one's folder.
     fn reset(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
         let cwd = cwd.unwrap_or_else(|| self.cwd.clone());
-        self.collapsed_projects.remove(&cwd);
         let mcp = self.mcp_for(&cwd);
         // The model last used, in any chat (see `Config::save_last_used`).
         let provider = Config::load()
@@ -770,6 +777,10 @@ impl AgentexApp {
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
+        // A conversation from History is only read.
+        if self.read_only() {
+            return;
+        }
         // "New worktree": the prompt goes once the worktree is made.
         if self.worktree_draft().is_some() {
             self.create_task_worktree(text, window, cx);
@@ -905,7 +916,7 @@ impl AgentexApp {
         if self.attachments.is_empty() {
             if matches!(text.as_str(), "/new" | "/clear") {
                 self.input.update(cx, |s, cx| s.set_value("", window, cx));
-                self.reset(None, cx);
+                self.clear_to_history(cx);
                 return;
             }
             if matches!(command, "/resume" | "/continue") {
@@ -1637,20 +1648,20 @@ impl AgentexApp {
         }
     }
 
-    fn open_folder(&mut self, cx: &mut Context<Self>) {
+    fn open_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
             prompt: Some("Open project".into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(mut paths))) = paths.await
                 && let Some(dir) = paths.pop()
             {
                 launch::remember_folder(&dir);
-                let _ = this.update(cx, |this, cx| {
-                    this.reset(Some(dir), cx);
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.open_project(dir, window, cx);
                 });
             }
         })
@@ -2135,6 +2146,23 @@ impl AgentexApp {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
             )
         })
+        // In a worktree's chat: back to its project's local chat.
+        .children(
+            self.worktrees
+                .info(&self.cwd)
+                .filter(|f| f.linked.is_some() && self.settings.is_none())
+                .map(|f| {
+                    Button::new("header-back-local")
+                        .ghost()
+                        .small()
+                        .icon(IconName::ArrowLeft)
+                        .label(sidebar::folder_name(&f.project_cwd))
+                        .tooltip("The project's local chat")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_local_chat(window, cx)),
+                        )
+                }),
+        )
         .child(
             div()
                 .id("header-folder")
@@ -2309,12 +2337,12 @@ impl Render for AgentexApp {
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
             .on_action(cx.listener(|this, _: &CycleMode, _, cx| this.cycle_mode(cx)))
             .on_action(
-                cx.listener(|this, _: &NewSession, window, cx| this.new_task_in(None, window, cx)),
+                cx.listener(|this, _: &NewSession, window, cx| this.open_local_chat(window, cx)),
             )
             .on_action(cx.listener(|this, _: &NewWorktreeTask, window, cx| {
                 this.new_worktree_task(None, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &OpenFolder, _, cx| this.open_folder(cx)))
+            .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.open_folder(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidePane, _, cx| this.toggle_side(cx)))
             .on_action(

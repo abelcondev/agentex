@@ -59,7 +59,8 @@ icon_assets!(
         MessageCircleQuestionMark,
         ClipboardList,
         CircleAlert,
-        GitMerge
+        GitMerge,
+        Archive
     ]
 );
 
