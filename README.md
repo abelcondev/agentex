@@ -82,10 +82,34 @@ and runs in plan mode, but deny and ask rules match its query, as in
 
 | Mode | Edits | Bash |
 |---|---|---|
-| Ask (default) | asks | asks |
+| Ask (the CLI's default) | asks | asks |
 | Accept edits | automatic | asks |
 | Plan | refused (read-only) | refused |
-| Bypass | automatic | automatic |
+| Bypass / Full access (the app's default) | automatic | automatic, but destructive commands ask |
+
+The app's new sessions start in Full access (`default_mode` in the config
+file, or Settings, picks another). In every mode, Full access included, a
+**destructive command** asks every time, without "always allow": `rm -r`,
+`rmdir` or `find -delete` outside build and cache dirs (`target/`,
+`node_modules/`, `dist/`, `build/`, `.cache/`…) and temp dirs (`/tmp`,
+`$TMPDIR`); `git push` that forces or deletes a branch other than the
+session's own; `git reset --hard`; `git clean -f`; `git checkout -- .` or
+`git restore .` over uncommitted changes; `git branch -D` and
+`git worktree remove` of another branch or worktree; `DROP`, `TRUNCATE` or
+`DELETE` without `WHERE` sent to a database client, `dropdb`,
+`docker volume rm|prune`, `docker system prune`; `gh repo delete` and
+`gh release delete`. The same list applies to the Claude Code engine, which
+runs as `default` in Full access so those calls still reach agentex; it
+allows the rest.
+
+The project's **local chat** (its main checkout, whatever the branch) never
+asks: whatever the mode, it runs what only reads (git and `gh` reads,
+`ls`, `cat`, `grep`, `find` without `-delete`/`-exec`, `curl` without
+`-o`/`-X`/`-d`, any program's `--version`/`--help`, output to `/dev/null` or
+a temp dir, writes only under a temp dir) and MCP tools their server marks
+read-only, and refuses the rest, telling the model to propose a worktree
+instead. Allowing edits in the local checkout (Settings) makes it a normal
+session.
 
 A prompt can also allow the tool for the rest of the session, or always
 allow matching calls in this project (which saves a rule, see
