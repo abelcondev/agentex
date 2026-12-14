@@ -1,6 +1,7 @@
-//! The card for an issue a chat filed: when a `gh issue create` call's
+//! The cards for the issues a chat filed: when a `gh issue create` call's
 //! output has the new issue's link, the conversation shows the issue with a
-//! "Work on it in a worktree" button. The button makes a task worktree on a
+//! "Work on it in a worktree" button, one card per issue when a command
+//! files several. The button makes a task worktree on a
 //! branch named after the issue and starts its agent with the issue as the
 //! first prompt; when the project already has a worktree for the issue, it
 //! opens that one instead. The card is read from the saved tool call, so it
@@ -23,51 +24,70 @@ pub(crate) struct FiledIssue {
     pub(crate) title: Option<String>,
 }
 
-/// The issue a tool call filed: a `bash` call (agentex's, or Claude Code's
-/// Bash) running `gh issue create` that succeeded with the issue's link in
-/// its output.
-pub(crate) fn filed_by(item: &Item) -> Option<FiledIssue> {
+/// The issues a tool call filed, in order: a `bash` call (agentex's, or
+/// Claude Code's Bash) running `gh issue create`, once or more, that
+/// succeeded with the issues' links in its output.
+pub(crate) fn filed_by(item: &Item) -> Vec<FiledIssue> {
     match item {
         Item::Tool {
             name,
             summary,
             output: Some((output, false)),
             ..
-        } if name == "bash" => filed_issue(summary, output),
-        _ => None,
+        } if name == "bash" => filed_issues(summary, output),
+        _ => Vec::new(),
     }
 }
 
-/// The issue `command` filed, from its `output`.
-pub(crate) fn filed_issue(command: &str, output: &str) -> Option<FiledIssue> {
-    if !creates_issue(command) {
-        return None;
-    }
-    let (url, number) = issue_url(output)?;
-    Some(FiledIssue {
-        url,
-        number,
-        title: title_arg(command),
-    })
+/// The issues `command` filed, from its `output`: one per `gh issue create`
+/// whose link is there, each with its own `--title`. The links are the last
+/// ones in the output (an earlier one may be an issue the body mentions);
+/// with fewer links than calls, the first calls are the ones that filed
+/// them (as in `a && b`).
+pub(crate) fn filed_issues(command: &str, output: &str) -> Vec<FiledIssue> {
+    let titles = create_titles(command);
+    let links = issue_urls(output);
+    let links = &links[links.len().saturating_sub(titles.len())..];
+    links
+        .iter()
+        .zip(titles)
+        .map(|((url, number), title)| FiledIssue {
+            url: url.clone(),
+            number: *number,
+            title,
+        })
+        .collect()
 }
 
-/// Whether `command` runs `gh issue create` (also with flags before
-/// `issue`, such as `gh -R owner/repo issue create`).
-fn creates_issue(command: &str) -> bool {
-    let words: Vec<&str> = command.split_whitespace().collect();
-    words.iter().enumerate().any(|(i, w)| {
-        *w == "gh"
-            && words[i + 1..]
-                .windows(2)
-                .take(4)
-                .any(|pair| pair == ["issue", "create"])
-    })
+/// The `--title` of each `gh issue create` in `command` (also with flags
+/// before `issue`, such as `gh -R owner/repo issue create`), in order.
+fn create_titles(command: &str) -> Vec<Option<String>> {
+    let words = shell_words(command);
+    let starts: Vec<usize> = (0..words.len())
+        .filter(|&i| {
+            words[i] == "gh"
+                && words[i + 1..]
+                    .windows(2)
+                    .take(4)
+                    .any(|pair| pair == ["issue", "create"])
+        })
+        .collect();
+    starts
+        .iter()
+        .enumerate()
+        .map(|(k, &start)| {
+            let end = starts.get(k + 1).copied().unwrap_or(words.len());
+            title_in(&words[start..end])
+        })
+        .collect()
 }
 
-/// The last GitHub issue link in `output` (`https://<host>/<owner>/<repo>/issues/<n>`,
-/// as `gh issue create` prints it), and its number.
-pub(crate) fn issue_url(output: &str) -> Option<(String, u64)> {
-    output
+/// Every GitHub issue link in `output`
+/// (`https://<host>/<owner>/<repo>/issues/<n>`, as `gh issue create` prints
+/// it), with its number, in order and each once.
+pub(crate) fn issue_urls(output: &str) -> Vec<(String, u64)> {
+    let mut links: Vec<(String, u64)> = Vec::new();
+    let found = output
         .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | '"' | '\''))
         .filter_map(|token| {
             let token = token.trim_end_matches(['.', ',', ';', ':']);
@@ -82,14 +102,19 @@ pub(crate) fn issue_url(output: &str) -> Option<(String, u64)> {
                 }
                 _ => None,
             }
-        })
-        .next_back()
+        });
+    for link in found {
+        if !links.contains(&link) {
+            links.push(link);
+        }
+    }
+    links
 }
 
-/// The `--title`/`-t` of a `gh issue create` command, unquoted; `None` when
-/// missing or not plain text (a substitution, a variable).
-pub(crate) fn title_arg(command: &str) -> Option<String> {
-    let words = shell_words(command);
+/// The first `--title`/`-t` in the words of a `gh issue create` command,
+/// unquoted; `None` when missing or not plain text (a substitution, a
+/// variable).
+fn title_in(words: &[String]) -> Option<String> {
     let mut rest = words.iter();
     while let Some(word) = rest.next() {
         let value = match word.as_str() {
@@ -192,6 +217,24 @@ pub(crate) fn worktree_for<'a>(
         .map(|(id, ..)| id)
 }
 
+/// The icon, label and tooltip of the button that works on an issue in a
+/// worktree: opening the issue's `existing` one, or making one.
+pub(crate) fn work_button(existing: bool) -> (Lucide, &'static str, &'static str) {
+    if existing {
+        (
+            Lucide::FolderGit,
+            "Open its worktree",
+            "This issue already has a worktree: open its chat",
+        )
+    } else {
+        (
+            Lucide::GitBranch,
+            "Work on it in a worktree",
+            "A new worktree and branch for this issue, with the issue as its first prompt",
+        )
+    }
+}
+
 /// What `gh issue view --json title,body,comments` answers.
 #[derive(Deserialize)]
 struct Viewed {
@@ -206,7 +249,7 @@ struct Viewed {
 impl AgentexApp {
     /// The project the open chat belongs to: its main checkout, and that
     /// checkout's identity.
-    fn chat_project(&self) -> (PathBuf, PathBuf) {
+    pub(crate) fn chat_project(&self) -> (PathBuf, PathBuf) {
         match self.worktrees.info(&self.cwd) {
             Some(f) => (f.project_cwd.clone(), f.project_key.clone()),
             None => (self.cwd.clone(), crate::worktree::path_key(&self.cwd)),
@@ -215,7 +258,7 @@ impl AgentexApp {
 
     /// The agent of the project's worktree for issue `number`, if it has
     /// one still on disk.
-    fn issue_worktree(&self, project_key: &Path, number: u64) -> Option<String> {
+    pub(crate) fn issue_worktree(&self, project_key: &Path, number: u64) -> Option<String> {
         self.with_all_sections(false, |s| {
             let rows = s
                 .worktrees
@@ -235,6 +278,37 @@ impl AgentexApp {
         })
     }
 
+    /// Opens the chat of the project's worktree for issue `number`, if it
+    /// has one; whether it did.
+    pub(crate) fn open_issue_worktree(&mut self, number: u64, cx: &mut Context<Self>) -> bool {
+        let (_, key) = self.chat_project();
+        match self.issue_worktree(&key, number) {
+            Some(id) => {
+                self.open_from_list(&id, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Makes a task worktree in `project` on issue `number`'s branch (named
+    /// after its `title`) and starts its agent with `prompt`.
+    pub(crate) fn make_issue_worktree(
+        &mut self,
+        project: PathBuf,
+        number: u64,
+        title: &str,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.new_worktree_task(Some(project), window, cx);
+        if let Some(draft) = self.worktree_draft_mut() {
+            draft.branch = Some(issue_branch(number, title));
+        }
+        self.create_task_worktree(prompt, window, cx);
+    }
+
     /// "Work on it in a worktree": opens the issue's worktree, or makes one
     /// with the issue as its first prompt.
     fn work_on_filed_issue(
@@ -243,11 +317,10 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (project, key) = self.chat_project();
-        if let Some(id) = self.issue_worktree(&key, issue.number) {
-            self.open_from_list(&id, cx);
+        if self.open_issue_worktree(issue.number, cx) {
             return;
         }
+        let (project, _) = self.chat_project();
         if self.issue_starting.is_some() {
             return;
         }
@@ -292,20 +365,17 @@ impl AgentexApp {
                     body.as_deref().map(str::trim),
                     comments,
                 );
-                this.new_worktree_task(Some(project), window, cx);
-                if let Some(draft) = this.worktree_draft_mut() {
-                    draft.branch = Some(issue_branch(issue.number, &title));
-                }
-                this.create_task_worktree(prompt, window, cx);
+                this.make_issue_worktree(project, issue.number, &title, prompt, window, cx);
             });
         })
         .detach();
     }
 
-    /// The card for the issue item `ix` filed.
+    /// The card for the `k`th issue item `ix` filed.
     pub(crate) fn render_issue_card(
         &self,
         ix: usize,
+        k: usize,
         issue: FiledIssue,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -318,21 +388,12 @@ impl AgentexApp {
             // "owner/repo" when the title can't be read back from the call.
             url.split('/').skip(3).take(2).collect::<Vec<_>>().join("/")
         });
-        let (icon, label, tooltip) = if existing {
-            (
-                Lucide::FolderGit,
-                "Open its worktree",
-                "This issue already has a worktree: open its chat",
-            )
-        } else {
-            (
-                Lucide::GitBranch,
-                "Work on it in a worktree",
-                "A new worktree and branch for this issue, with the issue as its first prompt",
-            )
-        };
+        let (icon, label, tooltip) = work_button(existing);
         v_flex()
-            .id(("issue-card", ix))
+            .id(ElementId::NamedInteger(
+                format!("issue-card-{ix}").into(),
+                k as u64,
+            ))
             .w_full()
             .gap_2()
             .p_3()
@@ -387,45 +448,102 @@ impl AgentexApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{filed_issue, issue_branch, issue_url, title_arg, worktree_for};
+    use super::{create_titles, filed_issues, issue_branch, issue_urls, worktree_for};
     use crate::sidebar;
 
     const OUT: &str = "\nCreating issue in abelcondev/agentex\n\nhttps://github.com/abelcondev/agentex/issues/287\n";
 
+    /// The title of a command's only `gh issue create`.
+    fn title_arg(command: &str) -> Option<String> {
+        create_titles(command).into_iter().next().flatten()
+    }
+
     #[test]
-    fn the_issue_link_and_number_come_from_the_output() {
+    fn the_issue_links_and_numbers_come_from_the_output() {
         assert_eq!(
-            issue_url(OUT),
-            Some((
-                "https://github.com/abelcondev/agentex/issues/287".into(),
+            issue_urls(OUT),
+            [(
+                "https://github.com/abelcondev/agentex/issues/287".to_string(),
                 287
-            ))
+            )]
         );
-        // The last link is the new issue's; trailing punctuation is not part of it.
+        // Trailing punctuation is not part of a link; each link once.
         assert_eq!(
-            issue_url(
-                "see https://github.com/o/r/issues/1, made https://ghe.example.com/o/r/issues/42."
+            issue_urls(
+                "see https://github.com/o/r/issues/1, made https://ghe.example.com/o/r/issues/42. \
+                 https://github.com/o/r/issues/1"
             )
-            .map(|(_, n)| n),
-            Some(42)
+            .iter()
+            .map(|(_, n)| *n)
+            .collect::<Vec<_>>(),
+            [1, 42]
         );
-        assert_eq!(issue_url("https://github.com/o/r/pull/12"), None);
-        assert_eq!(issue_url("https://github.com/o/r/issues/new"), None);
-        assert_eq!(issue_url("nothing here"), None);
+        assert!(issue_urls("https://github.com/o/r/pull/12").is_empty());
+        assert!(issue_urls("https://github.com/o/r/issues/new").is_empty());
+        assert!(issue_urls("nothing here").is_empty());
     }
 
     #[test]
     fn only_gh_issue_create_files_an_issue() {
-        let filed = filed_issue("gh issue create --title 'Fix it' --body 'Why'", OUT).unwrap();
-        assert_eq!(filed.number, 287);
-        assert_eq!(filed.title.as_deref(), Some("Fix it"));
-        assert!(filed_issue("gh -R o/r issue create -t x -b y", OUT).is_some());
-        assert!(filed_issue("cd repo && gh issue create -t x -b y", OUT).is_some());
-        assert_eq!(filed_issue("gh issue view 287", OUT), None);
-        assert_eq!(filed_issue("echo gh issue list", OUT), None);
+        let filed = filed_issues("gh issue create --title 'Fix it' --body 'Why'", OUT);
+        assert_eq!(filed.len(), 1);
+        assert_eq!(filed[0].number, 287);
+        assert_eq!(filed[0].title.as_deref(), Some("Fix it"));
         assert_eq!(
-            filed_issue("gh issue create -t x", "could not create"),
-            None
+            filed_issues("gh -R o/r issue create -t x -b y", OUT).len(),
+            1
+        );
+        assert_eq!(
+            filed_issues("cd repo && gh issue create -t x -b y", OUT).len(),
+            1
+        );
+        assert!(filed_issues("gh issue view 287", OUT).is_empty());
+        assert!(filed_issues("echo gh issue list", OUT).is_empty());
+        assert!(filed_issues("echo 'gh issue create'", OUT).is_empty());
+        assert!(filed_issues("gh issue create -t x", "could not create").is_empty());
+        // The new issue's link is the last one: the body may mention others.
+        let filed = filed_issues(
+            "gh issue create -t x",
+            "see https://github.com/o/r/issues/1\nhttps://github.com/o/r/issues/42\n",
+        );
+        assert_eq!(filed.iter().map(|i| i.number).collect::<Vec<_>>(), [42]);
+    }
+
+    #[test]
+    fn one_command_files_several_issues() {
+        let command = "gh issue create --title \"First\" --body \"$(cat <<'EOF'\nSee #1\nEOF\n)\" && \
+                       gh issue create -t 'Second: two' -b y && \
+                       gh -R abelcondev/agentex issue create --title=Third --body z";
+        let output = "https://github.com/abelcondev/agentex/issues/297\n\
+                      https://github.com/abelcondev/agentex/issues/298\n\
+                      https://github.com/abelcondev/agentex/issues/299\n";
+        let filed = filed_issues(command, output);
+        assert_eq!(
+            filed
+                .iter()
+                .map(|i| (i.number, i.title.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                (297, Some("First")),
+                (298, Some("Second: two")),
+                (299, Some("Third"))
+            ]
+        );
+        assert_eq!(
+            filed[2].url,
+            "https://github.com/abelcondev/agentex/issues/299"
+        );
+        // The second call failed: only the first filed an issue.
+        let filed = filed_issues(
+            command,
+            "https://github.com/abelcondev/agentex/issues/297\n",
+        );
+        assert_eq!(
+            filed
+                .iter()
+                .map(|i| (i.number, i.title.as_deref()))
+                .collect::<Vec<_>>(),
+            [(297, Some("First"))]
         );
     }
 

@@ -531,8 +531,11 @@ impl AgentexApp {
             }
             rows.push(self.render_row(row, &kinds, cx));
             for ix in range {
-                if let Some(issue) = issue_card::filed_by(&self.items[ix]) {
-                    cards.push(self.render_issue_card(ix, issue, cx));
+                for (k, issue) in issue_card::filed_by(&self.items[ix])
+                    .into_iter()
+                    .enumerate()
+                {
+                    cards.push(self.render_issue_card(ix, k, issue, cx));
                 }
             }
         }

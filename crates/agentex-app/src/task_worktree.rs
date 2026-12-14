@@ -317,6 +317,25 @@ impl AgentexApp {
         chip.into_any_element()
     }
 
+    /// Whether the open chat is the project's local chat, which doesn't
+    /// change files ([`issues::local_read_only`]); a fresh chat set to make
+    /// a worktree counts as one.
+    pub(crate) fn local_read_only(&self) -> bool {
+        let worktree =
+            self.worktree_draft().is_some() || self.worktrees.linked(&self.cwd).is_some();
+        let on_branch = |b: &String| !b.is_empty();
+        let git = self
+            .git_header
+            .as_ref()
+            .is_some_and(|(cwd, h)| cwd == &self.cwd && on_branch(&h.branch))
+            || self
+                .worktrees
+                .info(&self.cwd)
+                .and_then(|f| f.branch.as_ref())
+                .is_some_and(on_branch);
+        issues::local_read_only(worktree, git, self.local_edits_allowed())
+    }
+
     /// Whether the user lets a session on the open folder's project's main
     /// checkout change files (`local_edits` in the user's config file);
     /// read once per folder.

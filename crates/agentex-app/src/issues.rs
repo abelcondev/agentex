@@ -589,7 +589,46 @@ pub(crate) fn work_prompt(number: u64, title: &str, body: Option<&str>, comments
     text
 }
 
+/// Whether a chat is the project's local chat, which doesn't change files:
+/// it is on a git checkout (`git`) that is not a `worktree`, and the user
+/// doesn't allow edits there (`local_edits`).
+pub(crate) fn local_read_only(worktree: bool, git: bool, local_edits: bool) -> bool {
+    !worktree && git && !local_edits
+}
+
+/// What "Work on this" does with an issue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkOn {
+    /// Puts the issue in the composer, for the open chat's agent.
+    Composer,
+    /// Opens the project's worktree for the issue.
+    OpenWorktree,
+    /// Makes a worktree for the issue, with the issue as its first prompt.
+    MakeWorktree,
+}
+
+/// What "Work on this" does: in the local chat, which can't do the work,
+/// what the issue card's button does (open the issue's `existing`
+/// worktree, else make one); elsewhere, fill the composer.
+pub(crate) fn work_on(local_read_only: bool, existing: bool) -> WorkOn {
+    match (local_read_only, existing) {
+        (false, _) => WorkOn::Composer,
+        (true, true) => WorkOn::OpenWorktree,
+        (true, false) => WorkOn::MakeWorktree,
+    }
+}
+
 impl AgentexApp {
+    /// What "Work on this" does with issue `number` in the open chat.
+    fn work_on_for(&self, number: u64) -> WorkOn {
+        let local = self.local_read_only();
+        let existing = local && {
+            let (_, key) = self.chat_project();
+            self.issue_worktree(&key, number).is_some()
+        };
+        work_on(local, existing)
+    }
+
     /// Loads the list unless it was read for this folder (or `again`).
     pub(crate) fn load_issues(&mut self, again: bool, cx: &mut Context<Self>) {
         let is = &mut self.side.issues;
@@ -753,7 +792,8 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// Puts the issue in the composer, ready to send.
+    /// Puts the issue in the composer, ready to send; in the local chat,
+    /// works on it in a worktree instead ([`work_on`]).
     fn work_on_issue(&mut self, issue: &Issue, window: &mut Window, cx: &mut Context<Self>) {
         let opened = self
             .side
@@ -768,12 +808,21 @@ impl AgentexApp {
             opened.map_or(0, |o| o.comments),
         );
         window.close_dialog(cx);
-        self.input.update(cx, |s, cx| {
-            s.set_value(text, window, cx);
-            s.focus(window, cx);
-        });
         if self.side.expanded {
             self.side.expanded = false;
+        }
+        match self.work_on_for(issue.number) {
+            WorkOn::Composer => self.input.update(cx, |s, cx| {
+                s.set_value(text, window, cx);
+                s.focus(window, cx);
+            }),
+            WorkOn::OpenWorktree => {
+                self.open_issue_worktree(issue.number, cx);
+            }
+            WorkOn::MakeWorktree => {
+                let (project, _) = self.chat_project();
+                self.make_issue_worktree(project, issue.number, &issue.title, text, window, cx);
+            }
         }
         cx.notify();
     }
@@ -1165,6 +1214,13 @@ impl AgentexApp {
             );
         let url = issue.url.clone();
         let work = issue.clone();
+        let (work_icon, work_label) = match self.work_on_for(issue.number) {
+            WorkOn::Composer => (Lucide::Sparkles, "Work on this"),
+            action => {
+                let (icon, label, _) = issue_card::work_button(action == WorkOn::OpenWorktree);
+                (icon, label)
+            }
+        };
         // The status only shows: the agent moves it as it works.
         let mark = issue_mark(&issue, &statuses);
         let color = mark_color(mark, cx);
@@ -1203,8 +1259,8 @@ impl AgentexApp {
                     .tab_stop(false)
                     .h(px(36.))
                     .px_4()
-                    .icon(Lucide::Sparkles)
-                    .label("Work on this")
+                    .icon(work_icon)
+                    .label(work_label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.work_on_issue(&work, window, cx)
                     })),
@@ -1259,9 +1315,9 @@ impl RenderOnce for MarkView {
 #[cfg(test)]
 mod tests {
     use super::{
-        Category, Issue, IssueState, Mark, Status, StatusRef, age, detail_markdown, gh_error,
-        issue_mark, label_color, page_query, parse_page, parse_statuses, search_query, status_mark,
-        work_prompt,
+        Category, Issue, IssueState, Mark, Status, StatusRef, WorkOn, age, detail_markdown,
+        gh_error, issue_mark, label_color, local_read_only, page_query, parse_page, parse_statuses,
+        search_query, status_mark, work_on, work_prompt,
     };
 
     fn issue(n: u64) -> Issue {
@@ -1444,6 +1500,29 @@ mod tests {
             "This folder isn't a GitHub repository."
         );
         assert_eq!(gh_error("HTTP 502\n\nretry\nx\ny"), "HTTP 502\nretry\nx");
+    }
+
+    #[test]
+    fn work_on_this_uses_a_worktree_from_the_local_chat() {
+        // The local chat: the project's checkout, edits not allowed there.
+        let local = local_read_only(false, true, false);
+        assert!(local);
+        assert_eq!(work_on(local, false), WorkOn::MakeWorktree);
+        assert_eq!(work_on(local, true), WorkOn::OpenWorktree);
+        // A worktree's chat does the work: the issue goes in its composer.
+        let worktree = local_read_only(true, true, false);
+        assert_eq!(work_on(worktree, false), WorkOn::Composer);
+        assert_eq!(work_on(worktree, true), WorkOn::Composer);
+        // So does the local chat when the project allows edits there, and a
+        // folder outside git.
+        assert_eq!(
+            work_on(local_read_only(false, true, true), false),
+            WorkOn::Composer
+        );
+        assert_eq!(
+            work_on(local_read_only(false, false, false), false),
+            WorkOn::Composer
+        );
     }
 
     #[test]
