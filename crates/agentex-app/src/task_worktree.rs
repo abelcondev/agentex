@@ -29,6 +29,8 @@ pub(crate) struct WorktreeDraft {
     creating: Option<u64>,
     /// Why the last attempt failed.
     error: Option<String>,
+    /// The branch's name, when not made from the first prompt (an issue's).
+    pub(crate) branch: Option<String>,
 }
 
 impl AgentexApp {
@@ -40,6 +42,14 @@ impl AgentexApp {
                 .info(&self.cwd)
                 .map_or_else(|| self.cwd.clone(), |f| f.project_cwd.clone())
         })
+    }
+
+    /// The open conversation's "New worktree" choice, to name its branch.
+    pub(crate) fn worktree_draft_mut(&mut self) -> Option<&mut WorktreeDraft> {
+        let session = &self.session_id;
+        self.worktree_draft
+            .as_mut()
+            .filter(|d| &d.session == session)
     }
 
     /// The open conversation's "New worktree" choice, if it has one.
@@ -90,6 +100,7 @@ impl AgentexApp {
             base: None,
             creating: None,
             error: None,
+            branch: None,
         });
         // Said in the strip: no claim of origin/main where it falls back.
         let session = self.session_id.clone();
@@ -141,10 +152,10 @@ impl AgentexApp {
         draft.creating = Some(id);
         draft.error = None;
         let project = draft.project.clone();
-        let task_text = text.clone();
+        let name = draft.branch.clone().unwrap_or_else(|| task_wt::slug(&text));
         let made = cx.background_executor().spawn(async move {
             let root = agentex_core::config::worktrees_dir();
-            task_wt::create(&project, &task_text, root.as_deref())
+            task_wt::create_named(&project, &name, root.as_deref())
         });
         cx.spawn_in(window, async move |this, cx| {
             let made = made.await;

@@ -5,6 +5,7 @@ mod bell;
 mod cards;
 mod composer;
 mod icons;
+mod issue_card;
 mod issues;
 mod keep_current;
 mod launch;
@@ -239,6 +240,8 @@ struct AgentexApp {
     deleting: std::collections::HashSet<String>,
     /// "New worktree" picked in the open fresh task's composer.
     worktree_draft: Option<task_worktree::WorktreeDraft>,
+    /// The issue (its link) whose worktree is being started from its card.
+    issue_starting: Option<String>,
     /// Task worktrees being checked or removed by Delete.
     ending: std::collections::HashSet<PathBuf>,
     /// The task search field, while it is open.
@@ -466,6 +469,7 @@ impl AgentexApp {
             git_menu_pending: false,
             deleting: Default::default(),
             worktree_draft: None,
+            issue_starting: None,
             ending: Default::default(),
             sidebar_search: None,
             renaming: None,

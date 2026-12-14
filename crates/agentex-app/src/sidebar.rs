@@ -538,7 +538,11 @@ impl AgentexApp {
 
     /// Runs `f` on the sections with every project in and no filter; with
     /// `with_fresh`, the open fresh task takes its slot.
-    fn with_all_sections<R>(&self, with_fresh: bool, f: impl FnOnce(&Sections<'_>) -> R) -> R {
+    pub(crate) fn with_all_sections<R>(
+        &self,
+        with_fresh: bool,
+        f: impl FnOnce(&Sections<'_>) -> R,
+    ) -> R {
         let placeholder = if with_fresh {
             self.new_task_placeholder()
         } else {

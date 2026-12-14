@@ -359,6 +359,13 @@ pub struct Created {
 /// `origin/main`, so a later push makes a branch of its own; it is marked
 /// as a task branch, which lets [`end`] delete it once merged.
 pub fn create(cwd: &Path, text: &str, root: Option<&Path>) -> Result<Created, String> {
+    create_named(cwd, &slug(text), root)
+}
+
+/// [`create`] with the branch named `name` (made unique) rather than after
+/// the task's text: an issue's worktree is named after the issue. `name`
+/// must be a plain branch name, as [`slug`] makes.
+pub fn create_named(cwd: &Path, name: &str, root: Option<&Path>) -> Result<Created, String> {
     let repo = Repo::of(cwd)?;
     let mut note = None;
     let base = if has_origin(cwd) {
@@ -390,7 +397,7 @@ pub fn create(cwd: &Path, text: &str, root: Option<&Path>) -> Result<Created, St
             .ok_or("the project has no parent folder to put worktrees in")?,
     };
     let folder = |branch: &str| root.join(format!("{project}-{branch}"));
-    let branch = unique(&slug(text), |b| branch_taken(cwd, b) || folder(b).exists());
+    let branch = unique(name, |b| branch_taken(cwd, b) || folder(b).exists());
     let path = folder(&branch);
     std::fs::create_dir_all(&root).map_err(|e| format!("{}: {e}", root.display()))?;
     let path_arg = path.to_string_lossy().into_owned();
