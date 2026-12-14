@@ -289,15 +289,17 @@ the tasks waiting on you, and the bell gets a notice when a task you aren't
 looking at starts waiting on you. The bell counts every task waiting on you,
 so it stays on while a PR is ready to merge, until you merge it.
 
-**End task…** in the task's menu (or `agentex --end-task [PATH]`) removes
+**Delete…** in a worktree's menu (or `agentex --end-task [PATH]`) removes
 the worktree after confirming, files git ignores there (such as
-`.env.local`) included. What would be lost for good, uncommitted changes or
-commits on no branch, is listed first; the app then asks to **Discard and
-end**, the CLI refuses unless `--force`. The branch is deleted only when
-agentex made it for the task and its work is in `origin/main` (merged,
-rebased or squashed); otherwise it is kept, with any commits not pushed.
-Ending refuses if the worktree changed since it was checked. The task's
-conversation stays in the list.
+`.env.local`) included, and in the app its chat with it: the two are one
+action. An agent still working there is stopped first. What would be lost
+for good, uncommitted changes or commits on no branch, is listed first; the
+app then asks to **Discard and delete**, the CLI refuses unless `--force`.
+The branch is deleted only when agentex made it for the task and its work is
+in `origin/main` (merged, rebased or squashed); otherwise it is kept, with
+any commits not pushed. Removing refuses if the worktree changed since it
+was checked, and then the chat stays too. The worktree's older chats stay in
+History, read-only, as do the chats of any worktree removed outside the app.
 
 In the app, task branches are kept current with `main`: when `origin/main`
 moves, agentex merges it into each idle task branch (and pushes it when it

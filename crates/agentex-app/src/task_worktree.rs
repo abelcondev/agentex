@@ -1,9 +1,10 @@
 //! Tasks in their own worktree. "New worktree", picked in the home
 //! composer (or by "New task in worktree"), makes a git worktree on a new
 //! branch from origin/main when the first prompt is sent, and starts a
-//! session there with that prompt. "End task" shows what removing the worktree would lose,
-//! asks, then removes it and deletes the branch if agentex made it and it
-//! is merged. The git
+//! session there with that prompt. Deleting a worktree's chat shows what
+//! removing the worktree would lose, asks, stops its agent, then removes it
+//! (deleting the branch if agentex made it and it is merged) and the chat
+//! with it. The git
 //! work is `agentex_core::worktree`'s; it runs off the UI thread.
 
 use std::path::{Path, PathBuf};
@@ -392,11 +393,13 @@ impl AgentexApp {
         self.ending.contains(cwd)
     }
 
-    /// Looks at what ending the task in `cwd` would lose (fetching first,
-    /// which takes a moment), then asks.
+    /// Delete on a worktree's row: looks at what removing the worktree in
+    /// `cwd` would lose (fetching first, which takes a moment), then asks.
+    /// Agreed to, the worktree goes, and `chat`, its agent, with it.
     pub(crate) fn confirm_end_task(
         &mut self,
         cwd: PathBuf,
+        chat: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -414,9 +417,14 @@ impl AgentexApp {
                 this.ending.remove(&cwd);
                 cx.notify();
                 match check {
-                    Ok(check) => Self::end_task_dialog(check, cx.entity().downgrade(), window, cx),
+                    Ok(check) => {
+                        let ending = this.ending_of(cwd, chat);
+                        Self::end_task_dialog(check, ending, cx.entity().downgrade(), window, cx)
+                    }
                     Err(e) => window.open_alert_dialog(cx, move |alert, _, _| {
-                        alert.title("Can't end this task").description(e.clone())
+                        alert
+                            .title("Can't delete this worktree")
+                            .description(e.clone())
                     }),
                 }
             });
@@ -424,98 +432,165 @@ impl AgentexApp {
         .detach();
     }
 
-    fn end_task_dialog(check: EndCheck, this: WeakEntity<Self>, window: &mut Window, cx: &mut App) {
-        let risks = check.risks();
-        let mut lines = vec![format!(
-            "Removes the worktree {}.",
-            sidebar::folder_name(&check.path)
-        )];
-        if check.ignored > 0 {
-            lines.push("Files git ignores there (such as .env.local) are deleted with it.".into());
+    /// What deleting `chat`, the agent of the worktree `cwd`, takes along.
+    fn ending_of(&self, cwd: PathBuf, chat: String) -> Ending {
+        let key = self.folder_key(&cwd);
+        let older = self
+            .sessions
+            .iter()
+            .filter(|s| s.id != chat && self.folder_key(&s.cwd) == key)
+            .count();
+        Ending {
+            busy: self.folder_busy(&cwd),
+            older,
+            cwd,
+            chat,
         }
-        match (&check.branch, check.branch_to_delete()) {
-            (Some(b), Some(_)) => lines.push(format!(
-                "Deletes the branch {b}: its work is in {}.",
-                check.base.as_deref().unwrap_or("the main branch")
-            )),
-            (Some(b), None) if !check.merged && check.unpushed > 0 => lines.push(format!(
-                "Keeps the branch {b}, with {} not pushed.",
-                if check.unpushed == 1 {
-                    "1 commit".to_string()
-                } else {
-                    format!("{} commits", check.unpushed)
-                }
-            )),
-            (Some(b), None) => lines.push(format!("Keeps the branch {b}.")),
-            (None, _) => {}
-        }
-        if !risks.is_empty() {
-            lines.push(format!("This discards {} for good.", risks.join(" and ")));
-        }
-        let description = lines.join("\n\n");
-        let force = !risks.is_empty();
+    }
+
+    /// A folder's identity, as the worktree map knows it.
+    fn folder_key(&self, cwd: &Path) -> PathBuf {
+        self.worktrees
+            .info(cwd)
+            .map_or_else(|| worktree::path_key(cwd), |f| f.key.clone())
+    }
+
+    fn end_task_dialog(
+        check: EndCheck,
+        ending: Ending,
+        this: WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let force = !check.risks().is_empty();
+        let description = end_task_lines(&check, &ending).join("\n\n");
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, check) = (this.clone(), check.clone());
+            let (this, check, ending) = (this.clone(), check.clone(), ending.clone());
             alert
                 .title(if force {
-                    "End the task and discard its work?"
+                    "Delete the worktree and discard its work?"
                 } else {
-                    "End this task?"
+                    "Delete this worktree?"
                 })
                 .description(description.clone())
                 .show_cancel(true)
-                .ok_text(if force { "Discard and end" } else { "End task" })
-                .ok_variant(if force {
-                    ButtonVariant::Danger
+                .ok_text(if force {
+                    "Discard and delete"
                 } else {
-                    ButtonVariant::Primary
+                    "Delete"
                 })
+                .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, window, cx| {
-                    let check = check.clone();
-                    let _ = this.update(cx, |this, cx| this.end_task(check, force, window, cx));
+                    let (check, ending) = (check.clone(), ending.clone());
+                    let _ = this.update(cx, |this, cx| {
+                        this.end_task(check, ending, force, window, cx)
+                    });
                     true
                 })
         });
     }
 
-    /// Removes the worktree; the task's session stays in the list, its
-    /// branch mark faded like any removed worktree's.
+    /// Cancels the turns of every conversation in `cwd` that works or waits
+    /// on the user, open or parked, and hands back their sessions to wait
+    /// for. Nothing is closed: if the worktree can't go, its chat stays.
+    fn stop_agents_in(&self, cwd: &Path) -> Vec<SessionHandle> {
+        let key = self.folder_key(cwd);
+        let mut stopped = Vec::new();
+        let open_busy = self.running
+            || !self.pending.is_empty()
+            || self.questions.is_some()
+            || self.plan.is_some()
+            || self.session.background_busy();
+        if open_busy && self.folder_key(&self.cwd) == key {
+            self.session.cancel();
+            stopped.push(self.session.clone());
+        }
+        for c in &self.parked {
+            if c.busy() && self.folder_key(&c.cwd) == key {
+                c.session.cancel();
+                stopped.push(c.session.clone());
+            }
+        }
+        stopped
+    }
+
+    /// Stops the worktree's agents, removes the worktree, then deletes its
+    /// chat. Should the worktree stay (git refused, or it changed while the
+    /// agent stopped), the chat stays too, and why shows.
     fn end_task(
         &mut self,
         check: EndCheck,
+        ending: Ending,
         force: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cwd = check.path.clone();
+        let cwd = ending.cwd.clone();
         if !self.ending.insert(cwd.clone()) {
             return;
         }
-        let ended = cx
-            .background_executor()
-            .spawn(async move { task_wt::end(&check, force).map(|e| (check.path, e)) });
+        cx.notify();
+        let stopped = self.stop_agents_in(&cwd);
         cx.spawn_in(window, async move |this, cx| {
-            let ended = ended.await;
+            let check = if stopped.is_empty() {
+                check
+            } else {
+                // This runs on gpui's executor: its timer, never
+                // `tokio::time` (see `remove_when_idle`).
+                let limit = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_secs(30));
+                let idle = futures::future::join_all(stopped.iter().map(|s| s.idle()));
+                futures::future::select(std::pin::pin!(idle), limit).await;
+                drop(stopped);
+                // What the agent did up to its stop counts: check again.
+                let dir = check.path.clone();
+                let again = cx
+                    .background_executor()
+                    .spawn(async move { task_wt::check_end(&dir) })
+                    .await;
+                match again {
+                    Ok(newer) if check.covers(&newer) => newer,
+                    again => {
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.ending.remove(&cwd);
+                            cx.notify();
+                            match again {
+                                // It now loses more than was agreed to: ask
+                                // again, about what is there now.
+                                Ok(newer) => {
+                                    let ending = this.ending_of(cwd.clone(), ending.chat.clone());
+                                    Self::end_task_dialog(
+                                        newer,
+                                        ending,
+                                        cx.entity().downgrade(),
+                                        window,
+                                        cx,
+                                    )
+                                }
+                                Err(e) => window.open_alert_dialog(cx, move |alert, _, _| {
+                                    alert
+                                        .title("Couldn't delete the worktree")
+                                        .description(e.clone())
+                                }),
+                            }
+                        });
+                        return;
+                    }
+                }
+            };
+            let ended = cx
+                .background_executor()
+                .spawn(async move { task_wt::end(&check, force).map(|e| (check, e)) })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.ending.remove(&cwd);
                 match ended {
-                    Ok((path, ended)) => {
-                        if worktree::path_key(&this.cwd) == worktree::path_key(&path) {
-                            let branch = match (ended.deleted_branch, ended.kept_branch) {
-                                (Some(b), _) => {
-                                    format!(" The branch {b} is deleted: its work is merged.")
-                                }
-                                (None, Some(b)) => format!(" The branch {b} is kept."),
-                                _ => String::new(),
-                            };
-                            this.items.push(Item::Notice(format!(
-                                "Task ended: removed the worktree {}.{branch}",
-                                sidebar::folder_name(&path)
-                            )));
-                        }
-                    }
+                    Ok((check, ended)) => this.after_end(&check, ended, &ending, cx),
                     Err(e) => window.open_alert_dialog(cx, move |alert, _, _| {
-                        alert.title("Couldn't end the task").description(e.clone())
+                        alert
+                            .title("Couldn't delete the worktree")
+                            .description(e.clone())
                     }),
                 }
                 this.refresh_sessions();
@@ -524,6 +599,96 @@ impl AgentexApp {
         })
         .detach();
     }
+
+    /// The worktree is gone: its chat goes too. Open, it gives way to the
+    /// project's local chat, which says what happened to the branch.
+    fn after_end(
+        &mut self,
+        check: &EndCheck,
+        ended: task_wt::Ended,
+        ending: &Ending,
+        cx: &mut Context<Self>,
+    ) {
+        let project = self
+            .worktrees
+            .info(&ending.cwd)
+            .map_or_else(|| check.main.clone(), |f| f.project_cwd.clone());
+        let open = self.session_id == ending.chat;
+        self.remove_session(&ending.chat, Some(project.clone()), cx);
+        if !open {
+            return;
+        }
+        let key = self.project_key(&project);
+        if let Some(local) = self
+            .chat_of(&key, false)
+            .filter(|id| self.is_saved(id) && *id != self.session_id)
+        {
+            self.go_to_session(&local, cx);
+        }
+        let branch = match (ended.deleted_branch, ended.kept_branch) {
+            (Some(b), _) => format!(" The branch {b} is deleted: its work is merged."),
+            (None, Some(b)) => format!(" The branch {b} is kept."),
+            _ => String::new(),
+        };
+        self.items.push(Item::Notice(format!(
+            "Deleted the worktree {} and its chat.{branch}",
+            sidebar::folder_name(&check.path)
+        )));
+    }
+}
+
+/// Deleting a worktree's chat: the worktree, the chat, and what the dialog
+/// says about them.
+#[derive(Clone)]
+struct Ending {
+    /// The worktree's folder, as its sidebar row knows it.
+    cwd: PathBuf,
+    /// The worktree's agent, deleted with it.
+    chat: String,
+    /// Whether an agent there works or waits on the user: it is stopped.
+    busy: bool,
+    /// The worktree's other sessions: they stay in History, read-only.
+    older: usize,
+}
+
+/// The delete dialog's paragraphs: what goes, what stays, what is lost.
+fn end_task_lines(check: &EndCheck, ending: &Ending) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Removes the worktree {} and deletes its chat.",
+        sidebar::folder_name(&check.path)
+    )];
+    if ending.busy {
+        lines.push("Its agent is stopped first.".into());
+    }
+    if check.ignored > 0 {
+        lines.push("Files git ignores there (such as .env.local) are deleted with it.".into());
+    }
+    match (&check.branch, check.branch_to_delete()) {
+        (Some(b), Some(_)) => lines.push(format!(
+            "Deletes the branch {b}: its work is in {}.",
+            check.base.as_deref().unwrap_or("the main branch")
+        )),
+        (Some(b), None) if !check.merged && check.unpushed > 0 => lines.push(format!(
+            "Keeps the branch {b}, with {} not pushed.",
+            if check.unpushed == 1 {
+                "1 commit".to_string()
+            } else {
+                format!("{} commits", check.unpushed)
+            }
+        )),
+        (Some(b), None) => lines.push(format!("Keeps the branch {b}.")),
+        (None, _) => {}
+    }
+    match ending.older {
+        0 => {}
+        1 => lines.push("Its older chat stays in History, read-only.".into()),
+        n => lines.push(format!("Its {n} older chats stay in History, read-only.")),
+    }
+    let risks = check.risks();
+    if !risks.is_empty() {
+        lines.push(format!("This discards {} for good.", risks.join(" and ")));
+    }
+    lines
 }
 
 /// How many characters of a branch the composer chip shows.
@@ -549,8 +714,67 @@ fn short_branch(branch: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{checkout_icon, short_branch};
+    use super::{Ending, checkout_icon, end_task_lines, short_branch};
     use crate::icons::Lucide;
+    use agentex_core::worktree::EndCheck;
+    use std::path::PathBuf;
+
+    fn check() -> EndCheck {
+        EndCheck {
+            path: PathBuf::from("/w/fix-288"),
+            main: PathBuf::from("/w/main"),
+            git_dir: PathBuf::from("/w/main/.git"),
+            branch: Some("fix-288".into()),
+            head: "abc".into(),
+            base: Some("origin/main".into()),
+            status: String::new(),
+            changes: 0,
+            ignored: 0,
+            unpushed: 0,
+            merged: true,
+            task: true,
+        }
+    }
+
+    fn ending(busy: bool, older: usize) -> Ending {
+        Ending {
+            cwd: PathBuf::from("/w/fix-288"),
+            chat: "chat".into(),
+            busy,
+            older,
+        }
+    }
+
+    #[test]
+    fn the_delete_dialog_says_what_goes_and_what_stays() {
+        let lines = end_task_lines(&check(), &ending(false, 0));
+        assert_eq!(
+            lines,
+            [
+                "Removes the worktree fix-288 and deletes its chat.",
+                "Deletes the branch fix-288: its work is in origin/main.",
+            ]
+        );
+        let mut risky = check();
+        risky.merged = false;
+        risky.unpushed = 2;
+        risky.changes = 1;
+        risky.ignored = 3;
+        let lines = end_task_lines(&risky, &ending(true, 2));
+        assert_eq!(
+            lines,
+            [
+                "Removes the worktree fix-288 and deletes its chat.",
+                "Its agent is stopped first.",
+                "Files git ignores there (such as .env.local) are deleted with it.",
+                "Keeps the branch fix-288, with 2 commits not pushed.",
+                "Its 2 older chats stay in History, read-only.",
+                "This discards 1 uncommitted change for good.",
+            ]
+        );
+        let lines = end_task_lines(&check(), &ending(false, 1));
+        assert_eq!(lines[2], "Its older chat stays in History, read-only.");
+    }
 
     #[test]
     fn long_branches_are_cut_with_an_ellipsis() {

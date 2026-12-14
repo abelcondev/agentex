@@ -242,7 +242,7 @@ struct AgentexApp {
     worktree_draft: Option<task_worktree::WorktreeDraft>,
     /// The issue (its link) whose worktree is being started from its card.
     issue_starting: Option<String>,
-    /// Task worktrees being checked or removed by End task.
+    /// Task worktrees being checked or removed by Delete.
     ending: std::collections::HashSet<PathBuf>,
     /// The task search field, while it is open.
     sidebar_search: Option<Entity<InputState>>,

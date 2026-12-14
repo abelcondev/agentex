@@ -253,7 +253,7 @@ impl AgentexApp {
     }
 
     /// Whether the task in `cwd` may be updated now: nothing works or waits
-    /// there and no End task or update is under way.
+    /// there and no Delete or update is under way.
     fn idle_task(&self, key: &Path, cwd: &Path) -> bool {
         !self.folder_busy(cwd) && !self.ending.contains(cwd) && !self.main_sync.updating(key)
     }
