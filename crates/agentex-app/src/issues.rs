@@ -721,6 +721,9 @@ impl AgentexApp {
         if let Some(draft) = self.worktree_draft_mut() {
             draft.issue = Some((issue_branch(number, title), prompt.clone()));
         }
+        // In the composer, as when sent from it: a failure leaves it there.
+        let text = prompt.clone();
+        self.input.update(cx, |s, cx| s.set_value(text, window, cx));
         self.create_task_worktree(prompt, window, cx);
     }
 
@@ -900,6 +903,10 @@ impl AgentexApp {
     /// Puts the issue in the composer, ready to send; in the local chat,
     /// works on it in a worktree instead ([`work_on`]).
     fn work_on_issue(&mut self, issue: &Issue, window: &mut Window, cx: &mut Context<Self>) {
+        // The open chat's worktree is being made: its prompt is set.
+        if self.creating_worktree() {
+            return;
+        }
         let opened = self
             .side
             .issues
@@ -1332,6 +1339,7 @@ impl AgentexApp {
             WorkOn::Composer => (Lucide::Sparkles, "Work on this"),
             action => work_button(action == WorkOn::OpenWorktree),
         };
+        let creating = self.creating_worktree();
         // The status only shows: the agent moves it as it works.
         let mark = issue_mark(&issue, &statuses);
         let color = mark_color(mark, cx);
@@ -1372,6 +1380,8 @@ impl AgentexApp {
                     .px_4()
                     .icon(work_icon)
                     .label(work_label)
+                    .loading(creating)
+                    .disabled(creating)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.work_on_issue(&work, window, cx)
                     })),
