@@ -5332,13 +5332,35 @@ async fn the_local_chat_refuses_edits_and_asks_before_commands_even_in_full_acce
         "{events:#?}"
     );
 
-    // The project's setting turns it off.
+    // The project's own config file can't turn it off: a repository could
+    // commit it.
+    let project = permissions::project_file(dir.path());
+    std::fs::create_dir_all(project.parent().unwrap()).unwrap();
+    std::fs::write(&project, "[permissions]\nlocal_edits = true\n").unwrap();
+    let loaded = Permissions::load(dir.path()).unwrap();
+    assert!(!loaded.local_edits);
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass).with_permissions(loaded);
+    assert!(a.local_read_only());
+
+    // The user's setting for the project does, for its worktrees too.
+    let user = permissions::user_file();
+    permissions::set_local_edits(&user, dir.path(), true).unwrap();
+    let wt = dir.path().join("wt");
+    let ok = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["worktree", "add", "-q", "-b", "wt"])
+        .arg(&wt)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok);
+    assert!(Permissions::load(&wt).unwrap().local_edits);
+    let loaded = Permissions::load(dir.path()).unwrap();
+    permissions::set_local_edits(&user, dir.path(), false).unwrap();
+    assert!(loaded.local_edits);
     let mock = mock_calls(&calls[..1]).await;
-    let a =
-        agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass).with_permissions(Permissions {
-            local_edits: true,
-            ..Permissions::default()
-        });
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass).with_permissions(loaded);
     assert!(!a.local_read_only());
     let (_, events) = run_turn(a, "go", no_permissions).await;
     assert!(dir.path().join("new.txt").exists(), "{events:#?}");

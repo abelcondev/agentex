@@ -995,8 +995,8 @@ impl Agent {
 
     /// Whether this session is the project's local chat, which doesn't
     /// change files: it runs on the project's main checkout (not a linked
-    /// worktree, not outside git), and the project's settings don't allow
-    /// edits there (`local_edits`, see [`Permissions::local_edits`]).
+    /// worktree, not outside git), and the user doesn't allow edits there
+    /// for the project (see [`Permissions::local_edits`]).
     pub fn local_read_only(&self) -> bool {
         !self.permissions.local_edits
             && *self
@@ -3044,7 +3044,7 @@ mod tests {
             local.verdict("bash", &bash("cargo test")),
             Verdict::Deny(_)
         ));
-        // The project's setting lifts it.
+        // The user's setting for the project lifts it.
         local.permissions.local_edits = true;
         local.set_mode(Mode::Bypass);
         assert!(!local.local_read_only());

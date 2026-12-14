@@ -227,7 +227,7 @@ struct AgentexApp {
     git_loading: bool,
     git_cwd: Option<PathBuf>,
     git_header: Option<(PathBuf, worktree::GitHeader)>,
-    /// Per folder, whether its settings let a session on the project's main
+    /// Per folder, whether the user lets a session on its project's main
     /// checkout change files (`local_edits`), for the composer's chip; read
     /// once per folder, again after a settings change.
     local_edits: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
