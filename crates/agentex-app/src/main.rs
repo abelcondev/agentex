@@ -239,7 +239,7 @@ struct AgentexApp {
     deleting: std::collections::HashSet<String>,
     /// "New worktree" picked in the open fresh task's composer.
     worktree_draft: Option<task_worktree::WorktreeDraft>,
-    /// Task worktrees being checked or removed by End task.
+    /// Task worktrees being checked or removed by Delete.
     ending: std::collections::HashSet<PathBuf>,
     /// The task search field, while it is open.
     sidebar_search: Option<Entity<InputState>>,

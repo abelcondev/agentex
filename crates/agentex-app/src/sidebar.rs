@@ -209,7 +209,8 @@ pub(crate) struct Fresh<'a> {
 
 /// Splits the sessions into the sidebar's sections. Each project has one
 /// local chat (the newest local session not in `archived`) and each worktree
-/// one agent (its newest session); every other session is History. The
+/// on disk one agent (its newest session); every other session, those of a
+/// removed worktree included, is History. The
 /// fresh task, being the newest, takes its slot. `filter` narrows worktree
 /// and history rows, by title or branch; projects always show. Folders in
 /// `hidden` are left out, and `current` is listed even without sessions.
@@ -262,13 +263,13 @@ pub(crate) fn sections<'a>(
             })
         } else if archived.contains(&meta.id) {
             None
-        } else if folder.linked.is_some() {
-            taken_worktrees
-                .insert(folder.key.clone())
-                .then_some(WorktreeRow {
-                    meta,
-                    placeholder: is_fresh,
-                })
+        } else if let Some(linked) = &folder.linked {
+            // A removed worktree has nothing left to work in: its chats are
+            // History, read-only.
+            (linked.exists && taken_worktrees.insert(folder.key.clone())).then_some(WorktreeRow {
+                meta,
+                placeholder: is_fresh,
+            })
         } else {
             let project = out
                 .projects
@@ -786,6 +787,17 @@ impl AgentexApp {
         if (self.running && id == self.session_id) || self.parked(id).is_some_and(|c| c.running) {
             return;
         }
+        self.remove_session(id, None, cx);
+    }
+
+    /// Deletes a session, also one still working: its turn ends. The open
+    /// one is replaced by a new task in `replace_in` (else its own folder).
+    pub(crate) fn remove_session(
+        &mut self,
+        id: &str,
+        replace_in: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         // Waiting on a card, or with background work: that ends too. Its
         // file goes once the session loop has ended, so it can't save itself
         // again (see `remove_when_idle`).
@@ -796,7 +808,7 @@ impl AgentexApp {
             // What it was doing ends, and a new task takes its place.
             let old_session = self.session.clone();
             self.session.close();
-            self.reset(None, cx);
+            self.reset(replace_in, cx);
             let parked = self
                 .parked
                 .iter()
@@ -861,7 +873,7 @@ impl AgentexApp {
         cx.notify();
     }
 
-    fn project_key(&self, project: &Path) -> PathBuf {
+    pub(crate) fn project_key(&self, project: &Path) -> PathBuf {
         self.worktrees
             .info(project)
             .map(|folder| folder.project_key.clone())
@@ -1551,7 +1563,6 @@ impl AgentexApp {
         let pr = self.pr_for(&meta.cwd);
         let unread = self.inbox.unread(&meta.id).is_some();
         let linked = self.worktrees.linked(&meta.cwd);
-        let gone = linked.as_ref().is_some_and(|w| !w.exists);
         let branch = linked
             .as_ref()
             .map(|w| w.branch.clone())
@@ -1567,13 +1578,15 @@ impl AgentexApp {
                 .map(|n| (Lucide::CircleDot, n)),
         };
         let group = SharedString::from(format!("session-{}", meta.id));
-        // A task in a worktree on disk can be ended, once nothing works in
-        // that folder and no End task for it is under way.
+        // A worktree on disk: Update from main waits until nothing works
+        // there; Delete (which stops its agent) only for git work under way.
         let end = self.can_end_task(&meta.cwd).then(|| {
-            let busy = self.folder_busy(&meta.cwd)
-                || self.ending_task(&meta.cwd)
-                || self.updating_from_main(&meta.cwd);
-            (meta.cwd.clone(), busy)
+            let git_busy = self.ending_task(&meta.cwd) || self.updating_from_main(&meta.cwd);
+            WorktreeMenu {
+                cwd: meta.cwd.clone(),
+                update_off: git_busy || self.folder_busy(&meta.cwd),
+                delete_off: git_busy,
+            }
         });
         let menu = (!row.placeholder).then(|| Self::session_menu(cx, meta.id.clone(), end));
         let mark = worktree_mark(status, pr.map(|pr| pr.state), p);
@@ -1605,7 +1618,6 @@ impl AgentexApp {
                     .min_w_0()
                     .truncate()
                     .text_sm()
-                    .when(gone, |d| d.text_color(p.faint))
                     .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(label),
             )
@@ -1766,18 +1778,20 @@ impl AgentexApp {
             .into_any_element()
     }
 
-    /// Rename, Fork, Update from main and End task (for a worktree task) and
-    /// Delete for a saved
-    /// task: the ⋯ button's menu and the menu a right-click on the row opens
-    /// are the same one.
-    fn session_menu(cx: &mut Context<Self>, id: String, end: Option<(PathBuf, bool)>) -> RowMenu {
+    /// Rename, Fork, then for a worktree on disk Update from main, and
+    /// Delete: the ⋯ button's menu and the menu a right-click on the row
+    /// opens are the same one. Deleting a worktree's chat removes the
+    /// worktree too, after the dialog that says what that loses; Delete is
+    /// all there is to ending a worktree, since both are the same thing.
+    fn session_menu(cx: &mut Context<Self>, id: String, worktree: Option<WorktreeMenu>) -> RowMenu {
         let this = cx.entity().downgrade();
         Rc::new(move |menu, _, _| {
             let (rename, fork, delete) = (this.clone(), this.clone(), this.clone());
             let (a, b, c) = (id.clone(), id.clone(), id.clone());
-            let ending = this.clone();
             let updating = this.clone();
-            let end = end.clone();
+            let worktree = worktree.clone();
+            let delete_off = worktree.as_ref().is_some_and(|w| w.delete_off);
+            let delete_in = worktree.as_ref().map(|w| w.cwd.clone());
             menu.item(PopupMenuItem::new("Rename").icon(Lucide::Pencil).on_click(
                 move |_, window, cx| {
                     let _ = rename.update(cx, |this, cx| this.start_rename(a.clone(), window, cx));
@@ -1790,42 +1804,48 @@ impl AgentexApp {
                         let _ = fork.update(cx, |this, cx| this.fork_session(&b, cx));
                     }),
             )
-            .when_some(end, |menu, (cwd, busy)| {
+            .when_some(worktree, |menu, w| {
                 // Merges origin's main into the task's branch now.
-                let update_cwd = cwd.clone();
                 menu.item(
                     PopupMenuItem::new("Update from main")
                         .icon(Lucide::GitMerge)
-                        .disabled(busy)
+                        .disabled(w.update_off)
                         .on_click(move |_, window, cx| {
                             let _ = updating.update(cx, |this, cx| {
-                                this.update_from_main(update_cwd.clone(), window, cx)
-                            });
-                        }),
-                )
-                // Removes the worktree, after showing what that loses.
-                .item(
-                    PopupMenuItem::new("End task…")
-                        .icon(Lucide::CircleCheck)
-                        .disabled(busy)
-                        .on_click(move |_, window, cx| {
-                            let _ = ending.update(cx, |this, cx| {
-                                this.confirm_end_task(cwd.clone(), window, cx)
+                                this.update_from_main(w.cwd.clone(), window, cx)
                             });
                         }),
                 )
             })
             .separator()
             .item(
-                PopupMenuItem::new("Delete")
-                    .icon(Lucide::Trash)
-                    .danger()
-                    .on_click(move |_, _, cx| {
-                        let _ = delete.update(cx, |this, cx| this.delete_session(&c, cx));
-                    }),
+                PopupMenuItem::new(if delete_in.is_some() {
+                    "Delete…"
+                } else {
+                    "Delete"
+                })
+                .icon(Lucide::Trash)
+                .danger()
+                .disabled(delete_off)
+                .on_click(move |_, window, cx| {
+                    let _ = delete.update(cx, |this, cx| match delete_in.clone() {
+                        Some(cwd) => this.confirm_end_task(cwd, c.clone(), window, cx),
+                        None => this.delete_session(&c, cx),
+                    });
+                }),
             )
         })
     }
+}
+
+/// A worktree row's git actions, for its menu.
+#[derive(Clone)]
+struct WorktreeMenu {
+    cwd: PathBuf,
+    /// Update from main waits: something works there, or git is busy.
+    update_off: bool,
+    /// Delete waits: the worktree is being removed or updated.
+    delete_off: bool,
 }
 
 /// A section's title: Projects, Worktrees.
@@ -2310,6 +2330,43 @@ mod tests {
         let got = sections(only, &wts[0], "", &none, None, &none_ids(), &map);
         assert_eq!(got.projects.len(), 1);
         assert!(got.projects[0].local.is_none());
+        std::fs::remove_dir_all(main.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_removed_worktrees_chats_go_to_history() {
+        let (main, wts) = fake_repo("removed", &["done-288", "live"]);
+        let (done, live) = (wts[0].to_str().unwrap(), wts[1].to_str().unwrap());
+        let sessions = [
+            at("done-old", done, "first try", 10),
+            at("live", live, "keep going", 20),
+            at("done", done, "finish #288", 30),
+        ];
+        let mut map = map_of(&sessions, &main, "removed-map");
+        std::fs::remove_dir_all(&wts[0]).unwrap();
+        map.refresh_at_for_test(
+            [main.clone(), wts[0].clone(), wts[1].clone()],
+            std::env::temp_dir()
+                .join(format!(
+                    "agentex-sections-removed-map-{}",
+                    std::process::id()
+                ))
+                .join("worktrees.json"),
+        );
+        assert!(!map.linked(&wts[0]).unwrap().exists);
+        let none = Default::default();
+        let got = sections(&sessions, &main, "", &none, None, &none_ids(), &map);
+        let rows: Vec<_> = got
+            .worktrees
+            .iter()
+            .flat_map(|g| &g.rows)
+            .map(|r| r.meta.id.as_str())
+            .collect();
+        assert_eq!(rows, ["live"]);
+        // Never the project's local chat either: they stay readable in History.
+        assert!(got.projects[0].local.is_none());
+        let history: Vec<_> = got.history.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(history, ["done", "done-old"]);
         std::fs::remove_dir_all(main.parent().unwrap()).unwrap();
     }
 
