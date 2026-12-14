@@ -415,8 +415,9 @@ pub fn plain_pr_create(part: &str) -> bool {
 /// [`local_command`]), as `bash(...)` content: they read the project, its
 /// history, the system and the network, and read or file issues and PRs,
 /// without changing a file of the checkout. `git branch` and `git tag` only
-/// in their listing forms, no `git fetch` or `pull`, no builds or tests (a
-/// build script or test can write anywhere).
+/// in their listing forms, no builds or tests (a build script or test can
+/// write anywhere). `git fetch` and `git pull --ff-only` are checked apart
+/// ([`git_fetch`], [`git_pull`]).
 pub const LOCAL_COMMANDS: &[&str] = &[
     "git status:*",
     "git log:*",
@@ -634,27 +635,240 @@ const HELP_ANYWHERE: [&str; 5] = ["git", "gh", "cargo", "docker", "rustup"];
 /// command that may change the checkout.
 pub const LOCAL_COMMAND_REFUSAL: &str = "Refused: this is the project's local chat, which only \
      reads the checkout, and this command isn't one known to only read. Writes are allowed only \
-     under /tmp or $TMPDIR. To make the change, propose working on it in a worktree (the user can \
+     under /tmp or $TMPDIR; `git fetch` runs, and `git pull --ff-only` while the checkout has no \
+     local changes. To make the change, propose working on it in a worktree (the user can \
      start one from this chat), or file an issue for it.";
 
-/// Whether a session on the project's main checkout runs this shell command:
-/// every part of it reads without changing the checkout. A part reads when
-/// it is one of [`LOCAL_COMMANDS`] without an option of [`LOCAL_WRITES`],
-/// or a program's `--version` or `--help`, or writes only under a temp dir
-/// ([`tmp_write`]). Output may go to `/dev/null` or a temp dir; a command
-/// that substitutes or expands variables (but `$TMPDIR`) is never one.
-/// Anything else is refused there.
-pub fn local_command(cmd: &str) -> bool {
+/// Whether a session on the project's main checkout (`cwd`) runs this shell
+/// command: every part of it reads without changing the checkout. A part
+/// reads when it is one of [`LOCAL_COMMANDS`] without an option of
+/// [`LOCAL_WRITES`], or a program's `--version` or `--help`, or writes only
+/// under a temp dir ([`tmp_write`]), or is maintenance git ([`git_fetch`],
+/// and [`git_pull`] while the checkout has no local changes). Parts may be
+/// joined by `;`, `&&`, `||`, `|` and newlines, and sit in `for`, `while`
+/// and `until` loops; a `for` loop's variable is checked with each of its
+/// values. Output may go to `/dev/null` or a temp dir; a command that
+/// substitutes or expands other variables (but `$TMPDIR`, and a `cat` of
+/// a quoted here-document) is never one. Anything else is refused there.
+pub fn local_command(cmd: &str, cwd: &Path) -> bool {
     let cmd = expand_tmpdir(cmd);
-    let Some(parts) = split_command_with(&cmd, true) else {
+    let names = loop_names(&cmd);
+    let Some(parts) = split_command_vars(&cmd, true, &names) else {
         return false;
     };
-    !parts.is_empty()
-        && parts.iter().all(|part| {
-            (LOCAL_COMMANDS.iter().any(|c| matches_content(part, c)) && !writes(part))
-                || help(part)
-                || tmp_write(part)
-        })
+    if parts.is_empty() {
+        return false;
+    }
+    // The folders a part may run in, after the `cd`s before it; `None`
+    // when one can't be told.
+    let mut dirs = vec![Some(cwd.to_path_buf())];
+    // The loops the part is in: a `for`'s variable and values, or none for
+    // `while` and `until`.
+    let mut loops: Vec<Option<(String, Vec<String>)>> = Vec::new();
+    for part in &parts {
+        let mut words: Vec<&str> = part.split(' ').collect();
+        loop {
+            match words.as_slice() {
+                ["while" | "until", ..] => loops.push(None),
+                ["do", ..] if !loops.is_empty() => {}
+                _ => break,
+            }
+            words.remove(0);
+        }
+        match words.as_slice() {
+            ["for", name, "in", values @ ..] => {
+                if !names.iter().any(|n| n == name) || values.iter().any(|v| v.contains('$')) {
+                    return false;
+                }
+                let values = values.iter().map(|v| v.to_string()).collect();
+                loops.push(Some((name.to_string(), values)));
+                continue;
+            }
+            ["for", ..] | ["do", ..] => return false,
+            ["done"] => {
+                if loops.pop().is_none() {
+                    return false;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if words.is_empty() {
+            continue;
+        }
+        let Some(runs) = expansions(&words.join(" "), &loops) else {
+            return false;
+        };
+        if !runs.iter().all(|run| local_part(run, &mut dirs)) {
+            return false;
+        }
+    }
+    loops.is_empty()
+}
+
+/// Whether one simple command reads, as [`local_command`] says; a `cd`
+/// adds its folder to `dirs`.
+fn local_part(part: &str, dirs: &mut Vec<Option<PathBuf>>) -> bool {
+    let mut words = part.split(' ');
+    if words.next() == Some("cd") {
+        let args: Vec<&str> = words.filter(|w| !w.starts_with('-') || *w == "-").collect();
+        let to = match args.as_slice() {
+            [] => std::env::var_os("HOME").map(PathBuf::from),
+            ["-"] => None,
+            [dir] => dirs
+                .last()
+                .cloned()
+                .flatten()
+                .and_then(|from| crate::destructive::resolve(dir, &from)),
+            _ => None,
+        };
+        dirs.push(to);
+    }
+    (LOCAL_COMMANDS.iter().any(|c| matches_content(part, c)) && !writes(part))
+        || help(part)
+        || tmp_write(part)
+        || git_fetch(part)
+        || (git_pull(part) && dirs.iter().all(|d| d.as_deref().is_some_and(clean)))
+}
+
+/// The names of the `for` loops' variables in `cmd`.
+fn loop_names(cmd: &str) -> Vec<String> {
+    let words: Vec<&str> = cmd.split_whitespace().collect();
+    words
+        .windows(3)
+        .filter(|w| w[0] == "for" && w[2] == "in" && identifier(w[1]))
+        .map(|w| w[1].to_string())
+        .collect()
+}
+
+/// Whether `w` is a shell variable's name.
+fn identifier(w: &str) -> bool {
+    w.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The commands `part` runs with its `for` variables (`${name}`) replaced
+/// by each of their values; `None` if it uses a variable of no loop it is
+/// in, or would be too many to check.
+fn expansions(part: &str, loops: &[Option<(String, Vec<String>)>]) -> Option<Vec<String>> {
+    let mut runs = vec![part.to_string()];
+    for (name, values) in loops.iter().flatten() {
+        let var = format!("${{{name}}}");
+        if !part.contains(&var) {
+            continue;
+        }
+        runs = runs
+            .iter()
+            .flat_map(|run| values.iter().map(|v| run.replace(&var, v)))
+            .collect();
+        if runs.len() > 256 {
+            return None;
+        }
+    }
+    (!runs.iter().any(|r| r.contains("${"))).then_some(runs)
+}
+
+/// Options of `git fetch` that only fetch: none that updates a local branch
+/// or tag (`--force`, `-u`, `--prune-tags`), runs a program
+/// (`--upload-pack`) or changes the config (`--set-upstream`).
+const FETCH_OPTIONS: &[&str] = &[
+    "--all",
+    "--prune",
+    "-p",
+    "--tags",
+    "-t",
+    "--no-tags",
+    "--quiet",
+    "-q",
+    "--verbose",
+    "-v",
+    "--progress",
+    "--no-progress",
+    "--dry-run",
+    "--multiple",
+    "--depth",
+    "--deepen",
+    "--shallow-since",
+    "--unshallow",
+    "--jobs",
+    "-j",
+];
+
+/// Options of `git pull --ff-only` that change nothing else.
+const PULL_OPTIONS: &[&str] = &[
+    "--ff-only",
+    "--quiet",
+    "-q",
+    "--verbose",
+    "-v",
+    "--progress",
+    "--no-progress",
+    "--stat",
+    "--no-stat",
+    "-n",
+    "--prune",
+    "-p",
+    "--no-rebase",
+];
+
+/// Whether `part` is `git <sub>` with only options of `allowed` and
+/// remotes or branches, no refspec that writes a local ref (`a:b`, `+a`).
+fn git_maintenance(part: &str, sub: &str, allowed: &[&str]) -> bool {
+    let mut words = part.split(' ');
+    if words.next() != Some("git") || words.next() != Some(sub) {
+        return false;
+    }
+    words.all(|w| {
+        if w.starts_with('-') {
+            allowed.contains(&w.split('=').next().unwrap_or(w))
+        } else {
+            !w.contains(':') && !w.starts_with('+')
+        }
+    })
+}
+
+/// Whether `part` is a `git fetch` that only updates remote-tracking refs.
+/// `--prune` with `--tags` would delete local tags.
+fn git_fetch(part: &str) -> bool {
+    let words: Vec<&str> = part.split(' ').collect();
+    let prune = words.iter().any(|w| matches!(*w, "--prune" | "-p"));
+    let tags = words.iter().any(|w| matches!(*w, "--tags" | "-t"));
+    git_maintenance(part, "fetch", FETCH_OPTIONS) && !(prune && tags)
+}
+
+/// Whether `part` is a `git pull --ff-only`: it only moves the branch
+/// forward, and git refuses when it can't.
+fn git_pull(part: &str) -> bool {
+    git_maintenance(part, "pull", PULL_OPTIONS) && part.split(' ').any(|w| w == "--ff-only")
+}
+
+/// Whether the git checkout at `dir` has no changes to tracked files, so a
+/// fast-forward loses nothing (git itself refuses to overwrite untracked
+/// ones).
+fn clean(dir: &Path) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success() && o.stdout.is_empty())
+}
+
+/// Whether a `write` or `edit` of `path` only touches a temp dir, outside
+/// the checkout at `cwd` (which may itself be in one), symlinks resolved.
+pub fn local_tmp_file(path: &str, cwd: &Path) -> bool {
+    let Some(path) = crate::destructive::resolve(path, cwd) else {
+        return false;
+    };
+    let real = real_path(&path);
+    let root = real_path(&normalize(cwd));
+    !real.starts_with(&root)
+        && !path.starts_with(normalize(cwd))
+        && real
+            .to_str()
+            .is_some_and(|p| crate::destructive::in_temp(p, cwd))
 }
 
 /// `cmd` with `$TMPDIR` (bare, quoted or `${TMPDIR}`) replaced by the temp
@@ -1132,9 +1346,16 @@ fn split_command(cmd: &str) -> Option<Vec<String>> {
     split_command_with(cmd, false)
 }
 
-/// [`split_command`], also accepting, with `redirects`, output redirected
-/// to `/dev/null` or into a temp dir and input read from a file.
+/// [`split_command_vars`] without variables.
 fn split_command_with(cmd: &str, redirects: bool) -> Option<Vec<String>> {
+    split_command_vars(cmd, redirects, &[])
+}
+
+/// [`split_command`], also accepting, with `redirects`, output redirected
+/// to `/dev/null` or into a temp dir and input read from a file. The
+/// variables of `vars` are kept, as `${name}`; a `$(cat <<'EOF' ... EOF)`
+/// (a quoted delimiter: nothing in it expands) becomes its text.
+fn split_command_vars(cmd: &str, redirects: bool, vars: &[String]) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -1167,12 +1388,17 @@ fn split_command_with(cmd: &str, redirects: bool) -> Option<Vec<String>> {
                 loop {
                     match chars.next()? {
                         '"' => break,
-                        '$' | '`' | '\\' => return None,
+                        '$' => word.push_str(&dollar(&mut chars, vars)?),
+                        '`' | '\\' => return None,
                         ch => word.push(ch),
                     }
                 }
             }
-            '$' | '`' | '\\' | '(' | ')' | '{' | '}' => return None,
+            '$' => {
+                in_word = true;
+                word.push_str(&dollar(&mut chars, vars)?);
+            }
+            '`' | '\\' | '(' | ')' | '{' | '}' => return None,
             '<' => {
                 // Input read from a file: it reads.
                 if !redirects || chars.peek() == Some(&'<') {
@@ -1202,6 +1428,60 @@ fn split_command_with(cmd: &str, redirects: bool) -> Option<Vec<String>> {
     end_word(&mut words, &mut word, &mut in_word);
     end_part(&mut parts, &mut words);
     Some(parts)
+}
+
+/// Reads what follows a `$`: a variable of `vars` (`$n`, `${n}`), kept as
+/// `${n}`, or a `$(cat <<'EOF'` here-document with a quoted delimiter,
+/// replaced by its text. `None` for anything else.
+fn dollar(chars: &mut std::iter::Peekable<std::str::Chars>, vars: &[String]) -> Option<String> {
+    let braced = chars.next_if_eq(&'{').is_some();
+    if !braced && chars.peek() == Some(&'(') {
+        let rest: String = chars.clone().collect();
+        let (text, used) = heredoc_cat(&rest)?;
+        chars.nth(rest[..used].chars().count() - 1);
+        return Some(text);
+    }
+    let name: String =
+        std::iter::from_fn(|| chars.next_if(|c| c.is_ascii_alphanumeric() || *c == '_')).collect();
+    if braced && chars.next() != Some('}') {
+        return None;
+    }
+    vars.contains(&name).then(|| format!("${{{name}}}"))
+}
+
+/// Reads `(cat <<'EOF'` (or `"EOF"`), the lines up to `EOF` and the closing
+/// `)` at the start of `rest`: the text `cat` prints, without its last
+/// newline as `$(...)` drops it, and the bytes read.
+fn heredoc_cat(rest: &str) -> Option<(String, usize)> {
+    let blank = [' ', '\t'];
+    let after = rest.strip_prefix('(')?.trim_start_matches(blank);
+    let after = after.strip_prefix("cat")?.trim_start_matches(blank);
+    let after = after.strip_prefix("<<")?.trim_start_matches(blank);
+    let quote = after.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let after = &after[1..];
+    let end = after.find(quote)?;
+    let delim = &after[..end];
+    if !identifier(delim) {
+        return None;
+    }
+    let (first, mut body) = after[end + 1..].split_once('\n')?;
+    if !first.trim().is_empty() {
+        return None;
+    }
+    let mut lines = Vec::new();
+    loop {
+        let (line, next) = body.split_once('\n')?;
+        if line == delim {
+            body = next;
+            break;
+        }
+        lines.push(line);
+        body = next;
+    }
+    let tail = body
+        .trim_start_matches([' ', '\t', '\n'])
+        .strip_prefix(')')?;
+    Some((lines.join("\n"), rest.len() - tail.len()))
 }
 
 /// Reads an output redirection after its `>`: a descriptor (`>&1`), which
@@ -1425,6 +1705,7 @@ mod tests {
 
     #[test]
     fn local_commands_only_read() {
+        let cwd = std::env::current_dir().unwrap();
         for cmd in [
             "git status --short",
             "git log --oneline -5 && git diff HEAD~1 --stat",
@@ -1455,8 +1736,19 @@ mod tests {
             "rm -rf /tmp/agentex-x",
             "sort < Cargo.toml",
             "cd crates && ls",
+            // #308: maintenance git, compounds and loops of reads.
+            "git fetch",
+            "git fetch origin --prune",
+            "git fetch --all -q",
+            "git log -n 5; git grep foo",
+            "cd /Users/x/repo && gh issue create --title 'Fix it' --body 'Why'",
+            "for n in 1 2; do gh pr view $n; done",
+            "for n in 1 2\ndo\n  gh pr view \"${n}\" --json title\ndone | head",
+            "while true; do gh pr checks 3; sleep 5; done",
+            "for a in x y; do for b in 1 2; do git log -n $b $a; done; done",
+            "gh issue create --title T --body \"$(cat <<'EOF'\n## Problem\n\nIt `breaks` $HOME (see #3).\nEOF\n)\"",
         ] {
-            assert!(local_command(cmd), "{cmd}");
+            assert!(local_command(cmd, &cwd), "{cmd}");
         }
         for cmd in [
             "",
@@ -1508,9 +1800,101 @@ mod tests {
             "echo $HOME",
             "fd -x rm",
             "git grep -O x",
+            "git log; rm x",
+            "git log -n 5; git grep foo; touch src/x",
+            "for f in a src; do rm -rf $f; done",
+            "for n in 1; do gh pr view $m; done",
+            "for n in 1; do gh pr view $n",
+            "gh pr view $n",
+            "for n in 1; do echo; done; gh pr view $n",
+            "for n; do gh pr view $n; done",
+            "for n in $(ls); do gh pr view $n; done",
+            "do gh pr view 1",
+            "done",
+            "for x in -XPOST; do gh api $x repos/a/b; done",
+            "while read n; do gh pr view $n; done < /tmp/x",
+            "while true; do git log > out.txt; done",
+            "git fetch origin main:main",
+            "git fetch origin +main",
+            "git fetch --upload-pack=x origin",
+            "git fetch -f",
+            "git fetch -u origin",
+            "git fetch --prune --tags",
+            "git fetch --set-upstream origin main",
+            "git pull",
+            "git pull --rebase",
+            "git pull --ff-only --autostash",
+            "git pull --ff-only origin main:main",
+            "gh issue create --body \"$(cat <<EOF\n$(rm x)\nEOF\n)\"",
+            "gh issue create --body \"$(cat <<'EOF'\nx\n)\"",
+            "gh issue create --body \"$(cat x)\"",
+            "gh issue create --body \"$(cat <<'EOF'\nx\nEOF\n)\"; rm y",
+            "gh issue create --body $(cat <<'EOF'\nx\nEOF\n) && rm y",
         ] {
-            assert!(!local_command(cmd), "{cmd}");
+            assert!(!local_command(cmd, &cwd), "{cmd}");
         }
+    }
+
+    /// A git repository with one committed file, `a.txt`.
+    fn repo(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("agentex-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["add", "a.txt"],
+            &["commit", "-q", "-m", "first"],
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+                .arg(&dir)
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        }
+        dir
+    }
+
+    #[test]
+    fn local_pull_needs_a_clean_checkout() {
+        let dir = repo("local-pull");
+        let other = repo("local-pull-other");
+        let elsewhere = format!("cd {} && git pull --ff-only", other.display());
+        // Untracked files don't count: git won't overwrite them.
+        std::fs::write(dir.join("new.txt"), "x").unwrap();
+        assert!(local_command("git pull --ff-only", &dir));
+        assert!(local_command(
+            "git fetch && git pull --ff-only -q origin main",
+            &dir
+        ));
+        assert!(local_command(&elsewhere, &dir));
+        std::fs::write(other.join("a.txt"), "changed").unwrap();
+        assert!(!local_command(&elsewhere, &dir));
+        std::fs::write(dir.join("a.txt"), "changed").unwrap();
+        assert!(!local_command("git pull --ff-only", &dir));
+        assert!(!local_command("cd - && git pull --ff-only", &other));
+        assert!(!local_command("git pull --ff-only", &dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
+    }
+
+    #[test]
+    fn local_writes_only_in_a_temp_dir_outside_the_checkout() {
+        let checkout = std::env::current_dir().unwrap();
+        assert!(local_tmp_file("/tmp/agentex-issue.md", &checkout));
+        assert!(local_tmp_file("$TMPDIR/agentex-issue.md", &checkout));
+        assert!(!local_tmp_file("src/x.rs", &checkout));
+        assert!(!local_tmp_file("/tmp/../etc/x", &checkout));
+        assert!(!local_tmp_file("/tmp", &checkout));
+        // A checkout in a temp dir keeps its files.
+        let dir = repo("local-tmp-file");
+        assert!(!local_tmp_file("a.txt", &dir));
+        assert!(!local_tmp_file(&dir.join("b.txt").to_string_lossy(), &dir));
+        assert!(local_tmp_file("/tmp/agentex-x.md", &dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
