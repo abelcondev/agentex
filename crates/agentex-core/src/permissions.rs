@@ -24,6 +24,10 @@
 //! by allow rules only as a whole, exactly.
 //!
 //! How rules combine with the mode is in [`crate::agent`].
+//!
+//! `local_edits = true` in `[permissions]` lets a session on the project's
+//! main checkout change files; see [`local_command`] and
+//! [`crate::agent`]'s local checks.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -100,6 +104,8 @@ struct Lists {
     deny: Vec<String>,
     #[serde(default)]
     ask: Vec<String>,
+    #[serde(default)]
+    local_edits: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -117,6 +123,10 @@ pub struct Permissions {
     /// targets no other repository or branch ([`plain_pr_create`]): a
     /// task's (see [`task_rules`]).
     pub pr_create: bool,
+    /// A session on the project's main checkout may change files, as one
+    /// in a worktree does (`local_edits = true`). Off by default: the local
+    /// chat talks, plans and files issues; coding happens in worktrees.
+    pub local_edits: bool,
 }
 
 /// The project's config file, where "always allow in this project" writes.
@@ -150,6 +160,7 @@ impl Permissions {
         self.allow.extend(parse(file.permissions.allow)?);
         self.deny.extend(parse(file.permissions.deny)?);
         self.ask.extend(parse(file.permissions.ask)?);
+        self.local_edits |= file.permissions.local_edits;
         Ok(())
     }
 
@@ -161,6 +172,7 @@ impl Permissions {
             deny: parse(deny)?,
             ask: parse(ask)?,
             pr_create: false,
+            local_edits: false,
         })
     }
 
@@ -173,6 +185,7 @@ impl Permissions {
             deny: join(&self.deny, &other.deny),
             ask: join(&self.ask, &other.ask),
             pr_create: self.pr_create || other.pr_create,
+            local_edits: self.local_edits || other.local_edits,
         }
     }
 
@@ -282,6 +295,109 @@ pub fn plain_pr_create(part: &str) -> bool {
     })
 }
 
+/// The shell commands a session on the project's main checkout runs as
+/// usual (see [`local_command`]), as `bash(...)` content: they read the
+/// project and its history, and read or file issues and PRs, without
+/// changing a file. Narrow on purpose: `git branch` and `git tag` only in
+/// their listing forms, no `git fetch` or `pull`, no builds or tests (a
+/// build script or test can write anywhere).
+pub const LOCAL_COMMANDS: [&str; 50] = [
+    "git status:*",
+    "git log:*",
+    "git diff:*",
+    "git show:*",
+    "git blame:*",
+    "git shortlog:*",
+    "git describe:*",
+    "git rev-parse:*",
+    "git ls-files:*",
+    "git merge-base:*",
+    "git remote -v",
+    "git branch",
+    "git branch -a",
+    "git branch -r",
+    "git branch -v",
+    "git branch -vv",
+    "git branch --all",
+    "git branch --show-current",
+    "git tag",
+    "git tag --list",
+    "git worktree list:*",
+    "git stash list:*",
+    "gh issue view:*",
+    "gh issue list:*",
+    "gh issue status:*",
+    "gh issue create:*",
+    "gh issue comment:*",
+    "gh pr view:*",
+    "gh pr list:*",
+    "gh pr status:*",
+    "gh pr checks:*",
+    "gh pr diff:*",
+    "gh run list:*",
+    "gh run view:*",
+    "gh repo view:*",
+    "gh search:*",
+    "ls:*",
+    "pwd",
+    "cat:*",
+    "head:*",
+    "tail:*",
+    "wc:*",
+    "grep:*",
+    "rg:*",
+    "find:*",
+    "tree:*",
+    "file:*",
+    "stat:*",
+    "du:*",
+    "which:*",
+];
+
+/// Options that make a program of [`LOCAL_COMMANDS`] write a file, delete
+/// one or run another program: `git diff --output=x`, `find -delete`,
+/// `find -exec`, `rg --pre`.
+const LOCAL_WRITES: [(&str, &[&str]); 3] = [
+    ("git", &["--output"]),
+    (
+        "find",
+        &[
+            "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf",
+            "-fls",
+        ],
+    ),
+    ("rg", &["--pre"]),
+];
+
+/// Whether a session on the project's main checkout runs this shell command
+/// as usual: every part of it is one of [`LOCAL_COMMANDS`], without an
+/// option of [`LOCAL_WRITES`]. A command that redirects, substitutes or
+/// expands variables is never one, as for allow rules. Anything else needs
+/// the user's go-ahead there, whatever the mode.
+pub fn local_command(cmd: &str) -> bool {
+    let Some(parts) = split_command(cmd) else {
+        return false;
+    };
+    !parts.is_empty()
+        && parts
+            .iter()
+            .all(|part| LOCAL_COMMANDS.iter().any(|c| matches_content(part, c)) && !writes(part))
+}
+
+/// Whether `part` (one simple command) has an option of [`LOCAL_WRITES`]
+/// for its program, alone or as `--option=value`.
+fn writes(part: &str) -> bool {
+    let mut words = part.split(' ');
+    let program = words.next().unwrap_or("");
+    let Some((_, options)) = LOCAL_WRITES.iter().find(|(p, _)| *p == program) else {
+        return false;
+    };
+    words.any(|w| {
+        let name = w.split('=').next().unwrap_or(w);
+        options.contains(&name)
+    })
+}
+
 /// The rules "always allow in this project" saves for a call: for a shell
 /// command, its command prefixes (`git status:*`) when they can be told
 /// apart safely, else the exact command; for other tools the exact main
@@ -344,6 +460,8 @@ pub struct Saved {
     pub allow: Vec<String>,
     pub deny: Vec<String>,
     pub ask: Vec<String>,
+    /// `local_edits` (see [`Permissions::local_edits`]).
+    pub local_edits: bool,
 }
 
 impl Saved {
@@ -369,7 +487,25 @@ pub fn saved_rules(path: &Path) -> Result<Saved> {
         allow: file.permissions.allow,
         deny: file.permissions.deny,
         ask: file.permissions.ask,
+        local_edits: file.permissions.local_edits,
     })
+}
+
+/// Sets `local_edits` in a config file's `[permissions]` (removing it when
+/// off), keeping the rest of the file.
+pub fn set_local_edits(path: &Path, on: bool) -> Result<()> {
+    let mut doc = crate::config::read_doc(path)?;
+    let table = doc
+        .entry("permissions")
+        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_mut()
+        .ok_or_else(|| anyhow!("`permissions` in {} is not a table", path.display()))?;
+    if on {
+        table.insert("local_edits", toml_edit::value(true));
+    } else {
+        table.remove("local_edits");
+    }
+    crate::config::write_doc(path, &doc)
 }
 
 /// Adds `rules` to the `behavior` list of a config file, keeping the rest
@@ -903,6 +1039,79 @@ mod tests {
             "bash",
             json!({ "command": "gh pr create -b x" })
         ));
+    }
+
+    #[test]
+    fn local_commands_only_read() {
+        for cmd in [
+            "git status --short",
+            "git log --oneline -5 && git diff HEAD~1 --stat",
+            "git diff 2>&1 | head -50",
+            "git branch",
+            "git branch --show-current",
+            "gh issue view 285 --comments",
+            "gh issue create --title 'Fix it' --body 'Why'",
+            "gh pr list --state open",
+            "ls -la src",
+            "rg -n 'fn main' crates | wc -l",
+            "find . -name '*.rs' -type f",
+            "cat Cargo.toml",
+        ] {
+            assert!(local_command(cmd), "{cmd}");
+        }
+        for cmd in [
+            "",
+            "echo x > out.txt",
+            "cat a >> b",
+            "git status; rm -rf src",
+            "git commit -am x",
+            "git checkout -- .",
+            "git branch -D old",
+            "git branch new",
+            "git tag v1",
+            "git diff --output=patch.diff",
+            "git log --output out",
+            "git pull",
+            "git stash",
+            "gh pr merge 3",
+            "gh api -X POST repos/x/y/issues",
+            "find . -name x -delete",
+            "find . -exec rm {} ;",
+            "rg --pre=./x pattern",
+            "rg --pre ./x pattern",
+            "cargo test",
+            "cargo build",
+            "sed -i s/a/b/ f",
+            "cat $(echo a)",
+            "ls | xargs rm",
+            "touch x",
+            "mkdir y",
+        ] {
+            assert!(!local_command(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn local_edits_load_and_save() {
+        let dir = std::env::temp_dir().join(format!("agentex-local-edits-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("config.toml");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, "# mine\n[permissions]\nallow = [\"read\"]\n").unwrap();
+        assert!(!saved_rules(&path).unwrap().local_edits);
+        set_local_edits(&path, true).unwrap();
+        assert!(saved_rules(&path).unwrap().local_edits);
+        let mut p = Permissions::default();
+        p.load_file(&path).unwrap();
+        assert!(p.local_edits);
+        assert!(Permissions::default().merged(&p).local_edits);
+        set_local_edits(&path, false).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("local_edits") && text.contains("# mine"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

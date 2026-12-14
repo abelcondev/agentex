@@ -308,6 +308,9 @@ pub struct Agent {
     /// main agent works in a task worktree (see [`Agent::task`]); looked up
     /// once, at first use.
     task: std::sync::OnceLock<Option<(String, Permissions)>>,
+    /// Whether the session runs on a project's main checkout (see
+    /// [`crate::worktree::is_main_checkout`]); looked up once, at first use.
+    main_checkout: std::sync::OnceLock<bool>,
     /// Characters of the skills listing in the session context.
     context_skills: usize,
     /// Whether write or edit changed a file in this turn; tells the project
@@ -344,8 +347,22 @@ pub struct Agent {
     context_reported: usize,
 }
 
+/// The tools that change files, agentex's and Claude Code's: a local
+/// session refuses them (see [`Agent::local_verdict`]).
+const EDIT_TOOLS: [&str; 4] = ["write", "edit", "MultiEdit", "NotebookEdit"];
+
+/// What a local session's model is told when it tries to change a file.
+pub const LOCAL_REFUSAL: &str = "Refused: this is the project's local checkout, where sessions \
+     don't change files. File an issue for the change (`gh issue create`), or have it done \
+     in a worktree.";
+
+/// What a local session's model is told when the user refuses a shell
+/// command that isn't known to only read.
+pub(crate) const LOCAL_COMMAND_NOTE: &str = "This is the project's local checkout, where sessions don't \
+     change files: commands that only read run, the rest need the user's go-ahead.";
+
 /// What the permission rules and the mode say about a call.
-enum Verdict {
+pub(crate) enum Verdict {
     Allow,
     Deny(String),
     Ask {
@@ -399,6 +416,7 @@ impl Agent {
             session_id,
             session_context: None,
             task: std::sync::OnceLock::new(),
+            main_checkout: std::sync::OnceLock::new(),
             context_skills: 0,
             turn_edited: false,
             checks_reminder: None,
@@ -973,6 +991,59 @@ impl Agent {
                 })
             })
             .as_ref()
+    }
+
+    /// Whether this session is the project's local chat, which doesn't
+    /// change files: it runs on the project's main checkout (not a linked
+    /// worktree, not outside git), and the project's settings don't allow
+    /// edits there (`local_edits`, see [`Permissions::local_edits`]).
+    pub fn local_read_only(&self) -> bool {
+        !self.permissions.local_edits
+            && *self
+                .main_checkout
+                .get_or_init(|| crate::worktree::is_main_checkout(&self.cwd))
+    }
+
+    /// What being the local chat ([`Self::local_read_only`]) says about a
+    /// call, before the mode and the rules; `None` when it changes nothing.
+    /// Whatever the mode, Full access included: file-changing tools are
+    /// refused; a shell command runs as usual only if it is one that just
+    /// reads ([`permissions::local_command`]), else the user is asked (a
+    /// deny rule still refuses it, plan mode still does); an MCP tool, which
+    /// may write anywhere, is asked about too. Markdown writes to the
+    /// memory directory, outside the project, stay allowed.
+    pub(crate) fn local_verdict(&self, name: &str, input: &Value) -> Option<Verdict> {
+        if !self.local_read_only() || self.memory_file(name, input) {
+            return None;
+        }
+        let once = Verdict::Ask {
+            forced: true,
+            allow_always: false,
+            rules: Vec::new(),
+        };
+        if EDIT_TOOLS.contains(&name) {
+            return Some(Verdict::Deny(LOCAL_REFUSAL.into()));
+        }
+        if name == "bash" {
+            let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
+            if permissions::local_command(cmd) {
+                return None;
+            }
+            if self.mode == Mode::Plan
+                || self
+                    .permissions
+                    .matches(Behavior::Deny, name, input, &self.cwd)
+            {
+                return None;
+            }
+            return Some(once);
+        }
+        let mcp = self
+            .mcp
+            .as_ref()
+            .is_some_and(|m| m.destructive(name).is_some())
+            || name.starts_with("mcp__");
+        (mcp && self.mode != Mode::Plan).then_some(once)
     }
 
     /// Adds a reminder to the conversation: to the last user message, or as
@@ -1904,6 +1975,9 @@ impl Agent {
             },
             (_, v) => v,
         };
+        // Asked because the local chat runs only commands that just read:
+        // a refusal tells the model why.
+        let local_ask = matches!(self.local_verdict(name, input), Some(Verdict::Ask { .. }));
         let (allow_always, rules) = match verdict {
             Verdict::Allow => return None,
             Verdict::Deny(reason) => return Some(reason),
@@ -1959,15 +2033,26 @@ impl Agent {
                     cancel,
                 )
                 .await
+                .map(|reason| {
+                    if local_ask {
+                        format!("{reason} {LOCAL_COMMAND_NOTE}")
+                    } else {
+                        reason
+                    }
+                })
             }
         }
     }
 
-    /// What the rules and the mode say about a call. As in ZCode: bypass
-    /// mode, then deny rules, ask rules, plan mode, allow rules (and tools
+    /// What the rules and the mode say about a call. First, in the
+    /// project's local chat, [`Self::local_verdict`]. Then, as in ZCode: bypass
+    /// mode, deny rules, ask rules, plan mode, allow rules (and tools
     /// allowed for the session), then the mode's defaults. So deny always
     /// wins, ask beats allow, and allow rules don't loosen plan mode.
     fn verdict(&self, name: &str, input: &Value) -> Verdict {
+        if let Some(v) = self.local_verdict(name, input) {
+            return v;
+        }
         if self.mode == Mode::Bypass {
             return Verdict::Allow;
         }
@@ -2899,6 +2984,80 @@ mod tests {
         // Outside a task, pushing asks.
         let normal = Agent::new(deepseek(), main_dir);
         assert!(!allowed(&normal, "git push -u origin t"));
+    }
+
+    #[test]
+    fn the_local_chat_changes_no_files_in_any_mode() {
+        let (main_dir, wt) = task_repo("local-verdict");
+        let write = json!({ "path": "a.txt", "content": "x" });
+        let bash = |cmd: &str| json!({ "command": cmd });
+        let mut local = Agent::new(deepseek(), main_dir.clone());
+        assert!(local.local_read_only());
+        for mode in Mode::ALL {
+            local.set_mode(mode);
+            for tool in ["write", "edit", "MultiEdit", "NotebookEdit"] {
+                assert!(
+                    matches!(local.verdict(tool, &write), Verdict::Deny(r) if r == LOCAL_REFUSAL),
+                    "{tool} in {mode:?}"
+                );
+            }
+        }
+        // Full access runs what only reads, and asks once about the rest.
+        local.set_mode(Mode::Bypass);
+        assert!(matches!(
+            local.verdict("bash", &bash("git log -3 && gh issue list")),
+            Verdict::Allow
+        ));
+        for cmd in ["cargo test", "echo x > a.txt", "git commit -am x"] {
+            assert!(
+                matches!(
+                    local.verdict("bash", &bash(cmd)),
+                    Verdict::Ask {
+                        forced: true,
+                        allow_always: false,
+                        ..
+                    }
+                ),
+                "{cmd}"
+            );
+        }
+        assert!(matches!(
+            local.verdict("mcp__fs__write_file", &json!({})),
+            Verdict::Ask { forced: true, .. }
+        ));
+        // Allowing a command for the session doesn't get past it; a deny
+        // rule still refuses; plan mode still refuses commands.
+        local.always_allow.insert("bash".into());
+        local.set_mode(Mode::Default);
+        assert!(matches!(
+            local.verdict("bash", &bash("cargo test")),
+            Verdict::Ask { forced: true, .. }
+        ));
+        local.permissions = Permissions::from_lists(&[], &["bash(cargo:*)"], &[]).unwrap();
+        assert!(matches!(
+            local.verdict("bash", &bash("cargo test")),
+            Verdict::Deny(_)
+        ));
+        local.permissions = Permissions::default();
+        local.set_mode(Mode::Plan);
+        assert!(matches!(
+            local.verdict("bash", &bash("cargo test")),
+            Verdict::Deny(_)
+        ));
+        // The project's setting lifts it.
+        local.permissions.local_edits = true;
+        local.set_mode(Mode::Bypass);
+        assert!(!local.local_read_only());
+        assert!(matches!(local.verdict("write", &write), Verdict::Allow));
+        // A worktree, and a folder outside git, change files as usual.
+        let mut task = Agent::new(deepseek(), wt);
+        task.set_mode(Mode::Bypass);
+        assert!(!task.local_read_only());
+        assert!(matches!(task.verdict("write", &write), Verdict::Allow));
+        let plain = scratch("local-plain");
+        let mut plain = Agent::new(deepseek(), plain);
+        plain.set_mode(Mode::AcceptEdits);
+        assert!(matches!(plain.verdict("write", &write), Verdict::Allow));
     }
 
     /// A directory of its own, empty, for a test that needs files.

@@ -702,6 +702,7 @@ impl SettingsView {
                     )
                     .child(modes),
             )
+            .child(self.render_local_edits(p, cx))
             .child(self.render_scope_selector(p, cx))
             .child(
                 v_flex()
@@ -730,6 +731,53 @@ impl SettingsView {
                     .child(scope_note),
             )
             .into_any_element()
+    }
+
+    /// Whether a session on this project's main checkout may change files:
+    /// `local_edits` in the project's `.agentex/config.toml`.
+    fn render_local_edits(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let on = self
+            .data
+            .project_rules
+            .as_ref()
+            .is_ok_and(|saved| saved.local_edits);
+        v_flex()
+            .gap_2()
+            .child(subheading("Local checkout", None, p))
+            .child(
+                card(p).child(
+                    row("local-edits-row", 0, p)
+                        .child(Icon::new(Lucide::PencilOff).small().text_color(p.muted))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .child(div().text_sm().child("Allow edits in this project's local checkout"))
+                                .child(div().text_xs().text_color(p.muted).child(
+                                    "Off: a chat on the main checkout reads, runs read-only commands and files issues, \
+                                     whatever its mode; coding happens in worktrees. Folders outside git are never restricted.",
+                                )),
+                        )
+                        .child(
+                            Switch::new("local-edits-switch")
+                                .checked(on)
+                                .small()
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.set_local_edits(*checked, cx)
+                                })),
+                        ),
+                ),
+            )
+    }
+
+    fn set_local_edits(&mut self, on: bool, cx: &mut Context<Self>) {
+        let path = permissions::project_file(&self.cwd);
+        let result = permissions::set_local_edits(&path, on);
+        let ok = if on {
+            "Local chats in this project can change files."
+        } else {
+            "Local chats in this project don't change files."
+        };
+        self.rules_changed(result, ok.into(), cx);
     }
 
     fn render_mcp(&self, p: &Palette) -> AnyElement {
