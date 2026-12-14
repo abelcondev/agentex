@@ -2400,14 +2400,20 @@ struct Turn {
     /// waiting messages instead of giving them back. A new turn starts with
     /// its own flag, so a later stop behaves like any other.
     send_now: Arc<AtomicBool>,
+    /// A Claude Code turn: a message sent now joins it instead of stopping
+    /// it, because stopping it would end Claude Code's background tasks
+    /// too.
+    steers: bool,
 }
 
-/// Installs `token` as the turn a stop acts on, with a fresh send-now flag.
-fn turn_of(slot: &Mutex<Turn>, token: &CancellationToken) -> Arc<AtomicBool> {
+/// Installs `token` as the turn a stop acts on, with a fresh send-now flag;
+/// `steers` for a Claude Code turn.
+fn turn_of(slot: &Mutex<Turn>, token: &CancellationToken, steers: bool) -> Arc<AtomicBool> {
     let send_now = Arc::new(AtomicBool::new(false));
     *slot.lock().unwrap() = Turn {
         token: token.clone(),
         send_now: send_now.clone(),
+        steers,
     };
     send_now
 }
@@ -2438,6 +2444,7 @@ impl SessionHandle {
         let turn = Arc::new(Mutex::new(Turn {
             token: CancellationToken::new(),
             send_now: Arc::new(AtomicBool::new(false)),
+            steers: false,
         }));
         let slot = turn.clone();
         let closing = Arc::new(AtomicBool::new(false));
@@ -2509,7 +2516,8 @@ impl SessionHandle {
                     let token = CancellationToken::new();
                     // Its own flag: only a stop asked of this turn keeps
                     // what waits after it.
-                    let send_now = turn_of(slot, &token);
+                    let steers = agent.provider.api == crate::config::ApiKind::ClaudeCode;
+                    let send_now = turn_of(slot, &token, steers);
                     // Checked after publishing the token: `close` cancels the
                     // one in the slot, so either this sees the flag or the
                     // turn sees the cancellation.
@@ -2552,7 +2560,7 @@ impl SessionHandle {
                         if let Some(idle) = idle {
                             let _working = Working::start(&flag);
                             let token = CancellationToken::new();
-                            let send_now = turn_of(&slot, &token);
+                            let send_now = turn_of(&slot, &token, true);
                             // Checked after publishing the token: `close`
                             // cancels the one in the slot.
                             if stop.load(Ordering::SeqCst) {
@@ -2599,7 +2607,7 @@ impl SessionHandle {
                         Command::Compact(instructions) => {
                             let _working = Working::start(&flag);
                             let token = CancellationToken::new();
-                            turn_of(&slot, &token);
+                            turn_of(&slot, &token, true);
                             // Checked after publishing the token: `close`
                             // cancels the one in the slot.
                             if stop.load(Ordering::SeqCst) {
@@ -2629,7 +2637,7 @@ impl SessionHandle {
                     Command::Compact(instructions) => {
                         let _working = Working::start(&flag);
                         let token = CancellationToken::new();
-                        turn_of(&slot, &token);
+                        turn_of(&slot, &token, false);
                         // Checked after publishing the token: `close` cancels
                         // the one in the slot.
                         if stop.load(Ordering::SeqCst) {
@@ -2769,12 +2777,25 @@ impl SessionHandle {
     /// Stops the running turn and sends waiting message `id` as a new turn,
     /// before the other waiting messages. False if it is no longer waiting
     /// (it was sent or given back already).
+    ///
+    /// A Claude Code turn is not stopped: an interrupt would end its
+    /// background tasks too. The message joins the turn at its next step,
+    /// as a guide, unless it can't (images, a slash command).
     pub fn interrupt_and_send(&self, id: u64) -> bool {
         // Flag and stop of the same turn, under one lock: the loop cannot
         // start another turn in between, leaving the flag on it. Closing
         // wins: it must neither promote nor send anything.
         let turn = self.turn.lock().unwrap();
-        if self.closing.load(Ordering::SeqCst) || !self.inbox.promote(id) {
+        if self.closing.load(Ordering::SeqCst) {
+            return false;
+        }
+        if turn.steers && !turn.token.is_cancelled() && self.inbox.guide_now(id) {
+            drop(turn);
+            // For a loop that is not in a turn: it sends it as a prompt.
+            let _ = self.cmd.send(Command::RunPending);
+            return true;
+        }
+        if !self.inbox.promote(id) {
             return false;
         }
         turn.send_now.store(true, Ordering::SeqCst);
@@ -2817,6 +2838,12 @@ impl SessionHandle {
     /// it before reading `background_busy`, so no change is missed.
     pub fn background_changes(&self) -> tokio::sync::watch::Receiver<u64> {
         self.claude_tasks.watch()
+    }
+
+    /// The Claude Code background tasks a stop of the running turn ends
+    /// too: Claude Code's interrupt ends them all. Empty in other sessions.
+    pub fn stop_ends(&self) -> Vec<crate::tasks::TaskInfo> {
+        self.claude_tasks.running_background()
     }
 
     /// Whether a background shell still runs: when it ends, a turn tells the
@@ -3073,15 +3100,16 @@ mod tests {
         let slot = Mutex::new(Turn {
             token: CancellationToken::new(),
             send_now: Arc::new(AtomicBool::new(false)),
+            steers: false,
         });
         let first = CancellationToken::new();
-        let asked = turn_of(&slot, &first);
+        let asked = turn_of(&slot, &first, false);
         asked.store(true, Ordering::SeqCst);
         first.cancel();
         // The loop starts its next turn as the click lands: that turn reads
         // its own flag, so a stop of it gives what waits back.
         let next = CancellationToken::new();
-        let own = turn_of(&slot, &next);
+        let own = turn_of(&slot, &next, false);
         let turn = slot.lock().unwrap();
         assert!(
             Arc::ptr_eq(&turn.send_now, &own),

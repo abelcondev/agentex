@@ -650,6 +650,7 @@ impl AgentexApp {
         let can_send =
             !self.input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
         let send = if self.running && !can_send {
+            let session = self.session.clone();
             // ZCode's stop: a small filled square in the round button.
             div()
                 .id("stop")
@@ -663,7 +664,11 @@ impl AgentexApp {
                 .bg(p.primary)
                 .hover(|d| d.opacity(0.9))
                 .child(div().size(px(10.)).rounded(px(2.)).bg(p.primary_text))
-                .tooltip(|window, cx| Tooltip::new("Stop (Esc)").build(window, cx))
+                // Read on hover: Claude Code's background tasks start and
+                // end without a redraw of the composer.
+                .tooltip(move |window, cx| {
+                    Tooltip::new(stop_tooltip(&session.stop_ends())).build(window, cx)
+                })
                 .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                 .into_any_element()
         } else {
@@ -943,9 +948,41 @@ fn capitalize(s: &str) -> String {
     }
 }
 
+/// The stop button's tooltip: it says which background tasks a stop ends
+/// too (Claude Code's, which its interrupt ends with the turn).
+fn stop_tooltip(ending: &[agentex_core::tasks::TaskInfo]) -> String {
+    match ending.len() {
+        0 => "Stop (Esc)".into(),
+        1 => format!(
+            "Stop (Esc) — also ends the background task \"{}\"",
+            ending[0].title
+        ),
+        n => format!("Stop (Esc) — also ends {n} background tasks"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{capitalize, compact, greeting, percent};
+    use super::{capitalize, compact, greeting, percent, stop_tooltip};
+    use agentex_core::tasks::TaskInfo;
+
+    #[test]
+    fn the_stop_tooltip_names_the_background_tasks_it_ends() {
+        assert_eq!(stop_tooltip(&[]), "Stop (Esc)");
+        let task = |title: &str| TaskInfo {
+            title: title.into(),
+            running: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            stop_tooltip(&[task("spike")]),
+            "Stop (Esc) — also ends the background task \"spike\""
+        );
+        assert_eq!(
+            stop_tooltip(&[task("a"), task("b")]),
+            "Stop (Esc) — also ends 2 background tasks"
+        );
+    }
 
     #[test]
     fn short_counts_and_percents() {

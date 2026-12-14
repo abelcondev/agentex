@@ -4079,6 +4079,10 @@ async fn claude_code_engine_questions_plans_subagents_and_compact() {
 ///  - "quiet" is answered without echoing the prompt (a local command).
 ///
 ///  - "stall" reports an ended task and then does not start its turn for 4 s.
+///  - "work" starts a background agent, then works 1.5 s in the turn:
+///    prompts written meanwhile join it. The agent ends a second after the
+///    turn, and Claude Code starts a turn about it; an interrupt kills it,
+///    as the real CLI's does.
 ///
 /// An interrupt ends the turn it runs, and with `cancel_queued` (or
 /// `cancel_async_message`) takes a queued prompt back. A `result` lists the
@@ -4162,6 +4166,36 @@ def answer(m):
             time.sleep(4)
             own_turn("stall work", 0)
         threading.Thread(target=stall).start()
+    elif p == "work":
+        out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Agent", "input": {"description": "spike", "prompt": "try it", "run_in_background": True}}]}})
+        out({"type": "system", "subtype": "task_started", "task_id": "a1", "tool_use_id": "t2", "description": "spike", "is_backgrounded": True, "task_type": "local_agent"})
+        out({"type": "system", "subtype": "task_started", "task_id": "f1", "description": "a foreground command", "is_backgrounded": False, "task_type": "local_bash"})
+        out({"type": "user", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "content": "launched a1"}]}})
+        def ended(task, status, note):
+            out({"type": "system", "subtype": "task_updated", "task_id": task, "patch": {"status": status}})
+            out({"type": "system", "subtype": "task_notification", "task_id": task, "status": note, "summary": task})
+        def work():
+            state["busy"] = True; state["fold"] = True; state["running"] = True
+            for _ in range(30):
+                time.sleep(0.05)
+                if state["interrupt"]:
+                    break
+            state["busy"] = False; state["fold"] = False; state["running"] = False
+            ended("f1", "completed", "completed")
+            if state["interrupt"]:
+                state["interrupt"] = False
+                open("killed.txt", "w").write("a1")
+                ended("a1", "killed", "stopped")
+                out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+                state["uuids"] = []
+                out({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "", "usage": {}})
+                return
+            text("work done"); result()
+            time.sleep(1.0)
+            ended("a1", "completed", "completed")
+            out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
+            own_turn("spike done", 0)
+        threading.Thread(target=work).start()
     elif p == "ask":
         text("ask started"); result()
         def ask():
@@ -4287,7 +4321,9 @@ async fn claude_code_turns_it_starts_by_itself_run_live() {
 }
 
 /// Stopping a turn Claude Code started for the user sends the waiting
-/// message as a turn of its own: it is not given back with the rest.
+/// message as a turn of its own: it is not given back with the rest. Only a
+/// message that can't join the turn stops it (a slash command here; see
+/// `send_now_and_a_prompt_between_turns_spare_claude_codes_background_agents`).
 #[tokio::test]
 async fn send_now_keeps_the_message_that_stops_a_turn_claude_code_started() {
     let dir = TempDir::new();
@@ -4310,7 +4346,7 @@ async fn send_now_keeps_the_message_that_stops_a_turn_claude_code_started() {
             // waiting message while it runs.
             if started == 2 && !asked {
                 asked = true;
-                let now = session.follow_up("now".into(), Followup::Queue);
+                let now = session.follow_up("/now".into(), Followup::Queue);
                 assert!(session.interrupt_and_send(now.id));
             }
         }
@@ -4331,8 +4367,12 @@ async fn send_now_keeps_the_message_that_stops_a_turn_claude_code_started() {
         1,
         "{events:?}"
     );
-    assert!(events.contains(&"dequeued:now".to_string()), "{events:?}");
-    assert!(events.contains(&"text:reply:now".to_string()), "{events:?}");
+    assert!(events.contains(&"dequeued:/now".to_string()), "{events:?}");
+    assert!(
+        events.contains(&"text:reply:/now".to_string()),
+        "{events:?}"
+    );
+    assert!(dir.path().join("interrupted.txt").exists());
 }
 
 /// Runs `first`, waits `pause`, runs "after" and a last "again" on a fake
@@ -4702,6 +4742,128 @@ async fn stopping_a_claude_code_task_asks_the_process() {
         std::fs::read_to_string(dir.path().join("stopped.txt")).unwrap(),
         "b1"
     );
+}
+
+/// Starts "work" on the fake `claude` and waits until its turn runs, past
+/// the start of its background agent.
+async fn working_turn(dir: &TempDir) -> (SessionHandle, mpsc::UnboundedReceiver<AgentEvent>) {
+    let agent = fake_claude(dir, FAKE_CLAUDE_BACKGROUND);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("work".into()));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while session.stop_ends().is_empty() {
+            let _ = rx.recv().await;
+        }
+    })
+    .await
+    .expect("the background agent started");
+    (session, rx)
+}
+
+/// How the background agent "a1" of "work" ended, once it did.
+async fn spike_status(session: &SessionHandle) -> String {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(t) = session.tasks().into_iter().find(|t| t.id == "a1")
+                && !t.running
+            {
+                return t.status;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the background agent ended")
+}
+
+/// A message sent while a Claude Code turn runs joins it (#299): no
+/// interrupt, which would kill the session's background agents too.
+#[tokio::test]
+async fn a_guide_joins_a_claude_code_turn_and_spares_its_background_agents() {
+    let dir = TempDir::new();
+    let (session, mut rx) = working_turn(&dir).await;
+    // Only the background agent: the foreground command ends with the turn.
+    let ending = session.stop_ends();
+    assert_eq!(
+        ending.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+        ["a1"]
+    );
+    session.follow_up("steer".into(), Followup::Guide);
+    let events = allowed_events(&mut rx, 2).await;
+    let at = |e: &str| {
+        events
+            .iter()
+            .position(|x| x == e)
+            .unwrap_or_else(|| panic!("no {e}: {events:#?}"))
+    };
+    assert!(at("guided:steer") < at("text:folded:steer"), "{events:#?}");
+    assert!(
+        at("text:folded:steer") < at("text:work done"),
+        "{events:#?}"
+    );
+    // The one result ended the turn, the agent's own turn came after it.
+    assert!(at("text:work done") < at("turn_ended"), "{events:#?}");
+    assert!(at("turn_ended") < at("text:spike done"), "{events:#?}");
+    assert!(!dir.path().join("interrupted.txt").exists());
+    assert_eq!(spike_status(&session).await, "completed");
+}
+
+/// "Send now" in a Claude Code turn guides it instead of stopping it; a
+/// message between turns starts a turn, and the background agent lives on
+/// through both.
+#[tokio::test]
+async fn send_now_and_a_prompt_between_turns_spare_claude_codes_background_agents() {
+    let dir = TempDir::new();
+    let (session, mut rx) = working_turn(&dir).await;
+    let now = session.follow_up("now".into(), Followup::Queue);
+    assert!(session.interrupt_and_send(now.id));
+    let events = allowed_events(&mut rx, 1).await;
+    assert!(events.contains(&"guided:now".to_string()), "{events:#?}");
+    assert!(
+        events.contains(&"text:folded:now".to_string()),
+        "{events:#?}"
+    );
+    assert!(
+        !events.iter().any(|e| e.starts_with("dropped")),
+        "{events:#?}"
+    );
+    // Between turns, the agent still running.
+    assert_eq!(session.stop_ends().len(), 1);
+    session.send(Command::Prompt("next".into()));
+    let events = allowed_events(&mut rx, 2).await;
+    assert!(
+        events.contains(&"text:reply:next".to_string()),
+        "{events:#?}"
+    );
+    assert!(
+        events.contains(&"text:spike done".to_string()),
+        "{events:#?}"
+    );
+    assert!(!dir.path().join("interrupted.txt").exists());
+    assert_eq!(spike_status(&session).await, "completed");
+}
+
+/// A stop does interrupt, and Claude Code's interrupt kills its background
+/// agents: the stop says so.
+#[tokio::test]
+async fn stopping_a_claude_code_turn_says_it_ends_the_background_agents() {
+    let dir = TempDir::new();
+    let (session, mut rx) = working_turn(&dir).await;
+    session.cancel();
+    let events = allowed_events(&mut rx, 1).await;
+    assert!(
+        events.contains(
+            &"notice:Stopping Claude Code also ends its 1 background task: \"spike\".".to_string()
+        ),
+        "{events:#?}"
+    );
+    assert!(dir.path().join("interrupted.txt").exists());
+    assert_eq!(spike_status(&session).await, "stopped");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("killed.txt")).unwrap(),
+        "a1"
+    );
+    assert!(session.stop_ends().is_empty());
 }
 
 /// Receives events until `n` turns ended.
