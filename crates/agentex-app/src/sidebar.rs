@@ -12,7 +12,7 @@ use gpui_kit::component::{
 };
 
 use super::*;
-use crate::attention::Status;
+use crate::attention::{Pr, PrState, Status};
 use crate::icons::Lucide;
 use crate::style::{self, Palette};
 
@@ -63,31 +63,23 @@ pub(crate) fn status_mark(status: Status, p: &Palette) -> AnyElement {
 pub(crate) struct Project<'a> {
     pub(crate) cwd: PathBuf,
     pub(crate) sessions: Vec<&'a SessionMeta>,
-    /// The unsaved "New task" row's index in `sessions`, if any. It is only
-    /// listed while the search filter is empty and it has no session menu.
-    pub(crate) placeholder: Option<usize>,
 }
 
 /// Groups `sessions` by folder, the folder with the newest session first.
 /// `current` is listed even without sessions, so a new project shows up.
 /// Folders in `hidden` are left out: the task list shows no project for them.
-/// `new_task` is the open conversation's unsaved placeholder row; it goes
-/// first in its project and, like the current-folder fallback, is hidden
-/// while a search filter is active or when its folder is hidden.
 #[cfg(test)]
 pub(crate) fn projects<'a>(
     sessions: &'a [SessionMeta],
     current: &Path,
     filter: &str,
     hidden: &[PathBuf],
-    new_task: Option<&'a SessionMeta>,
 ) -> Vec<Project<'a>> {
     let mut worktrees = crate::worktree::WorktreeMap::default();
     let folders = sessions
         .iter()
         .map(|session| session.cwd.clone())
-        .chain([current.to_path_buf()])
-        .chain(new_task.map(|meta| meta.cwd.clone()));
+        .chain([current.to_path_buf()]);
     worktrees.refresh_at_for_test(
         folders,
         std::env::temp_dir()
@@ -98,20 +90,17 @@ pub(crate) fn projects<'a>(
         .iter()
         .map(|cwd| crate::worktree::path_key(cwd))
         .collect();
-    projects_with_worktrees(
-        sessions, current, filter, &hidden, new_task, &worktrees, false,
-    )
+    projects_with_worktrees(sessions, current, filter, &hidden, &worktrees, false)
 }
 
-/// Sidebar grouping with linked worktrees filed under their main repository.
-/// The mapping is filesystem-derived and cached by the app, not recomputed
+/// Projects with linked worktrees filed under their main repository, for
+/// the home composer's project picker. The mapping is filesystem-derived and cached by the app, not recomputed
 /// during rendering.
 pub(crate) fn projects_with_worktrees<'a>(
     sessions: &'a [SessionMeta],
     current: &Path,
     filter: &str,
     hidden: &std::collections::HashSet<PathBuf>,
-    new_task: Option<&'a SessionMeta>,
     worktrees: &crate::worktree::WorktreeMap,
     include_hidden_current: bool,
 ) -> Vec<Project<'a>> {
@@ -130,18 +119,6 @@ pub(crate) fn projects_with_worktrees<'a>(
     let visible = |cwd: &Path| !is_hidden(cwd) || (include_hidden_current && is_current(cwd));
     let filter = filter.trim().to_lowercase();
     let mut out: Vec<Project<'a>> = Vec::new();
-    if filter.is_empty()
-        && let Some(meta) = new_task
-        && !sessions.iter().any(|s| s.id == meta.id)
-        && visible(&meta.cwd)
-        && let Some(folder) = info(&meta.cwd)
-    {
-        out.push(Project {
-            cwd: folder.project_cwd.clone(),
-            sessions: vec![meta],
-            placeholder: Some(0),
-        });
-    }
     for session in sessions {
         if !visible(&session.cwd) {
             continue;
@@ -162,7 +139,6 @@ pub(crate) fn projects_with_worktrees<'a>(
             None => out.push(Project {
                 cwd: folder.project_cwd.clone(),
                 sessions: vec![session],
-                placeholder: None,
             }),
         }
     }
@@ -181,11 +157,227 @@ pub(crate) fn projects_with_worktrees<'a>(
             Project {
                 cwd: current.project_cwd.clone(),
                 sessions: Vec::new(),
-                placeholder: None,
             },
         );
     }
     out
+}
+
+/// A project in PROJECTS: its main checkout and its one local chat.
+pub(crate) struct ProjectRow<'a> {
+    pub(crate) cwd: PathBuf,
+    pub(crate) key: PathBuf,
+    /// The local chat: the newest session on the main checkout that was not
+    /// moved to History. `None` until one is made.
+    pub(crate) local: Option<&'a SessionMeta>,
+    /// The local chat is the open, unsaved fresh one.
+    pub(crate) fresh: bool,
+}
+
+/// A worktree's agent in WORKTREES.
+pub(crate) struct WorktreeRow<'a> {
+    pub(crate) meta: &'a SessionMeta,
+    /// The open fresh task, before its worktree is made or its first prompt
+    /// is sent.
+    pub(crate) placeholder: bool,
+}
+
+/// The worktree agents of one project, newest first.
+pub(crate) struct WorktreeGroup<'a> {
+    pub(crate) project: PathBuf,
+    pub(crate) key: PathBuf,
+    pub(crate) rows: Vec<WorktreeRow<'a>>,
+}
+
+/// The sidebar's three sections.
+#[derive(Default)]
+pub(crate) struct Sections<'a> {
+    pub(crate) projects: Vec<ProjectRow<'a>>,
+    pub(crate) worktrees: Vec<WorktreeGroup<'a>>,
+    /// Read-only conversations, newest first: older local chats, those moved
+    /// here by `/clear`, and older agents of a worktree.
+    pub(crate) history: Vec<&'a SessionMeta>,
+}
+
+/// The open conversation while it is a fresh, unsaved task.
+#[derive(Clone, Copy)]
+pub(crate) struct Fresh<'a> {
+    pub(crate) meta: &'a SessionMeta,
+    /// "New worktree" is picked for it: it becomes a worktree's agent.
+    pub(crate) worktree: bool,
+}
+
+/// Splits the sessions into the sidebar's sections. Each project has one
+/// local chat (the newest local session not in `archived`) and each worktree
+/// one agent (its newest session); every other session is History. The
+/// fresh task, being the newest, takes its slot. `filter` narrows worktree
+/// and history rows, by title or branch; projects always show. Folders in
+/// `hidden` are left out, and `current` is listed even without sessions.
+pub(crate) fn sections<'a>(
+    sessions: &'a [SessionMeta],
+    current: &Path,
+    filter: &str,
+    hidden: &std::collections::HashSet<PathBuf>,
+    fresh: Option<Fresh<'a>>,
+    archived: &std::collections::HashSet<String>,
+    worktrees: &crate::worktree::WorktreeMap,
+) -> Sections<'a> {
+    let visible = |cwd: &Path| {
+        worktrees
+            .info(cwd)
+            .filter(|folder| !hidden.contains(&folder.key) && !hidden.contains(&folder.project_key))
+    };
+    let filter = filter.trim().to_lowercase();
+    let matches = |meta: &SessionMeta, branch: Option<&str>| {
+        filter.is_empty()
+            || meta.title.to_lowercase().contains(&filter)
+            || branch.is_some_and(|b| b.to_lowercase().contains(&filter))
+    };
+    let mut ordered: Vec<&SessionMeta> = sessions.iter().collect();
+    ordered.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+    let fresh = fresh.filter(|f| !sessions.iter().any(|s| s.id == f.meta.id));
+    let mut out = Sections::default();
+    let mut taken_worktrees = std::collections::HashSet::new();
+    let entries = fresh
+        .map(|f| (f.meta, true, f.worktree))
+        .into_iter()
+        .chain(ordered.into_iter().map(|m| (m, false, false)));
+    for (meta, is_fresh, draft) in entries {
+        let Some(folder) = visible(&meta.cwd) else {
+            continue;
+        };
+        if !out.projects.iter().any(|p| p.key == folder.project_key) {
+            out.projects.push(ProjectRow {
+                cwd: folder.project_cwd.clone(),
+                key: folder.project_key.clone(),
+                local: None,
+                fresh: false,
+            });
+        }
+        let branch = folder.linked.as_ref().map(|w| w.branch.as_str());
+        let worktree_row = if draft {
+            Some(WorktreeRow {
+                meta,
+                placeholder: true,
+            })
+        } else if archived.contains(&meta.id) {
+            None
+        } else if folder.linked.is_some() {
+            taken_worktrees
+                .insert(folder.key.clone())
+                .then_some(WorktreeRow {
+                    meta,
+                    placeholder: is_fresh,
+                })
+        } else {
+            let project = out
+                .projects
+                .iter_mut()
+                .find(|p| p.key == folder.project_key)
+                .expect("pushed above");
+            if project.local.is_none() {
+                project.local = Some(meta);
+                project.fresh = is_fresh;
+                continue;
+            }
+            None
+        };
+        match worktree_row {
+            Some(row) => {
+                if (row.placeholder && !filter.is_empty()) || !matches(meta, branch) {
+                    continue;
+                }
+                match out
+                    .worktrees
+                    .iter_mut()
+                    .find(|g| g.key == folder.project_key)
+                {
+                    Some(group) => group.rows.push(row),
+                    None => out.worktrees.push(WorktreeGroup {
+                        project: folder.project_cwd.clone(),
+                        key: folder.project_key.clone(),
+                        rows: vec![row],
+                    }),
+                }
+            }
+            // Never saved, it has nothing to look back at.
+            None if !is_fresh && matches(meta, None) => out.history.push(meta),
+            None => {}
+        }
+    }
+    if let Some(folder) = visible(current)
+        && !out.projects.iter().any(|p| p.key == folder.project_key)
+    {
+        out.projects.insert(
+            0,
+            ProjectRow {
+                cwd: folder.project_cwd.clone(),
+                key: folder.project_key.clone(),
+                local: None,
+                fresh: false,
+            },
+        );
+    }
+    out
+}
+
+/// The sessions `/clear` moved to History, one id per line.
+fn archived_file() -> PathBuf {
+    agentex_core::session::data_dir().join("history-sessions")
+}
+
+/// The ids saved in `file`; a missing or unreadable file holds none.
+fn read_archived(file: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// Adds (`add`) or removes `id` in `file`; the set as it is now.
+fn write_archived(file: &Path, id: &str, add: bool) -> std::collections::HashSet<String> {
+    let mut ids = read_archived(file);
+    let changed = if add {
+        ids.insert(id.to_string())
+    } else {
+        ids.remove(id)
+    };
+    if changed {
+        let mut list: Vec<&String> = ids.iter().collect();
+        list.sort();
+        let text: String = list.iter().map(|id| format!("{id}\n")).collect();
+        let saved = file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|_| std::fs::write(file, text));
+        if let Err(e) = saved {
+            eprintln!("could not save the history list: {e}");
+        }
+    }
+    ids
+}
+
+/// The sessions moved to History.
+pub(crate) fn archived_sessions() -> std::collections::HashSet<String> {
+    read_archived(&archived_file())
+}
+
+/// A PR or issue number a task names: `#123` in its title, else a branch
+/// ending in `-123`.
+pub(crate) fn issue_number(title: &str, branch: &str) -> Option<u64> {
+    let from_title = title.split('#').skip(1).find_map(|rest| {
+        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        digits.parse().ok()
+    });
+    from_title.or_else(|| {
+        let (_, tail) = branch.rsplit_once('-')?;
+        (!tail.is_empty() && tail.len() <= 6 && tail.chars().all(|c| c.is_ascii_digit()))
+            .then(|| tail.parse().ok())
+            .flatten()
+    })
 }
 
 /// The folder's name, or its whole path when it has none (`/`).
@@ -253,12 +445,24 @@ impl AgentexApp {
         }
         unsaved.append(&mut list);
         self.sessions = unsaved;
-        self.worktrees.refresh(
-            self.sessions
-                .iter()
-                .map(|s| s.cwd.clone())
-                .chain([self.cwd.clone()]),
-        );
+        let folders: Vec<PathBuf> = self
+            .sessions
+            .iter()
+            .map(|s| s.cwd.clone())
+            .chain([self.cwd.clone()])
+            .collect();
+        self.worktrees.refresh(folders.iter().cloned());
+        // Project rows show their main checkout's branch, also for a project
+        // with only worktree tasks: its folder needs mapping too.
+        let mains: Vec<PathBuf> = folders
+            .iter()
+            .filter_map(|cwd| self.worktrees.info(cwd))
+            .map(|f| f.project_cwd.clone())
+            .filter(|main| self.worktrees.info(main).is_none())
+            .collect();
+        if !mains.is_empty() {
+            self.worktrees.refresh(folders.into_iter().chain(mains));
+        }
         self.project_hidden = self
             .hidden_folders
             .iter()
@@ -323,6 +527,113 @@ impl AgentexApp {
         })
     }
 
+    /// The open conversation as the sidebar's fresh task, if it is one.
+    fn fresh<'a>(&self, placeholder: Option<&'a SessionMeta>) -> Option<Fresh<'a>> {
+        placeholder.map(|meta| Fresh {
+            meta,
+            worktree: self.worktree_draft().is_some(),
+        })
+    }
+
+    /// Runs `f` on the sections with every project in and no filter; with
+    /// `with_fresh`, the open fresh task takes its slot.
+    fn with_all_sections<R>(&self, with_fresh: bool, f: impl FnOnce(&Sections<'_>) -> R) -> R {
+        let placeholder = if with_fresh {
+            self.new_task_placeholder()
+        } else {
+            None
+        };
+        let all = sections(
+            &self.sessions,
+            &self.cwd,
+            "",
+            &Default::default(),
+            self.fresh(placeholder.as_ref()),
+            &self.archived,
+            &self.worktrees,
+        );
+        f(&all)
+    }
+
+    /// Whether a session is in History, so it opens read-only.
+    pub(crate) fn in_history(&self, id: &str) -> bool {
+        self.with_all_sections(true, |s| s.history.iter().any(|m| m.id == id))
+    }
+
+    /// Whether the open conversation is one from History: it can be read,
+    /// not continued.
+    pub(crate) fn read_only(&self) -> bool {
+        self.settings.is_none() && self.in_history(&self.session_id)
+    }
+
+    /// The chat a folder opens: a project's local chat, or a worktree's
+    /// agent. `key` is the folder's canonical identity.
+    pub(crate) fn chat_of(&self, key: &Path, with_fresh: bool) -> Option<String> {
+        self.with_all_sections(with_fresh, |s| {
+            s.projects
+                .iter()
+                .find(|p| p.key == key)
+                .and_then(|p| p.local)
+                .or_else(|| {
+                    s.worktrees
+                        .iter()
+                        .flat_map(|g| &g.rows)
+                        .find(|r| {
+                            self.worktrees
+                                .info(&r.meta.cwd)
+                                .is_some_and(|f| f.linked.is_some() && f.key == key)
+                        })
+                        .map(|r| r.meta)
+                })
+                .map(|m| m.id.clone())
+        })
+    }
+
+    /// Opens a folder's one chat (a project's local chat, a worktree's
+    /// agent), making it when there is none yet.
+    pub(crate) fn open_project(
+        &mut self,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = self
+            .worktrees
+            .info(&cwd)
+            .map_or_else(|| crate::worktree::path_key(&cwd), |f| f.key.clone());
+        match self.chat_of(&key, true) {
+            Some(id) if id == self.session_id => {
+                if self.settings.take().is_some() {
+                    self.inbox.mark_read(&self.session_id);
+                }
+                self.unhide_project(&cwd, cx);
+                self.input.update(cx, |s, cx| s.focus(window, cx));
+                cx.notify();
+            }
+            Some(id) if self.is_saved(&id) => self.open_from_list(&id, cx),
+            _ => self.new_task_in(Some(cwd), window, cx),
+        }
+    }
+
+    /// The open conversation's project's local chat (⌘N, the header's back
+    /// link from a worktree).
+    pub(crate) fn open_local_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let project = self
+            .worktrees
+            .info(&self.cwd)
+            .map_or_else(|| self.cwd.clone(), |f| f.project_cwd.clone());
+        self.open_project(project, window, cx);
+    }
+
+    /// `/clear` and `/new`: the open conversation goes to History and a
+    /// fresh one takes its place, in the same project row or worktree.
+    pub(crate) fn clear_to_history(&mut self, cx: &mut Context<Self>) {
+        if self.is_saved(&self.session_id) {
+            self.archived = write_archived(&archived_file(), &self.session_id, true);
+        }
+        self.reset(None, cx);
+    }
+
     /// Opens a session from the sidebar, remembering the current one for Back.
     pub(crate) fn go_to_session(&mut self, id: &str, cx: &mut Context<Self>) {
         if id == self.session_id {
@@ -357,7 +668,6 @@ impl AgentexApp {
         if self.is_empty_new_task() && target == self.cwd {
             // A plain new task works here: back to "Local".
             self.set_worktree_mode(false, cx);
-            self.collapsed_projects.remove(&target);
             self.unhide_project(&target, cx);
             if self.settings.take().is_some() {
                 self.inbox.mark_read(&self.session_id);
@@ -500,6 +810,9 @@ impl AgentexApp {
         self.nav_back.retain(|s| s != id);
         self.nav_forward.retain(|s| s != id);
         self.inbox.forget(id);
+        if self.archived.contains(id) {
+            self.archived = write_archived(&archived_file(), id, false);
+        }
         self.refresh_sessions();
         cx.notify();
     }
@@ -514,7 +827,6 @@ impl AgentexApp {
         {
             self.hidden_folders = launch::hide_folder(cwd);
         }
-        self.collapsed_projects.remove(cwd);
         self.refresh_sessions();
         cx.notify();
     }
@@ -768,14 +1080,14 @@ impl AgentexApp {
             .map(|s| s.read(cx).value().to_string())
             .unwrap_or_default();
         let placeholder = self.new_task_placeholder();
-        let projects = projects_with_worktrees(
+        let sections = sections(
             &self.sessions,
             &self.cwd,
             &filter,
             &self.project_hidden,
-            placeholder.as_ref(),
+            self.fresh(placeholder.as_ref()),
+            &self.archived,
             &self.worktrees,
-            false,
         );
         let controls = self.drag_area(
             h_flex()
@@ -787,6 +1099,8 @@ impl AgentexApp {
                 .gap_1(),
             cx,
         );
+        let searching = !filter.trim().is_empty();
+        let history_open = self.history_open || (searching && !sections.history.is_empty());
         v_flex()
             .relative()
             .w(self.sidebar_width)
@@ -816,16 +1130,9 @@ impl AgentexApp {
                     .border_b_1()
                     .border_color(p.border)
                     .child(
-                        nav_row("new-task", Lucide::CirclePlus, "New task", &p)
-                            .child(div().text_xs().text_color(p.faint).child("⌘N"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.new_task_in(None, window, cx)
-                            })),
-                    )
-                    .child(
                         nav_row(
                             "new-worktree-task",
-                            Lucide::GitBranch,
+                            Lucide::CirclePlus,
                             "New task in worktree",
                             &p,
                         )
@@ -837,31 +1144,11 @@ impl AgentexApp {
                     .child(
                         nav_row("open-folder", IconName::FolderOpen, "Open folder", &p)
                             .child(div().text_xs().text_color(p.faint).child("⌘O"))
-                            .on_click(cx.listener(|this, _, _, cx| this.open_folder(cx))),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .px_4()
-                    .pt_3()
-                    .pb_1()
-                    .text_sm()
-                    .text_color(p.muted)
-                    .child(div().flex_1().child("Task list"))
-                    .child(
-                        icon_button("search-tasks", IconName::Search, "Search tasks")
-                            .xsmall()
                             .on_click(
-                                cx.listener(|this, _, window, cx| this.toggle_search(window, cx)),
+                                cx.listener(|this, _, window, cx| this.open_folder(window, cx)),
                             ),
                     ),
             )
-            .children(self.sidebar_search.as_ref().map(|s| {
-                div()
-                    .px_3()
-                    .pb_1()
-                    .child(Input::new(s).small().cleanable(true))
-            }))
             .child(
                 div()
                     .id("task-list")
@@ -870,32 +1157,68 @@ impl AgentexApp {
                     .overflow_y_scroll()
                     .px_2()
                     .pb_2()
-                    .children(self.render_needs_you(&p, cx))
-                    .child(
-                        div()
-                            .px_2()
-                            .pt_2()
-                            .pb_1()
-                            .text_sm()
-                            .text_color(p.faint)
-                            .child("Projects"),
-                    )
-                    .when(projects.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .px_2()
-                                .py_1()
-                                .text_sm()
-                                .text_color(p.faint)
-                                .child("No matching tasks"),
-                        )
-                    })
+                    .child(section_header("Projects", &p))
                     .children(
-                        projects
+                        sections
+                            .projects
                             .iter()
                             .enumerate()
-                            .map(|(ix, project)| self.render_project(ix, project, &p, window, cx)),
-                    ),
+                            .map(|(ix, project)| self.render_project(ix, project, &p, cx)),
+                    )
+                    .child(
+                        section_header("Worktrees", &p).pr_1().child(
+                            icon_button("search-tasks", IconName::Search, "Search worktrees")
+                                .xsmall()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_search(window, cx)
+                                })),
+                        ),
+                    )
+                    .children(self.sidebar_search.as_ref().map(|s| {
+                        div()
+                            .px_1()
+                            .pb_1()
+                            .child(Input::new(s).small().cleanable(true))
+                    }))
+                    .when(sections.worktrees.is_empty(), |d| {
+                        d.child(div().px_2().py_1().text_sm().text_color(p.faint).child(
+                            if searching {
+                                "No matching worktrees"
+                            } else {
+                                "No worktrees"
+                            },
+                        ))
+                    })
+                    .children(sections.worktrees.iter().map(|group| {
+                        v_flex()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .pt_1()
+                                    .h(px(26.))
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .text_color(p.faint)
+                                    .truncate()
+                                    .child(folder_name(&group.project)),
+                            )
+                            .children(
+                                group
+                                    .rows
+                                    .iter()
+                                    .map(|row| self.render_worktree_row(row, &p, window, cx)),
+                            )
+                    }))
+                    .child(self.render_history_header(history_open, sections.history.len(), &p, cx))
+                    .when(history_open, |d| {
+                        d.children(
+                            sections
+                                .history
+                                .iter()
+                                .map(|meta| self.render_history_row(meta, &p, cx)),
+                        )
+                    }),
             )
             .child(
                 v_flex()
@@ -926,78 +1249,84 @@ impl AgentexApp {
             )
     }
 
-    /// The tasks that need the user, first in the list: one row each, its
-    /// state's icon and title; what it waits on shows on hover.
-    fn render_needs_you(&self, p: &Palette, cx: &mut Context<Self>) -> Option<Div> {
-        let tasks = self.needing.clone();
-        if tasks.is_empty() {
+    /// In place of the composer for a conversation from History: it can't
+    /// be continued, and the project's local chat is a click away.
+    pub(crate) fn render_history_note(
+        &self,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.read_only() {
             return None;
         }
-        let rows = tasks.into_iter().filter_map(|(id, status)| {
-            let title = match self.sessions.iter().find(|m| m.id == id) {
-                Some(meta) => title_of(meta),
-                None if id == self.session_id => "New task".to_string(),
-                None => return None,
-            };
-            let detail = self.status_detail(&id, status);
-            let project = self.cwd_project_name(&id);
-            let selected = id == self.session_id && self.settings.is_none();
-            let open = id.clone();
-            Some(
-                h_flex()
-                    .id(SharedString::from(format!("needs-you-{id}")))
-                    .h(px(32.))
-                    .px_2()
-                    .gap_2()
-                    .rounded_lg()
-                    .cursor_pointer()
-                    .when(selected, |d| d.bg(p.selected))
-                    .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
-                    .child(status_mark(status, p))
-                    .child(div().flex_1().min_w_0().truncate().text_sm().child(title))
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(format!("{detail} · {project}"))
-                            .build(window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_from_list(&open, cx);
-                        this.inbox.mark_read(&open);
-                        cx.notify();
-                    })),
-            )
-        });
         Some(
-            v_flex()
-                .pb_1()
+            h_flex()
+                .id("history-note")
+                .w_full()
+                .px_4()
+                .py_3()
+                .gap_2()
+                .rounded(px(24.))
+                .border_1()
+                .border_color(p.border)
+                .text_sm()
+                .text_color(p.muted)
+                .child(Icon::new(Lucide::Archive).small().flex_none())
                 .child(
                     div()
-                        .px_2()
-                        .pt_2()
-                        .pb_1()
-                        .text_sm()
-                        .text_color(p.faint)
-                        .child("Needs you"),
+                        .flex_1()
+                        .min_w_0()
+                        .child("From History: read only. Continue in the project's local chat."),
                 )
-                .children(rows),
+                .child(
+                    Button::new("history-open-local")
+                        .ghost()
+                        .small()
+                        .icon(crate::task_worktree::checkout_icon(false))
+                        .label("Local chat")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.open_local_chat(window, cx)),
+                        ),
+                )
+                .into_any_element(),
         )
     }
 
-    /// The project a task belongs to, by name.
-    fn cwd_project_name(&self, id: &str) -> String {
-        let cwd = if id == self.session_id {
-            Some(self.cwd.as_path())
-        } else {
-            self.sessions
-                .iter()
-                .find(|m| m.id == id)
-                .map(|m| m.cwd.as_path())
-        };
-        cwd.map(|c| {
-            self.worktrees
-                .info(c)
-                .map_or_else(|| folder_name(c), |f| folder_name(&f.project_cwd))
-        })
-        .unwrap_or_default()
+    /// HISTORY's header: collapsed by default, a click opens it.
+    fn render_history_header(
+        &self,
+        open: bool,
+        count: usize,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        h_flex()
+            .id("history-header")
+            .mt_2()
+            .h(px(30.))
+            .px_2()
+            .gap_1()
+            .rounded_lg()
+            .cursor_pointer()
+            .text_sm()
+            .text_color(p.faint)
+            .hover(|d| d.bg(p.hover))
+            .child(
+                Icon::new(if open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .xsmall(),
+            )
+            .child(div().flex_1().child("History"))
+            .when(count > 0, |d| {
+                d.child(div().text_xs().child(count.to_string()))
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.history_open = !this.history_open;
+                cx.notify();
+            }))
     }
 
     /// Offers a newer release found by the updater: download it, then
@@ -1055,28 +1384,43 @@ impl AgentexApp {
         cx.notify();
     }
 
+    /// A project row: its local chat, with the branch checked out and when
+    /// it was last used. A click opens the chat, making it if there is none.
     fn render_project(
         &self,
         ix: usize,
-        project: &Project<'_>,
+        project: &ProjectRow<'_>,
         p: &Palette,
-        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let collapsed = self.collapsed_projects.contains(&project.cwd);
         let group = SharedString::from(format!("project-{ix}"));
-        let toggle_cwd = project.cwd.clone();
-        let new_cwd = project.cwd.clone();
+        let local = project.local;
+        let selected =
+            self.settings.is_none() && local.is_some_and(|meta| meta.id == self.session_id);
+        let status = local.and_then(|meta| self.status_at(&meta.id, Some(&meta.cwd)));
+        let unread = local.is_some_and(|meta| self.inbox.unread(&meta.id).is_some());
+        let branch = self
+            .worktrees
+            .info(&project.cwd)
+            .and_then(|folder| folder.branch.clone())
+            .filter(|b| !b.is_empty());
+        let time = local
+            .filter(|_| !project.fresh)
+            .map(|meta| style::short_ago(meta.updated_at));
         // One menu, opened from the ⋯ button or by right-clicking the row.
         let this = cx.entity().downgrade();
         let menu_cwd = project.cwd.clone();
-        let has_tasks = !project.sessions.is_empty();
+        let has_tasks = self.sessions.iter().any(|s| {
+            self.worktrees
+                .info(&s.cwd)
+                .is_some_and(|f| f.project_key == project.key)
+        });
         let menu: RowMenu = Rc::new(move |menu, _, _| {
             let (hide, delete, task) = (this.clone(), this.clone(), this.clone());
             let (a, b, c) = (menu_cwd.clone(), menu_cwd.clone(), menu_cwd.clone());
             menu.item(
                 PopupMenuItem::new("New task in worktree")
-                    .icon(Lucide::GitBranch)
+                    .icon(Lucide::CirclePlus)
                     .on_click(move |_, window, cx| {
                         let _ = task.update(cx, |this, cx| {
                             this.new_worktree_task(Some(c.clone()), window, cx)
@@ -1103,65 +1447,65 @@ impl AgentexApp {
             )
         });
         let (button_menu, row_menu) = (menu.clone(), menu);
+        let open_cwd = project.cwd.clone();
         let row = h_flex()
             .id(("project", ix))
             .group(group.clone())
+            .relative()
+            .w_full()
             .h(px(32.))
             .px_2()
             .gap_2()
             .rounded_lg()
             .cursor_pointer()
-            .text_color(p.muted)
-            .hover(|d| d.bg(p.hover))
+            .when(selected, |d| d.bg(p.selected))
+            .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
             .child(
-                Icon::new(if collapsed {
-                    IconName::Folder
-                } else {
-                    IconName::FolderOpen
-                })
-                .small(),
+                Icon::new(crate::task_worktree::checkout_icon(false))
+                    .small()
+                    .flex_none()
+                    .text_color(p.muted),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .text_sm()
+                    .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
                     .child(folder_name(&project.cwd)),
             )
-            .children(
-                collapsed
-                    .then(|| {
-                        project
-                            .sessions
-                            .iter()
-                            .filter_map(|m| self.status_at(&m.id, Some(&m.cwd)))
-                            .min()
-                    })
-                    .flatten()
-                    .map(|s| status_mark(s, p)),
+            .children(status.map(|s| status_mark(s, p)))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(p.faint)
+                    .group_hover(group.clone(), |s| s.invisible())
+                    .children(branch.map(|b| {
+                        h_flex()
+                            .gap_0p5()
+                            .child(Icon::new(Lucide::GitBranch).xsmall())
+                            .child(div().max_w(px(80.)).truncate().child(b))
+                    }))
+                    .children(time),
             )
             .child(
                 div()
+                    .id(("project-menu-slot", ix))
+                    .absolute()
+                    .right_1()
                     .invisible()
-                    .group_hover(group.clone(), |s| s.visible())
+                    .group_hover(group, |s| s.visible())
                     .child(
-                        icon_button(("project-new", ix), IconName::Plus, "New task")
+                        Button::new(("project-menu", ix))
+                            .ghost()
                             .xsmall()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.new_task_in(Some(new_cwd.clone()), window, cx)
-                            })),
+                            .icon(IconName::Ellipsis)
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
                     ),
-            )
-            .child(
-                div().invisible().group_hover(group, |s| s.visible()).child(
-                    Button::new(("project-menu", ix))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Ellipsis)
-                        .on_click(|_, _, cx| cx.stop_propagation())
-                        .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
-                ),
             )
             .tooltip({
                 let path = project.cwd.display().to_string();
@@ -1169,34 +1513,60 @@ impl AgentexApp {
                     gpui_kit::component::tooltip::Tooltip::new(path.clone()).build(window, cx)
                 }
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.collapsed_projects.remove(&toggle_cwd) {
-                    this.collapsed_projects.insert(toggle_cwd.clone());
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                if ev.standard_click() {
+                    this.open_project(open_cwd.clone(), window, cx);
                 }
-                cx.notify();
             }));
-        v_flex()
-            .child(row.context_menu(move |menu, window, cx| row_menu(menu, window, cx)))
-            .when(!collapsed, |col| {
-                col.children(project.sessions.iter().enumerate().map(|(ix, m)| {
-                    self.render_session_row(m, Some(ix) == project.placeholder, p, window, cx)
-                }))
-            })
+        div()
+            .id(("project-context", ix))
+            .w_full()
+            .child(row)
+            .context_menu(move |menu, window, cx| row_menu(menu, window, cx))
             .into_any_element()
     }
 
-    fn render_session_row(
+    /// A worktree's agent: its state, its branch, its PR or issue and when
+    /// it last worked.
+    fn render_worktree_row(
         &self,
-        meta: &SessionMeta,
-        placeholder: bool,
+        row: &WorktreeRow<'_>,
         p: &Palette,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Rename, Fork and Delete read the same from ⋯ and from a
-        // right-click; the unsaved new task has neither, since there is
-        // nothing to rename, fork or delete until its first prompt is sent.
-        let renaming = self.is_renaming(&meta.id);
+        let meta = row.meta;
+        if let Some((_, input)) = self.renaming.as_ref().filter(|(r, _)| *r == meta.id) {
+            return div()
+                .id(SharedString::from(format!("session-rename-{}", meta.id)))
+                .pl(px(20.))
+                .pr_1()
+                .py_0p5()
+                .child(Input::new(input).small())
+                .into_any_element();
+        }
+        let id = meta.id.clone();
+        let selected = meta.id == self.session_id && self.settings.is_none();
+        let status = self.status_at(&meta.id, Some(&meta.cwd));
+        let pr = self.pr_for(&meta.cwd);
+        let unread = self.inbox.unread(&meta.id).is_some();
+        let linked = self.worktrees.linked(&meta.cwd);
+        let gone = linked.as_ref().is_some_and(|w| !w.exists);
+        let branch = linked
+            .as_ref()
+            .map(|w| w.branch.clone())
+            .filter(|b| !b.is_empty());
+        let label = if row.placeholder && linked.is_none() {
+            "New worktree".to_string()
+        } else {
+            branch.clone().unwrap_or_else(|| folder_name(&meta.cwd))
+        };
+        let number = match pr {
+            Some(pr) => Some((Lucide::GitPullRequest, pr.number)),
+            None => issue_number(&meta.title, branch.as_deref().unwrap_or(""))
+                .map(|n| (Lucide::CircleDot, n)),
+        };
+        let group = SharedString::from(format!("session-{}", meta.id));
         // A task in a worktree on disk can be ended, once nothing works in
         // that folder and no End task for it is under way.
         let end = self.can_end_task(&meta.cwd).then(|| {
@@ -1205,15 +1575,92 @@ impl AgentexApp {
                 || self.updating_from_main(&meta.cwd);
             (meta.cwd.clone(), busy)
         });
-        let menu =
-            (!placeholder && !renaming).then(|| Self::session_menu(cx, meta.id.clone(), end));
-        let row = self.render_session_row_body(meta, menu.clone(), p, cx);
+        let menu = (!row.placeholder).then(|| Self::session_menu(cx, meta.id.clone(), end));
+        let mark = worktree_mark(status, pr.map(|pr| pr.state), p);
+        let state = match status {
+            Some(s) => self.status_detail(&meta.id, s),
+            None if pr.is_some_and(|pr| pr.state == PrState::Open) => {
+                pr.map(Pr::describe).unwrap_or_default()
+            }
+            None => "Stopped".to_string(),
+        };
+        let tip = format!("{} · {state}", title_of(meta));
+        let body = h_flex()
+            .id(SharedString::from(format!("session-{}", meta.id)))
+            .group(group.clone())
+            .relative()
+            .w_full()
+            .h(px(32.))
+            .pl(px(14.))
+            .pr_1()
+            .gap_2()
+            .rounded_lg()
+            .cursor_pointer()
+            .when(selected, |d| d.bg(p.selected))
+            .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+            .child(mark)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .when(gone, |d| d.text_color(p.faint))
+                    .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .child(label),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(p.faint)
+                    .group_hover(group.clone(), |s| s.invisible())
+                    .children(number.map(|(icon, n)| {
+                        h_flex()
+                            .gap_0p5()
+                            .child(Icon::new(icon).xsmall())
+                            .child(format!("#{n}"))
+                    }))
+                    .when(!row.placeholder, |d| {
+                        d.child(style::short_ago(meta.updated_at))
+                    }),
+            )
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            });
+        let body = match menu.clone() {
+            Some(button_menu) => body.child(
+                div()
+                    .id(SharedString::from(format!("session-menu-slot-{}", meta.id)))
+                    .absolute()
+                    .right_1()
+                    .invisible()
+                    .group_hover(group, |s| s.visible())
+                    .child(
+                        Button::new(SharedString::from(format!("session-menu-{}", meta.id)))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Ellipsis)
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
+                    ),
+            ),
+            None => body,
+        };
+        let body = body.on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+            // A right-click opens the menu on this row; it must not also
+            // switch to the task.
+            if ev.standard_click() {
+                this.open_from_list(&id, cx);
+            }
+        }));
         // The same tree every frame, with the same ids: the ⋯ menu and the
         // right-click menu keep their state across renders.
         let host = div()
             .id(SharedString::from(format!("session-context-{}", meta.id)))
             .w_full()
-            .child(row);
+            .child(body);
         match menu {
             Some(builder) => host
                 .context_menu(move |menu, window, cx| builder(menu, window, cx))
@@ -1222,11 +1669,101 @@ impl AgentexApp {
         }
     }
 
-    /// Whether this task's title is being edited in place.
-    fn is_renaming(&self, id: &str) -> bool {
-        self.renaming
-            .as_ref()
-            .is_some_and(|(renaming, _)| renaming == id)
+    /// A conversation in History: its title and when it last changed. It
+    /// opens read-only; its only action is Delete.
+    fn render_history_row(
+        &self,
+        meta: &SessionMeta,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = meta.id.clone();
+        let selected = meta.id == self.session_id && self.settings.is_none();
+        let group = SharedString::from(format!("history-{}", meta.id));
+        let this = cx.entity().downgrade();
+        let delete_id = meta.id.clone();
+        let menu: RowMenu = Rc::new(move |menu, _, _| {
+            let (this, id) = (this.clone(), delete_id.clone());
+            menu.item(
+                PopupMenuItem::new("Delete")
+                    .icon(Lucide::Trash)
+                    .danger()
+                    .on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| this.delete_session(&id, cx));
+                    }),
+            )
+        });
+        let (button_menu, row_menu) = (menu.clone(), menu);
+        let tip = format!(
+            "{} · {}",
+            folder_name(
+                &self
+                    .worktrees
+                    .info(&meta.cwd)
+                    .map_or_else(|| meta.cwd.clone(), |f| f.project_cwd.clone())
+            ),
+            meta.cwd.display()
+        );
+        let row = h_flex()
+            .id(SharedString::from(format!("history-row-{}", meta.id)))
+            .group(group.clone())
+            .relative()
+            .w_full()
+            .h(px(30.))
+            .pl(px(26.))
+            .pr_1()
+            .gap_2()
+            .rounded_lg()
+            .cursor_pointer()
+            .text_color(p.muted)
+            .when(selected, |d| d.bg(p.selected))
+            .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .child(title_of(meta)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(p.faint)
+                    .group_hover(group.clone(), |s| s.invisible())
+                    .child(style::short_ago(meta.updated_at)),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("history-menu-slot-{}", meta.id)))
+                    .absolute()
+                    .right_1()
+                    .invisible()
+                    .group_hover(group, |s| s.visible())
+                    .child(
+                        Button::new(SharedString::from(format!("history-menu-{}", meta.id)))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Ellipsis)
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
+                    ),
+            )
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                if ev.standard_click() {
+                    this.open_from_list(&id, cx);
+                }
+            }));
+        div()
+            .id(SharedString::from(format!("history-context-{}", meta.id)))
+            .w_full()
+            .child(row)
+            .context_menu(move |menu, window, cx| row_menu(menu, window, cx))
+            .into_any_element()
     }
 
     /// Rename, Fork, Update from main and End task (for a worktree task) and
@@ -1289,115 +1826,36 @@ impl AgentexApp {
             )
         })
     }
+}
 
-    fn render_session_row_body(
-        &self,
-        meta: &SessionMeta,
-        menu: Option<RowMenu>,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = meta.id.clone();
-        let selected = meta.id == self.session_id && self.settings.is_none();
-        let status = self.status_at(&meta.id, Some(&meta.cwd));
-        let unread = self.inbox.unread(&meta.id).is_some();
-        let group = SharedString::from(format!("session-{}", meta.id));
-        if let Some((_, input)) = self.renaming.as_ref().filter(|(r, _)| *r == meta.id) {
-            return div()
-                .id(SharedString::from(format!("session-rename-{}", meta.id)))
-                .pl(px(28.))
-                .pr_1()
-                .py_0p5()
-                .child(Input::new(input).small())
-                .into_any_element();
-        }
-        let row = h_flex()
-            .id(SharedString::from(format!("session-{}", meta.id)))
-            .group(group.clone())
-            .h(px(32.))
-            .pl(px(28.))
-            .pr_1()
-            .gap_1()
-            .rounded_lg()
-            .cursor_pointer()
-            .when(selected, |d| d.bg(p.selected))
-            .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
-                    .child(title_of(meta)),
-            )
-            // Where the task works, always shown: its own worktree (faded
-            // once that folder is gone; for the new task, once "New worktree"
-            // is picked) or the project folder itself.
-            .child({
-                let linked = self.worktrees.linked(&meta.cwd);
-                let draft = meta.id == self.session_id && self.worktree_draft().is_some();
-                Icon::new(crate::task_worktree::checkout_icon(
-                    linked.is_some() || draft,
-                ))
-                .xsmall()
-                .flex_none()
-                .text_color(p.faint)
-                .when(linked.is_some_and(|w| !w.exists), |d| d.opacity(0.4))
-            })
-            .child(
-                h_flex()
-                    .flex_none()
-                    .text_xs()
-                    .text_color(p.faint)
-                    .group_hover(group.clone(), |s| s.invisible())
-                    .map(|d| match status {
-                        Some(s) => d.child(
-                            div()
-                                .id(SharedString::from(format!("status-{}", meta.id)))
-                                .child(status_mark(s, p))
-                                .tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(s.label())
-                                        .build(window, cx)
-                                }),
-                        ),
-                        None => d.child(style::short_ago(meta.updated_at)),
-                    }),
-            );
-        // The ⋯ menu, and the same one on the row's right-click (added by
-        // `render_session_row`).
-        let row = if let Some(button_menu) = menu {
-            row.child(
-                div()
-                    .id(SharedString::from(format!("session-menu-slot-{}", meta.id)))
-                    .absolute()
-                    .right_1()
-                    .invisible()
-                    .group_hover(group, |s| s.visible())
-                    .child(
-                        Button::new(SharedString::from(format!("session-menu-{}", meta.id)))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Ellipsis)
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
-                    ),
-            )
-        } else {
-            row
-        };
-        let row =
-            row.w_full()
-                .relative()
-                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                    // A right-click opens the menu on this row; it must not also
-                    // switch to the task.
-                    if ev.standard_click() {
-                        this.open_from_list(&id, cx);
-                    }
-                }));
-        row.into_any_element()
+/// A section's title: Projects, Worktrees.
+fn section_header(label: &'static str, p: &Palette) -> Div {
+    h_flex()
+        .h(px(30.))
+        .px_2()
+        .pt_2()
+        .text_sm()
+        .text_color(p.faint)
+        .child(div().flex_1().child(label))
+}
+
+/// A worktree agent's state: working, needing the user, done with its PR
+/// open, or stopped.
+fn worktree_mark(status: Option<Status>, pr: Option<PrState>, p: &Palette) -> AnyElement {
+    if let Some(s) = status {
+        return status_mark(s, p);
     }
+    let (icon, color) = if pr == Some(PrState::Open) {
+        (Lucide::GitPullRequest, p.muted)
+    } else {
+        (Lucide::Circle, p.faint)
+    };
+    h_flex()
+        .size(px(14.))
+        .flex_none()
+        .justify_center()
+        .child(Icon::new(icon).xsmall().text_color(color))
+        .into_any_element()
 }
 
 /// A row in the sidebar's top section: icon, label, and what follows.
@@ -1426,7 +1884,12 @@ mod tests {
 
     use agentex_core::session::SessionMeta;
 
-    use super::{folder_name, projects, projects_with_worktrees, title_of};
+    use std::collections::HashSet;
+
+    use super::{
+        Fresh, folder_name, issue_number, projects, projects_with_worktrees, read_archived,
+        sections, title_of, write_archived,
+    };
     use crate::worktree::WorktreeMap;
     use crate::worktree::fixtures::{cleanup, git, nested_worktrees};
 
@@ -1449,7 +1912,7 @@ mod tests {
             meta("b", "/w/two", "add docs"),
             meta("c", "/w/one", "refactor"),
         ];
-        let got = projects(&sessions, Path::new("/w/one"), "", &[], None);
+        let got = projects(&sessions, Path::new("/w/one"), "", &[]);
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].cwd, Path::new("/w/one"));
         let ids: Vec<_> = got[0].sessions.iter().map(|s| s.id.as_str()).collect();
@@ -1460,7 +1923,7 @@ mod tests {
     #[test]
     fn the_current_folder_is_listed_without_sessions() {
         let sessions = [meta("a", "/w/one", "x")];
-        let got = projects(&sessions, Path::new("/w/new"), "", &[], None);
+        let got = projects(&sessions, Path::new("/w/new"), "", &[]);
         assert_eq!(got[0].cwd, Path::new("/w/new"));
         assert!(got[0].sessions.is_empty());
         assert_eq!(got.len(), 2);
@@ -1472,7 +1935,7 @@ mod tests {
             meta("a", "/w/one", "Fix Login"),
             meta("b", "/w/two", "docs"),
         ];
-        let got = projects(&sessions, Path::new("/w/new"), "login", &[], None);
+        let got = projects(&sessions, Path::new("/w/new"), "login", &[]);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].sessions[0].id, "a");
     }
@@ -1484,12 +1947,12 @@ mod tests {
             meta("b", "/w/two", "add docs"),
         ];
         let hidden = [PathBuf::from("/w/one")];
-        let got = projects(&sessions, Path::new("/w/new"), "", &hidden, None);
+        let got = projects(&sessions, Path::new("/w/new"), "", &hidden);
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].cwd, Path::new("/w/new"));
         assert_eq!(got[1].cwd, Path::new("/w/two"));
         // Searching doesn't bring a hidden folder back either.
-        let got = projects(&sessions, Path::new("/w/one"), "login", &hidden, None);
+        let got = projects(&sessions, Path::new("/w/one"), "login", &hidden);
         assert!(got.is_empty());
     }
 
@@ -1497,7 +1960,7 @@ mod tests {
     fn hiding_the_current_folder_leaves_it_out() {
         let sessions = [meta("a", "/w/one", "x")];
         let hidden = [PathBuf::from("/w/one")];
-        let got = projects(&sessions, Path::new("/w/one"), "", &hidden, None);
+        let got = projects(&sessions, Path::new("/w/one"), "", &hidden);
         assert!(got.is_empty());
     }
 
@@ -1506,68 +1969,6 @@ mod tests {
         assert_eq!(title_of(&meta("a", "/", "  ")), "New task");
         assert_eq!(folder_name(Path::new("/w/one")), "one");
         assert_eq!(folder_name(Path::new("/")), "/");
-    }
-
-    #[test]
-    fn a_new_task_row_goes_first_in_its_project() {
-        let sessions = [
-            meta("a", "/w/one", "fix login"),
-            meta("b", "/w/two", "add docs"),
-        ];
-        let new_task = meta("new", "/w/one", "");
-        let got = projects(&sessions, Path::new("/w/one"), "", &[], Some(&new_task));
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].cwd, Path::new("/w/one"));
-        assert_eq!(got[0].placeholder, Some(0));
-        let ids: Vec<_> = got[0].sessions.iter().map(|s| s.id.as_str()).collect();
-        assert_eq!(ids, ["new", "a"]);
-        assert_eq!(got[1].cwd, Path::new("/w/two"));
-        assert_eq!(got[1].placeholder, None);
-    }
-
-    #[test]
-    fn a_new_task_row_is_hidden_while_searching() {
-        let sessions = [meta("a", "/w/one", "fix login")];
-        let new_task = meta("new", "/w/one", "");
-        let got = projects(
-            &sessions,
-            Path::new("/w/one"),
-            "login",
-            &[],
-            Some(&new_task),
-        );
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].sessions[0].id, "a");
-        assert_eq!(got[0].placeholder, None);
-    }
-
-    #[test]
-    fn a_new_task_row_is_hidden_in_a_hidden_folder() {
-        let new_task = meta("new", "/w/one", "");
-        let hidden = [PathBuf::from("/w/one")];
-        let got = projects(&[], Path::new("/w/one"), "", &hidden, Some(&new_task));
-        assert!(got.is_empty());
-    }
-
-    #[test]
-    fn a_new_task_row_fills_the_current_project() {
-        let new_task = meta("new", "/w/new", "");
-        let got = projects(&[], Path::new("/w/new"), "", &[], Some(&new_task));
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].cwd, Path::new("/w/new"));
-        assert_eq!(got[0].sessions.len(), 1);
-        assert_eq!(got[0].placeholder, Some(0));
-    }
-
-    #[test]
-    fn a_saved_session_is_not_duplicated_by_the_placeholder() {
-        let sessions = [meta("new", "/w/one", "a saved one")];
-        let new_task = meta("new", "/w/one", "");
-        let got = projects(&sessions, Path::new("/w/one"), "", &[], Some(&new_task));
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].sessions.len(), 1);
-        assert_eq!(got[0].sessions[0].id, "new");
-        assert_eq!(got[0].placeholder, None);
     }
 
     fn worktree_map(main: &str, wt: &str) -> WorktreeMap {
@@ -1600,8 +2001,7 @@ mod tests {
             meta("b", wt.to_str().unwrap(), "worktree task"),
         ];
         let mut map = worktree_map(main.to_str().unwrap(), wt.to_str().unwrap());
-        let got =
-            projects_with_worktrees(&sessions, &main, "", &Default::default(), None, &map, false);
+        let got = projects_with_worktrees(&sessions, &main, "", &Default::default(), &map, false);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].cwd, main);
         assert_eq!(got[0].sessions.len(), 2);
@@ -1612,8 +2012,7 @@ mod tests {
         std::fs::remove_dir_all(&wt).unwrap();
         // Rendering consumes the cached value; only refresh stats the folder.
         assert!(map.linked(&wt).unwrap().exists);
-        let got =
-            projects_with_worktrees(&sessions, &main, "", &Default::default(), None, &map, false);
+        let got = projects_with_worktrees(&sessions, &main, "", &Default::default(), &map, false);
         assert_eq!(got.len(), 1);
         map.refresh_at_for_test(
             [main.clone(), wt.clone()],
@@ -1626,15 +2025,14 @@ mod tests {
             crate::worktree::path_key(&main)
         );
         assert!(!map.linked(&wt).unwrap().exists);
-        let got =
-            projects_with_worktrees(&sessions, &main, "", &Default::default(), None, &map, false);
+        let got = projects_with_worktrees(&sessions, &main, "", &Default::default(), &map, false);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].sessions.len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn worktree_grouping_respects_hidden_folders_and_new_task() {
+    fn worktree_sections_respect_hidden_folders_and_the_fresh_task() {
         let dir =
             std::env::temp_dir().join(format!("agentex-sidebar-hidden-{}", std::process::id()));
         let main = dir.join("main");
@@ -1650,30 +2048,20 @@ mod tests {
         .unwrap();
         let map = worktree_map(main.to_str().unwrap(), wt.to_str().unwrap());
         let new_task = meta("new", wt.to_str().unwrap(), "");
-        let got = projects_with_worktrees(
-            &[],
-            &main,
-            "",
-            &Default::default(),
-            Some(&new_task),
-            &map,
-            false,
-        );
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0].cwd, main);
-        assert_eq!(got[0].placeholder, Some(0));
-        assert!(
-            projects_with_worktrees(
-                &[],
-                &main,
-                "",
-                &[crate::worktree::path_key(&main)].into_iter().collect(),
-                Some(&new_task),
-                &map,
-                false,
-            )
-            .is_empty()
-        );
+        let fresh = Some(Fresh {
+            meta: &new_task,
+            worktree: false,
+        });
+        let none = Default::default();
+        let got = sections(&[], &main, "", &none, fresh, &none_ids(), &map);
+        assert_eq!(got.projects.len(), 1);
+        assert_eq!(got.projects[0].cwd, main);
+        assert!(got.projects[0].local.is_none());
+        assert_eq!(got.worktrees.len(), 1);
+        assert!(got.worktrees[0].rows[0].placeholder);
+        let hidden = [crate::worktree::path_key(&main)].into_iter().collect();
+        let got = sections(&[], &main, "", &hidden, fresh, &none_ids(), &map);
+        assert!(got.projects.is_empty() && got.worktrees.is_empty());
         let project_key = crate::worktree::path_key(&main);
         assert!(
             map.info(&wt)
@@ -1704,8 +2092,7 @@ mod tests {
         let file = main.parent().unwrap().join("worktrees.json");
         let mut map = WorktreeMap::default();
         map.refresh_at_for_test([live.clone(), gone.clone()], file.clone());
-        let got =
-            projects_with_worktrees(&sessions, &live, "", &Default::default(), None, &map, false);
+        let got = projects_with_worktrees(&sessions, &live, "", &Default::default(), &map, false);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].sessions.len(), 2);
 
@@ -1716,15 +2103,7 @@ mod tests {
         );
         let mut fresh = WorktreeMap::default();
         fresh.refresh_at_for_test([live.clone(), gone.clone()], file);
-        let got = projects_with_worktrees(
-            &sessions,
-            &live,
-            "",
-            &Default::default(),
-            None,
-            &fresh,
-            false,
-        );
+        let got = projects_with_worktrees(&sessions, &live, "", &Default::default(), &fresh, false);
         assert_eq!(got.len(), 1);
         assert_eq!(
             crate::worktree::path_key(&got[0].cwd),
@@ -1734,5 +2113,226 @@ mod tests {
         assert_eq!(ids, ["live", "gone"]);
         assert!(!fresh.linked(&gone).unwrap().exists);
         cleanup(&main);
+    }
+
+    fn none_ids() -> HashSet<String> {
+        HashSet::new()
+    }
+
+    fn at(id: &str, cwd: &str, title: &str, updated_at: u64) -> SessionMeta {
+        SessionMeta {
+            updated_at,
+            ..meta(id, cwd, title)
+        }
+    }
+
+    fn map_of(sessions: &[SessionMeta], current: &Path, tag: &str) -> WorktreeMap {
+        let mut map = WorktreeMap::default();
+        map.refresh_at_for_test(
+            sessions
+                .iter()
+                .map(|s| s.cwd.clone())
+                .chain([current.to_path_buf()]),
+            std::env::temp_dir()
+                .join(format!("agentex-sections-{tag}-{}", std::process::id()))
+                .join("worktrees.json"),
+        );
+        map
+    }
+
+    /// A main checkout with linked worktrees `names`, without running git.
+    fn fake_repo(tag: &str, names: &[&str]) -> (PathBuf, Vec<PathBuf>) {
+        let dir =
+            std::env::temp_dir().join(format!("agentex-sections-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let main = dir.join("main");
+        std::fs::create_dir_all(main.join(".git")).unwrap();
+        std::fs::write(main.join(".git/HEAD"), "ref: refs/heads/develop\n").unwrap();
+        let mut out = Vec::new();
+        for name in names {
+            let admin = main.join(".git/worktrees").join(name);
+            let wt = dir.join(name);
+            std::fs::create_dir_all(&admin).unwrap();
+            std::fs::create_dir_all(&wt).unwrap();
+            std::fs::write(
+                wt.join(".git"),
+                format!("gitdir: ../main/.git/worktrees/{name}\n"),
+            )
+            .unwrap();
+            std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+            std::fs::write(admin.join("HEAD"), format!("ref: refs/heads/{name}\n")).unwrap();
+            out.push(wt);
+        }
+        (main, out)
+    }
+
+    #[test]
+    fn each_project_has_one_local_chat_and_the_rest_is_history() {
+        let sessions = [
+            at("old", "/w/one", "older chat", 10),
+            at("two", "/w/two", "other project", 20),
+            at("new", "/w/one", "newest chat", 30),
+            at("cleared", "/w/one", "cleared #12", 40),
+        ];
+        let map = map_of(&sessions, Path::new("/w/three"), "local");
+        let archived: HashSet<String> = ["cleared".to_string()].into();
+        let got = sections(
+            &sessions,
+            Path::new("/w/three"),
+            "",
+            &Default::default(),
+            None,
+            &archived,
+            &map,
+        );
+        let projects: Vec<_> = got
+            .projects
+            .iter()
+            .map(|p| (p.cwd.clone(), p.local.map(|m| m.id.as_str())))
+            .collect();
+        assert_eq!(
+            projects,
+            [
+                (PathBuf::from("/w/three"), None),
+                (PathBuf::from("/w/one"), Some("new")),
+                (PathBuf::from("/w/two"), Some("two")),
+            ]
+        );
+        assert!(got.worktrees.is_empty());
+        let history: Vec<_> = got.history.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(history, ["cleared", "old"]);
+        // Searching narrows History, never the projects.
+        let got = sections(
+            &sessions,
+            Path::new("/w/three"),
+            "older",
+            &Default::default(),
+            None,
+            &archived,
+            &map,
+        );
+        assert_eq!(got.projects.len(), 3);
+        assert_eq!(got.history.len(), 1);
+        assert_eq!(got.history[0].id, "old");
+    }
+
+    #[test]
+    fn the_fresh_task_takes_the_local_slot_unless_it_goes_to_a_worktree() {
+        let sessions = [at("saved", "/w/one", "the chat", 10)];
+        let map = map_of(&sessions, Path::new("/w/one"), "fresh");
+        let fresh_meta = at("fresh", "/w/one", "", 99);
+        let none = Default::default();
+        // After /clear: the fresh chat is the project's, the old one History.
+        let got = sections(
+            &sessions,
+            Path::new("/w/one"),
+            "",
+            &none,
+            Some(Fresh {
+                meta: &fresh_meta,
+                worktree: false,
+            }),
+            &none_ids(),
+            &map,
+        );
+        assert_eq!(got.projects[0].local.unwrap().id, "fresh");
+        assert!(got.projects[0].fresh);
+        assert_eq!(got.history[0].id, "saved");
+        // "New task in worktree": a placeholder row, the local chat stays.
+        let got = sections(
+            &sessions,
+            Path::new("/w/one"),
+            "",
+            &none,
+            Some(Fresh {
+                meta: &fresh_meta,
+                worktree: true,
+            }),
+            &none_ids(),
+            &map,
+        );
+        assert_eq!(got.projects[0].local.unwrap().id, "saved");
+        assert!(!got.projects[0].fresh);
+        assert!(got.history.is_empty());
+        assert_eq!(got.worktrees[0].rows.len(), 1);
+        assert!(got.worktrees[0].rows[0].placeholder);
+        // A fresh task is never listed while searching.
+        let got = sections(
+            &sessions,
+            Path::new("/w/one"),
+            "x",
+            &none,
+            Some(Fresh {
+                meta: &fresh_meta,
+                worktree: true,
+            }),
+            &none_ids(),
+            &map,
+        );
+        assert!(got.worktrees.is_empty());
+    }
+
+    #[test]
+    fn worktrees_group_by_project_with_one_agent_each() {
+        let (main, wts) = fake_repo("worktrees", &["fix-login", "docs-286"]);
+        let (login, docs) = (wts[0].to_str().unwrap(), wts[1].to_str().unwrap());
+        let sessions = [
+            at("local", main.to_str().unwrap(), "plan", 5),
+            at("login-old", login, "first try", 10),
+            at("docs", docs, "write docs", 20),
+            at("login", login, "fix the login", 30),
+        ];
+        let map = map_of(&sessions, &main, "worktrees-map");
+        let none = Default::default();
+        let got = sections(&sessions, &main, "", &none, None, &none_ids(), &map);
+        assert_eq!(got.projects.len(), 1);
+        assert_eq!(got.projects[0].local.unwrap().id, "local");
+        assert_eq!(
+            map.info(&got.projects[0].cwd).unwrap().branch.as_deref(),
+            Some("develop")
+        );
+        assert_eq!(got.worktrees.len(), 1);
+        assert_eq!(got.worktrees[0].project, main);
+        let rows: Vec<_> = got.worktrees[0]
+            .rows
+            .iter()
+            .map(|r| r.meta.id.as_str())
+            .collect();
+        assert_eq!(rows, ["login", "docs"]);
+        let history: Vec<_> = got.history.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(history, ["login-old"]);
+        // The search matches branches as well as titles.
+        let got = sections(&sessions, &main, "DOCS-2", &none, None, &none_ids(), &map);
+        assert_eq!(got.worktrees[0].rows.len(), 1);
+        assert_eq!(got.worktrees[0].rows[0].meta.id, "docs");
+        // A project with only worktree tasks still has its row.
+        let only = &sessions[1..];
+        let got = sections(only, &wts[0], "", &none, None, &none_ids(), &map);
+        assert_eq!(got.projects.len(), 1);
+        assert!(got.projects[0].local.is_none());
+        std::fs::remove_dir_all(main.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cleared_sessions_are_saved_and_read_back() {
+        let file = std::env::temp_dir()
+            .join(format!("agentex-history-{}", std::process::id()))
+            .join("history-sessions");
+        let _ = std::fs::remove_file(&file);
+        assert!(read_archived(&file).is_empty());
+        assert_eq!(write_archived(&file, "a", true).len(), 1);
+        assert_eq!(write_archived(&file, "b", true).len(), 2);
+        let ids = write_archived(&file, "a", false);
+        assert_eq!(ids, HashSet::from(["b".to_string()]));
+        assert_eq!(read_archived(&file), ids);
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn issue_numbers_come_from_titles_or_branches() {
+        assert_eq!(issue_number("Implement #286 in the app", ""), Some(286));
+        assert_eq!(issue_number("no number", "ataca-276"), Some(276));
+        assert_eq!(issue_number("no number", "fix-mode-switch"), None);
+        assert_eq!(issue_number("a # sign", "v2"), None);
     }
 }

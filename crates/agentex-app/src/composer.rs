@@ -310,7 +310,12 @@ impl AgentexApp {
                     .children(self.render_todos(cx))
                     .children(self.render_card(cx))
                     .children(self.render_queued(cx))
-                    .child(self.render_composer(false, narrow, cx)),
+                    // A conversation from History is only read: a note
+                    // takes the composer's place.
+                    .map(|col| match self.render_history_note(&p, cx) {
+                        Some(note) => col.child(note),
+                        None => col.child(self.render_composer(false, narrow, cx)),
+                    }),
             )
             .into_any_element()
     }
@@ -381,7 +386,6 @@ impl AgentexApp {
             &self.cwd,
             "",
             &self.project_hidden,
-            None,
             &self.worktrees,
             true,
         )
@@ -432,8 +436,8 @@ impl AgentexApp {
                 menu.separator().item(
                     PopupMenuItem::new("Open folder…")
                         .icon(IconName::FolderOpen)
-                        .on_click(move |_, _, cx| {
-                            let _ = this.update(cx, |this, cx| this.open_folder(cx));
+                        .on_click(move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| this.open_folder(window, cx));
                         }),
                 )
             });
