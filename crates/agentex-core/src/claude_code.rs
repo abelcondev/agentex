@@ -410,6 +410,25 @@ pub struct Engine {
     /// Whether it echoed any prompt yet: one that never does (an older
     /// CLI) has every `result` taken as the prompt's.
     echo_seen: bool,
+    /// The guides written during a turn, by `uuid`, until Claude Code takes
+    /// them up: recorded then, after the tool results they come with.
+    guides: HashMap<String, String>,
+}
+
+/// What a stop says when it ends background tasks too.
+fn stop_notice(ending: &[TaskInfo]) -> String {
+    let names = ending
+        .iter()
+        .map(|t| format!("\"{}\"", t.title))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let n = ending.len();
+    let what = if n == 1 {
+        "background task"
+    } else {
+        "background tasks"
+    };
+    format!("Stopping Claude Code also ends its {n} {what}: {names}.")
 }
 
 /// The `--permission-mode` value of a mode.
@@ -607,6 +626,7 @@ impl Engine {
             taken_back: false,
             interrupt_id: None,
             echo_seen: false,
+            guides: HashMap::new(),
         };
         engine.request(json!({ "subtype": "initialize" })).await?;
         Ok(engine)
@@ -682,6 +702,9 @@ struct BackgroundTask {
     run_id: Option<String>,
     /// Where Claude Code writes its output: read for the Tasks list.
     output_file: Option<PathBuf>,
+    /// A tool call of the running turn (`is_backgrounded: false`), not a
+    /// background task: it ends with the turn anyway.
+    foreground: bool,
 }
 
 /// The tasks Claude Code keeps, of the ones that ended.
@@ -877,6 +900,22 @@ impl Background {
             .tasks
             .iter()
             .any(|t| t.info.running)
+    }
+
+    /// The background tasks that run, the session's own (a subagent's end
+    /// with it): an interrupt ends them all, Claude Code has no way to stop
+    /// just the turn.
+    pub(crate) fn running_background(&self) -> Vec<TaskInfo> {
+        let state = self.state.lock().unwrap();
+        state
+            .tasks
+            .iter()
+            .filter(|t| t.info.running && !t.foreground && t.parent_call.is_none())
+            .map(|t| TaskInfo {
+                output: String::new(),
+                ..t.info.clone()
+            })
+            .collect()
     }
 
     /// Whether a task runs, or ended a moment ago and the turn about it is
@@ -1100,6 +1139,7 @@ impl Background {
                     if let Some(m) = text(&msg["model"]) {
                         t.info.model = m;
                     }
+                    t.foreground = msg["is_backgrounded"].as_bool() == Some(false);
                 });
             }
             // The patch has what changed: how it ended, when. It comes
@@ -1941,7 +1981,13 @@ impl Agent {
         // Subscribed before the first sync, so no switch falls in between.
         let mut modes = self.mode_cell.subscribe();
         let mut mode_changed = true;
+        let inbox = self.inbox.clone();
         loop {
+            // A message the user sends meanwhile joins the turn: an
+            // interrupt would end Claude Code's background tasks too.
+            if !interrupted {
+                self.claude_send_guides(turn.tx).await?;
+            }
             // Also after a message is handled: a card the switch answered
             // is followed by the new mode before anything else is read.
             if std::mem::take(&mut mode_changed) || modes.has_changed().unwrap_or(false) {
@@ -1979,7 +2025,17 @@ impl Agent {
                     engine.awaiting = None;
                     return Ok(!interrupted);
                 }
+                _ = async {
+                    match &inbox {
+                        Some(i) => i.guided().await,
+                        None => std::future::pending().await,
+                    }
+                }, if !interrupted => continue,
                 _ = cancel.cancelled(), if !interrupted => {
+                    let ending = self.claude_state.background.running_background();
+                    if !ending.is_empty() {
+                        let _ = turn.tx.send(AgentEvent::Notice(stop_notice(&ending)));
+                    }
                     interrupted = true;
                     engine.interrupted = true;
                     deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
@@ -2034,6 +2090,35 @@ impl Agent {
             };
             first = Some(msg);
         }
+    }
+
+    /// Writes the guides waiting to Claude Code, as user messages: it takes
+    /// them up at the next step of the running turn, as when one types
+    /// while it works (or runs them next, when the turn is ending).
+    async fn claude_send_guides(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) -> Result<()> {
+        let Some(inbox) = self.inbox.clone() else {
+            return Ok(());
+        };
+        let mut guides = inbox.take_guides().into_iter();
+        while let Some(g) = guides.next() {
+            let engine = self.claude.as_mut().expect("started");
+            let uuid = engine.new_uuid();
+            if let Err(e) = engine
+                .write(&user_message(&g.prompt.text, &[], &uuid))
+                .await
+            {
+                let lost = std::iter::once(g).chain(guides).collect();
+                let _ = tx.send(AgentEvent::FollowupsDropped(lost));
+                return Err(e);
+            }
+            engine.guides.insert(uuid, g.prompt.text.clone());
+            let _ = tx.send(AgentEvent::FollowupSent {
+                id: g.id,
+                text: g.prompt.text,
+                guided: true,
+            });
+        }
+        Ok(())
     }
 
     /// Handles one message from the process; `Some(ok)` when the turn ended.
@@ -2256,6 +2341,21 @@ impl Agent {
                 {
                     e.echoed = true;
                     e.echo_seen = true;
+                }
+                // A guide it took up: after the tool results it came with,
+                // worded as agentex words its own.
+                if let Some(text) = self
+                    .claude
+                    .as_mut()
+                    .and_then(|e| e.guides.remove(msg["uuid"].as_str()?))
+                {
+                    append(
+                        &mut self.history,
+                        Role::User,
+                        Block::Text {
+                            text: crate::followup::wrap_guide(&text),
+                        },
+                    );
                 }
                 for b in msg["message"]["content"].as_array().into_iter().flatten() {
                     if b["type"] != "tool_result" {
