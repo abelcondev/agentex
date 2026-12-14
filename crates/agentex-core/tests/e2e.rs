@@ -5059,7 +5059,8 @@ async fn claude_code_hears_of_an_update_from_main_too() {
     assert!(!prompts[1].contains("agentex merged"), "{}", prompts[1]);
 }
 
-// Claude Code engine: Full access never asks (#276).
+// Claude Code engine: Full access never asks (#276), but for destructive
+// commands (#297): Claude Code runs in `default` and agentex allows the rest.
 
 /// A fake `claude` that runs one Bash call per prompt, asking first outside
 /// bypassPermissions; the call's output says the mode it ran in.
@@ -5085,7 +5086,7 @@ async fn claude_code_full_access_never_asks_even_after_a_mode_change() {
     let (mut agent, events) = run_turn(agent, "one", allow_all).await;
     assert!(!asked(&events), "{events:?}");
     assert!(
-        events.contains(&"ok:mode=bypassPermissions".to_string()),
+        events.contains(&"ok:mode=default".to_string()),
         "{events:?}"
     );
 
@@ -5098,12 +5099,12 @@ async fn claude_code_full_access_never_asks_even_after_a_mode_change() {
         "{events:?}"
     );
 
-    // And Full access again: Claude Code really switches, nothing asks.
+    // And Full access again: nothing asks.
     agent.set_mode(Mode::Bypass);
     let (_, events) = run_turn(agent, "three", allow_all).await;
     assert!(!asked(&events), "{events:?}");
     assert!(
-        events.contains(&"ok:mode=bypassPermissions".to_string()),
+        events.contains(&"ok:mode=default".to_string()),
         "{events:?}"
     );
 }
@@ -5120,7 +5121,7 @@ async fn claude_code_switch_to_full_access_from_ask_takes() {
     let (_, events) = run_turn(agent, "two", allow_all).await;
     assert!(!asked(&events), "{events:?}");
     assert!(
-        events.contains(&"ok:mode=bypassPermissions".to_string()),
+        events.contains(&"ok:mode=default".to_string()),
         "{events:?}"
     );
 }
@@ -5426,15 +5427,12 @@ async fn claude_code_switch_to_full_access_mid_turn_takes_at_once() {
     let agent = mode_claude(&dir, Mode::Default);
     let (events, answered) = switch_mode_at_first_card(agent, "twice", Mode::Bypass).await;
     assert!(answered, "{events:?}");
-    // The open card was the only one, and Claude Code was told the new
-    // mode before its next call.
+    // The open card was the only one: the next call was allowed without
+    // one.
     assert_eq!(asks(&events), 1, "{events:?}");
-    assert!(
-        events.contains(&"ok:mode=default".to_string()),
-        "{events:?}"
-    );
-    assert!(
-        events.contains(&"ok:mode=bypassPermissions".to_string()),
+    assert_eq!(
+        events.iter().filter(|e| *e == "ok:mode=default").count(),
+        2,
         "{events:?}"
     );
 }
@@ -5459,38 +5457,39 @@ fn main_checkout(dir: &Path) {
 }
 
 const LOCAL_REFUSED: &str = "error:Refused: this is the project's local checkout";
+const LOCAL_COMMAND_REFUSED: &str = "error:Refused: this is the project's local chat";
 
 #[tokio::test]
-async fn the_local_chat_refuses_edits_and_asks_before_commands_even_in_full_access() {
+async fn the_local_chat_never_asks_it_reads_and_refuses_the_rest() {
     let dir = TempDir::new();
     main_checkout(dir.path());
     let calls = [
         ("write", r#"{"path": "new.txt", "content": "x"}"#),
-        ("bash", r#"{"command": "git status --short && git log -1"}"#),
+        (
+            "bash",
+            r#"{"command": "git status --short 2>/dev/null && git log -1"}"#,
+        ),
         ("bash", r#"{"command": "echo x > made.txt"}"#),
     ];
     let mock = mock_calls(&calls).await;
     let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
     assert!(a.local_read_only());
-    // The command that writes is refused by the user.
-    let (_, events) = run_turn(a, "go", |ev, _| {
-        ev.starts_with("ask:").then_some(Decision::Deny)
-    })
-    .await;
+    let (_, events) = run_turn(a, "go", no_permissions).await;
     assert!(
         events.iter().any(|e| e.starts_with(LOCAL_REFUSED)),
         "{events:#?}"
     );
     assert!(!dir.path().join("new.txt").exists());
-    // Reading runs without asking; the rest asks once, with nothing to
-    // remember, and the model hears why.
-    let asks: Vec<&String> = events.iter().filter(|e| e.starts_with("ask:")).collect();
-    assert_eq!(asks, ["ask:bash:echo x > made.txt [once]"], "{events:#?}");
+    // Reading runs; the command that writes is refused, and the model
+    // hears why.
+    assert!(!asked(&events), "{events:#?}");
     assert!(!dir.path().join("made.txt").exists());
-    assert!(
-        events.iter().any(|e| e.starts_with(
-            "error:The user denied this tool call. This is the project's local checkout"
-        )),
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.starts_with(LOCAL_COMMAND_REFUSED))
+            .count(),
+        1,
         "{events:#?}"
     );
 
@@ -5552,17 +5551,11 @@ async fn a_local_claude_code_session_never_runs_in_full_access() {
         "{events:?}"
     );
     assert!(!dir.path().join("edited.txt").exists());
-    // A command that isn't known to only read asks, once, and runs in
-    // `default` though the session is in Full access.
+    // A command that isn't known to only read is refused, without asking.
     let (mut agent, events) = run_turn(agent, "run it", allow_all).await;
+    assert!(!asked(&events), "{events:?}");
     assert!(
-        events
-            .iter()
-            .any(|e| e.starts_with("ask:bash:") && e.ends_with("[once]")),
-        "{events:?}"
-    );
-    assert!(
-        events.contains(&"ok:mode=default".to_string()),
+        events.iter().any(|e| e.starts_with(LOCAL_COMMAND_REFUSED)),
         "{events:?}"
     );
     // The session keeps its mode: Claude Code's report of `default` is no
@@ -5578,7 +5571,8 @@ async fn a_local_claude_code_session_never_runs_in_full_access() {
     );
     assert!(!dir.path().join("edited.txt").exists());
 
-    // With edits allowed in the project, Full access is Claude Code's own.
+    // With edits allowed in the project, Full access runs everything but
+    // destructive commands, Claude Code still in `default`.
     let mut agent = agent.with_permissions(Permissions {
         local_edits: true,
         ..Permissions::default()
@@ -5587,7 +5581,7 @@ async fn a_local_claude_code_session_never_runs_in_full_access() {
     let (_, events) = run_turn(agent, "edit it", allow_all).await;
     assert!(!asked(&events), "{events:?}");
     assert!(
-        events.contains(&"ok:mode=bypassPermissions".to_string()),
+        events.contains(&"ok:mode=default".to_string()),
         "{events:?}"
     );
     assert!(dir.path().join("edited.txt").exists());

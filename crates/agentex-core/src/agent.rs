@@ -356,10 +356,16 @@ pub const LOCAL_REFUSAL: &str = "Refused: this is the project's local checkout, 
      don't change files. File an issue for the change (`gh issue create`), or have it done \
      in a worktree.";
 
-/// What a local session's model is told when the user refuses a shell
-/// command that isn't known to only read.
-pub(crate) const LOCAL_COMMAND_NOTE: &str = "This is the project's local checkout, where sessions don't \
-     change files: commands that only read run, the rest need the user's go-ahead.";
+/// What a local session's model is told when it calls an MCP tool its
+/// server doesn't mark read-only.
+pub const LOCAL_MCP_REFUSAL: &str = "Refused: this is the project's local chat, which only reads, \
+     and this MCP tool isn't marked read-only by its server. Propose doing it in a worktree (the \
+     user can start one from this chat) instead.";
+
+/// What a local session's model is told when a tool of its own that may
+/// write is refused.
+const LOCAL_TOOL_REFUSAL: &str = "Refused: this is the project's local chat, which only reads. \
+     Propose doing it in a worktree (the user can start one from this chat) instead.";
 
 /// What the permission rules and the mode say about a call.
 pub(crate) enum Verdict {
@@ -1005,45 +1011,59 @@ impl Agent {
     }
 
     /// What being the local chat ([`Self::local_read_only`]) says about a
-    /// call, before the mode and the rules; `None` when it changes nothing.
-    /// Whatever the mode, Full access included: file-changing tools are
-    /// refused; a shell command runs as usual only if it is one that just
-    /// reads ([`permissions::local_command`]), else the user is asked (a
-    /// deny rule still refuses it, plan mode still does); an MCP tool, which
-    /// may write anywhere, is asked about too. Markdown writes to the
-    /// memory directory, outside the project, stay allowed.
+    /// call, before the mode and the rules; `None` when it isn't. The local
+    /// chat never asks: whatever the mode, a call runs if it only reads and
+    /// is refused, with a note for the model, if it may change the
+    /// checkout. File-changing tools are refused; a shell command runs only
+    /// if it is one that just reads ([`permissions::local_command`]); an MCP
+    /// tool only if its server marks it read-only. A deny rule still
+    /// refuses. Markdown writes to the memory directory, outside the
+    /// project, stay allowed.
     pub(crate) fn local_verdict(&self, name: &str, input: &Value) -> Option<Verdict> {
         if !self.local_read_only() || self.memory_file(name, input) {
             return None;
         }
-        let once = Verdict::Ask {
-            forced: true,
-            allow_always: false,
-            rules: Vec::new(),
-        };
         if EDIT_TOOLS.contains(&name) {
             return Some(Verdict::Deny(LOCAL_REFUSAL.into()));
         }
-        if name == "bash" {
-            let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
-            if permissions::local_command(cmd) {
-                return None;
-            }
-            if self.mode == Mode::Plan
-                || self
-                    .permissions
-                    .matches(Behavior::Deny, name, input, &self.cwd)
-            {
-                return None;
-            }
-            return Some(once);
+        if self
+            .permissions
+            .matches(Behavior::Deny, name, input, &self.cwd)
+        {
+            return Some(Verdict::Deny(
+                "Refused: the user's permission rules deny this call.".into(),
+            ));
         }
-        let mcp = self
-            .mcp
-            .as_ref()
-            .is_some_and(|m| m.destructive(name).is_some())
-            || name.starts_with("mcp__");
-        (mcp && self.mode != Mode::Plan).then_some(once)
+        let mcp = self.mcp.as_ref().and_then(|m| m.read_only(name));
+        let allowed = match (name, mcp) {
+            ("bash", _) => {
+                let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
+                if permissions::local_command(cmd) {
+                    Verdict::Allow
+                } else {
+                    Verdict::Deny(permissions::LOCAL_COMMAND_REFUSAL.into())
+                }
+            }
+            (_, Some(true)) => Verdict::Allow,
+            (_, Some(false)) => Verdict::Deny(LOCAL_MCP_REFUSAL.into()),
+            (n, None) if n.starts_with("mcp__") => Verdict::Deny(LOCAL_MCP_REFUSAL.into()),
+            (n, None) => match tools::kind(n) {
+                ToolKind::ReadOnly | ToolKind::Network => Verdict::Allow,
+                _ => Verdict::Deny(LOCAL_TOOL_REFUSAL.into()),
+            },
+        };
+        Some(allowed)
+    }
+
+    /// Why a call destroys work that can't be recovered
+    /// ([`crate::destructive`]): asked about even in Full access. Only shell
+    /// commands are checked.
+    pub(crate) fn destructive(&self, name: &str, input: &Value) -> Option<String> {
+        if name != "bash" {
+            return None;
+        }
+        let cmd = input.get("command").and_then(Value::as_str)?;
+        crate::destructive::check(cmd, &self.cwd)
     }
 
     /// Adds a reminder to the conversation: to the last user message, or as
@@ -1975,9 +1995,6 @@ impl Agent {
             },
             (_, v) => v,
         };
-        // Asked because the local chat runs only commands that just read:
-        // a refusal tells the model why.
-        let local_ask = matches!(self.local_verdict(name, input), Some(Verdict::Ask { .. }));
         let (allow_always, rules) = match verdict {
             Verdict::Allow => return None,
             Verdict::Deny(reason) => return Some(reason),
@@ -2033,13 +2050,6 @@ impl Agent {
                     cancel,
                 )
                 .await
-                .map(|reason| {
-                    if local_ask {
-                        format!("{reason} {LOCAL_COMMAND_NOTE}")
-                    } else {
-                        reason
-                    }
-                })
             }
         }
     }
@@ -2048,20 +2058,24 @@ impl Agent {
     /// project's local chat, [`Self::local_verdict`]. Then, as in ZCode: bypass
     /// mode, deny rules, ask rules, plan mode, allow rules (and tools
     /// allowed for the session), then the mode's defaults. So deny always
-    /// wins, ask beats allow, and allow rules don't loosen plan mode.
-    fn verdict(&self, name: &str, input: &Value) -> Verdict {
+    /// wins, ask beats allow, and allow rules don't loosen plan mode. A
+    /// destructive command ([`Self::destructive`]) is asked about, every
+    /// time, in every mode that would otherwise run it, Full access too.
+    pub(crate) fn verdict(&self, name: &str, input: &Value) -> Verdict {
         if let Some(v) = self.local_verdict(name, input) {
             return v;
         }
-        if self.mode == Mode::Bypass {
-            return Verdict::Allow;
-        }
-        // Neither "always" choice: the ask rule would still win.
+        // Neither "always" choice: the ask rule (or the destructive call)
+        // would still win.
         let forced = Verdict::Ask {
             forced: true,
             allow_always: false,
             rules: Vec::new(),
         };
+        let destructive = self.destructive(name, input).is_some();
+        if self.mode == Mode::Bypass {
+            return if destructive { forced } else { Verdict::Allow };
+        }
         let rules = &self.permissions;
         if rules.matches(Behavior::Deny, name, input, &self.cwd) {
             return Verdict::Deny("Refused: the user's permission rules deny this call.".into());
@@ -2106,6 +2120,9 @@ impl Agent {
                         .into(),
                 ),
             };
+        }
+        if destructive {
+            return forced;
         }
         if kind == ToolKind::Network && mcp_destructive.is_none() {
             return network();
@@ -3029,48 +3046,56 @@ mod tests {
                 );
             }
         }
-        // Full access runs what only reads, and asks once about the rest.
-        local.set_mode(Mode::Bypass);
-        assert!(matches!(
-            local.verdict("bash", &bash("git log -3 && gh issue list")),
-            Verdict::Allow
-        ));
-        for cmd in ["cargo test", "echo x > a.txt", "git commit -am x"] {
+        // In every mode it runs what only reads and refuses the rest,
+        // without asking.
+        for mode in Mode::ALL {
+            local.set_mode(mode);
             assert!(
                 matches!(
-                    local.verdict("bash", &bash(cmd)),
-                    Verdict::Ask {
-                        forced: true,
-                        allow_always: false,
-                        ..
-                    }
+                    local.verdict("bash", &bash("git log -3 && gh issue list 2>/dev/null")),
+                    Verdict::Allow
                 ),
-                "{cmd}"
+                "{mode:?}"
             );
+            for cmd in [
+                "cargo test",
+                "echo x > a.txt",
+                "git commit -am x",
+                "rm -rf ~",
+            ] {
+                assert!(
+                    matches!(
+                        local.verdict("bash", &bash(cmd)),
+                        Verdict::Deny(r) if r == permissions::LOCAL_COMMAND_REFUSAL
+                    ),
+                    "{cmd} in {mode:?}"
+                );
+            }
+            assert!(matches!(
+                local.verdict("mcp__fs__write_file", &json!({})),
+                Verdict::Deny(r) if r == LOCAL_MCP_REFUSAL
+            ));
+            for tool in ["read", "grep", "web_fetch", crate::search::TOOL] {
+                assert!(
+                    matches!(local.verdict(tool, &json!({})), Verdict::Allow),
+                    "{tool} in {mode:?}"
+                );
+            }
         }
-        assert!(matches!(
-            local.verdict("mcp__fs__write_file", &json!({})),
-            Verdict::Ask { forced: true, .. }
-        ));
         // Allowing a command for the session doesn't get past it; a deny
-        // rule still refuses; plan mode still refuses commands.
+        // rule still refuses.
         local.always_allow.insert("bash".into());
         local.set_mode(Mode::Default);
         assert!(matches!(
             local.verdict("bash", &bash("cargo test")),
-            Verdict::Ask { forced: true, .. }
+            Verdict::Deny(_)
         ));
-        local.permissions = Permissions::from_lists(&[], &["bash(cargo:*)"], &[]).unwrap();
+        local.permissions = Permissions::from_lists(&[], &["bash(git log:*)"], &[]).unwrap();
         assert!(matches!(
-            local.verdict("bash", &bash("cargo test")),
+            local.verdict("bash", &bash("git log")),
             Verdict::Deny(_)
         ));
         local.permissions = Permissions::default();
-        local.set_mode(Mode::Plan);
-        assert!(matches!(
-            local.verdict("bash", &bash("cargo test")),
-            Verdict::Deny(_)
-        ));
         // The user's setting for the project lifts it.
         local.permissions.local_edits = true;
         local.set_mode(Mode::Bypass);
@@ -3085,6 +3110,47 @@ mod tests {
         let mut plain = Agent::new(deepseek(), plain);
         plain.set_mode(Mode::AcceptEdits);
         assert!(matches!(plain.verdict("write", &write), Verdict::Allow));
+    }
+
+    #[test]
+    fn full_access_asks_only_about_destructive_commands() {
+        let (_main, wt) = task_repo("destructive-verdict");
+        let bash = |cmd: &str| json!({ "command": cmd });
+        let mut task = Agent::new(deepseek(), wt);
+        task.set_mode(Mode::Bypass);
+        for cmd in [
+            "cargo test",
+            "rm -rf target",
+            "git push -f origin t",
+            "curl -X POST x",
+        ] {
+            assert!(
+                matches!(task.verdict("bash", &bash(cmd)), Verdict::Allow),
+                "{cmd}"
+            );
+        }
+        let forced = |a: &Agent, cmd: &str| {
+            matches!(
+                a.verdict("bash", &bash(cmd)),
+                Verdict::Ask {
+                    forced: true,
+                    allow_always: false,
+                    ..
+                }
+            )
+        };
+        for cmd in ["rm -rf src", "git push -f origin main", "git reset --hard"] {
+            assert!(forced(&task, cmd), "{cmd}");
+        }
+        // An allow rule or "always" for the session doesn't get past it.
+        task.set_mode(Mode::Default);
+        task.permissions = Permissions::from_lists(&["bash(rm:*)"], &[], &[]).unwrap();
+        task.always_allow.insert("bash".into());
+        assert!(forced(&task, "rm -rf src"));
+        assert!(matches!(
+            task.verdict("bash", &bash("rm -rf /tmp/x")),
+            Verdict::Allow
+        ));
     }
 
     /// A directory of its own, empty, for a test that needs files.

@@ -226,7 +226,8 @@ pub struct Config {
     /// [`crate::keep_current`]. The CLI ignores it.
     pub keep_tasks_current: bool,
     /// The mode the app's new sessions start in (`default_mode = "bypass"`,
-    /// any name `/mode` takes); `Ask` when unset or unknown. The CLI ignores
+    /// any name `/mode` takes); Full access when unset or unknown: only
+    /// destructive commands ask (see [`crate::destructive`]). The CLI ignores
     /// it: it takes `--mode`.
     pub default_mode: Mode,
     /// The app's notification sounds; the CLI ignores them.
@@ -483,7 +484,7 @@ impl Config {
                 .default_mode
                 .as_deref()
                 .and_then(Mode::parse)
-                .unwrap_or(Mode::Default),
+                .unwrap_or(Mode::Bypass),
             appearance: file.appearance,
             sounds: file.sounds,
         })
@@ -955,6 +956,18 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "# mine\nmemory = true\n"
+        );
+    }
+
+    #[test]
+    fn new_sessions_start_in_full_access_unless_the_user_picked_a_mode() {
+        let path = tmp("default-mode");
+        std::fs::write(&path, "memory = false\n").unwrap();
+        assert_eq!(Config::load_from(&path).unwrap().default_mode, Mode::Bypass);
+        std::fs::write(&path, "default_mode = \"ask\"\n").unwrap();
+        assert_eq!(
+            Config::load_from(&path).unwrap().default_mode,
+            Mode::Default
         );
     }
 

@@ -66,6 +66,8 @@ struct Tool {
     schema: Value,
     /// The server's `destructiveHint`.
     destructive: bool,
+    /// The server's `readOnlyHint`.
+    read_only: bool,
 }
 
 struct Ready {
@@ -220,6 +222,12 @@ impl Mcp {
         self.tool(name).map(|t| t.destructive)
     }
 
+    /// Whether the server marks the tool read-only; `None` if `name` isn't
+    /// an MCP tool.
+    pub fn read_only(&self, name: &str) -> Option<bool> {
+        self.tool(name).map(|t| t.read_only)
+    }
+
     /// Calls an MCP tool. `None` if `name` isn't one.
     pub async fn call(
         &self,
@@ -310,6 +318,7 @@ async fn connect_all(configs: &BTreeMap<String, ServerConfig>, cwd: &Path) -> Re
                         description: t["description"].as_str().unwrap_or("").to_string(),
                         schema,
                         destructive: t["annotations"]["destructiveHint"].as_bool() == Some(true),
+                        read_only: t["annotations"]["readOnlyHint"].as_bool() == Some(true),
                     });
                 }
                 servers.push((name, Ok(client)));

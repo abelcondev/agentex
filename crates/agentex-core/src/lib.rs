@@ -5,6 +5,7 @@ pub mod checkpoint;
 pub mod claude_code;
 pub mod compact;
 pub mod config;
+pub mod destructive;
 pub mod diff;
 pub mod followup;
 pub mod git;

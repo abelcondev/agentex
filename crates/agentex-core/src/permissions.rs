@@ -411,13 +411,13 @@ pub fn plain_pr_create(part: &str) -> bool {
     })
 }
 
-/// The shell commands a session on the project's main checkout runs as
-/// usual (see [`local_command`]), as `bash(...)` content: they read the
-/// project and its history, and read or file issues and PRs, without
-/// changing a file. Narrow on purpose: `git branch` and `git tag` only in
-/// their listing forms, no `git fetch` or `pull`, no builds or tests (a
+/// The shell commands a session on the project's main checkout runs (see
+/// [`local_command`]), as `bash(...)` content: they read the project, its
+/// history, the system and the network, and read or file issues and PRs,
+/// without changing a file of the checkout. `git branch` and `git tag` only
+/// in their listing forms, no `git fetch` or `pull`, no builds or tests (a
 /// build script or test can write anywhere).
-pub const LOCAL_COMMANDS: [&str; 50] = [
+pub const LOCAL_COMMANDS: &[&str] = &[
     "git status:*",
     "git log:*",
     "git diff:*",
@@ -426,20 +426,48 @@ pub const LOCAL_COMMANDS: [&str; 50] = [
     "git shortlog:*",
     "git describe:*",
     "git rev-parse:*",
+    "git rev-list:*",
     "git ls-files:*",
+    "git ls-tree:*",
+    "git ls-remote:*",
+    "git cat-file:*",
     "git merge-base:*",
+    "git for-each-ref:*",
+    "git show-ref:*",
+    "git name-rev:*",
+    "git grep:*",
+    "git check-ignore:*",
+    "git count-objects:*",
+    "git config --get:*",
+    "git config --get-all:*",
+    "git config --list:*",
+    "git config -l",
+    "git remote",
     "git remote -v",
+    "git remote show:*",
+    "git remote get-url:*",
+    "git reflog",
+    "git reflog show:*",
     "git branch",
     "git branch -a",
     "git branch -r",
     "git branch -v",
     "git branch -vv",
     "git branch --all",
+    "git branch --list:*",
+    "git branch --contains:*",
+    "git branch --merged:*",
+    "git branch --no-merged:*",
     "git branch --show-current",
     "git tag",
-    "git tag --list",
+    "git tag -l:*",
+    "git tag --list:*",
+    "git tag --contains:*",
+    "git tag --points-at:*",
     "git worktree list:*",
     "git stash list:*",
+    "git stash show:*",
+    "git help:*",
     "gh issue view:*",
     "gh issue list:*",
     "gh issue status:*",
@@ -452,8 +480,22 @@ pub const LOCAL_COMMANDS: [&str; 50] = [
     "gh pr diff:*",
     "gh run list:*",
     "gh run view:*",
+    "gh run watch:*",
+    "gh workflow list:*",
+    "gh workflow view:*",
+    "gh release list:*",
+    "gh release view:*",
+    "gh label list:*",
     "gh repo view:*",
     "gh search:*",
+    "gh status:*",
+    "gh auth status:*",
+    "gh api:*",
+    "curl:*",
+    "dig:*",
+    "nslookup:*",
+    "host:*",
+    "cd:*",
     "ls:*",
     "pwd",
     "cat:*",
@@ -461,20 +503,70 @@ pub const LOCAL_COMMANDS: [&str; 50] = [
     "tail:*",
     "wc:*",
     "grep:*",
+    "egrep:*",
+    "fgrep:*",
     "rg:*",
     "find:*",
+    "fd:*",
     "tree:*",
     "file:*",
     "stat:*",
     "du:*",
+    "df:*",
     "which:*",
+    "whereis:*",
+    "type:*",
+    "command -v:*",
+    "echo:*",
+    "printf:*",
+    "sort:*",
+    "cut:*",
+    "tr:*",
+    "jq:*",
+    "diff:*",
+    "cmp:*",
+    "comm:*",
+    "nl:*",
+    "column:*",
+    "basename:*",
+    "dirname:*",
+    "realpath:*",
+    "readlink:*",
+    "shasum:*",
+    "sha256sum:*",
+    "md5sum:*",
+    "md5:*",
+    "od:*",
+    "hexdump:*",
+    "strings:*",
+    "date",
+    "whoami",
+    "id",
+    "uname:*",
+    "hostname",
+    "sw_vers:*",
+    "uptime",
+    "printenv:*",
+    "env",
+    "ps:*",
+    "pgrep:*",
+    "lsof:*",
+    "mdfind:*",
+    "mdls:*",
+    "defaults read:*",
+    "true",
+    "false",
+    "test:*",
+    "sleep:*",
 ];
 
-/// Options that make a program of [`LOCAL_COMMANDS`] write a file, delete
-/// one or run another program: `git diff --output=x`, `find -delete`,
-/// `find -exec`, `rg --pre`.
-const LOCAL_WRITES: [(&str, &[&str]); 3] = [
-    ("git", &["--output"]),
+/// Options that make a command of [`LOCAL_COMMANDS`] (the program, or the
+/// words it starts with) write a file, delete one, run another program or
+/// send data: `git diff --output=x`, `find -delete`, `rg --pre`,
+/// `gh api -X POST`, `curl -o x`. A two-letter one also matches with its
+/// value attached (`-XPOST`); see also [`WRITES_SHORT`].
+const LOCAL_WRITES: [(&str, &[&str]); 7] = [
+    ("git", &["--output", "-O", "--open-files-in-pager"]),
     (
         "find",
         &[
@@ -482,36 +574,187 @@ const LOCAL_WRITES: [(&str, &[&str]); 3] = [
             "-fls",
         ],
     ),
+    ("fd", &["-x", "--exec", "-X", "--exec-batch"]),
     ("rg", &["--pre"]),
+    ("sort", &["-o", "--output"]),
+    (
+        "gh api",
+        &[
+            "-X",
+            "--method",
+            "-f",
+            "-F",
+            "--field",
+            "--raw-field",
+            "--input",
+        ],
+    ),
+    (
+        "curl",
+        &[
+            "--output",
+            "--output-dir",
+            "--remote-name",
+            "--remote-name-all",
+            "--request",
+            "--data",
+            "--data-raw",
+            "--data-binary",
+            "--data-urlencode",
+            "--data-ascii",
+            "--form",
+            "--form-string",
+            "--upload-file",
+            "--config",
+            "--json",
+            "--cookie-jar",
+            "--dump-header",
+            "--trace",
+            "--trace-ascii",
+            "--stderr",
+            "--libcurl",
+            "--etag-save",
+            "--hsts",
+            "--alt-svc",
+            "--create-dirs",
+        ],
+    ),
+];
+/// Short options that write a file or send data, also inside a cluster
+/// (`curl -sSLo x`, `sort -ro x`).
+const WRITES_SHORT: [(&str, &[char]); 2] = [
+    ("curl", &['o', 'O', 'X', 'd', 'F', 'T', 'K', 'c', 'D']),
+    ("sort", &['o']),
 ];
 
-/// Whether a session on the project's main checkout runs this shell command
-/// as usual: every part of it is one of [`LOCAL_COMMANDS`], without an
-/// option of [`LOCAL_WRITES`]. A command that redirects, substitutes or
-/// expands variables is never one, as for allow rules. Anything else needs
-/// the user's go-ahead there, whatever the mode.
+/// Programs that read `--help` anywhere in the command as "print help".
+const HELP_ANYWHERE: [&str; 5] = ["git", "gh", "cargo", "docker", "rustup"];
+
+/// What a session on the project's main checkout is told when it runs a
+/// command that may change the checkout.
+pub const LOCAL_COMMAND_REFUSAL: &str = "Refused: this is the project's local chat, which only \
+     reads the checkout, and this command isn't one known to only read. Writes are allowed only \
+     under /tmp or $TMPDIR. To make the change, propose working on it in a worktree (the user can \
+     start one from this chat), or file an issue for it.";
+
+/// Whether a session on the project's main checkout runs this shell command:
+/// every part of it reads without changing the checkout. A part reads when
+/// it is one of [`LOCAL_COMMANDS`] without an option of [`LOCAL_WRITES`],
+/// or a program's `--version` or `--help`, or writes only under a temp dir
+/// ([`tmp_write`]). Output may go to `/dev/null` or a temp dir; a command
+/// that substitutes or expands variables (but `$TMPDIR`) is never one.
+/// Anything else is refused there.
 pub fn local_command(cmd: &str) -> bool {
-    let Some(parts) = split_command(cmd) else {
+    let cmd = expand_tmpdir(cmd);
+    let Some(parts) = split_command_with(&cmd, true) else {
         return false;
     };
     !parts.is_empty()
-        && parts
-            .iter()
-            .all(|part| LOCAL_COMMANDS.iter().any(|c| matches_content(part, c)) && !writes(part))
+        && parts.iter().all(|part| {
+            (LOCAL_COMMANDS.iter().any(|c| matches_content(part, c)) && !writes(part))
+                || help(part)
+                || tmp_write(part)
+        })
+}
+
+/// `cmd` with `$TMPDIR` (bare, quoted or `${TMPDIR}`) replaced by the temp
+/// dir, so a command writing there can be told apart.
+fn expand_tmpdir(cmd: &str) -> String {
+    let tmp = std::env::temp_dir();
+    let tmp = tmp.to_string_lossy();
+    let tmp = tmp.trim_end_matches('/');
+    let mut out = cmd.replace("${TMPDIR}", tmp);
+    let mut from = 0;
+    while let Some(at) = out[from..].find("$TMPDIR").map(|i| i + from) {
+        let end = at + "$TMPDIR".len();
+        let next = out[end..].chars().next();
+        if next.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+            from = end;
+            continue;
+        }
+        out.replace_range(at..end, tmp);
+        from = at + tmp.len();
+    }
+    out
+}
+
+/// Whether `part` only prints a program's version or help: `<program>
+/// --version` or `<program> --help`, or `--help` at the end of a command of
+/// [`HELP_ANYWHERE`]. Not a path (`./deploy.sh --help`): a script may not
+/// know the option.
+fn help(part: &str) -> bool {
+    let words: Vec<&str> = part.split(' ').collect();
+    let Some((&program, rest)) = words.split_first() else {
+        return false;
+    };
+    if program.contains('/') || program.starts_with('-') {
+        return false;
+    }
+    match rest {
+        ["--version" | "--help"] => true,
+        [middle @ .., "--help"] => {
+            HELP_ANYWHERE.contains(&program) && middle.iter().all(|w| !w.starts_with('-'))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `part` writes only inside a temp dir: `mkdir`, `touch`, `rm`,
+/// `rmdir`, `tee` and `mv` whose paths all are there, or a `cp` into one.
+fn tmp_write(part: &str) -> bool {
+    let words: Vec<&str> = part.split(' ').collect();
+    let Some((&program, rest)) = words.split_first() else {
+        return false;
+    };
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let tmp = |p: &&str| crate::destructive::in_temp(p, &cwd);
+    let (opts, paths): (Vec<&str>, Vec<&str>) = rest.iter().partition(|w| w.starts_with('-'));
+    if paths.is_empty() {
+        return false;
+    }
+    match program {
+        "mkdir" => {
+            opts.iter()
+                .all(|o| matches!(*o, "-p" | "-v" | "-pv" | "-vp"))
+                && paths.iter().all(tmp)
+        }
+        "touch" | "rm" | "rmdir" | "tee" | "mv" => paths.iter().all(tmp),
+        "cp" => {
+            paths.len() >= 2
+                && !opts
+                    .iter()
+                    .any(|o| o.starts_with("-t") || o.starts_with("--target"))
+                && paths.last().is_some_and(tmp)
+        }
+        _ => false,
+    }
 }
 
 /// Whether `part` (one simple command) has an option of [`LOCAL_WRITES`]
-/// for its program, alone or as `--option=value`.
+/// for its program, alone, as `--option=value` or, for a two-letter one,
+/// with the value attached.
 fn writes(part: &str) -> bool {
-    let mut words = part.split(' ');
-    let program = words.next().unwrap_or("");
-    let Some((_, options)) = LOCAL_WRITES.iter().find(|(p, _)| *p == program) else {
-        return false;
-    };
-    words.any(|w| {
-        let name = w.split('=').next().unwrap_or(w);
-        options.contains(&name)
-    })
+    let program = part.split(' ').next().unwrap_or("");
+    let long = LOCAL_WRITES
+        .iter()
+        .filter(|(p, _)| part == *p || part.starts_with(&format!("{p} ")))
+        .any(|(_, options)| {
+            part.split(' ').skip(1).any(|w| {
+                let name = w.split('=').next().unwrap_or(w);
+                options.iter().any(|o| {
+                    name == *o || (o.len() == 2 && !o.starts_with("--") && w.starts_with(o))
+                })
+            })
+        });
+    let short = WRITES_SHORT
+        .iter()
+        .filter(|(p, _)| *p == program)
+        .any(|(_, letters)| {
+            part.split(' ')
+                .skip(1)
+                .any(|w| w.starts_with('-') && !w.starts_with("--") && w.contains(*letters))
+        });
+    long || short
 }
 
 /// The rules "always allow in this project" saves for a call: for a shell
@@ -884,8 +1127,14 @@ fn unwrapped(part: &str) -> Vec<String> {
 /// Splits a shell command into its simple commands, each normalized to its
 /// words joined by single spaces (quotes removed). `None` when the command
 /// redirects, substitutes, expands variables or is otherwise too complex to
-/// be sure what runs.
+/// be sure what runs; `2>&1` and the like are fine.
 fn split_command(cmd: &str) -> Option<Vec<String>> {
+    split_command_with(cmd, false)
+}
+
+/// [`split_command`], also accepting, with `redirects`, output redirected
+/// to `/dev/null` or into a temp dir and input read from a file.
+fn split_command_with(cmd: &str, redirects: bool) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();
@@ -923,17 +1172,19 @@ fn split_command(cmd: &str) -> Option<Vec<String>> {
                     }
                 }
             }
-            '$' | '`' | '\\' | '<' | '(' | ')' | '{' | '}' => return None,
-            '2' if !in_word && chars.peek() == Some(&'>') => {
-                // `2>&1` writes nothing; any other redirection is refused.
-                let rest: String = chars.clone().take(3).collect();
-                if rest == ">&1" && chars.clone().nth(3).is_none_or(|c| c.is_whitespace()) {
-                    chars.nth(2);
-                } else {
+            '$' | '`' | '\\' | '(' | ')' | '{' | '}' => return None,
+            '<' => {
+                // Input read from a file: it reads.
+                if !redirects || chars.peek() == Some(&'<') {
                     return None;
                 }
+                redirect_target(&mut chars)?;
             }
-            '>' => return None,
+            '0'..='9' | '&' if !in_word && chars.peek() == Some(&'>') => {
+                chars.next();
+                redirect(&mut chars, redirects)?;
+            }
+            '>' => redirect(&mut chars, redirects)?,
             ';' | '\n' | '|' | '&' => {
                 end_word(&mut words, &mut word, &mut in_word);
                 end_part(&mut parts, &mut words);
@@ -951,6 +1202,41 @@ fn split_command(cmd: &str) -> Option<Vec<String>> {
     end_word(&mut words, &mut word, &mut in_word);
     end_part(&mut parts, &mut words);
     Some(parts)
+}
+
+/// Reads an output redirection after its `>`: a descriptor (`>&1`), which
+/// writes nothing, or with `redirects` a file that is `/dev/null` or inside
+/// a temp dir. `None` for any other.
+fn redirect(chars: &mut std::iter::Peekable<std::str::Chars>, redirects: bool) -> Option<()> {
+    if chars.peek() == Some(&'>') {
+        chars.next();
+    }
+    if chars.peek() == Some(&'&') {
+        chars.next();
+        let fd: String =
+            std::iter::from_fn(|| chars.next_if(|c| c.is_ascii_digit() || *c == '-')).collect();
+        let ends = chars
+            .peek()
+            .is_none_or(|c| c.is_whitespace() || ";|&".contains(*c));
+        return (!fd.is_empty() && ends).then_some(());
+    }
+    let target = redirect_target(chars)?;
+    let cwd = std::env::current_dir().unwrap_or_default();
+    (redirects && (target == "/dev/null" || crate::destructive::in_temp(&target, &cwd)))
+        .then_some(())
+}
+
+/// The plain word a redirection points to, after any blanks.
+fn redirect_target(chars: &mut std::iter::Peekable<std::str::Chars>) -> Option<String> {
+    while chars.next_if(|c| *c == ' ' || *c == '\t').is_some() {}
+    let target: String = std::iter::from_fn(|| {
+        chars.next_if(|c| !c.is_whitespace() && !";|&<>()'\"$`\\{}".contains(*c))
+    })
+    .collect();
+    let ends = chars
+        .peek()
+        .is_none_or(|c| c.is_whitespace() || ";|&".contains(*c));
+    (!target.is_empty() && ends).then_some(target)
 }
 
 /// A best-effort split for commands [`split_command`] gives up on, used only
@@ -1152,6 +1438,23 @@ mod tests {
             "rg -n 'fn main' crates | wc -l",
             "find . -name '*.rs' -type f",
             "cat Cargo.toml",
+            // The reported case.
+            "which gemini antigravity agy 2>&1; ls /Applications | grep -i -E \"antigravity|gemini\"; ls ~/.gemini 2>/dev/null",
+            "cargo --version",
+            "node --help",
+            "git push --help",
+            "gh pr merge --help",
+            "curl -sSL https://example.com/x.json | jq .name",
+            "curl -I https://example.com > /dev/null",
+            "gh api repos/o/r/pulls/3/comments",
+            "git config --get remote.origin.url",
+            "git ls-remote --heads origin x",
+            "echo hi > /tmp/agentex-note.txt",
+            "git diff > $TMPDIR/patch.diff",
+            "mkdir -p /tmp/agentex-x && cp Cargo.toml /tmp/agentex-x/",
+            "rm -rf /tmp/agentex-x",
+            "sort < Cargo.toml",
+            "cd crates && ls",
         ] {
             assert!(local_command(cmd), "{cmd}");
         }
@@ -1182,6 +1485,29 @@ mod tests {
             "ls | xargs rm",
             "touch x",
             "mkdir y",
+            "echo x > /dev/nullx",
+            "echo x > /tmp",
+            "echo x > /tmp/../etc/x",
+            "cat <<EOF",
+            "./deploy.sh --help",
+            "rm -rf x --help",
+            "cargo clean -v --help",
+            "curl -o x https://example.com",
+            "curl -sSLo x https://example.com",
+            "curl -X POST https://example.com",
+            "curl -d a=b https://example.com",
+            "curl --data-raw x https://example.com",
+            "gh api -XPOST repos/x/y/issues",
+            "gh api --method=DELETE repos/x/y",
+            "gh api graphql -f query=x",
+            "sort -o out.txt in.txt",
+            "sort -ro out.txt in.txt",
+            "cp /tmp/x src/x",
+            "mv src/x /tmp/x",
+            "rm -rf /tmp/x src",
+            "echo $HOME",
+            "fd -x rm",
+            "git grep -O x",
         ] {
             assert!(!local_command(cmd), "{cmd}");
         }
