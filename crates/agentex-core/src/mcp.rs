@@ -372,7 +372,7 @@ async fn connect(name: &str, cfg: &ServerConfig, cwd: &Path) -> Result<(Arc<Clie
 
 /// `mcp__<server>__<tool>`, limited to the characters and length providers
 /// accept.
-fn tool_name(server: &str, tool: &str) -> String {
+pub(crate) fn tool_name(server: &str, tool: &str) -> String {
     let clean = |s: &str| -> String {
         s.chars()
             .map(|c| {

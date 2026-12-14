@@ -434,6 +434,7 @@ once a second (macOS lets a process capture its own windows).
 |---|---|---|
 | `deepseek` | OpenAI-compatible | `deepseek-v4-pro` (also `deepseek-flash`) |
 | `claude-code` | Claude Code (subscription) | `default` (also `opus`, `sonnet`, `haiku`) |
+| `antigravity` | Antigravity (Google subscription) | `default` (also `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`) |
 
 ### Claude Code: your Claude subscription
 
@@ -464,6 +465,32 @@ Claude Code setup is untouched outside agentex.
 
 ```sh
 agentex --provider claude-code --model sonnet
+```
+
+### Antigravity: your Google subscription
+
+The `antigravity` preset runs sessions on your Google (Gemini) subscription
+through the official Antigravity CLI, `agy`, unmodified: install it and sign
+in with `agy login` (your default profile; one Google account). agentex
+never reads or stores Google credentials; it drives `agy acp` over the
+[Agent Client Protocol](https://agentclientprotocol.com) (a generic ACP
+client other ACP agents can reuse), so Antigravity runs the agent loop and
+its own tools while agentex shows the transcript, diffs and permission
+cards. `model = "default"` keeps Antigravity's own choice; the effort is its
+thinking level (`low` to `xhigh`), and both switch mid-session without a
+restart. More models (Orchestrator, Claude on the Google quota) can be
+listed and enabled in Settings. `base_url` is the executable (`agy`).
+Sessions resume Antigravity's conversation (`session/load`); one it no
+longer has starts afresh with the chat's history. Full access runs `agy` in
+its `default` mode so agentex answers every request (and still asks about
+destructive commands); agentex's MCP servers are passed to it, `/compact`
+runs its own compaction, and the project's checks run as for Claude Code.
+Fork and rewind are not available. Settings › Models shows whether `agy` is
+installed and signed in, and what is left of the account's 5-hour and
+weekly limits (`agy usage`).
+
+```sh
+agentex --provider antigravity --model gemini-4-carbon
 ```
 
 Any entry can be overridden, and any other provider (Anthropic's API, Z.ai,

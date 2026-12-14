@@ -1,0 +1,1379 @@
+//! The Antigravity engine: a session that runs on the user's Google (Gemini)
+//! subscription through the official Antigravity CLI, `agy`, unmodified.
+//!
+//! agentex never reads, stores or sends Google credentials: the CLI owns the
+//! login (`agy login`, the user's default profile) and runs the agent loop
+//! and its own tools. agentex talks to it over stdin/stdout in the Agent
+//! Client Protocol (`agy acp`, see [`crate::acp`]) and turns its
+//! `session/update` notifications into [`AgentEvent`]s, so the UIs show it
+//! like any other session.
+//!
+//! One `agy acp` process serves a session and is kept between turns. The
+//! model, effort and mode are switched on it live; a saved session is
+//! reopened with `session/load`.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::acp::{self, Incoming};
+use crate::agent::{Agent, AgentEvent, Decision, Mode};
+use crate::claude_code::{Model, append};
+use crate::image::ImageSource;
+use crate::mcp::ServerConfig;
+use crate::message::{Block, Message, Role, Usage};
+use crate::tools::Todo;
+
+/// The models offered for the engine until the user picks others in
+/// Settings: `default` leaves Antigravity's own choice.
+pub const MODELS: [&str; 4] = [
+    "default",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+];
+
+/// The thinking levels `agy` takes (its `thought_level`), lowest first.
+pub const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+
+/// How long a cancelled turn may take to stop before the process is killed.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
+
+/// How long starting a session may take: a `session/load` replays the
+/// whole conversation first.
+const START_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a switch of model, effort or mode may take.
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(30);
+
+const SIGN_IN_HINT: &str = "Sign in to Antigravity in Settings › Providers, or run `agy login`.";
+
+const INSTALL_HINT: &str =
+    "Install the Antigravity CLI (https://antigravity.google) and sign in with `agy login`.";
+
+/// The executable a provider's `base_url` names: `agy` when empty.
+pub fn program(base_url: &str) -> &str {
+    match base_url.trim() {
+        "" => "agy",
+        p => p,
+    }
+}
+
+/// One of the account's usage limits, as `agy usage` reports it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Quota {
+    /// The models that share it ("Gemini Models").
+    pub group: String,
+    /// `5h` or `weekly`.
+    pub window: String,
+    /// What is left, 0 to 1.
+    pub remaining: f64,
+    /// When it is full again (ISO 8601).
+    pub resets: Option<String>,
+}
+
+impl Quota {
+    /// One line for the user: `Gemini Models, 5-hour limit: 99% left
+    /// (resets 2026-12-14 22:37 UTC)`.
+    pub fn summary(&self) -> String {
+        let window = match self.window.as_str() {
+            "5h" => "5-hour",
+            other => other,
+        };
+        let mut s = format!(
+            "{}, {window} limit: {:.0}% left",
+            self.group,
+            (self.remaining * 100.0).clamp(0.0, 100.0)
+        );
+        if let Some(r) = self.resets.as_deref().filter(|r| r.len() >= 16) {
+            s.push_str(&format!(" (resets {} {} UTC)", &r[..10], &r[11..16]));
+        }
+        s
+    }
+}
+
+/// Whether Antigravity is installed and signed in, for Settings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    /// `agy --version`; `None` when it could not be run.
+    pub version: Option<String>,
+    pub logged_in: bool,
+    /// The Google account, as `agy login --status` shows it.
+    pub account: Option<String>,
+    /// The account's limits (`agy usage --json`).
+    pub quotas: Vec<Quota>,
+    /// Why the status is unknown.
+    pub error: Option<String>,
+}
+
+impl Status {
+    /// One line for the user.
+    pub fn summary(&self) -> String {
+        let Some(version) = &self.version else {
+            return format!(
+                "Antigravity not found{}. {INSTALL_HINT}",
+                self.error
+                    .as_deref()
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default()
+            );
+        };
+        if !self.logged_in {
+            return format!(
+                "Antigravity {version}: not signed in. Sign in to use your subscription."
+            );
+        }
+        let mut s = format!("Antigravity {version}: signed in");
+        if let Some(a) = &self.account {
+            s.push_str(&format!(" as {a}"));
+        }
+        s.push('.');
+        s
+    }
+}
+
+/// The account in `agy login --status`'s `Signed in as <account> (Google
+/// OAuth).`.
+fn parse_account(out: &str) -> Option<String> {
+    let rest = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Signed in as "))?;
+    let account = rest
+        .split(" (")
+        .next()
+        .unwrap_or(rest)
+        .trim_end_matches('.')
+        .trim();
+    (!account.is_empty()).then(|| account.to_string())
+}
+
+/// The limits in `agy usage --json`.
+fn parse_usage(json: &Value) -> Vec<Quota> {
+    let mut quotas = Vec::new();
+    for group in json["command"]["data"]["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let name = group["name"].as_str().unwrap_or("").to_string();
+        for b in group["buckets"].as_array().into_iter().flatten() {
+            let Some(remaining) = b["remaining_fraction"].as_f64() else {
+                continue;
+            };
+            quotas.push(Quota {
+                group: name.clone(),
+                window: b["window"].as_str().unwrap_or("").to_string(),
+                remaining,
+                resets: b["reset_time"]
+                    .as_str()
+                    .filter(|r| !r.is_empty())
+                    .map(String::from),
+            });
+        }
+    }
+    quotas
+}
+
+/// Runs `program args` with a timeout: whether it succeeded, and its stdout
+/// and stderr.
+async fn run_cli(program: &str, args: &[&str]) -> Result<(bool, String, String)> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("timed out")??;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    ))
+}
+
+/// Asks the `agy` at `base_url` whether it is installed and signed in, and
+/// what is left of the account's limits. Only the CLI's own reports are
+/// read; no credentials.
+pub async fn status(base_url: &str) -> Status {
+    let program = program(base_url);
+    let mut status = Status::default();
+    match run_cli(program, &["--version"]).await {
+        Ok((true, v, _)) => {
+            status.version = Some(v.split_whitespace().last().unwrap_or(&v).to_string());
+        }
+        Ok((false, _, err)) => {
+            status.error = Some(err);
+            return status;
+        }
+        Err(e) => {
+            status.error = Some(format!("{e:#}"));
+            return status;
+        }
+    }
+    match run_cli(program, &["login", "--status"]).await {
+        Ok((ok, out, _)) => {
+            status.logged_in = ok;
+            status.account = ok.then(|| parse_account(&out)).flatten();
+        }
+        Err(e) => status.error = Some(format!("{e:#}")),
+    }
+    if status.logged_in
+        && let Ok((true, out, _)) = run_cli(program, &["usage", "--json"]).await
+        && let Ok(json) = serde_json::from_str::<Value>(&out)
+    {
+        status.quotas = parse_usage(&json);
+    }
+    status
+}
+
+/// Where the models `agy` offers are kept, so the UIs can name them before a
+/// session runs.
+fn models_path() -> PathBuf {
+    crate::config::config_dir().join("antigravity-models.json")
+}
+
+/// The models Antigravity offers, with its names for them, as a session or
+/// [`list_models`] last saw them.
+pub fn models() -> Arc<Vec<Model>> {
+    crate::claude_code::models_at(&models_path())
+}
+
+/// Antigravity's name for model `id`, when it has told us.
+pub fn model_name(id: &str) -> Option<String> {
+    models()
+        .iter()
+        .find(|m| m.value == id)
+        .map(|m| m.display_name.clone())
+}
+
+/// The models of a session's `model` config option.
+fn parse_config_models(options: &Value) -> Vec<Model> {
+    options
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| o["id"] == "model")
+        .flat_map(|o| o["options"].as_array().cloned().unwrap_or_default())
+        .filter_map(|m| {
+            let value = m["value"].as_str()?;
+            Some(Model {
+                value: value.to_string(),
+                display_name: m["name"].as_str().unwrap_or(value).to_string(),
+                resolved: None,
+                description: m["description"].as_str().map(String::from),
+            })
+        })
+        .collect()
+}
+
+/// The models in `agy models`'s `<id>\t<name>` lines, one per model: its
+/// ids carry the thinking level (`gemini-4-neon-high`), which agentex sets
+/// as the effort.
+fn parse_models_list(out: &str) -> Vec<Model> {
+    let mut models: Vec<Model> = Vec::new();
+    for line in out.lines() {
+        let Some((id, name)) = line.split_once('\t') else {
+            continue;
+        };
+        let (id, name) = (id.trim(), name.trim());
+        let base = EFFORTS
+            .iter()
+            .find_map(|e| id.strip_suffix(&format!("-{e}")))
+            .unwrap_or(id);
+        let name = match name.rfind(" (") {
+            Some(at) if base != id => &name[..at],
+            _ => name,
+        };
+        if base.is_empty() || models.iter().any(|m| m.value == base) {
+            continue;
+        }
+        models.push(Model {
+            value: base.to_string(),
+            display_name: name.to_string(),
+            resolved: None,
+            description: None,
+        });
+    }
+    models
+}
+
+/// Asks `agy models` which models the account offers, and remembers them
+/// for [`models`]. Nothing is billed.
+pub async fn list_models(base_url: &str) -> Result<Vec<Model>> {
+    let program = program(base_url);
+    let (ok, out, err) = run_cli(program, &["models"])
+        .await
+        .with_context(|| format!("could not run `{program} models`. {INSTALL_HINT}"))?;
+    let models = parse_models_list(&out);
+    if models.is_empty() {
+        let why = if ok {
+            "listed no models".to_string()
+        } else {
+            err
+        };
+        return Err(anyhow!("`{program} models`: {why}. {SIGN_IN_HINT}"));
+    }
+    crate::claude_code::remember_models_at(&models_path(), &models);
+    Ok(models)
+}
+
+/// The `mode` id of an agentex mode.
+fn mode_id(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Default | Mode::Bypass => "default",
+        Mode::AcceptEdits => "accept-edits",
+        Mode::Plan => "plan",
+    }
+}
+
+/// The agentex mode of an Antigravity mode id; `None` for its own modes
+/// agentex has no match for (`auto`).
+fn parse_mode(id: &str) -> Option<Mode> {
+    Some(match id {
+        "default" => Mode::Default,
+        "accept-edits" => Mode::AcceptEdits,
+        "plan" => Mode::Plan,
+        _ => return None,
+    })
+}
+
+/// The ACP `mcpServers` of agentex's servers. Names keep letters, digits,
+/// `-` and `_` (`plugin:kit:db` → `plugin_kit_db`).
+pub fn mcp_servers(servers: &BTreeMap<String, ServerConfig>) -> Value {
+    let list: Vec<Value> = servers
+        .iter()
+        .map(|(name, s)| {
+            let name: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let env: Vec<Value> = s
+                .env
+                .iter()
+                .map(|(k, v)| json!({ "name": k, "value": v }))
+                .collect();
+            json!({ "name": name, "command": s.command, "args": s.args, "env": env })
+        })
+        .collect();
+    Value::Array(list)
+}
+
+/// An Antigravity tool call as agentex's tool of the same job, so
+/// transcripts, diffs and the permission checks treat it like agentex's own:
+/// `run_command` → `bash`, `edit_file` → `edit`, and so on. Other tools keep
+/// their name and input.
+pub fn translate(name: &str, input: &Value) -> (String, Value) {
+    let s = |k: &str| input[k].clone();
+    match name {
+        "run_command" => {
+            let mut out = json!({ "command": s("CommandLine") });
+            if let Some(d) = input["toolSummary"].as_str() {
+                out["description"] = json!(d);
+            }
+            ("bash".into(), out)
+        }
+        "read_file" => ("read".into(), json!({ "path": s("Path") })),
+        "write_file" => (
+            "write".into(),
+            json!({ "path": s("Path"), "content": s("Content") }),
+        ),
+        "edit_file" => (
+            "edit".into(),
+            json!({ "path": s("Path"), "old_string": s("Target"), "new_string": s("Replacement") }),
+        ),
+        "call_mcp_tool" => (
+            crate::mcp::tool_name(
+                input["ServerName"].as_str().unwrap_or(""),
+                input["ToolName"].as_str().unwrap_or(""),
+            ),
+            input["Arguments"].clone(),
+        ),
+        other => (other.to_string(), input.clone()),
+    }
+}
+
+/// What a finished tool call returned, as text: its content, else its raw
+/// output, else what it changed.
+fn tool_result_text(update: &Value) -> String {
+    let text = acp::text_of(&update["content"]);
+    if !text.is_empty() {
+        return text;
+    }
+    match &update["rawOutput"] {
+        Value::String(s) if !s.is_empty() => return s.clone(),
+        Value::Object(o) => {
+            if let Some(s) = o.get("output").and_then(Value::as_str) {
+                return s.to_string();
+            }
+        }
+        _ => {}
+    }
+    let changed: Vec<&str> = update["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["type"] == "diff")
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+    if !changed.is_empty() {
+        return format!("Updated {}", changed.join(", "));
+    }
+    if update["status"] == "failed" {
+        "Failed.".into()
+    } else {
+        "Done.".into()
+    }
+}
+
+/// The text of a prompt and its images as ACP content blocks.
+fn prompt_blocks(text: &str, images: &[ImageSource]) -> Value {
+    let mut blocks: Vec<Value> = images
+        .iter()
+        .map(|i| json!({ "type": "image", "mimeType": i.media_type(), "data": i.base64() }))
+        .collect();
+    if !text.is_empty() || blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": text }));
+    }
+    Value::Array(blocks)
+}
+
+/// The current value of config option `id` in a list of them.
+fn config_value(options: &Value, id: &str) -> Option<String> {
+    options.as_array()?.iter().find(|o| o["id"] == id)?["currentValue"]
+        .as_str()
+        .map(String::from)
+}
+
+/// Adds streamed `text` to the conversation: to the last block if it is of
+/// the same kind, else as a new block.
+fn push_text(history: &mut Vec<Message>, text: &str, thinking: bool) {
+    if let Some(m) = history.last_mut()
+        && m.role == Role::Assistant
+    {
+        match (m.content.last_mut(), thinking) {
+            (Some(Block::Text { text: t }), false) => return t.push_str(text),
+            (Some(Block::Thinking { thinking: t, .. }), true) => return t.push_str(text),
+            _ => {}
+        }
+    }
+    let block = if thinking {
+        Block::Thinking {
+            thinking: text.into(),
+            signature: None,
+        }
+    } else {
+        Block::Text { text: text.into() }
+    };
+    append(history, Role::Assistant, block);
+}
+
+/// The answer to a permission request: the option of one of `kinds`, else
+/// `cancelled`.
+fn choose(options: &Value, kinds: &[&str]) -> Value {
+    let id = kinds
+        .iter()
+        .find_map(|k| options.as_array()?.iter().find(|o| o["kind"] == *k)?["optionId"].as_str());
+    match id {
+        Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+        None => json!({ "outcome": { "outcome": "cancelled" } }),
+    }
+}
+
+fn allow(options: &Value) -> Value {
+    choose(options, &["allow_once", "allow_always"])
+}
+
+fn deny(options: &Value) -> Value {
+    choose(options, &["reject_once", "reject_always"])
+}
+
+/// A running `agy acp` process and its session.
+pub struct Engine {
+    client: acp::Client,
+    /// The ACP session it serves.
+    session: String,
+    /// The MCP servers it was started with; a change starts it again.
+    mcp: BTreeMap<String, ServerConfig>,
+    /// The mode it runs in now.
+    mode: Mode,
+    /// Its model and thinking level now.
+    model: Option<String>,
+    effort: Option<String>,
+    /// Its own choice of model, for a session back on `default`.
+    own_model: Option<String>,
+    /// The last model and level it refused, so it is told once, not every
+    /// turn.
+    refused: (Option<String>, Option<String>),
+}
+
+impl Engine {
+    /// Starts `agy acp` in `cwd` and opens a session: conversation `resume`
+    /// when it can still be loaded, else a new one. Also says whether it
+    /// resumed.
+    async fn start(
+        program: &str,
+        cwd: &Path,
+        mcp: BTreeMap<String, ServerConfig>,
+        resume: Option<&str>,
+        append_prompt: &str,
+    ) -> Result<(Self, bool)> {
+        let program = self::program(program);
+        let mut client = acp::Client::spawn(program, &["acp"], cwd, "Antigravity")
+            .with_context(|| INSTALL_HINT.to_string())?;
+        client.initialize(START_TIMEOUT).await?;
+        let mut params = json!({
+            "cwd": cwd,
+            "mcpServers": mcp_servers(&mcp),
+            "_meta": { "antigravity": { "systemPrompt": { "append": append_prompt } } },
+        });
+        let mut resumed = false;
+        let mut opened = None;
+        if let Some(id) = resume {
+            params["sessionId"] = json!(id);
+            // A conversation that is gone (cleaned up, another machine)
+            // starts afresh: the chat's history goes with the first prompt.
+            if let Ok(r) = client
+                .call("session/load", params.clone(), START_TIMEOUT)
+                .await
+            {
+                opened = Some((id.to_string(), r));
+                resumed = true;
+            }
+            params.as_object_mut().map(|p| p.remove("sessionId"));
+        }
+        let (session, r) = match opened {
+            Some(o) => o,
+            None => {
+                let r = client
+                    .call("session/new", params, START_TIMEOUT)
+                    .await
+                    .map_err(signed_in)?;
+                let id = r["sessionId"]
+                    .as_str()
+                    .context("Antigravity opened no session")?
+                    .to_string();
+                (id, r)
+            }
+        };
+        let options = &r["configOptions"];
+        crate::claude_code::remember_models_at(&models_path(), &parse_config_models(options));
+        let model = config_value(options, "model");
+        let engine = Self {
+            client,
+            session,
+            mcp,
+            mode: config_value(options, "mode")
+                .as_deref()
+                .and_then(parse_mode)
+                .unwrap_or(Mode::Default),
+            own_model: model.clone(),
+            model,
+            effort: config_value(options, "thought_level"),
+            refused: (None, None),
+        };
+        Ok((engine, resumed))
+    }
+
+    /// Sets config option `id` to `value`; the options it answers with.
+    async fn set_option(&mut self, id: &str, value: &str) -> Result<Value> {
+        let r = self
+            .client
+            .call(
+                "session/set_config_option",
+                json!({ "sessionId": self.session, "configId": id, "value": value }),
+                CONFIG_TIMEOUT,
+            )
+            .await?;
+        Ok(r["configOptions"].clone())
+    }
+
+    /// Notes the model and level a switch left it on.
+    fn take_options(&mut self, options: &Value) {
+        if let Some(m) = config_value(options, "model") {
+            self.model = Some(m);
+        }
+        if let Some(e) = config_value(options, "thought_level") {
+            self.effort = Some(e);
+        }
+    }
+}
+
+/// An error that means the user is not signed in, with how to sign in.
+fn signed_in(e: anyhow::Error) -> anyhow::Error {
+    let auth = e
+        .downcast_ref::<acp::RpcError>()
+        .is_some_and(|r| r.code == acp::AUTH_REQUIRED || r.message.contains("uthenticat"));
+    if auth {
+        anyhow!("Antigravity is not signed in. {SIGN_IN_HINT}")
+    } else {
+        e
+    }
+}
+
+/// What a turn keeps track of.
+#[derive(Default)]
+struct TurnState {
+    /// The tool calls shown, and the ones that finished.
+    called: HashSet<String>,
+    finished: HashSet<String>,
+}
+
+impl Agent {
+    /// Runs one turn on Antigravity; see [`Agent::run_turn`].
+    pub(crate) async fn run_antigravity(
+        &mut self,
+        text: String,
+        images: Vec<ImageSource>,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        self.antigravity(&text, &images, true, tx, cancel).await
+    }
+
+    /// Runs Antigravity's `/compact [instructions]`.
+    pub async fn compact_antigravity(
+        &mut self,
+        instructions: Option<&str>,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let text = match instructions.map(str::trim) {
+            Some(i) if !i.is_empty() => format!("/compact {i}"),
+            _ => "/compact".to_string(),
+        };
+        self.antigravity(&text, &[], false, tx, cancel).await
+    }
+
+    /// Sends `text` as a turn; `record` puts it in the history (not for
+    /// slash commands). As with Claude Code, agentex runs the project's
+    /// checks when a turn changed files.
+    async fn antigravity(
+        &mut self,
+        text: &str,
+        images: &[ImageSource],
+        record: bool,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let _ = tx.send(AgentEvent::TurnStarted);
+        self.begin_turn();
+        if record {
+            self.review_checks(tx).await;
+        }
+        let mut checks = match record {
+            true => self.start_checks().await,
+            false => None,
+        };
+        let mut result = self.agy_turn(text, images, record, tx, cancel).await;
+        while let (Ok(true), Some(c)) = (&result, &mut checks) {
+            let Some(feedback) = self.run_checks(c, tx, cancel).await else {
+                break;
+            };
+            result = self.agy_turn(&feedback, &[], true, tx, cancel).await;
+        }
+        let ok = match result {
+            Ok(ok) => ok,
+            Err(e) => {
+                let _ = tx.send(AgentEvent::Error(format!("{e:#}")));
+                // A process that failed is started again next turn.
+                self.agy = None;
+                false
+            }
+        };
+        if let Err(e) = self.save() {
+            let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
+        }
+        let _ = tx.send(AgentEvent::TurnEnded);
+        ok && !cancel.is_cancelled()
+    }
+
+    /// The mode Antigravity runs in for the session's: the same, except
+    /// that Full access runs as `default`, and so does Accept edits in the
+    /// project's local chat, so every edit and command comes to
+    /// [`Self::agy_permission`], which answers as the session's own mode
+    /// would (and asks about destructive commands in every mode).
+    pub(crate) fn agy_mode(&self) -> Mode {
+        match self.mode {
+            Mode::Bypass => Mode::Default,
+            Mode::AcceptEdits if self.local_read_only() => Mode::Default,
+            mode => mode,
+        }
+    }
+
+    /// agentex's MCP servers, the ones Antigravity gets.
+    fn agy_mcp(&self) -> BTreeMap<String, ServerConfig> {
+        self.mcp
+            .as_ref()
+            .map(|m| m.configs().clone())
+            .unwrap_or_default()
+    }
+
+    /// Starts the process if needed (or again, if it ended or the MCP
+    /// servers changed), then puts it on the session's model, effort and
+    /// mode.
+    async fn agy_engine(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) -> Result<()> {
+        self.sync_mode();
+        let mcp = self.agy_mcp();
+        if let Some(e) = self.agy.as_mut()
+            && (e.client.exited() || e.mcp != mcp)
+        {
+            self.agy = None;
+        }
+        if self.agy.is_none() {
+            let resume = self.engine_session.clone();
+            let (engine, resumed) = Engine::start(
+                &self.provider.base_url,
+                &self.cwd,
+                mcp,
+                resume.as_deref(),
+                &crate::prompt::antigravity_prompt(),
+            )
+            .await?;
+            if resume.is_some() && !resumed {
+                let _ = tx.send(AgentEvent::Notice(
+                    "Antigravity could not reopen its conversation; it starts a new one with this chat's history."
+                        .into(),
+                ));
+                // The history goes with the next prompt (see
+                // `claude_carried_conversation`).
+                self.engine_session = None;
+            }
+            self.agy = Some(engine);
+        }
+        let model = match self.provider.model.trim() {
+            "" | "default" => None,
+            m => Some(m.to_string()),
+        };
+        let effort = self.provider.effort.clone();
+        let mode = self.agy_mode();
+        let engine = self.agy.as_mut().expect("started above");
+        let model = model.or_else(|| engine.own_model.clone());
+        if let Some(m) = model
+            .filter(|m| engine.model.as_ref() != Some(m) && engine.refused.0.as_ref() != Some(m))
+        {
+            match engine.set_option("model", &m).await {
+                Ok(options) => engine.take_options(&options),
+                Err(e) => {
+                    let _ = tx.send(AgentEvent::Notice(format!(
+                        "Antigravity could not switch to {m}: {e:#}"
+                    )));
+                    engine.refused.0 = Some(m);
+                }
+            }
+        }
+        if let Some(level) = effort
+            .filter(|l| engine.effort.as_ref() != Some(l) && engine.refused.1.as_ref() != Some(l))
+        {
+            match engine.set_option("thought_level", &level).await {
+                Ok(options) => engine.take_options(&options),
+                Err(e) => {
+                    let _ = tx.send(AgentEvent::Notice(format!(
+                        "Antigravity could not set the effort to {level}: {e:#}"
+                    )));
+                    engine.refused.1 = Some(level);
+                }
+            }
+        }
+        if engine.mode != mode {
+            engine
+                .client
+                .call(
+                    "session/set_mode",
+                    json!({ "sessionId": engine.session, "modeId": mode_id(mode) }),
+                    CONFIG_TIMEOUT,
+                )
+                .await?;
+            engine.mode = mode;
+        }
+        Ok(())
+    }
+
+    /// Tells the process the session's mode in the middle of a turn: its
+    /// answer is read with the turn's messages and ignored.
+    async fn agy_push_mode(&mut self) -> Result<()> {
+        let mode = self.agy_mode();
+        if let Some(e) = self.agy.as_mut()
+            && e.mode != mode
+        {
+            e.client
+                .send_request(
+                    "session/set_mode",
+                    json!({ "sessionId": e.session, "modeId": mode_id(mode) }),
+                )
+                .await?;
+            e.mode = mode;
+        }
+        Ok(())
+    }
+
+    /// One prompt, read until Antigravity answers it.
+    async fn agy_turn(
+        &mut self,
+        text: &str,
+        images: &[ImageSource],
+        record: bool,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        self.agy_engine(tx).await?;
+        // As for Claude Code: what the model must hear once goes with the
+        // prompt, so the system prompt stays the same for every session.
+        let reminders: Vec<String> = if record {
+            self.claude_carried_conversation()
+                .into_iter()
+                .chain(self.claude_task_reminder())
+                .chain(self.checks_reminder.take())
+                .chain(self.update_reminder.take())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let sent = std::iter::once(text.to_string())
+            .chain(reminders)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let engine = self.agy.as_mut().expect("started above");
+        let session = engine.session.clone();
+        let prompt = engine
+            .client
+            .send_request(
+                "session/prompt",
+                json!({ "sessionId": session, "prompt": prompt_blocks(&sent, images) }),
+            )
+            .await?;
+        if record {
+            self.record_prompt(text, images);
+        }
+        // Saved once the prompt is on its way: the conversation is
+        // Antigravity's from here, and a reopened chat resumes it.
+        if self.engine_session.as_deref() != Some(&session) {
+            self.engine_session = Some(session.clone());
+            self.save()?;
+        }
+        let mut state = TurnState::default();
+        let mut interrupted = false;
+        let mut deadline: Option<tokio::time::Instant> = None;
+        // The user may switch the mode while the turn runs: Antigravity is
+        // told at once.
+        let mut modes = self.mode_cell.subscribe();
+        // A switch made before the subscription.
+        if self.sync_mode() {
+            self.agy_push_mode().await?;
+        }
+        loop {
+            let engine = self.agy.as_mut().expect("started above");
+            let msg = tokio::select! {
+                _ = cancel.cancelled(), if !interrupted => {
+                    interrupted = true;
+                    deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
+                    engine
+                        .client
+                        .notify("session/cancel", json!({ "sessionId": engine.session }))
+                        .await?;
+                    continue;
+                }
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
+                    if deadline.is_some() => {
+                    // It did not stop: kill it; the next turn resumes it.
+                    self.agy = None;
+                    return Ok(false);
+                }
+                Ok(()) = modes.changed() => {
+                    modes.mark_unchanged();
+                    self.sync_mode();
+                    self.agy_push_mode().await?;
+                    continue;
+                }
+                msg = engine.client.next() => msg,
+            };
+            let Some(msg) = msg else {
+                let err = engine.client.stopped().await;
+                self.agy = None;
+                return Err(err);
+            };
+            match msg {
+                Incoming::Response { id, result } if id == prompt => {
+                    let r = result.map_err(anyhow::Error::from).map_err(signed_in)?;
+                    self.agy_usage(&r["usage"], tx);
+                    let reason = r["stopReason"].as_str().unwrap_or("end_turn");
+                    if !matches!(reason, "end_turn" | "cancelled") {
+                        let _ = tx.send(AgentEvent::Notice(format!(
+                            "Antigravity ended the turn: {}.",
+                            reason.replace('_', " ")
+                        )));
+                    }
+                    return Ok(reason != "cancelled" && !interrupted);
+                }
+                // A mode switch's answer.
+                Incoming::Response { .. } => {}
+                Incoming::Notification { method, params } => {
+                    if method == "session/update" && params["sessionId"] == json!(session) {
+                        self.agy_update(&params["update"], &mut state, tx);
+                    }
+                }
+                Incoming::Request { id, method, params } => {
+                    if method == "session/request_permission" {
+                        let answer = self.agy_permission(&params, tx, cancel).await;
+                        let engine = self.agy.as_mut().expect("running");
+                        engine.client.respond(&id, answer).await?;
+                    } else {
+                        let engine = self.agy.as_mut().expect("running");
+                        engine
+                            .client
+                            .respond_error(&id, acp::METHOD_NOT_FOUND, "not supported by agentex")
+                            .await?;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds a prompt's usage to the session's.
+    fn agy_usage(&mut self, u: &Value, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        let n = |k: &str| u[k].as_u64().unwrap_or(0);
+        self.usage = Usage {
+            input_tokens: self.usage.input_tokens + n("inputTokens") + n("cachedWriteTokens"),
+            output_tokens: self.usage.output_tokens + n("outputTokens"),
+            cache_read_tokens: self.usage.cache_read_tokens + n("cachedReadTokens"),
+        };
+        let _ = tx.send(AgentEvent::Usage(self.usage));
+        let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
+    }
+
+    /// Handles one `session/update`.
+    fn agy_update(
+        &mut self,
+        update: &Value,
+        state: &mut TurnState,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        match update["sessionUpdate"].as_str().unwrap_or("") {
+            kind @ ("agent_message_chunk" | "agent_thought_chunk") => {
+                let text = acp::text_of(&update["content"]);
+                if text.is_empty() {
+                    return;
+                }
+                let thinking = kind == "agent_thought_chunk";
+                push_text(&mut self.history, &text, thinking);
+                let _ = tx.send(if thinking {
+                    AgentEvent::ThinkingDelta(text)
+                } else {
+                    AgentEvent::TextDelta(text)
+                });
+            }
+            "tool_call" | "tool_call_update" => {
+                let Some(id) = update["toolCallId"].as_str().map(String::from) else {
+                    return;
+                };
+                if !state.called.contains(&id) {
+                    // An update of a call never announced names it too.
+                    let Some(raw) = update["name"].as_str() else {
+                        return;
+                    };
+                    state.called.insert(id.clone());
+                    let (name, input) = translate(raw, &update["rawInput"]);
+                    let _ = tx.send(AgentEvent::ToolCall {
+                        id: id.clone(),
+                        summary: crate::tools::summarize_in(&name, &input, &self.cwd),
+                        diff: crate::diff::for_call(&name, &input, &self.cwd),
+                        name: name.clone(),
+                        input: input.clone(),
+                    });
+                    append(
+                        &mut self.history,
+                        Role::Assistant,
+                        Block::ToolUse {
+                            id: id.clone(),
+                            name,
+                            input,
+                        },
+                    );
+                }
+                let status = update["status"].as_str().unwrap_or("");
+                if matches!(status, "completed" | "failed") && state.finished.insert(id.clone()) {
+                    let content = tool_result_text(update);
+                    let is_error = status == "failed";
+                    let _ = tx.send(AgentEvent::ToolResult {
+                        id: id.clone(),
+                        content: content.clone(),
+                        is_error,
+                        full_output: None,
+                        total_lines: None,
+                    });
+                    append(
+                        &mut self.history,
+                        Role::User,
+                        Block::ToolResult {
+                            tool_use_id: id,
+                            content,
+                            is_error,
+                            images: Vec::new(),
+                            output: None,
+                        },
+                    );
+                }
+            }
+            "usage_update" => {
+                if let Some(used) = update["used"].as_u64().filter(|&u| u > 0) {
+                    self.context_tokens = used;
+                    let _ = tx.send(AgentEvent::ContextTokens(used));
+                }
+            }
+            "plan" => {
+                let todos: Vec<Todo> = update["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|e| {
+                        Some(Todo {
+                            content: e["content"].as_str()?.to_string(),
+                            status: e["status"].as_str().unwrap_or("pending").to_string(),
+                        })
+                    })
+                    .collect();
+                self.state.todos = todos.clone();
+                let _ = tx.send(AgentEvent::Todos(todos));
+            }
+            // Antigravity changed its own mode. Its report of the mode
+            // agentex gave it for the session's (see `agy_mode`) is no
+            // change.
+            "current_mode_update" => {
+                if let Some(mode) = update["currentModeId"].as_str().and_then(parse_mode) {
+                    if let Some(e) = self.agy.as_mut() {
+                        e.mode = mode;
+                    }
+                    if mode != self.mode && mode != self.agy_mode() {
+                        self.set_mode(mode);
+                        let _ = tx.send(AgentEvent::ModeChanged(mode));
+                    }
+                }
+            }
+            "config_option_update" => {
+                let options = update["configOptions"].clone();
+                if let Some(e) = self.agy.as_mut() {
+                    e.take_options(&options);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Answers a `session/request_permission` as the session's mode says,
+    /// asking the user when it does not.
+    async fn agy_permission(
+        &mut self,
+        params: &Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Value {
+        let options = &params["options"];
+        let call = &params["toolCall"];
+        let raw = call["name"]
+            .as_str()
+            .or_else(|| call["title"].as_str())
+            .unwrap_or("tool");
+        let (name, input) = translate(raw, &call["rawInput"]);
+        // Subscribed before the sync, so no switch falls in between.
+        let mut modes = self.mode_cell.subscribe();
+        self.sync_mode();
+        // The project's local chat first, whatever the mode: it never asks,
+        // it runs what only reads and refuses the rest.
+        match self.local_verdict(&name, &input) {
+            Some(crate::agent::Verdict::Deny(_)) => return deny(options),
+            Some(_) => return allow(options),
+            None => {}
+        }
+        let edit =
+            call["kind"] == "edit" || crate::tools::kind(&name) == crate::tools::ToolKind::Edit;
+        // Plan mode edits nothing.
+        if self.mode == Mode::Plan && edit {
+            return deny(options);
+        }
+        // A destructive command is asked about in every mode, every time.
+        let destructive = self.destructive(&name, &input).is_some();
+        if !destructive && (self.mode == Mode::Bypass || self.task_allows(&name, &input)) {
+            return allow(options);
+        }
+        let (reply, rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::PermissionRequest {
+            tool: name.clone(),
+            summary: crate::tools::summarize_in(&name, &input, &self.cwd),
+            diff: crate::diff::for_call(&name, &input, &self.cwd),
+            allow_always: false,
+            project_rules: Vec::new(),
+            reply,
+        });
+        let mut rx = rx;
+        let decision = loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return choose(options, &[]),
+                d = &mut rx => break d.unwrap_or(Decision::Deny),
+                // The user switched the mode while the card is open: one
+                // that allows the call answers it.
+                Ok(()) = modes.changed(), if !destructive => {
+                    self.sync_mode();
+                    if self.mode == Mode::Bypass
+                        || (self.mode == Mode::AcceptEdits && edit)
+                        || self.task_allows(&name, &input)
+                    {
+                        break Decision::Allow;
+                    }
+                }
+            }
+        };
+        match decision {
+            Decision::Deny => deny(options),
+            _ => allow(options),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_translate_to_agentex_names() {
+        let (name, input) = translate(
+            "run_command",
+            &json!({"CommandLine": "ls", "WaitMsBeforeAsync": 5000, "toolSummary": "List files"}),
+        );
+        assert_eq!(name, "bash");
+        assert_eq!(input, json!({"command": "ls", "description": "List files"}));
+        let (name, input) = translate(
+            "edit_file",
+            &json!({"Path": "/a/b.txt", "Target": "hi", "Replacement": "hello"}),
+        );
+        assert_eq!(name, "edit");
+        assert_eq!(
+            input,
+            json!({"path": "/a/b.txt", "old_string": "hi", "new_string": "hello"})
+        );
+        assert_eq!(
+            translate(
+                "write_file",
+                &json!({"Path": "x", "Content": "c", "Overwrite": true})
+            ),
+            ("write".into(), json!({"path": "x", "content": "c"}))
+        );
+        assert_eq!(
+            translate("read_file", &json!({"Path": "x"})),
+            ("read".into(), json!({"path": "x"}))
+        );
+        assert_eq!(
+            translate(
+                "call_mcp_tool",
+                &json!({"ServerName": "git hub", "ToolName": "search", "Arguments": {"q": 1}})
+            ),
+            ("mcp__git_hub__search".into(), json!({"q": 1}))
+        );
+        assert_eq!(
+            translate("browser", &json!({"url": "u"})),
+            ("browser".into(), json!({"url": "u"}))
+        );
+    }
+
+    #[test]
+    fn results_read_content_then_raw_output_then_changes() {
+        assert_eq!(
+            tool_result_text(&json!({
+                "status": "completed",
+                "rawOutput": {"output": "raw", "exit_code": 0},
+                "content": [{"type": "content", "content": {"type": "text", "text": "shown"}}],
+            })),
+            "shown"
+        );
+        assert_eq!(
+            tool_result_text(&json!({"status": "completed", "rawOutput": {"output": "raw"}})),
+            "raw"
+        );
+        assert_eq!(
+            tool_result_text(&json!({
+                "status": "completed",
+                "rawOutput": {},
+                "content": [{"type": "diff", "path": "/a.txt", "newText": "x"}],
+            })),
+            "Updated /a.txt"
+        );
+        assert_eq!(tool_result_text(&json!({"status": "failed"})), "Failed.");
+    }
+
+    #[test]
+    fn modes_round_trip() {
+        for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan] {
+            assert_eq!(parse_mode(mode_id(mode)), Some(mode));
+        }
+        // Full access runs as `default`: agentex answers every request.
+        assert_eq!(mode_id(Mode::Bypass), "default");
+        assert_eq!(parse_mode("auto"), None);
+    }
+
+    #[test]
+    fn status_reads_login_and_usage() {
+        assert_eq!(
+            parse_account("Signed in as someone@example.com (Google OAuth)."),
+            Some("someone@example.com".into())
+        );
+        assert_eq!(parse_account("Error: not signed in"), None);
+        let usage = json!({"command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.994, "reset_time": "2026-12-21T03:19:21Z"},
+                {"window": "5h", "remaining_fraction": 0.5, "reset_time": "2026-12-14T22:37:07Z"},
+            ]},
+            {"name": "Claude and GPT models", "buckets": [{"window": "5h", "remaining_fraction": 1}]},
+        ]}}});
+        let quotas = parse_usage(&usage);
+        assert_eq!(quotas.len(), 3);
+        assert_eq!(
+            quotas[1].summary(),
+            "Gemini Models, 5-hour limit: 50% left (resets 2026-12-14 22:37 UTC)"
+        );
+        assert_eq!(
+            quotas[2].summary(),
+            "Claude and GPT models, 5-hour limit: 100% left"
+        );
+        let status = Status {
+            version: Some("1.5.30".into()),
+            logged_in: true,
+            account: Some("someone@example.com".into()),
+            ..Status::default()
+        };
+        assert_eq!(
+            status.summary(),
+            "Antigravity 1.5.30: signed in as someone@example.com."
+        );
+        assert!(
+            Status::default()
+                .summary()
+                .starts_with("Antigravity not found")
+        );
+    }
+
+    #[tokio::test]
+    async fn status_of_a_missing_cli() {
+        let s = status("/nonexistent/agy").await;
+        assert!(s.version.is_none() && !s.logged_in);
+        assert!(s.summary().contains("agy login"), "{}", s.summary());
+    }
+
+    #[test]
+    fn models_drop_the_thinking_level() {
+        let out = "Fetching available models...\n\
+            gemini-4-neon-high\tGemini 4 Neon (High)\n\
+            gemini-4-neon-low\tGemini 4 Neon (Low)\n\
+            gemini-pro-orchestrator\tOrchestrator (Carbon)\n\
+            claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)\n";
+        let models: Vec<(String, String)> = parse_models_list(out)
+            .into_iter()
+            .map(|m| (m.value, m.display_name))
+            .collect();
+        assert_eq!(
+            models,
+            [
+                ("gemini-4-neon".into(), "Gemini 4 Neon".into()),
+                (
+                    "gemini-pro-orchestrator".into(),
+                    "Orchestrator (Carbon)".into()
+                ),
+                ("claude-opus-5-5".into(), "Claude Opus 5.5".into()),
+            ]
+        );
+        let options = json!([
+            {"id": "model", "currentValue": "gemini-4-neon", "options": [
+                {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+            ]},
+            {"id": "thought_level", "currentValue": "high", "options": []},
+        ]);
+        assert_eq!(
+            parse_config_models(&options)[0].display_name,
+            "Gemini 4 Neon"
+        );
+        assert_eq!(
+            config_value(&options, "thought_level").as_deref(),
+            Some("high")
+        );
+        assert_eq!(config_value(&options, "mode"), None);
+    }
+
+    #[test]
+    fn mcp_servers_become_acp_entries() {
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "plugin:kit:db".to_string(),
+            ServerConfig {
+                command: "db-mcp".into(),
+                args: vec!["--ro".into()],
+                env: BTreeMap::from([("TOKEN".to_string(), "t".to_string())]),
+            },
+        );
+        assert_eq!(
+            mcp_servers(&servers),
+            json!([{
+                "name": "plugin_kit_db",
+                "command": "db-mcp",
+                "args": ["--ro"],
+                "env": [{"name": "TOKEN", "value": "t"}],
+            }])
+        );
+    }
+
+    #[test]
+    fn permission_answers_pick_the_offered_options() {
+        let options = json!([
+            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+            {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+        ]);
+        assert_eq!(allow(&options)["outcome"]["optionId"], "allow");
+        assert_eq!(deny(&options)["outcome"]["optionId"], "deny");
+        assert_eq!(choose(&options, &[])["outcome"]["outcome"], "cancelled");
+    }
+
+    #[test]
+    fn streamed_text_joins_its_block() {
+        let mut history = vec![Message {
+            role: Role::User,
+            content: vec![Block::Text { text: "hi".into() }],
+        }];
+        push_text(&mut history, "thinking ", true);
+        push_text(&mut history, "more", true);
+        push_text(&mut history, "Hel", false);
+        push_text(&mut history, "lo", false);
+        assert_eq!(history.len(), 2);
+        assert!(matches!(
+            &history[1].content[..],
+            [Block::Thinking { thinking, .. }, Block::Text { text }]
+                if thinking == "thinking more" && text == "Hello"
+        ));
+    }
+
+    #[test]
+    fn prompts_carry_images_first() {
+        let image = ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        };
+        assert_eq!(
+            prompt_blocks("look", &[image]),
+            json!([
+                {"type": "image", "mimeType": "image/png", "data": "AAAA"},
+                {"type": "text", "text": "look"},
+            ])
+        );
+    }
+}

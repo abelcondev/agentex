@@ -151,8 +151,9 @@ pub struct Model {
     pub description: Option<String>,
 }
 
-/// The models the last `claude` told us about, as last read.
-static MODELS_CACHE: Mutex<Option<Catalog>> = Mutex::new(None);
+/// The models the last engine told us about, as last read, by the file
+/// they are kept in (one per engine).
+static MODELS_CACHE: Mutex<Vec<(PathBuf, Catalog)>> = Mutex::new(Vec::new());
 
 /// What [`models`] read, and the file it read it from, so a newer file (one
 /// another session wrote) is noticed without reading it again.
@@ -197,11 +198,12 @@ pub fn models() -> Arc<Vec<Model>> {
     models_at(&models_path())
 }
 
-/// [`models`], read from `path` (the config's file, or a test's).
-fn models_at(path: &Path) -> Arc<Vec<Model>> {
+/// [`models`], read from `path` (an engine's file in the config
+/// directory, or a test's).
+pub(crate) fn models_at(path: &Path) -> Arc<Vec<Model>> {
     let stamp = stamp(path);
     let mut cache = MODELS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(catalog) = cache.as_ref()
+    if let Some((_, catalog)) = cache.iter().find(|(p, _)| p == path)
         && catalog.stamp == stamp
     {
         return catalog.models.clone();
@@ -215,10 +217,14 @@ fn models_at(path: &Path) -> Arc<Vec<Model>> {
             .and_then(|text| serde_json::from_str::<Vec<Model>>(&text).ok())
             .unwrap_or_default(),
     );
-    *cache = Some(Catalog {
+    let catalog = Catalog {
         stamp,
         models: models.clone(),
-    });
+    };
+    match cache.iter_mut().find(|(p, _)| p == path) {
+        Some(entry) => entry.1 = catalog,
+        None => cache.push((path.to_path_buf(), catalog)),
+    }
     models
 }
 
@@ -234,29 +240,42 @@ pub fn model_name(id: &str) -> Option<String> {
 /// Keeps `models` for [`models`] to find, in memory and in
 /// `claude-code-models.json` of the config directory.
 fn remember_models(models: &[Model]) {
+    remember_models_at(&models_path(), models);
+}
+
+/// Keeps `models` for [`models_at`] to find, in memory and in `path`.
+pub(crate) fn remember_models_at(path: &Path, models: &[Model]) {
     if models.is_empty() {
         return;
     }
     let mut cache = MODELS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.as_ref().map(|c| c.models.as_slice()) == Some(models) {
+    if cache
+        .iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, c)| c.models.as_slice())
+        == Some(models)
+    {
         return;
     }
     if let Ok(text) = serde_json::to_string_pretty(models) {
-        let path = models_path();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         // Through a temporary file, so a crash never leaves half a list.
         let tmp = path.with_extension("json.tmp");
         if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+            let _ = std::fs::rename(&tmp, path);
         }
     }
     // The file just written is what the cache holds, stamp included.
-    *cache = Some(Catalog {
-        stamp: stamp(&models_path()),
+    let catalog = Catalog {
+        stamp: stamp(path),
         models: std::sync::Arc::new(models.to_vec()),
-    });
+    };
+    match cache.iter_mut().find(|(p, _)| p == path) {
+        Some(entry) => entry.1 = catalog,
+        None => cache.push((path.to_path_buf(), catalog)),
+    }
 }
 
 /// The models of an `initialize` response.
@@ -1589,7 +1608,7 @@ fn rate_limit_notice(info: &Value, now: u64) -> Option<String> {
 
 /// Appends `block` to the conversation's last message if it has `role`,
 /// else starts a new message.
-fn append(history: &mut Vec<Message>, role: Role, block: Block) {
+pub(crate) fn append(history: &mut Vec<Message>, role: Role, block: Block) {
     match history.last_mut() {
         Some(m) if m.role == role && !(role == Role::User && !is_tool_results(m)) => {
             m.content.push(block)
@@ -1777,9 +1796,10 @@ impl Agent {
         Ok(())
     }
 
-    /// Tells Claude Code about the background shells that ended, in a turn
-    /// of their own; see [`Agent::run_notifications`].
-    pub(crate) async fn claude_code_notifications(
+    /// Tells the engine (Claude Code, Antigravity) about the background
+    /// shells that ended, in a turn of their own; see
+    /// [`Agent::run_notifications`].
+    pub(crate) async fn engine_notifications(
         &mut self,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
@@ -1795,12 +1815,17 @@ impl Agent {
         if text.is_empty() {
             return true;
         }
+        if self.provider.api == crate::config::ApiKind::Antigravity {
+            return self
+                .run_antigravity(text.join("\n\n"), Vec::new(), tx, cancel)
+                .await;
+        }
         self.claude_code(&text.join("\n\n"), &[], true, tx, cancel)
             .await
     }
 
     /// Puts the user's prompt in the history.
-    fn record_prompt(&mut self, text: &str, images: &[ImageSource]) {
+    pub(crate) fn record_prompt(&mut self, text: &str, images: &[ImageSource]) {
         let mut content: Vec<Block> = images
             .iter()
             .map(|i| Block::Image { source: i.clone() })
@@ -1884,13 +1909,13 @@ impl Agent {
     /// Whether the chat has a conversation Claude Code's own does not: it
     /// was switched to Claude Code from another provider (see
     /// [`Agent::set_provider`]).
-    fn claude_lacks_history(&self) -> bool {
+    pub(crate) fn claude_lacks_history(&self) -> bool {
         self.engine_session.is_none() && self.history.iter().any(|m| m.role == Role::User)
     }
 
     /// The conversation so far, for a Claude Code conversation that starts
     /// in the middle of the chat, after a switch from another provider.
-    fn claude_carried_conversation(&self) -> Option<String> {
+    pub(crate) fn claude_carried_conversation(&self) -> Option<String> {
         if !self.claude_lacks_history() {
             return None;
         }
@@ -2588,7 +2613,7 @@ impl Agent {
     /// agentex's matcher, since Claude Code's prefix rules can't tell a
     /// plain `gh pr create` from one that reads a file. Not in plan mode,
     /// and not when one of agentex's deny or ask rules matches it.
-    fn task_allows(&self, name: &str, input: &Value) -> bool {
+    pub(crate) fn task_allows(&self, name: &str, input: &Value) -> bool {
         // Only the task's shell commands, as in agentex's own loop: other
         // tools keep Claude Code's usual prompts.
         if name != "bash" {

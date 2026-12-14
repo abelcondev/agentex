@@ -21,6 +21,13 @@ pub async fn list_models(cfg: &ProviderConfig) -> Result<Vec<ModelEntry>> {
             .map(|m| ModelEntry::named(&m.value, Some(&m.display_name)))
             .collect());
     }
+    if cfg.api == ApiKind::Antigravity {
+        let models = crate::antigravity::list_models(&cfg.base_url).await?;
+        return Ok(models
+            .into_iter()
+            .map(|m| ModelEntry::named(&m.value, Some(&m.display_name)))
+            .collect());
+    }
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()?;
@@ -30,7 +37,7 @@ pub async fn list_models(cfg: &ProviderConfig) -> Result<Vec<ModelEntry>> {
     let mut after: Option<String> = None;
     loop {
         let rb = match cfg.api {
-            ApiKind::ClaudeCode => unreachable!("listed above"),
+            ApiKind::ClaudeCode | ApiKind::Antigravity => unreachable!("listed above"),
             ApiKind::Openai => http
                 .get(format!("{base}/models"))
                 .bearer_auth(match &credential {

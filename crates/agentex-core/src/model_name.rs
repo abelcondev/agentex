@@ -27,6 +27,11 @@ pub fn model_display_name(p: &ProviderConfig, id: &str) -> String {
     {
         return name;
     }
+    if p.api == ApiKind::Antigravity
+        && let Some(name) = crate::antigravity::model_name(id)
+    {
+        return name;
+    }
     format_model_id(id)
 }
 

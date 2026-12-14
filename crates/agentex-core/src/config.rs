@@ -22,6 +22,19 @@ pub enum ApiKind {
     /// (see [`crate::claude_code`]): Claude Code runs the loop and its own
     /// tools. `base_url` is the executable (`claude` when empty); no key.
     ClaudeCode,
+    /// The user's Google (Gemini) subscription through the official
+    /// Antigravity CLI, `agy acp` (see [`crate::antigravity`]): Antigravity
+    /// runs the loop and its own tools. `base_url` is the executable (`agy`
+    /// when empty); no key.
+    Antigravity,
+}
+
+impl ApiKind {
+    /// Whether it is an engine: a CLI that runs the agent loop and its own
+    /// tools on a subscription, rather than an API agentex calls.
+    pub fn is_engine(self) -> bool {
+        matches!(self, ApiKind::ClaudeCode | ApiKind::Antigravity)
+    }
 }
 
 /// One model of a provider: `id` as its API knows it (what requests send),
@@ -297,6 +310,7 @@ impl ProviderConfig {
             ApiKind::Anthropic => &["low", "medium", "high", "xhigh", "max"],
             ApiKind::Openai => &["none", "minimal", "low", "medium", "high", "xhigh"],
             ApiKind::ClaudeCode => &["low", "medium", "high", "xhigh", "max"],
+            ApiKind::Antigravity => &crate::antigravity::EFFORTS,
         }
     }
 
@@ -379,8 +393,9 @@ impl SearchApi {
     }
 }
 
-/// Built-in providers: DeepSeek's API and the user's Claude subscription
-/// through Claude Code. Anything else is added in the config file.
+/// Built-in providers: DeepSeek's API, the user's Claude subscription
+/// through Claude Code and their Google one through Antigravity. Anything
+/// else is added in the config file.
 fn presets() -> Vec<ProviderConfig> {
     vec![
         basic(
@@ -394,6 +409,11 @@ fn presets() -> Vec<ProviderConfig> {
         ProviderConfig {
             context_window: 1_000_000,
             ..ProviderConfig::new("claude-code", ApiKind::ClaudeCode, "claude", "default")
+        },
+        // The user's Google subscription, through their own `agy` login.
+        ProviderConfig {
+            context_window: 1_000_000,
+            ..ProviderConfig::new("antigravity", ApiKind::Antigravity, "agy", "default")
         },
     ]
 }
@@ -606,10 +626,10 @@ pub enum Credential {
 }
 
 impl ProviderConfig {
-    /// Whether it runs on a subscription engine (Claude Code), which signs
-    /// in on its own, rather than an API with a key.
+    /// Whether it runs on a subscription engine (Claude Code, Antigravity),
+    /// which signs in on its own, rather than an API with a key.
     pub fn is_subscription(&self) -> bool {
-        self.api == ApiKind::ClaudeCode
+        self.api.is_engine()
     }
 
     /// The models enabled for this provider, in order. A provider with no
@@ -621,6 +641,12 @@ impl ProviderConfig {
         }
         if self.api == ApiKind::ClaudeCode {
             return crate::claude_code::MODELS
+                .iter()
+                .map(|id| ModelEntry::new(id))
+                .collect();
+        }
+        if self.api == ApiKind::Antigravity {
+            return crate::antigravity::MODELS
                 .iter()
                 .map(|id| ModelEntry::new(id))
                 .collect();

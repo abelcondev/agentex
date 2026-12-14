@@ -5586,3 +5586,292 @@ async fn a_local_claude_code_session_never_runs_in_full_access() {
     );
     assert!(dir.path().join("edited.txt").exists());
 }
+
+/// An Antigravity session on the fake `agy acp` of `fixtures/fake_agy.py`.
+fn fake_agy(dir: &TempDir) -> Agent {
+    use std::os::unix::fs::PermissionsExt;
+    isolate_sessions();
+    let path = dir.path().join("fake-agy");
+    std::fs::write(&path, include_str!("fixtures/fake_agy.py")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = ProviderConfig::new(
+        "agy",
+        ApiKind::Antigravity,
+        path.to_str().unwrap(),
+        "default",
+    );
+    Agent::new(cfg, dir.path().to_path_buf())
+}
+
+/// What the fake `agy` was sent, as `method` → params, in order.
+fn agy_calls(dir: &TempDir) -> Vec<(String, Value)> {
+    std::fs::read_to_string(dir.path().join("calls.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|m| Some((m["method"].as_str()?.to_string(), m["params"].clone())))
+        .collect()
+}
+
+/// Runs `prompt` as a turn, answering permission requests with `decision`;
+/// whether it succeeded, and what it showed (see `describe`).
+async fn agy_turn(
+    agent: &mut Agent,
+    prompt: &str,
+    decision: Decision,
+    cancel: &CancellationToken,
+) -> (bool, Vec<String>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let stop = cancel.clone();
+    let seen = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let Some(d) = describe(&ev) {
+                seen.push(d);
+            }
+            match ev {
+                AgentEvent::PermissionRequest { reply, .. } => {
+                    let _ = reply.send(decision);
+                }
+                AgentEvent::Notice(n) => seen.push(format!("notice:{n}")),
+                // `slow` waits to be stopped once it has started.
+                AgentEvent::TextDelta(t) if t == "started" => stop.cancel(),
+                _ => {}
+            }
+        }
+        seen
+    });
+    let ok = agent.run_turn(prompt, &tx, cancel).await;
+    drop(tx);
+    (ok, seen.await.unwrap())
+}
+
+#[tokio::test]
+async fn antigravity_engine_maps_events_and_permissions() {
+    let dir = TempDir::new();
+    let mut agent = fake_agy(&dir);
+    agent.set_mode(Mode::Default);
+    let never = CancellationToken::new();
+
+    let (ok, seen) = agy_turn(&mut agent, "prompt 1", Decision::Allow, &never).await;
+    assert!(ok, "{seen:?}");
+    for want in [
+        "thinking:hmm",
+        "text:on ",
+        "text:it",
+        "call:bash:rm -rf build",
+        "ask:bash:rm -rf build [once]",
+        "ok:ran rm -rf build",
+    ] {
+        assert!(seen.contains(&want.to_string()), "{want}: {seen:?}");
+    }
+    let (ok, seen) = agy_turn(&mut agent, "prompt 2", Decision::Deny, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(
+        seen.contains(&"error:user denied permission".to_string()),
+        "{seen:?}"
+    );
+
+    // One process and one session served both turns, started with
+    // agentex's prompt and no MCP servers.
+    let calls = agy_calls(&dir);
+    let new: Vec<_> = calls.iter().filter(|(m, _)| m == "session/new").collect();
+    assert_eq!(new.len(), 1, "{calls:?}");
+    assert_eq!(new[0].1["mcpServers"], json!([]));
+    assert!(
+        new[0].1["_meta"]["antigravity"]["systemPrompt"]["append"]
+            .as_str()
+            .unwrap()
+            .contains("engineering partner")
+    );
+    assert_eq!(calls.iter().filter(|(m, _)| m == "initialize").count(), 1);
+    // `default` leaves Antigravity's own model and level alone.
+    assert!(
+        !calls.iter().any(|(m, _)| m == "session/set_config_option"),
+        "{calls:?}"
+    );
+
+    // The conversation is kept, with Antigravity's id to resume it.
+    assert_eq!(agent.to_session().engine_session.as_deref(), Some("s1"));
+    assert_eq!(agent.usage.output_tokens, 10);
+    assert_eq!(agent.usage.cache_read_tokens, 180);
+    assert_eq!(agent.context_tokens, 1234);
+    let blocks: Vec<&Block> = agent.history.iter().flat_map(|m| &m.content).collect();
+    assert_eq!(
+        blocks
+            .iter()
+            .filter(|b| matches!(b, Block::ToolUse { name, .. } if name == "bash"))
+            .count(),
+        2
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|b| matches!(b, Block::Text { text } if text == "on it"))
+    );
+
+    // The model and effort switch live, on the same process; a level the
+    // model doesn't take is told, not fatal.
+    agent.provider.model = "gemini-4-carbon".into();
+    agent.provider.effort = Some("max".into());
+    let (ok, seen) = agy_turn(&mut agent, "ls", Decision::Allow, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|s| s.starts_with("notice:Antigravity could not set the effort to max")),
+        "{seen:?}"
+    );
+    let calls = agy_calls(&dir);
+    assert!(calls.iter().any(|(m, p)| m == "session/set_config_option"
+        && p["configId"] == "model"
+        && p["value"] == "gemini-4-carbon"));
+    assert_eq!(calls.iter().filter(|(m, _)| m == "initialize").count(), 1);
+}
+
+#[tokio::test]
+async fn antigravity_full_access_asks_only_about_destructive_commands() {
+    let dir = TempDir::new();
+    let mut agent = fake_agy(&dir);
+    agent.set_mode(Mode::Bypass);
+    let never = CancellationToken::new();
+    let (ok, seen) = agy_turn(&mut agent, "ls", Decision::Deny, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
+    assert!(seen.contains(&"ok:ran ls".to_string()), "{seen:?}");
+    let (_, seen) = agy_turn(&mut agent, "go", Decision::Deny, &never).await;
+    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
+    let (_, seen) = agy_turn(&mut agent, "push", Decision::Deny, &never).await;
+    assert!(
+        seen.iter()
+            .any(|s| s.starts_with("ask:bash:git push --force origin main")),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&"error:user denied permission".to_string()),
+        "{seen:?}"
+    );
+    // Full access runs Antigravity in its `default` mode, so every call
+    // comes to agentex.
+    assert!(
+        !agy_calls(&dir)
+            .iter()
+            .any(|(m, p)| m == "session/set_mode" && p["modeId"] != "default")
+    );
+
+    // Accept edits is Antigravity's own `accept-edits`.
+    agent.set_mode(Mode::AcceptEdits);
+    let (ok, seen) = agy_turn(&mut agent, "ls", Decision::Deny, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(
+        agy_calls(&dir)
+            .iter()
+            .any(|(m, p)| m == "session/set_mode" && p["modeId"] == "accept-edits")
+    );
+}
+
+#[tokio::test]
+async fn antigravity_plans_and_switches_its_own_mode() {
+    let dir = TempDir::new();
+    let mut agent = fake_agy(&dir);
+    agent.set_mode(Mode::Default);
+    let (ok, seen) = agy_turn(
+        &mut agent,
+        "plan it",
+        Decision::Allow,
+        &CancellationToken::new(),
+    )
+    .await;
+    assert!(ok, "{seen:?}");
+    assert!(seen.contains(&"mode:Plan".to_string()), "{seen:?}");
+    assert!(seen.contains(&"todos:2".to_string()), "{seen:?}");
+    assert_eq!(agent.mode, Mode::Plan);
+}
+
+#[tokio::test]
+async fn antigravity_cancel_stops_the_turn() {
+    let dir = TempDir::new();
+    let mut agent = fake_agy(&dir);
+    let cancel = CancellationToken::new();
+    let (ok, seen) = agy_turn(&mut agent, "slow", Decision::Allow, &cancel).await;
+    assert!(!ok, "{seen:?}");
+    assert!(
+        agy_calls(&dir)
+            .iter()
+            .any(|(m, p)| m == "session/cancel" && p["sessionId"] == "s1")
+    );
+    // The process lives on for the next turn.
+    let (ok, seen) = agy_turn(&mut agent, "ls", Decision::Allow, &CancellationToken::new()).await;
+    assert!(ok, "{seen:?}");
+    assert_eq!(
+        agy_calls(&dir)
+            .iter()
+            .filter(|(m, _)| m == "initialize")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn antigravity_resumes_a_saved_conversation_or_carries_the_chat() {
+    let dir = TempDir::new();
+    let mut agent = fake_agy(&dir);
+    let never = CancellationToken::new();
+    assert!(agy_turn(&mut agent, "ls", Decision::Allow, &never).await.0);
+    let provider = agent.provider.clone();
+
+    // Reopened, it loads its conversation; what it replays is not shown.
+    let mut session = agent.to_session();
+    let mut reopened = Agent::resume(session.clone(), provider.clone());
+    let (ok, seen) = agy_turn(&mut reopened, "ls", Decision::Allow, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(!seen.contains(&"text:replayed".to_string()), "{seen:?}");
+    assert!(
+        agy_calls(&dir)
+            .iter()
+            .any(|(m, p)| m == "session/load" && p["sessionId"] == "s1")
+    );
+    assert_eq!(reopened.to_session().engine_session.as_deref(), Some("s1"));
+
+    // A conversation Antigravity lost starts afresh with the chat's history.
+    session.engine_session = Some("gone".into());
+    let mut lost = Agent::resume(session, provider);
+    let (ok, seen) = agy_turn(&mut lost, "ls again", Decision::Allow, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|s| s.starts_with("notice:Antigravity could not reopen")),
+        "{seen:?}"
+    );
+    let calls = agy_calls(&dir);
+    let (_, prompt) = calls
+        .iter()
+        .rev()
+        .find(|(m, _)| m == "session/prompt")
+        .unwrap();
+    let text = prompt["prompt"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("ls again"), "{text}");
+    assert!(text.contains("This chat ran on another model"), "{text}");
+    assert_ne!(lost.to_session().engine_session.as_deref(), Some("gone"));
+}
+
+#[tokio::test]
+async fn antigravity_signed_out_says_how_to_sign_in() {
+    let dir = TempDir::new();
+    std::fs::write(dir.path().join("signed-out"), "").unwrap();
+    let mut agent = fake_agy(&dir);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assert!(!agent.run_turn("hi", &tx, &CancellationToken::new()).await);
+    drop(tx);
+    let mut errors = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        if let AgentEvent::Error(e) = ev {
+            errors.push(e);
+        }
+    }
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("not signed in") && e.contains("agy login")),
+        "{errors:?}"
+    );
+}
