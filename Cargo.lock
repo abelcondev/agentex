@@ -197,6 +197,7 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "chrono",
+ "futures",
  "gpui-kit",
  "libc",
  "reqwest",

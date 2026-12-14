@@ -690,9 +690,20 @@ impl AgentexApp {
         self.deleting.insert(id.clone());
         session.close();
         cx.spawn(async move |this, cx| {
-            let idle =
-                tokio::time::timeout(std::time::Duration::from_secs(30), session.idle()).await;
-            if idle.is_err() {
+            // This runs on gpui's executor, not inside a tokio runtime:
+            // `tokio::time` panics here (and aborts the app), so the 30s
+            // limit is gpui's timer.
+            let limit = cx
+                .background_executor()
+                .timer(std::time::Duration::from_secs(30));
+            let timed_out = {
+                let idle = std::pin::pin!(session.idle());
+                matches!(
+                    futures::future::select(idle, limit).await,
+                    futures::future::Either::Right(_)
+                )
+            };
+            if timed_out {
                 eprintln!("session {id} did not go idle within 30s; deleting its file anyway");
             }
             // Ending the session loop ends its background agents too.
