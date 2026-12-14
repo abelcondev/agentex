@@ -5,7 +5,6 @@ mod bell;
 mod cards;
 mod composer;
 mod icons;
-mod issue_card;
 mod issues;
 mod keep_current;
 mod launch;
@@ -233,6 +232,9 @@ struct AgentexApp {
     /// checkout change files (`local_edits`), for the composer's chip; read
     /// once per folder, again after a settings change.
     local_edits: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
+    /// Per folder, whether it is its project's main checkout (see
+    /// `local_read_only`); read once per folder.
+    main_checkout: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
     git_header_pending: bool,
     git_menu_pending: bool,
     /// Tasks deleted while their agent still worked: a cancelled turn saves
@@ -241,8 +243,6 @@ struct AgentexApp {
     deleting: std::collections::HashSet<String>,
     /// "New worktree" picked in the open fresh task's composer.
     worktree_draft: Option<task_worktree::WorktreeDraft>,
-    /// The issue (its link) whose worktree is being started from its card.
-    issue_starting: Option<String>,
     /// Task worktrees being checked or removed by Delete.
     ending: std::collections::HashSet<PathBuf>,
     /// Claude Code subagents' worktrees in the listed projects, and the
@@ -473,11 +473,11 @@ impl AgentexApp {
             git_cwd: None,
             git_header: None,
             local_edits: Default::default(),
+            main_checkout: Default::default(),
             git_header_pending: false,
             git_menu_pending: false,
             deleting: Default::default(),
             worktree_draft: None,
-            issue_starting: None,
             ending: Default::default(),
             subagent_worktrees: Vec::new(),
             subagent_tasks: Default::default(),
