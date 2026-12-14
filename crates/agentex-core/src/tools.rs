@@ -299,6 +299,7 @@ pub fn specs() -> Vec<ToolSpec> {
         crate::search::spec(),
         crate::ask::spec(),
         crate::skills::spec(),
+        crate::start_worktree::spec(),
     ]
     .into_iter()
     .chain(crate::plan::specs())
@@ -361,6 +362,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         crate::search::TOOL => s("query"),
         crate::ask::TOOL => crate::ask::summarize(input),
         crate::skills::TOOL => s("skill"),
+        crate::start_worktree::TOOL => crate::start_worktree::summarize(input),
         crate::plan::ENTER_TOOL => String::new(),
         crate::plan::EXIT_TOOL => input["plan"]
             .as_str()

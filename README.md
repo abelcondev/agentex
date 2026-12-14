@@ -111,6 +111,16 @@ read-only, and refuses the rest, telling the model to propose a worktree
 instead. Allowing edits in the local checkout (Settings) makes it a normal
 session.
 
+Asked to work on an issue ("work on #12"), the local chat's agent hands it
+off with its `start_worktree` tool: the app makes a worktree on the issue's
+branch and starts a chat there with the prompt the agent wrote, as the
+Issues pane's "Work on it in a worktree" does, or finds the issue's
+worktree if it has one (never two agents in one worktree). It runs in the
+background; a card in the local chat opens it. Fire and forget: the local
+chat doesn't message or watch it afterwards. The tool is offered only in
+the local chat, on every engine: Claude Code and Antigravity reach it
+through a small MCP server agentex serves on `127.0.0.1` at a secret path.
+
 A prompt can also allow the tool for the rest of the session, or always
 allow matching calls in this project (which saves a rule, see
 [Permission rules](#permission-rules)).

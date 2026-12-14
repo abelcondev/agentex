@@ -349,7 +349,7 @@ fn parse_mode(id: &str) -> Option<Mode> {
 
 /// The ACP `mcpServers` of agentex's servers. Names keep letters, digits,
 /// `-` and `_` (`plugin:kit:db` → `plugin_kit_db`).
-pub fn mcp_servers(servers: &BTreeMap<String, ServerConfig>) -> Value {
+pub fn mcp_servers(servers: &BTreeMap<String, ServerConfig>, bridge: Option<&str>) -> Value {
     let list: Vec<Value> = servers
         .iter()
         .map(|(name, s)| {
@@ -370,6 +370,9 @@ pub fn mcp_servers(servers: &BTreeMap<String, ServerConfig>) -> Value {
                 .collect();
             json!({ "name": name, "command": s.command, "args": s.args, "env": env })
         })
+        .chain(bridge.map(|url| {
+            json!({ "type": "http", "name": crate::bridge::SERVER, "url": url, "headers": [] })
+        }))
         .collect();
     Value::Array(list)
 }
@@ -397,13 +400,17 @@ pub fn translate(name: &str, input: &Value) -> (String, Value) {
             "edit".into(),
             json!({ "path": s("Path"), "old_string": s("Target"), "new_string": s("Replacement") }),
         ),
-        "call_mcp_tool" => (
-            crate::mcp::tool_name(
+        "call_mcp_tool" => {
+            let name = crate::mcp::tool_name(
                 input["ServerName"].as_str().unwrap_or(""),
                 input["ToolName"].as_str().unwrap_or(""),
-            ),
-            input["Arguments"].clone(),
-        ),
+            );
+            let name = crate::bridge::local_name(&name).map_or(name, String::from);
+            (name, input["Arguments"].clone())
+        }
+        other if crate::bridge::local_name(other).is_some() => {
+            (crate::start_worktree::TOOL.into(), input.clone())
+        }
         other => (other.to_string(), input.clone()),
     }
 }
@@ -510,6 +517,9 @@ pub struct Engine {
     session: String,
     /// The MCP servers it was started with; a change starts it again.
     mcp: BTreeMap<String, ServerConfig>,
+    /// The URL of agentex's own MCP server it was started with (see
+    /// [`crate::bridge`]).
+    bridge: Option<String>,
     /// The mode it runs in now.
     mode: Mode,
     /// Its model and thinking level now.
@@ -530,6 +540,7 @@ impl Engine {
         program: &str,
         cwd: &Path,
         mcp: BTreeMap<String, ServerConfig>,
+        bridge: Option<String>,
         resume: Option<&str>,
         append_prompt: &str,
     ) -> Result<(Self, bool)> {
@@ -539,7 +550,7 @@ impl Engine {
         client.initialize(START_TIMEOUT).await?;
         let mut params = json!({
             "cwd": cwd,
-            "mcpServers": mcp_servers(&mcp),
+            "mcpServers": mcp_servers(&mcp, bridge.as_deref()),
             "_meta": { "antigravity": { "systemPrompt": { "append": append_prompt } } },
         });
         let mut resumed = false;
@@ -578,6 +589,7 @@ impl Engine {
             client,
             session,
             mcp,
+            bridge,
             mode: config_value(options, "mode")
                 .as_deref()
                 .and_then(parse_mode)
@@ -730,8 +742,9 @@ impl Agent {
     async fn agy_engine(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) -> Result<()> {
         self.sync_mode();
         let mcp = self.agy_mcp();
+        let bridge = self.bridge_url();
         if let Some(e) = self.agy.as_mut()
-            && (e.client.exited() || e.mcp != mcp)
+            && (e.client.exited() || e.mcp != mcp || e.bridge != bridge)
         {
             self.agy = None;
         }
@@ -741,6 +754,7 @@ impl Agent {
                 &self.provider.base_url,
                 &self.cwd,
                 mcp,
+                bridge,
                 resume.as_deref(),
                 &crate::prompt::antigravity_prompt(),
             )
@@ -831,6 +845,7 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
+        self.ensure_bridge(tx).await;
         self.agy_engine(tx).await?;
         // As for Claude Code: what the model must hear once goes with the
         // prompt, so the system prompt stays the same for every session.
@@ -1184,6 +1199,13 @@ mod tests {
             ("mcp__git_hub__search".into(), json!({"q": 1}))
         );
         assert_eq!(
+            translate(
+                "call_mcp_tool",
+                &json!({"ServerName": "agentex", "ToolName": "start_worktree", "Arguments": {"issue": 2}})
+            ),
+            ("start_worktree".into(), json!({"issue": 2}))
+        );
+        assert_eq!(
             translate("browser", &json!({"url": "u"})),
             ("browser".into(), json!({"url": "u"}))
         );
@@ -1323,13 +1345,18 @@ mod tests {
             },
         );
         assert_eq!(
-            mcp_servers(&servers),
+            mcp_servers(&servers, None),
             json!([{
                 "name": "plugin_kit_db",
                 "command": "db-mcp",
                 "args": ["--ro"],
                 "env": [{"name": "TOKEN", "value": "t"}],
             }])
+        );
+        // The local chat's: agentex's own server, over HTTP.
+        assert_eq!(
+            mcp_servers(&BTreeMap::new(), Some("http://127.0.0.1:1/mcp/s")),
+            json!([{ "type": "http", "name": "agentex", "url": "http://127.0.0.1:1/mcp/s", "headers": [] }])
         );
     }
 

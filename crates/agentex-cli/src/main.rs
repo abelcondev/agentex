@@ -1208,6 +1208,15 @@ async fn show_events(
                 }
                 let _ = reply.send(answers);
             }
+            AgentEvent::StartWorktree { issue, reply, .. } => {
+                // The CLI has no chats to start: the app does that.
+                println!(
+                    "{DIM}start_worktree #{issue}: only the agentex app starts worktree chats{RESET}"
+                );
+                let _ = reply.send(Err(
+                    "worktree chats are started from the agentex app, not the CLI; tell the user to work on the issue there".into(),
+                ));
+            }
             AgentEvent::PlanApproval { plan, reply, .. } => {
                 println!("{CYAN}? the model's plan:{RESET}");
                 for l in plan.lines() {

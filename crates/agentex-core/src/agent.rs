@@ -165,6 +165,16 @@ pub enum AgentEvent {
         plan: String,
         reply: oneshot::Sender<PlanReply>,
     },
+    /// The local chat hands an issue to a worktree chat (start_worktree):
+    /// the UI makes the issue's worktree and starts its chat with `prompt`,
+    /// or finds the one it has, and says where it is. Dropping `reply`
+    /// fails the call.
+    StartWorktree {
+        id: String,
+        issue: u64,
+        prompt: String,
+        reply: oneshot::Sender<Result<crate::start_worktree::Started, String>>,
+    },
     /// The agent changed its own mode (enter_plan_mode, or an approved plan).
     ModeChanged(Mode),
     /// The project declares hooks the user has not trusted yet. Reply
@@ -333,6 +343,9 @@ pub struct Agent {
     pub(crate) claude: Option<crate::claude_code::Engine>,
     /// The `agy acp` process of an Antigravity session, while it runs.
     pub(crate) agy: Option<crate::antigravity::Engine>,
+    /// The MCP server that gives an engine's local chat start_worktree
+    /// (see [`crate::bridge`]), once started.
+    pub(crate) bridge: Option<crate::bridge::Bridge>,
     /// The engine's own id for the conversation (Claude Code's session id),
     /// to resume it.
     pub(crate) engine_session: Option<String>,
@@ -433,6 +446,7 @@ impl Agent {
             memory: None,
             claude: None,
             agy: None,
+            bridge: None,
             engine_session: None,
             claude_state: Default::default(),
             closing: Arc::new(AtomicBool::new(false)),
@@ -1017,6 +1031,32 @@ impl Agent {
                 .get_or_init(|| crate::worktree::is_main_checkout(&self.cwd))
     }
 
+    /// Starts the MCP server that gives a CLI engine start_worktree, in the
+    /// project's local chat only (see [`crate::bridge`]); none elsewhere, or
+    /// if it can't start (said in a notice).
+    pub(crate) async fn ensure_bridge(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        if let Some(b) = &self.bridge {
+            b.send_to(tx);
+            return;
+        }
+        if !self.local_read_only() {
+            return;
+        }
+        match crate::bridge::Bridge::start(tx).await {
+            Ok(b) => self.bridge = Some(b),
+            Err(e) => {
+                let _ = tx.send(AgentEvent::Notice(format!(
+                    "start_worktree is not available to the engine: {e:#}"
+                )));
+            }
+        }
+    }
+
+    /// The URL of [`Self::ensure_bridge`]'s server, if it runs.
+    pub(crate) fn bridge_url(&self) -> Option<String> {
+        self.bridge.as_ref().map(|b| b.url().to_string())
+    }
+
     /// What being the local chat ([`Self::local_read_only`]) says about a
     /// call, before the mode and the rules; `None` when it isn't. The local
     /// chat never asks: whatever the mode, a call runs if it only reads and
@@ -1145,14 +1185,18 @@ impl Agent {
             self.resource_reminders(&mut clock);
             // web_search is offered only with a way to search, which
             // depends on the provider (it can change between turns).
+            // start_worktree only in the project's local chat.
+            let search = crate::search::available(&self.provider, self.search_api.as_ref());
+            let local = self.local_read_only();
             let specs: Vec<ToolSpec>;
-            let tools = if crate::search::available(&self.provider, self.search_api.as_ref()) {
+            let tools = if search && local {
                 &self.specs
             } else {
                 specs = self
                     .specs
                     .iter()
-                    .filter(|s| s.name != crate::search::TOOL)
+                    .filter(|s| search || s.name != crate::search::TOOL)
+                    .filter(|s| local || s.name != crate::start_worktree::TOOL)
                     .cloned()
                     .collect();
                 &specs
@@ -1483,6 +1527,9 @@ impl Agent {
         let o = match mcp_call {
             None if name == crate::ask::TOOL => {
                 tools::finish(ask_user(id, input, tx, cancel).await)
+            }
+            None if name == crate::start_worktree::TOOL => {
+                tools::finish(start_worktree(self.local_read_only(), id, input, tx, cancel).await)
             }
             None if name == crate::plan::ENTER_TOOL => {
                 if self.mode != Mode::Plan {
@@ -2271,6 +2318,36 @@ async fn ask_user(
         a = rx => a.unwrap_or_default(),
     };
     Ok(crate::ask::format_answers(&questions, &answers))
+}
+
+/// Runs start_worktree: has the UI start the issue's worktree chat, or find
+/// the one it has, and waits for where it is. Only in the project's
+/// `local` chat.
+pub(crate) async fn start_worktree(
+    local: bool,
+    id: &str,
+    input: &Value,
+    tx: &mpsc::UnboundedSender<AgentEvent>,
+    cancel: &CancellationToken,
+) -> anyhow::Result<String> {
+    if !local {
+        anyhow::bail!(crate::start_worktree::NOT_LOCAL);
+    }
+    let req = crate::start_worktree::parse(input)?;
+    let (reply, rx) = oneshot::channel();
+    let _ = tx.send(AgentEvent::StartWorktree {
+        id: id.into(),
+        issue: req.issue,
+        prompt: req.prompt,
+        reply,
+    });
+    let started = tokio::select! {
+        _ = cancel.cancelled() => anyhow::bail!("Cancelled by user."),
+        r = rx => r.map_err(|_| anyhow::anyhow!("no app to start the worktree chat in: start_worktree needs the agentex app"))?,
+    };
+    started
+        .map(|s| crate::start_worktree::result_text(&s))
+        .map_err(|e| anyhow::anyhow!("could not start the worktree chat: {e}"))
 }
 
 /// The project checks' state during one turn.

@@ -369,7 +369,7 @@ fn fetch(dir: &Path, req: Request) -> Result<Fetched, String> {
     })
 }
 
-fn args(a: &[&str]) -> Vec<String> {
+pub(crate) fn args(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()
 }
 
@@ -670,6 +670,16 @@ impl AgentexApp {
     /// The agent of the project's worktree for issue `number`, if it has
     /// one still on disk.
     pub(crate) fn issue_worktree(&self, project_key: &Path, number: u64) -> Option<String> {
+        self.issue_worktree_at(project_key, number)
+            .map(|(id, ..)| id)
+    }
+
+    /// [`Self::issue_worktree`]'s agent, with its folder and branch.
+    pub(crate) fn issue_worktree_at(
+        &self,
+        project_key: &Path,
+        number: u64,
+    ) -> Option<(String, PathBuf, String)> {
         self.with_all_sections(false, |s| {
             let rows = s
                 .worktrees
@@ -685,7 +695,21 @@ impl AgentexApp {
                         linked.branch.as_str(),
                     ))
                 });
-            worktree_for(rows, number).map(str::to_string)
+            let id = worktree_for(rows, number)?;
+            let meta = s
+                .worktrees
+                .iter()
+                .flat_map(|g| &g.rows)
+                .find(|r| r.meta.id == id)?
+                .meta;
+            let branch = self
+                .worktrees
+                .info(&meta.cwd)?
+                .linked
+                .as_ref()?
+                .branch
+                .clone();
+            Some((id.to_string(), meta.cwd.clone(), branch))
         })
     }
 
