@@ -4,7 +4,7 @@
 //! keys to the Keychain.
 
 use agentex_core::{
-    Config, ProviderConfig, claude_code,
+    Config, ProviderConfig, antigravity, claude_code,
     config::{self, ApiKind, ModelEntry, keychain},
     model_name::model_display_name,
     provider,
@@ -47,6 +47,51 @@ struct FormModel {
     enabled: bool,
 }
 
+/// A subscription engine's install and login status, as Settings shows it,
+/// whichever engine it is.
+#[derive(Clone, Debug, Default)]
+struct EngineStatus {
+    installed: bool,
+    logged_in: bool,
+    /// One line for the user.
+    summary: String,
+    /// What is left of the account's limits, one line each.
+    quotas: Vec<String>,
+}
+
+impl From<claude_code::Status> for EngineStatus {
+    fn from(s: claude_code::Status) -> Self {
+        Self {
+            installed: s.version.is_some(),
+            logged_in: s.logged_in,
+            summary: s.summary(),
+            quotas: Vec::new(),
+        }
+    }
+}
+
+impl From<antigravity::Status> for EngineStatus {
+    fn from(s: antigravity::Status) -> Self {
+        Self {
+            installed: s.version.is_some(),
+            logged_in: s.logged_in,
+            summary: s.summary(),
+            quotas: s.quotas.iter().map(antigravity::Quota::summary).collect(),
+        }
+    }
+}
+
+/// The engines Settings checks, in the order of the list.
+const ENGINES: [ApiKind; 2] = [ApiKind::ClaudeCode, ApiKind::Antigravity];
+
+/// An engine's executable when the config names none.
+fn default_program(api: ApiKind) -> &'static str {
+    match api {
+        ApiKind::Antigravity => "agy",
+        _ => "claude",
+    }
+}
+
 /// What the right-hand pane shows.
 #[derive(Clone, Copy, PartialEq)]
 enum Pane {
@@ -82,9 +127,10 @@ pub struct ProvidersPage {
     models_state: Models,
     /// Bumped on every fetch so a slow, outdated answer is ignored.
     fetch_gen: u64,
-    /// Claude Code's install and login status; `None` while checking.
-    engine_status: Option<claude_code::Status>,
-    status_gen: u64,
+    /// The engines' install and login status (Claude Code, Antigravity,
+    /// as in [`ENGINES`]); `None` while checking.
+    engine_status: [Option<EngineStatus>; 2],
+    status_gen: [u64; 2],
     message: Option<(String, bool)>,
 }
 
@@ -98,6 +144,7 @@ pub(crate) fn display_name(name: &str) -> String {
     match name {
         "deepseek" => "DeepSeek".into(),
         "claude-code" => "Claude Code".into(),
+        "antigravity" => "Antigravity".into(),
         _ => name.into(),
     }
 }
@@ -149,14 +196,17 @@ impl ProvidersPage {
             model_filter,
             models_state: Models::Idle,
             fetch_gen: 0,
-            engine_status: None,
-            status_gen: 0,
+            engine_status: [None, None],
+            status_gen: [0, 0],
             message: None,
         };
         this.load(Some(current), window, cx);
-        // The list shows whether Claude Code is signed in, whatever is open.
-        if this.api != ApiKind::ClaudeCode {
-            this.check_status(window, cx);
+        // The list shows whether each engine is signed in, whatever is open
+        // (the open one was checked by `load`).
+        for api in ENGINES {
+            if this.api != api {
+                this.check_engine(api, window, cx);
+            }
         }
         this
     }
@@ -215,7 +265,7 @@ impl ProvidersPage {
         self.renaming = None;
         self.models_state = Models::Idle;
         self.fetch_gen += 1;
-        if self.api == ApiKind::ClaudeCode {
+        if self.api.is_engine() {
             self.check_status(window, cx);
         }
         cx.notify();
@@ -233,33 +283,56 @@ impl ProvidersPage {
         cx.notify();
     }
 
-    /// The Claude Code executable: the form's while it is open, else the
+    /// An engine's executable: the form's while it is open, else the
     /// configured one.
-    fn claude_program(&self, cx: &App) -> String {
-        if self.api == ApiKind::ClaudeCode {
+    fn engine_program(&self, api: ApiKind, cx: &App) -> String {
+        if self.api == api {
             return self.base_url.read(cx).value().to_string();
         }
         self.config
             .providers
             .values()
-            .find(|p| p.is_subscription())
-            .map_or_else(|| "claude".into(), |p| p.base_url.clone())
+            .find(|p| p.api == api)
+            .map_or_else(|| default_program(api).into(), |p| p.base_url.clone())
     }
 
-    /// Asks the `claude` CLI whether it is installed and signed in.
+    /// The status of engine `api`; `None` while checking.
+    fn status_of(&self, api: ApiKind) -> Option<&EngineStatus> {
+        let ix = ENGINES.iter().position(|e| *e == api)?;
+        self.engine_status[ix].as_ref()
+    }
+
+    /// Checks the open engine again, or every engine when none is open.
     fn check_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.status_gen += 1;
-        let generation = self.status_gen;
-        self.engine_status = None;
-        let base_url = self.claude_program(cx);
-        let job = self
-            .rt
-            .spawn(async move { claude_code::status(&base_url).await });
+        if self.api.is_engine() {
+            self.check_engine(self.api, window, cx);
+        } else {
+            for api in ENGINES {
+                self.check_engine(api, window, cx);
+            }
+        }
+    }
+
+    /// Asks engine `api`'s CLI whether it is installed and signed in.
+    fn check_engine(&mut self, api: ApiKind, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = ENGINES.iter().position(|e| *e == api) else {
+            return;
+        };
+        self.status_gen[ix] += 1;
+        let generation = self.status_gen[ix];
+        self.engine_status[ix] = None;
+        let base_url = self.engine_program(api, cx);
+        let job = self.rt.spawn(async move {
+            match api {
+                ApiKind::Antigravity => EngineStatus::from(antigravity::status(&base_url).await),
+                _ => EngineStatus::from(claude_code::status(&base_url).await),
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
             let status = job.await.unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
-                if this.status_gen == generation {
-                    this.engine_status = Some(status);
+                if this.status_gen[ix] == generation {
+                    this.engine_status[ix] = Some(status);
                     cx.notify();
                 }
             });
@@ -268,12 +341,20 @@ impl ProvidersPage {
         cx.notify();
     }
 
-    /// Runs `claude auth <action>` in a Terminal window: the CLI's own,
-    /// interactive sign-in; agentex never sees the credentials.
+    /// Runs the open engine's own sign-in or sign-out (`claude auth login`,
+    /// `agy login`) in a Terminal window: the CLI's own, interactive
+    /// sign-in; agentex never sees the credentials.
     fn run_auth(&mut self, action: &str, cx: &mut Context<Self>) {
-        let base_url = self.claude_program(cx);
-        let program = claude_code::program(&base_url);
-        let command = format!("{} auth {action}", shell_quote(program));
+        let base_url = self.engine_program(self.api, cx);
+        let command = match self.api {
+            ApiKind::Antigravity => {
+                format!("{} {action}", shell_quote(antigravity::program(&base_url)))
+            }
+            _ => format!(
+                "{} auth {action}",
+                shell_quote(claude_code::program(&base_url))
+            ),
+        };
         let script = format!(
             "tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell",
             command.replace('\\', "\\\\").replace('"', "\\\"")
@@ -315,7 +396,7 @@ impl ProvidersPage {
 
     fn fetch_models(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let p = self.form_provider(cx);
-        if p.base_url.is_empty() && p.api != ApiKind::ClaudeCode {
+        if p.base_url.is_empty() && !p.api.is_engine() {
             self.models_state = Models::Failed("set a base URL first".into());
             cx.notify();
             return;
@@ -376,7 +457,7 @@ impl ProvidersPage {
     /// provider listed it under. An engine's listed names are not kept: they
     /// would freeze and outrank the names Claude Code itself gives.
     fn saved_name<'a>(&self, m: &'a FormModel) -> Option<&'a str> {
-        if self.api == ApiKind::ClaudeCode {
+        if self.api.is_engine() {
             m.name.as_deref()
         } else {
             m.name.as_deref().or(m.listed.as_deref())
@@ -585,7 +666,7 @@ impl ProvidersPage {
     /// sign-in, grey while that is unknown.
     fn status_color(&self, p: &ProviderConfig, pal: &Palette) -> Hsla {
         if p.is_subscription() {
-            match &self.engine_status {
+            match self.status_of(p.api) {
                 None => pal.faint,
                 Some(s) if s.logged_in => pal.success,
                 Some(_) => pal.warning,
@@ -772,7 +853,7 @@ impl ProvidersPage {
     }
 
     fn render_detail(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let subscription = self.api == ApiKind::ClaudeCode;
+        let subscription = self.api.is_engine();
         let built_in = self.editing.as_deref().is_some_and(config::is_preset);
         let removable = self
             .editing
@@ -904,7 +985,10 @@ impl ProvidersPage {
             body = body.child(field(
                 label("Executable").into_any_element(),
                 Input::new(&self.base_url).into_any_element(),
-                Some("The `claude` CLI that runs the sessions, found in your PATH.".into()),
+                Some(format!(
+                    "The `{}` CLI that runs the sessions, found in your PATH.",
+                    default_program(self.api)
+                )),
             ));
         }
         body = body.child(
@@ -1172,18 +1256,30 @@ impl ProvidersPage {
             .into_any_element()
     }
 
-    /// Claude Code's install and login status, with Sign in / Sign out,
-    /// as a card like ZCode's Coding Plan.
+    /// The open engine's install and login status (and for Antigravity,
+    /// what is left of the account's limits), with Sign in / Sign out, as a
+    /// card like ZCode's Coding Plan.
     fn render_account(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let (text, ok) = match &self.engine_status {
-            None => ("Checking Claude Code…".to_string(), true),
-            Some(s) => (s.summary(), s.logged_in),
+        let status = self.status_of(self.api);
+        let (engine, title, how) = match self.api {
+            ApiKind::Antigravity => (
+                "Antigravity",
+                "Google subscription",
+                "Signing in runs Antigravity's own `agy login` in Terminal; agentex never sees your credentials.",
+            ),
+            _ => (
+                "Claude Code",
+                "Claude subscription",
+                "Signing in runs Claude Code's own `claude auth login` in Terminal; agentex never sees your credentials.",
+            ),
         };
-        let installed = self
-            .engine_status
-            .as_ref()
-            .is_some_and(|s| s.version.is_some());
-        let logged_in = self.engine_status.as_ref().is_some_and(|s| s.logged_in);
+        let (text, ok) = match status {
+            None => (format!("Checking {engine}…"), true),
+            Some(s) => (s.summary.clone(), s.logged_in),
+        };
+        let installed = status.is_some_and(|s| s.installed);
+        let logged_in = status.is_some_and(|s| s.logged_in);
+        let quotas = status.map(|s| s.quotas.clone()).unwrap_or_default();
         h_flex()
             .gap_3()
             .p_4()
@@ -1200,24 +1296,19 @@ impl ProvidersPage {
                         div()
                             .text_base()
                             .font_weight(FontWeight::MEDIUM)
-                            .child("Claude subscription"),
+                            .child(title),
                     )
                     .child(
                         h_flex()
                             .gap_1p5()
                             .items_start()
-                            .child(
-                                div()
-                                    .mt(px(6.))
-                                    .size(px(7.))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .bg(match &self.engine_status {
-                                        None => pal.faint,
-                                        Some(_) if ok => pal.success,
-                                        Some(_) => pal.warning,
-                                    }),
-                            )
+                            .child(div().mt(px(6.)).size(px(7.)).flex_none().rounded_full().bg(
+                                match status {
+                                    None => pal.faint,
+                                    Some(_) if ok => pal.success,
+                                    Some(_) => pal.warning,
+                                },
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -1227,9 +1318,12 @@ impl ProvidersPage {
                                     .child(text),
                             ),
                     )
-                    .child(div().text_xs().text_color(pal.faint).child(
-                        "Signing in runs Claude Code's own `claude auth login` in Terminal; agentex never sees your credentials.",
-                    )),
+                    .children(
+                        quotas
+                            .into_iter()
+                            .map(|q| div().text_xs().text_color(pal.muted).child(q)),
+                    )
+                    .child(div().text_xs().text_color(pal.faint).child(how)),
             )
             .child(
                 Button::new("claude-refresh")
@@ -1237,7 +1331,7 @@ impl ProvidersPage {
                     .small()
                     .icon(IconName::RefreshCw)
                     .tooltip("Check again")
-                    .disabled(self.engine_status.is_none())
+                    .disabled(status.is_none())
                     .on_click(cx.listener(|this, _, window, cx| this.check_status(window, cx))),
             )
             .when(installed && !logged_in, |d| {
@@ -1267,6 +1361,7 @@ fn badge(name: &str, pal: &Palette) -> AnyElement {
     let (bg, fg): (Hsla, Hsla) = match name {
         "deepseek" => (rgb(0x4d6bfe).into(), white),
         "claude-code" => (rgb(0xd97757).into(), white),
+        "antigravity" => (rgb(0x4285f4).into(), white),
         _ => (pal.surface, pal.text),
     };
     let initial = name

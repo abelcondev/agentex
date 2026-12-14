@@ -38,6 +38,12 @@ Delegating:
 - Delegate to a subagent when the work is large and splits into genuinely independent, parallel pieces (a wide multi-file investigation, separate parts of a big change), or when a search would fill your context with file dumps you don't need to keep.
 - Check your own work as you go rather than through subagents: a second agent re-reads what you already know. If one subagent can do the job, use one, and keep spawn counts low.";
 
+/// What agentex adds to Antigravity's system prompt: it has no subagent
+/// tool of its own to delegate to.
+pub fn antigravity_prompt() -> String {
+    PARTNER.to_string()
+}
+
 /// What agentex adds to Claude Code's system prompt.
 pub fn claude_code_prompt() -> String {
     format!("{PARTNER}\n\n{DELEGATING}")

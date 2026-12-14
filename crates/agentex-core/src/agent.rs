@@ -331,6 +331,8 @@ pub struct Agent {
     memory: Option<PathBuf>,
     /// The `claude` process of a Claude Code session, while it runs.
     pub(crate) claude: Option<crate::claude_code::Engine>,
+    /// The `agy acp` process of an Antigravity session, while it runs.
+    pub(crate) agy: Option<crate::antigravity::Engine>,
     /// The engine's own id for the conversation (Claude Code's session id),
     /// to resume it.
     pub(crate) engine_session: Option<String>,
@@ -430,6 +432,7 @@ impl Agent {
             inbox: None,
             memory: None,
             claude: None,
+            agy: None,
             engine_session: None,
             claude_state: Default::default(),
             closing: Arc::new(AtomicBool::new(false)),
@@ -517,14 +520,14 @@ impl Agent {
     }
 
     /// Switches the chat to another provider, model or effort; the
-    /// conversation goes on. Leaving Claude Code ends its process: its own
-    /// conversation would miss the turns run elsewhere, so a later switch
-    /// back starts a fresh one that gets the conversation from the history
-    /// (see [`Self::claude_code_turn`]).
+    /// conversation goes on. Leaving an engine (Claude Code, Antigravity)
+    /// ends its process: its own conversation would miss the turns run
+    /// elsewhere, so a later switch back starts a fresh one that gets the
+    /// conversation from the history (see [`Self::claude_code_turn`]).
     pub fn set_provider(&mut self, provider: ProviderConfig) {
-        use crate::config::ApiKind::ClaudeCode;
-        if self.provider.api == ClaudeCode && provider.api != ClaudeCode {
+        if self.provider.api.is_engine() && provider.api != self.provider.api {
             self.claude = None;
+            self.agy = None;
             self.engine_session = None;
             self.claude_state.background.clear();
         }
@@ -589,6 +592,7 @@ impl Agent {
         self.rewind_notices.clear();
         self.compacted_title.clear();
         self.claude = None;
+        self.agy = None;
         self.engine_session = None;
     }
 
@@ -780,6 +784,9 @@ impl Agent {
         if self.provider.api == crate::config::ApiKind::ClaudeCode {
             return self.run_claude_code(prompt, images, tx, cancel).await;
         }
+        if self.provider.api == crate::config::ApiKind::Antigravity {
+            return self.run_antigravity(prompt, images, tx, cancel).await;
+        }
         let _ = tx.send(AgentEvent::TurnStarted);
         if !images.is_empty() && !self.provider.supports_images() {
             let _ = tx.send(AgentEvent::Error(format!(
@@ -901,8 +908,8 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> bool {
-        if self.provider.api == crate::config::ApiKind::ClaudeCode {
-            return self.claude_code_notifications(tx, cancel).await;
+        if self.provider.api.is_engine() {
+            return self.engine_notifications(tx, cancel).await;
         }
         let _ = tx.send(AgentEvent::TurnStarted);
         let content = self.take_notifications();
@@ -2611,14 +2618,18 @@ impl SessionHandle {
                 }
                 // A mode switch is in the shared cell already.
                 agent.sync_mode();
-                // Claude Code keeps its own conversation: it compacts it
+                // An engine keeps its own conversation: it compacts it
                 // itself, and agentex can't fork or rewind it.
-                if agent.provider.api == crate::config::ApiKind::ClaudeCode {
+                if agent.provider.api.is_engine() {
                     match &cmd {
                         Command::Fork(_) | Command::Rewind { .. } => {
-                            let _ = ev_tx.send(AgentEvent::Error(
-                                "Fork and rewind are not available in Claude Code sessions.".into(),
-                            ));
+                            let engine = match agent.provider.api {
+                                crate::config::ApiKind::Antigravity => "Antigravity",
+                                _ => "Claude Code",
+                            };
+                            let _ = ev_tx.send(AgentEvent::Error(format!(
+                                "Fork and rewind are not available in {engine} sessions."
+                            )));
                             continue;
                         }
                         Command::Compact(instructions) => {
@@ -2630,9 +2641,15 @@ impl SessionHandle {
                             if stop.load(Ordering::SeqCst) {
                                 break;
                             }
-                            agent
-                                .compact_claude_code(instructions.as_deref(), &ev_tx, &token)
-                                .await;
+                            if agent.provider.api == crate::config::ApiKind::Antigravity {
+                                agent
+                                    .compact_antigravity(instructions.as_deref(), &ev_tx, &token)
+                                    .await;
+                            } else {
+                                agent
+                                    .compact_claude_code(instructions.as_deref(), &ev_tx, &token)
+                                    .await;
+                            }
                             continue;
                         }
                         _ => {}
