@@ -15,13 +15,12 @@ use super::*;
 use crate::icons::Lucide;
 use crate::transcript::Item;
 
-/// An issue a `gh issue create` call filed.
+/// An issue a `gh issue create` call filed. Its title comes from
+/// `gh issue view` when it is worked on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FiledIssue {
     pub(crate) url: String,
     pub(crate) number: u64,
-    /// From the call's `--title`; `None` when it isn't a plain word.
-    pub(crate) title: Option<String>,
 }
 
 /// The issues a tool call filed, in order: a `bash` call (agentex's, or
@@ -39,100 +38,57 @@ pub(crate) fn filed_by(item: &Item) -> Vec<FiledIssue> {
     }
 }
 
-/// The issues `command` filed, from its `output`: one per `gh issue create`
-/// whose link is there. The links are the last ones in the output (an
-/// earlier one may be an issue the body mentions). Each gets its call's
-/// `--title` only when every call printed a link: with fewer links, which
-/// call failed can't be told, so the titles are left to `gh issue view`.
+/// The issues `command` filed, from its `output`: when it runs
+/// `gh issue create`, every issue link alone on its line (as gh prints the
+/// new issue's), in order and each once. A link inside other text (an
+/// error, an echoed body) is not one.
 pub(crate) fn filed_issues(command: &str, output: &str) -> Vec<FiledIssue> {
-    let titles = create_titles(command);
-    let links = issue_urls(output);
-    let links = &links[links.len().saturating_sub(titles.len())..];
-    let paired = links.len() == titles.len();
-    links
-        .iter()
-        .zip(titles)
-        .map(|((url, number), title)| FiledIssue {
-            url: url.clone(),
-            number: *number,
-            title: title.filter(|_| paired),
-        })
-        .collect()
+    if !creates_issue(command) {
+        return Vec::new();
+    }
+    let mut filed: Vec<FiledIssue> = Vec::new();
+    for issue in output.lines().filter_map(issue_link) {
+        if !filed.contains(&issue) {
+            filed.push(issue);
+        }
+    }
+    filed
 }
 
-/// The `--title` of each `gh issue create` in `command` (also with flags
-/// before `issue`, such as `gh -R owner/repo issue create`), in order.
-fn create_titles(command: &str) -> Vec<Option<String>> {
+/// Whether `command` runs `gh issue create` (also with flags before
+/// `issue`, such as `gh -R owner/repo issue create`).
+fn creates_issue(command: &str) -> bool {
     let words = shell_words(command);
-    let starts: Vec<usize> = (0..words.len())
-        .filter(|&i| {
-            words[i] == "gh"
-                && words[i + 1..]
-                    .windows(2)
-                    .take(4)
-                    .any(|pair| pair == ["issue", "create"])
-        })
-        .collect();
-    starts
-        .iter()
-        .enumerate()
-        .map(|(k, &start)| {
-            let end = starts.get(k + 1).copied().unwrap_or(words.len());
-            title_in(&words[start..end])
-        })
-        .collect()
+    (0..words.len()).any(|i| {
+        words[i] == "gh"
+            && words[i + 1..]
+                .windows(2)
+                .take(4)
+                .any(|pair| pair == ["issue", "create"])
+    })
 }
 
-/// Every GitHub issue link in `output`
-/// (`https://<host>/<owner>/<repo>/issues/<n>`, as `gh issue create` prints
-/// it), with its number, in order and each once.
-pub(crate) fn issue_urls(output: &str) -> Vec<(String, u64)> {
-    let mut links: Vec<(String, u64)> = Vec::new();
-    let found = output
-        .split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '(' | ')' | '"' | '\''))
-        .filter_map(|token| {
-            let token = token.trim_end_matches(['.', ',', ';', ':']);
-            let rest = token.strip_prefix("https://")?;
-            let parts: Vec<&str> = rest.split('/').collect();
-            match parts[..] {
-                [host, owner, repo, "issues", n]
-                    if !host.is_empty() && !owner.is_empty() && !repo.is_empty() =>
-                {
-                    let number = n.parse().ok().filter(|n| *n > 0)?;
-                    Some((token.to_string(), number))
-                }
-                _ => None,
-            }
-        });
-    for link in found {
-        if !links.contains(&link) {
-            links.push(link);
+/// The issue `line` is the link of (`https://<host>/<owner>/<repo>/issues/<n>`,
+/// alone on the line as `gh issue create` prints it).
+fn issue_link(line: &str) -> Option<FiledIssue> {
+    let url = line.trim();
+    let parts: Vec<&str> = url.strip_prefix("https://")?.split('/').collect();
+    match parts[..] {
+        [host, owner, repo, "issues", n]
+            if !host.is_empty() && !owner.is_empty() && !repo.is_empty() =>
+        {
+            let number = n.parse().ok().filter(|n| *n > 0)?;
+            Some(FiledIssue {
+                url: url.to_string(),
+                number,
+            })
         }
+        _ => None,
     }
-    links
 }
 
-/// The first `--title`/`-t` in the words of a `gh issue create` command,
-/// unquoted; `None` when missing or not plain text (a substitution, a
-/// variable).
-fn title_in(words: &[String]) -> Option<String> {
-    let mut rest = words.iter();
-    while let Some(word) = rest.next() {
-        let value = match word.as_str() {
-            "--title" | "-t" => rest.next().cloned(),
-            w => w.strip_prefix("--title=").map(str::to_string),
-        };
-        if let Some(title) = value {
-            let title = title.trim();
-            let plain = !title.is_empty() && !title.contains("$(") && !title.contains('`');
-            return plain.then(|| title.to_string());
-        }
-    }
-    None
-}
-
-/// A shell command's words, with quotes removed: enough for reading an
-/// argument back, not for running anything.
+/// A shell command's words, with quotes removed: enough for telling what
+/// it runs, not for running anything.
 fn shell_words(command: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -357,12 +313,13 @@ impl AgentexApp {
                 if this.session_id != session {
                     return;
                 }
-                // Without gh's answer, the agent reads the issue itself.
+                // Without gh's answer, the agent reads the issue itself and
+                // the branch is `issue-<n>`.
                 let (title, body, comments) = match viewed {
                     Ok(v) if !v.title.trim().is_empty() => {
                         (v.title, Some(v.body), v.comments.len())
                     }
-                    _ => (issue.title.clone().unwrap_or_default(), None, 0),
+                    _ => (String::new(), None, 0),
                 };
                 let prompt = issues::work_prompt(
                     issue.number,
@@ -389,10 +346,8 @@ impl AgentexApp {
         let existing = self.issue_worktree(&key, issue.number).is_some();
         let starting = self.issue_starting.as_deref() == Some(issue.url.as_str());
         let url = issue.url.clone();
-        let title = issue.title.clone().unwrap_or_else(|| {
-            // "owner/repo" when the title can't be read back from the call.
-            url.split('/').skip(3).take(2).collect::<Vec<_>>().join("/")
-        });
+        // "owner/repo": the title is read when the issue is worked on.
+        let title = url.split('/').skip(3).take(2).collect::<Vec<_>>().join("/");
         let (icon, label, tooltip) = work_button(existing);
         v_flex()
             .id(ElementId::NamedInteger(
@@ -453,135 +408,61 @@ impl AgentexApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{create_titles, filed_issues, issue_branch, issue_urls, worktree_for};
+    use super::{filed_issues, issue_branch, worktree_for};
     use crate::sidebar;
 
     const OUT: &str = "\nCreating issue in abelcondev/agentex\n\nhttps://github.com/abelcondev/agentex/issues/287\n";
 
-    /// The title of a command's only `gh issue create`.
-    fn title_arg(command: &str) -> Option<String> {
-        create_titles(command).into_iter().next().flatten()
+    fn numbers(command: &str, output: &str) -> Vec<u64> {
+        filed_issues(command, output)
+            .iter()
+            .map(|i| i.number)
+            .collect()
     }
 
     #[test]
-    fn the_issue_links_and_numbers_come_from_the_output() {
+    fn the_issue_link_and_number_come_from_the_output() {
+        let filed = filed_issues("gh issue create --title 'Fix it' --body 'Why'", OUT);
+        assert_eq!(filed.len(), 1);
         assert_eq!(
-            issue_urls(OUT),
-            [(
-                "https://github.com/abelcondev/agentex/issues/287".to_string(),
-                287
-            )]
+            filed[0].url,
+            "https://github.com/abelcondev/agentex/issues/287"
         );
-        // Trailing punctuation is not part of a link; each link once.
+        assert_eq!(filed[0].number, 287);
+        // Only a link alone on its line, as gh prints the new issue's.
+        let create = "gh issue create -t x";
         assert_eq!(
-            issue_urls(
-                "see https://github.com/o/r/issues/1, made https://ghe.example.com/o/r/issues/42. \
-                 https://github.com/o/r/issues/1"
-            )
-            .iter()
-            .map(|(_, n)| *n)
-            .collect::<Vec<_>>(),
-            [1, 42]
+            numbers(create, "  https://ghe.example.com/o/r/issues/42  \n"),
+            [42]
         );
-        assert!(issue_urls("https://github.com/o/r/pull/12").is_empty());
-        assert!(issue_urls("https://github.com/o/r/issues/new").is_empty());
-        assert!(issue_urls("nothing here").is_empty());
+        assert!(numbers(create, "see https://github.com/o/r/issues/1 too\n").is_empty());
+        assert!(numbers(create, "https://github.com/o/r/issues/1.\n").is_empty());
+        assert!(numbers(create, "https://github.com/o/r/pull/12\n").is_empty());
+        assert!(numbers(create, "https://github.com/o/r/issues/new\n").is_empty());
+        assert!(numbers(create, "could not create").is_empty());
     }
 
     #[test]
     fn only_gh_issue_create_files_an_issue() {
-        let filed = filed_issues("gh issue create --title 'Fix it' --body 'Why'", OUT);
-        assert_eq!(filed.len(), 1);
-        assert_eq!(filed[0].number, 287);
-        assert_eq!(filed[0].title.as_deref(), Some("Fix it"));
-        assert_eq!(
-            filed_issues("gh -R o/r issue create -t x -b y", OUT).len(),
-            1
-        );
-        assert_eq!(
-            filed_issues("cd repo && gh issue create -t x -b y", OUT).len(),
-            1
-        );
-        assert!(filed_issues("gh issue view 287", OUT).is_empty());
-        assert!(filed_issues("echo gh issue list", OUT).is_empty());
-        assert!(filed_issues("echo 'gh issue create'", OUT).is_empty());
-        assert!(filed_issues("gh issue create -t x", "could not create").is_empty());
-        // The new issue's link is the last one: the body may mention others.
-        let filed = filed_issues(
-            "gh issue create -t x",
-            "see https://github.com/o/r/issues/1\nhttps://github.com/o/r/issues/42\n",
-        );
-        assert_eq!(filed.iter().map(|i| i.number).collect::<Vec<_>>(), [42]);
+        assert_eq!(numbers("gh -R o/r issue create -t x -b y", OUT), [287]);
+        assert_eq!(numbers("cd repo && gh issue create -t x -b y", OUT), [287]);
+        assert!(numbers("gh issue view 287", OUT).is_empty());
+        assert!(numbers("echo gh issue list", OUT).is_empty());
+        assert!(numbers("echo 'gh issue create'", OUT).is_empty());
     }
 
     #[test]
     fn one_command_files_several_issues() {
         let command = "gh issue create --title \"First\" --body \"$(cat <<'EOF'\nSee #1\nEOF\n)\" && \
-                       gh issue create -t 'Second: two' -b y && \
+                       gh issue create -t 'Second' -b y && \
                        gh -R abelcondev/agentex issue create --title=Third --body z";
         let output = "https://github.com/abelcondev/agentex/issues/297\n\
+                      Warning: see https://github.com/abelcondev/agentex/issues/1\n\
                       https://github.com/abelcondev/agentex/issues/298\n\
+                      https://github.com/abelcondev/agentex/issues/297\n\
                       https://github.com/abelcondev/agentex/issues/299\n";
-        let filed = filed_issues(command, output);
-        assert_eq!(
-            filed
-                .iter()
-                .map(|i| (i.number, i.title.as_deref()))
-                .collect::<Vec<_>>(),
-            [
-                (297, Some("First")),
-                (298, Some("Second: two")),
-                (299, Some("Third"))
-            ]
-        );
-        assert_eq!(
-            filed[2].url,
-            "https://github.com/abelcondev/agentex/issues/299"
-        );
-        // A call failed: which one can't be told, so no title is guessed.
-        let filed = filed_issues(
-            command,
-            "https://github.com/abelcondev/agentex/issues/297\n",
-        );
-        assert_eq!(
-            filed
-                .iter()
-                .map(|i| (i.number, i.title.as_deref()))
-                .collect::<Vec<_>>(),
-            [(297, None)]
-        );
-        let filed = filed_issues(
-            "gh issue create -t A -b x; gh issue create -t B -b y",
-            "could not create\nhttps://github.com/o/r/issues/42\n",
-        );
-        assert_eq!(
-            filed
-                .iter()
-                .map(|i| (i.number, i.title.as_deref()))
-                .collect::<Vec<_>>(),
-            [(42, None)]
-        );
-    }
-
-    #[test]
-    fn the_title_is_read_from_the_command() {
-        assert_eq!(
-            title_arg(r#"gh issue create --title "Don't \"crash\" on delete" --body x"#).as_deref(),
-            Some(r#"Don't "crash" on delete"#)
-        );
-        assert_eq!(
-            title_arg("gh issue create -t 'Sidebar: Worktrees' -b y").as_deref(),
-            Some("Sidebar: Worktrees")
-        );
-        assert_eq!(
-            title_arg("gh issue create --title=Plain --body y").as_deref(),
-            Some("Plain")
-        );
-        // A heredoc body after the title does not get in the way.
-        let heredoc = "gh issue create --title \"Fix it\" --body \"$(cat <<'EOF'\nWhy\nEOF\n)\"";
-        assert_eq!(title_arg(heredoc).as_deref(), Some("Fix it"));
-        assert_eq!(title_arg("gh issue create --title \"$(cat t)\""), None);
-        assert_eq!(title_arg("gh issue create --body x"), None);
+        // In order, each once; the link inside text is none.
+        assert_eq!(numbers(command, output), [297, 298, 299]);
     }
 
     #[test]
