@@ -572,21 +572,18 @@ pub(crate) fn label_color(hex: &str) -> Option<Hsla> {
         .map(|c| rgb(c).into())
 }
 
-/// What "Work on this" puts in the composer.
-pub(crate) fn work_prompt(issue: &Issue, body: Option<&str>, comments: usize) -> String {
-    let mut text = format!("Work on GitHub issue #{}: {}", issue.number, issue.title);
+/// What "Work on this" puts in the composer, and the first prompt of an
+/// issue's worktree.
+pub(crate) fn work_prompt(number: u64, title: &str, body: Option<&str>, comments: usize) -> String {
+    let mut text = format!("Work on GitHub issue #{number}: {title}");
     match body.filter(|b| !b.is_empty()) {
         Some(body) => text.push_str(&format!("\n\n{body}")),
-        None => text.push_str(&format!(
-            "\n\nRead it with `gh issue view {}`.",
-            issue.number
-        )),
+        None => text.push_str(&format!("\n\nRead it with `gh issue view {number}`.")),
     }
     if comments > 0 {
         text.push_str(&format!(
-            "\n\nIt has {comments} comment{}: `gh issue view {} --comments`.",
+            "\n\nIt has {comments} comment{}: `gh issue view {number} --comments`.",
             if comments == 1 { "" } else { "s" },
-            issue.number
         ));
     }
     text
@@ -765,7 +762,8 @@ impl AgentexApp {
             .as_ref()
             .filter(|o| o.number == issue.number);
         let text = work_prompt(
-            issue,
+            issue.number,
+            &issue.title,
             opened.and_then(|o| o.body.as_deref()),
             opened.map_or(0, |o| o.comments),
         );
@@ -1452,11 +1450,11 @@ mod tests {
     fn work_prompt_carries_the_issue() {
         let i = issue(7);
         assert_eq!(
-            work_prompt(&i, Some("Fix it"), 2),
+            work_prompt(i.number, &i.title, Some("Fix it"), 2),
             "Work on GitHub issue #7: Issue 7\n\nFix it\n\nIt has 2 comments: `gh issue view 7 --comments`."
         );
         assert_eq!(
-            work_prompt(&i, None, 0),
+            work_prompt(i.number, &i.title, None, 0),
             "Work on GitHub issue #7: Issue 7\n\nRead it with `gh issue view 7`."
         );
     }
