@@ -40,21 +40,22 @@ pub(crate) fn filed_by(item: &Item) -> Vec<FiledIssue> {
 }
 
 /// The issues `command` filed, from its `output`: one per `gh issue create`
-/// whose link is there, each with its own `--title`. The links are the last
-/// ones in the output (an earlier one may be an issue the body mentions);
-/// with fewer links than calls, the first calls are the ones that filed
-/// them (as in `a && b`).
+/// whose link is there. The links are the last ones in the output (an
+/// earlier one may be an issue the body mentions). Each gets its call's
+/// `--title` only when every call printed a link: with fewer links, which
+/// call failed can't be told, so the titles are left to `gh issue view`.
 pub(crate) fn filed_issues(command: &str, output: &str) -> Vec<FiledIssue> {
     let titles = create_titles(command);
     let links = issue_urls(output);
     let links = &links[links.len().saturating_sub(titles.len())..];
+    let paired = links.len() == titles.len();
     links
         .iter()
         .zip(titles)
         .map(|((url, number), title)| FiledIssue {
             url: url.clone(),
             number: *number,
-            title,
+            title: title.filter(|_| paired),
         })
         .collect()
 }
@@ -292,7 +293,8 @@ impl AgentexApp {
     }
 
     /// Makes a task worktree in `project` on issue `number`'s branch (named
-    /// after its `title`) and starts its agent with `prompt`.
+    /// after its `title`) and starts its agent with `prompt`; opens the
+    /// issue's worktree instead when one was made meanwhile.
     pub(crate) fn make_issue_worktree(
         &mut self,
         project: PathBuf,
@@ -302,6 +304,9 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.open_issue_worktree(number, cx) {
+            return;
+        }
         self.new_worktree_task(Some(project), window, cx);
         if let Some(draft) = self.worktree_draft_mut() {
             draft.branch = Some(issue_branch(number, title));
@@ -533,7 +538,7 @@ mod tests {
             filed[2].url,
             "https://github.com/abelcondev/agentex/issues/299"
         );
-        // The second call failed: only the first filed an issue.
+        // A call failed: which one can't be told, so no title is guessed.
         let filed = filed_issues(
             command,
             "https://github.com/abelcondev/agentex/issues/297\n",
@@ -543,7 +548,18 @@ mod tests {
                 .iter()
                 .map(|i| (i.number, i.title.as_deref()))
                 .collect::<Vec<_>>(),
-            [(297, Some("First"))]
+            [(297, None)]
+        );
+        let filed = filed_issues(
+            "gh issue create -t A -b x; gh issue create -t B -b y",
+            "could not create\nhttps://github.com/o/r/issues/42\n",
+        );
+        assert_eq!(
+            filed
+                .iter()
+                .map(|i| (i.number, i.title.as_deref()))
+                .collect::<Vec<_>>(),
+            [(42, None)]
         );
     }
 

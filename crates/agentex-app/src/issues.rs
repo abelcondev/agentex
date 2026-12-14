@@ -812,13 +812,22 @@ impl AgentexApp {
             self.side.expanded = false;
         }
         match self.work_on_for(issue.number) {
-            WorkOn::Composer => self.input.update(cx, |s, cx| {
-                s.set_value(text, window, cx);
-                s.focus(window, cx);
-            }),
+            WorkOn::Composer => {
+                // A fresh chat set to make a worktree: its branch is the
+                // issue's, so the issue's card finds it.
+                if let Some(draft) = self.worktree_draft_mut() {
+                    draft.branch = Some(issue_card::issue_branch(issue.number, &issue.title));
+                }
+                self.input.update(cx, |s, cx| {
+                    s.set_value(text, window, cx);
+                    s.focus(window, cx);
+                })
+            }
             WorkOn::OpenWorktree => {
                 self.open_issue_worktree(issue.number, cx);
             }
+            // An issue card is already making one: that one does.
+            WorkOn::MakeWorktree if self.issue_starting.is_some() => {}
             WorkOn::MakeWorktree => {
                 let (project, _) = self.chat_project();
                 self.make_issue_worktree(project, issue.number, &issue.title, text, window, cx);
@@ -1214,13 +1223,16 @@ impl AgentexApp {
             );
         let url = issue.url.clone();
         let work = issue.clone();
-        let (work_icon, work_label) = match self.work_on_for(issue.number) {
+        let action = self.work_on_for(issue.number);
+        let (work_icon, work_label) = match action {
             WorkOn::Composer => (Lucide::Sparkles, "Work on this"),
             action => {
                 let (icon, label, _) = issue_card::work_button(action == WorkOn::OpenWorktree);
                 (icon, label)
             }
         };
+        // An issue card is making a worktree: wait for it.
+        let starting = action == WorkOn::MakeWorktree && self.issue_starting.is_some();
         // The status only shows: the agent moves it as it works.
         let mark = issue_mark(&issue, &statuses);
         let color = mark_color(mark, cx);
@@ -1261,6 +1273,8 @@ impl AgentexApp {
                     .px_4()
                     .icon(work_icon)
                     .label(work_label)
+                    .loading(starting)
+                    .disabled(starting)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.work_on_issue(&work, window, cx)
                     })),
