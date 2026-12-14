@@ -827,8 +827,7 @@ impl AgentexApp {
             let reply = if command == "/mode" {
                 let r = slash::mode(self.mode, args);
                 if let Some(m) = r.switch {
-                    self.mode = m;
-                    self.session.send(Command::SetMode(m));
+                    self.switch_mode(m);
                 }
                 r.text
             } else if command != "/model" {
@@ -1107,6 +1106,10 @@ impl AgentexApp {
         transcript::apply(&mut self.items, &mut live, &ev, cx);
         (self.running, self.turn_failed, self.turn_started) =
             (live.running, live.failed, live.started);
+        // A mode switch may have answered a card: the call goes on.
+        if !self.pending.is_empty() {
+            self.drop_answered_cards();
+        }
         match ev {
             AgentEvent::TurnStarted => self.note_turn(true),
             AgentEvent::FollowupSent { id, text, .. } => {
@@ -1545,9 +1548,7 @@ impl AgentexApp {
     }
 
     fn cycle_mode(&mut self, cx: &mut Context<Self>) {
-        self.mode = self.mode.next();
-        self.session.send(Command::SetMode(self.mode));
-        cx.notify();
+        self.set_mode(self.mode.next(), cx);
     }
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {

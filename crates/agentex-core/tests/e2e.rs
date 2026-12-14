@@ -5149,3 +5149,124 @@ async fn a_chat_switches_between_an_api_provider_and_claude_code_both_ways() {
         assert!(body.contains(said), "{said} missing: {body}");
     }
 }
+
+// --- Switching the mode while a turn runs ----------------------------------
+
+/// Runs `prompt` in a session; at the first permission card it switches the
+/// mode to `to` and leaves the card unanswered (any later card is denied).
+/// Returns the events and whether the first card was answered for the user.
+async fn switch_mode_at_first_card(agent: Agent, prompt: &str, to: Mode) -> (Vec<String>, bool) {
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt(prompt.into()));
+    let mut events = Vec::new();
+    let mut first: Option<tokio::sync::oneshot::Sender<Decision>> = None;
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("the turn ended")
+            .expect("the session lives");
+        let desc = describe(&ev);
+        if let AgentEvent::PermissionRequest { reply, .. } = ev {
+            if first.is_none() {
+                first = Some(reply);
+                session.send(Command::SetMode(to));
+            } else {
+                let _ = reply.send(Decision::Deny);
+            }
+        }
+        if let Some(d) = desc {
+            let end = d == "turn_ended";
+            events.push(d);
+            if end {
+                break;
+            }
+        }
+    }
+    // The session's mode is the one set, once the turn is over too.
+    let (tx, mode) = tokio::sync::oneshot::channel();
+    session.send(Command::Current(tx));
+    assert_eq!(mode.await.unwrap().0, to);
+    let answered = first.is_some_and(|r| r.is_closed());
+    (events, answered)
+}
+
+fn asks(events: &[String]) -> usize {
+    events.iter().filter(|e| e.starts_with("ask:")).count()
+}
+
+#[tokio::test]
+async fn native_switch_to_full_access_mid_turn_allows_the_open_card_and_the_rest() {
+    let dir = TempDir::new();
+    let mock = mock_calls(&[
+        ("bash", r#"{"command":"echo one"}"#),
+        ("bash", r#"{"command":"echo two"}"#),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (events, answered) = switch_mode_at_first_card(agent, "go", Mode::Bypass).await;
+    assert!(answered, "{events:?}");
+    assert_eq!(asks(&events), 1, "{events:?}");
+    assert!(events.contains(&"ok:one\n".to_string()), "{events:?}");
+    assert!(events.contains(&"ok:two\n".to_string()), "{events:?}");
+}
+
+#[tokio::test]
+async fn native_switch_to_accept_edits_mid_turn_allows_an_open_edit_card_only() {
+    let dir = TempDir::new();
+    let mock = mock_calls(&[
+        ("write", r#"{"path":"a.txt","content":"hi\n"}"#),
+        ("bash", r#"{"command":"echo two"}"#),
+    ])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (events, answered) = switch_mode_at_first_card(agent, "go", Mode::AcceptEdits).await;
+    assert!(answered, "{events:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+        "hi\n"
+    );
+    // Accept edits still asks about a command (denied here).
+    assert_eq!(asks(&events), 2, "{events:?}");
+    assert!(!events.contains(&"ok:two\n".to_string()), "{events:?}");
+}
+
+#[tokio::test]
+async fn native_switch_to_accept_edits_mid_turn_leaves_a_command_card_waiting() {
+    let dir = TempDir::new();
+    let mock = mock_calls(&[("bash", r#"{"command":"echo one"}"#)]).await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("go".into()));
+    let reply = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
+            .await
+            .expect("a card")
+            .expect("the session lives");
+        if let AgentEvent::PermissionRequest { reply, .. } = ev {
+            break reply;
+        }
+    };
+    session.send(Command::SetMode(Mode::AcceptEdits));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!reply.is_closed(), "a command still needs the user");
+    reply.send(Decision::Allow).unwrap();
+}
+
+#[tokio::test]
+async fn claude_code_switch_to_full_access_mid_turn_takes_at_once() {
+    let dir = TempDir::new();
+    let agent = mode_claude(&dir, Mode::Default);
+    let (events, answered) = switch_mode_at_first_card(agent, "twice", Mode::Bypass).await;
+    assert!(answered, "{events:?}");
+    // The open card was the only one, and Claude Code was told the new
+    // mode before its next call.
+    assert_eq!(asks(&events), 1, "{events:?}");
+    assert!(
+        events.contains(&"ok:mode=default".to_string()),
+        "{events:?}"
+    );
+    assert!(
+        events.contains(&"ok:mode=bypassPermissions".to_string()),
+        "{events:?}"
+    );
+}

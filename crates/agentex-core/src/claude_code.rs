@@ -1675,6 +1675,7 @@ impl Agent {
 
     /// Starts the process if needed, or again if the model or effort changed.
     async fn claude_engine(&mut self) -> Result<&mut Engine> {
+        self.sync_mode();
         let options = self.claude_options();
         // A restart ends its background tasks: it waits until they are done
         // (and the turn about them is over).
@@ -1698,15 +1699,24 @@ impl Agent {
             self.claude_state.generation += 1;
             self.claude = Some(engine);
         }
+        self.claude_push_mode().await?;
+        Ok(self.claude.as_mut().expect("started above"))
+    }
+
+    /// Tells the process the session's mode if it runs in another one. Its
+    /// response is read with the other messages and ignored, so this is
+    /// safe in the middle of a turn.
+    async fn claude_push_mode(&mut self) -> Result<()> {
         let mode = self.mode;
-        let engine = self.claude.as_mut().expect("started above");
-        if engine.mode != mode {
+        if let Some(engine) = self.claude.as_mut()
+            && engine.mode != mode
+        {
             engine
                 .request(json!({ "subtype": "set_permission_mode", "mode": mode_flag(mode) }))
                 .await?;
             engine.mode = mode;
         }
-        Ok(engine)
+        Ok(())
     }
 
     /// Tells Claude Code about the background shells that ended, in a turn
@@ -1911,7 +1921,19 @@ impl Agent {
     ) -> Result<bool> {
         let mut interrupted = false;
         let mut deadline: Option<tokio::time::Instant> = None;
+        // The user may switch the mode while the turn runs: Claude Code is
+        // told at once, so its own checks (acceptEdits, plan, bypass) follow.
+        // Subscribed before the first sync, so no switch falls in between.
+        let mut modes = self.mode_cell.subscribe();
+        let mut mode_changed = true;
         loop {
+            // Also after a message is handled: a card the switch answered
+            // is followed by the new mode before anything else is read.
+            if std::mem::take(&mut mode_changed) || modes.has_changed().unwrap_or(false) {
+                modes.mark_unchanged();
+                self.sync_mode();
+                self.claude_push_mode().await?;
+            }
             if let Some(msg) = first.take() {
                 if let Some(done) = self.claude_message(&msg, turn, cancel).await? {
                     return Ok(done && !interrupted);
@@ -1961,6 +1983,10 @@ impl Agent {
                     self.claude = None;
                     self.claude_state.background.clear();
                     return Ok(false);
+                }
+                Ok(()) = modes.changed() => {
+                    mode_changed = true;
+                    continue;
                 }
                 line = engine.lines.recv() => line,
             };
@@ -2358,6 +2384,9 @@ impl Agent {
             _ => {}
         }
         let (name, shown) = translate(req["tool_name"].as_str().unwrap_or(""), &input);
+        // Subscribed before the sync, so no switch falls in between.
+        let mut modes = self.mode_cell.subscribe();
+        self.sync_mode();
         // Bypass never asks, as in agentex's own loop, even where Claude Code
         // would (its own safety checks, a mode change it has not applied).
         if self.mode == Mode::Bypass || self.task_allows(&name, &shown) {
@@ -2373,9 +2402,25 @@ impl Agent {
             project_rules: suggested_rules(suggestions),
             reply,
         });
-        let decision = tokio::select! {
-            _ = cancel.cancelled() => Decision::Deny,
-            d = rx => d.unwrap_or(Decision::Deny),
+        let mut rx = rx;
+        let decision = loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break Decision::Deny,
+                d = &mut rx => break d.unwrap_or(Decision::Deny),
+                // The user switched the mode while the card is open: one
+                // that allows the call answers it. The turn's read loop
+                // tells Claude Code the new mode.
+                Ok(()) = modes.changed() => {
+                    self.sync_mode();
+                    let edit = crate::tools::kind(&name) == crate::tools::ToolKind::Edit;
+                    if self.mode == Mode::Bypass
+                        || (self.mode == Mode::AcceptEdits && edit)
+                        || self.task_allows(&name, &shown)
+                    {
+                        break Decision::Allow;
+                    }
+                }
+            }
         };
         match decision {
             Decision::Allow => json!({ "behavior": "allow", "updatedInput": input }),

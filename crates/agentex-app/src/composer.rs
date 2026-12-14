@@ -108,10 +108,44 @@ impl AgentexApp {
         .detach();
     }
 
+    /// Switches the session's mode, at once even while a turn runs.
     pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        self.switch_mode(mode);
+        cx.notify();
+    }
+
+    pub(crate) fn switch_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.session.send(Command::SetMode(mode));
-        cx.notify();
+        // Full access answers the tool calls waiting for the user: that is
+        // what switching to it means. (The session answers them too, and
+        // those another mode allows; see `drop_answered_cards`.)
+        if mode == Mode::Bypass {
+            let mut kept = std::collections::VecDeque::new();
+            for p in self.pending.drain(..) {
+                match p.reply {
+                    PermissionReply::Tool(reply) => {
+                        let _ = reply.send(Decision::Allow);
+                    }
+                    PermissionReply::HookTrust(_) => kept.push_back(p),
+                }
+            }
+            self.pending = kept;
+            self.card_row = 0;
+        }
+        self.drop_answered_cards();
+    }
+
+    /// Drops the permission cards nobody waits for any more: the session
+    /// answered them (a mode switch allowed the call) or stopped waiting.
+    pub(crate) fn drop_answered_cards(&mut self) {
+        let before = self.pending.len();
+        self.pending.retain(|p| !p.reply.is_closed());
+        if self.pending.len() != before {
+            self.card_row = 0;
+            self.focus_permission =
+                !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
+        }
     }
 
     /// Switches to another provider's model, as `/model <provider>` does.
