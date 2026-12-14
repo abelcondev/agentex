@@ -27,6 +27,7 @@ icon_assets!(
         Braces,
         FileCode,
         Pencil,
+        PencilOff,
         Trash,
         ListFilter,
         Paperclip,

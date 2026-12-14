@@ -1690,7 +1690,7 @@ impl Agent {
                 &self.provider.base_url,
                 &self.cwd,
                 options,
-                self.mode,
+                self.claude_mode(),
                 self.engine_session.as_deref(),
             )
             .await?;
@@ -1703,11 +1703,26 @@ impl Agent {
         Ok(self.claude.as_mut().expect("started above"))
     }
 
+    /// The mode Claude Code runs in for the session's: the same, except in
+    /// the project's local chat ([`Agent::local_read_only`]), where Full
+    /// access and Accept edits run as `default`. In those modes Claude Code
+    /// would run edits (and, in bypassPermissions, everything) without a
+    /// `can_use_tool` request, so agentex could not refuse them; in
+    /// `default` every edit and every shell command it doesn't know to be
+    /// read-only comes to [`Agent::claude_permission`], which answers as
+    /// the session's own mode would, local checks first.
+    pub(crate) fn claude_mode(&self) -> Mode {
+        match self.mode {
+            Mode::Bypass | Mode::AcceptEdits if self.local_read_only() => Mode::Default,
+            mode => mode,
+        }
+    }
+
     /// Tells the process the session's mode if it runs in another one. Its
     /// response is read with the other messages and ignored, so this is
     /// safe in the middle of a turn.
     async fn claude_push_mode(&mut self) -> Result<()> {
-        let mode = self.mode;
+        let mode = self.claude_mode();
         if let Some(engine) = self.claude.as_mut()
             && engine.mode != mode
         {
@@ -2079,8 +2094,11 @@ impl Agent {
             // Claude Code changed its own mode (EnterPlanMode, an approved
             // plan).
             "system" if msg["subtype"] == "status" => {
+                // Its report of the mode agentex gave it for the session's
+                // (see `claude_mode`) is no change.
                 if let Some(mode) = msg["permissionMode"].as_str().and_then(parse_mode)
                     && mode != self.mode
+                    && mode != self.claude_mode()
                 {
                     self.set_mode(mode);
                     if let Some(e) = self.claude.as_mut() {
@@ -2387,19 +2405,34 @@ impl Agent {
         // Subscribed before the sync, so no switch falls in between.
         let mut modes = self.mode_cell.subscribe();
         self.sync_mode();
+        // The project's local chat first, whatever the mode: an edit is
+        // refused, and a command that isn't known to only read is asked
+        // about once, with no rule to remember.
+        let local = match self.local_verdict(&name, &shown) {
+            Some(crate::agent::Verdict::Deny(reason)) => {
+                return json!({ "behavior": "deny", "message": reason });
+            }
+            Some(_) => true,
+            None => false,
+        };
         // Bypass never asks, as in agentex's own loop, even where Claude Code
         // would (its own safety checks, a mode change it has not applied).
-        if self.mode == Mode::Bypass || self.task_allows(&name, &shown) {
+        if !local && (self.mode == Mode::Bypass || self.task_allows(&name, &shown)) {
             return json!({ "behavior": "allow", "updatedInput": input });
         }
         let suggestions = &req["permission_suggestions"];
+        let rules = if local {
+            Vec::new()
+        } else {
+            suggested_rules(suggestions)
+        };
         let (reply, rx) = oneshot::channel();
         let _ = tx.send(AgentEvent::PermissionRequest {
             tool: name.clone(),
             summary: crate::tools::summarize_in(&name, &shown, &self.cwd),
             diff: crate::diff::for_call(&name, &shown, &self.cwd),
-            allow_always: !suggested_rules(suggestions).is_empty(),
-            project_rules: suggested_rules(suggestions),
+            allow_always: !rules.is_empty(),
+            project_rules: rules,
             reply,
         });
         let mut rx = rx;
@@ -2410,7 +2443,7 @@ impl Agent {
                 // The user switched the mode while the card is open: one
                 // that allows the call answers it. The turn's read loop
                 // tells Claude Code the new mode.
-                Ok(()) = modes.changed() => {
+                Ok(()) = modes.changed(), if !local => {
                     self.sync_mode();
                     let edit = crate::tools::kind(&name) == crate::tools::ToolKind::Edit;
                     if self.mode == Mode::Bypass
@@ -2424,6 +2457,10 @@ impl Agent {
         };
         match decision {
             Decision::Allow => json!({ "behavior": "allow", "updatedInput": input }),
+            // Nothing is remembered for a local chat's command.
+            Decision::AllowAlways | Decision::AllowProject if local => {
+                json!({ "behavior": "allow", "updatedInput": input })
+            }
             Decision::AllowAlways => json!({
                 "behavior": "allow",
                 "updatedInput": input,
@@ -2433,6 +2470,10 @@ impl Agent {
                 "behavior": "allow",
                 "updatedInput": input,
                 "updatedPermissions": rule_updates(suggestions, "localSettings"),
+            }),
+            Decision::Deny if local => json!({
+                "behavior": "deny",
+                "message": format!("The user denied this tool call. {}", crate::agent::LOCAL_COMMAND_NOTE),
             }),
             Decision::Deny => json!({
                 "behavior": "deny",
@@ -2817,6 +2858,35 @@ mod tests {
         assert_eq!(s.version, None);
         assert!(s.error.is_some());
         assert!(!s.logged_in);
+    }
+
+    #[test]
+    fn a_local_chat_never_runs_claude_code_where_it_skips_asking() {
+        let dir = std::env::temp_dir().join(format!("agentex-cc-local-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (main_dir, wt) = crate::worktree::task_fixture(&dir);
+        let claude = crate::config::ProviderConfig::new(
+            "cc",
+            crate::config::ApiKind::ClaudeCode,
+            "",
+            "opus",
+        );
+        let mut local = Agent::new(claude.clone(), main_dir);
+        let mut task = Agent::new(claude, wt);
+        for (mode, there) in [
+            (Mode::Default, Mode::Default),
+            (Mode::AcceptEdits, Mode::Default),
+            (Mode::Plan, Mode::Plan),
+            (Mode::Bypass, Mode::Default),
+        ] {
+            local.set_mode(mode);
+            task.set_mode(mode);
+            assert_eq!(local.claude_mode(), there, "{mode:?}");
+            assert_eq!(task.claude_mode(), mode);
+        }
+        local.permissions.local_edits = true;
+        assert_eq!(local.claude_mode(), Mode::Bypass);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
