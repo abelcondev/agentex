@@ -589,6 +589,44 @@ pub(crate) fn work_prompt(number: u64, title: &str, body: Option<&str>, comments
     text
 }
 
+/// The branch an issue's worktree gets: its title's slug, then its number
+/// (`fix-the-login-bug-287`), which the sidebar reads back as the issue.
+pub(crate) fn issue_branch(number: u64, title: &str) -> String {
+    let name = if title.split_whitespace().next().is_some() {
+        agentex_core::worktree::slug(title)
+    } else {
+        "issue".into()
+    };
+    format!("{name}-{number}")
+}
+
+/// Whether a worktree's agent (its session `title` and `branch`) is for
+/// issue `number`: the issue the sidebar shows for it.
+fn names_issue(title: &str, branch: &str, number: u64) -> bool {
+    sidebar::issue_number(title, branch) == Some(number)
+}
+
+/// The first of `rows` (session id, title, branch) whose worktree is for
+/// issue `number`.
+pub(crate) fn worktree_for<'a>(
+    rows: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    number: u64,
+) -> Option<&'a str> {
+    rows.into_iter()
+        .find(|(_, title, branch)| names_issue(title, branch, number))
+        .map(|(id, ..)| id)
+}
+
+/// The icon and label of "Work on this" when it works on the issue in a
+/// worktree: opening the issue's `existing` one, or making one.
+pub(crate) fn work_button(existing: bool) -> (Lucide, &'static str) {
+    if existing {
+        (Lucide::FolderGit, "Open its worktree")
+    } else {
+        (Lucide::GitBranch, "Work on it in a worktree")
+    }
+}
+
 /// Whether a chat is the project's local chat, which doesn't change files,
 /// as its agent decides it (`Agent::local_read_only`): it runs on the
 /// project's `main_checkout` (not a linked worktree, not outside git), and
@@ -609,8 +647,8 @@ pub(crate) enum WorkOn {
 }
 
 /// What "Work on this" does: in the local chat, which can't do the work,
-/// what the issue card's button does (open the issue's `existing`
-/// worktree, else make one); elsewhere, fill the composer.
+/// open the issue's `existing` worktree, else make one; elsewhere, fill the
+/// composer.
 pub(crate) fn work_on(local_read_only: bool, existing: bool) -> WorkOn {
     match (local_read_only, existing) {
         (false, _) => WorkOn::Composer,
@@ -620,6 +658,72 @@ pub(crate) fn work_on(local_read_only: bool, existing: bool) -> WorkOn {
 }
 
 impl AgentexApp {
+    /// The project the open chat belongs to: its main checkout, and that
+    /// checkout's identity.
+    pub(crate) fn chat_project(&self) -> (PathBuf, PathBuf) {
+        match self.worktrees.info(&self.cwd) {
+            Some(f) => (f.project_cwd.clone(), f.project_key.clone()),
+            None => (self.cwd.clone(), crate::worktree::path_key(&self.cwd)),
+        }
+    }
+
+    /// The agent of the project's worktree for issue `number`, if it has
+    /// one still on disk.
+    pub(crate) fn issue_worktree(&self, project_key: &Path, number: u64) -> Option<String> {
+        self.with_all_sections(false, |s| {
+            let rows = s
+                .worktrees
+                .iter()
+                .filter(|g| g.key == project_key)
+                .flat_map(|g| &g.rows)
+                .filter(|r| !r.placeholder)
+                .filter_map(|r| {
+                    let linked = self.worktrees.info(&r.meta.cwd)?.linked.as_ref()?;
+                    linked.exists.then_some((
+                        r.meta.id.as_str(),
+                        r.meta.title.as_str(),
+                        linked.branch.as_str(),
+                    ))
+                });
+            worktree_for(rows, number).map(str::to_string)
+        })
+    }
+
+    /// Opens the chat of the project's worktree for issue `number`, if it
+    /// has one; whether it did.
+    pub(crate) fn open_issue_worktree(&mut self, number: u64, cx: &mut Context<Self>) -> bool {
+        let (_, key) = self.chat_project();
+        match self.issue_worktree(&key, number) {
+            Some(id) => {
+                self.open_from_list(&id, cx);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Makes a task worktree in `project` on issue `number`'s branch (named
+    /// after its `title`) and starts its agent with `prompt`; opens the
+    /// issue's worktree instead when one was made meanwhile.
+    pub(crate) fn make_issue_worktree(
+        &mut self,
+        project: PathBuf,
+        number: u64,
+        title: &str,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_issue_worktree(number, cx) {
+            return;
+        }
+        self.new_worktree_task(Some(project), window, cx);
+        if let Some(draft) = self.worktree_draft_mut() {
+            draft.issue = Some((issue_branch(number, title), prompt.clone()));
+        }
+        self.create_task_worktree(prompt, window, cx);
+    }
+
     /// What "Work on this" does with issue `number` in the open chat.
     fn work_on_for(&self, number: u64) -> WorkOn {
         let local = self.local_read_only();
@@ -815,9 +919,9 @@ impl AgentexApp {
         match self.work_on_for(issue.number) {
             WorkOn::Composer => {
                 // A fresh chat set to make a worktree: its branch is the
-                // issue's if this prompt is sent, so the issue's card finds it.
+                // issue's if this prompt is sent, so "Work on this" finds it.
                 if let Some(draft) = self.worktree_draft_mut() {
-                    let branch = issue_card::issue_branch(issue.number, &issue.title);
+                    let branch = issue_branch(issue.number, &issue.title);
                     draft.issue = Some((branch, text.clone()));
                 }
                 self.input.update(cx, |s, cx| {
@@ -828,8 +932,6 @@ impl AgentexApp {
             WorkOn::OpenWorktree => {
                 self.open_issue_worktree(issue.number, cx);
             }
-            // An issue card is already making one: that one does.
-            WorkOn::MakeWorktree if self.issue_starting.is_some() => {}
             WorkOn::MakeWorktree => {
                 let (project, _) = self.chat_project();
                 self.make_issue_worktree(project, issue.number, &issue.title, text, window, cx);
@@ -1228,13 +1330,8 @@ impl AgentexApp {
         let action = self.work_on_for(issue.number);
         let (work_icon, work_label) = match action {
             WorkOn::Composer => (Lucide::Sparkles, "Work on this"),
-            action => {
-                let (icon, label, _) = issue_card::work_button(action == WorkOn::OpenWorktree);
-                (icon, label)
-            }
+            action => work_button(action == WorkOn::OpenWorktree),
         };
-        // An issue card is making a worktree: wait for it.
-        let starting = action == WorkOn::MakeWorktree && self.issue_starting.is_some();
         // The status only shows: the agent moves it as it works.
         let mark = issue_mark(&issue, &statuses);
         let color = mark_color(mark, cx);
@@ -1275,8 +1372,6 @@ impl AgentexApp {
                     .px_4()
                     .icon(work_icon)
                     .label(work_label)
-                    .loading(starting)
-                    .disabled(starting)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.work_on_issue(&work, window, cx)
                     })),
@@ -1332,9 +1427,10 @@ impl RenderOnce for MarkView {
 mod tests {
     use super::{
         Category, Issue, IssueState, Mark, Status, StatusRef, WorkOn, age, detail_markdown,
-        gh_error, issue_mark, label_color, local_read_only, page_query, parse_page, parse_statuses,
-        search_query, status_mark, work_on, work_prompt,
+        gh_error, issue_branch, issue_mark, label_color, local_read_only, page_query, parse_page,
+        parse_statuses, search_query, status_mark, work_on, work_prompt, worktree_for,
     };
+    use crate::sidebar;
 
     fn issue(n: u64) -> Issue {
         Issue {
@@ -1548,5 +1644,39 @@ mod tests {
             work_prompt(i.number, &i.title, None, 0),
             "Work on GitHub issue #7: Issue 7\n\nRead it with `gh issue view 7`."
         );
+    }
+
+    #[test]
+    fn the_branch_is_named_after_the_issue() {
+        assert_eq!(
+            issue_branch(287, "Work on an issue in a worktree from the local chat"),
+            "work-on-an-issue-in-a-287"
+        );
+        assert_eq!(issue_branch(9, "  "), "issue-9");
+        // The sidebar reads the number back from the branch.
+        assert_eq!(
+            sidebar::issue_number("", &issue_branch(287, "Fix it")),
+            Some(287)
+        );
+    }
+
+    #[test]
+    fn an_existing_worktree_for_the_issue_is_found() {
+        let rows = [
+            ("a", "Fix the sidebar", "fix-the-sidebar"),
+            ("b", "Work on GitHub issue #12: Other", "other-12"),
+            ("c", "Something", "fix-it-287"),
+            ("d", "Work on GitHub issue #287: Fix it", "fix-it-287-2"),
+        ];
+        assert_eq!(worktree_for(rows, 287), Some("c"));
+        assert_eq!(worktree_for(rows, 12), Some("b"));
+        // Named by its first prompt, whatever its branch.
+        assert_eq!(
+            worktree_for([("e", "Work on GitHub issue #5: x", "custom")], 5),
+            Some("e")
+        );
+        assert_eq!(worktree_for(rows, 99), None);
+        // A number inside a word is no issue.
+        assert_eq!(worktree_for([("f", "v2 release", "release-2x")], 2), None);
     }
 }

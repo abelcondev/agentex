@@ -517,29 +517,10 @@ impl AgentexApp {
     /// The transcript's rows, laid out ZCode's way.
     pub(crate) fn render_transcript(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let kinds: Vec<Kind> = self.items.iter().map(Item::kind).collect();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        // Cards for the issues a turn filed close the turn: they stay in
-        // view when its work is folded.
-        let mut cards: Vec<AnyElement> = Vec::new();
-        for row in layout(&kinds, self.running) {
-            let range = match &row {
-                Row::Item(ix) => *ix..*ix + 1,
-                Row::Tools(range) | Row::Work { range, .. } => range.clone(),
-            };
-            if matches!(row, Row::Item(ix) if kinds[ix] == Kind::User) {
-                rows.append(&mut cards);
-            }
-            rows.push(self.render_row(row, &kinds, cx));
-            for ix in range {
-                for (k, issue) in issue_card::filed_by(&self.items[ix])
-                    .into_iter()
-                    .enumerate()
-                {
-                    cards.push(self.render_issue_card(ix, k, issue, cx));
-                }
-            }
-        }
-        rows.append(&mut cards);
+        let mut rows: Vec<AnyElement> = layout(&kinds, self.running)
+            .into_iter()
+            .map(|row| self.render_row(row, &kinds, cx))
+            .collect();
         if self.running && !self.tool_in_flight() {
             let p = style::palette(cx);
             rows.push(
