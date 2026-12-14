@@ -659,21 +659,27 @@ pub fn check_end(path: &Path) -> Result<EndCheck, String> {
 /// every commit has an equal one there, or the whole branch as one commit
 /// does (a squash merge).
 pub(crate) fn is_merged(path: &Path, base: &str) -> bool {
-    if git_ok(path, &["merge-base", "--is-ancestor", "HEAD", base]) {
+    is_merged_rev(path, base, "HEAD")
+}
+
+/// [`is_merged`] for any commit `rev`, not only HEAD.
+fn is_merged_rev(path: &Path, base: &str, rev: &str) -> bool {
+    if git_ok(path, &["merge-base", "--is-ancestor", rev, base]) {
         return true;
     }
     let cherry_clean = |head: &str| {
         git(path, &["cherry", base, head])
             .is_ok_and(|out| out.lines().all(|l| l.starts_with('-')) && !out.trim().is_empty())
     };
-    if cherry_clean("HEAD") {
+    if cherry_clean(rev) {
         return true;
     }
     // The branch squashed into one commit on its merge base, compared by
     // patch with what the base has gained since.
-    let Ok(fork) = git(path, &["merge-base", base, "HEAD"]) else {
+    let Ok(fork) = git(path, &["merge-base", base, rev]) else {
         return false;
     };
+    let tree = format!("{rev}^{{tree}}");
     let Ok(squashed) = git(
         path,
         &[
@@ -683,7 +689,7 @@ pub(crate) fn is_merged(path: &Path, base: &str) -> bool {
             "user.email=agentex@localhost",
             "commit-tree",
             "--no-gpg-sign",
-            "HEAD^{tree}",
+            &tree,
             "-p",
             fork.trim(),
             "-m",
@@ -693,6 +699,113 @@ pub(crate) fn is_merged(path: &Path, base: &str) -> bool {
         return false;
     };
     cherry_clean(squashed.trim())
+}
+
+/// A branch with no worktree, looked at before it is deleted: what a
+/// Claude Code subagent's `worktree-agent-*` branch leaves once its worktree
+/// is gone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchCheck {
+    /// The project's main checkout, where git runs.
+    pub main: PathBuf,
+    pub branch: String,
+    /// The commit the branch pointed at when checked: deleting refuses if
+    /// it moved since.
+    pub head: String,
+    /// What the branch was compared with, e.g. `origin/main`.
+    pub base: Option<String>,
+    /// Commits on no remote branch (without a remote, not in `base`).
+    pub unpushed: usize,
+    /// Whether the branch's work is in `base` (see [`is_merged`]).
+    pub merged: bool,
+}
+
+impl BranchCheck {
+    /// What deleting the branch loses for good; empty when nothing.
+    pub fn risks(&self) -> Vec<String> {
+        if self.merged || self.unpushed == 0 {
+            Vec::new()
+        } else {
+            vec![format!("{} not pushed", plural(self.unpushed, "commit"))]
+        }
+    }
+}
+
+/// Looks at `branch` of the repository in `main` before deleting it.
+/// Refuses a branch some worktree has checked out.
+pub fn check_branch(main: &Path, branch: &str) -> Result<BranchCheck, String> {
+    let name = format!("refs/heads/{branch}");
+    let head = git(main, &["rev-parse", "--verify", "--quiet", &name])
+        .map_err(|_| format!("There is no branch {branch}"))?
+        .trim()
+        .to_string();
+    let list = git(main, &["worktree", "list", "--porcelain"])?;
+    if list
+        .lines()
+        .any(|l| l.strip_prefix("branch ") == Some(&name))
+    {
+        return Err(format!("The branch {branch} is checked out in a worktree"));
+    }
+    let origin = has_origin(main);
+    if origin {
+        // Offline, the last fetch still answers.
+        let _ = fetch(main);
+    }
+    let base = base_ref(main).or_else(|| {
+        git(main, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .ok()
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty() && b != branch)
+    });
+    let range;
+    let count_args: Vec<&str> = match &base {
+        Some(b) if !origin => {
+            range = format!("{b}..{head}");
+            vec!["rev-list", "--count", &range]
+        }
+        _ if origin => vec!["rev-list", "--count", &head, "--not", "--remotes"],
+        _ => vec!["rev-list", "--count", &head],
+    };
+    let unpushed = git(main, &count_args)?.trim().parse().unwrap_or(0);
+    let merged = base
+        .as_deref()
+        .is_some_and(|base| is_merged_rev(main, base, &head));
+    Ok(BranchCheck {
+        main: main.to_path_buf(),
+        branch: branch.to_string(),
+        head,
+        base,
+        unpushed,
+        merged,
+    })
+}
+
+/// Deletes the branch `check` describes, only while it still points where
+/// it was checked. With risks it refuses unless `force`.
+pub fn delete_branch(check: &BranchCheck, force: bool) -> Result<(), String> {
+    if !force && !check.risks().is_empty() {
+        return Err(format!(
+            "The branch {} has {}",
+            check.branch,
+            check.risks().join(" and ")
+        ));
+    }
+    let name = format!("refs/heads/{}", check.branch);
+    git(&check.main, &["update-ref", "-d", &name, &check.head]).map_err(|_| {
+        format!(
+            "The branch {} changed since it was checked; check it again",
+            check.branch
+        )
+    })?;
+    let _ = git(
+        &check.main,
+        &[
+            "config",
+            "--remove-section",
+            &format!("branch.{}", check.branch),
+        ],
+    );
+    Ok(())
 }
 
 /// What [`end`] did with the branch.
@@ -1310,5 +1423,32 @@ mod tests {
         let f = Fixture::new("main");
         let err = check_end(&f.proj).unwrap_err();
         assert!(err.contains("own checkout"), "{err}");
+    }
+
+    #[test]
+    fn a_leftover_branch_is_deleted_only_when_its_work_is_safe() {
+        let f = Fixture::new("leftover");
+        // A subagent's branch with nothing of its own: merged, deleted.
+        run(&f.proj, &["branch", "worktree-agent-a1"]);
+        let check = check_branch(&f.proj, "worktree-agent-a1").unwrap();
+        assert!(check.merged && check.risks().is_empty(), "{check:?}");
+        delete_branch(&check, false).unwrap();
+        assert!(!ref_exists(&f.proj, "refs/heads/worktree-agent-a1"));
+
+        // With a commit nowhere else: deleting it loses that commit.
+        let c = f.create("Agent work");
+        commit(&c.path, "work.txt", "work\n");
+        let branch = c.branch.clone();
+        // Checked out in a worktree: refused.
+        let err = check_branch(&f.proj, &branch).unwrap_err();
+        assert!(err.contains("checked out"), "{err}");
+        end(&check_end(&c.path).unwrap(), false).unwrap();
+        let check = check_branch(&f.proj, &branch).unwrap();
+        assert_eq!(check.risks(), vec!["1 commit not pushed".to_string()]);
+        assert!(delete_branch(&check, false).is_err());
+        assert!(ref_exists(&f.proj, &format!("refs/heads/{branch}")));
+        delete_branch(&check, true).unwrap();
+        assert!(!ref_exists(&f.proj, &format!("refs/heads/{branch}")));
+        assert!(check_branch(&f.proj, &branch).is_err());
     }
 }

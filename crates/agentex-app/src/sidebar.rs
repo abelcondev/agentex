@@ -18,7 +18,7 @@ use crate::style::{self, Palette};
 
 /// What a row's menu is built from: one builder, shared by its ⋯ button and by
 /// right-clicking the row.
-type RowMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+pub(crate) type RowMenu = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// Dragging the sidebar's right edge.
 #[derive(Clone)]
@@ -187,6 +187,8 @@ pub(crate) struct WorktreeGroup<'a> {
     pub(crate) project: PathBuf,
     pub(crate) key: PathBuf,
     pub(crate) rows: Vec<WorktreeRow<'a>>,
+    /// Claude Code subagents' worktrees, which have no chat of their own.
+    pub(crate) subagents: Vec<crate::subagents::SubagentRow<'a>>,
 }
 
 /// The sidebar's three sections.
@@ -298,6 +300,7 @@ pub(crate) fn sections<'a>(
                         project: folder.project_cwd.clone(),
                         key: folder.project_key.clone(),
                         rows: vec![row],
+                        subagents: Vec::new(),
                     }),
                 }
             }
@@ -1096,13 +1099,21 @@ impl AgentexApp {
             .map(|s| s.read(cx).value().to_string())
             .unwrap_or_default();
         let placeholder = self.new_task_placeholder();
-        let sections = sections(
+        let mut sections = sections(
             &self.sessions,
             &self.cwd,
             &filter,
             &self.project_hidden,
             self.fresh(placeholder.as_ref()),
             &self.archived,
+            &self.worktrees,
+        );
+        crate::subagents::add_rows(
+            &mut sections,
+            &self.subagent_worktrees,
+            &self.subagent_tasks,
+            &filter,
+            &self.project_hidden,
             &self.worktrees,
         );
         let controls = self.drag_area(
@@ -1224,6 +1235,12 @@ impl AgentexApp {
                                     .rows
                                     .iter()
                                     .map(|row| self.render_worktree_row(row, &p, window, cx)),
+                            )
+                            .children(
+                                group
+                                    .subagents
+                                    .iter()
+                                    .map(|row| self.render_subagent_row(row, &p, cx)),
                             )
                     }))
                     .child(self.render_history_header(history_open, sections.history.len(), &p, cx))

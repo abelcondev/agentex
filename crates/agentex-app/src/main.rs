@@ -18,6 +18,7 @@ mod sidebar;
 mod snapshot;
 mod status_card;
 mod style;
+mod subagents;
 mod task_worktree;
 mod terminal;
 mod transcript;
@@ -244,6 +245,13 @@ struct AgentexApp {
     issue_starting: Option<String>,
     /// Task worktrees being checked or removed by Delete.
     ending: std::collections::HashSet<PathBuf>,
+    /// Claude Code subagents' worktrees in the listed projects, and the
+    /// branches they left, as last read (see `subagents`).
+    subagent_worktrees: Vec<subagents::SubagentWorktree>,
+    /// The subagent tasks of the live conversations, by task id.
+    subagent_tasks: std::collections::HashMap<String, subagents::LiveTask>,
+    /// Reads both again now and then.
+    subagent_watch: Option<Task<()>>,
     /// The task search field, while it is open.
     sidebar_search: Option<Entity<InputState>>,
     /// The session being renamed in the sidebar, and its name field.
@@ -471,6 +479,9 @@ impl AgentexApp {
             worktree_draft: None,
             issue_starting: None,
             ending: Default::default(),
+            subagent_worktrees: Vec::new(),
+            subagent_tasks: Default::default(),
+            subagent_watch: None,
             sidebar_search: None,
             renaming: None,
             nav_back: Vec::new(),
@@ -533,6 +544,7 @@ impl AgentexApp {
         this._subscriptions.push(sub);
         this.git_menu = Some(git_menu);
         this.refresh_sessions();
+        this.watch_subagents(cx);
         let current = this.cwd.clone();
         this.unhide_project(&current, cx);
         // A project has one local chat, a worktree one agent: opening the
