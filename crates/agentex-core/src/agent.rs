@@ -291,6 +291,15 @@ pub struct Agent {
     /// Held while a permission prompt is open, so parallel calls ask one at
     /// a time.
     ask_lock: Arc<tokio::sync::Mutex<()>>,
+    /// The mode as the UI last set it, shared with the [`SessionHandle`]:
+    /// [`SessionHandle::send`] updates it at once, so a running turn sees a
+    /// mode switch before its next permission check instead of after the
+    /// turn. The agent writes its own mode changes (plan mode, Claude
+    /// Code's) to it too.
+    pub(crate) mode_cell: tokio::sync::watch::Sender<Mode>,
+    /// What the agent has taken from [`Self::mode_cell`]; see
+    /// [`Self::sync_mode`].
+    mode_seen: tokio::sync::watch::Receiver<Mode>,
     /// The session context sent at the start of the first user message
     /// (see [`crate::prompt::context`]), and the date it gave. Made at the
     /// first request and kept, so the conversation's prefix stays cached.
@@ -354,6 +363,7 @@ impl Agent {
     pub fn new(provider: ProviderConfig, cwd: PathBuf) -> Self {
         crate::tools::output::prune_old();
         let session_id = session::new_id();
+        let (mode_cell, mode_seen) = tokio::sync::watch::channel(Mode::Default);
         Self {
             title: None,
             created_at: session::now_ms(),
@@ -384,6 +394,8 @@ impl Agent {
                 .build()
                 .unwrap_or_default(),
             ask_lock: Arc::default(),
+            mode_cell,
+            mode_seen,
             session_id,
             session_context: None,
             task: std::sync::OnceLock::new(),
@@ -498,10 +510,37 @@ impl Agent {
     /// Switches mode. Entering plan mode remembers the mode an approved plan
     /// goes back to.
     pub fn set_mode(&mut self, mode: Mode) {
+        self.apply_mode(mode);
+        self.publish_mode();
+    }
+
+    fn apply_mode(&mut self, mode: Mode) {
         if mode == Mode::Plan && self.mode != Mode::Plan {
             self.pre_plan_mode = self.mode;
         }
         self.mode = mode;
+    }
+
+    /// Makes [`Self::mode`] what [`Self::mode_cell`] holds, as the agent's
+    /// own mode, so the next sync does not take it for a change by the UI.
+    fn publish_mode(&mut self) {
+        self.mode_cell.send_replace(self.mode);
+        self.mode_seen.mark_unchanged();
+    }
+
+    /// Takes the mode the UI set through [`SessionHandle::send`] since the
+    /// last sync, if any (with [`Self::set_mode`]'s plan-mode bookkeeping).
+    /// True if the mode changed.
+    pub(crate) fn sync_mode(&mut self) -> bool {
+        if !self.mode_seen.has_changed().unwrap_or(false) {
+            return false;
+        }
+        let mode = *self.mode_seen.borrow_and_update();
+        if mode == self.mode {
+            return false;
+        }
+        self.apply_mode(mode);
+        true
     }
 
     /// Starts a new conversation (and a new session file).
@@ -1003,6 +1042,7 @@ impl Agent {
                 }
             }
             self.main_context();
+            self.sync_mode();
             self.sync_plan_reminder();
             self.resource_reminders(&mut clock);
             // web_search is offered only with a way to search, which
@@ -1116,6 +1156,8 @@ impl Agent {
             let mut results = Vec::with_capacity(calls.len());
             let mut calls = calls.into_iter().peekable();
             while let Some(call) = calls.next() {
+                // The user may have switched the mode while the last call ran.
+                self.sync_mode();
                 if !self.parallel_ok(&call) || truncated || cancel.is_cancelled() {
                     results.push(self.run_call(call, truncated, tx, cancel).await);
                     continue;
@@ -1452,6 +1494,7 @@ impl Agent {
                     Mode::Plan => Mode::Default,
                     m => m,
                 };
+                self.publish_mode();
                 let _ = tx.send(AgentEvent::ModeChanged(self.mode));
                 Ok(crate::plan::approved(&plan))
             }
@@ -1846,6 +1889,9 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Option<String> {
+        self.sync_mode();
+        // A hook's ask stands whatever the mode becomes.
+        let hook_asks = matches!(hook, Some(Permission::Ask));
         // As in ZCode: a hook's allow skips the question unless it is forced,
         // its ask turns an allowed call into a question, and nothing a hook
         // says loosens a denial.
@@ -1901,8 +1947,18 @@ impl Agent {
             Some(Permission::Deny) => denied(&out),
             Some(Permission::Allow) => None,
             _ => {
-                self.ask(name, summary, diff, allow_always, rules, tx, cancel)
-                    .await
+                let recheck = (!hook_asks).then_some(&*input);
+                self.ask(
+                    name,
+                    summary,
+                    diff,
+                    allow_always,
+                    rules,
+                    recheck,
+                    tx,
+                    cancel,
+                )
+                .await
             }
         }
     }
@@ -2003,8 +2059,20 @@ impl Agent {
             .is_some_and(|p| crate::memory::contains(root, &tools::resolve(&self.cwd, p)))
     }
 
+    /// Whether the mode the user switched to allows the call (`input`)
+    /// without asking: a question about it is answered as allowed.
+    fn mode_allows(&mut self, name: &str, input: Option<&Value>) -> bool {
+        let Some(input) = input else {
+            return false;
+        };
+        self.sync_mode();
+        matches!(self.verdict(name, input), Verdict::Allow)
+    }
+
     /// Asks the user about a call; `Some(reason)` when denied. `project_rules`
-    /// are saved if the user picks "always allow in this project".
+    /// are saved if the user picks "always allow in this project". With
+    /// `recheck` (the call's input), a switch to a mode that allows the
+    /// call while the question is open answers it as allowed.
     #[allow(clippy::too_many_arguments)]
     async fn ask(
         &mut self,
@@ -2013,6 +2081,7 @@ impl Agent {
         diff: Option<String>,
         allow_always: bool,
         project_rules: Vec<Rule>,
+        recheck: Option<&Value>,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Option<String> {
@@ -2022,6 +2091,11 @@ impl Agent {
             _ = cancel.cancelled() => return Some("The user denied this tool call.".into()),
             g = lock.lock() => g,
         };
+        // The mode may have changed while this waited.
+        let mut modes = self.mode_cell.subscribe();
+        if self.mode_allows(name, recheck) {
+            return None;
+        }
         let (reply, rx) = oneshot::channel();
         let _ = tx.send(AgentEvent::PermissionRequest {
             tool: name.into(),
@@ -2031,9 +2105,18 @@ impl Agent {
             project_rules: project_rules.iter().map(Rule::to_string).collect(),
             reply,
         });
-        let decision = tokio::select! {
-            _ = cancel.cancelled() => Decision::Deny,
-            d = rx => d.unwrap_or(Decision::Deny),
+        let mut rx = rx;
+        let decision = loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break Decision::Deny,
+                d = &mut rx => break d.unwrap_or(Decision::Deny),
+                // The user switched the mode while the card is open.
+                Ok(()) = modes.changed(), if recheck.is_some() => {
+                    if self.mode_allows(name, recheck) {
+                        break Decision::Allow;
+                    }
+                }
+            }
         };
         match decision {
             Decision::Allow => None,
@@ -2219,6 +2302,9 @@ pub struct SessionHandle {
     closing: Arc<AtomicBool>,
     claude_tasks: crate::claude_code::Background,
     tasks_changed: crate::tasks::Signal,
+    /// The agent's [`Agent::mode_cell`]: a mode switch is set here at once,
+    /// so a running turn sees it.
+    mode: tokio::sync::watch::Sender<Mode>,
 }
 
 /// The turn the session loop is in: the token that stops it and, for that
@@ -2280,6 +2366,10 @@ impl SessionHandle {
         let flag = working.clone();
         let stop = closing.clone();
         let claude_tasks = agent.claude_state.background.clone();
+        // A mode set on the agent before it was handed over (`agent.mode =`)
+        // is where the shared one starts.
+        agent.publish_mode();
+        let mode = agent.mode_cell.clone();
         let signal = crate::tasks::Signal::default();
         shells.set_signal(signal.clone());
         claude_tasks.set_signal(signal.clone());
@@ -2409,6 +2499,8 @@ impl SessionHandle {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
+                // A mode switch is in the shared cell already.
+                agent.sync_mode();
                 // Claude Code keeps its own conversation: it compacts it
                 // itself, and agentex can't fork or rewind it.
                 if agent.provider.api == crate::config::ApiKind::ClaudeCode {
@@ -2443,7 +2535,10 @@ impl SessionHandle {
                     Command::RunPending => {
                         run(&mut agent, None, &queue, &slot, &ev_tx, &flag, &stop).await
                     }
-                    Command::SetMode(m) => agent.set_mode(m),
+                    // Taken from the cell above: the command only wakes the
+                    // loop. A later mode change by the agent itself (plan
+                    // mode) must not be undone by a command read after it.
+                    Command::SetMode(_) => {}
                     Command::SetProvider(p) => agent.set_provider(p),
                     Command::SetPermissions(p) => agent.permissions = p,
                     Command::Compact(instructions) => {
@@ -2538,12 +2633,18 @@ impl SessionHandle {
                 closing,
                 claude_tasks,
                 tasks_changed: signal,
+                mode,
             },
             ev_rx,
         )
     }
 
     pub fn send(&self, cmd: Command) {
+        // At once, not when the loop reads the command: a running turn
+        // checks the mode before each tool call and while it asks.
+        if let Command::SetMode(m) = cmd {
+            self.mode.send_replace(m);
+        }
         let _ = self.cmd.send(cmd);
     }
 
