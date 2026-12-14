@@ -183,6 +183,9 @@ enum Scope {
 struct Data {
     user_rules: Result<Saved, String>,
     project_rules: Result<Saved, String>,
+    /// Whether the user lets this project's main checkout change files
+    /// ([`permissions::local_edits_allowed`]).
+    local_edits: bool,
     plugins: Plugins,
     skills: Catalog,
     hooks: Result<Hooks, String>,
@@ -210,6 +213,7 @@ impl Data {
         Data {
             user_rules: rules(&user_file()),
             project_rules: rules(&permissions::project_file(cwd)),
+            local_edits: permissions::local_edits_allowed(&user_file(), cwd).unwrap_or(false),
             plugins: plugins::discover(),
             skills: skills::discover(cwd),
             hooks: Hooks::load(cwd).map_err(|e| format!("{e:#}")),
@@ -734,13 +738,11 @@ impl SettingsView {
     }
 
     /// Whether a session on this project's main checkout may change files:
-    /// `local_edits` in the project's `.agentex/config.toml`.
+    /// `local_edits` under the project's `[projects]` entry in the user's
+    /// config file (never the project's own, which the repository could
+    /// commit).
     fn render_local_edits(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let on = self
-            .data
-            .project_rules
-            .as_ref()
-            .is_ok_and(|saved| saved.local_edits);
+        let on = self.data.local_edits;
         v_flex()
             .gap_2()
             .child(subheading("Local checkout", None, p))
@@ -754,7 +756,8 @@ impl SettingsView {
                                 .child(div().text_sm().child("Allow edits in this project's local checkout"))
                                 .child(div().text_xs().text_color(p.muted).child(
                                     "Off: a chat on the main checkout reads, runs read-only commands and files issues, \
-                                     whatever its mode; coding happens in worktrees. Folders outside git are never restricted.",
+                                     whatever its mode; coding happens in worktrees. Folders outside git are never restricted. \
+                                     Saved in your config file, for all of the project's worktrees.",
                                 )),
                         )
                         .child(
@@ -770,8 +773,7 @@ impl SettingsView {
     }
 
     fn set_local_edits(&mut self, on: bool, cx: &mut Context<Self>) {
-        let path = permissions::project_file(&self.cwd);
-        let result = permissions::set_local_edits(&path, on);
+        let result = permissions::set_local_edits(&user_file(), &self.cwd, on);
         let ok = if on {
             "Local chats in this project can change files."
         } else {

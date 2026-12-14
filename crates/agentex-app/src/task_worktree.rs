@@ -317,15 +317,17 @@ impl AgentexApp {
         chip.into_any_element()
     }
 
-    /// Whether the open folder's settings let a session on the project's
-    /// main checkout change files (`local_edits`); read once per folder.
+    /// Whether the user lets a session on the open folder's project's main
+    /// checkout change files (`local_edits` in the user's config file);
+    /// read once per folder.
     fn local_edits_allowed(&self) -> bool {
         *self
             .local_edits
             .borrow_mut()
             .entry(self.cwd.clone())
             .or_insert_with(|| {
-                agentex_core::Permissions::load(&self.cwd).is_ok_and(|p| p.local_edits)
+                let user = agentex_core::permissions::user_file();
+                agentex_core::permissions::local_edits_allowed(&user, &self.cwd).unwrap_or(false)
             })
     }
 

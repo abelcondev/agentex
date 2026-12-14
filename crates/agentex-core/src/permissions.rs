@@ -25,9 +25,19 @@
 //!
 //! How rules combine with the mode is in [`crate::agent`].
 //!
-//! `local_edits = true` in `[permissions]` lets a session on the project's
-//! main checkout change files; see [`local_command`] and
-//! [`crate::agent`]'s local checks.
+//! A session on a project's main checkout doesn't change files (see
+//! [`local_command`] and [`crate::agent`]'s local checks) unless the user's
+//! config file allows it for that project:
+//!
+//! ```toml
+//! [projects."/path/to/project"]
+//! local_edits = true
+//! ```
+//!
+//! keyed by the project's main checkout ([`project_key`]), so all its
+//! worktrees share it. Only the user's file counts: a repository could
+//! commit its own `.agentex/config.toml`, so `local_edits` there is
+//! ignored.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -104,14 +114,29 @@ struct Lists {
     deny: Vec<String>,
     #[serde(default)]
     ask: Vec<String>,
-    #[serde(default)]
-    local_edits: bool,
+    /// Ignored: where it used to go before it moved to the user's
+    /// `[projects]` (see [`local_edits_allowed`]). Any value parses, so an
+    /// old file still loads.
+    local_edits: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct File {
     #[serde(default)]
     permissions: Lists,
+}
+
+/// The user's config file's `[projects."<main checkout>"]`.
+#[derive(Debug, Default, Deserialize)]
+struct UserFile {
+    #[serde(default)]
+    projects: std::collections::BTreeMap<String, ProjectSettings>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProjectSettings {
+    #[serde(default)]
+    local_edits: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -124,8 +149,9 @@ pub struct Permissions {
     /// task's (see [`task_rules`]).
     pub pr_create: bool,
     /// A session on the project's main checkout may change files, as one
-    /// in a worktree does (`local_edits = true`). Off by default: the local
-    /// chat talks, plans and files issues; coding happens in worktrees.
+    /// in a worktree does ([`local_edits_allowed`]). Off by default: the
+    /// local chat talks, plans and files issues; coding happens in
+    /// worktrees.
     pub local_edits: bool,
 }
 
@@ -134,12 +160,100 @@ pub fn project_file(cwd: &Path) -> PathBuf {
     cwd.join(".agentex").join("config.toml")
 }
 
+/// The user's config file.
+pub fn user_file() -> PathBuf {
+    crate::config::config_dir().join("config.toml")
+}
+
+/// The key of `cwd`'s project in the user's `[projects]`: its main
+/// checkout, canonical, so every worktree of the project shares it. A
+/// folder outside git is its own.
+pub fn project_key(cwd: &Path) -> String {
+    let home = crate::worktree::main_checkout(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    std::fs::canonicalize(&home)
+        .unwrap_or(home)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Whether the user's config file at `user` lets a session on `cwd`'s
+/// project's main checkout change files (`local_edits = true` under
+/// `[projects."<main checkout>"]`). Runs git only when some project has it.
+pub fn local_edits_allowed(user: &Path, cwd: &Path) -> Result<bool> {
+    let text = match std::fs::read_to_string(user) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", user.display())),
+    };
+    let file: UserFile =
+        toml::from_str(&text).with_context(|| format!("parsing {}", user.display()))?;
+    if !file.projects.values().any(|p| p.local_edits) {
+        return Ok(false);
+    }
+    Ok(file
+        .projects
+        .get(&project_key(cwd))
+        .is_some_and(|p| p.local_edits))
+}
+
+/// Sets `local_edits` for `cwd`'s project in the user's config file at
+/// `user` (removing it when off, and the project's table when that leaves
+/// it empty), keeping the rest of the file.
+pub fn set_local_edits(user: &Path, cwd: &Path, on: bool) -> Result<()> {
+    let key = project_key(cwd);
+    let mut doc = crate::config::read_doc(user)?;
+    let projects = doc
+        .entry("projects")
+        .or_insert_with(|| {
+            let mut t = toml_edit::Table::new();
+            t.set_implicit(true);
+            toml_edit::Item::Table(t)
+        })
+        .as_table_mut()
+        .ok_or_else(|| anyhow!("`projects` in {} is not a table", user.display()))?;
+    if on {
+        let project = projects
+            .entry(&key)
+            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| anyhow!("`projects.\"{key}\"` in {} is not a table", user.display()))?;
+        project.insert("local_edits", toml_edit::value(true));
+    } else if let Some(project) = projects.get_mut(&key).and_then(|p| p.as_table_mut()) {
+        project.remove("local_edits");
+        if project.is_empty() {
+            projects.remove(&key);
+        }
+    }
+    if projects.is_empty() {
+        doc.remove("projects");
+    }
+    crate::config::write_doc(user, &doc)
+}
+
+/// Says once per file that its `local_edits` in `[permissions]` is
+/// ignored.
+fn ignored_local_edits(path: &Path) {
+    static WARNED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if !warned.iter().any(|p| p == path) {
+        warned.push(path.to_path_buf());
+        eprintln!(
+            "agentex: ignoring `local_edits` in [permissions] of {}: allow edits on a \
+             project's local checkout in Settings > Permissions (the user's config file)",
+            path.display()
+        );
+    }
+}
+
 impl Permissions {
-    /// Rules from the user's config file and from the project's.
+    /// Rules from the user's config file and from the project's, and
+    /// whether the user allows edits on the project's main checkout.
     pub fn load(cwd: &Path) -> Result<Self> {
+        let user = user_file();
         let mut p = Self::default();
-        p.load_file(&crate::config::config_dir().join("config.toml"))?;
+        p.load_file(&user)?;
         p.load_file(&project_file(cwd))?;
+        p.local_edits = local_edits_allowed(&user, cwd)?;
         Ok(p)
     }
 
@@ -160,7 +274,9 @@ impl Permissions {
         self.allow.extend(parse(file.permissions.allow)?);
         self.deny.extend(parse(file.permissions.deny)?);
         self.ask.extend(parse(file.permissions.ask)?);
-        self.local_edits |= file.permissions.local_edits;
+        if file.permissions.local_edits.is_some() {
+            ignored_local_edits(path);
+        }
         Ok(())
     }
 
@@ -460,8 +576,6 @@ pub struct Saved {
     pub allow: Vec<String>,
     pub deny: Vec<String>,
     pub ask: Vec<String>,
-    /// `local_edits` (see [`Permissions::local_edits`]).
-    pub local_edits: bool,
 }
 
 impl Saved {
@@ -487,25 +601,7 @@ pub fn saved_rules(path: &Path) -> Result<Saved> {
         allow: file.permissions.allow,
         deny: file.permissions.deny,
         ask: file.permissions.ask,
-        local_edits: file.permissions.local_edits,
     })
-}
-
-/// Sets `local_edits` in a config file's `[permissions]` (removing it when
-/// off), keeping the rest of the file.
-pub fn set_local_edits(path: &Path, on: bool) -> Result<()> {
-    let mut doc = crate::config::read_doc(path)?;
-    let table = doc
-        .entry("permissions")
-        .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()))
-        .as_table_mut()
-        .ok_or_else(|| anyhow!("`permissions` in {} is not a table", path.display()))?;
-    if on {
-        table.insert("local_edits", toml_edit::value(true));
-    } else {
-        table.remove("local_edits");
-    }
-    crate::config::write_doc(path, &doc)
 }
 
 /// Adds `rules` to the `behavior` list of a config file, keeping the rest
@@ -1092,25 +1188,45 @@ mod tests {
     }
 
     #[test]
-    fn local_edits_load_and_save() {
+    fn local_edits_live_in_the_user_file_keyed_by_project() {
         let dir = std::env::temp_dir().join(format!("agentex-local-edits-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("config.toml");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(&path, "# mine\n[permissions]\nallow = [\"read\"]\n").unwrap();
-        assert!(!saved_rules(&path).unwrap().local_edits);
-        set_local_edits(&path, true).unwrap();
-        assert!(saved_rules(&path).unwrap().local_edits);
+        let user = dir.join("user.toml");
+        let project = dir.join("project");
+        let other = dir.join("other");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(&user, "# mine\n[permissions]\nallow = [\"read\"]\n").unwrap();
+        assert!(!local_edits_allowed(&user, &project).unwrap());
+        set_local_edits(&user, &project, true).unwrap();
+        assert!(local_edits_allowed(&user, &project).unwrap());
+        assert!(!local_edits_allowed(&user, &other).unwrap());
+        let text = std::fs::read_to_string(&user).unwrap();
+        assert!(text.contains("[projects."), "{text}");
+        // The rules of the file still load, and say nothing about it.
         let mut p = Permissions::default();
-        p.load_file(&path).unwrap();
-        assert!(p.local_edits);
-        assert!(Permissions::default().merged(&p).local_edits);
-        set_local_edits(&path, false).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
+        p.load_file(&user).unwrap();
+        assert_eq!(p.allow.len(), 1);
+        assert!(!p.local_edits);
+        set_local_edits(&user, &project, false).unwrap();
+        assert!(!local_edits_allowed(&user, &project).unwrap());
+        let text = std::fs::read_to_string(&user).unwrap();
         assert!(
-            !text.contains("local_edits") && text.contains("# mine"),
+            !text.contains("local_edits") && !text.contains("projects") && text.contains("# mine"),
             "{text}"
         );
+        // A project's own file can't turn it on, and still loads.
+        let file = project_file(&project);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &file,
+            "[permissions]\nlocal_edits = true\ndeny = [\"bash\"]\n",
+        )
+        .unwrap();
+        let mut p = Permissions::default();
+        p.load_file(&file).unwrap();
+        assert!(!p.local_edits);
+        assert_eq!(p.deny.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
