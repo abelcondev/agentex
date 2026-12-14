@@ -355,8 +355,8 @@ const EDIT_TOOLS: [&str; 4] = ["write", "edit", "MultiEdit", "NotebookEdit"];
 
 /// What a local session's model is told when it tries to change a file.
 pub const LOCAL_REFUSAL: &str = "Refused: this is the project's local checkout, where sessions \
-     don't change files. File an issue for the change (`gh issue create`), or have it done \
-     in a worktree.";
+     don't change files (but under /tmp or $TMPDIR). File an issue for the change \
+     (`gh issue create`), or have it done in a worktree.";
 
 /// What a local session's model is told when it calls an MCP tool its
 /// server doesn't mark read-only.
@@ -1025,12 +1025,18 @@ impl Agent {
     /// if it is one that just reads ([`permissions::local_command`]); an MCP
     /// tool only if its server marks it read-only. A deny rule still
     /// refuses. Markdown writes to the memory directory, outside the
-    /// project, stay allowed.
+    /// project, stay allowed, and so do writes and edits of files in a temp
+    /// dir ([`permissions::local_tmp_file`]), like the shell's.
     pub(crate) fn local_verdict(&self, name: &str, input: &Value) -> Option<Verdict> {
         if !self.local_read_only() || self.memory_file(name, input) {
             return None;
         }
-        if EDIT_TOOLS.contains(&name) {
+        let tmp = matches!(name, "write" | "edit" | "MultiEdit")
+            && input["path"]
+                .as_str()
+                .or(input["file_path"].as_str())
+                .is_some_and(|p| permissions::local_tmp_file(p, &self.cwd));
+        if EDIT_TOOLS.contains(&name) && !tmp {
             return Some(Verdict::Deny(LOCAL_REFUSAL.into()));
         }
         if self
@@ -1041,11 +1047,14 @@ impl Agent {
                 "Refused: the user's permission rules deny this call.".into(),
             ));
         }
+        if tmp {
+            return Some(Verdict::Allow);
+        }
         let mcp = self.mcp.as_ref().and_then(|m| m.read_only(name));
         let allowed = match (name, mcp) {
             ("bash", _) => {
                 let cmd = input.get("command").and_then(Value::as_str).unwrap_or("");
-                if permissions::local_command(cmd) {
+                if permissions::local_command(cmd, &self.cwd) {
                     Verdict::Allow
                 } else {
                     Verdict::Deny(permissions::LOCAL_COMMAND_REFUSAL.into())

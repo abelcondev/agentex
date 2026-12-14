@@ -5528,6 +5528,46 @@ async fn the_local_chat_never_asks_it_reads_and_refuses_the_rest() {
 }
 
 #[tokio::test]
+async fn the_local_chat_writes_in_a_temp_dir_but_not_in_the_checkout() {
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    let note = std::env::temp_dir().join(format!("agentex-local-note-{}.md", std::process::id()));
+    let _ = std::fs::remove_file(&note);
+    let write_note = serde_json::json!({ "path": note, "content": "draft" }).to_string();
+    let inside =
+        serde_json::json!({ "path": dir.path().join("new.txt"), "content": "x" }).to_string();
+    let calls = [
+        ("write", write_note.as_str()),
+        ("write", inside.as_str()),
+        (
+            "bash",
+            r#"{"command": "git log -1; for n in 1 2; do git log -n $n; done"}"#,
+        ),
+    ];
+    let mock = mock_calls(&calls).await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    assert!(a.local_read_only());
+    let (_, events) = run_turn(a, "go", no_permissions).await;
+    assert!(!asked(&events), "{events:#?}");
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "draft");
+    let _ = std::fs::remove_file(&note);
+    // The checkout is in a temp dir too, and still refused.
+    assert!(!dir.path().join("new.txt").exists());
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.starts_with(LOCAL_REFUSED))
+            .count(),
+        1,
+        "{events:#?}"
+    );
+    assert!(
+        !events.iter().any(|e| e.starts_with(LOCAL_COMMAND_REFUSED)),
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
 async fn a_folder_outside_git_is_not_a_local_chat() {
     let dir = TempDir::new();
     let mock = mock_calls(&[("write", r#"{"path": "new.txt", "content": "x"}"#)]).await;
