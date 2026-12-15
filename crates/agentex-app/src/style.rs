@@ -9,14 +9,17 @@
 //! Depth comes from shadows (a 1px ring plus a soft drop), not borders:
 //! `hairline` is only for dividers.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::{AlertDialog, DialogFooter};
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::text::TextViewStyle;
-use gpui_kit::component::{ActiveTheme, Sizable, theme::Theme};
+use gpui_kit::component::{ActiveTheme, FocusableExt as _, Sizable, WindowExt as _, theme::Theme};
 use gpui_kit::{
-    App, BoxShadow, FontWeight, HighlightStyle, Hsla, Pixels, StyleRefinement, Styled, hsla, point,
-    px, rgb,
+    App, BoxShadow, FontWeight, HighlightStyle, Hsla, ParentElement as _, Pixels, SharedString,
+    StyleRefinement, Styled, Window, div, hsla, point, px, rgb,
 };
 
 /// Sidebar width when the app opens, and the range it can be dragged in.
@@ -364,6 +367,12 @@ impl Palette {
     pub fn hairline_ring(&self) -> Vec<BoxShadow> {
         vec![inset(0., 1., self.hairline)]
     }
+
+    /// Fill of the composer's send button while there is nothing to send:
+    /// a soft neutral circle instead of a faded primary fill.
+    pub fn disabled_send_bg(&self) -> Hsla {
+        if self.dark { white(0.09) } else { black(0.09) }
+    }
 }
 
 /// The code highlighter's colors: the `syn-*` tokens, comments in italic.
@@ -484,6 +493,19 @@ pub fn apply_component_theme(cx: &mut App) {
         c.button_primary_hover = p.primary.opacity(0.92);
         c.button_primary_active = p.primary.opacity(0.85);
         c.danger = p.danger;
+        // Filled destructive buttons: solid crimson with crisp white text in
+        // both looks, instead of gpui-component's default 20%-alpha wash.
+        let danger_btn = if p.dark { hex(0xd9383e) } else { p.danger };
+        let danger_btn_hover = if p.dark { hex(0xc92f35) } else { hex(0xb8242a) };
+        let danger_btn_active = if p.dark { hex(0xb8282e) } else { hex(0xa31f24) };
+        let on_danger = hex(0xffffff);
+        c.danger_foreground = on_danger;
+        c.danger_hover = danger_btn_hover;
+        c.danger_active = danger_btn_active;
+        c.button_danger = danger_btn;
+        c.button_danger_foreground = on_danger;
+        c.button_danger_hover = danger_btn_hover;
+        c.button_danger_active = danger_btn_active;
         c.success = p.success;
         // Library warnings and infos are attention: ember, never sky blue.
         c.warning = p.ember;
@@ -510,6 +532,105 @@ pub fn apply_component_theme(cx: &mut App) {
         c.overlay = black(if p.dark { 0.5 } else { 0.25 });
         // Selected text: a neutral wash, so colour stays on code and status.
         c.selection = if p.dark { white(0.18) } else { black(0.12) };
+    });
+}
+
+fn styled_alert(
+    alert: AlertDialog,
+    title: SharedString,
+    description: SharedString,
+    p: &Palette,
+) -> AlertDialog {
+    alert
+        .width(px(420.))
+        .centered()
+        .p(px(20.))
+        .bg(p.overlay)
+        .border_color(p.hairline_strong)
+        .rounded(RADIUS_XL)
+        .title(title)
+        .description(
+            div()
+                .pt_1()
+                .text_size(UI.size)
+                .line_height(px(20.))
+                .text_color(p.muted)
+                .child(description),
+        )
+}
+
+fn alert_button(id: &'static str, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .label(label)
+        .focus_ring(false)
+        .h(BUTTON_HEIGHT)
+        .px_3()
+        .rounded(RADIUS_MD)
+        .text_size(UI.size)
+        .font_weight(FontWeight::MEDIUM)
+}
+
+/// Opens an informational or error alert dialog styled in the app's design system.
+pub fn open_alert(
+    window: &mut Window,
+    cx: &mut App,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+) {
+    let title: SharedString = title.into();
+    let description: SharedString = description.into();
+    window.open_alert_dialog(cx, move |alert, _, cx| {
+        let p = palette(cx);
+        styled_alert(alert, title.clone(), description.clone(), &p).footer(
+            DialogFooter::new().pt_1().child(
+                alert_button("ok", "OK")
+                    .primary()
+                    .px_4()
+                    .shadow(p.primary_shadow())
+                    .on_click(|_, window, cx| window.close_dialog(cx)),
+            ),
+        )
+    });
+}
+
+/// Opens a destructive confirmation dialog with `Cancel` and a solid danger
+/// action button, without a default focus ring on `Cancel`.
+pub fn open_confirm_danger(
+    window: &mut Window,
+    cx: &mut App,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    ok_text: impl Into<SharedString>,
+    on_ok: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let title: SharedString = title.into();
+    let description: SharedString = description.into();
+    let ok_text: SharedString = ok_text.into();
+    let on_ok = Rc::new(on_ok);
+    window.open_alert_dialog(cx, move |alert, _, cx| {
+        let p = palette(cx);
+        let on_ok_btn = on_ok.clone();
+        let on_ok_action = on_ok.clone();
+        styled_alert(alert, title.clone(), description.clone(), &p)
+            .on_ok(move |_, window, cx| {
+                on_ok_action(window, cx);
+                true
+            })
+            .footer(
+                DialogFooter::new()
+                    .pt_1()
+                    .gap_2()
+                    .child(
+                        alert_button("cancel", "Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(alert_button("ok", ok_text.clone()).danger().on_click(
+                        move |_, window, cx| {
+                            on_ok_btn(window, cx);
+                            window.close_dialog(cx);
+                        },
+                    )),
+            )
     });
 }
 
@@ -554,5 +675,40 @@ mod tests {
             let theme = highlight_theme(&p).expect("highlight theme parses");
             assert!(theme.keyword.is_some() && theme.comment.is_some());
         }
+    }
+
+    #[test]
+    fn disabled_send_bg_is_soft_neutral_in_both_looks() {
+        for dark in [true, false] {
+            let p = palette_for(dark);
+            let bg = p.disabled_send_bg();
+            assert_eq!(bg.s, 0.0, "disabled send fill should be neutral");
+            assert!(
+                bg.a > 0.0 && bg.a < 0.2,
+                "disabled send fill should be soft"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn danger_button_theme_is_opaque_with_white_text(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::theme::ThemeMode;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                Theme::change(mode, None, cx);
+                apply_component_theme(cx);
+                let colors = cx.theme().colors;
+                assert_eq!(
+                    colors.button_danger.a, 1.0,
+                    "danger button background should be solid in {mode:?}"
+                );
+                assert_eq!(
+                    colors.button_danger_foreground,
+                    hex(0xffffff),
+                    "danger button foreground should be white in {mode:?}"
+                );
+            }
+        });
     }
 }
