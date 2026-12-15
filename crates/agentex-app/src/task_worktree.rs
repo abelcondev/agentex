@@ -271,9 +271,12 @@ impl AgentexApp {
             .text_size(px(11.5))
             .icon(chip_icon)
             .tooltip(tooltip);
-        if !narrow && let Some(b) = &branch {
-            chip = chip.label(short_branch(b, CHIP_BRANCH_CHARS));
-        }
+        chip = match &branch {
+            Some(b) if !narrow => chip.label(short_branch(b, CHIP_BRANCH_CHARS)),
+            // Outside git the picker still says what it picks.
+            None if pick && !narrow => chip.label("Local"),
+            _ => crate::composer::icon_chip(chip),
+        };
         let this = cx.entity().downgrade();
         let chip = if pick {
             let on = draft.is_some();

@@ -521,6 +521,7 @@ impl AgentexApp {
         let mode_menu = chip(Button::new("mode"))
             .icon(icon)
             .when(!narrow, |b| b.label(label))
+            .when(narrow, icon_chip)
             .dropdown_caret(!narrow)
             .tooltip(tooltip)
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
@@ -558,7 +559,7 @@ impl AgentexApp {
         let current_effort = self.provider.effort.clone();
         let model_menu = shrink_button(
             chip(Button::new("model"))
-                .when(narrow, |b| b.icon(Lucide::Brain))
+                .when(narrow, |b| icon_chip(b.icon(Lucide::Brain)))
                 .when(!narrow, |b| {
                     // The model in ink, its effort a step quieter.
                     b.child(
@@ -862,7 +863,7 @@ pub(crate) fn model_menu(
 /// button stays visible. A narrow, icon-only button keeps its full size:
 /// shrinking it would clip its dropdown caret.
 /// A chip in the composer's bar: a 26px ghost button, `radius-sm`, its label
-/// in `label` type and `muted`.
+/// in `label` type and `muted`. [`icon_chip`] for one with no label.
 pub(crate) fn chip(button: Button) -> Button {
     button
         .ghost()
@@ -872,6 +873,12 @@ pub(crate) fn chip(button: Button) -> Button {
         .px_2()
         .text_size(style::LABEL.size)
         .font_weight(style::LABEL.weight)
+}
+
+/// A chip showing only its icon: square, since a chip's side padding would
+/// squeeze the icon out of a button sized for the icon alone.
+pub(crate) fn icon_chip(button: Button) -> Button {
+    button.w(style::BUTTON_SM_HEIGHT).px_0()
 }
 
 fn shrink_button(button: impl IntoElement, narrow: bool) -> Div {

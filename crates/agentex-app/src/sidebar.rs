@@ -1449,14 +1449,13 @@ impl AgentexApp {
             .filter(|g| g.key == active)
             .map(|g| g.rows.iter().filter(|r| !r.placeholder).count())
             .sum::<usize>();
+        let plural = |n: usize| format!("{n} {}", if n == 1 { "worktree" } else { "worktrees" });
+        // Outside git there is no branch and nothing to say under the name.
         let caption = match (&branch, worktrees) {
-            (Some(b), 0) => b.clone(),
-            (Some(b), n) => format!(
-                "{b} · {n} {}",
-                if n == 1 { "worktree" } else { "worktrees" }
-            ),
-            (None, 0) => "No branch".to_string(),
-            (None, n) => format!("{n} {}", if n == 1 { "worktree" } else { "worktrees" }),
+            (Some(b), 0) => Some(b.clone()),
+            (Some(b), n) => Some(format!("{b} · {}", plural(n))),
+            (None, 0) => None,
+            (None, n) => Some(plural(n)),
         };
         let others_need_you = all
             .projects
@@ -1493,7 +1492,7 @@ impl AgentexApp {
                             .text_left()
                             .child(name.clone()),
                     )
-                    .child(
+                    .children(caption.map(|caption| {
                         h_flex()
                             .w_full()
                             .min_w_0()
@@ -1501,8 +1500,8 @@ impl AgentexApp {
                             .type_style(style::CAPTION)
                             .text_color(p.faint)
                             .child(Icon::new(Lucide::GitBranch).xsmall().flex_none())
-                            .child(div().min_w_0().truncate().child(caption)),
-                    ),
+                            .child(div().min_w_0().truncate().child(caption))
+                    })),
             )
             .when(others_need_you, |d| d.child(needs_mark(p)))
             .child(
@@ -1740,7 +1739,12 @@ impl AgentexApp {
             self.settings.is_none() && local.is_some_and(|meta| meta.id == self.session_id);
         let status = local.and_then(|meta| self.status_at(&meta.id, Some(&meta.cwd)));
         let unread = local.is_some_and(|meta| self.inbox.unread(&meta.id).is_some());
-        let read_only = !self.local_edits_allowed_in(&project.cwd);
+        // A git checkout's local chat doesn't edit unless the project lets it.
+        let git = self
+            .worktrees
+            .info(&project.cwd)
+            .is_some_and(|f| f.branch.as_deref().is_some_and(|b| !b.is_empty()));
+        let read_only = git && !self.local_edits_allowed_in(&project.cwd);
         let time = local
             .filter(|_| !project.fresh)
             .map(|meta| style::short_ago(meta.updated_at));
