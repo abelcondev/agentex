@@ -480,7 +480,8 @@ pub fn apply_component_theme(cx: &mut App) {
         c.link_hover = p.ink;
         c.link_active = p.ink_2;
         c.switch = if p.dark { white(0.16) } else { black(0.14) };
-        c.switch_thumb = if p.dark { p.ink } else { p.panel };
+        // The thumb stays dark on dark: on an ink track it must not vanish.
+        c.switch_thumb = p.panel;
         c.scrollbar = gpui_kit::transparent_black();
         c.scrollbar_thumb = if p.dark { white(0.14) } else { black(0.16) };
         c.scrollbar_thumb_hover = if p.dark { white(0.22) } else { black(0.24) };
