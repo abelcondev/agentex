@@ -239,8 +239,8 @@ mod tests {
         }
 
         fn attach(&self, name: &str, cx: &mut VisualTestContext) {
-            self.app.update(cx, |app, cx| {
-                app.attach(images::from_bytes(PNG.to_vec()), name.into(), cx);
+            self.app.update_in(cx, |app, window, cx| {
+                app.attach(images::from_bytes(PNG.to_vec()), name.into(), window, cx);
             });
         }
 
@@ -282,15 +282,20 @@ mod tests {
         t.attach("b.png", cx);
 
         t.go(&a, cx);
-        assert_eq!(t.composer(cx), held("read @a.rs", &["a.png"]));
+        let expected_a = InputContent::new("read @a.rs [Image #1] ")
+            .with_token(5..10, InlineToken::new("a.rs", "@a.rs").with_label("a.rs"))
+            .unwrap()
+            .with_token(11..21, crate::composer::image_token(1))
+            .unwrap();
+        assert_eq!(t.composer(cx), held("read @a.rs [Image #1] ", &["a.png"]));
         t.app.read_with(cx, |app, cx| {
             let input = app.input.read(cx);
-            // The `@` chip is one again, and the cursor is at the end.
-            assert_eq!(input.content(), mention);
-            assert_eq!(input.selected_range(), 10..10);
+            // Both `@` and `[Image #1]` chips are back, and the cursor is at the end.
+            assert_eq!(input.content(), expected_a);
+            assert_eq!(input.selected_range(), 22..22);
         });
         t.go(&b, cx);
-        assert_eq!(t.composer(cx), held("for b", &["b.png"]));
+        assert_eq!(t.composer(cx), held("for b [Image #1] ", &["b.png"]));
     }
 
     #[gpui_kit::test]
@@ -334,7 +339,10 @@ mod tests {
         t.draw(cx);
         assert_eq!(t.composer(cx), held("for b", &[]));
         t.go(&a, cx);
-        assert_eq!(t.composer(cx), held("waiting\n\nfor a", &["a.png"]));
+        assert_eq!(
+            t.composer(cx),
+            held("waiting\n\nfor a [Image #1]", &["a.png"])
+        );
         t.go(&b, cx);
         assert_eq!(t.composer(cx), held("for b", &[]));
     }
@@ -359,7 +367,7 @@ mod tests {
         t.go(&saved, cx);
         assert_eq!(t.composer(cx), held("", &[]));
         new_worktree(cx);
-        assert_eq!(t.composer(cx), held("worktree", &["w.png"]));
+        assert_eq!(t.composer(cx), held("worktree [Image #1] ", &["w.png"]));
         t.app.update_in(cx, |app, window, cx| {
             app.new_task_in(Some(project.clone()), window, cx)
         });
@@ -387,6 +395,74 @@ mod tests {
         assert_eq!(t.composer(cx), held("for a", &[]));
         t.go(&b, cx);
         assert_eq!(t.composer(cx), held("", &[]));
+    }
+
+    #[gpui_kit::test]
+    fn attaching_and_removing_images_inserts_and_renumbers_inline_refs(cx: &mut TestAppContext) {
+        let (t, cx) = Fixture::open(cx);
+        let chat = t.saved_chat(cx);
+        t.go(&chat, cx);
+
+        // Attach two images into an empty composer.
+        t.attach("one.png", cx);
+        t.attach("two.png", cx);
+        assert_eq!(
+            t.composer(cx),
+            held("[Image #1] [Image #2] ", &["one.png", "two.png"])
+        );
+
+        // Attach a third after some text.
+        t.app.update_in(cx, |app, window, cx| {
+            app.input
+                .update(cx, |s, cx| s.insert("compare with", window, cx));
+        });
+        t.attach("three.png", cx);
+        assert_eq!(
+            t.composer(cx),
+            held(
+                "[Image #1] [Image #2] compare with [Image #3] ",
+                &["one.png", "two.png", "three.png"],
+            )
+        );
+
+        // Remove the first attachment: `[Image #1]` is removed and #2/#3 shift down.
+        t.app.update_in(cx, |app, window, cx| {
+            app.remove_attachment(0, window, cx);
+        });
+        assert_eq!(
+            t.composer(cx),
+            held(
+                "[Image #1] compare with [Image #2] ",
+                &["two.png", "three.png"],
+            )
+        );
+        t.app.read_with(cx, |app, cx| {
+            let tokens: Vec<_> = app
+                .input
+                .read(cx)
+                .content()
+                .tokens()
+                .iter()
+                .map(|s| (s.token().id().to_string(), s.token().text().to_string()))
+                .collect();
+            assert_eq!(
+                tokens,
+                vec![
+                    ("image:1".to_string(), "[Image #1]".to_string()),
+                    ("image:2".to_string(), "[Image #2]".to_string()),
+                ]
+            );
+        });
+
+        // Render a frame with attachments present to exercise thumbnail layout.
+        t.draw(cx);
+
+        // Removing the remaining attachments clears their tokens too.
+        t.app.update_in(cx, |app, window, cx| {
+            app.remove_attachment(1, window, cx);
+            app.remove_attachment(0, window, cx);
+        });
+        assert_eq!(t.composer(cx), held("compare with", &[]));
     }
 
     #[gpui_kit::test]
