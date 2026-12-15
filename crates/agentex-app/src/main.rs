@@ -422,6 +422,8 @@ impl AgentexApp {
                     _ => this.submit(window, cx),
                 },
                 InputEvent::Change => this.update_popup(cx),
+                // The composer's ring lifts while it has the keys.
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
             },
         );
@@ -770,8 +772,6 @@ impl AgentexApp {
         self.git_snapshot = None;
         self.git_header = None;
         self.refresh_git_header(cx);
-        self.side.changes.clear();
-        self.side.open_changes.clear();
         if self.side.tree_root.as_deref() != Some(self.cwd.as_path()) {
             self.side.preview = None;
             self.side.open_dirs.clear();
@@ -1352,9 +1352,6 @@ impl AgentexApp {
                 self.refresh_sessions();
                 if open {
                     self.refresh_git_header(cx);
-                }
-                if open && self.side.open {
-                    self.refresh_review(cx);
                 }
                 // Drop only the prompts nobody waits for any more (a cancelled
                 // turn's): a background agent may still be waiting on one, and
@@ -2272,7 +2269,7 @@ impl AgentexApp {
                     } else {
                         IconName::PanelRightOpen
                     },
-                    "Tasks, review and files (⌘J)",
+                    "Files, terminal, tasks and issues (⌘J)",
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))),
             )
