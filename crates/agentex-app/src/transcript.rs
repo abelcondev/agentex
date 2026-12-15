@@ -716,7 +716,17 @@ impl AgentexApp {
                     .w_full()
                     .gap_1()
                     .group(group.clone())
-                    .child(TextView::new(view).selectable(true))
+                    .child(
+                        div()
+                            .text_color(p.ink_2)
+                            .text_size(style::PROSE.size)
+                            .line_height(style::PROSE.line)
+                            .child(
+                                TextView::new(view)
+                                    .style(style::text_view_style(&p))
+                                    .selectable(true),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .gap_0p5()
@@ -1104,10 +1114,13 @@ impl AgentexApp {
                 col.child(
                     div()
                         .max_w(relative(0.8))
-                        .px_4()
-                        .py_2p5()
-                        .rounded(px(18.))
+                        .px(px(14.))
+                        .py(px(9.))
+                        .rounded(style::RADIUS_XL)
                         .bg(p.bubble)
+                        .text_color(p.ink)
+                        .text_size(style::PROSE.size)
+                        .line_height(style::PROSE.line)
                         .child(text.clone()),
                 )
             })

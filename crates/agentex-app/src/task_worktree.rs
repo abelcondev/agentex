@@ -257,9 +257,9 @@ impl AgentexApp {
             (None, Some(b)) => format!("{b}\n{path}"),
             (None, None) => path.clone(),
         };
-        let mut chip = Button::new("checkout-chip")
-            .ghost()
-            .small()
+        let mut chip = crate::composer::chip(Button::new("checkout-chip"))
+            .font_family(crate::fonts::mono())
+            .text_size(px(11.5))
             .icon(icon)
             .tooltip(tooltip);
         if !narrow && let Some(b) = &branch {
