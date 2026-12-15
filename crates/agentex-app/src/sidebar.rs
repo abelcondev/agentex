@@ -1779,7 +1779,7 @@ impl AgentexApp {
             .worktrees
             .info(&project.cwd)
             .is_some_and(|f| f.branch.as_deref().is_some_and(|b| !b.is_empty()));
-        let read_only = git && !self.local_edits_allowed_in(&project.cwd);
+        let no_edits = git && !self.local_edits_allowed_in(&project.cwd);
         let time = local
             .filter(|_| !project.fresh)
             .map(|meta| style::short_ago(meta.updated_at));
@@ -1840,13 +1840,9 @@ impl AgentexApp {
             .when(selected, |d| d.bg(p.selected).text_color(p.ink))
             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
             .child(mark_box(
-                if read_only {
-                    Icon::new(IconName::Eye)
-                } else {
-                    Icon::new(crate::task_worktree::checkout_icon(false))
-                }
-                .medium()
-                .text_color(p.muted),
+                Icon::new(crate::task_worktree::checkout_icon(false))
+                    .medium()
+                    .text_color(p.muted),
             ))
             .child(
                 div()
@@ -1882,8 +1878,8 @@ impl AgentexApp {
             .tooltip({
                 let path = format!(
                     "{}\n{}",
-                    if read_only {
-                        "Read-only: coding happens in worktrees"
+                    if no_edits {
+                        "Local chat: code changes go to worktrees"
                     } else {
                         "Local chat: edits this checkout"
                     },

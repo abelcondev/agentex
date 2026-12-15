@@ -2,7 +2,8 @@
 //! the component bundle plus the ones it leaves out. Every icon, the
 //! component library's own included, is drawn at the design system's stroke
 //! of 1.5 instead of Lucide's 2: [`AppAssets`] rewrites the stroke as it
-//! loads each SVG, so the whole set stays one family.
+//! loads each SVG, so the whole set stays one family. Only the permission
+//! modes' icons go lighter ([`MODE_ICONS`]).
 
 use std::borrow::Cow;
 
@@ -74,9 +75,28 @@ icon_assets!(
 const STROKE: &[u8] = br#"stroke-width="1.5""#;
 const LUCIDE_STROKE: &[u8] = br#"stroke-width="2""#;
 
-/// `svg` with Lucide's stroke width swapped for [`STROKE`]. Icons drawn with
+/// The permission modes' icons (`composer::mode_info`): solid outlines that
+/// look heavier than the rest at the same stroke, so theirs is lighter.
+const MODE_ICONS: [&str; 4] = [
+    "icons/lightbulb.svg",
+    "icons/hand.svg",
+    "icons/shield-check.svg",
+    "icons/shield.svg",
+];
+const MODE_STROKE: &[u8] = br#"stroke-width="1.25""#;
+
+/// The stroke the icon at `path` is drawn with.
+fn stroke(path: &str) -> &'static [u8] {
+    if MODE_ICONS.contains(&path) {
+        MODE_STROKE
+    } else {
+        STROKE
+    }
+}
+
+/// `svg` with Lucide's stroke width swapped for `stroke`. Icons drawn with
 /// another stroke, or none, are left as they are.
-fn thin(svg: Cow<'static, [u8]>) -> Cow<'static, [u8]> {
+fn thin(svg: Cow<'static, [u8]>, stroke: &[u8]) -> Cow<'static, [u8]> {
     let Some(at) = svg
         .windows(LUCIDE_STROKE.len())
         .position(|w| w == LUCIDE_STROKE)
@@ -85,12 +105,12 @@ fn thin(svg: Cow<'static, [u8]>) -> Cow<'static, [u8]> {
     };
     let mut out = Vec::with_capacity(svg.len());
     out.extend_from_slice(&svg[..at]);
-    out.extend_from_slice(STROKE);
+    out.extend_from_slice(stroke);
     out.extend_from_slice(&svg[at + LUCIDE_STROKE.len()..]);
     Cow::Owned(out)
 }
 
-/// [`Assets`] with [`ExtraIcons`] added, every icon at a 1.5 stroke.
+/// [`Assets`] with [`ExtraIcons`] added, every icon at its [`stroke`].
 pub struct AppAssets;
 
 impl AssetSource for AppAssets {
@@ -99,7 +119,13 @@ impl AssetSource for AppAssets {
             Some(bytes) => Some(bytes),
             None => Assets.load(path)?,
         };
-        Ok(bytes.map(|b| if path.ends_with(".svg") { thin(b) } else { b }))
+        Ok(bytes.map(|b| {
+            if path.ends_with(".svg") {
+                thin(b, stroke(path))
+            } else {
+                b
+            }
+        }))
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
@@ -122,6 +148,16 @@ mod tests {
             let svg = String::from_utf8(svg.into_owned()).unwrap();
             assert!(svg.contains(r#"stroke-width="1.5""#), "{path}: {svg}");
             assert!(!svg.contains(r#"stroke-width="2""#), "{path}");
+        }
+    }
+
+    #[test]
+    fn every_mode_icon_loads_at_the_lighter_stroke() {
+        for mode in crate::composer::MODE_MENU {
+            let path = crate::composer::mode_info(mode).2.path();
+            let svg = AppAssets.load(&path).unwrap().expect(&path);
+            let svg = String::from_utf8(svg.into_owned()).unwrap();
+            assert!(svg.contains(r#"stroke-width="1.25""#), "{path}: {svg}");
         }
     }
 }
