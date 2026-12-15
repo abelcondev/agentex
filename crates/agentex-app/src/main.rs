@@ -649,12 +649,24 @@ impl AgentexApp {
     /// Starts a fresh conversation (new folder or "New" button), in `cwd` or
     /// the open one's folder.
     fn reset(&mut self, cwd: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.reset_on(cwd, None, cx)
+    }
+
+    /// [`Self::reset`] on `provider`, else the model last used.
+    fn reset_on(
+        &mut self,
+        cwd: Option<PathBuf>,
+        provider: Option<ProviderConfig>,
+        cx: &mut Context<Self>,
+    ) {
         let cwd = cwd.unwrap_or_else(|| self.cwd.clone());
         let mcp = self.mcp_for(&cwd);
         // The model last used, in any chat (see `Config::save_last_used`).
-        let provider = Config::load()
-            .and_then(|c| c.provider(None))
-            .unwrap_or_else(|_| self.provider.clone());
+        let provider = provider.unwrap_or_else(|| {
+            Config::load()
+                .and_then(|c| c.provider(None))
+                .unwrap_or_else(|_| self.provider.clone())
+        });
         let mut agent = Agent::new(provider.clone(), cwd);
         // The saved default: a mode picked in the composer was that
         // conversation's only.
@@ -1319,9 +1331,11 @@ impl AgentexApp {
             AgentEvent::StartWorktree {
                 issue,
                 prompt,
+                model,
+                effort,
                 reply,
                 ..
-            } => self.start_issue_chat(issue, prompt, reply, cx),
+            } => self.start_issue_chat(issue, prompt, (model, effort), reply, cx),
             AgentEvent::Todos(t) => self.todos = t,
             AgentEvent::Usage(u) => self.usage = u,
             AgentEvent::ContextTokens(t) => self.context_tokens = t,
