@@ -5877,6 +5877,88 @@ async fn antigravity_full_access_asks_only_about_destructive_commands() {
     );
 }
 
+/// The `session/prompt` texts the fake `agy` got, in order.
+fn agy_prompts(dir: &TempDir) -> Vec<String> {
+    agy_calls(dir)
+        .into_iter()
+        .filter(|(m, _)| m == "session/prompt")
+        .map(|(_, p)| p["prompt"][0]["text"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn antigravity_tells_the_model_why_agentex_refused() {
+    // #313: the local chat refuses `git worktree add`. The ACP reject
+    // carries no text, so Antigravity only says "user denied"; agentex's
+    // note goes to the model in a prompt of its own, in the same turn.
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    let mut agent = fake_agy(&dir);
+    assert!(agent.local_read_only());
+    let never = CancellationToken::new();
+    let (ok, seen) = agy_turn(&mut agent, "worktree", Decision::Allow, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
+    // The call shows agentex's note, not "user denied".
+    assert!(
+        seen.iter().any(|s| s.starts_with(LOCAL_COMMAND_REFUSED)),
+        "{seen:?}"
+    );
+    assert!(!seen.iter().any(|s| s.contains("user denied")), "{seen:?}");
+    assert!(seen.contains(&"text:explained".to_string()), "{seen:?}");
+    let prompts = agy_prompts(&dir);
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    // The local chat's rules go with the first prompt.
+    assert!(prompts[0].starts_with("worktree"), "{prompts:?}");
+    assert!(prompts[0].contains("start_worktree"), "{prompts:?}");
+    let note = &prompts[1];
+    assert!(note.starts_with("<system-reminder>"), "{note}");
+    assert!(note.contains("not the user"), "{note}");
+    assert!(note.contains("git worktree add"), "{note}");
+    assert!(
+        note.contains(agentex_core::permissions::LOCAL_COMMAND_REFUSAL),
+        "{note}"
+    );
+    // Told once: a turn with nothing refused sends no note.
+    let (ok, _) = agy_turn(&mut agent, "ls", Decision::Allow, &never).await;
+    assert!(ok);
+    assert_eq!(agy_prompts(&dir).len(), 3);
+    // The follow-up isn't in the chat as the user's message.
+    let user_texts: Vec<&str> = agent
+        .history
+        .iter()
+        .filter(|m| m.role == Role::User)
+        .flat_map(|m| &m.content)
+        .filter_map(|b| match b {
+            Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !user_texts.iter().any(|t| t.contains("not the user")),
+        "{user_texts:?}"
+    );
+
+    // Plan mode's refusal of an edit is explained the same way.
+    let dir = TempDir::new();
+    let mut agent = fake_agy(&dir);
+    agent.set_mode(Mode::Plan);
+    let (ok, seen) = agy_turn(&mut agent, "edit it", Decision::Allow, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|s| s.starts_with("error:Refused: the session is in plan mode")),
+        "{seen:?}"
+    );
+    assert!(seen.contains(&"text:explained".to_string()), "{seen:?}");
+    // The user's own "deny" is theirs: nothing more is sent.
+    agent.set_mode(Mode::Default);
+    let (ok, seen) = agy_turn(&mut agent, "edit it", Decision::Deny, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(!seen.contains(&"text:explained".to_string()), "{seen:?}");
+    assert_eq!(agy_prompts(&dir).len(), 3);
+}
+
 #[tokio::test]
 async fn antigravity_plans_and_switches_its_own_mode() {
     let dir = TempDir::new();

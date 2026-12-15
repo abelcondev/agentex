@@ -77,6 +77,26 @@ pub fn task_section(branch: &str) -> String {
     format!("\n\n{}", TASK.replace("{branch}", branch))
 }
 
+/// How the project's local chat works (see
+/// [`crate::agent::Agent::local_read_only`]), so the model knows before a
+/// refusal teaches it.
+const LOCAL: &str = "\
+This session is the project's local chat: it runs on the user's main checkout, which it only reads. \
+Commands that only read run, and so do `git fetch`, `gh issue create` and writes under /tmp or $TMPDIR; \
+anything else that would change the checkout is refused, whatever the mode. A refusal comes from agentex, not the user.
+
+To change code:
+- When the change has a GitHub issue, hand it to its own worktree chat with start_worktree.
+- When it has none, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
+- Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): they are refused.";
+
+/// [`LOCAL`] as a context section (starting with a blank line), for the
+/// main agent of the project's local chat: in its session context or first
+/// prompt, never in the system prompt.
+pub fn local_section() -> String {
+    format!("\n\n{LOCAL}")
+}
+
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 
 /// The system prompt of agentex's own loop.

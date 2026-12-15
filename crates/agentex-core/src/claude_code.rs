@@ -1919,11 +1919,10 @@ impl Agent {
         if self.history.iter().any(|m| m.role == Role::User) && !self.claude_lacks_history() {
             return None;
         }
-        let (branch, _) = self.task()?;
         Some(format!(
             "{}{}\n</system-reminder>",
             crate::prompt::REMINDER_TAG,
-            crate::prompt::task_section(branch).replacen("\n\n", "\n", 1)
+            self.role_section()?.replacen("\n\n", "\n", 1)
         ))
     }
 
@@ -2860,7 +2859,13 @@ mod tests {
         task.engine_session = Some("cc-1".into());
         assert_eq!(task.claude_task_reminder(), None);
         assert_eq!(task.claude_carried_conversation(), None);
-        let normal = Agent::new(claude, main_dir);
+        // The local chat hears its rules instead.
+        let local = Agent::new(claude, main_dir);
+        let rules = local.claude_task_reminder().unwrap();
+        assert!(rules.contains("local chat") && rules.contains("start_worktree"));
+        assert!(!rules.contains("This session is a task"));
+        let mut normal = local;
+        normal.permissions.local_edits = true;
         assert_eq!(normal.claude_task_reminder(), None);
         assert!(!normal.task_allows("bash", &bash("git push -u origin t")));
     }

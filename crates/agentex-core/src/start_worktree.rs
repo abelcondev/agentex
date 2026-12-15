@@ -47,7 +47,7 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: TOOL.into(),
         description: "\
-Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for the issue on a new branch and starts a chat there whose agent works on it, with `prompt` as its first message. Use it when the user asks to work on, implement or fix an issue (\"work on #12\"): this chat only reads, so the work is done there.
+Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for the issue on a new branch and starts a chat there whose agent works on it, with `prompt` as its first message. Use it when the user asks to work on, implement or fix an issue (\"work on #12\"): this chat only reads, so the work is done there. When a change has no issue, propose filing one; once the user agrees, file it with `gh issue create` and hand it off here. Never make the worktree or branch yourself.
 
 - `prompt` is all that agent gets; it doesn't see this conversation. Start with what to do and the issue's number, then add what was settled here that the issue doesn't say (decisions, constraints, findings). It can read the issue itself with `gh issue view`.
 - One agent per worktree: if the issue already has one, it is returned instead and the prompt isn't sent.

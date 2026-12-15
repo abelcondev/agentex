@@ -368,19 +368,22 @@ const EDIT_TOOLS: [&str; 4] = ["write", "edit", "MultiEdit", "NotebookEdit"];
 
 /// What a local session's model is told when it tries to change a file.
 pub const LOCAL_REFUSAL: &str = "Refused: this is the project's local checkout, where sessions \
-     don't change files (but under /tmp or $TMPDIR). File an issue for the change \
-     (`gh issue create`), or have it done in a worktree.";
+     don't change files (but under /tmp or $TMPDIR). To make the change, hand its issue to a \
+     worktree chat with start_worktree; if it has none, propose filing one and, once the user \
+     agrees, file it (`gh issue create`) and hand it off.";
 
 /// What a local session's model is told when it calls an MCP tool its
 /// server doesn't mark read-only.
 pub const LOCAL_MCP_REFUSAL: &str = "Refused: this is the project's local chat, which only reads, \
-     and this MCP tool isn't marked read-only by its server. Propose doing it in a worktree (the \
-     user can start one from this chat) instead.";
+     and this MCP tool isn't marked read-only by its server. Propose doing it in a worktree chat \
+     instead: start_worktree hands it an issue (file one first, once the user agrees, if there \
+     is none).";
 
 /// What a local session's model is told when a tool of its own that may
 /// write is refused.
 const LOCAL_TOOL_REFUSAL: &str = "Refused: this is the project's local chat, which only reads. \
-     Propose doing it in a worktree (the user can start one from this chat) instead.";
+     Propose doing it in a worktree chat instead: start_worktree hands it an issue (file one \
+     first, once the user agrees, if there is none).";
 
 /// What the permission rules and the mode say about a call.
 pub(crate) enum Verdict {
@@ -991,10 +994,7 @@ impl Agent {
                 }
                 let (text, skills) =
                     crate::prompt::context_parts(&self.cwd, self.memory.as_deref());
-                let task = self
-                    .task()
-                    .map(|(branch, _)| crate::prompt::task_section(branch))
-                    .unwrap_or_default();
+                let task = self.role_section().unwrap_or_default();
                 let text = format!(
                     "\n\n{}{text}{task}{}",
                     crate::prompt::PARTNER,
@@ -1018,6 +1018,16 @@ impl Agent {
                 })
             })
             .as_ref()
+    }
+
+    /// What the session's role asks of the model, as a context section: a
+    /// task's definition of done, or the local chat's rules. `None` for
+    /// other sessions.
+    pub(crate) fn role_section(&self) -> Option<String> {
+        match self.task() {
+            Some((branch, _)) => Some(crate::prompt::task_section(branch)),
+            None => self.local_read_only().then(crate::prompt::local_section),
+        }
     }
 
     /// Whether this session is the project's local chat, which doesn't

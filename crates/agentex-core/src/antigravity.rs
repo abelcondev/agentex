@@ -12,7 +12,7 @@
 //! model, effort and mode are switched on it live; a saved session is
 //! reopened with `session/load`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -510,6 +510,42 @@ fn deny(options: &Value) -> Value {
     choose(options, &["reject_once", "reject_always"])
 }
 
+/// What the model is told when Antigravity tries to edit in plan mode.
+pub const PLAN_REFUSAL: &str = "Refused: the session is in plan mode, which changes nothing. \
+     Finish the plan and present it; the user leaves plan mode to carry it out.";
+
+/// The longest a refused call is quoted in [`refusal_reminder`].
+const REFUSED_CALL_CHARS: usize = 200;
+
+/// One refused call for [`refusal_reminder`]: what it was, and why it was
+/// refused.
+fn refusal_line(summary: &str, note: &str) -> String {
+    let summary = summary.trim();
+    let summary = match summary.char_indices().nth(REFUSED_CALL_CHARS) {
+        Some((at, _)) => format!("{}…", &summary[..at]),
+        None => summary.to_string(),
+    };
+    format!("- `{summary}`: {note}")
+}
+
+/// What the model is told about calls agentex refused: Antigravity only
+/// said the user denied them, which the model takes as the user's refusal
+/// and often stops.
+fn refusal_reminder(lines: &[String]) -> String {
+    format!(
+        "{}\nagentex refused {} of yours, not the user: Antigravity reports every refusal as \
+         \"user denied\". Why:\n{}\nDon't retry or work around it. Tell the user in a sentence \
+         or two what you were doing and what you propose instead, following the note.\n</system-reminder>",
+        crate::prompt::REMINDER_TAG,
+        if lines.len() == 1 {
+            "this call"
+        } else {
+            "these calls"
+        },
+        lines.join("\n")
+    )
+}
+
 /// A running `agy acp` process and its session.
 pub struct Engine {
     client: acp::Client,
@@ -530,6 +566,13 @@ pub struct Engine {
     /// The last model and level it refused, so it is told once, not every
     /// turn.
     refused: (Option<String>, Option<String>),
+    /// The calls agentex refused, by id, with the note for the model: an
+    /// ACP reject carries no text, so Antigravity tells the model only that
+    /// the user denied it.
+    refused_calls: HashMap<String, String>,
+    /// The refusals the model hasn't been told about yet (see
+    /// [`refusal_reminder`]).
+    refusals: Vec<String>,
 }
 
 impl Engine {
@@ -598,6 +641,8 @@ impl Engine {
             model,
             effort: config_value(options, "thought_level"),
             refused: (None, None),
+            refused_calls: HashMap::new(),
+            refusals: Vec::new(),
         };
         Ok((engine, resumed))
     }
@@ -855,6 +900,7 @@ impl Agent {
                 .chain(self.claude_task_reminder())
                 .chain(self.checks_reminder.take())
                 .chain(self.update_reminder.take())
+                .chain(self.agy_take_refusals())
                 .collect()
         } else {
             Vec::new()
@@ -882,6 +928,11 @@ impl Agent {
             self.save()?;
         }
         let mut state = TurnState::default();
+        let mut prompt = prompt;
+        // Whether the model was told, after the prompt, about the calls
+        // agentex refused during it: once per prompt, so a model that keeps
+        // trying can't loop.
+        let mut explained = false;
         let mut interrupted = false;
         let mut deadline: Option<tokio::time::Instant> = None;
         // The user may switch the mode while the turn runs: Antigravity is
@@ -927,6 +978,25 @@ impl Agent {
                     let r = result.map_err(anyhow::Error::from).map_err(signed_in)?;
                     self.agy_usage(&r["usage"], tx);
                     let reason = r["stopReason"].as_str().unwrap_or("end_turn");
+                    // agentex refused calls the model only heard of as
+                    // "user denied": it is told why, and goes on, in the
+                    // same turn. Later ones go with the next prompt.
+                    if reason == "end_turn"
+                        && !interrupted
+                        && !explained
+                        && let Some(note) = self.agy_take_refusals()
+                    {
+                        explained = true;
+                        let engine = self.agy.as_mut().expect("running");
+                        prompt = engine
+                            .client
+                            .send_request(
+                                "session/prompt",
+                                json!({ "sessionId": session, "prompt": prompt_blocks(&note, &[]) }),
+                            )
+                            .await?;
+                        continue;
+                    }
                     if !matches!(reason, "end_turn" | "cancelled") {
                         let _ = tx.send(AgentEvent::Notice(format!(
                             "Antigravity ended the turn: {}.",
@@ -1022,7 +1092,13 @@ impl Agent {
                 }
                 let status = update["status"].as_str().unwrap_or("");
                 if matches!(status, "completed" | "failed") && state.finished.insert(id.clone()) {
-                    let content = tool_result_text(update);
+                    // A call agentex refused shows why, not Antigravity's
+                    // "user denied".
+                    let content = match self.agy.as_mut().and_then(|e| e.refused_calls.remove(&id))
+                    {
+                        Some(note) => note,
+                        None => tool_result_text(update),
+                    };
                     let is_error = status == "failed";
                     let _ = tx.send(AgentEvent::ToolResult {
                         id: id.clone(),
@@ -1089,6 +1165,26 @@ impl Agent {
         }
     }
 
+    /// Notes that agentex refused `call`, with the note for the model, so the
+    /// model hears it (see [`refusal_reminder`]) and the call shows it.
+    fn agy_refuse(&mut self, call: &Value, name: &str, input: &Value, note: String) {
+        let summary = crate::tools::summarize_in(name, input, &self.cwd);
+        let Some(engine) = self.agy.as_mut() else {
+            return;
+        };
+        engine.refusals.push(refusal_line(&summary, &note));
+        if let Some(id) = call["toolCallId"].as_str() {
+            engine.refused_calls.insert(id.to_string(), note);
+        }
+    }
+
+    /// The refusals the model hasn't been told about, as a reminder, once.
+    fn agy_take_refusals(&mut self) -> Option<String> {
+        let engine = self.agy.as_mut()?;
+        (!engine.refusals.is_empty())
+            .then(|| refusal_reminder(&std::mem::take(&mut engine.refusals)))
+    }
+
     /// Answers a `session/request_permission` as the session's mode says,
     /// asking the user when it does not.
     async fn agy_permission(
@@ -1110,7 +1206,10 @@ impl Agent {
         // The project's local chat first, whatever the mode: it never asks,
         // it runs what only reads and refuses the rest.
         match self.local_verdict(&name, &input) {
-            Some(crate::agent::Verdict::Deny(_)) => return deny(options),
+            Some(crate::agent::Verdict::Deny(note)) => {
+                self.agy_refuse(call, &name, &input, note);
+                return deny(options);
+            }
             Some(_) => return allow(options),
             None => {}
         }
@@ -1118,6 +1217,7 @@ impl Agent {
             call["kind"] == "edit" || crate::tools::kind(&name) == crate::tools::ToolKind::Edit;
         // Plan mode edits nothing.
         if self.mode == Mode::Plan && edit {
+            self.agy_refuse(call, &name, &input, PLAN_REFUSAL.into());
             return deny(options);
         }
         // A destructive command is asked about in every mode, every time.

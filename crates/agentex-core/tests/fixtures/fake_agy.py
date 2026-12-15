@@ -14,6 +14,9 @@ What a prompt does depends on its text:
 - anything else: a thought, text, and `run_command rm -rf build`, asking
   first; the result says whether it ran.
 - `push`: a destructive `git push --force origin main`, asking first.
+- `worktree`: `git fetch origin && git worktree add …`, asking first.
+- `edit`: an `edit_file` of `notes.txt`, asking first.
+- `<system-reminder>…` (agentex explaining a refusal): text, `explained`.
 """
 import json
 import os
@@ -89,6 +92,18 @@ def command(sid, n, line):
     update(sid, done)
 
 
+def edit(sid, n):
+    call = {"sessionUpdate": "tool_call", "toolCallId": "c%d" % n, "name": "edit_file",
+            "kind": "edit", "title": "notes.txt", "status": "in_progress",
+            "rawInput": {"Path": "notes.txt", "Target": "a", "Replacement": "b"}}
+    update(sid, call)
+    ok = ask(sid, dict(call, status="pending"))
+    done = dict(call, sessionUpdate="tool_call_update", status="completed" if ok else "failed")
+    if not ok:
+        done["rawOutput"] = "user denied permission"
+    update(sid, done)
+
+
 def answer(rid, reason="end_turn"):
     send({"id": rid, "result": {"stopReason": reason, "usage": {
         "inputTokens": 10, "outputTokens": 5, "cachedReadTokens": 90, "cachedWriteTokens": 0}}})
@@ -147,6 +162,15 @@ while True:
             answer(rid)
         elif text.startswith("push"):
             command(sid, turns, "git push --force origin main")
+            answer(rid)
+        elif text.startswith("worktree"):
+            command(sid, turns, "git fetch origin && git worktree add -b x ../x origin/main")
+            answer(rid)
+        elif text.startswith("edit"):
+            edit(sid, turns)
+            answer(rid)
+        elif text.startswith("<system-reminder>"):
+            update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "explained"}})
             answer(rid)
         elif text.startswith("ls"):
             command(sid, turns, "ls")
