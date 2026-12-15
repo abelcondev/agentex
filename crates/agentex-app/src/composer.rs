@@ -11,7 +11,7 @@ use gpui_kit::component::{
 
 use super::*;
 use crate::icons::Lucide;
-use crate::style::{Palette, TypeExt};
+use crate::style::{IconSize, Palette, TypeExt};
 
 /// An image waiting in the composer to go with the next prompt.
 pub(crate) struct Attached {
@@ -286,7 +286,7 @@ impl AgentexApp {
                                 .child(
                                     Button::new("scroll-to-bottom")
                                         .icon(IconName::ArrowDown)
-                                        .with_size(px(30.))
+                                        .size(px(30.))
                                         .rounded(ButtonRounded::Size(px(15.)))
                                         .ghost()
                                         .bg(p.raised)
@@ -441,8 +441,7 @@ impl AgentexApp {
             format!("{title} — Permission mode (Shift+Tab)")
         };
         let mode_menu = chip(Button::new("mode"))
-            .icon(icon)
-            .when(!narrow, |b| b.label(label))
+            .child(chip_body(icon, (!narrow).then(|| label.into())))
             .when(narrow, icon_chip)
             .dropdown_caret(!narrow)
             // Tool calls run without asking: keep that in sight.
@@ -466,7 +465,7 @@ impl AgentexApp {
                                     .child(div().text_sm().child(title))
                                     .child(div().text_xs().text_color(faint).child(description))
                             })
-                            .icon(icon)
+                            .icon(Icon::new(icon).medium())
                             .checked(m == mode)
                             .on_click(move |_, _, cx| {
                                 let _ = this.update(cx, |this, cx| this.set_mode(m, cx));
@@ -485,7 +484,9 @@ impl AgentexApp {
         let current_effort = self.provider.effort.clone();
         let model_menu = shrink_button(
             chip(Button::new("model"))
-                .when(narrow, |b| icon_chip(b.icon(Lucide::Brain)))
+                .when(narrow, |b| {
+                    icon_chip(b.child(chip_body(Lucide::Brain, None)))
+                })
                 .when(!narrow, |b| {
                     // The model in ink, its effort a step quieter.
                     b.child(
@@ -546,7 +547,7 @@ impl AgentexApp {
                 .flex_none()
                 .child(
                     Icon::new(Lucide::CircleGauge)
-                        .xsmall()
+                        .small()
                         .text_color(if pct >= 80. { p.ember } else { p.faint }),
                 )
                 .tooltip(move |window, cx| {
@@ -598,7 +599,8 @@ impl AgentexApp {
             Button::new("send")
                 .icon(IconName::ArrowUp)
                 .rounded(ButtonRounded::Size(px(15.)))
-                .with_size(style::BUTTON_HEIGHT)
+                // Medium: a 16px arrow in the 30px round button.
+                .size(style::BUTTON_HEIGHT)
                 .primary()
                 .shadow(p.primary_shadow())
                 .when(!can_send, |b| b.opacity(0.5))
@@ -615,7 +617,10 @@ impl AgentexApp {
             .min_w_0()
             .gap(px(2.))
             .child(
+                // A chip's height, with the 16px icon of a button.
                 sidebar::icon_button("attach", Lucide::Paperclip, "Attach images or files")
+                    .size(style::BUTTON_SM_HEIGHT)
+                    .rounded(style::RADIUS_SM)
                     .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
             )
             .child(mode_menu)
@@ -628,7 +633,7 @@ impl AgentexApp {
                 row.child(shrink_button(
                     Button::new("followup")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(match self.followup {
                             Followup::Queue => Lucide::ListTodo,
                             Followup::Guide => Lucide::CornerDownRight,
@@ -793,12 +798,24 @@ pub(crate) fn model_menu(
 pub(crate) fn chip(button: Button) -> Button {
     button
         .ghost()
+        // Extra small keeps the label at 12px; the icon goes in through
+        // [`chip_body`], since the button would draw it at 12px.
         .xsmall()
         .rounded(style::RADIUS_SM)
         .h(style::BUTTON_SM_HEIGHT)
         .px_2()
         .text_size(style::LABEL.size)
         .font_weight(style::LABEL.weight)
+}
+
+/// A chip's contents: its icon at the design's chip size (14px) and, when
+/// there is one, its label, which ellipsizes when the bar runs short.
+pub(crate) fn chip_body(icon: impl Into<Icon>, label: Option<SharedString>) -> Div {
+    h_flex()
+        .min_w_0()
+        .gap_1()
+        .child(icon.into().small().flex_none())
+        .children(label.map(|label| div().min_w_0().truncate().child(label)))
 }
 
 /// A chip showing only its icon: square, since a chip's side padding would

@@ -11,6 +11,7 @@ use gpui_kit::component::input::InlineToken;
 
 use super::*;
 use crate::icons::Lucide;
+use crate::style::IconSize;
 
 /// Project files read for `@`.
 const MAX_FILES: usize = 20_000;
@@ -435,7 +436,7 @@ impl AgentexApp {
                         .text_color(p.ink_2)
                         .when(selected, |r| r.bg(p.hover).text_color(p.ink))
                         .hover(|r| r.bg(p.hover).text_color(p.ink))
-                        .child(icon.small().text_color(p.muted))
+                        .child(icon.medium().text_color(p.muted))
                         .child(div().flex_none().text_size(style::UI.size).child(name))
                         .child(
                             div()

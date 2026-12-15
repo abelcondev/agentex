@@ -68,7 +68,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use tokio::sync::oneshot;
 
-use crate::style::{Palette, TypeExt};
+use crate::style::{IconSize, Palette, TypeExt};
 use crate::transcript::StatusItem;
 use agentex_core::status::StatusReport;
 use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
@@ -1877,7 +1877,7 @@ impl AgentexApp {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Icon::new(icons::Lucide::GitBranch).small())
+                    .child(Icon::new(icons::Lucide::GitBranch).medium())
                     .child(
                         div()
                             .flex_1()
@@ -1885,7 +1885,7 @@ impl AgentexApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Branches & worktrees"),
                     )
-                    .when(self.git_loading, |d| d.child(Spinner::new().xsmall())),
+                    .when(self.git_loading, |d| d.child(Spinner::new().small())),
             )
             .when(show_search, |d| {
                 d.children(
@@ -1924,7 +1924,7 @@ impl AgentexApp {
                 .when(matches(&current), |d| {
                     d.child(
                         Icon::new(icons::Lucide::GitBranch)
-                            .small()
+                            .medium()
                             .text_color(p.muted)
                             .flex_none(),
                     )
@@ -1978,7 +1978,7 @@ impl AgentexApp {
                                     .gap_1()
                                     .child(
                                         Icon::new(icons::Lucide::GitBranch)
-                                            .small()
+                                            .medium()
                                             .text_color(p.muted)
                                             .flex_none(),
                                     )
@@ -2012,7 +2012,8 @@ impl AgentexApp {
                             IconName::Copy,
                             "Copy path",
                         )
-                        .xsmall()
+                        .size(style::ROW_BUTTON)
+                        .rounded(style::RADIUS_SM)
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
                         }),
@@ -2023,7 +2024,8 @@ impl AgentexApp {
                             IconName::FolderOpen,
                             "Reveal in Finder",
                         )
-                        .xsmall()
+                        .size(style::ROW_BUTTON)
+                        .rounded(style::RADIUS_SM)
                         .on_click({
                             let path = wt.path.clone();
                             move |_, _, cx| cx.open_with_system(&path)
@@ -2041,7 +2043,7 @@ impl AgentexApp {
                     .py_1()
                     .rounded_md()
                     .when(*branch == current, |d| d.text_color(p.faint))
-                    .child(Icon::new(icons::Lucide::GitBranch).xsmall())
+                    .child(Icon::new(icons::Lucide::GitBranch).medium())
                     .child(div().flex_1().text_sm().child(branch.clone()))
                     .when(*branch == current, |d| {
                         d.child(div().text_xs().text_color(p.faint).child("current"))
@@ -2094,7 +2096,7 @@ impl AgentexApp {
                 let cwd = cwd.clone();
                 menu.item(
                     PopupMenuItem::new("Rename")
-                        .icon(icons::Lucide::Pencil)
+                        .icon(Icon::new(icons::Lucide::Pencil).medium())
                         .disabled(!saved)
                         .on_click(move |_, window, cx| {
                             let _ = rename.update(cx, |this, cx| {
@@ -2104,7 +2106,7 @@ impl AgentexApp {
                 )
                 .item(
                     PopupMenuItem::new("Fork")
-                        .icon(icons::Lucide::GitFork)
+                        .icon(Icon::new(icons::Lucide::GitFork).medium())
                         .disabled(!saved || running)
                         .on_click(move |_, _, cx| {
                             let _ = fork.update(cx, |this, cx| this.fork_session(&fork_id, cx));
@@ -2113,12 +2115,12 @@ impl AgentexApp {
                 .separator()
                 .item(
                     PopupMenuItem::new("Open in Finder")
-                        .icon(IconName::FolderOpen)
+                        .icon(Icon::new(IconName::FolderOpen).medium())
                         .on_click(move |_, _, cx| cx.open_with_system(&cwd)),
                 )
                 .item(
                     PopupMenuItem::new("Copy session ID")
-                        .icon(IconName::Copy)
+                        .icon(Icon::new(IconName::Copy).medium())
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()))
                         }),
@@ -2140,7 +2142,7 @@ impl AgentexApp {
                     h_flex()
                         .gap(px(6.))
                         .text_color(p.muted)
-                        .child(Icon::new(icons::Lucide::GitBranch).xsmall())
+                        .child(Icon::new(icons::Lucide::GitBranch).small())
                         .child(
                             div()
                                 .font_family(fonts::mono())
@@ -2214,7 +2216,7 @@ impl AgentexApp {
                             .text_size(px(13.))
                             .text_color(p.muted)
                             .hover(|d| d.bg(p.hover).text_color(p.ink))
-                            .child(Icon::new(IconName::ArrowLeft).xsmall())
+                            .child(Icon::new(IconName::ArrowLeft).small())
                             .child(sidebar::folder_name(&f.project_cwd))
                             .tooltip(|window, cx| {
                                 Tooltip::new("The project's local chat").build(window, cx)
@@ -2236,7 +2238,7 @@ impl AgentexApp {
                     } else {
                         IconName::Folder
                     })
-                    .small(),
+                    .medium(),
                 )
                 .tooltip({
                     let path = self.cwd.display().to_string();

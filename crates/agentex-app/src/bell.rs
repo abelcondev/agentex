@@ -9,7 +9,7 @@ use super::*;
 use crate::attention::Status;
 use crate::icons::Lucide;
 use crate::sidebar::{folder_name, title_of};
-use crate::style::{self, Palette};
+use crate::style::{self, IconSize, Palette};
 
 /// A row of the popover.
 struct Entry {
@@ -184,7 +184,8 @@ impl AgentexApp {
                                 IconName::Check,
                                 "Mark all as read",
                             )
-                            .xsmall()
+                            .size(style::ROW_BUTTON)
+                            .rounded(style::RADIUS_SM)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.inbox.mark_all_read();
                                 cx.notify();
@@ -194,7 +195,8 @@ impl AgentexApp {
                     .when(!recent.is_empty(), |d| {
                         d.child(
                             sidebar::icon_button("bell-clear", Lucide::Trash, "Clear finished")
-                                .xsmall()
+                                .size(style::ROW_BUTTON)
+                                .rounded(style::RADIUS_SM)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.inbox.clear();
                                     cx.notify();
@@ -215,7 +217,7 @@ impl AgentexApp {
                                 .bg(p.hover)
                                 .justify_center()
                                 .text_color(p.muted)
-                                .child(Icon::new(Lucide::BellOff).small()),
+                                .child(Icon::new(Lucide::BellOff).medium()),
                         )
                         .child(div().text_sm().child("You're all caught up"))
                         .child(
@@ -271,7 +273,7 @@ impl AgentexApp {
             .bg(color.opacity(0.14))
             .text_color(color)
             .when(!fresh, |d| d.opacity(0.55))
-            .child(icon.small());
+            .child(icon.medium());
         h_flex()
             .id((kind, ix))
             .px_2()

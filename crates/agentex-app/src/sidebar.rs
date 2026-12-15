@@ -15,7 +15,7 @@ use gpui_kit::component::{
 use super::*;
 use crate::attention::{Pr, PrState, Status};
 use crate::icons::Lucide;
-use crate::style::{self, Palette, TypeExt};
+use crate::style::{self, IconSize, Palette, TypeExt};
 
 /// What a row's menu is built from: one builder, shared by its ⋯ button and by
 /// right-clicking the row.
@@ -126,7 +126,7 @@ pub(crate) fn working_mark(p: &Palette) -> AnyElement {
     mark_box(
         Spinner::new()
             .icon(Lucide::LoaderCircle)
-            .small()
+            .medium()
             .color(p.muted),
     )
 }
@@ -140,7 +140,7 @@ pub(crate) fn status_mark(status: Status, p: &Palette) -> AnyElement {
         Status::Question | Status::Plan | Status::Done => needs_mark(p),
         s => {
             let (icon, color) = s.icon(p);
-            mark_box(Icon::new(icon).small().text_color(color))
+            mark_box(Icon::new(icon).medium().text_color(color))
         }
     }
 }
@@ -481,7 +481,8 @@ pub(crate) fn title_of(meta: &SessionMeta) -> String {
     }
 }
 
-/// A small ghost icon button: 26px, `radius-sm`, a `muted` icon.
+/// A ghost icon button for rails and headers: 28px square, `radius-md`, a
+/// 16px `muted` icon (the button's medium size draws it at 16px).
 pub(crate) fn icon_button(
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,
@@ -489,12 +490,22 @@ pub(crate) fn icon_button(
 ) -> Button {
     Button::new(id)
         .ghost()
-        .small()
         .icon(icon)
         .tooltip(tooltip)
+        .rounded(style::RADIUS_MD)
+        .w(style::ICON_BUTTON)
+        .h(style::ICON_BUTTON)
+}
+
+/// A ghost icon button inside a row: 24px square, `radius-sm`, a 16px
+/// `muted` icon.
+pub(crate) fn row_icon_button(id: impl Into<ElementId>, icon: impl Into<Icon>) -> Button {
+    Button::new(id)
+        .ghost()
+        .icon(icon)
         .rounded(style::RADIUS_SM)
-        .w(style::BUTTON_SM_HEIGHT)
-        .h(style::BUTTON_SM_HEIGHT)
+        .w(style::ROW_BUTTON)
+        .h(style::ROW_BUTTON)
 }
 
 impl AgentexApp {
@@ -1320,7 +1331,8 @@ impl AgentexApp {
                     .child(
                         section_header("Worktrees", &p).pr_0p5().child(
                             icon_button("search-tasks", IconName::Search, "Search worktrees")
-                                .xsmall()
+                                .size(style::ROW_BUTTON)
+                                .rounded(style::RADIUS_SM)
                                 .text_color(p.faint)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_search(window, cx)
@@ -1504,7 +1516,7 @@ impl AgentexApp {
                             .gap_1()
                             .type_style(style::CAPTION)
                             .text_color(p.faint)
-                            .child(Icon::new(Lucide::GitBranch).xsmall().flex_none())
+                            .child(Icon::new(Lucide::GitBranch).small().flex_none())
                             .child(div().min_w_0().truncate().child(caption))
                     })),
             )
@@ -1563,7 +1575,7 @@ impl AgentexApp {
                                     .child(
                                         h_flex().size(px(20.)).flex_none().justify_center().child(
                                             Icon::new(IconName::FolderOpen)
-                                                .small()
+                                                .medium()
                                                 .text_color(p.muted),
                                         ),
                                     )
@@ -1623,7 +1635,7 @@ impl AgentexApp {
                 .border_color(p.hairline)
                 .text_sm()
                 .text_color(p.muted)
-                .child(Icon::new(Lucide::Archive).small().flex_none())
+                .child(Icon::new(Lucide::Archive).medium().flex_none())
                 .child(
                     div()
                         .flex_1()
@@ -1671,7 +1683,7 @@ impl AgentexApp {
                 } else {
                     IconName::ChevronRight
                 })
-                .xsmall(),
+                .small(),
             )
             .child(div().flex_1().child("History"))
             .when(count > 0, |d| d.child(div().child(count.to_string())))
@@ -1711,7 +1723,7 @@ impl AgentexApp {
                 .type_style(style::UI)
                 .cursor_pointer()
                 .hover(|d| d.bg(p.hover))
-                .child(Icon::new(Lucide::CircleArrowUp).small().text_color(color))
+                .child(Icon::new(Lucide::CircleArrowUp).medium().text_color(color))
                 .child(
                     div()
                         .flex_1()
@@ -1775,7 +1787,7 @@ impl AgentexApp {
             let (a, b, c) = (menu_cwd.clone(), menu_cwd.clone(), menu_cwd.clone());
             menu.item(
                 PopupMenuItem::new("New task in worktree")
-                    .icon(Lucide::CirclePlus)
+                    .icon(Icon::new(Lucide::CirclePlus).medium())
                     .on_click(move |_, window, cx| {
                         let _ = task.update(cx, |this, cx| {
                             this.new_worktree_task(Some(c.clone()), window, cx)
@@ -1784,7 +1796,7 @@ impl AgentexApp {
             )
             .item(
                 PopupMenuItem::new("Remove from list")
-                    .icon(Lucide::EyeOff)
+                    .icon(Icon::new(Lucide::EyeOff).medium())
                     .on_click(move |_, window, cx| {
                         let _ = hide.update(cx, |this, cx| this.hide_project(&a, window, cx));
                     }),
@@ -1792,7 +1804,7 @@ impl AgentexApp {
             .separator()
             .item(
                 PopupMenuItem::new("Delete all tasks…")
-                    .icon(Lucide::Trash)
+                    .icon(Icon::new(Lucide::Trash).medium())
                     .danger()
                     .disabled(!has_tasks)
                     .on_click(move |_, window, cx| {
@@ -1824,7 +1836,7 @@ impl AgentexApp {
                 } else {
                     Icon::new(crate::task_worktree::checkout_icon(false))
                 }
-                .small()
+                .medium()
                 .text_color(p.muted),
             ))
             .child(
@@ -1853,10 +1865,7 @@ impl AgentexApp {
                     .invisible()
                     .group_hover(group, |s| s.visible())
                     .child(
-                        Button::new(("project-menu", ix))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Ellipsis)
+                        row_icon_button(("project-menu", ix), IconName::Ellipsis)
                             .on_click(|_, _, cx| cx.stop_propagation())
                             .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
                     ),
@@ -1985,7 +1994,7 @@ impl AgentexApp {
                     .children(number.map(|(icon, n)| {
                         h_flex()
                             .gap_0p5()
-                            .child(Icon::new(icon).xsmall())
+                            .child(Icon::new(icon).small())
                             .child(format!("#{n}"))
                     }))
                     .when(!row.placeholder, |d| {
@@ -2004,12 +2013,12 @@ impl AgentexApp {
                     .invisible()
                     .group_hover(group, |s| s.visible())
                     .child(
-                        Button::new(SharedString::from(format!("session-menu-{}", meta.id)))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Ellipsis)
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
+                        row_icon_button(
+                            SharedString::from(format!("session-menu-{}", meta.id)),
+                            IconName::Ellipsis,
+                        )
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
                     ),
             ),
             None => body,
@@ -2052,7 +2061,7 @@ impl AgentexApp {
             let (this, id) = (this.clone(), delete_id.clone());
             menu.item(
                 PopupMenuItem::new("Delete")
-                    .icon(Lucide::Trash)
+                    .icon(Icon::new(Lucide::Trash).medium())
                     .danger()
                     .on_click(move |_, _, cx| {
                         let _ = this.update(cx, |this, cx| this.delete_session(&id, cx));
@@ -2102,12 +2111,12 @@ impl AgentexApp {
                     .invisible()
                     .group_hover(group, |s| s.visible())
                     .child(
-                        Button::new(SharedString::from(format!("history-menu-{}", meta.id)))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Ellipsis)
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
+                        row_icon_button(
+                            SharedString::from(format!("history-menu-{}", meta.id)),
+                            IconName::Ellipsis,
+                        )
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
                     ),
             )
             .tooltip(move |window, cx| {
@@ -2140,14 +2149,17 @@ impl AgentexApp {
             let worktree = worktree.clone();
             let delete_off = worktree.as_ref().is_some_and(|w| w.delete_off);
             let delete_in = worktree.as_ref().map(|w| w.cwd.clone());
-            menu.item(PopupMenuItem::new("Rename").icon(Lucide::Pencil).on_click(
-                move |_, window, cx| {
-                    let _ = rename.update(cx, |this, cx| this.start_rename(a.clone(), window, cx));
-                },
-            ))
+            menu.item(
+                PopupMenuItem::new("Rename")
+                    .icon(Icon::new(Lucide::Pencil).medium())
+                    .on_click(move |_, window, cx| {
+                        let _ =
+                            rename.update(cx, |this, cx| this.start_rename(a.clone(), window, cx));
+                    }),
+            )
             .item(
                 PopupMenuItem::new("Fork")
-                    .icon(Lucide::GitFork)
+                    .icon(Icon::new(Lucide::GitFork).medium())
                     .on_click(move |_, _, cx| {
                         let _ = fork.update(cx, |this, cx| this.fork_session(&b, cx));
                     }),
@@ -2156,7 +2168,7 @@ impl AgentexApp {
                 // Merges origin's main into the task's branch now.
                 menu.item(
                     PopupMenuItem::new("Update from main")
-                        .icon(Lucide::GitMerge)
+                        .icon(Icon::new(Lucide::GitMerge).medium())
                         .disabled(w.update_off)
                         .on_click(move |_, window, cx| {
                             let _ = updating.update(cx, |this, cx| {
@@ -2172,7 +2184,7 @@ impl AgentexApp {
                 } else {
                     "Delete"
                 })
-                .icon(Lucide::Trash)
+                .icon(Icon::new(Lucide::Trash).medium())
                 .danger()
                 .disabled(delete_off)
                 .on_click(move |_, window, cx| {
@@ -2236,7 +2248,7 @@ fn worktree_mark(status: Option<Status>, pr: Option<PrState>, p: &Palette) -> An
     } else {
         (Lucide::Pause, p.faint)
     };
-    mark_box(Icon::new(icon).small().text_color(color))
+    mark_box(Icon::new(icon).medium().text_color(color))
 }
 
 /// A row in the sidebar's top section: icon, label, and what follows.
@@ -2258,7 +2270,7 @@ fn nav_row(
         .type_style(style::UI)
         .text_color(p.ink_2)
         .hover(|d| d.bg(p.hover))
-        .child(Icon::new(icon).small().text_color(p.muted))
+        .child(Icon::new(icon).medium().text_color(p.muted))
         .child(div().flex_1().truncate().child(label))
 }
 

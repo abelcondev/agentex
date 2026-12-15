@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use super::*;
 use crate::icons::Lucide;
-use crate::style::Palette;
+use crate::style::{IconSize, Palette};
 
 /// Issues per page.
 pub(crate) const PAGE: usize = 20;
@@ -434,7 +434,7 @@ fn mark_color(mark: Mark, cx: &App) -> Hsla {
 fn render_mark(mark: Mark, cx: &App) -> AnyElement {
     let p = style::palette(cx);
     let green = mark_color(Mark::Open, cx);
-    let icon = |name: Lucide, color: Hsla| Icon::new(name).small().text_color(color);
+    let icon = |name: Lucide, color: Hsla| Icon::new(name).medium().text_color(color);
     match mark {
         Mark::Open | Mark::Backlog => icon(
             if mark == Mark::Open {
@@ -1164,8 +1164,10 @@ impl AgentexApp {
                             Button::new("issue-label-clear")
                                 .ghost()
                                 .xsmall()
-                                .label(label)
-                                .icon(IconName::Close)
+                                .child(crate::composer::chip_body(
+                                    IconName::Close,
+                                    Some(label.into()),
+                                ))
                                 .tooltip("Show every label")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.side.issues.label = None;

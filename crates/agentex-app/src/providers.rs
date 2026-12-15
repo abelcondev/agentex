@@ -21,7 +21,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::icons::Lucide;
-use crate::style::{self, Palette};
+use crate::style::{self, IconSize, Palette};
 
 pub enum ProvidersEvent {
     /// The provider was saved and became the default: switch to it.
@@ -1050,56 +1050,57 @@ impl ProvidersPage {
         } else {
             String::new()
         };
-        let rows: Vec<AnyElement> =
-            self.models
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| {
-                    query.is_empty()
-                        || m.id.to_lowercase().contains(&query)
-                        || self.model_name(m).to_lowercase().contains(&query)
-                })
-                .enumerate()
-                .map(|(shown, (ix, m))| {
-                    let id = m.id.clone();
-                    let is_default = m.enabled && m.id == self.default_model;
-                    let renaming = self
-                        .renaming
-                        .as_ref()
-                        .filter(|(renamed, _)| *renamed == m.id)
-                        .map(|(_, state)| state.clone());
-                    let name = if renaming.is_some() {
-                        String::new()
-                    } else {
-                        self.model_name(m)
-                    };
-                    let pick = id.clone();
-                    let rename = id.clone();
-                    let toggle = id.clone();
-                    h_flex()
-                        .id(("model", ix))
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .when(shown > 0, |d| d.border_t_1().border_color(pal.hairline))
-                        .hover(|d| d.bg(pal.hover))
-                        .child(
-                            Switch::new(("model-switch", ix))
-                                .checked(m.enabled)
-                                .small()
-                                .on_click(cx.listener(move |this, on: &bool, _, cx| {
-                                    this.toggle_model(&toggle, *on, cx)
-                                })),
-                        )
-                        .child(match &renaming {
-                            Some(state) => div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(state).small())
-                                .into_any_element(),
-                            // Only the name is clickable: the switch and the
-                            // buttons beside it handle their own clicks.
-                            None => v_flex()
+        let rows: Vec<AnyElement> = self
+            .models
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                query.is_empty()
+                    || m.id.to_lowercase().contains(&query)
+                    || self.model_name(m).to_lowercase().contains(&query)
+            })
+            .enumerate()
+            .map(|(shown, (ix, m))| {
+                let id = m.id.clone();
+                let is_default = m.enabled && m.id == self.default_model;
+                let renaming = self
+                    .renaming
+                    .as_ref()
+                    .filter(|(renamed, _)| *renamed == m.id)
+                    .map(|(_, state)| state.clone());
+                let name = if renaming.is_some() {
+                    String::new()
+                } else {
+                    self.model_name(m)
+                };
+                let pick = id.clone();
+                let rename = id.clone();
+                let toggle = id.clone();
+                h_flex()
+                    .id(("model", ix))
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .when(shown > 0, |d| d.border_t_1().border_color(pal.hairline))
+                    .hover(|d| d.bg(pal.hover))
+                    .child(
+                        Switch::new(("model-switch", ix))
+                            .checked(m.enabled)
+                            .small()
+                            .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                                this.toggle_model(&toggle, *on, cx)
+                            })),
+                    )
+                    .child(match &renaming {
+                        Some(state) => div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(state).small())
+                            .into_any_element(),
+                        // Only the name is clickable: the switch and the
+                        // buttons beside it handle their own clicks.
+                        None => {
+                            v_flex()
                                 .id(("model-name", ix))
                                 .flex_1()
                                 .min_w_0()
@@ -1126,46 +1127,44 @@ impl ProvidersPage {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.pick_model(pick.clone(), cx)
                                 }))
-                                .into_any_element(),
-                        })
-                        .when(is_default, |d| {
-                            d.child(chip("Default", pal))
-                                .child(Icon::new(IconName::Check).small().text_color(pal.success))
-                        })
-                        .when(renaming.is_some(), |d| {
-                            d.child(
-                                Button::new(("rename-model-ok", ix))
-                                    .small()
-                                    .primary()
-                                    .label("Done")
-                                    .on_click(cx.listener(|this, _, _, cx| this.finish_rename(cx))),
-                            )
-                            .child(
-                                Button::new(("rename-model-cancel", ix))
-                                    .small()
-                                    .ghost()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.renaming = None;
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .when(renaming.is_none() && m.enabled, |d| {
-                            d.child(
-                                Button::new(("rename-model", ix))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Lucide::Pencil)
-                                    .tooltip("Rename")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_rename(rename.clone(), window, cx)
-                                    })),
-                            )
-                        })
-                        .into_any_element()
-                })
-                .collect();
+                                .into_any_element()
+                        }
+                    })
+                    .when(is_default, |d| {
+                        d.child(chip("Default", pal))
+                            .child(Icon::new(IconName::Check).small().text_color(pal.success))
+                    })
+                    .when(renaming.is_some(), |d| {
+                        d.child(
+                            Button::new(("rename-model-ok", ix))
+                                .small()
+                                .primary()
+                                .label("Done")
+                                .on_click(cx.listener(|this, _, _, cx| this.finish_rename(cx))),
+                        )
+                        .child(
+                            Button::new(("rename-model-cancel", ix))
+                                .small()
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.renaming = None;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(renaming.is_none() && m.enabled, |d| {
+                        d.child(
+                            crate::sidebar::row_icon_button(("rename-model", ix), Lucide::Pencil)
+                                .tooltip("Rename")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_rename(rename.clone(), window, cx)
+                                })),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
         let adding = self.custom_model.as_ref().map(|state| {
             h_flex()
                 .gap_2()
@@ -1367,7 +1366,7 @@ fn plus_badge(pal: &Palette) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .child(Icon::new(IconName::Plus).xsmall().text_color(pal.ink))
+        .child(Icon::new(IconName::Plus).medium().text_color(pal.ink))
         .into_any_element()
 }
 

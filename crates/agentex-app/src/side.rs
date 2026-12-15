@@ -14,7 +14,7 @@ use agentex_core::tasks::{TaskInfo, TaskKind};
 use super::*;
 
 use crate::icons::Lucide;
-use crate::style::{Palette, TypeExt};
+use crate::style::{IconSize, Palette, TypeExt};
 use crate::{issues, terminal};
 
 /// Width when the pane first opens, and the range it can be dragged in.
@@ -881,7 +881,7 @@ impl AgentexApp {
                                         this.open_file(&path, cx);
                                     }
                                 }))
-                                .child(Icon::new(icon).small().text_color(p.muted))
+                                .child(Icon::new(icon).medium().text_color(p.muted))
                                 .child(div().min_w_0().truncate().child(name))
                         },
                     ))
@@ -1010,7 +1010,7 @@ impl AgentexApp {
                             } else {
                                 IconName::ChevronRight
                             })
-                            .xsmall(),
+                            .small(),
                         )
                         .child(label)
                         .on_click(cx.listener(|this, _, _, cx| {

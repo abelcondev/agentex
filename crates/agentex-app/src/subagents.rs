@@ -24,7 +24,7 @@ use gpui_kit::component::{
 use super::*;
 use crate::icons::Lucide;
 use crate::sidebar::{RowMenu, Sections, WorktreeGroup, folder_name};
-use crate::style::{self, Palette, TypeExt};
+use crate::style::{self, IconSize, Palette, TypeExt};
 
 /// How a subagent's worktree folder is named, before its id.
 const FOLDER_PREFIX: &str = "agent-";
@@ -704,7 +704,7 @@ impl AgentexApp {
             let (this, wt) = (this.clone(), menu_wt.clone());
             menu.item(
                 PopupMenuItem::new("Delete…")
-                    .icon(Lucide::Trash)
+                    .icon(Icon::new(Lucide::Trash).medium())
                     .danger()
                     .disabled(delete_off)
                     .on_click(move |_, window, cx| {
@@ -747,7 +747,7 @@ impl AgentexApp {
                     .type_style(style::CAPTION)
                     .text_color(p.faint)
                     .group_hover(group.clone(), |s| s.invisible())
-                    .child(Icon::new(Lucide::Sparkles).xsmall())
+                    .child(Icon::new(Lucide::Sparkles).small())
                     .when(when > 0, |d| d.child(style::short_ago(when))),
             )
             .child(
@@ -758,12 +758,12 @@ impl AgentexApp {
                     .invisible()
                     .group_hover(group, |s| s.visible())
                     .child(
-                        Button::new(SharedString::from(format!("subagent-menu-{}", wt.id)))
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Ellipsis)
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
+                        sidebar::row_icon_button(
+                            SharedString::from(format!("subagent-menu-{}", wt.id)),
+                            IconName::Ellipsis,
+                        )
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .dropdown_menu(move |menu, window, cx| button_menu(menu, window, cx)),
                     ),
             )
             .tooltip(move |window, cx| {
@@ -793,7 +793,7 @@ fn subagent_mark(state: SubagentState, p: &Palette) -> AnyElement {
         SubagentState::Failed => (Lucide::X, p.danger),
         _ => (Lucide::Pause, p.faint),
     };
-    crate::sidebar::mark_box(Icon::new(icon).small().text_color(color))
+    crate::sidebar::mark_box(Icon::new(icon).medium().text_color(color))
 }
 
 #[cfg(test)]
