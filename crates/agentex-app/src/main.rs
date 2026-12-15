@@ -1611,6 +1611,8 @@ impl AgentexApp {
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.take().is_none() {
+            // Settings hides the drawer: its keys go back to the composer.
+            self.release_side_focus(window, cx);
             let config = Config::load().unwrap_or_else(|_| self.config.clone());
             let current = self.provider.name.clone();
             let rt = self.rt.clone();
@@ -2266,14 +2268,28 @@ impl AgentexApp {
     }
 }
 
-/// The side pane's drawer width: what was asked, but leaving 270px of the
-/// conversation uncovered beside it, and never under 180.
-fn side_split(window: f32, sidebar: f32, requested: f32) -> (f32, f32) {
-    const MIN_CONVERSATION: f32 = 270.;
-    const MIN_PANE: f32 = 180.;
-    let available = (window - sidebar - 6.).max(MIN_CONVERSATION + MIN_PANE);
-    let pane = requested.clamp(MIN_PANE, available - MIN_CONVERSATION);
-    (pane, available - pane)
+impl AgentexApp {
+    /// The main panel's width: the window less the sidebar, the rail and
+    /// the panel's inset.
+    pub(crate) fn panel_width(&self, window: &Window) -> f32 {
+        let sidebar = if self.sidebar_open {
+            self.sidebar_width
+        } else {
+            style::PANEL_INSET
+        };
+        (window.bounds().size.width - sidebar - style::RAIL_WIDTH) / px(1.)
+    }
+
+    /// Where the side pane's drawer sits, when it shows.
+    pub(crate) fn drawer_fit(&self, window: &Window) -> Option<side::DrawerFit> {
+        (self.side.open && self.settings.is_none()).then(|| {
+            side::drawer_fit(
+                self.panel_width(window),
+                self.side.width / px(1.),
+                self.side.expanded,
+            )
+        })
+    }
 }
 
 impl Render for AgentexApp {
@@ -2331,6 +2347,7 @@ impl Render for AgentexApp {
             window.focus(&self.permission_focus, cx);
         }
         let p = style::palette(cx);
+        let fit = self.drawer_fit(window);
         let main: AnyElement = match &self.settings {
             Some(view) => div()
                 .flex_1()
@@ -2340,23 +2357,29 @@ impl Render for AgentexApp {
                 .border_color(p.hairline)
                 .child(view.clone())
                 .into_any_element(),
-            None => self.render_conversation(window, cx).into_any_element(),
+            // Beside the drawer, the conversation and its composer lay
+            // out in what it leaves uncovered.
+            None => {
+                let covered = match fit {
+                    Some(side::DrawerFit::Beside { pane, .. }) => px(pane),
+                    _ => px(0.),
+                };
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .pr(covered)
+                    .child(self.render_conversation(window, cx))
+                    .into_any_element()
+            }
         };
-        // The side pane: a drawer over the main panel, the conversation
-        // keeping its width under it.
-        let drawer = (self.side.open && self.settings.is_none()).then(|| {
-            let (pane, _) = side_split(
-                window.bounds().size.width / px(1.),
-                if self.sidebar_open {
-                    self.sidebar_width
-                } else {
-                    px(0.)
-                } / px(1.)
-                    + style::RAIL_WIDTH / px(1.),
-                self.side.width / px(1.),
-            );
-            self.render_side(window, cx, Some(px(pane)))
-                .into_any_element()
+        // The side pane: a drawer over the main panel.
+        let drawer = fit.map(|fit| {
+            let width = match fit {
+                side::DrawerFit::Beside { pane, .. } => Some(px(pane)),
+                side::DrawerFit::Over => None,
+            };
+            self.render_side(window, cx, width).into_any_element()
         });
         let sidebar = self.sidebar_open.then(|| self.render_sidebar(window, cx));
 
@@ -2372,7 +2395,9 @@ impl Render for AgentexApp {
             }))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.open_folder(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
-            .on_action(cx.listener(|this, _: &ToggleSidePane, _, cx| this.toggle_side(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleSidePane, window, cx| this.toggle_side(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &ToggleTerminal, window, cx| {
                     this.toggle_terminal(window, cx)
@@ -2521,7 +2546,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentexApp, Item, StatusItem, side_split};
+    use super::{AgentexApp, Item, StatusItem};
     use agentex_core::status::StatusReport;
     use std::path::PathBuf;
 
@@ -2554,25 +2579,5 @@ mod tests {
             panic!("expected status card");
         };
         assert_eq!(card.report.note.as_deref(), Some("Complete"));
-    }
-
-    #[test]
-    fn narrow_window_keeps_the_composer_usable_beside_the_pane() {
-        for width in [720., 800., 900., 1000., 1180.] {
-            let (pane, conversation) = side_split(width, 264., 420.);
-            assert!(conversation >= 270., "{width}: {conversation}");
-            assert!(pane >= 180., "{width}: {pane}");
-            let available = (width - 264. - 6.).max(270. + 180.);
-            assert!(
-                (pane + conversation - available).abs() < 0.01,
-                "{width}: {pane} + {conversation} != {available}"
-            );
-        }
-    }
-
-    #[test]
-    fn wide_window_keeps_the_requested_pane_width() {
-        assert_eq!(side_split(1180., 264., 420.), (420., 490.));
-        assert_eq!(side_split(1180., 0., 420.), (420., 754.));
     }
 }

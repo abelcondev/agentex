@@ -78,6 +78,14 @@ pub(crate) fn mode_info(mode: Mode) -> (&'static str, &'static str, Lucide) {
 }
 
 /// The order the mode menu lists them in, as ZCode does.
+/// The conversation's width from which the composer's mode and model show
+/// their labels; below it they are icons only.
+pub(crate) const LABELS_FROM: f32 = 480.;
+/// What the icons-only composer needs across: attach, mode, checkout,
+/// follow-up, context, model and send, with the card's and the column's
+/// padding.
+pub(crate) const ICONS_ONLY_MIN: f32 = 280.;
+
 pub(crate) const MODE_MENU: [Mode; 4] =
     [Mode::Plan, Mode::Default, Mode::AcceptEdits, Mode::Bypass];
 
@@ -189,19 +197,14 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // The conversation's own width, measured like the layout does:
-        // window minus the sidebar and the rail (the side pane is a drawer
-        // over it).
-        let window_w = window.bounds().size.width / px(1.);
-        // The sidebar and, always there, the side pane's rail.
-        let sidebar = if self.sidebar_open {
-            self.sidebar_width / px(1.)
-        } else {
-            0.
-        } + style::RAIL_WIDTH / px(1.);
-        let conversation = window_w - sidebar;
+        // The conversation's own width: the main panel, less the drawer
+        // when it sits beside it.
+        let conversation = match self.drawer_fit(window) {
+            Some(side::DrawerFit::Beside { conversation, .. }) => conversation,
+            _ => self.panel_width(window),
+        };
         // Below this the mode and model labels no longer fit: icons only.
-        let narrow = conversation < 480.;
+        let narrow = conversation < LABELS_FROM;
         let home = self.items.is_empty() && !self.running;
         let placeholder = if home {
             "Ask agentex anything, / for commands"

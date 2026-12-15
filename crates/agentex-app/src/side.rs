@@ -75,6 +75,59 @@ pub(crate) struct SideResize;
 /// The drawer's key context: Esc in it closes it.
 pub(crate) const SIDE_CONTEXT: &str = "SidePane";
 
+/// What Esc does while the drawer has the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EscInDrawer {
+    /// Stops the running turn, as Esc does anywhere else in the app.
+    Stop,
+    Close,
+}
+
+/// A running turn comes first: Esc stops it, and the drawer stays.
+pub(crate) fn esc_in_drawer(running: bool) -> EscInDrawer {
+    if running {
+        EscInDrawer::Stop
+    } else {
+        EscInDrawer::Close
+    }
+}
+
+/// Narrowest the drawer gets beside the conversation.
+const DRAWER_MIN: f32 = 180.;
+
+/// Where the drawer sits in a main panel `panel` wide.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DrawerFit {
+    /// `pane` wide at the panel's right; the conversation and its composer
+    /// lay out in the `conversation` left of it, uncovered.
+    Beside { pane: f32, conversation: f32 },
+    /// Over the whole panel: expanded, or no room left for the composer
+    /// beside it.
+    Over,
+}
+
+/// The drawer `requested` wide, narrowed so the conversation beside it
+/// keeps the composer's labels ([`composer::LABELS_FROM`]); when even its
+/// narrowest leaves less, it keeps its narrowest and the composer shows
+/// icons only, down to what that needs ([`composer::ICONS_ONLY_MIN`]).
+/// Below that it covers the panel rather than part of the composer.
+pub(crate) fn drawer_fit(panel: f32, requested: f32, expanded: bool) -> DrawerFit {
+    if expanded {
+        return DrawerFit::Over;
+    }
+    let pane = if panel - DRAWER_MIN >= composer::LABELS_FROM {
+        requested.clamp(DRAWER_MIN, panel - composer::LABELS_FROM)
+    } else if panel - DRAWER_MIN >= composer::ICONS_ONLY_MIN {
+        DRAWER_MIN
+    } else {
+        return DrawerFit::Over;
+    };
+    DrawerFit::Beside {
+        pane,
+        conversation: panel - pane,
+    }
+}
+
 pub(crate) struct SidePane {
     pub(crate) open: bool,
     pub(crate) tab: SideTab,
@@ -390,16 +443,32 @@ fn task_icon(t: &TaskInfo, p: &Palette) -> AnyElement {
 }
 
 impl AgentexApp {
-    pub(crate) fn toggle_side(&mut self, cx: &mut Context<Self>) {
-        self.side.open = !self.side.open;
+    pub(crate) fn toggle_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.side.open {
-            self.show_side_tab(self.side.tab, cx);
+            self.close_side(window, cx);
         } else {
-            self.side._poll = None;
-            self.side._poll_output = None;
-            self.side._tick = None;
+            self.show_side_tab(self.side.tab, cx);
         }
+    }
+
+    /// Closes the pane, however it is closed (Esc, its X, its rail key,
+    /// ⌘J, Ctrl+`).
+    pub(crate) fn close_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_side_focus(window, cx);
+        self.side.open = false;
+        self.side._poll = None;
+        self.side._poll_output = None;
+        self.side._tick = None;
         cx.notify();
+    }
+
+    /// Before the pane goes from the screen (closed, or hidden by
+    /// Settings): if it had the keys, they go back to the composer, not
+    /// nowhere (an unmounted pane would leave ⌘J, ⌘B and typing dead).
+    pub(crate) fn release_side_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.side_focus.contains_focused(window, cx) {
+            self.input.update(cx, |s, cx| s.focus(window, cx));
+        }
     }
 
     /// Opens the pane on `tab`, loading what it shows.
@@ -432,7 +501,7 @@ impl AgentexApp {
         if self.settings.take().is_some() {
             self.inbox.mark_read(&self.session_id);
         } else if self.side.open && self.side.tab == tab {
-            self.toggle_side(cx);
+            self.close_side(window, cx);
             return;
         }
         self.show_side_tab(tab, cx);
@@ -657,7 +726,7 @@ impl AgentexApp {
     /// Ctrl+`: opens Terminal, or closes the pane when it shows.
     pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.side.open && self.side.tab == SideTab::Terminal {
-            self.toggle_side(cx);
+            self.close_side(window, cx);
         } else {
             self.focus_terminal(window, cx);
         }
@@ -718,9 +787,10 @@ impl AgentexApp {
     }
 
     /// The pane: a drawer over the main panel, from its right edge, with a
-    /// header (the open tab's title) and the tab. The conversation keeps
-    /// its width under it; a click outside leaves it open. The rail that
-    /// picks the tab is [`Self::render_rail`], outside the main panel.
+    /// header (the open tab's title) and the tab; `width` wide, or over the
+    /// whole panel when `None`. The conversation lays out beside it; a
+    /// click outside leaves it open. The rail that picks the tab is
+    /// [`Self::render_rail`], outside the main panel.
     pub(crate) fn render_side(
         &mut self,
         window: &mut Window,
@@ -737,7 +807,7 @@ impl AgentexApp {
             SideTab::Notifications => self.render_notifications(&p, cx),
         };
         let expanded = self.side.expanded;
-        let width = width.unwrap_or(self.side.width);
+        let slide = width.unwrap_or(self.side.width);
         // As tall as the chat's header beside it, so their lines meet.
         let header = h_flex()
             .h(style::HEADER_HEIGHT)
@@ -781,7 +851,7 @@ impl AgentexApp {
             .child(div().flex_1())
             .child(
                 sidebar::icon_button("side-close", IconName::Close, "Close (⌘J)")
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.close_side(window, cx))),
             );
         let focus = self.side_focus.clone();
         v_flex()
@@ -789,9 +859,11 @@ impl AgentexApp {
             .key_context(SIDE_CONTEXT)
             .track_focus(&focus)
             .on_action(cx.listener(|this, _: &CloseSidePane, window, cx| {
-                this.toggle_side(cx);
-                // The keys go back to the composer, not nowhere.
-                this.input.update(cx, |s, cx| s.focus(window, cx));
+                match esc_in_drawer(this.running) {
+                    // On to the app's Esc binding, as before the drawer.
+                    EscInDrawer::Stop => cx.propagate(),
+                    EscInDrawer::Close => this.close_side(window, cx),
+                }
             }))
             // A click inside takes the keys (so Esc closes it), unless a
             // field or the shell in it just took them.
@@ -808,18 +880,15 @@ impl AgentexApp {
             .top_0()
             .bottom_0()
             .right_0()
-            .map(|d| {
-                if expanded {
-                    d.left_0()
-                } else {
-                    d.w(width).rounded_l(style::RADIUS_LG)
-                }
+            .map(|d| match width {
+                Some(width) => d.w(width).rounded_l(style::RADIUS_LG),
+                None => d.left_0(),
             })
             .bg(p.overlay)
             .shadow(p.overlay_shadow())
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
-            .when(!expanded, |d| {
+            .when(width.is_some(), |d| {
                 // Its left edge drags its width.
                 d.child(
                     div()
@@ -837,7 +906,7 @@ impl AgentexApp {
             .with_animation(
                 "side-drawer-in",
                 Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
-                move |d, t| d.right(-(width * (1. - t))),
+                move |d, t| d.right(-(slide * (1. - t))),
             )
     }
 
@@ -1337,7 +1406,76 @@ mod tests {
 
     use agentex_core::tasks::{TaskInfo, TaskKind, TaskParent};
 
-    use super::{build_tree, fenced, task_groups, visible_rows};
+    use super::{
+        DrawerFit, EscInDrawer, build_tree, drawer_fit, esc_in_drawer, fenced, task_groups,
+        visible_rows,
+    };
+    use crate::composer::{ICONS_ONLY_MIN, LABELS_FROM};
+
+    #[test]
+    fn esc_in_the_drawer_stops_a_running_turn_before_closing() {
+        assert_eq!(esc_in_drawer(true), EscInDrawer::Stop);
+        assert_eq!(esc_in_drawer(false), EscInDrawer::Close);
+    }
+
+    #[test]
+    fn a_wide_panel_keeps_the_requested_drawer_width() {
+        assert_eq!(
+            drawer_fit(1000., 420., false),
+            DrawerFit::Beside {
+                pane: 420.,
+                conversation: 580.
+            }
+        );
+    }
+
+    #[test]
+    fn the_drawer_never_covers_the_composer() {
+        // From the 720px window minimum with a wide sidebar to a wide window.
+        for panel in (200..=1400).step_by(10).map(|w| w as f32) {
+            for requested in [180., 280., 420., 700., 1000.] {
+                match drawer_fit(panel, requested, false) {
+                    DrawerFit::Beside { pane, conversation } => {
+                        assert!((pane + conversation - panel).abs() < 0.01);
+                        assert!(pane >= 180., "{panel}/{requested}: {pane}");
+                        assert!(pane <= requested.max(180.), "{panel}/{requested}: {pane}");
+                        assert!(
+                            conversation >= ICONS_ONLY_MIN,
+                            "{panel}/{requested}: {conversation}"
+                        );
+                        // It narrows to keep the labels while it can.
+                        if panel - 180. >= LABELS_FROM {
+                            assert!(conversation >= LABELS_FROM, "{panel}/{requested}");
+                        }
+                    }
+                    DrawerFit::Over => {
+                        assert!(panel - 180. < ICONS_ONLY_MIN, "{panel}/{requested}")
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_panel_gives_the_composer_icons_then_the_whole_panel() {
+        // A 1000px window with the sidebar open: 1000 - 268 - 44.
+        assert_eq!(
+            drawer_fit(688., 420., false),
+            DrawerFit::Beside {
+                pane: 208.,
+                conversation: 480.
+            }
+        );
+        assert_eq!(
+            drawer_fit(560., 420., false),
+            DrawerFit::Beside {
+                pane: 180.,
+                conversation: 380.
+            }
+        );
+        assert_eq!(drawer_fit(400., 420., false), DrawerFit::Over);
+        assert_eq!(drawer_fit(1400., 420., true), DrawerFit::Over);
+    }
 
     fn task(id: &str, kind: TaskKind, running: bool, parent: Option<&str>) -> TaskInfo {
         TaskInfo {
