@@ -1288,6 +1288,8 @@ impl AgentexApp {
                 ..
             } => {
                 self.session_id = session_id;
+                // The rail's tasks watch drops news for another id.
+                self.watch_running_tasks(cx);
                 self.refresh_sessions();
                 self.items = items_from_history(&history, &marks, &self.cwd, cx);
                 self.expanded_groups.clear();
@@ -2354,6 +2356,11 @@ impl Render for AgentexApp {
         if std::mem::take(&mut self.focus_permission)
             && (!self.pending.is_empty() || self.questions.is_some() || self.plan.is_some())
         {
+            // A card that takes the keys must be seen: a drawer over the
+            // whole panel would hide it, so it closes.
+            if self.drawer_fit(window) == Some(side::DrawerFit::Over) {
+                self.close_side(window, cx);
+            }
             window.focus(&self.permission_focus, cx);
         }
         self.keep_keys_off_hidden_terminal(window, cx);
