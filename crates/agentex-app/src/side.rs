@@ -72,6 +72,9 @@ impl SideTab {
 #[derive(Clone)]
 pub(crate) struct SideResize;
 
+/// The drawer's key context: Esc in it closes it.
+pub(crate) const SIDE_CONTEXT: &str = "SidePane";
+
 pub(crate) struct SidePane {
     pub(crate) open: bool,
     pub(crate) tab: SideTab,
@@ -714,8 +717,10 @@ impl AgentexApp {
         }
     }
 
-    /// The pane: a header with the open tab's title, then the tab. The rail
-    /// that picks it is [`Self::render_rail`], outside the main panel.
+    /// The pane: a drawer over the main panel, from its right edge, with a
+    /// header (the open tab's title) and the tab. The conversation keeps
+    /// its width under it; a click outside leaves it open. The rail that
+    /// picks the tab is [`Self::render_rail`], outside the main panel.
     pub(crate) fn render_side(
         &mut self,
         window: &mut Window,
@@ -733,8 +738,9 @@ impl AgentexApp {
         };
         let expanded = self.side.expanded;
         let width = width.unwrap_or(self.side.width);
+        // As tall as the chat's header beside it, so their lines meet.
         let header = h_flex()
-            .h(px(40.))
+            .h(style::HEADER_HEIGHT)
             .flex_none()
             .pl_3()
             .pr_2()
@@ -777,25 +783,61 @@ impl AgentexApp {
                 sidebar::icon_button("side-close", IconName::Close, "Close (⌘J)")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))),
             );
-        h_flex()
-            .h_full()
-            .min_w_0()
-            .map(|pane| {
+        let focus = self.side_focus.clone();
+        v_flex()
+            .id("side-drawer")
+            .key_context(SIDE_CONTEXT)
+            .track_focus(&focus)
+            .on_action(cx.listener(|this, _: &CloseSidePane, window, cx| {
+                this.toggle_side(cx);
+                // The keys go back to the composer, not nowhere.
+                this.input.update(cx, |s, cx| s.focus(window, cx));
+            }))
+            // A click inside takes the keys (so Esc closes it), unless a
+            // field or the shell in it just took them.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if !this.side_focus.contains_focused(window, cx) {
+                        window.focus(&this.side_focus, cx);
+                    }
+                }),
+            )
+            .occlude()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right_0()
+            .map(|d| {
                 if expanded {
-                    pane.flex_1()
+                    d.left_0()
                 } else {
-                    pane.w(width).flex_none()
+                    d.w(width).rounded_l(style::RADIUS_LG)
                 }
             })
-            .border_l_1()
-            .border_color(p.hairline)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .child(header)
-                    .child(div().flex_1().min_h_0().child(body)),
+            .bg(p.overlay)
+            .shadow(p.overlay_shadow())
+            .child(header)
+            .child(div().flex_1().min_h_0().child(body))
+            .when(!expanded, |d| {
+                // Its left edge drags its width.
+                d.child(
+                    div()
+                        .id("side-resize")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(-3.))
+                        .w(px(6.))
+                        .cursor_col_resize()
+                        .on_drag(SideResize, |_, _, _, cx| cx.new(|_| sidebar::NoDragImage)),
+                )
+            })
+            // Slides in from the right as it opens; closing is instant.
+            .with_animation(
+                "side-drawer-in",
+                Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                move |d, t| d.right(-(width * (1. - t))),
             )
     }
 

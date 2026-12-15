@@ -91,6 +91,7 @@ actions!(
         KeepPlanning,
         ToggleSidebar,
         ToggleSidePane,
+        CloseSidePane,
         ToggleTerminal,
         GoBack,
         GoForward,
@@ -174,6 +175,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-o", OpenFolder, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-b", ToggleSidebar, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-j", ToggleSidePane, Some(APP_CONTEXT)),
+        // Inside the drawer; the terminal keeps Esc for the shell.
+        KeyBinding::new("escape", CloseSidePane, Some(side::SIDE_CONTEXT)),
         KeyBinding::new("ctrl-`", ToggleTerminal, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-[", GoBack, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-]", GoForward, Some(APP_CONTEXT)),
@@ -307,6 +310,8 @@ struct AgentexApp {
     /// Holds focus while a permission or question card waits, so its keys
     /// answer it.
     permission_focus: FocusHandle,
+    /// The side pane's drawer, so Esc inside it closes it.
+    side_focus: FocusHandle,
     /// Set when a permission card arrives; render moves focus to it.
     focus_permission: bool,
     /// The highlighted option of the card on top.
@@ -519,6 +524,7 @@ impl AgentexApp {
             questions: None,
             plan: None,
             permission_focus: cx.focus_handle(),
+            side_focus: cx.focus_handle(),
             focus_permission: false,
             card_row: 0,
             turn_failed: false,
@@ -2260,8 +2266,8 @@ impl AgentexApp {
     }
 }
 
-/// Keep the conversation wide enough for the composer's fixed icons and
-/// send/stop control. Its labels shrink before the pane is reduced below 180.
+/// The side pane's drawer width: what was asked, but leaving 270px of the
+/// conversation uncovered beside it, and never under 180.
 fn side_split(window: f32, sidebar: f32, requested: f32) -> (f32, f32) {
     const MIN_CONVERSATION: f32 = 270.;
     const MIN_PANE: f32 = 180.;
@@ -2334,49 +2340,24 @@ impl Render for AgentexApp {
                 .border_color(p.hairline)
                 .child(view.clone())
                 .into_any_element(),
-            None if self.side.open => {
-                let expanded = self.side.expanded;
-                let (pane, _) = side_split(
-                    window.bounds().size.width / px(1.),
-                    if self.sidebar_open {
-                        self.sidebar_width
-                    } else {
-                        px(0.)
-                    } / px(1.)
-                        + style::RAIL_WIDTH / px(1.),
-                    self.side.width / px(1.),
-                );
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .when(!expanded, |row| {
-                        row.child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .child(self.render_conversation(window, cx)),
-                        )
-                        .child(
-                            div()
-                                .id("side-resize")
-                                .w(px(6.))
-                                .ml(px(-3.))
-                                .mr(px(-3.))
-                                .h_full()
-                                .flex_none()
-                                .cursor_col_resize()
-                                .on_drag(side::SideResize, |_, _, _, cx| {
-                                    cx.new(|_| sidebar::NoDragImage)
-                                }),
-                        )
-                    })
-                    .child(self.render_side(window, cx, Some(px(pane))))
-                    .into_any_element()
-            }
             None => self.render_conversation(window, cx).into_any_element(),
         };
+        // The side pane: a drawer over the main panel, the conversation
+        // keeping its width under it.
+        let drawer = (self.side.open && self.settings.is_none()).then(|| {
+            let (pane, _) = side_split(
+                window.bounds().size.width / px(1.),
+                if self.sidebar_open {
+                    self.sidebar_width
+                } else {
+                    px(0.)
+                } / px(1.)
+                    + style::RAIL_WIDTH / px(1.),
+                self.side.width / px(1.),
+            );
+            self.render_side(window, cx, Some(px(pane)))
+                .into_any_element()
+        });
         let sidebar = self.sidebar_open.then(|| self.render_sidebar(window, cx));
 
         h_flex()
@@ -2458,6 +2439,7 @@ impl Render for AgentexApp {
                         // The panel: inset 4px, `radius-lg`, a hairline
                         // ring as a shadow instead of a border.
                         v_flex()
+                            .relative()
                             .size_full()
                             .bg(p.panel)
                             .rounded(style::RADIUS_LG)
@@ -2470,7 +2452,8 @@ impl Render for AgentexApp {
                             }])
                             .overflow_hidden()
                             .child(self.render_header(cx))
-                            .child(main),
+                            .child(main)
+                            .children(drawer),
                     ),
             )
             .child(self.render_rail(cx))

@@ -190,7 +190,8 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         // The conversation's own width, measured like the layout does:
-        // window minus the sidebar, the rail and the (clamped) side pane.
+        // window minus the sidebar and the rail (the side pane is a drawer
+        // over it).
         let window_w = window.bounds().size.width / px(1.);
         // The sidebar and, always there, the side pane's rail.
         let sidebar = if self.sidebar_open {
@@ -198,11 +199,7 @@ impl AgentexApp {
         } else {
             0.
         } + style::RAIL_WIDTH / px(1.);
-        let conversation = if self.side.open && !self.side.expanded {
-            crate::side_split(window_w, sidebar, self.side.width / px(1.)).1
-        } else {
-            window_w - sidebar
-        };
+        let conversation = window_w - sidebar;
         // Below this the mode and model labels no longer fit: icons only.
         let narrow = conversation < 480.;
         let home = self.items.is_empty() && !self.running;
