@@ -217,6 +217,7 @@ impl AgentexApp {
             turn_started: Some(std::time::Instant::now()),
             expanded_groups: Default::default(),
             context_tokens: 0,
+            context_window: None,
             context_breakdown: Default::default(),
             running: true,
             pending: VecDeque::new(),

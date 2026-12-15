@@ -1020,9 +1020,11 @@ impl AgentexApp {
             .bottom_0()
             .right_0()
             .map(|d| match width {
-                Some(width) => d.w(width).rounded_l(style::RADIUS_LG),
+                Some(width) => d.w(width),
                 None => d.left_0(),
             })
+            // All four: the panel's radius doesn't clip it.
+            .rounded(style::RADIUS_LG)
             .bg(p.overlay)
             .shadow(p.overlay_shadow())
             .child(header)

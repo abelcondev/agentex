@@ -1393,6 +1393,25 @@ impl TaskTodos {
     }
 }
 
+/// A model id without its variant: `claude-x[1m]` → `claude-x`.
+fn base_model(model: &str) -> &str {
+    model.split('[').next().unwrap_or(model)
+}
+
+/// The context window of `model` in a result's `modelUsage`, which also
+/// counts the models of subagents and side requests. An answer names its
+/// model without the variant (`[1m]`) the key may carry.
+fn reported_window(usage: &Value, model: &str) -> Option<u64> {
+    let usage = usage.as_object()?;
+    usage.get(model).or_else(|| {
+        usage
+            .iter()
+            .find(|(k, _)| base_model(k) == base_model(model))
+            .map(|(_, v)| v)
+    })?["contextWindow"]
+        .as_u64()
+}
+
 /// What a session keeps of Claude Code besides its process.
 pub(crate) struct ClaudeState {
     pub(crate) background: Background,
@@ -1401,6 +1420,8 @@ pub(crate) struct ClaudeState {
     /// Counts the processes started: a request of one that ended has no
     /// process to be answered on.
     generation: u64,
+    /// The model the conversation runs on, as Claude Code names it.
+    model: String,
     /// Whether a model or effort change waits for the tasks to end, and the
     /// user was told.
     restart_told: bool,
@@ -1416,6 +1437,7 @@ impl Default for ClaudeState {
             stops,
             todos: TaskTodos::default(),
             generation: 0,
+            model: String::new(),
             restart_told: false,
             deferred: false,
         }
@@ -2223,6 +2245,9 @@ impl Agent {
                     self.engine_session = Some(id.to_string());
                     self.save()?;
                 }
+                if let Some(model) = msg["model"].as_str() {
+                    self.claude_state.model = model.to_string();
+                }
             }
             // Claude Code changed its own mode (EnterPlanMode, an approved
             // plan).
@@ -2314,6 +2339,14 @@ impl Agent {
             }
             "assistant" if !nested => {
                 let m = &msg["message"];
+                // It went on with another model (a fallback, its own
+                // `/model`). `<synthetic>` is an error it words itself.
+                if let Some(model) = m["model"].as_str()
+                    && model != "<synthetic>"
+                    && base_model(model) != base_model(&self.claude_state.model)
+                {
+                    self.claude_state.model = model.to_string();
+                }
                 let u = &m["usage"];
                 let context = [
                     "input_tokens",
@@ -2471,6 +2504,8 @@ impl Agent {
                 };
                 let _ = tx.send(AgentEvent::Usage(self.usage));
                 let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
+                let window = reported_window(&msg["modelUsage"], &self.claude_state.model);
+                self.note_context_window(window, tx);
                 let failed = msg["is_error"].as_bool().unwrap_or(false)
                     || msg["subtype"].as_str().is_some_and(|s| s != "success");
                 if failed && !cancel.is_cancelled() {
@@ -2745,6 +2780,23 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_window_is_the_conversations_models() {
+        let usage = json!({
+            "claude-haiku-5-5": {"contextWindow": 200_000},
+            "claude-opus-5-5[1m]": {"contextWindow": 1_000_000},
+        });
+        assert_eq!(reported_window(&usage, "claude-haiku-5-5"), Some(200_000));
+        assert_eq!(
+            reported_window(&usage, "claude-opus-5-5[1m]"),
+            Some(1_000_000)
+        );
+        assert_eq!(reported_window(&usage, "claude-opus-5-5"), Some(1_000_000));
+        // Not another model's, nor a guess.
+        assert_eq!(reported_window(&usage, "claude-sonnet-5-5"), None);
+        assert_eq!(reported_window(&Value::Null, "claude-haiku-5-5"), None);
+    }
 
     #[test]
     fn a_catalog_written_later_is_read_without_a_restart() {
