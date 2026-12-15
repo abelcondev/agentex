@@ -24,7 +24,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agentex_core::keep_current::{self as keep, NotPushed, Options, Outcome, Skip, Trouble};
-use gpui_kit::component::WindowExt as _;
 
 use super::*;
 
@@ -480,11 +479,12 @@ impl AgentexApp {
             return;
         }
         if self.main_sync.repo_busy(&repo) {
-            window.open_alert_dialog(cx, move |alert, _, _| {
-                alert.title("Update from main").description(
-                    "agentex is updating this project's tasks from main right now; try again in a moment.",
-                )
-            });
+            style::open_alert(
+                window,
+                cx,
+                "Update from main",
+                "agentex is updating this project's tasks from main right now; try again in a moment.",
+            );
             return;
         }
         self.main_sync.set_busy(&repo);
@@ -573,9 +573,7 @@ fn open_alert(window: Option<AnyWindowHandle>, alert: Option<Alert>, cx: &mut As
         return;
     };
     let _ = cx.update_window(window, |_, window, cx| {
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            alert.title(title.clone()).description(line.clone())
-        });
+        style::open_alert(window, cx, title, line);
     });
 }
 

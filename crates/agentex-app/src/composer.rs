@@ -1070,9 +1070,13 @@ impl AgentexApp {
                 .rounded(ButtonRounded::Size(px(15.)))
                 // Medium: a 16px arrow in the 30px round button.
                 .size(style::BUTTON_HEIGHT)
-                .primary()
-                .shadow(p.primary_shadow())
-                .when(!can_send, |b| b.opacity(0.5))
+                .when(can_send, |b| b.primary().shadow(p.primary_shadow()))
+                .when(!can_send, |b| {
+                    b.ghost()
+                        .disabled(true)
+                        .bg(p.disabled_send_bg())
+                        .text_color(p.faint)
+                })
                 .tooltip(if self.running {
                     "Send (it waits for the running turn, or guides it)"
                 } else {

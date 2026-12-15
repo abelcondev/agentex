@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use agentex_core::worktree::{self as task_wt, EndCheck};
-use gpui_kit::component::{Side, WindowExt as _, button::ButtonVariant, spinner::Spinner};
+use gpui_kit::component::{Side, spinner::Spinner};
 
 use super::*;
 use crate::icons::Lucide;
@@ -480,11 +480,7 @@ impl AgentexApp {
                         let ending = this.ending_of(cwd, chat);
                         Self::end_task_dialog(check, ending, cx.entity().downgrade(), window, cx)
                     }
-                    Err(e) => window.open_alert_dialog(cx, move |alert, _, _| {
-                        alert
-                            .title("Can't delete this worktree")
-                            .description(e.clone())
-                    }),
+                    Err(e) => style::open_alert(window, cx, "Can't delete this worktree", e),
                 }
             });
         })
@@ -523,30 +519,29 @@ impl AgentexApp {
     ) {
         let force = !check.risks().is_empty();
         let description = end_task_lines(&check, &ending).join("\n\n");
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, check, ending) = (this.clone(), check.clone(), ending.clone());
-            alert
-                .title(if force {
-                    "Delete the worktree and discard its work?"
-                } else {
-                    "Delete this worktree?"
-                })
-                .description(description.clone())
-                .show_cancel(true)
-                .ok_text(if force {
-                    "Discard and delete"
-                } else {
-                    "Delete"
-                })
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, window, cx| {
-                    let (check, ending) = (check.clone(), ending.clone());
-                    let _ = this.update(cx, |this, cx| {
-                        this.end_task(check, ending, force, window, cx)
-                    });
-                    true
-                })
-        });
+        let title = if force {
+            "Delete the worktree and discard its work?"
+        } else {
+            "Delete this worktree?"
+        };
+        let ok_text = if force {
+            "Discard and delete"
+        } else {
+            "Delete"
+        };
+        style::open_confirm_danger(
+            window,
+            cx,
+            title,
+            description,
+            ok_text,
+            move |window, cx| {
+                let (check, ending) = (check.clone(), ending.clone());
+                let _ = this.update(cx, |this, cx| {
+                    this.end_task(check, ending, force, window, cx)
+                });
+            },
+        );
     }
 
     /// Cancels the turns of every conversation in `cwd` that works or waits
@@ -627,11 +622,9 @@ impl AgentexApp {
                                         cx,
                                     )
                                 }
-                                Err(e) => window.open_alert_dialog(cx, move |alert, _, _| {
-                                    alert
-                                        .title("Couldn't delete the worktree")
-                                        .description(e.clone())
-                                }),
+                                Err(e) => {
+                                    style::open_alert(window, cx, "Couldn't delete the worktree", e)
+                                }
                             }
                         });
                         return;
@@ -646,11 +639,7 @@ impl AgentexApp {
                 this.ending.remove(&cwd);
                 match ended {
                     Ok((check, ended)) => this.after_end(&check, ended, &ending, cx),
-                    Err(e) => window.open_alert_dialog(cx, move |alert, _, _| {
-                        alert
-                            .title("Couldn't delete the worktree")
-                            .description(e.clone())
-                    }),
+                    Err(e) => style::open_alert(window, cx, "Couldn't delete the worktree", e),
                 }
                 this.refresh_sessions();
                 cx.notify();

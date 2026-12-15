@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    Icon, Side, WindowExt,
-    button::ButtonVariant,
+    Icon, Side,
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     spinner::Spinner,
 };
@@ -1033,23 +1032,20 @@ impl AgentexApp {
         let this = cx.entity().downgrade();
         let target = cwd.to_path_buf();
         let (name, count) = (folder_name(cwd), tasks);
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, target) = (this.clone(), target.clone());
-            alert
-                .title(format!("Delete all tasks in {name}?"))
-                .description(format!(
-                    "This deletes {count} {} in this folder, the open one and any still working \
-                     included. The folder and its files stay. This can't be undone.",
-                    if count == 1 { "task" } else { "tasks" }
-                ))
-                .show_cancel(true)
-                .ok_text("Delete all")
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| this.delete_project_tasks(&target, cx));
-                    true
-                })
-        });
+        style::open_confirm_danger(
+            window,
+            cx,
+            format!("Delete all tasks in {name}?"),
+            format!(
+                "This deletes {count} {} in this folder, the open one and any still working \
+                 included. The folder and its files stay. This can't be undone.",
+                if count == 1 { "task" } else { "tasks" }
+            ),
+            "Delete all",
+            move |_, cx| {
+                let _ = this.update(cx, |this, cx| this.delete_project_tasks(&target, cx));
+            },
+        );
     }
 
     /// Deletes every task in `cwd`, the open and the parked ones included;
