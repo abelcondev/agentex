@@ -3,6 +3,7 @@
 mod attention;
 mod cards;
 mod composer;
+mod draft;
 mod fonts;
 mod icons;
 mod issues;
@@ -54,7 +55,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     diff::{Diff, DiffFile, DiffState},
     h_flex,
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{Input, InputContent, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement,
@@ -297,10 +298,13 @@ struct AgentexApp {
     pending: VecDeque<PendingPermission>,
     /// The checkpoint whose rewind choices are showing.
     rewind_menu: Option<u32>,
-    /// A rewound prompt to put back in the composer at the next render.
-    restore_input: Option<String>,
+    /// What to put in the composer at the next render: a rewound prompt, or
+    /// the draft of the chat just opened. A parked chat keeps its draft here.
+    restore_input: Option<InputContent>,
     /// Images pasted or dropped into the composer.
     attachments: Vec<Attached>,
+    /// The unsent prompts of the chats that are neither open nor parked.
+    drafts: draft::Drafts,
     /// How messages sent while a turn runs are delivered.
     followup: Followup,
     /// Those messages, oldest first, until they are sent.
@@ -382,7 +386,8 @@ struct Conv {
     running: bool,
     pending: VecDeque<PendingPermission>,
     rewind_menu: Option<u32>,
-    restore_input: Option<String>,
+    restore_input: Option<InputContent>,
+    attachments: Vec<Attached>,
     queued: Vec<Queued>,
     questions: Option<PendingQuestions>,
     plan: Option<PendingPlan>,
@@ -525,6 +530,7 @@ impl AgentexApp {
             rewind_menu: None,
             restore_input: None,
             attachments: Vec::new(),
+            drafts: Default::default(),
             followup,
             queued: Vec::new(),
             questions: None,
@@ -579,8 +585,7 @@ impl AgentexApp {
         })
         .detach();
         if let Some(prompt) = initial_prompt {
-            this.input
-                .update(cx, |s, cx| s.set_value(prompt, window, cx));
+            this.set_composer(prompt, window, cx);
             this.submit(window, cx);
         }
         this
@@ -631,6 +636,7 @@ impl AgentexApp {
             pending,
             rewind_menu,
             restore_input,
+            attachments,
             queued,
             questions,
             plan,
@@ -749,6 +755,7 @@ impl AgentexApp {
             pending: VecDeque::new(),
             rewind_menu: None,
             restore_input: None,
+            attachments: Vec::new(),
             queued: Vec::new(),
             questions: None,
             plan: None,
@@ -756,17 +763,23 @@ impl AgentexApp {
             focus_permission: false,
             turn_failed: false,
         };
+        let (key, draft) = (self.draft_key(), self.take_draft(cx));
         self.swap_conv(&mut conv);
-        self.leave(conv);
+        self.leave(conv, key, draft);
+        self.load_draft();
         self.after_switch(cx);
     }
 
-    /// Parks the conversation just left if it still works; else ends it.
-    fn leave(&mut self, old: Conv) {
+    /// Parks the conversation just left, with its draft, if it still works;
+    /// else ends it, and its draft waits under `key`.
+    fn leave(&mut self, mut old: Conv, key: draft::DraftKey, draft: draft::Draft) {
         if old.busy() {
+            old.restore_input = draft.content;
+            old.attachments = draft.images;
             self.parked.push(old);
         } else {
             old.session.cancel();
+            self.keep_draft(key, draft);
         }
     }
 
@@ -806,8 +819,11 @@ impl AgentexApp {
             // Opened again: its folder comes back to the list if it was removed.
             let cwd = c.cwd.clone();
             self.unhide_project(&cwd, cx);
+            let (key, draft) = (self.draft_key(), self.take_draft(cx));
             self.swap_conv(&mut c);
-            self.leave(c);
+            self.leave(c, key, draft);
+            // Never opened before (start_worktree made it): an empty composer.
+            self.restore_input.get_or_insert_with(|| "".into());
             self.after_switch(cx);
             return;
         }
@@ -1202,11 +1218,16 @@ impl AgentexApp {
                         texts.push(p.prompt.text);
                     }
                 }
-                let typed = self.input.read(cx).value().trim().to_string();
-                if open && !typed.is_empty() {
-                    texts.push(typed);
-                }
-                self.restore_input = Some(texts.join("\n\n"));
+                // A parked chat's draft is in `restore_input`; the composer
+                // holds the open one's.
+                let typed = if open {
+                    Some(self.composer_content(cx))
+                } else {
+                    self.restore_input.take()
+                };
+                let typed = typed.map(|c| c.text().trim().to_string());
+                texts.extend(typed.filter(|t| !t.is_empty()));
+                self.restore_input = Some(texts.join("\n\n").into());
             }
             AgentEvent::TextDelta(_)
             | AgentEvent::ThinkingDelta(_)
@@ -1281,7 +1302,9 @@ impl AgentexApp {
                 self.items.push(Item::Notice(report));
                 self.todos = todos;
                 self.rewind_menu = None;
-                self.restore_input = prompt;
+                if let Some(prompt) = prompt {
+                    self.restore_input = Some(prompt.into());
+                }
             }
             AgentEvent::Forked {
                 session_id,
@@ -1304,7 +1327,9 @@ impl AgentexApp {
                 self.items.push(Item::Notice(report));
                 self.todos = todos;
                 self.rewind_menu = None;
-                self.restore_input = prompt;
+                if let Some(prompt) = prompt {
+                    self.restore_input = Some(prompt.into());
+                }
                 if open {
                     self.scroll.scroll_to_bottom();
                 }
@@ -1601,11 +1626,12 @@ impl AgentexApp {
         if let Some(at) = self.queued.iter().position(|q| q.id == id) {
             let q = self.queued.remove(at);
             self.attachments.extend(q.attachments);
-            let typed = self.input.read(cx).value().trim().to_string();
+            let content = self.composer_content(cx);
+            let typed = content.text().trim();
             self.restore_input = Some(if typed.is_empty() {
-                q.text
+                q.text.into()
             } else {
-                format!("{}\n\n{typed}", q.text)
+                format!("{}\n\n{typed}", q.text).into()
             });
         }
         cx.notify();
@@ -2355,11 +2381,12 @@ impl Render for AgentexApp {
             self._subscriptions.push(sub);
             p.feedback = Some(feedback);
         }
-        if let Some(prompt) = self.restore_input.take() {
-            self.input.update(cx, |s, cx| {
-                s.set_value(prompt, window, cx);
-                s.focus(window, cx);
-            });
+        if let Some(content) = self.restore_input.take() {
+            self.set_composer(content, window, cx);
+            // Unless a task's name is being typed.
+            if self.renaming.is_none() {
+                self.input.update(cx, |s, cx| s.focus(window, cx));
+            }
         }
         if std::mem::take(&mut self.reveal_conversation)
             && self.drawer_fit(window) == Some(side::DrawerFit::Over)

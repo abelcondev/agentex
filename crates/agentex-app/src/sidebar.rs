@@ -14,6 +14,7 @@ use gpui_kit::component::{
 
 use super::*;
 use crate::attention::{Pr, PrState, Status};
+use crate::draft::DraftKey;
 use crate::icons::Lucide;
 use crate::style::{self, IconSize, Palette, TypeExt};
 
@@ -607,7 +608,7 @@ impl AgentexApp {
 
     /// Whether the open conversation is a fresh, unsaved task: no prompt sent
     /// yet and nothing listed for its session id.
-    fn is_empty_new_task(&self) -> bool {
+    pub(crate) fn is_empty_new_task(&self) -> bool {
         !self.running
             && self.pending.is_empty()
             && self.questions.is_none()
@@ -774,7 +775,7 @@ impl AgentexApp {
         // make sure its project is visible.
         if self.is_empty_new_task() && target == self.cwd {
             // A plain new task works here: back to "Local".
-            self.set_worktree_mode(false, cx);
+            self.go_to_fresh(false, cx);
             self.unhide_project(&target, cx);
             if self.settings.take().is_some() {
                 self.inbox.mark_read(&self.session_id);
@@ -928,6 +929,7 @@ impl AgentexApp {
         self.nav_back.retain(|s| s != id);
         self.nav_forward.retain(|s| s != id);
         self.inbox.forget(id);
+        self.drafts.remove(&DraftKey::Chat(id.to_string()));
         if self.archived.contains(id) {
             self.archived = write_archived(&archived_file(), id, false);
         }
@@ -1115,12 +1117,13 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// Drops what remembers a task: Back and Forward, its bell entry, the
-    /// transcripts of its agents, and a rename in progress.
+    /// Drops what remembers a task: Back and Forward, its bell entry, its
+    /// draft, the transcripts of its agents, and a rename in progress.
     fn forget_task(&mut self, id: &str) {
         self.nav_back.retain(|s| s != id);
         self.nav_forward.retain(|s| s != id);
         self.inbox.forget(id);
+        self.drafts.remove(&DraftKey::Chat(id.to_string()));
         self.forget_attention(id);
         if self
             .renaming
@@ -1606,7 +1609,13 @@ impl AgentexApp {
         if self.is_empty_new_task() && self.worktree_draft().is_some() && !self.creating_worktree()
         {
             if self.project_key(&self.cwd) != self.project_key(&cwd) {
+                // What is typed moves with it.
+                let moved = self.take_draft(cx);
                 self.new_worktree_task(Some(cwd), window, cx);
+                if !moved.is_empty() {
+                    self.stash_draft(cx);
+                    self.show_draft(moved);
+                }
                 return;
             }
             // The draft already works on it: just back to its composer.

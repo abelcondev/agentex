@@ -222,6 +222,7 @@ impl AgentexApp {
             pending: VecDeque::new(),
             rewind_menu: None,
             restore_input: None,
+            attachments: Vec::new(),
             queued: Vec::new(),
             questions: None,
             plan: None,

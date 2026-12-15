@@ -1,0 +1,405 @@
+//! Each chat's unsent prompt. The app has one composer, so leaving a chat
+//! takes what is in it (text with its `@` chips, and images) and opening
+//! another puts back what was left there. A chat that still works keeps its
+//! draft with it in `parked`; the others' wait here, in memory only.
+
+use std::path::PathBuf;
+
+use gpui_kit::component::input::InputContent;
+
+use super::*;
+
+/// An unsent prompt.
+#[derive(Default)]
+pub(crate) struct Draft {
+    pub(crate) content: Option<InputContent>,
+    pub(crate) images: Vec<Attached>,
+    /// The issue a "New worktree" prompt is for (see `WorktreeDraft::issue`).
+    issue: Option<(String, String)>,
+}
+
+impl Draft {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.images.is_empty() && self.content.as_ref().is_none_or(|c| c.text().is_empty())
+    }
+}
+
+/// Whose draft it is. A fresh chat gets another session id each time it is
+/// opened, so it goes by its folder, and by whether it is the project's
+/// local chat or its "New worktree" one.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DraftKey {
+    Chat(String),
+    Local(PathBuf),
+    NewWorktree(PathBuf),
+}
+
+pub(crate) type Drafts = std::collections::HashMap<DraftKey, Draft>;
+
+impl AgentexApp {
+    /// The open chat's key.
+    pub(crate) fn draft_key(&self) -> DraftKey {
+        if !self.is_empty_new_task() {
+            return DraftKey::Chat(self.session_id.clone());
+        }
+        let folder = worktree::path_key(&self.cwd);
+        if self.worktree_draft().is_some() {
+            DraftKey::NewWorktree(folder)
+        } else {
+            DraftKey::Local(folder)
+        }
+    }
+
+    /// What the composer holds: what render is about to put in it, else
+    /// what is typed.
+    pub(crate) fn composer_content(&self, cx: &App) -> InputContent {
+        self.restore_input
+            .clone()
+            .unwrap_or_else(|| self.input.read(cx).content())
+    }
+
+    /// Takes the composer's draft, leaving it empty.
+    pub(crate) fn take_draft(&mut self, cx: &App) -> Draft {
+        let content = self.composer_content(cx);
+        self.restore_input = Some("".into());
+        Draft {
+            content: Some(content),
+            images: std::mem::take(&mut self.attachments),
+            issue: self.worktree_draft().and_then(|d| d.issue.clone()),
+        }
+    }
+
+    /// Puts a draft in the composer, at the next render.
+    pub(crate) fn show_draft(&mut self, draft: Draft) {
+        self.restore_input = Some(draft.content.unwrap_or_else(|| "".into()));
+        self.attachments = draft.images;
+        if let Some(d) = self.worktree_draft_mut() {
+            d.issue = draft.issue;
+        }
+    }
+
+    pub(crate) fn keep_draft(&mut self, key: DraftKey, draft: Draft) {
+        if !draft.is_empty() {
+            self.drafts.insert(key, draft);
+        }
+    }
+
+    /// Puts the composer's draft away as the open chat's.
+    pub(crate) fn stash_draft(&mut self, cx: &App) {
+        let key = self.draft_key();
+        let draft = self.take_draft(cx);
+        self.keep_draft(key, draft);
+    }
+
+    /// Puts the open chat's draft back in the composer, empty without one.
+    pub(crate) fn load_draft(&mut self) {
+        let draft = self.drafts.remove(&self.draft_key()).unwrap_or_default();
+        self.show_draft(draft);
+    }
+
+    /// Goes to the open fresh task as the "New worktree" chat (`worktree`)
+    /// or the local one: each has its own draft. The composer's own switch
+    /// between them (`set_worktree_mode`) keeps what is typed instead.
+    pub(crate) fn go_to_fresh(&mut self, worktree: bool, cx: &mut Context<Self>) {
+        if self.worktree_draft().is_some() == worktree {
+            return;
+        }
+        self.stash_draft(cx);
+        self.set_worktree_mode(worktree, cx);
+        self.load_draft();
+    }
+
+    /// Sets the composer's content now, with the cursor at its end.
+    pub(crate) fn set_composer(
+        &mut self,
+        content: impl Into<InputContent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_input = None;
+        // The list was for the text that goes.
+        self.popup = None;
+        let content = content.into();
+        let end = content.text().len();
+        self.input.update(cx, |s, cx| {
+            s.set_value(content, window, cx);
+            s.set_selected_range(end..end, cx);
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use agentex_core::{
+        Agent, Config, Followup, followup, image as images, message::Message, session,
+    };
+    use gpui_kit::component::input::{InlineToken, InputContent};
+    use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+
+    use super::{AgentexApp, DraftKey};
+
+    /// One pixel.
+    const PNG: &[u8] = b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x00\x00\x00\x00:~\x9bU\x00\x00\x00\x0aIDATx\x9cc`\x00\x00\x00\x02\x00\x01H\xaf\xa4q\x00\x00\x00\x00IEND\xaeB`\x82";
+
+    /// Keeps the app off the user's config and sessions. One directory for
+    /// the whole test binary: tests run in parallel.
+    fn test_home() -> PathBuf {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("agentex-app-test-{}", session::new_id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("config.toml"),
+                "default = \"mock\"\ncheck_updates = false\n\n[providers.mock]\napi = \"openai\"\n\
+                 base_url = \"http://127.0.0.1:1\"\nmodel = \"m\"\nimages = true\n\
+                 api_key_cmd = \"echo t\"\n",
+            )
+            .unwrap();
+            // SAFETY: set once, before any test here reads them.
+            unsafe {
+                std::env::set_var("AGENTEX_CONFIG_DIR", &dir);
+                std::env::set_var("AGENTEX_DATA_DIR", dir.join("data"));
+            }
+            dir
+        })
+        .clone()
+    }
+
+    /// The app in a test window, and what its runtime needs to stay alive.
+    struct Fixture {
+        app: Entity<AgentexApp>,
+        home: PathBuf,
+        _rt: tokio::runtime::Runtime,
+    }
+
+    impl Fixture {
+        fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+            // Git runs on real threads.
+            cx.executor().allow_parking();
+            let home = test_home();
+            let cwd = folder(&home);
+            let rt = tokio::runtime::Runtime::new().unwrap();
+            let handle = rt.handle().clone();
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                cx.set_global(crate::Look(Default::default()));
+            });
+            let (app, cx) =
+                cx.add_window_view(|window, cx| AgentexApp::new(handle, cwd, None, window, cx));
+            let fixture = Self { app, home, _rt: rt };
+            (fixture, cx)
+        }
+
+        /// A saved chat in a folder of its own.
+        fn saved_chat(&self, cx: &mut VisualTestContext) -> String {
+            let provider = Config::load().unwrap().provider(None).unwrap();
+            let agent = Agent::new(provider.clone(), folder(&self.home));
+            let saved = session::Session {
+                id: agent.session_id.clone(),
+                cwd: agent.cwd.clone(),
+                title: "A chat".into(),
+                custom_title: None,
+                provider: provider.name.clone(),
+                model: provider.model.clone(),
+                effort: None,
+                mode: agent.mode,
+                pre_plan_mode: None,
+                created_at: session::now_ms(),
+                updated_at: session::now_ms(),
+                usage: Default::default(),
+                history: vec![Message::user_text("hello")],
+                checkpoints: Vec::new(),
+                rewind_notices: Vec::new(),
+                todos: Vec::new(),
+                engine_session: None,
+            };
+            saved.save().unwrap();
+            self.app.update(cx, |app, _| app.refresh_sessions());
+            saved.id
+        }
+
+        fn go(&self, id: &str, cx: &mut VisualTestContext) {
+            self.app.update(cx, |app, cx| app.open_from_list(id, cx));
+            self.draw(cx);
+            assert_eq!(self.app.read_with(cx, |app, _| app.session_id.clone()), id);
+        }
+
+        fn draw(&self, cx: &mut VisualTestContext) {
+            self.app.update(cx, |_, cx| cx.notify());
+            cx.run_until_parked();
+        }
+
+        fn write(&self, content: impl Into<InputContent>, cx: &mut VisualTestContext) {
+            let content = content.into();
+            self.app.update_in(cx, |app, window, cx| {
+                app.set_composer(content, window, cx);
+            });
+        }
+
+        fn attach(&self, name: &str, cx: &mut VisualTestContext) {
+            self.app.update(cx, |app, cx| {
+                app.attach(images::from_bytes(PNG.to_vec()), name.into(), cx);
+            });
+        }
+
+        /// The composer's text and the names of its images.
+        fn composer(&self, cx: &mut VisualTestContext) -> (String, Vec<String>) {
+            self.app.read_with(cx, |app, cx| {
+                (
+                    app.input.read(cx).value().to_string(),
+                    app.attachments.iter().map(|a| a.name.to_string()).collect(),
+                )
+            })
+        }
+    }
+
+    fn folder(home: &std::path::Path) -> PathBuf {
+        let dir = home.join(format!("project-{}", session::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn held(text: &str, images: &[&str]) -> (String, Vec<String>) {
+        (text.into(), images.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[gpui_kit::test]
+    fn each_chat_gets_its_text_and_images_back(cx: &mut TestAppContext) {
+        let (t, cx) = Fixture::open(cx);
+        let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
+        t.go(&a, cx);
+        let mention = InputContent::new("read @a.rs")
+            .with_token(5..10, InlineToken::new("a.rs", "@a.rs").with_label("a.rs"))
+            .unwrap();
+        t.write(mention.clone(), cx);
+        t.attach("a.png", cx);
+
+        t.go(&b, cx);
+        assert_eq!(t.composer(cx), held("", &[]));
+        t.write("for b", cx);
+        t.attach("b.png", cx);
+
+        t.go(&a, cx);
+        assert_eq!(t.composer(cx), held("read @a.rs", &["a.png"]));
+        t.app.read_with(cx, |app, cx| {
+            let input = app.input.read(cx);
+            // The `@` chip is one again, and the cursor is at the end.
+            assert_eq!(input.content(), mention);
+            assert_eq!(input.selected_range(), 10..10);
+        });
+        t.go(&b, cx);
+        assert_eq!(t.composer(cx), held("for b", &["b.png"]));
+    }
+
+    #[gpui_kit::test]
+    fn switching_twice_before_a_frame_mixes_nothing(cx: &mut TestAppContext) {
+        let (t, cx) = Fixture::open(cx);
+        let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
+        t.go(&a, cx);
+        t.write("for a", cx);
+        t.app.update(cx, |app, cx| {
+            app.open_from_list(&b, cx);
+            app.open_from_list(&a, cx);
+            app.open_from_list(&b, cx);
+        });
+        t.draw(cx);
+        assert_eq!(t.composer(cx), held("", &[]));
+        t.go(&a, cx);
+        assert_eq!(t.composer(cx), held("for a", &[]));
+    }
+
+    #[gpui_kit::test]
+    fn a_parked_chat_keeps_its_draft(cx: &mut TestAppContext) {
+        let (t, cx) = Fixture::open(cx);
+        let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
+        t.go(&a, cx);
+        t.write("for a", cx);
+        t.attach("a.png", cx);
+        t.app.update(cx, |app, _| app.running = true);
+        t.go(&b, cx);
+        t.write("for b", cx);
+
+        // A message it had waiting comes back to it, not to the open chat.
+        let token = t.app.read_with(cx, |app, _| app.parked(&a).unwrap().token);
+        t.app.update(cx, |app, cx| {
+            let dropped = agentex_core::AgentEvent::FollowupsDropped(vec![followup::Pending {
+                id: 1,
+                prompt: "waiting".to_string().into(),
+                mode: Followup::Queue,
+            }]);
+            app.dispatch(token, dropped, cx);
+        });
+        t.draw(cx);
+        assert_eq!(t.composer(cx), held("for b", &[]));
+        t.go(&a, cx);
+        assert_eq!(t.composer(cx), held("waiting\n\nfor a", &["a.png"]));
+        t.go(&b, cx);
+        assert_eq!(t.composer(cx), held("for b", &[]));
+    }
+
+    #[gpui_kit::test]
+    fn fresh_chats_keep_theirs_by_folder_and_kind(cx: &mut TestAppContext) {
+        let (t, cx) = Fixture::open(cx);
+        let saved = t.saved_chat(cx);
+        let project = t.app.read_with(cx, |app, _| app.cwd.clone());
+        t.write("local", cx);
+        let new_worktree = |cx: &mut VisualTestContext| {
+            t.app.update_in(cx, |app, window, cx| {
+                app.new_worktree_task(Some(project.clone()), window, cx)
+            });
+            t.draw(cx);
+        };
+        new_worktree(cx);
+        assert_eq!(t.composer(cx), held("", &[]));
+        t.write("worktree", cx);
+        t.attach("w.png", cx);
+
+        t.go(&saved, cx);
+        assert_eq!(t.composer(cx), held("", &[]));
+        new_worktree(cx);
+        assert_eq!(t.composer(cx), held("worktree", &["w.png"]));
+        t.app.update_in(cx, |app, window, cx| {
+            app.new_task_in(Some(project.clone()), window, cx)
+        });
+        t.draw(cx);
+        assert_eq!(t.composer(cx), held("local", &[]));
+        // The composer's own switch is about the prompt being written.
+        t.app.update(cx, |app, cx| app.set_worktree_mode(true, cx));
+        t.draw(cx);
+        assert_eq!(t.composer(cx), held("local", &[]));
+    }
+
+    #[gpui_kit::test]
+    fn sending_clears_only_that_chats_draft(cx: &mut TestAppContext) {
+        let (t, cx) = Fixture::open(cx);
+        let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
+        t.go(&a, cx);
+        t.write("for a", cx);
+        t.go(&b, cx);
+        t.write("for b", cx);
+        t.attach("b.png", cx);
+        t.app
+            .update_in(cx, |app, window, cx| app.submit(window, cx));
+        assert_eq!(t.composer(cx), held("", &[]));
+        t.go(&a, cx);
+        assert_eq!(t.composer(cx), held("for a", &[]));
+        t.go(&b, cx);
+        assert_eq!(t.composer(cx), held("", &[]));
+    }
+
+    #[gpui_kit::test]
+    fn a_deleted_chat_takes_its_draft_along(cx: &mut TestAppContext) {
+        let (t, cx) = Fixture::open(cx);
+        let a = t.saved_chat(cx);
+        t.go(&a, cx);
+        t.write("for a", cx);
+        t.app.update(cx, |app, cx| app.delete_session(&a, cx));
+        t.draw(cx);
+        assert_eq!(t.composer(cx), held("", &[]));
+        t.app.read_with(cx, |app, _| {
+            assert!(!app.drafts.contains_key(&DraftKey::Chat(a.clone())));
+        });
+    }
+}
