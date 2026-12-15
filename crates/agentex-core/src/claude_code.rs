@@ -314,6 +314,7 @@ pub async fn list_models(base_url: &str) -> Result<Vec<Model>> {
         effort: None,
         append_prompt: None,
         mcp_servers: BTreeMap::new(),
+        bridge: None,
     };
     // Started like a session's engine, in the working directory it would
     // run in.
@@ -484,11 +485,14 @@ pub struct Options {
     /// agentex's MCP servers (the config's and the plugins'), the only ones
     /// it runs.
     pub mcp_servers: BTreeMap<String, ServerConfig>,
+    /// The URL of agentex's own MCP server ([`crate::bridge`]), in the
+    /// project's local chat.
+    pub bridge: Option<String>,
 }
 
 /// The `--mcp-config` JSON of `servers`. Names keep letters, digits, `-` and
 /// `_` (`plugin:kit:db` → `plugin_kit_db`), as Claude Code takes them.
-pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>) -> Value {
+pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>, bridge: Option<&str>) -> Value {
     let mut out = serde_json::Map::new();
     for (name, s) in servers {
         let name: String = name
@@ -504,6 +508,12 @@ pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>) -> Value {
         out.insert(
             name,
             json!({ "type": "stdio", "command": s.command, "args": s.args, "env": s.env }),
+        );
+    }
+    if let Some(url) = bridge {
+        out.insert(
+            crate::bridge::SERVER.into(),
+            json!({ "type": "http", "url": url }),
         );
     }
     json!({ "mcpServers": out })
@@ -557,7 +567,13 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
     ]
     .map(String::from)
     .into();
-    args.push(mcp_config(&options.mcp_servers).to_string());
+    args.push(mcp_config(&options.mcp_servers, options.bridge.as_deref()).to_string());
+    if options.bridge.is_some() {
+        args.extend([
+            "--allowedTools".into(),
+            crate::bridge::START_WORKTREE.into(),
+        ]);
+    }
     let model = options.model.trim();
     if !model.is_empty() && model != "default" {
         args.extend(["--model".into(), model.into()]);
@@ -1470,7 +1486,10 @@ pub fn translate(name: &str, input: &Value) -> (String, Value) {
         }
         "BashOutput" => "bash_output",
         "KillShell" | "KillBash" => "kill_shell",
-        other => return (other.to_string(), input),
+        other => match crate::bridge::local_name(other) {
+            Some(local) => local,
+            None => return (other.to_string(), input),
+        },
     };
     (name.to_string(), input)
 }
@@ -1729,6 +1748,7 @@ impl Agent {
                 .as_ref()
                 .map(|m| m.configs().clone())
                 .unwrap_or_default(),
+            bridge: self.bridge_url(),
         }
     }
 
@@ -1845,6 +1865,7 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
+        self.ensure_bridge(tx).await;
         self.claude_engine().await?;
         if !self.claude_state.deferred {
             self.claude_state.restart_told = false;
@@ -2880,6 +2901,7 @@ mod tests {
                     env: BTreeMap::new(),
                 },
             )]),
+            bridge: None,
         };
         let a = args(&options, Mode::Bypass, Some("abc"));
         assert!(a.windows(2).any(|w| w == ["--model", "opus"]));
@@ -2900,6 +2922,23 @@ mod tests {
                 .any(|w| w == ["--permission-mode", "bypassPermissions"])
         );
         assert!(a.windows(2).any(|w| w == ["--resume", "abc"]));
+        assert!(!a.contains(&"--allowedTools".to_string()));
+        // The local chat gets agentex's own server, its tool allowed.
+        let options = Options {
+            bridge: Some("http://127.0.0.1:1/mcp/s".into()),
+            ..options
+        };
+        let a = args(&options, Mode::Default, None);
+        let at = a.iter().position(|x| x == "--mcp-config").unwrap();
+        let config: Value = serde_json::from_str(&a[at + 1]).unwrap();
+        assert_eq!(
+            config["mcpServers"]["agentex"],
+            json!({ "type": "http", "url": "http://127.0.0.1:1/mcp/s" })
+        );
+        assert!(
+            a.windows(2)
+                .any(|w| w == ["--allowedTools", crate::bridge::START_WORKTREE])
+        );
     }
 
     #[test]
@@ -2915,6 +2954,10 @@ mod tests {
         assert_eq!(i["path"], "x");
         assert_eq!(translate("Bash", &json!({})).0, "bash");
         assert_eq!(translate("mcp__x__y", &json!({ "q": 1 })).0, "mcp__x__y");
+        assert_eq!(
+            translate(crate::bridge::START_WORKTREE, &json!({ "issue": 1 })),
+            ("start_worktree".into(), json!({ "issue": 1 }))
+        );
     }
 
     #[test]

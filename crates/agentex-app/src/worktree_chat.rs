@@ -1,0 +1,337 @@
+//! The local chat's start_worktree tool, on the app's side: it does what
+//! the Issues pane's "Work on it in a worktree" does, with the prompt the
+//! local chat's agent wrote. The issue's worktree chat is found, or a task
+//! worktree is made on the issue's branch and its chat starts with the
+//! prompt, in the background: the local chat stays open. Fire and forget:
+//! from then on the user talks to that chat. The call's result says where
+//! the chat is, and the local chat shows it in a card with a button to open
+//! it; the card is read from the saved result, so it is back when the
+//! session is reopened.
+
+use std::path::PathBuf;
+
+use agentex_core::start_worktree::{self as start, Started};
+use agentex_core::worktree as task_wt;
+
+use super::*;
+use crate::icons::Lucide;
+use crate::transcript::Item;
+
+/// Where a call waits to hear of the worktree chat it asked for.
+pub(crate) type StartReply = oneshot::Sender<Result<Started, String>>;
+
+/// The worktree chat a start_worktree call started or found, from its
+/// result: the call succeeded and its result reads as [`Started`].
+pub(crate) fn started_by(item: &Item) -> Option<Started> {
+    match item {
+        Item::Tool {
+            name,
+            output: Some((output, false)),
+            ..
+        } if name == start::TOOL => start::parse_result(output),
+        _ => None,
+    }
+}
+
+/// What the card's header says.
+pub(crate) fn card_header(started: &Started) -> &'static str {
+    if started.existing {
+        "Already in a worktree chat"
+    } else {
+        "Delegated to a worktree chat"
+    }
+}
+
+/// The issue's title from `gh issue view --json title`'s output.
+fn read_title(json: &[u8]) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_slice(json).ok()?;
+    v["title"].as_str().map(|t| t.trim().to_string())
+}
+
+impl AgentexApp {
+    /// Answers a start_worktree call of the chat whose state is in place
+    /// (the open one, or a parked one swapped in for its event): the
+    /// worktree chat of issue `issue` in that chat's project, found or
+    /// started with `prompt`.
+    pub(crate) fn start_issue_chat(
+        &mut self,
+        issue: u64,
+        prompt: String,
+        reply: StartReply,
+        cx: &mut Context<Self>,
+    ) {
+        let (project, key) = self.chat_project();
+        // One agent per worktree: the issue's, if it has one.
+        if let Some((session_id, path, branch)) = self.issue_worktree_at(&key, issue) {
+            let _ = reply.send(Ok(Started {
+                issue,
+                title: String::new(),
+                branch,
+                path,
+                session_id,
+                existing: true,
+            }));
+            return;
+        }
+        // Being made for an earlier call: this one hears of it too.
+        let slot = (key, issue);
+        if let Some(waiting) = self.issue_starts.get_mut(&slot) {
+            waiting.push(reply);
+            return;
+        }
+        self.issue_starts.insert(slot.clone(), vec![reply]);
+        let dir = project.clone();
+        let made = cx.background_executor().spawn(async move {
+            // The issue must exist: its title names the branch.
+            let n = issue.to_string();
+            let json = issues::gh(
+                &dir,
+                &issues::args(&["issue", "view", &n, "--json", "title"]),
+            )
+            .map_err(|e| format!("could not read issue #{issue}: {e}"))?;
+            let title = read_title(&json).unwrap_or_default();
+            let branch = issues::issue_branch(issue, &title);
+            let root = agentex_core::config::worktrees_dir();
+            task_wt::create_named(&dir, &branch, root.as_deref()).map(|m| (m, title))
+        });
+        cx.spawn(async move |this, cx| {
+            let made = made.await;
+            let _ = this.update(cx, |this, cx| {
+                let mut waiting = this
+                    .issue_starts
+                    .remove(&slot)
+                    .unwrap_or_default()
+                    .into_iter();
+                match made {
+                    Ok((made, title)) => {
+                        let mut notice = format!(
+                            "Working in {} on the new branch {}, from {}.",
+                            sidebar::folder_name(&made.path),
+                            made.branch,
+                            made.base
+                        );
+                        if let Some(note) = &made.note {
+                            notice = format!("{notice} {note}");
+                        }
+                        let session_id = this.start_parked(made.path.clone(), prompt, notice, cx);
+                        let started = Started {
+                            issue,
+                            title,
+                            branch: made.branch,
+                            path: made.path,
+                            session_id,
+                            existing: false,
+                        };
+                        if let Some(first) = waiting.next() {
+                            let _ = first.send(Ok(started.clone()));
+                        }
+                        for w in waiting {
+                            let _ = w.send(Ok(Started {
+                                existing: true,
+                                ..started.clone()
+                            }));
+                        }
+                    }
+                    Err(e) => {
+                        for w in waiting {
+                            let _ = w.send(Err(e.clone()));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Starts a chat in `cwd` that sends `prompt` at once, without opening
+    /// it: it works parked, as a chat left while it works, and shows in the
+    /// sidebar. Its id.
+    fn start_parked(
+        &mut self,
+        cwd: PathBuf,
+        prompt: String,
+        notice: String,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let mcp = self.mcp_for(&cwd);
+        // As a new chat: the model last used, the saved default mode.
+        let provider = Config::load()
+            .and_then(|c| c.provider(None))
+            .unwrap_or_else(|_| self.provider.clone());
+        let mut agent = Agent::new(provider.clone(), cwd.clone());
+        agent.set_mode(self.config.default_mode);
+        let (permissions, rules_error) = load_permissions(&cwd);
+        let (hooks, hooks_error) = load_hooks(&cwd);
+        let agent = agent
+            .with_mcp(mcp.clone())
+            .with_web_search(self.config.web_search.clone())
+            .with_memory(self.config.memory)
+            .with_permissions(permissions)
+            .with_hooks(hooks);
+        let mut items = vec![Item::Notice(notice)];
+        items.extend(rules_error.into_iter().chain(hooks_error).map(Item::Error));
+        items.push(Item::user(prompt.clone(), Vec::new()));
+        let (session_id, mode) = (agent.session_id.clone(), agent.mode);
+        self.next_token += 1;
+        let token = self.next_token;
+        self.unhide_project(&cwd, cx);
+        let (session, events) = Self::start_session(&self.rt, agent, token, cx);
+        session.send(Command::Prompt(prompt.into()));
+        self.parked.push(Conv {
+            token,
+            session,
+            events,
+            session_id: session_id.clone(),
+            provider,
+            cwd,
+            mcp,
+            mode,
+            items,
+            todos: Vec::new(),
+            usage: Default::default(),
+            turn_started: Some(std::time::Instant::now()),
+            expanded_groups: Default::default(),
+            context_tokens: 0,
+            context_breakdown: Default::default(),
+            running: true,
+            pending: VecDeque::new(),
+            rewind_menu: None,
+            restore_input: None,
+            queued: Vec::new(),
+            questions: None,
+            plan: None,
+            card_row: 0,
+            focus_permission: false,
+            turn_failed: false,
+        });
+        // In the sidebar at once, and found by the next call for the issue.
+        self.refresh_sessions();
+        session_id
+    }
+
+    /// The card under a start_worktree call (item `ix`): the issue, its
+    /// worktree's branch, and a button that opens its chat.
+    pub(crate) fn render_worktree_card(
+        &self,
+        ix: usize,
+        started: Started,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = style::palette(cx);
+        // Its chat, unless it was deleted (with its worktree) since.
+        let live = self.sessions.iter().any(|m| m.id == started.session_id);
+        let id = started.session_id.clone();
+        let name = if started.title.is_empty() {
+            started.branch.clone()
+        } else {
+            started.title.clone()
+        };
+        let mut button = Button::new(("worktree-card-open", ix))
+            .outline()
+            .small()
+            .icon(Lucide::FolderGit)
+            .label(if live {
+                "Open its worktree"
+            } else {
+                "Worktree removed"
+            })
+            .disabled(!live);
+        if live {
+            button = button
+                .tooltip(started.path.display().to_string())
+                .on_click(cx.listener(move |this, _, _, cx| this.open_from_list(&id, cx)));
+        }
+        v_flex()
+            .id(("worktree-card", ix))
+            .w_full()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(p.border)
+            .bg(p.surface)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(p.faint)
+                    .child(Icon::new(Lucide::GitBranch).xsmall().text_color(p.success))
+                    .child(card_header(&started)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .text_sm()
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(p.muted)
+                            .child(format!("#{}", started.issue)),
+                    )
+                    .child(div().min_w_0().truncate().child(name)),
+            )
+            // The branch, unless it already stands in for the title.
+            .when(!started.title.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.faint)
+                        .truncate()
+                        .child(started.branch.clone()),
+                )
+            })
+            .child(h_flex().child(button))
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Item, Started, read_title, start, started_by};
+
+    #[test]
+    fn the_card_comes_from_a_successful_result_only() {
+        let s = Started {
+            issue: 4,
+            title: "Fix it".into(),
+            branch: "fix-it-4".into(),
+            path: "/w/fix-it-4".into(),
+            session_id: "s".into(),
+            existing: false,
+        };
+        let tool = |name: &str, output: Option<(String, bool)>| Item::Tool {
+            id: "c".into(),
+            name: name.into(),
+            summary: "#4".into(),
+            diff: Box::new(None),
+            output,
+            output_view: Box::new(None),
+            output_expanded: false,
+            full_output: None,
+            output_total: None,
+            full_text: None,
+            full_shown_lines: None,
+            full_load_pending: false,
+            live: String::new(),
+            started: std::time::Instant::now(),
+            expanded: false,
+        };
+        let ok = Some((start::result_text(&s), false));
+        assert_eq!(started_by(&tool("start_worktree", ok.clone())), Some(s));
+        assert_eq!(started_by(&tool("bash", ok)), None);
+        let failed = Some(("could not read issue #4".into(), true));
+        assert_eq!(started_by(&tool("start_worktree", failed)), None);
+        assert_eq!(started_by(&tool("start_worktree", None)), None);
+    }
+
+    #[test]
+    fn reads_the_title_gh_gives() {
+        assert_eq!(
+            read_title(br#"{"title":" Fix login "}"#).as_deref(),
+            Some("Fix login")
+        );
+        assert_eq!(read_title(b"nope"), None);
+    }
+}

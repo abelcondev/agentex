@@ -424,6 +424,9 @@ fn describe(ev: &AgentEvent) -> Option<String> {
                 .join(" ")
         ),
         AgentEvent::PlanApproval { plan, .. } => format!("plan:{plan}"),
+        AgentEvent::StartWorktree { issue, prompt, .. } => {
+            format!("start_worktree:#{issue}:{prompt}")
+        }
         AgentEvent::ModeChanged(m) => format!("mode:{}", m.label()),
         AgentEvent::HookReview { hooks, .. } => format!("hook_review:{}", hooks.join(" ; ")),
         AgentEvent::Notice(n) => format!("notice:{n}"),
@@ -507,6 +510,19 @@ async fn run_turn(
                 AgentEvent::HookReview { reply, .. } => {
                     let _ = reply.send(decision == Some(Decision::Allow));
                 }
+                AgentEvent::StartWorktree { issue, reply, .. } => match decision {
+                    Some(Decision::Deny) => reply.send(Err("no repository".into())).unwrap(),
+                    _ => reply
+                        .send(Ok(agentex_core::start_worktree::Started {
+                            issue,
+                            title: String::new(),
+                            branch: format!("issue-{issue}"),
+                            path: format!("/w/issue-{issue}").into(),
+                            session_id: "s1".into(),
+                            existing: false,
+                        }))
+                        .unwrap(),
+                },
                 _ => {}
             }
             // Consecutive text deltas read as one entry.
@@ -5525,6 +5541,58 @@ async fn the_local_chat_never_asks_it_reads_and_refuses_the_rest() {
     assert!(!a.local_read_only());
     let (_, events) = run_turn(a, "go", no_permissions).await;
     assert!(dir.path().join("new.txt").exists(), "{events:#?}");
+}
+
+#[tokio::test]
+async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    let call = [(
+        "start_worktree",
+        r#"{"issue": 12, "prompt": "Fix the login bug (#12)"}"#,
+    )];
+    let mock = mock_calls(&call).await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(a, "work on #12", no_permissions).await;
+    let offered = |body: &Value| {
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "start_worktree" || t["name"] == "start_worktree")
+    };
+    assert!(offered(&mock.requests()[0].body));
+    // Run without asking; the UI's answer is the result.
+    assert!(!asked(&events), "{events:#?}");
+    assert!(
+        events.contains(&"call:start_worktree:#12".to_string()),
+        "{events:#?}"
+    );
+    assert!(
+        events.contains(&"start_worktree:#12:Fix the login bug (#12)".to_string()),
+        "{events:#?}"
+    );
+    let result = events.iter().find(|e| e.starts_with("ok:{")).unwrap();
+    let started =
+        agentex_core::start_worktree::parse_result(result.strip_prefix("ok:").unwrap()).unwrap();
+    assert_eq!((started.issue, started.branch.as_str()), (12, "issue-12"));
+
+    // Outside the local chat it isn't offered, and a call is refused.
+    let other = TempDir::new();
+    let mock = mock_calls(&call).await;
+    let a = agent(ApiKind::Openai, &mock.url, other.path(), Mode::Bypass);
+    let (_, events) = run_turn(a, "work on #12", no_permissions).await;
+    assert!(!offered(&mock.requests()[0].body));
+    assert!(
+        !events.iter().any(|e| e.starts_with("start_worktree:")),
+        "{events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("error:") && e.contains("start_worktree only runs")),
+        "{events:#?}"
+    );
 }
 
 #[tokio::test]

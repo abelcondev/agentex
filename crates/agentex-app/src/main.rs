@@ -23,6 +23,7 @@ mod terminal;
 mod transcript;
 mod update;
 mod worktree;
+mod worktree_chat;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -243,6 +244,9 @@ struct AgentexApp {
     deleting: std::collections::HashSet<String>,
     /// "New worktree" picked in the open fresh task's composer.
     worktree_draft: Option<task_worktree::WorktreeDraft>,
+    /// Issues whose worktree chat a start_worktree call is making, by
+    /// project and issue, with the calls waiting to hear of it.
+    issue_starts: std::collections::HashMap<(PathBuf, u64), Vec<worktree_chat::StartReply>>,
     /// Task worktrees being checked or removed by Delete.
     ending: std::collections::HashSet<PathBuf>,
     /// Claude Code subagents' worktrees in the listed projects, and the
@@ -478,6 +482,7 @@ impl AgentexApp {
             git_menu_pending: false,
             deleting: Default::default(),
             worktree_draft: None,
+            issue_starts: Default::default(),
             ending: Default::default(),
             subagent_worktrees: Vec::new(),
             subagent_tasks: Default::default(),
@@ -1311,6 +1316,12 @@ impl AgentexApp {
                     m => format!("Mode is now {}", m.label()),
                 }));
             }
+            AgentEvent::StartWorktree {
+                issue,
+                prompt,
+                reply,
+                ..
+            } => self.start_issue_chat(issue, prompt, reply, cx),
             AgentEvent::Todos(t) => self.todos = t,
             AgentEvent::Usage(u) => self.usage = u,
             AgentEvent::ContextTokens(t) => self.context_tokens = t,
