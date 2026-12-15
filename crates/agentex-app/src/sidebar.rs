@@ -1613,7 +1613,9 @@ impl AgentexApp {
             if self.settings.take().is_some() {
                 self.inbox.mark_read(&self.session_id);
             }
-            self.input.update(cx, |s, cx| s.focus(window, cx));
+            // As after any switch: a drawer over the whole panel would hide it.
+            self.reveal_conversation = true;
+            self.focus_home(window, cx);
             cx.notify();
             return;
         }
