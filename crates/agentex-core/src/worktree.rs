@@ -256,7 +256,7 @@ pub(crate) fn task_key(branch: &str) -> String {
 /// Whether `cwd` is in a project's main checkout: the working tree of a
 /// git repository that is not a linked worktree. A session there is the
 /// project's local chat, which doesn't change files (see
-/// [`crate::permissions::local_command`]). `false` outside git, where
+/// [`crate::agent::Agent::local_read_only`]). `false` outside git, where
 /// there is no worktree to code in instead, and for a bare repository.
 pub fn is_main_checkout(cwd: &Path) -> bool {
     let Ok(out) = git(

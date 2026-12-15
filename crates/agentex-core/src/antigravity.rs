@@ -528,14 +528,20 @@ fn refusal_line(summary: &str, note: &str) -> String {
     format!("- `{summary}`: {note}")
 }
 
-/// What the model is told about calls agentex refused: Antigravity only
-/// said the user denied them, which the model takes as the user's refusal
-/// and often stops.
+/// How many times in one turn the model is told about refusals and goes on
+/// (see [`refusal_reminder`]): far more than a task needs, so only a model
+/// that does nothing but retry reaches it.
+const MAX_REFUSAL_ROUNDS: usize = 20;
+
+/// What the model is told about calls agentex refused. Antigravity ends the
+/// prompt at every refusal, before the model says anything, and tells it
+/// only that the user denied the call: this is the prompt that has it go on.
 fn refusal_reminder(lines: &[String]) -> String {
     format!(
         "{}\nagentex refused {} of yours, not the user: Antigravity reports every refusal as \
-         \"user denied\". Why:\n{}\nDon't retry or work around it. Tell the user in a sentence \
-         or two what you were doing and what you propose instead, following the note.\n</system-reminder>",
+         \"user denied\". Why:\n{}\nDon't retry or work around it. Carry on with the rest \
+         of what the user asked. When only what was refused is left, tell the user in a sentence \
+         or two what you propose instead, following the note.\n</system-reminder>",
         crate::prompt::REMINDER_TAG,
         if lines.len() == 1 {
             "this call"
@@ -929,10 +935,9 @@ impl Agent {
         }
         let mut state = TurnState::default();
         let mut prompt = prompt;
-        // Whether the model was told, after the prompt, about the calls
-        // agentex refused during it: once per prompt, so a model that keeps
-        // trying can't loop.
-        let mut explained = false;
+        // How many times the model was told, after a prompt, about the calls
+        // agentex refused during it.
+        let mut explained = 0;
         let mut interrupted = false;
         let mut deadline: Option<tokio::time::Instant> = None;
         // The user may switch the mode while the turn runs: Antigravity is
@@ -978,15 +983,16 @@ impl Agent {
                     let r = result.map_err(anyhow::Error::from).map_err(signed_in)?;
                     self.agy_usage(&r["usage"], tx);
                     let reason = r["stopReason"].as_str().unwrap_or("end_turn");
-                    // agentex refused calls the model only heard of as
-                    // "user denied": it is told why, and goes on, in the
-                    // same turn. Later ones go with the next prompt.
+                    // Antigravity ended the prompt because agentex refused a
+                    // call: the model is told why, and goes on, in the same
+                    // turn, every time. Past the limit, the note goes with
+                    // the user's next prompt.
                     if reason == "end_turn"
                         && !interrupted
-                        && !explained
+                        && explained < MAX_REFUSAL_ROUNDS
                         && let Some(note) = self.agy_take_refusals()
                     {
-                        explained = true;
+                        explained += 1;
                         let engine = self.agy.as_mut().expect("running");
                         prompt = engine
                             .client
@@ -996,6 +1002,13 @@ impl Agent {
                             )
                             .await?;
                         continue;
+                    }
+                    if explained == MAX_REFUSAL_ROUNDS
+                        && self.agy.as_ref().is_some_and(|e| !e.refusals.is_empty())
+                    {
+                        let _ = tx.send(AgentEvent::Notice(
+                            "The turn ended: the model kept trying calls this chat refuses.".into(),
+                        ));
                     }
                     if !matches!(reason, "end_turn" | "cancelled") {
                         let _ = tx.send(AgentEvent::Notice(format!(
@@ -1203,15 +1216,16 @@ impl Agent {
         // Subscribed before the sync, so no switch falls in between.
         let mut modes = self.mode_cell.subscribe();
         self.sync_mode();
-        // The project's local chat first, whatever the mode: it never asks,
-        // it runs what only reads and refuses the rest.
+        // The project's local chat first, whatever the mode: it refuses
+        // edits and runs the rest, but a destructive command, asked about
+        // below.
         match self.local_verdict(&name, &input) {
             Some(crate::agent::Verdict::Deny(note)) => {
                 self.agy_refuse(call, &name, &input, note);
                 return deny(options);
             }
-            Some(_) => return allow(options),
-            None => {}
+            Some(crate::agent::Verdict::Allow) => return allow(options),
+            Some(crate::agent::Verdict::Ask { .. }) | None => {}
         }
         let edit =
             call["kind"] == "edit" || crate::tools::kind(&name) == crate::tools::ToolKind::Edit;

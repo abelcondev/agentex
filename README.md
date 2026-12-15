@@ -102,16 +102,18 @@ session's own; `git reset --hard`; `git clean -f`; `git checkout -- .` or
 runs as `default` in Full access so those calls still reach agentex; it
 allows the rest.
 
-The project's **local chat** (its main checkout, whatever the branch) never
-asks: whatever the mode, it runs what only reads (git and `gh` reads,
-`ls`, `cat`, `grep`, `find` without `-delete`/`-exec`, `curl` without
-`-o`/`-X`/`-d`, any program's `--version`/`--help`, output to `/dev/null` or
-a temp dir, writes only under a temp dir) and MCP tools their server marks
-read-only, and refuses the rest, telling the model to propose a worktree
-instead. The model hears these rules with its first prompt, and on
-Antigravity, whose permission replies carry no text, agentex sends the note
-for a refused call in a prompt of its own, so the model doesn't take it for
-the user's refusal. Allowing edits in the local checkout (Settings) makes it
+The project's **local chat** (its main checkout, whatever the branch) doesn't
+edit files: whatever the mode, the file-editing tools are refused (but in a
+temp dir or the memory directory), and so are MCP tools their server marks as
+writing (`readOnlyHint: false` or `destructiveHint: true`), and the model is
+told to propose a worktree instead. Everything else runs as in Full access:
+shell commands run without asking, only the destructive ones above ask, and
+deny rules still refuse. agentex doesn't check whether a command writes: the
+model is told not to change the checkout from the shell, but nothing stops it.
+The model hears these rules with its first prompt. Antigravity ends its
+prompt at every refused call, and its permission replies carry no text, so
+agentex sends the note for the refused call in a prompt of its own, in the
+same turn, and the model carries on. Allowing edits in the local checkout (Settings) makes it
 a normal session.
 
 Asked to work on an issue ("work on #12"), the local chat's agent hands it

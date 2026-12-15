@@ -8,7 +8,9 @@
 //! Permissions follow ZCode: every MCP call needs approval (whatever the
 //! server's annotations say) except in bypass mode; in plan mode a tool the
 //! server marks `destructiveHint` is refused and the others ask, without
-//! "always allow". Permission rules ([`crate::permissions`]) apply to them too.
+//! "always allow". A project's local chat runs them without asking, unless
+//! the server marks them as writing. Permission rules
+//! ([`crate::permissions`]) apply to them too.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -66,8 +68,9 @@ struct Tool {
     schema: Value,
     /// The server's `destructiveHint`.
     destructive: bool,
-    /// The server's `readOnlyHint`.
-    read_only: bool,
+    /// The server says it writes: `readOnlyHint` is false, or missing while
+    /// `destructive`. A server that says nothing doesn't count.
+    writes: bool,
 }
 
 struct Ready {
@@ -222,10 +225,10 @@ impl Mcp {
         self.tool(name).map(|t| t.destructive)
     }
 
-    /// Whether the server marks the tool read-only; `None` if `name` isn't
-    /// an MCP tool.
-    pub fn read_only(&self, name: &str) -> Option<bool> {
-        self.tool(name).map(|t| t.read_only)
+    /// Whether the server marks the tool as writing; `false` if it says
+    /// nothing, or `name` isn't an MCP tool.
+    pub fn writes(&self, name: &str) -> bool {
+        self.tool(name).is_some_and(|t| t.writes)
     }
 
     /// Calls an MCP tool. `None` if `name` isn't one.
@@ -311,14 +314,19 @@ async fn connect_all(configs: &BTreeMap<String, ServerConfig>, cwd: &Path) -> Re
                     if !schema.is_object() {
                         schema = json!({ "type": "object", "properties": {} });
                     }
+                    let hint = |key: &str| t["annotations"][key].as_bool();
+                    let destructive = hint("destructiveHint") == Some(true);
                     tools.push(Tool {
                         name: full,
                         server: index,
                         remote: remote.to_string(),
                         description: t["description"].as_str().unwrap_or("").to_string(),
                         schema,
-                        destructive: t["annotations"]["destructiveHint"].as_bool() == Some(true),
-                        read_only: t["annotations"]["readOnlyHint"].as_bool() == Some(true),
+                        destructive,
+                        writes: match hint("readOnlyHint") {
+                            Some(read_only) => !read_only,
+                            None => destructive,
+                        },
                     });
                 }
                 servers.push((name, Ok(client)));
