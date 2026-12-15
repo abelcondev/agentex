@@ -1,6 +1,5 @@
 //! The composer: the prompt box, its attachments and controls.
 
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use agentex_core::breakdown::Breakdown;
@@ -326,7 +325,8 @@ impl AgentexApp {
     /// border; the ring lifts to `hairline-strong` while it has the keys)
     /// with the prompt and, under it, the attach button, access, branch,
     /// context use, model and send; under the card, a line saying where
-    /// edits land. On the home screen a strip on top picks the project.
+    /// edits land. On the home screen it works on the project picked in the
+    /// sidebar's switcher.
     fn render_composer(
         &self,
         home: bool,
@@ -355,7 +355,6 @@ impl AgentexApp {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths, window, cx)
             }))
-            .when(home, |card| card.child(self.render_project_strip(&p, cx)))
             .child(
                 v_flex()
                     .px_2()
@@ -416,83 +415,6 @@ impl AgentexApp {
             .and_then(|f| f.branch.clone())
             .filter(|b| !b.is_empty())
             .map(|b| format!("Edits land on {b} in this checkout"))
-    }
-
-    /// Over the home screen's composer: the project picker.
-    fn render_project_strip(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity().downgrade();
-        let current = self.cwd.clone();
-        let current_key = self
-            .worktrees
-            .info(&current)
-            .map(|folder| folder.key.clone());
-        let folders: Vec<(PathBuf, Option<PathBuf>)> = sidebar::projects_with_worktrees(
-            &self.sessions,
-            &self.cwd,
-            "",
-            &self.project_hidden,
-            &self.worktrees,
-            true,
-        )
-        .into_iter()
-        .map(|project| {
-            let key = self
-                .worktrees
-                .info(&project.cwd)
-                .map(|folder| folder.key.clone());
-            (project.cwd, key)
-        })
-        .collect();
-        let picker = Button::new("project-picker")
-            .ghost()
-            .small()
-            .icon(IconName::Folder)
-            .label(sidebar::folder_name(&self.cwd))
-            .dropdown_caret(true)
-            .tooltip(self.cwd.display().to_string())
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.check_side(Side::Right).min_w(px(260.));
-                for (folder, target_key) in &folders {
-                    let this = this.clone();
-                    let target = folder.clone();
-                    let target_key = target_key.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(sidebar::folder_name(folder))
-                            .icon(IconName::Folder)
-                            .checked(target_key == current_key)
-                            .on_click(move |_, window, cx| {
-                                let _ = this.update(cx, |this, cx| {
-                                    let same = this
-                                        .worktrees
-                                        .info(&this.cwd)
-                                        .map(|folder| folder.key.clone())
-                                        == target_key;
-                                    if !same {
-                                        // The checkout choice carries over.
-                                        let worktree = this.worktree_draft().is_some();
-                                        this.new_task_in(Some(target.clone()), window, cx);
-                                        this.set_worktree_mode(worktree, cx);
-                                    }
-                                });
-                            }),
-                    );
-                }
-                let this = this.clone();
-                menu.separator().item(
-                    PopupMenuItem::new("Open folder…")
-                        .icon(IconName::FolderOpen)
-                        .on_click(move |_, window, cx| {
-                            let _ = this.update(cx, |this, cx| this.open_folder(window, cx));
-                        }),
-                )
-            });
-        h_flex()
-            .px_3()
-            .py_1p5()
-            .gap_2()
-            .border_b_1()
-            .border_color(p.hairline)
-            .child(picker)
     }
 
     /// The row under the prompt.

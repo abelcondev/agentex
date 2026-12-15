@@ -146,6 +146,7 @@ pub(crate) fn status_mark(status: Status, p: &Palette) -> AnyElement {
 }
 
 /// A project in the task list: a folder and its sessions, newest first.
+#[cfg(test)]
 pub(crate) struct Project<'a> {
     pub(crate) cwd: PathBuf,
     pub(crate) sessions: Vec<&'a SessionMeta>,
@@ -176,19 +177,19 @@ pub(crate) fn projects<'a>(
         .iter()
         .map(|cwd| crate::worktree::path_key(cwd))
         .collect();
-    projects_with_worktrees(sessions, current, filter, &hidden, &worktrees, false)
+    projects_with_worktrees(sessions, current, filter, &hidden, &worktrees)
 }
 
-/// Projects with linked worktrees filed under their main repository, for
-/// the home composer's project picker. The mapping is filesystem-derived and cached by the app, not recomputed
-/// during rendering.
+/// Projects with linked worktrees filed under their main repository: what
+/// the tests check the worktree map's grouping with. The mapping is
+/// filesystem-derived and cached, not recomputed while rendering.
+#[cfg(test)]
 pub(crate) fn projects_with_worktrees<'a>(
     sessions: &'a [SessionMeta],
     current: &Path,
     filter: &str,
     hidden: &std::collections::HashSet<PathBuf>,
     worktrees: &crate::worktree::WorktreeMap,
-    include_hidden_current: bool,
 ) -> Vec<Project<'a>> {
     let info = |cwd: &Path| worktrees.info(cwd);
     let is_hidden = |cwd: &Path| {
@@ -198,11 +199,7 @@ pub(crate) fn projects_with_worktrees<'a>(
         hidden.contains(&folder.key) || hidden.contains(&folder.project_key)
     };
     let current_info = info(current);
-    let is_current = |cwd: &Path| match (info(cwd), current_info) {
-        (Some(folder), Some(current)) => folder.key == current.key,
-        _ => cwd == current,
-    };
-    let visible = |cwd: &Path| !is_hidden(cwd) || (include_hidden_current && is_current(cwd));
+    let visible = |cwd: &Path| !is_hidden(cwd);
     let filter = filter.trim().to_lowercase();
     let mut out: Vec<Project<'a>> = Vec::new();
     for session in sessions {
@@ -1583,7 +1580,9 @@ impl AgentexApp {
     }
 
     /// Switches the sidebar to a project picked in the switcher and opens
-    /// its local chat; the app opens on it next time.
+    /// its local chat; the app opens on it next time. The home screen's
+    /// composer works on the switcher's project, so a fresh "New task in
+    /// worktree" carries over: it becomes one in the picked project.
     pub(crate) fn pick_project(
         &mut self,
         cwd: PathBuf,
@@ -1592,6 +1591,13 @@ impl AgentexApp {
     ) {
         launch::remember_folder(&cwd);
         self.unhide_project(&cwd, cx);
+        if self.is_empty_new_task() && self.worktree_draft().is_some() && !self.creating_worktree()
+        {
+            if self.project_key(&self.cwd) != self.project_key(&cwd) {
+                self.new_worktree_task(Some(cwd), window, cx);
+            }
+            return;
+        }
         self.open_project(cwd, window, cx);
     }
 
@@ -2379,7 +2385,7 @@ mod tests {
             meta("b", wt.to_str().unwrap(), "worktree task"),
         ];
         let mut map = worktree_map(main.to_str().unwrap(), wt.to_str().unwrap());
-        let got = projects_with_worktrees(&sessions, &main, "", &Default::default(), &map, false);
+        let got = projects_with_worktrees(&sessions, &main, "", &Default::default(), &map);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].cwd, main);
         assert_eq!(got[0].sessions.len(), 2);
@@ -2390,7 +2396,7 @@ mod tests {
         std::fs::remove_dir_all(&wt).unwrap();
         // Rendering consumes the cached value; only refresh stats the folder.
         assert!(map.linked(&wt).unwrap().exists);
-        let got = projects_with_worktrees(&sessions, &main, "", &Default::default(), &map, false);
+        let got = projects_with_worktrees(&sessions, &main, "", &Default::default(), &map);
         assert_eq!(got.len(), 1);
         map.refresh_at_for_test(
             [main.clone(), wt.clone()],
@@ -2403,7 +2409,7 @@ mod tests {
             crate::worktree::path_key(&main)
         );
         assert!(!map.linked(&wt).unwrap().exists);
-        let got = projects_with_worktrees(&sessions, &main, "", &Default::default(), &map, false);
+        let got = projects_with_worktrees(&sessions, &main, "", &Default::default(), &map);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].sessions.len(), 2);
         std::fs::remove_dir_all(dir).unwrap();
@@ -2470,7 +2476,7 @@ mod tests {
         let file = main.parent().unwrap().join("worktrees.json");
         let mut map = WorktreeMap::default();
         map.refresh_at_for_test([live.clone(), gone.clone()], file.clone());
-        let got = projects_with_worktrees(&sessions, &live, "", &Default::default(), &map, false);
+        let got = projects_with_worktrees(&sessions, &live, "", &Default::default(), &map);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].sessions.len(), 2);
 
@@ -2481,7 +2487,7 @@ mod tests {
         );
         let mut fresh = WorktreeMap::default();
         fresh.refresh_at_for_test([live.clone(), gone.clone()], file);
-        let got = projects_with_worktrees(&sessions, &live, "", &Default::default(), &fresh, false);
+        let got = projects_with_worktrees(&sessions, &live, "", &Default::default(), &fresh);
         assert_eq!(got.len(), 1);
         assert_eq!(
             crate::worktree::path_key(&got[0].cwd),
