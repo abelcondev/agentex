@@ -82,12 +82,13 @@ pub fn task_section(branch: &str) -> String {
 /// refusal teaches it.
 const LOCAL: &str = "\
 This session is the project's local chat: it runs on the user's main checkout, which it only reads. \
-Commands that only read run, and so do `git fetch`, `gh issue create` and writes under /tmp or $TMPDIR; \
+Commands that only read run, and so do `git fetch`, `gh issue create`, `gh issue comment` and writes under /tmp or $TMPDIR; \
 anything else that would change the checkout is refused, whatever the mode. A refusal comes from agentex, not the user.
 
 To change code:
 - When the change has a GitHub issue, hand it to its own worktree chat with start_worktree.
 - When it has none, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
+- To correct or add to a task already handed off, comment on its issue (`gh issue comment N --body '…'`): its worktree chat re-reads the issue's comments before each commit and before opening the PR, and a comment that corrects the issue overrides its body. The user asking for the correction is the go-ahead. Never try to reach the other chat.
 - Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): they are refused.";
 
 /// [`LOCAL`] as a context section (starting with a blank line), for the

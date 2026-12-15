@@ -2863,6 +2863,8 @@ mod tests {
         let local = Agent::new(claude, main_dir);
         let rules = local.claude_task_reminder().unwrap();
         assert!(rules.contains("local chat") && rules.contains("start_worktree"));
+        // Corrections to a handed-off task go through its issue.
+        assert!(rules.contains("comment on its issue (`gh issue comment"));
         assert!(!rules.contains("This session is a task"));
         let mut normal = local;
         normal.permissions.local_edits = true;

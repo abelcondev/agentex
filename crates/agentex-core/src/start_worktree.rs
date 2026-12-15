@@ -58,7 +58,7 @@ Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for t
 
 - `prompt` is all that agent gets; it doesn't see this conversation. Start with what to do and the issue's number, then add what was settled here that the issue doesn't say (decisions, constraints, findings). It can read the issue itself with `gh issue view`.
 - One agent per worktree: if the issue already has one, it is returned instead and the prompt isn't sent.
-- Fire and forget: you can't message or watch that chat afterwards; the user talks to it from now on. Don't wait for it or report on its work.
+- Fire and forget: you can't message or watch that chat afterwards; the user talks to it from now on. Don't wait for it or report on its work. To correct or add to the task later, comment on its issue (`gh issue comment`): agentex ends the prompt with a line telling that agent to re-read the issue's comments before each commit and before opening the PR.
 - The user stays in this chat. Once the call succeeds, tell them in one short sentence that you handed the issue off (its number and the worktree's branch), and that the card here opens that chat; then end your turn.
 - The user asking for the work is the go-ahead; don't ask for confirmation first.
 - `model` and `effort`: set them only when the user names a model or a reasoning effort for that chat (\"hand it to a worktree on Opus, high effort\"); left out, it starts on the model last used. A model or effort that isn't available fails with the valid ones, and nothing is started."
@@ -179,6 +179,31 @@ pub fn choose(
     Ok(chosen)
 }
 
+/// The line that closes the first prompt of a worktree chat started from
+/// issue `issue`: corrections reach it as the issue's comments (the local
+/// chat posts them; there is no messaging between chats), so it re-reads
+/// them before committing and before opening the PR.
+pub fn corrections_line(issue: u64) -> String {
+    format!(
+        "Before each commit and before opening the PR, run `gh issue view {issue} --comments`: \
+         a comment that corrects the issue overrides its body."
+    )
+}
+
+/// `prompt` ending with [`corrections_line`], added once: the first prompt
+/// of issue `issue`'s worktree chat, however it was started.
+pub fn with_corrections(issue: u64, prompt: &str) -> String {
+    let line = corrections_line(issue);
+    let prompt = prompt.trim_end();
+    if prompt.ends_with(&line) {
+        prompt.to_string()
+    } else if prompt.is_empty() {
+        line
+    } else {
+        format!("{prompt}\n\n{line}")
+    }
+}
+
 /// A call's one-line summary: the issue.
 pub fn summarize(input: &Value) -> String {
     match parse(input) {
@@ -235,6 +260,16 @@ mod tests {
         assert!(parse(&json!({ "issue": "abc", "prompt": "x" })).is_err());
         assert!(parse(&json!({ "issue": 3, "prompt": "  " })).is_err());
         assert_eq!(summarize(&json!({ "issue": 3, "prompt": "x" })), "#3");
+    }
+
+    #[test]
+    fn the_prompt_ends_with_the_corrections_line_once() {
+        let line = corrections_line(12);
+        assert!(line.contains("`gh issue view 12 --comments`"), "{line}");
+        let p = with_corrections(12, "Fix the login bug (#12)\n");
+        assert_eq!(p, format!("Fix the login bug (#12)\n\n{line}"));
+        assert_eq!(with_corrections(12, &p), p);
+        assert_eq!(with_corrections(12, ""), line);
     }
 
     #[test]
