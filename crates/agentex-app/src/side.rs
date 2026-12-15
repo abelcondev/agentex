@@ -1,21 +1,20 @@
 //! The side pane on the right of the conversation, toggled from the
-//! header or with ⌘J: Review (the files the session changed, with their
-//! diffs), Files (the project tree and a preview), Tasks (background
-//! shells, agents and workflow runs), Issues (the project's GitHub issues)
-//! and Terminal (the user's shell).
+//! header or with ⌘J: Files (the project tree and a preview), Terminal (the
+//! user's shell), Tasks (background shells, agents and workflow runs) and
+//! Issues (the project's GitHub issues), picked from an icon rail on the
+//! pane's right edge.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use agentex_core::checkpoint::{Before, FileSnapshot};
 use agentex_core::model_name::{format_model_id, model_display_name};
 use agentex_core::tasks::{TaskInfo, TaskKind};
 
 use super::*;
 
 use crate::icons::Lucide;
-use crate::style::Palette;
+use crate::style::{Palette, TypeExt};
 use crate::{issues, terminal};
 
 /// Width when the pane first opens, and the range it can be dragged in.
@@ -31,25 +30,22 @@ const MAX_PREVIEW_BYTES: usize = 256 << 10;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SideTab {
-    Tasks,
-    Review,
     Files,
-    Issues,
     Terminal,
+    Tasks,
+    Issues,
 }
 
 impl SideTab {
-    const ALL: [SideTab; 5] = [
-        SideTab::Tasks,
-        SideTab::Review,
-        SideTab::Files,
-        SideTab::Issues,
-        SideTab::Terminal,
+    /// The rail's groups, top to bottom, a hairline between them: the
+    /// project's own files and shell, then the work around it.
+    const RAIL: [&[SideTab]; 2] = [
+        &[SideTab::Files, SideTab::Terminal],
+        &[SideTab::Tasks, SideTab::Issues],
     ];
 
     fn icon(self) -> Lucide {
         match self {
-            Self::Review => Lucide::GitCompare,
             Self::Files => Lucide::FolderClosed,
             Self::Tasks => Lucide::ListTodo,
             Self::Issues => Lucide::CircleDot,
@@ -59,7 +55,6 @@ impl SideTab {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Review => "Review",
             Self::Files => "Files",
             Self::Tasks => "Tasks",
             Self::Issues => "Issues",
@@ -72,32 +67,19 @@ impl SideTab {
 #[derive(Clone)]
 pub(crate) struct SideResize;
 
-/// A file the session changed.
-pub(crate) struct Change {
-    /// As the transcript shows it: relative to the project when inside it.
-    pub(crate) path: String,
-    pub(crate) diff: Option<DiffView>,
-    /// Why there is no diff ("unchanged", "not kept: …").
-    pub(crate) note: String,
-}
-
 pub(crate) struct SidePane {
     pub(crate) open: bool,
     pub(crate) tab: SideTab,
     pub(crate) width: Pixels,
     /// Fills the main panel, hiding the conversation.
     pub(crate) expanded: bool,
-    pub(crate) changes: Vec<Change>,
-    /// The session whose changed-file request is in flight; requests for the
-    /// same session are coalesced, but a conversation switch must not block.
-    changes_pending: Option<String>,
-    /// Changed files whose diff is open.
-    pub(crate) open_changes: HashSet<String>,
     /// The project's files, as children per folder ("" is the root).
     pub(crate) tree: BTreeMap<PathBuf, Vec<(String, bool)>>,
     /// The folder `tree` was read from, and whether files were left out.
     pub(crate) tree_root: Option<PathBuf>,
     pub(crate) tree_truncated: bool,
+    /// Files in `tree`, for the header.
+    pub(crate) tree_files: usize,
     pub(crate) open_dirs: HashSet<PathBuf>,
     /// The file shown in Files, relative to the project, and its view.
     pub(crate) preview: Option<(PathBuf, Entity<TextViewState>)>,
@@ -127,15 +109,13 @@ impl Default for SidePane {
     fn default() -> Self {
         Self {
             open: false,
-            tab: SideTab::Tasks,
+            tab: SideTab::Files,
             width: SIDE_WIDTH,
             expanded: false,
-            changes: Vec::new(),
-            changes_pending: None,
-            open_changes: HashSet::new(),
             tree: BTreeMap::new(),
             tree_root: None,
             tree_truncated: false,
+            tree_files: 0,
             open_dirs: HashSet::new(),
             preview: None,
             tasks: Vec::new(),
@@ -401,24 +381,6 @@ fn task_icon(t: &TaskInfo, p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// Starts a changed-file request unless this session already has one. Only the
-/// newest request is tracked: a stale reply must never clear another
-/// conversation's pending request.
-fn begin_changes_request(pending: &mut Option<String>, session_id: &str) -> bool {
-    if pending.as_deref() == Some(session_id) {
-        return false;
-    }
-    *pending = Some(session_id.to_string());
-    true
-}
-
-/// Clears a request's pending state, but only if no newer request replaced it.
-fn finish_changes_request(pending: &mut Option<String>, session_id: &str) {
-    if pending.as_deref() == Some(session_id) {
-        *pending = None;
-    }
-}
-
 impl AgentexApp {
     pub(crate) fn toggle_side(&mut self, cx: &mut Context<Self>) {
         self.side.open = !self.side.open;
@@ -439,12 +401,7 @@ impl AgentexApp {
         self.side._poll = None;
         self.side._poll_output = None;
         self.side._tick = None;
-        // Review's count shows on every tab.
-        if tab != SideTab::Review && self.side.changes.is_empty() {
-            self.refresh_review(cx);
-        }
         match tab {
-            SideTab::Review => self.refresh_review(cx),
             SideTab::Files => self.load_tree(false, cx),
             SideTab::Tasks => self.watch_tasks(cx),
             SideTab::Issues => self.load_issues(false, cx),
@@ -453,82 +410,6 @@ impl AgentexApp {
             }
         }
         cx.notify();
-    }
-
-    /// Asks the session for the files it changed. Only a visible Review tab
-    /// reads and diffs them; every other tab needs just the paths for its badge.
-    pub(crate) fn refresh_review(&mut self, cx: &mut Context<Self>) {
-        let session_id = self.session_id.clone();
-        if !begin_changes_request(&mut self.side.changes_pending, &session_id) {
-            return;
-        }
-        let with_diffs = self.side.open && self.side.tab == SideTab::Review;
-        let cwd = self.cwd.clone();
-        let (reply, rx) = oneshot::channel();
-        self.session.send(Command::Changes(reply));
-        cx.spawn(async move |this, cx| {
-            let files = rx.await;
-            let computed = files.ok().map(|files| {
-                cx.background_executor()
-                    .spawn(async move { changes(&files, &cwd, with_diffs) })
-            });
-            let computed = match computed {
-                Some(task) => Some(task.await),
-                None => None,
-            };
-            let _ = this.update(cx, |this, cx| {
-                finish_changes_request(&mut this.side.changes_pending, &session_id);
-                if this.session_id != session_id {
-                    // The old session's answer may be the event that frees a
-                    // visible Review for the current one to load.
-                    if this.side.changes_pending.is_none()
-                        && this.side.open
-                        && this.side.tab == SideTab::Review
-                    {
-                        this.refresh_review(cx);
-                    }
-                    return;
-                }
-                let Some(computed) = computed else { return };
-                // Review may have been hidden while the patches were computed.
-                // Keep only their paths then, rather than building unused views.
-                let build_diffs = with_diffs && this.side.open && this.side.tab == SideTab::Review;
-                this.side.changes = computed
-                    .into_iter()
-                    .map(|change| {
-                        if !build_diffs {
-                            return Change {
-                                path: change.path,
-                                diff: None,
-                                note: String::new(),
-                            };
-                        }
-                        let diff = change
-                            .patch
-                            .as_deref()
-                            .and_then(|patch| DiffView::new(patch, true, cx));
-                        let note = if diff.is_some() {
-                            String::new()
-                        } else if change.note.is_empty() {
-                            "unchanged".into()
-                        } else {
-                            change.note
-                        };
-                        Change {
-                            path: change.path,
-                            diff,
-                            note,
-                        }
-                    })
-                    .collect();
-                cx.notify();
-                // A tab switch during a paths-only refresh still needs diffs.
-                if this.side.open && this.side.tab == SideTab::Review && !build_diffs {
-                    this.refresh_review(cx);
-                }
-            });
-        })
-        .detach();
     }
 
     /// Reads the project's files, unless they were read for this folder
@@ -548,6 +429,7 @@ impl AgentexApp {
             let _ = this.update(cx, |this, cx| {
                 if this.cwd == root {
                     this.side.tree = tree;
+                    this.side.tree_files = files.len();
                     this.side.tree_truncated = more;
                     this.side.tree_root = Some(root);
                     cx.notify();
@@ -769,7 +651,37 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// The pane: its tab bar, then the tab.
+    /// What the header says next to the open tab's title: how many tasks
+    /// run, how many files or issues there are, which folder the shell is in.
+    fn side_meta(&self) -> Option<String> {
+        match self.side.tab {
+            SideTab::Files => {
+                (self.side.tree_root.as_deref() == Some(self.cwd.as_path())).then(|| {
+                    let n = self.side.tree_files;
+                    let more = if self.side.tree_truncated { "+" } else { "" };
+                    format!("{n}{more} {}", if n == 1 { "file" } else { "files" })
+                })
+            }
+            SideTab::Terminal => Some(sidebar::folder_name(&self.cwd)),
+            SideTab::Tasks => {
+                let n = self.side.tasks.iter().filter(|t| t.running).count();
+                (n > 0).then(|| format!("{n} running"))
+            }
+            SideTab::Issues => {
+                let is = &self.side.issues;
+                (!is.loading && is.error.is_none() && is.repo.is_some()).then(|| {
+                    let state = match is.state {
+                        issues::IssueState::Open => "open",
+                        issues::IssueState::Closed => "closed",
+                    };
+                    format!("{} {state}", is.total)
+                })
+            }
+        }
+    }
+
+    /// The pane: a header with the open tab's title, the tab, and the icon
+    /// rail on the right edge that picks it.
     pub(crate) fn render_side(
         &mut self,
         window: &mut Window,
@@ -779,7 +691,6 @@ impl AgentexApp {
         let p = style::palette(cx);
         let tab = self.side.tab;
         let body = match tab {
-            SideTab::Review => self.render_review(&p, cx).into_any_element(),
             SideTab::Files => self.render_files(&p, cx).into_any_element(),
             SideTab::Tasks => self.render_tasks(&p, cx).into_any_element(),
             SideTab::Issues => self.render_issues(&p, window, cx).into_any_element(),
@@ -787,9 +698,82 @@ impl AgentexApp {
         };
         let expanded = self.side.expanded;
         let width = width.unwrap_or(self.side.width);
-        // Room for every tab's name next to its icon.
-        let wide = expanded || width >= px(560.);
-        v_flex()
+        let running = self.side.tasks.iter().any(|t| t.running);
+        let header = h_flex()
+            .h(px(40.))
+            .flex_none()
+            .pl_3()
+            .pr_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(p.hairline)
+            .child(
+                div()
+                    .id("side-title")
+                    .flex_none()
+                    .type_style(style::TITLE)
+                    .text_color(p.ink)
+                    .child(tab.label())
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(if expanded {
+                            "Double-click to restore"
+                        } else {
+                            "Double-click to expand"
+                        })
+                        .build(window, cx)
+                    })
+                    // Fills the main panel, or gives the conversation back.
+                    .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
+                        if ev.click_count() == 2 {
+                            this.side.expanded = !this.side.expanded;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .children(self.side_meta().map(|meta| {
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .type_style(style::CAPTION)
+                    .text_color(p.faint)
+                    .child(meta)
+            }))
+            .child(div().flex_1())
+            .child(
+                sidebar::icon_button("side-close", IconName::Close, "Close (⌘J)")
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))),
+            );
+        let rail = v_flex()
+            .w(px(44.))
+            .h_full()
+            .flex_none()
+            .items_center()
+            .pt_2()
+            .gap_1()
+            .bg(p.sunken)
+            .border_l_1()
+            .border_color(p.hairline)
+            .children({
+                let mut keys = Vec::new();
+                for (group, tabs) in SideTab::RAIL.iter().enumerate() {
+                    if group > 0 {
+                        keys.push(
+                            div()
+                                .w(px(16.))
+                                .h(px(1.))
+                                .my_1()
+                                .bg(p.hairline)
+                                .into_any_element(),
+                        );
+                    }
+                    for &t in *tabs {
+                        let busy = t == SideTab::Tasks && running;
+                        keys.push(rail_button(t, t == tab, busy, &p, cx));
+                    }
+                }
+                keys
+            });
+        h_flex()
             .h_full()
             .min_w_0()
             .map(|pane| {
@@ -802,184 +786,14 @@ impl AgentexApp {
             .border_l_1()
             .border_color(p.hairline)
             .child(
-                h_flex()
-                    .h(px(40.))
-                    .flex_none()
-                    .px_2()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(p.hairline)
-                    .children(SideTab::ALL.map(|t| {
-                        let count = match t {
-                            SideTab::Review => self.side.changes.len(),
-                            SideTab::Tasks => self.side.tasks.iter().filter(|t| t.running).count(),
-                            SideTab::Files | SideTab::Issues | SideTab::Terminal => 0,
-                        };
-                        Button::new(("side-tab", t as usize))
-                            .ghost()
-                            .small()
-                            .icon(t.icon())
-                            .map(|b| {
-                                // Narrow: only the open tab says its name.
-                                let name = t == tab || wide;
-                                match (name, count) {
-                                    (true, 0) => b.label(t.label()),
-                                    (true, n) => b.label(format!("{} {n}", t.label())),
-                                    (false, 0) => b,
-                                    (false, n) => b.label(n.to_string()),
-                                }
-                            })
-                            .when(t != tab && !wide, |b| b.tooltip(t.label()))
-                            .when(t == tab, |b| b.bg(p.selected))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.show_side_tab(t, cx);
-                                if t == SideTab::Terminal {
-                                    this.focus_terminal(window, cx);
-                                }
-                            }))
-                    }))
-                    .child(div().flex_1())
-                    .child(
-                        sidebar::icon_button(
-                            "side-expand",
-                            if expanded {
-                                IconName::Minimize
-                            } else {
-                                IconName::Maximize
-                            },
-                            if expanded { "Restore" } else { "Expand" },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.side.expanded = !this.side.expanded;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        sidebar::icon_button("side-close", IconName::Close, "Close (⌘J)")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))),
-                    ),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(header)
+                    .child(div().flex_1().min_h_0().child(body)),
             )
-            .child(div().flex_1().min_h_0().child(body))
-    }
-
-    fn render_review(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let empty = self.side.changes.is_empty();
-        let (added, removed) = self
-            .side
-            .changes
-            .iter()
-            .fold((0, 0), |(a, r), c| match &c.diff {
-                Some(d) => (a + d.added, r + d.removed),
-                None => (a, r),
-            });
-        div().id("review").size_full().overflow_y_scroll().child(
-            v_flex()
-                .p_3()
-                .gap_1()
-                .text_sm()
-                .child(
-                    h_flex()
-                        .pb_1()
-                        .gap_2()
-                        .text_xs()
-                        .text_color(p.muted)
-                        .child(if empty {
-                            "No files changed in this session yet".to_string()
-                        } else {
-                            format!(
-                                "{} file{} changed",
-                                self.side.changes.len(),
-                                if self.side.changes.len() == 1 {
-                                    ""
-                                } else {
-                                    "s"
-                                }
-                            )
-                        })
-                        .when(!empty, |row| {
-                            row.child(
-                                div()
-                                    .text_color(cx.theme().success)
-                                    .child(format!("+{added}")),
-                            )
-                            .child(
-                                div()
-                                    .text_color(cx.theme().danger)
-                                    .child(format!("−{removed}")),
-                            )
-                        })
-                        .child(div().flex_1())
-                        .child(
-                            sidebar::icon_button("review-refresh", IconName::RefreshCw, "Refresh")
-                                .on_click(cx.listener(|this, _, _, cx| this.refresh_review(cx))),
-                        ),
-                )
-                .children(self.side.changes.iter().enumerate().map(|(i, c)| {
-                    let open = self.side.open_changes.contains(&c.path);
-                    let key = c.path.clone();
-                    let file = c.path.clone();
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .id(("change", i))
-                                .gap_2()
-                                .px_2()
-                                .py_1()
-                                .rounded(px(8.))
-                                .cursor_pointer()
-                                .hover(|r| r.bg(p.hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.side.open_changes.remove(&key) {
-                                        this.side.open_changes.insert(key.clone());
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(
-                                    Icon::new(if open {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    })
-                                    .xsmall()
-                                    .text_color(p.faint),
-                                )
-                                .child(div().flex_1().min_w_0().truncate().child(c.path.clone()))
-                                .map(|row| match &c.diff {
-                                    Some(d) => row
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().success)
-                                                .child(format!("+{}", d.added)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(cx.theme().danger)
-                                                .child(format!("−{}", d.removed)),
-                                        ),
-                                    None => row.child(
-                                        div().text_xs().text_color(p.faint).child(c.note.clone()),
-                                    ),
-                                })
-                                .child(
-                                    Button::new(("open-change", i))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(Lucide::FileCode)
-                                        .tooltip("Open in Files")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.open_file(Path::new(&file), cx)
-                                        })),
-                                ),
-                        )
-                        .when_some(c.diff.as_ref().filter(|_| open), |col, d| {
-                            col.child(d.render(cx))
-                        })
-                })),
-        )
+            .child(rail)
     }
 
     fn render_files(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -1382,41 +1196,49 @@ impl AgentexApp {
     }
 }
 
-/// A changed path and, when Review was visible, its patch computed off the UI
-/// thread. `DiffView`s are GPUI objects and are built from these afterwards.
-struct ComputedChange {
-    path: String,
-    patch: Option<String>,
-    note: String,
-}
-
-/// The changed files, diffed against what is on disk now only when `with_diffs`.
-fn changes(files: &[FileSnapshot], cwd: &Path, with_diffs: bool) -> Vec<ComputedChange> {
-    files
-        .iter()
-        .map(|f| {
-            let path = tools::display_path(cwd, &f.path.to_string_lossy());
-            if !with_diffs {
-                return ComputedChange {
-                    path,
-                    patch: None,
-                    note: String::new(),
-                };
-            }
-            let (patch, note) = match &f.before {
-                Before::Unavailable(why) => (None, format!("not kept: {why}")),
-                before => {
-                    let now = std::fs::read_to_string(&f.path).unwrap_or_default();
-                    let old = match before {
-                        Before::Content(c) => c.as_str(),
-                        _ => "",
-                    };
-                    (Some(diff::unified(&path, old, &now)), String::new())
-                }
-            };
-            ComputedChange { path, patch, note }
+/// A tab's key in the rail: a 28px ghost icon button, `selected` with an
+/// ink icon when open, and a small muted dot while something runs there.
+fn rail_button(
+    tab: SideTab,
+    active: bool,
+    busy: bool,
+    p: &Palette,
+    cx: &mut Context<AgentexApp>,
+) -> AnyElement {
+    let name = tab.label();
+    div()
+        .id(("side-tab", tab as usize))
+        .relative()
+        .size(px(28.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(style::RADIUS_MD)
+        .cursor_pointer()
+        .text_color(if active { p.ink } else { p.muted })
+        .when(active, |b| b.bg(p.selected))
+        .when(!active, |b| b.hover(|b| b.bg(p.hover).text_color(p.ink)))
+        .child(Icon::new(tab.icon()).size(px(16.)))
+        .when(busy, |b| {
+            b.child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .right(px(4.))
+                    .size(px(5.))
+                    .rounded_full()
+                    .bg(p.muted),
+            )
         })
-        .collect()
+        .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.show_side_tab(tab, cx);
+            if tab == SideTab::Terminal {
+                this.focus_terminal(window, cx);
+            }
+        }))
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -1441,25 +1263,6 @@ mod tests {
             }),
             ..TaskInfo::default()
         }
-    }
-
-    #[test]
-    fn changes_requests_are_per_session_and_stale_replies_do_not_clear_newer_ones() {
-        let mut pending = None;
-        assert!(super::begin_changes_request(&mut pending, "one"));
-        assert!(!super::begin_changes_request(&mut pending, "one"));
-        assert_eq!(pending.as_deref(), Some("one"));
-
-        // Switching conversations does not wait for the old session's turn.
-        assert!(super::begin_changes_request(&mut pending, "two"));
-        assert_eq!(pending.as_deref(), Some("two"));
-        super::finish_changes_request(&mut pending, "one");
-        assert_eq!(pending.as_deref(), Some("two"));
-
-        // Either a reply or a dropped reply channel releases its own request.
-        super::finish_changes_request(&mut pending, "two");
-        assert_eq!(pending, None);
-        assert!(super::begin_changes_request(&mut pending, "two"));
     }
 
     /// The rows a group draws: its root and its children, by index.
