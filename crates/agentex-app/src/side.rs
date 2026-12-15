@@ -501,7 +501,7 @@ impl AgentexApp {
     /// nowhere (an unmounted pane would leave ⌘J, ⌘B and typing dead).
     pub(crate) fn release_side_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.side_focus.contains_focused(window, cx) {
-            self.input.update(cx, |s, cx| s.focus(window, cx));
+            self.focus_home(window, cx);
         }
     }
 
@@ -574,6 +574,17 @@ impl AgentexApp {
         } else if self.settings.is_some() {
             window.focus(&self.root_focus, cx);
         } else {
+            self.focus_home(window, cx);
+        }
+    }
+
+    /// Where the keys go back to when what held them leaves: a waiting
+    /// permission, question or plan card first (its Enter/Esc/y/n answer
+    /// it), else the composer.
+    pub(crate) fn focus_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some() {
+            window.focus(&self.permission_focus, cx);
+        } else {
             self.input.update(cx, |s, cx| s.focus(window, cx));
         }
     }
@@ -581,8 +592,9 @@ impl AgentexApp {
     /// Run every frame: the keys always sit on something the user can see.
     /// Settings open: the window holds them unless Settings has them. A
     /// drawer over the whole panel takes them from the composer it hides.
-    /// Otherwise keys left on the window (Settings just closed, by any
-    /// path) or nowhere go to the composer.
+    /// Otherwise keys left on the window (Settings just closed by any path,
+    /// or a click on something that takes no keys) or nowhere go home
+    /// ([`Self::focus_home`]).
     pub(crate) fn keep_keys_on_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let input_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let nowhere = window.focused(cx).is_none();
@@ -593,13 +605,16 @@ impl AgentexApp {
             return;
         }
         if self.drawer_fit(window) == Some(DrawerFit::Over) {
-            if nowhere || input_focused || self.root_focus.is_focused(window) {
+            if self.permission_focus.is_focused(window) {
+                // A card holding the keys must be seen.
+                self.close_side(window, cx);
+            } else if nowhere || input_focused || self.root_focus.is_focused(window) {
                 window.focus(&self.side_focus, cx);
             }
             return;
         }
         if nowhere || self.root_focus.is_focused(window) {
-            self.input.update(cx, |s, cx| s.focus(window, cx));
+            self.focus_home(window, cx);
         }
     }
 

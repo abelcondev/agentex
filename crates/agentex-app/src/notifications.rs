@@ -287,7 +287,7 @@ impl AgentexApp {
                 if this.drawer_fit(window) == Some(side::DrawerFit::Over) {
                     this.close_side(window, cx);
                 } else {
-                    this.input.update(cx, |s, cx| s.focus(window, cx));
+                    this.focus_home(window, cx);
                 }
                 cx.notify();
             }))

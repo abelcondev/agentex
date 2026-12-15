@@ -1665,7 +1665,7 @@ impl AgentexApp {
             self.settings = Some(view);
         } else {
             self.inbox.mark_read(&self.session_id);
-            self.input.update(cx, |s, cx| s.focus(window, cx));
+            self.focus_home(window, cx);
         }
         cx.notify();
     }
@@ -2365,7 +2365,7 @@ impl Render for AgentexApp {
             && self.drawer_fit(window) == Some(side::DrawerFit::Over)
         {
             self.close_side(window, cx);
-            self.input.update(cx, |s, cx| s.focus(window, cx));
+            self.focus_home(window, cx);
         }
         if std::mem::take(&mut self.focus_permission)
             && (!self.pending.is_empty() || self.questions.is_some() || self.plan.is_some())
