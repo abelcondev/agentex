@@ -125,6 +125,29 @@ pub(crate) fn drawer_fit(panel: f32, requested: f32, expanded: bool) -> DrawerFi
     }
 }
 
+/// How much of the main panel's right side the drawer covers, which the
+/// chat's header and conversation leave free: the drawer's width beside
+/// them; nothing when it covers the whole panel (they are hidden) or is
+/// closed.
+pub(crate) fn covered_width(fit: Option<DrawerFit>) -> f32 {
+    match fit {
+        Some(DrawerFit::Beside { pane, .. }) => pane,
+        _ => 0.,
+    }
+}
+
+/// Whether the drawer's header must clear the window's traffic lights: it
+/// reaches the window's left edge when it covers the whole panel and the
+/// sidebar is closed.
+pub(crate) fn drawer_under_traffic_lights(over: bool, sidebar_open: bool) -> bool {
+    over && !sidebar_open
+}
+
+/// Whether one of `tasks` runs.
+pub(crate) fn any_running(tasks: &[TaskInfo]) -> bool {
+    tasks.iter().any(|t| t.running)
+}
+
 pub(crate) struct SidePane {
     pub(crate) open: bool,
     pub(crate) tab: SideTab,
@@ -142,6 +165,13 @@ pub(crate) struct SidePane {
     /// The file shown in Files, relative to the project, and its view.
     pub(crate) preview: Option<(PathBuf, Entity<TextViewState>)>,
     pub(crate) tasks: Vec<TaskInfo>,
+    /// Whether one of the open session's tasks runs, for the rail's dot:
+    /// kept current whatever tab shows (see `watch_running_tasks`), unlike
+    /// `tasks`, which is read only while Tasks shows.
+    pub(crate) tasks_running: bool,
+    /// Keeps `tasks_running` current: waits on the open session's task
+    /// changes, without reading any output.
+    pub(crate) _running_watch: Option<Task<()>>,
     /// Whether the older finished tasks are listed too.
     pub(crate) older_tasks: bool,
     /// Tasks whose output is open.
@@ -177,6 +207,8 @@ impl Default for SidePane {
             open_dirs: HashSet::new(),
             preview: None,
             tasks: Vec::new(),
+            tasks_running: false,
+            _running_watch: None,
             older_tasks: false,
             open_tasks: HashSet::new(),
             task_outputs: Default::default(),
@@ -501,14 +533,70 @@ impl AgentexApp {
             self.close_side(window, cx);
             return;
         }
+        // Asked before the tab changes: the shell, once off screen, still
+        // counts as inside the drawer until the next frame.
+        let from_terminal = self.terminal_focused(window, cx);
         self.show_side_tab(tab, cx);
         if tab == SideTab::Terminal {
             self.focus_terminal(window, cx);
-        } else if !self.side_focus.contains_focused(window, cx) {
-            // Settings may have held the keys; leaving it must not leave
-            // them on a view that is gone.
+        } else if from_terminal || !self.side_focus.contains_focused(window, cx) {
+            // Settings or the shell may have held the keys; leaving them
+            // must not leave the keys on a view that is gone.
             window.focus(&self.side_focus, cx);
         }
+    }
+
+    /// Whether one of the shells has the keys.
+    pub(crate) fn terminal_focused(&self, window: &Window, cx: &App) -> bool {
+        self.side.terminals.any_focused(window, cx)
+    }
+
+    /// Each frame: a shell that has the keys while Terminal is not on the
+    /// screen (another tab opened it from elsewhere, e.g. a file link)
+    /// hands them to the drawer, or to the composer when the drawer is
+    /// gone, so Esc and typing still land somewhere.
+    pub(crate) fn keep_keys_off_hidden_terminal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shows = self.side.open && self.settings.is_none();
+        if (shows && self.side.tab == SideTab::Terminal) || !self.terminal_focused(window, cx) {
+            return;
+        }
+        if shows {
+            window.focus(&self.side_focus, cx);
+        } else {
+            self.input.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    /// Keeps the rail's running-tasks dot current whatever tab shows: waits
+    /// on the open session's task changes (a burst counts once) and asks
+    /// only whether one runs. Started again for each conversation opened.
+    pub(crate) fn watch_running_tasks(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let id = self.session_id.clone();
+        let mut changes = session.tasks_changes();
+        self.side.tasks_running = any_running(&session.tasks());
+        self.side._running_watch = Some(cx.spawn(async move |this, cx| {
+            while changes.changed().await.is_ok() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                changes.borrow_and_update();
+                let running = any_running(&session.tasks());
+                let alive = this.update(cx, |this, cx| {
+                    if this.session_id == id && this.side.tasks_running != running {
+                        this.side.tasks_running = running;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     /// Reads the project's files, unless they were read for this folder
@@ -607,6 +695,7 @@ impl AgentexApp {
             );
         }
         let changed = tasks != self.side.tasks;
+        self.side.tasks_running = any_running(&tasks);
         self.name_task_models(&tasks);
         self.side.tasks = tasks;
         self.tick_tasks(cx);
@@ -809,11 +898,13 @@ impl AgentexApp {
         };
         let expanded = self.side.expanded;
         let slide = width.unwrap_or(self.side.width);
+        let clear_lights = drawer_under_traffic_lights(width.is_none(), self.sidebar_open);
         // As tall as the chat's header beside it, so their lines meet.
         let header = h_flex()
             .h(style::HEADER_HEIGHT)
             .flex_none()
             .pl_3()
+            .when(clear_lights, |h| h.pl(style::TRAFFIC_LIGHTS))
             .pr_2()
             .gap_2()
             .border_b_1()
@@ -918,7 +1009,7 @@ impl AgentexApp {
     pub(crate) fn render_rail(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = style::palette(cx);
         let shown = (self.side.open && self.settings.is_none()).then_some(self.side.tab);
-        let running = self.side.tasks.iter().any(|t| t.running);
+        let running = self.side.tasks_running;
         let (waiting, unread) = self.notification_counts();
         let mut keys = Vec::new();
         for (group, tabs) in SideTab::RAIL.iter().enumerate() {
@@ -1408,8 +1499,8 @@ mod tests {
     use agentex_core::tasks::{TaskInfo, TaskKind, TaskParent};
 
     use super::{
-        DrawerFit, EscInDrawer, build_tree, drawer_fit, esc_in_drawer, fenced, task_groups,
-        visible_rows,
+        DrawerFit, EscInDrawer, any_running, build_tree, covered_width, drawer_fit,
+        drawer_under_traffic_lights, esc_in_drawer, fenced, task_groups, visible_rows,
     };
     use crate::composer::ICONS_ONLY_MIN;
 
@@ -1638,5 +1729,33 @@ mod tests {
             fenced(Path::new("README.md"), "```sh\nls\n```"),
             "````markdown\n```sh\nls\n```\n````"
         );
+    }
+
+    #[test]
+    fn the_header_leaves_room_for_the_drawer_beside_it() {
+        // Beside the conversation, the header and the conversation keep
+        // clear of the drawer's width.
+        let fit = drawer_fit(1000., 300., false);
+        assert_eq!(covered_width(Some(fit)), 300.);
+        // Over the whole panel they are hidden; closed, nothing is covered.
+        assert_eq!(covered_width(Some(drawer_fit(1000., 300., true))), 0.);
+        assert_eq!(covered_width(None), 0.);
+    }
+
+    #[test]
+    fn a_full_panel_drawer_clears_the_traffic_lights_without_the_sidebar() {
+        assert!(drawer_under_traffic_lights(true, false));
+        assert!(!drawer_under_traffic_lights(true, true));
+        assert!(!drawer_under_traffic_lights(false, false));
+        assert!(!drawer_under_traffic_lights(false, true));
+    }
+
+    #[test]
+    fn the_rail_dot_follows_any_running_task() {
+        assert!(!any_running(&[]));
+        let done = task("a", TaskKind::Shell, false, None);
+        assert!(!any_running(std::slice::from_ref(&done)));
+        let child = task("b", TaskKind::Agent, true, Some("a"));
+        assert!(any_running(&[done, child]));
     }
 }

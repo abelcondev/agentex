@@ -556,6 +556,7 @@ impl AgentexApp {
         this.git_menu = Some(git_menu);
         this.refresh_sessions();
         this.watch_subagents(cx);
+        this.watch_running_tasks(cx);
         let current = this.cwd.clone();
         this.unhide_project(&current, cx);
         // A project has one local chat, a worktree one agent: opening the
@@ -775,6 +776,7 @@ impl AgentexApp {
         self.git_snapshot = None;
         self.git_header = None;
         self.refresh_git_header(cx);
+        self.watch_running_tasks(cx);
         if self.side.tree_root.as_deref() != Some(self.cwd.as_path()) {
             self.side.preview = None;
             self.side.open_dirs.clear();
@@ -2077,8 +2079,10 @@ impl AgentexApp {
         div().child(body).into_any_element()
     }
 
-    /// The main panel's top row: the session's folder and title, its menu.
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The main panel's top row: the session's folder and title, its menu;
+    /// laid out left of the drawer's `covered` width, so nothing of it goes
+    /// under the drawer.
+    fn render_header(&self, covered: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let p = style::palette(cx);
         let renaming = self
             .renaming
@@ -2189,7 +2193,7 @@ impl AgentexApp {
                 .h(style::HEADER_HEIGHT)
                 .flex_none()
                 .pl_5()
-                .pr_3()
+                .pr(px(12.) + covered)
                 .gap(px(10.))
                 .bg(p.panel)
                 .border_b_1()
@@ -2346,8 +2350,12 @@ impl Render for AgentexApp {
         {
             window.focus(&self.permission_focus, cx);
         }
+        self.keep_keys_off_hidden_terminal(window, cx);
         let p = style::palette(cx);
         let fit = self.drawer_fit(window);
+        // Beside the drawer, the header, the conversation and its composer
+        // lay out in what it leaves uncovered.
+        let covered = px(side::covered_width(fit));
         let main: AnyElement = match &self.settings {
             Some(view) => div()
                 .flex_1()
@@ -2357,21 +2365,13 @@ impl Render for AgentexApp {
                 .border_color(p.hairline)
                 .child(view.clone())
                 .into_any_element(),
-            // Beside the drawer, the conversation and its composer lay
-            // out in what it leaves uncovered.
-            None => {
-                let covered = match fit {
-                    Some(side::DrawerFit::Beside { pane, .. }) => px(pane),
-                    _ => px(0.),
-                };
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .pr(covered)
-                    .child(self.render_conversation(window, cx))
-                    .into_any_element()
-            }
+            None => v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .pr(covered)
+                .child(self.render_conversation(window, cx))
+                .into_any_element(),
         };
         // The side pane: a drawer over the main panel.
         let drawer = fit.map(|fit| {
@@ -2476,7 +2476,7 @@ impl Render for AgentexApp {
                                 inset: false,
                             }])
                             .overflow_hidden()
-                            .child(self.render_header(cx))
+                            .child(self.render_header(covered, cx))
                             .child(main)
                             .children(drawer),
                     ),

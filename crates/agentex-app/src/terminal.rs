@@ -945,6 +945,14 @@ impl Terminals {
             })
             .clone()
     }
+
+    /// Whether one of the shells has the keys (asked of the focus itself,
+    /// so it holds for a shell no longer on the screen).
+    pub(crate) fn any_focused(&self, window: &Window, cx: &App) -> bool {
+        self.0
+            .values()
+            .any(|t| t.read(cx).focus_handle().is_focused(window))
+    }
 }
 
 #[cfg(test)]
