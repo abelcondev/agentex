@@ -80,12 +80,13 @@ impl AgentexApp {
         let failed = recent
             .iter()
             .any(|e| !e.read && e.status == Status::Blocked);
-        let color = if !waiting.is_empty() {
-            p.warning
+        // Only what waits on the user is ember; a soft fill behind the count.
+        let (color, fill) = if !waiting.is_empty() {
+            (p.ember, p.ember_soft)
         } else if failed {
-            p.danger
+            (p.danger, p.danger_soft)
         } else {
-            p.info
+            (p.ink_2, p.selected)
         };
         let badge = (count > 0).then(|| {
             div()
@@ -96,8 +97,9 @@ impl AgentexApp {
                 .h(px(14.))
                 .px(px(3.))
                 .rounded_full()
-                .bg(color)
-                .text_color(gpui_kit::white())
+                .bg(p.panel)
+                .child(div().absolute().inset_0().rounded_full().bg(fill))
+                .text_color(color)
                 .text_size(px(9.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .flex()
@@ -293,7 +295,7 @@ impl AgentexApp {
                                     .min_w_0()
                                     .truncate()
                                     .text_sm()
-                                    .text_color(if fresh { p.text } else { p.muted })
+                                    .text_color(if fresh { p.ink } else { p.muted })
                                     .when(fresh, |d| d.font_weight(FontWeight::MEDIUM))
                                     .child(e.title),
                             )
@@ -332,7 +334,7 @@ impl AgentexApp {
                     .size(px(7.))
                     .rounded_full()
                     // Waiting rows need no "new" mark: they wait until answered.
-                    .when(fresh && e.at.is_some(), |d| d.bg(p.info)),
+                    .when(fresh && e.at.is_some(), |d| d.bg(p.ember)),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.bell_open = false;

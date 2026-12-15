@@ -4,6 +4,7 @@ mod attention;
 mod bell;
 mod cards;
 mod composer;
+mod fonts;
 mod icons;
 mod issues;
 mod keep_current;
@@ -1939,7 +1940,7 @@ impl AgentexApp {
                                     .id("dirty-dot")
                                     .size(px(6.))
                                     .rounded_full()
-                                    .bg(p.warning)
+                                    .bg(p.muted)
                                     .tooltip(|window, cx| {
                                         Tooltip::new("Uncommitted changes").build(window, cx)
                                     }),
@@ -2150,7 +2151,7 @@ impl AgentexApp {
                                 .child(header.branch.clone()),
                         )
                         .when(header.dirty == Some(true), |d| {
-                            d.child(div().size(px(6.)).rounded_full().bg(p.warning))
+                            d.child(div().size(px(6.)).rounded_full().bg(p.muted))
                         }),
                 )
                 .tooltip("Branches and worktrees (read only)")
@@ -2184,7 +2185,7 @@ impl AgentexApp {
                 .px_4()
                 .gap_2()
                 .border_b_1()
-                .border_color(p.border),
+                .border_color(p.hairline),
             cx,
         )
         .when(!self.sidebar_open, |row| {
@@ -2332,7 +2333,7 @@ impl Render for AgentexApp {
                 .min_h_0()
                 .w_full()
                 .border_t_1()
-                .border_color(p.border)
+                .border_color(p.hairline)
                 .child(view.clone())
                 .into_any_element(),
             None if self.side.open => {
@@ -2444,8 +2445,8 @@ impl Render for AgentexApp {
                 }),
             )
             .size_full()
-            .bg(p.window)
-            .text_color(p.text)
+            .bg(p.canvas)
+            .text_color(p.ink)
             .children(sidebar)
             .child(
                 div()
@@ -2461,7 +2462,7 @@ impl Render for AgentexApp {
                             .bg(p.panel)
                             .rounded(px(12.))
                             .border_1()
-                            .border_color(p.border)
+                            .border_color(p.hairline)
                             .overflow_hidden()
                             .child(self.render_header(cx))
                             .child(main),
@@ -2494,6 +2495,7 @@ fn main() {
         .with_assets(icons::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            fonts::register(cx);
             bind_keys(cx);
             terminal::bind_keys(cx);
             let options = WindowOptions {

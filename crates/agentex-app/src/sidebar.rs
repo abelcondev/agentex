@@ -33,30 +33,107 @@ impl Render for NoDragImage {
     }
 }
 
-/// The mark for a task's state: an orange spinner while it works, a blue
-/// dot when it ended unseen, else the state's icon.
-pub(crate) fn status_mark(status: Status, p: &Palette) -> AnyElement {
-    let mark = match status {
-        Status::Working => Spinner::new().xsmall().color(p.warning).into_any_element(),
-        Status::Done => div()
-            .size(px(7.))
-            .rounded_full()
-            .bg(p.info)
-            .into_any_element(),
-        s => {
-            let (icon, color) = s.icon(p);
-            Icon::new(icon)
-                .xsmall()
-                .text_color(color)
-                .into_any_element()
-        }
-    };
+/// A project or provider avatar: two mono letters on a hairline tile, never
+/// a gradient avatar or a logo.
+pub(crate) fn monogram(name: &str, size: Pixels, p: &Palette) -> Div {
+    let letters: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .collect::<String>()
+        .to_uppercase();
+    let small = size < px(24.);
+    div()
+        .size(size)
+        .flex_none()
+        .rounded(if small { px(5.) } else { style::RADIUS_SM })
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(p.hairline_strong, 0.),
+            linear_color_stop(p.hairline, 1.),
+        ))
+        .shadow(p.hairline_ring())
+        .font_family(crate::fonts::mono())
+        .text_size(px(if small { 9. } else { 10. }))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.ink)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(if letters.is_empty() {
+            "?".into()
+        } else {
+            letters
+        })
+}
+
+/// A 16px status mark around `mark`.
+pub(crate) fn mark_box(mark: impl IntoElement) -> AnyElement {
     h_flex()
-        .size(px(14.))
+        .size(px(16.))
         .flex_none()
         .justify_center()
         .child(mark)
         .into_any_element()
+}
+
+/// "Needs you": an ember dot in an `ember-soft` halo, with a ring that pings
+/// out from it every two seconds.
+pub(crate) fn needs_mark(p: &Palette) -> AnyElement {
+    let (ember, soft) = (p.ember, p.ember_soft);
+    let ring = move |spread: f32, alpha: f32| BoxShadow {
+        color: ember.opacity(alpha),
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(spread),
+        inset: false,
+    };
+    let halo = BoxShadow {
+        color: soft,
+        offset: point(px(0.), px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(3.),
+        inset: false,
+    };
+    mark_box(
+        div()
+            .size(px(7.))
+            .rounded_full()
+            .bg(ember)
+            .shadow(vec![halo.clone()])
+            .with_animation(
+                "needs-ping",
+                Animation::new(std::time::Duration::from_secs(2)).repeat(),
+                move |dot, t| {
+                    let t = ease_out_quint()(t);
+                    dot.shadow(vec![halo.clone(), ring(1. + 5. * t, 0.45 * (1. - t))])
+                },
+            ),
+    )
+}
+
+/// "Working": a turning loader in `muted`.
+pub(crate) fn working_mark(p: &Palette) -> AnyElement {
+    mark_box(
+        Spinner::new()
+            .icon(Lucide::LoaderCircle)
+            .small()
+            .color(p.muted),
+    )
+}
+
+/// The mark for a task's state, one per state: a pinging ember dot when it
+/// needs the user (or ended unseen), a turning loader while it works, else
+/// the state's icon in its colour.
+pub(crate) fn status_mark(status: Status, p: &Palette) -> AnyElement {
+    match status {
+        Status::Working => working_mark(p),
+        Status::Question | Status::Plan | Status::Done => needs_mark(p),
+        s => {
+            let (icon, color) = s.icon(p);
+            mark_box(Icon::new(icon).small().text_color(color))
+        }
+    }
 }
 
 /// A project in the task list: a folder and its sessions, newest first.
@@ -1155,7 +1232,7 @@ impl AgentexApp {
                     .px_2()
                     .pb_3()
                     .border_b_1()
-                    .border_color(p.border)
+                    .border_color(p.hairline)
                     .child(
                         nav_row(
                             "new-worktree-task",
@@ -1258,7 +1335,7 @@ impl AgentexApp {
                     .px_2()
                     .py_2()
                     .border_t_1()
-                    .border_color(p.border)
+                    .border_color(p.hairline)
                     .children(self.render_update_row(&p, cx))
                     .child(
                         nav_row("settings", IconName::Settings, "Settings", &p)
@@ -1301,7 +1378,7 @@ impl AgentexApp {
                 .gap_2()
                 .rounded(px(24.))
                 .border_1()
-                .border_color(p.border)
+                .border_color(p.hairline)
                 .text_sm()
                 .text_color(p.muted)
                 .child(Icon::new(Lucide::Archive).small().flex_none())
@@ -1886,17 +1963,13 @@ fn worktree_mark(status: Option<Status>, pr: Option<PrState>, p: &Palette) -> An
     if let Some(s) = status {
         return status_mark(s, p);
     }
+    // In review: the PR icon in success. Stopped: a pause in faint.
     let (icon, color) = if pr == Some(PrState::Open) {
-        (Lucide::GitPullRequest, p.muted)
+        (Lucide::GitPullRequest, p.success)
     } else {
-        (Lucide::Circle, p.faint)
+        (Lucide::Pause, p.faint)
     };
-    h_flex()
-        .size(px(14.))
-        .flex_none()
-        .justify_center()
-        .child(Icon::new(icon).xsmall().text_color(color))
-        .into_any_element()
+    mark_box(Icon::new(icon).small().text_color(color))
 }
 
 /// A row in the sidebar's top section: icon, label, and what follows.

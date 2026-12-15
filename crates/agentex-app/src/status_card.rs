@@ -19,7 +19,7 @@ pub(crate) fn render(status: &StatusItem, cx: &mut Context<AgentexApp>) -> AnyEl
         .p_4()
         .rounded_lg()
         .border_1()
-        .border_color(p.border)
+        .border_color(p.hairline)
         .bg(p.panel);
     let mut heading = h_flex()
         .gap_2()

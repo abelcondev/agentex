@@ -177,7 +177,7 @@ fn card(p: &Palette) -> Div {
         .p_3()
         .rounded(px(16.))
         .border_1()
-        .border_color(p.border)
+        .border_color(p.hairline)
         .bg(p.raised)
         .shadow_xs()
 }
@@ -219,7 +219,7 @@ fn option_row(
                     div()
                         .min_w_0()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text)
+                        .text_color(p.ink)
                         .child(label.into()),
                 )
                 .when(!description.is_empty(), |row| {
@@ -233,7 +233,7 @@ fn number(n: usize, selected: bool, p: &Palette) -> Div {
         .w_5()
         .flex_none()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(if selected { p.text } else { p.faint })
+        .text_color(if selected { p.ink } else { p.faint })
         .child(format!("{n}."))
 }
 
@@ -248,7 +248,7 @@ fn hint(text: &'static str, p: &Palette) -> Div {
         .child(
             Icon::new(Lucide::Keyboard)
                 .small()
-                .text_color(p.text)
+                .text_color(p.ink)
                 .flex_none(),
         )
         .child(div().flex_1().min_w_0().child(text))
@@ -270,7 +270,7 @@ fn badge(text: &str, p: &Palette) -> Div {
         .px_1p5()
         .rounded(px(6.))
         .border_1()
-        .border_color(p.border)
+        .border_color(p.hairline)
         .text_xs()
         .text_color(p.muted)
         .child(text.to_string())
@@ -394,7 +394,7 @@ impl AgentexApp {
                         .py_1()
                         .rounded(px(12.))
                         .border_1()
-                        .border_color(p.border)
+                        .border_color(p.hairline)
                         .bg(p.raised)
                         .child(div().flex_none().text_xs().text_color(p.muted).child(label))
                         .child(div().flex_1().min_w_0().truncate().child(text))
@@ -880,7 +880,7 @@ impl AgentexApp {
                                 .rounded(px(10.))
                                 .bg(p.panel)
                                 .border_1()
-                                .border_color(p.border)
+                                .border_color(p.hairline)
                                 .child(TextView::new(&pending.plan).selectable(true)),
                         ),
                 )
@@ -986,7 +986,7 @@ impl AgentexApp {
                 .py_1()
                 .rounded(px(12.))
                 .border_1()
-                .border_color(p.border)
+                .border_color(p.hairline)
                 .bg(p.raised)
                 .text_sm()
                 .child(
@@ -1044,7 +1044,7 @@ impl AgentexApp {
                                     "completed" => {
                                         (Icon::new(IconName::CircleCheck), p.success, p.faint)
                                     }
-                                    "in_progress" => (Icon::new(Lucide::CircleDot), p.text, p.text),
+                                    "in_progress" => (Icon::new(Lucide::CircleDot), p.ink, p.ink),
                                     _ => (Icon::new(Lucide::Circle), p.faint, p.muted),
                                 };
                                 h_flex()
@@ -1077,7 +1077,7 @@ fn code_block(text: &str, p: &Palette, cx: &App) -> impl IntoElement + use<> {
         .rounded(px(10.))
         .bg(p.panel)
         .border_1()
-        .border_color(p.border)
+        .border_color(p.hairline)
         .text_xs()
         .font_family(cx.theme().mono_font_family.clone())
         .text_color(p.muted)
@@ -1100,7 +1100,7 @@ fn checkbox(checked: bool, p: &Palette, cx: &App) -> impl IntoElement + use<> {
                     .text_color(cx.theme().primary_foreground)
                     .child(Icon::new(IconName::Check).xsmall())
             } else {
-                b.border_color(p.border)
+                b.border_color(p.hairline)
             }
         })
 }

@@ -343,7 +343,7 @@ impl AgentexApp {
             .rounded(px(24.))
             .bg(p.raised)
             .border_1()
-            .border_color(p.border)
+            .border_color(p.hairline)
             .overflow_hidden()
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
@@ -448,7 +448,7 @@ impl AgentexApp {
             .py_1p5()
             .gap_2()
             .border_b_1()
-            .border_color(p.border)
+            .border_color(p.hairline)
             .child(picker)
     }
 
@@ -469,7 +469,6 @@ impl AgentexApp {
             .icon(icon)
             .when(!narrow, |b| b.label(title))
             .dropdown_caret(!narrow)
-            .when(mode == Mode::Bypass, |b| b.text_color(p.warning))
             .tooltip(format!("{title} — Permission mode (Shift+Tab)"))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let this = this.clone();
@@ -551,7 +550,7 @@ impl AgentexApp {
                 .child(
                     Icon::new(Lucide::CircleGauge)
                         .xsmall()
-                        .text_color(if pct >= 80. { p.warning } else { p.muted }),
+                        .text_color(if pct >= 80. { p.ember } else { p.muted }),
                 )
                 .tooltip(move |window, cx| {
                     Tooltip::new(format!("Context: {:.0}% used", pct)).build(window, cx)
@@ -567,7 +566,7 @@ impl AgentexApp {
                         ProgressCircle::new("context-ring")
                             .value(pct)
                             .size(px(16.))
-                            .color(if pct >= 80. { p.warning } else { p.muted }),
+                            .color(if pct >= 80. { p.ember } else { p.muted }),
                     ),
                 )
                 .content(move |_, _, cx| context_card(&info, cx))
@@ -589,7 +588,7 @@ impl AgentexApp {
                 .cursor_pointer()
                 .bg(p.primary)
                 .hover(|d| d.opacity(0.9))
-                .child(div().size(px(10.)).rounded(px(2.)).bg(p.primary_text))
+                .child(div().size(px(10.)).rounded(px(2.)).bg(p.on_primary))
                 // Read on hover: Claude Code's background tasks start and
                 // end without a redraw of the composer.
                 .tooltip(move |window, cx| {
@@ -819,15 +818,14 @@ impl ContextInfo {
     }
 }
 
-/// ZCode's `usage-chart-1` (theme-zai-dark / -light).
+/// The usage bar's fill: ink, since chrome carries no colour.
 fn chart_color(dark: bool) -> Hsla {
-    rgb(if dark { 0x4099ff } else { 0x0b7fff }).into()
+    style::palette_for(dark).ink_2
 }
 
-/// The color of the `i`th largest source: ZCode's chart color mixed into
-/// the surface, fainter for each smaller one.
+/// The color of the `i`th largest source: ink, fainter for each smaller one.
 fn source_color(i: usize, dark: bool) -> Hsla {
-    const MIX: [f32; 5] = [1., 0.78, 0.58, 0.42, 0.28];
+    const MIX: [f32; 5] = [1., 0.72, 0.5, 0.34, 0.22];
     chart_color(dark).opacity(MIX[i.min(MIX.len() - 1)])
 }
 
@@ -849,7 +847,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
             .child(
                 div()
                     .font_family(mono.clone())
-                    .text_color(p.text)
+                    .text_color(p.ink)
                     .child(value),
             )
     };
@@ -858,7 +856,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
         .w_full()
         .rounded_full()
         .overflow_hidden()
-        .bg(p.surface)
+        .bg(p.sunken)
         .child(
             h_flex()
                 .h_full()
@@ -884,7 +882,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
                             .flex_none()
                             .rounded(px(2.))
                             .border_1()
-                            .border_color(p.border)
+                            .border_color(p.hairline)
                             .bg(source_color(i, dark)),
                     )
                     .child(div().text_color(p.muted).child(source.label()))
@@ -892,7 +890,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
                     .child(
                         div()
                             .font_family(mono.clone())
-                            .text_color(p.text)
+                            .text_color(p.ink)
                             .child(percent(*share)),
                     )
             }));
@@ -903,7 +901,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
             .gap(px(6.))
             .pt_3()
             .border_t_1()
-            .border_color(p.border)
+            .border_color(p.hairline)
     };
     // The popover adds its own 12px padding: 320px wide in all, as ZCode.
     v_flex()
@@ -919,7 +917,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text)
+                                .text_color(p.ink)
                                 .child("Context window"),
                         )
                         .child(div().flex_1())
@@ -957,7 +955,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text)
+                            .text_color(p.ink)
                             .child("Session tokens"),
                     )
                     .child(row("Input".into(), compact(u.input_tokens)))

@@ -84,17 +84,18 @@ impl Status {
         }
     }
 
-    /// Its icon and color. Working and Done have marks of their own in the
-    /// sidebar (a spinner, a dot); these are for the bell.
+    /// Its icon and color. Ember is for what waits on the user; Working,
+    /// Question, Plan and Done have marks of their own in the sidebar (a
+    /// loader, an ember dot); these icons are for the bell.
     pub(crate) fn icon(self, p: &Palette) -> (Lucide, Hsla) {
         match self {
-            Status::Question => (Lucide::MessageCircleQuestionMark, p.warning),
-            Status::Plan => (Lucide::ClipboardList, p.warning),
-            Status::Blocked => (Lucide::CircleAlert, p.danger),
+            Status::Question => (Lucide::MessageCircleQuestionMark, p.ember),
+            Status::Plan => (Lucide::ClipboardList, p.ember),
+            Status::Blocked => (Lucide::X, p.danger),
             Status::PrReady => (Lucide::GitPullRequest, p.success),
-            Status::Working => (Lucide::CircleDashed, p.warning),
-            Status::Done => (Lucide::CircleCheck, p.info),
-            Status::Merged => (Lucide::GitMerge, rgb(issues::DONE).into()),
+            Status::Working => (Lucide::LoaderCircle, p.muted),
+            Status::Done => (Lucide::CircleCheck, p.muted),
+            Status::Merged => (Lucide::GitMerge, p.merged),
         }
     }
 }

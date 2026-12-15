@@ -273,8 +273,8 @@ impl AgentexApp {
             .p_3()
             .rounded_lg()
             .border_1()
-            .border_color(p.border)
-            .bg(p.surface)
+            .border_color(p.hairline)
+            .bg(p.sunken)
             .child(
                 h_flex()
                     .gap_2()

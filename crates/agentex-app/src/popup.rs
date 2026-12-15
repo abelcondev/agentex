@@ -471,7 +471,7 @@ impl AgentexApp {
                 .rounded(px(16.))
                 .bg(p.raised)
                 .border_1()
-                .border_color(p.border)
+                .border_color(p.hairline)
                 .shadow_lg()
                 .overflow_hidden()
                 .child(list)
@@ -480,7 +480,7 @@ impl AgentexApp {
                         .px_3()
                         .py_1p5()
                         .border_t_1()
-                        .border_color(p.border)
+                        .border_color(p.hairline)
                         .text_xs()
                         .text_color(p.muted)
                         .child(footer),

@@ -19,7 +19,6 @@ use gpui_kit::component::{
     Icon, WindowExt as _,
     button::ButtonVariant,
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
-    spinner::Spinner,
 };
 
 use super::*;
@@ -788,26 +787,13 @@ impl AgentexApp {
 
 /// A subagent's state: a spinner while it works, else an icon.
 fn subagent_mark(state: SubagentState, p: &Palette) -> AnyElement {
-    let mark = match state {
-        SubagentState::Working => Spinner::new().xsmall().color(p.warning).into_any_element(),
-        s => {
-            let (icon, color) = match s {
-                SubagentState::Done => (Lucide::CircleCheck, p.info),
-                SubagentState::Failed => (Lucide::CircleAlert, p.danger),
-                _ => (Lucide::Circle, p.faint),
-            };
-            Icon::new(icon)
-                .xsmall()
-                .text_color(color)
-                .into_any_element()
-        }
+    let (icon, color) = match state {
+        SubagentState::Working => return crate::sidebar::working_mark(p),
+        SubagentState::Done => (Lucide::CircleCheck, p.success),
+        SubagentState::Failed => (Lucide::X, p.danger),
+        _ => (Lucide::Pause, p.faint),
     };
-    h_flex()
-        .size(px(14.))
-        .flex_none()
-        .justify_center()
-        .child(mark)
-        .into_any_element()
+    crate::sidebar::mark_box(Icon::new(icon).small().text_color(color))
 }
 
 #[cfg(test)]

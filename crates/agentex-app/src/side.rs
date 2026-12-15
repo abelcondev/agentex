@@ -13,7 +13,6 @@ use agentex_core::model_name::{format_model_id, model_display_name};
 use agentex_core::tasks::{TaskInfo, TaskKind};
 
 use super::*;
-use gpui_kit::component::spinner::Spinner;
 
 use crate::icons::Lucide;
 use crate::style::Palette;
@@ -378,7 +377,7 @@ fn from_title<'a>(tasks: &'a [TaskInfo], g: &Group) -> Option<&'a str> {
 /// the task runs.
 fn task_icon(t: &TaskInfo, p: &Palette) -> AnyElement {
     let mark = if t.running {
-        Spinner::new().xsmall().color(p.warning).into_any_element()
+        return crate::sidebar::working_mark(p);
     } else {
         let icon = match t.kind {
             TaskKind::Shell => Lucide::Terminal,
@@ -801,7 +800,7 @@ impl AgentexApp {
                 }
             })
             .border_l_1()
-            .border_color(p.border)
+            .border_color(p.hairline)
             .child(
                 h_flex()
                     .h(px(40.))
@@ -809,7 +808,7 @@ impl AgentexApp {
                     .px_2()
                     .gap_1()
                     .border_b_1()
-                    .border_color(p.border)
+                    .border_color(p.hairline)
                     .children(SideTab::ALL.map(|t| {
                         let count = match t {
                             SideTab::Review => self.side.changes.len(),
@@ -994,7 +993,7 @@ impl AgentexApp {
                         .py_1()
                         .gap_1()
                         .border_b_1()
-                        .border_color(p.border)
+                        .border_color(p.hairline)
                         .child(
                             sidebar::icon_button(
                                 "preview-back",
@@ -1371,7 +1370,7 @@ impl AgentexApp {
                             .px_3()
                             .py_2()
                             .rounded_lg()
-                            .bg(p.surface)
+                            .bg(p.sunken)
                             .text_xs()
                             .font_family(mono)
                             .text_color(if empty { p.faint } else { p.muted })
