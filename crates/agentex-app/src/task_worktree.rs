@@ -86,7 +86,7 @@ impl AgentexApp {
         // Already making one here: keep at it.
         if !(self.creating_worktree() && self.cwd == project) {
             self.new_task_in(Some(project), window, cx);
-            self.set_worktree_mode(true, cx);
+            self.go_to_fresh(true, cx);
         }
         self.input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
@@ -423,6 +423,8 @@ impl AgentexApp {
         // On the model the fresh chat's composer showed: the Issues pane may
         // have picked it for this chat alone.
         let provider = self.provider.clone();
+        // The prompt leaves with its images: the fresh chat keeps no draft.
+        let images = self.take_draft(cx).images;
         self.reset_on(Some(made.path.clone()), Some(provider), cx);
         let mut notice = format!(
             "Working in {} on the new branch {}, from {}.",
@@ -434,7 +436,8 @@ impl AgentexApp {
             notice = format!("{notice} {note}");
         }
         self.items.push(Item::Notice(notice));
-        self.input.update(cx, |s, cx| s.set_value(text, window, cx));
+        self.set_composer(text, window, cx);
+        self.attachments = images;
         self.submit(window, cx);
     }
 

@@ -747,6 +747,8 @@ impl AgentexApp {
             return;
         }
         self.new_worktree_task(Some(project), window, cx);
+        // What was being written there waits: this prompt is another's.
+        self.stash_draft(cx);
         // The fresh chat runs on it, and so does its worktree's.
         self.provider = provider.clone();
         self.session.send(Command::SetProvider(provider));
@@ -755,7 +757,7 @@ impl AgentexApp {
         }
         // In the composer, as when sent from it: a failure leaves it there.
         let text = prompt.clone();
-        self.input.update(cx, |s, cx| s.set_value(text, window, cx));
+        self.set_composer(text, window, cx);
         self.create_task_worktree(prompt, window, cx);
     }
 

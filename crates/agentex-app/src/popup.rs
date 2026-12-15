@@ -285,9 +285,10 @@ impl AgentexApp {
         .detach();
     }
 
-    /// The project's files are read again at the next `@`.
+    /// The project's files and skills are read again at the next `@` or `/`.
     pub(crate) fn forget_popup_files(&mut self) {
         self.popup_data.root = None;
+        self.popup_data.skills = None;
     }
 
     pub(crate) fn popup_open(&self) -> bool {
