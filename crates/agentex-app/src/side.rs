@@ -1,8 +1,9 @@
-//! The side pane on the right of the conversation, toggled from the
-//! header or with ⌘J: Files (the project tree and a preview), Terminal (the
-//! user's shell), Tasks (background shells, agents and workflow runs) and
-//! Issues (the project's GitHub issues), picked from an icon rail on the
-//! pane's right edge.
+//! The side pane on the right of the conversation: Files (the project tree
+//! and a preview), Terminal (the user's shell), Tasks (background shells,
+//! agents and workflow runs), Issues (the project's GitHub issues) and
+//! Notifications. An icon rail on the window's right edge, shown whether
+//! the pane is open or not, picks the tab; the open tab's key, the pane's
+//! close button and ⌘J close it.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -34,11 +35,13 @@ pub(crate) enum SideTab {
     Terminal,
     Tasks,
     Issues,
+    Notifications,
 }
 
 impl SideTab {
     /// The rail's groups, top to bottom, a hairline between them: the
     /// project's own files and shell, then the work around it.
+    /// Notifications is pinned to the rail's foot.
     const RAIL: [&[SideTab]; 2] = [
         &[SideTab::Files, SideTab::Terminal],
         &[SideTab::Tasks, SideTab::Issues],
@@ -50,6 +53,7 @@ impl SideTab {
             Self::Tasks => Lucide::ListTodo,
             Self::Issues => Lucide::CircleDot,
             Self::Terminal => Lucide::Terminal,
+            Self::Notifications => Lucide::Bell,
         }
     }
 
@@ -59,6 +63,7 @@ impl SideTab {
             Self::Tasks => "Tasks",
             Self::Issues => "Issues",
             Self::Terminal => "Terminal",
+            Self::Notifications => "Notifications",
         }
     }
 }
@@ -408,8 +413,29 @@ impl AgentexApp {
             SideTab::Terminal => {
                 self.side.terminals.get(&self.cwd, cx);
             }
+            SideTab::Notifications => {}
         }
         cx.notify();
+    }
+
+    /// A click on a rail key: the open tab's key closes the pane, any other
+    /// opens the pane on its tab (leaving Settings, which hides the pane).
+    pub(crate) fn pick_side_tab(
+        &mut self,
+        tab: SideTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.take().is_some() {
+            self.inbox.mark_read(&self.session_id);
+        } else if self.side.open && self.side.tab == tab {
+            self.toggle_side(cx);
+            return;
+        }
+        self.show_side_tab(tab, cx);
+        if tab == SideTab::Terminal {
+            self.focus_terminal(window, cx);
+        }
     }
 
     /// Reads the project's files, unless they were read for this folder
@@ -645,7 +671,7 @@ impl AgentexApp {
     }
 
     pub(crate) fn resize_side(&mut self, x: Pixels, window: &Window, cx: &mut Context<Self>) {
-        let right = window.viewport_size().width - style::PANEL_INSET;
+        let right = window.viewport_size().width - style::RAIL_WIDTH;
         let width = f32::from(right - x).clamp(SIDE_MIN, SIDE_MAX);
         self.side.width = px(width);
         cx.notify();
@@ -677,11 +703,19 @@ impl AgentexApp {
                     format!("{} {state}", is.total)
                 })
             }
+            SideTab::Notifications => {
+                let (waiting, unread) = self.notification_counts();
+                if waiting > 0 {
+                    Some(format!("{waiting} need you"))
+                } else {
+                    (unread > 0).then(|| format!("{unread} unread"))
+                }
+            }
         }
     }
 
-    /// The pane: a header with the open tab's title, the tab, and the icon
-    /// rail on the right edge that picks it.
+    /// The pane: a header with the open tab's title, then the tab. The rail
+    /// that picks it is [`Self::render_rail`], outside the main panel.
     pub(crate) fn render_side(
         &mut self,
         window: &mut Window,
@@ -695,10 +729,10 @@ impl AgentexApp {
             SideTab::Tasks => self.render_tasks(&p, cx).into_any_element(),
             SideTab::Issues => self.render_issues(&p, window, cx).into_any_element(),
             SideTab::Terminal => self.side.terminals.get(&self.cwd, cx).into_any_element(),
+            SideTab::Notifications => self.render_notifications(&p, cx),
         };
         let expanded = self.side.expanded;
         let width = width.unwrap_or(self.side.width);
-        let running = self.side.tasks.iter().any(|t| t.running);
         let header = h_flex()
             .h(px(40.))
             .flex_none()
@@ -743,36 +777,6 @@ impl AgentexApp {
                 sidebar::icon_button("side-close", IconName::Close, "Close (⌘J)")
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))),
             );
-        let rail = v_flex()
-            .w(px(44.))
-            .h_full()
-            .flex_none()
-            .items_center()
-            .pt_2()
-            .gap_1()
-            .bg(p.sunken)
-            .border_l_1()
-            .border_color(p.hairline)
-            .children({
-                let mut keys = Vec::new();
-                for (group, tabs) in SideTab::RAIL.iter().enumerate() {
-                    if group > 0 {
-                        keys.push(
-                            div()
-                                .w(px(16.))
-                                .h(px(1.))
-                                .my_1()
-                                .bg(p.hairline)
-                                .into_any_element(),
-                        );
-                    }
-                    for &t in *tabs {
-                        let busy = t == SideTab::Tasks && running;
-                        keys.push(rail_button(t, t == tab, busy, &p, cx));
-                    }
-                }
-                keys
-            });
         h_flex()
             .h_full()
             .min_w_0()
@@ -793,7 +797,54 @@ impl AgentexApp {
                     .child(header)
                     .child(div().flex_1().min_h_0().child(body)),
             )
-            .child(rail)
+    }
+
+    /// The icon rail on the window's right edge, on the canvas beside the
+    /// main panel, shown whether the pane is open or not: the tabs in
+    /// their groups, Notifications pinned to the foot. A key is `selected`
+    /// with an ink icon only while its tab shows.
+    pub(crate) fn render_rail(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = style::palette(cx);
+        let shown = (self.side.open && self.settings.is_none()).then_some(self.side.tab);
+        let running = self.side.tasks.iter().any(|t| t.running);
+        let (waiting, unread) = self.notification_counts();
+        let mut keys = Vec::new();
+        for (group, tabs) in SideTab::RAIL.iter().enumerate() {
+            if group > 0 {
+                keys.push(
+                    div()
+                        .w(px(16.))
+                        .h(px(1.))
+                        .my_1()
+                        .bg(p.hairline)
+                        .into_any_element(),
+                );
+            }
+            for &t in *tabs {
+                let dot = (t == SideTab::Tasks && running).then_some(p.muted);
+                keys.push(rail_button(t, shown == Some(t), dot, &p, cx));
+            }
+        }
+        // Needs you: a still ember dot; else unread notices: a muted one.
+        let bell_dot = if waiting > 0 {
+            Some(p.ember)
+        } else {
+            (unread > 0).then_some(p.muted)
+        };
+        let bell = SideTab::Notifications;
+        v_flex()
+            .w(style::RAIL_WIDTH)
+            .h_full()
+            .flex_none()
+            .items_center()
+            // The first key lines up with the header's buttons.
+            .pt(style::PANEL_INSET + (style::HEADER_HEIGHT - style::ICON_BUTTON) / 2.)
+            .pb(style::PANEL_INSET + px(10.))
+            .gap_1()
+            .children(keys)
+            .child(div().flex_1())
+            .child(rail_button(bell, shown == Some(bell), bell_dot, &p, cx))
+            .into_any_element()
     }
 
     fn render_files(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
@@ -1197,11 +1248,12 @@ impl AgentexApp {
 }
 
 /// A tab's key in the rail: a 28px ghost icon button, `selected` with an
-/// ink icon when open, and a small muted dot while something runs there.
+/// ink icon while its tab shows, and a small dot in `dot`'s colour: muted
+/// while something runs there or is unread, ember when a task needs you.
 fn rail_button(
     tab: SideTab,
     active: bool,
-    busy: bool,
+    dot: Option<Hsla>,
     p: &Palette,
     cx: &mut Context<AgentexApp>,
 ) -> AnyElement {
@@ -1219,25 +1271,20 @@ fn rail_button(
         .text_color(if active { p.ink } else { p.muted })
         .when(active, |b| b.bg(p.selected))
         .when(!active, |b| b.hover(|b| b.bg(p.hover).text_color(p.ink)))
-        .child(Icon::new(tab.icon()).size(px(16.)))
-        .when(busy, |b| {
+        .child(Icon::new(tab.icon()).medium())
+        .when_some(dot, |b, color| {
             b.child(
                 div()
                     .absolute()
                     .top(px(4.))
                     .right(px(4.))
-                    .size(px(5.))
+                    .size(px(6.))
                     .rounded_full()
-                    .bg(p.muted),
+                    .bg(color),
             )
         })
         .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.show_side_tab(tab, cx);
-            if tab == SideTab::Terminal {
-                this.focus_terminal(window, cx);
-            }
-        }))
+        .on_click(cx.listener(move |this, _, window, cx| this.pick_side_tab(tab, window, cx)))
         .into_any_element()
 }
 

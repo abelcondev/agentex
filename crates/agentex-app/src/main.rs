@@ -1,7 +1,6 @@
 //! agentex desktop app: a minimal GPUI front end for agentex-core.
 
 mod attention;
-mod bell;
 mod cards;
 mod composer;
 mod fonts;
@@ -9,6 +8,7 @@ mod icons;
 mod issues;
 mod keep_current;
 mod launch;
+mod notifications;
 mod notify;
 mod popup;
 mod providers;
@@ -345,8 +345,6 @@ struct AgentexApp {
     /// The tasks that need the user, computed once per frame for the
     /// sidebar and the bell.
     needing: Vec<(String, attention::Status)>,
-    /// Whether the bell's popover is open.
-    bell_open: bool,
     /// Whether the window is the active one, so the user can see it.
     window_active: bool,
     _subscriptions: Vec<Subscription>,
@@ -542,7 +540,6 @@ impl AgentexApp {
             main_sync: Default::default(),
             needing: Vec::new(),
             held: Default::default(),
-            bell_open: false,
             window_active: true,
             _subscriptions: vec![subscription, updater_sub, activation],
         };
@@ -2260,22 +2257,6 @@ impl AgentexApp {
             let home = self.items.is_empty() && !self.running;
             row.child(menu).when(!home, |row| row.children(git_popover))
         })
-        .child(div().flex_1())
-        .child(self.render_bell("bell", cx))
-        .when(self.settings.is_none(), |row| {
-            row.child(
-                sidebar::icon_button(
-                    "toggle-side",
-                    if self.side.open {
-                        IconName::PanelRightClose
-                    } else {
-                        IconName::PanelRightOpen
-                    },
-                    "Files, terminal, tasks and issues (⌘J)",
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))),
-            )
-        })
     }
 }
 
@@ -2361,7 +2342,8 @@ impl Render for AgentexApp {
                         self.sidebar_width
                     } else {
                         px(0.)
-                    } / px(1.),
+                    } / px(1.)
+                        + style::RAIL_WIDTH / px(1.),
                     self.side.width / px(1.),
                 );
                 h_flex()
@@ -2471,7 +2453,6 @@ impl Render for AgentexApp {
                     .min_w_0()
                     .h_full()
                     .py(style::PANEL_INSET)
-                    .pr(style::PANEL_INSET)
                     .when(!self.sidebar_open, |d| d.pl(style::PANEL_INSET))
                     .child(
                         // The panel: inset 4px, `radius-lg`, a hairline
@@ -2492,6 +2473,7 @@ impl Render for AgentexApp {
                             .child(main),
                     ),
             )
+            .child(self.render_rail(cx))
     }
 }
 

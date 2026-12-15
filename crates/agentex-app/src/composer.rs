@@ -190,13 +190,14 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         // The conversation's own width, measured like the layout does:
-        // window minus the sidebar and the (clamped) side pane.
+        // window minus the sidebar, the rail and the (clamped) side pane.
         let window_w = window.bounds().size.width / px(1.);
+        // The sidebar and, always there, the side pane's rail.
         let sidebar = if self.sidebar_open {
             self.sidebar_width / px(1.)
         } else {
             0.
-        };
+        } + style::RAIL_WIDTH / px(1.);
         let conversation = if self.side.open && !self.side.expanded {
             crate::side_split(window_w, sidebar, self.side.width / px(1.)).1
         } else {
