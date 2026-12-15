@@ -1239,6 +1239,7 @@ impl ProvidersPage {
                 d.child(
                     v_flex()
                         .rounded(style::RADIUS_LG)
+                        .overflow_hidden()
                         .bg(pal.raised)
                         .shadow(pal.raised_shadow())
                         .children(rows),

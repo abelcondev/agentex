@@ -523,6 +523,8 @@ impl AgentexApp {
             .when(!narrow, |b| b.label(label))
             .when(narrow, icon_chip)
             .dropdown_caret(!narrow)
+            // Tool calls run without asking: keep that in sight.
+            .when(mode == Mode::Bypass && !read_only, |b| b.text_color(p.ember))
             .tooltip(tooltip)
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let this = this.clone();

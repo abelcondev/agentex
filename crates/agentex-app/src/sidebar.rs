@@ -78,8 +78,11 @@ pub(crate) fn mark_box(mark: impl IntoElement) -> AnyElement {
         .into_any_element()
 }
 
+/// How many times the "needs you" ring pings before the dot settles.
+const NEEDS_PINGS: u32 = 3;
+
 /// "Needs you": an ember dot in an `ember-soft` halo, with a ring that pings
-/// out from it every two seconds.
+/// out from it every two seconds, [`NEEDS_PINGS`] times.
 pub(crate) fn needs_mark(p: &Palette) -> AnyElement {
     let (ember, soft) = (p.ember, p.ember_soft);
     let ring = move |spread: f32, alpha: f32| BoxShadow {
@@ -102,11 +105,16 @@ pub(crate) fn needs_mark(p: &Palette) -> AnyElement {
             .rounded_full()
             .bg(ember)
             .shadow(vec![halo.clone()])
+            // Three pings, then a still dot: a repeating animation would
+            // redraw the window every frame for as long as the row waits.
             .with_animation(
                 "needs-ping",
-                Animation::new(std::time::Duration::from_secs(2)).repeat(),
+                Animation::new(std::time::Duration::from_secs(2 * NEEDS_PINGS as u64)),
                 move |dot, t| {
-                    let t = ease_out_quint()(t);
+                    if t >= 1. {
+                        return dot;
+                    }
+                    let t = ease_out_quint()((t * NEEDS_PINGS as f32).fract());
                     dot.shadow(vec![halo.clone(), ring(1. + 5. * t, 0.45 * (1. - t))])
                 },
             ),
