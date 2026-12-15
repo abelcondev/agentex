@@ -422,6 +422,8 @@ impl AgentexApp {
                     _ => this.submit(window, cx),
                 },
                 InputEvent::Change => this.update_popup(cx),
+                // The composer's ring lifts while it has the keys.
+                InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
             },
         );

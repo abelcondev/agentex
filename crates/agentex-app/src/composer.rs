@@ -73,7 +73,7 @@ pub(crate) fn mode_info(mode: Mode) -> (&'static str, &'static str, Lucide) {
         Mode::Bypass => (
             "Full access",
             "Ask only before destructive commands.",
-            Lucide::ShieldAlert,
+            Lucide::Shield,
         ),
     }
 }
@@ -238,7 +238,7 @@ impl AgentexApp {
                         .gap_2()
                         .children(self.render_card(cx))
                         .children(self.render_worktree_status(&style::palette(cx)))
-                        .child(self.render_composer(true, narrow, cx)),
+                        .child(self.render_composer(true, narrow, window, cx)),
                 )
                 .into_any_element();
         }
@@ -316,23 +316,26 @@ impl AgentexApp {
                     // takes the composer's place.
                     .map(|col| match self.render_history_note(&p, cx) {
                         Some(note) => col.child(note),
-                        None => col.child(self.render_composer(false, narrow, cx)),
+                        None => col.child(self.render_composer(false, narrow, window, cx)),
                     }),
             )
             .into_any_element()
     }
 
     /// The composer: a `raised` card (`radius-xl`, `shadow-raised`, no
-    /// border) with the prompt and, under it, the
-    /// attach button, mode, context use, model and send. On the home
-    /// screen a strip on top picks the project.
+    /// border; the ring lifts to `hairline-strong` while it has the keys)
+    /// with the prompt and, under it, the attach button, access, branch,
+    /// context use, model and send; under the card, a line saying where
+    /// edits land. On the home screen a strip on top picks the project.
     fn render_composer(
         &self,
         home: bool,
         narrow: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = style::palette(cx);
+        let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let this = cx.entity().downgrade();
         let context = if self.popup_open() {
             format!("{COMPOSER_CONTEXT} {POPUP_CONTEXT}")
@@ -343,7 +346,11 @@ impl AgentexApp {
             .w_full()
             .rounded(style::RADIUS_XL)
             .bg(p.raised)
-            .shadow(p.raised_shadow())
+            .shadow(if focused {
+                p.raised_focus_shadow()
+            } else {
+                p.raised_shadow()
+            })
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths, window, cx)
@@ -366,12 +373,49 @@ impl AgentexApp {
                     ))
                     .child(self.render_composer_bar(&p, home, narrow, cx)),
             );
-        div()
-            .key_context(context.as_str())
-            .relative()
+        let hint = self.edits_hint();
+        v_flex()
             .w_full()
-            .child(card)
-            .children(self.render_popup(home, cx))
+            .gap_2()
+            .child(
+                div()
+                    .key_context(context.as_str())
+                    .relative()
+                    .w_full()
+                    .child(card)
+                    .children(self.render_popup(home, cx)),
+            )
+            .children(hint.map(|hint| {
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_center()
+                    .type_style(style::CAPTION)
+                    .text_color(p.faint)
+                    .child(hint)
+            }))
+    }
+
+    /// Under the composer: where this chat's edits land, when that is known.
+    fn edits_hint(&self) -> Option<String> {
+        if self.worktree_draft().is_some() {
+            return Some("Edits land on a new branch in its own worktree".into());
+        }
+        if self.local_read_only() {
+            return Some("Read-only: this chat can't edit files".into());
+        }
+        if let Some(w) = self
+            .worktrees
+            .linked(&self.cwd)
+            .filter(|w| !w.branch.is_empty())
+        {
+            return Some(format!("Edits land on {} in this worktree", w.branch));
+        }
+        self.worktrees
+            .info(&self.cwd)
+            .and_then(|f| f.branch.clone())
+            .filter(|b| !b.is_empty())
+            .map(|b| format!("Edits land on {b} in this checkout"))
     }
 
     /// Over the home screen's composer: the project picker.
@@ -462,11 +506,23 @@ impl AgentexApp {
         let this = cx.entity().downgrade();
         let mode = self.mode;
         let (title, _, icon) = mode_info(mode);
+        // The local chat can't edit whatever the mode: it says so.
+        let read_only = self.local_read_only();
+        let (label, icon) = if read_only {
+            ("Read-only", Icon::new(IconName::Eye))
+        } else {
+            (title, Icon::new(icon))
+        };
+        let tooltip = if read_only {
+            format!("Read-only: this chat can't edit files. Permission mode: {title} (Shift+Tab)")
+        } else {
+            format!("{title} — Permission mode (Shift+Tab)")
+        };
         let mode_menu = chip(Button::new("mode"))
             .icon(icon)
-            .when(!narrow, |b| b.label(title))
+            .when(!narrow, |b| b.label(label))
             .dropdown_caret(!narrow)
-            .tooltip(format!("{title} — Permission mode (Shift+Tab)"))
+            .tooltip(tooltip)
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let this = this.clone();
                 move |menu, _, cx| {
@@ -495,13 +551,32 @@ impl AgentexApp {
             });
         let mode_menu = shrink_button(mode_menu, narrow);
         let model_label = model_label(&self.provider);
+        let model_name = model_display_name(&self.provider, &self.provider.model);
+        let effort = self.provider.effort.as_deref().map(capitalize);
         let choices = model_choices(&self.config, &self.provider);
         let efforts = self.provider.efforts();
         let current_effort = self.provider.effort.clone();
         let model_menu = shrink_button(
             chip(Button::new("model"))
-                .icon(Lucide::Brain)
-                .when(!narrow, |b| b.label(&model_label))
+                .when(narrow, |b| b.icon(Lucide::Brain))
+                .when(!narrow, |b| {
+                    // The model in ink, its effort a step quieter.
+                    b.child(
+                        h_flex()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(p.ink)
+                                    .child(model_name),
+                            )
+                            .children(
+                                effort.map(|e| div().flex_none().text_color(p.muted).child(e)),
+                            ),
+                    )
+                })
                 .dropdown_caret(!narrow)
                 .tooltip(format!("{model_label} — Model and reasoning effort"))
                 .dropdown_menu_with_anchor(Anchor::BottomRight, {
@@ -545,7 +620,7 @@ impl AgentexApp {
                 .child(
                     Icon::new(Lucide::CircleGauge)
                         .xsmall()
-                        .text_color(if pct >= 80. { p.ember } else { p.muted }),
+                        .text_color(if pct >= 80. { p.ember } else { p.faint }),
                 )
                 .tooltip(move |window, cx| {
                     Tooltip::new(format!("Context: {:.0}% used", pct)).build(window, cx)
@@ -560,8 +635,8 @@ impl AgentexApp {
                     div().id("context-ring-trigger").flex_none().px_1().child(
                         ProgressCircle::new("context-ring")
                             .value(pct)
-                            .size(px(16.))
-                            .color(if pct >= 80. { p.ember } else { p.muted }),
+                            .size(px(14.))
+                            .color(if pct >= 80. { p.ember } else { p.faint }),
                     ),
                 )
                 .content(move |_, _, cx| context_card(&info, cx))
@@ -613,7 +688,7 @@ impl AgentexApp {
             .min_w_0()
             .gap(px(2.))
             .child(
-                sidebar::icon_button("attach", IconName::Plus, "Attach images or files")
+                sidebar::icon_button("attach", Lucide::Paperclip, "Attach images or files")
                     .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
             )
             .child(mode_menu)

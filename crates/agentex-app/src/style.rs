@@ -282,6 +282,24 @@ impl Palette {
         }
     }
 
+    /// `shadow-raised` with its ring lifted to `hairline-strong`: the
+    /// composer while it has the keys.
+    pub fn raised_focus_shadow(&self) -> Vec<BoxShadow> {
+        if self.dark {
+            vec![
+                inset(1., 0., white(0.05)),
+                layer(0., 0., 1., self.hairline_strong),
+                layer(2., 10., 0., black(0.3)),
+            ]
+        } else {
+            vec![
+                layer(0., 0., 1., self.hairline_strong),
+                layer(1., 2., 0., black(0.04)),
+                layer(4., 14., 0., black(0.04)),
+            ]
+        }
+    }
+
     /// `shadow-overlay`: menus and popovers.
     pub fn overlay_shadow(&self) -> Vec<BoxShadow> {
         if self.dark {

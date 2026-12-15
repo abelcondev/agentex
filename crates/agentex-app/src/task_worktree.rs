@@ -257,16 +257,22 @@ impl AgentexApp {
             (None, Some(b)) => format!("{b}\n{path}"),
             (None, None) => path.clone(),
         };
+        // Picking Local or New worktree shows which; otherwise it is the
+        // branch, read-only information (the access chip says whether the
+        // chat may edit).
+        let chip_icon = if pick || branch.is_none() {
+            icon
+        } else {
+            Lucide::GitBranch
+        };
         let mut chip = crate::composer::chip(Button::new("checkout-chip"))
             .font_family(crate::fonts::mono())
+            .font_weight(style::CODE_INLINE.weight)
             .text_size(px(11.5))
-            .icon(icon)
+            .icon(chip_icon)
             .tooltip(tooltip);
         if !narrow && let Some(b) = &branch {
             chip = chip.label(short_branch(b, CHIP_BRANCH_CHARS));
-        }
-        if no_edits {
-            chip = chip.child(Icon::new(Lucide::PencilOff).xsmall());
         }
         let this = cx.entity().downgrade();
         let chip = if pick {
