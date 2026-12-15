@@ -578,6 +578,31 @@ impl AgentexApp {
         }
     }
 
+    /// Run every frame: the keys always sit on something the user can see.
+    /// Settings open: the window holds them unless Settings has them. A
+    /// drawer over the whole panel takes them from the composer it hides.
+    /// Otherwise keys left on the window (Settings just closed, by any
+    /// path) or nowhere go to the composer.
+    pub(crate) fn keep_keys_on_screen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input_focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        let nowhere = window.focused(cx).is_none();
+        if self.settings.is_some() {
+            if nowhere || input_focused || self.side_focus.contains_focused(window, cx) {
+                window.focus(&self.root_focus, cx);
+            }
+            return;
+        }
+        if self.drawer_fit(window) == Some(DrawerFit::Over) {
+            if nowhere || input_focused || self.root_focus.is_focused(window) {
+                window.focus(&self.side_focus, cx);
+            }
+            return;
+        }
+        if nowhere || self.root_focus.is_focused(window) {
+            self.input.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
     /// Keeps the rail's running-tasks dot current whatever tab shows: waits
     /// on the open session's task changes (a burst counts once) and asks
     /// only whether one runs. Started again for each conversation opened.

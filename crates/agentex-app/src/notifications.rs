@@ -282,9 +282,12 @@ impl AgentexApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_from_list(&id, cx);
                 this.inbox.mark_read(&id);
-                // A drawer over the whole panel would hide the task it opened.
+                // A drawer over the whole panel would hide the task it opened;
+                // beside it, the keys go to that task's composer.
                 if this.drawer_fit(window) == Some(side::DrawerFit::Over) {
                     this.close_side(window, cx);
+                } else {
+                    this.input.update(cx, |s, cx| s.focus(window, cx));
                 }
                 cx.notify();
             }))

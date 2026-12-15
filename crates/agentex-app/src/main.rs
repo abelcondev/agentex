@@ -2357,6 +2357,7 @@ impl Render for AgentexApp {
             window.focus(&self.permission_focus, cx);
         }
         self.keep_keys_off_hidden_terminal(window, cx);
+        self.keep_keys_on_screen(window, cx);
         let p = style::palette(cx);
         let fit = self.drawer_fit(window);
         // Beside the drawer, the header, the conversation and its composer
