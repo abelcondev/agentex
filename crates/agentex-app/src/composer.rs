@@ -402,7 +402,7 @@ impl AgentexApp {
             return Some("Edits land on a new branch in its own worktree".into());
         }
         if self.local_read_only() {
-            return Some("Read-only: this chat can't edit files".into());
+            return Some("Code changes go to a chat with its own worktree".into());
         }
         if let Some(w) = self
             .worktrees
@@ -429,26 +429,13 @@ impl AgentexApp {
         let this = cx.entity().downgrade();
         let mode = self.mode;
         let (title, _, icon) = mode_info(mode);
-        // The local chat can't edit whatever the mode: it says so.
-        let read_only = self.local_read_only();
-        let (label, icon) = if read_only {
-            ("Read-only", Icon::new(IconName::Eye))
-        } else {
-            (title, Icon::new(icon))
-        };
-        let tooltip = if read_only {
-            format!("Read-only: this chat can't edit files. Permission mode: {title} (Shift+Tab)")
-        } else {
-            format!("{title} — Permission mode (Shift+Tab)")
-        };
+        let tooltip = format!("{title} — Permission mode (Shift+Tab)");
         let mode_menu = chip(Button::new("mode"))
-            .child(chip_body(icon, (!narrow).then(|| label.into())))
+            .child(chip_body(icon, (!narrow).then(|| title.into())))
             .when(narrow, icon_chip)
             .dropdown_caret(!narrow)
             // Tool calls run without asking: keep that in sight.
-            .when(mode == Mode::Bypass && !read_only, |b| {
-                b.text_color(p.ember)
-            })
+            .when(mode == Mode::Bypass, |b| b.text_color(p.ember))
             .tooltip(tooltip)
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let this = this.clone();
@@ -466,7 +453,7 @@ impl AgentexApp {
                                     .child(div().text_sm().child(title))
                                     .child(div().text_xs().text_color(faint).child(description))
                             })
-                            .icon(Icon::new(icon).medium())
+                            .icon(Icon::new(icon).medium().text_color(faint))
                             .checked(m == mode)
                             .on_click(move |_, _, cx| {
                                 let _ = this.update(cx, |this, cx| this.set_mode(m, cx));
