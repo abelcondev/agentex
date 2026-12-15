@@ -106,22 +106,19 @@ pub(crate) enum DrawerFit {
     Over,
 }
 
-/// The drawer `requested` wide, narrowed so the conversation beside it
-/// keeps the composer's labels ([`composer::LABELS_FROM`]); when even its
-/// narrowest leaves less, it keeps its narrowest and the composer shows
-/// icons only, down to what that needs ([`composer::ICONS_ONLY_MIN`]).
-/// Below that it covers the panel rather than part of the composer.
+/// The drawer `requested` wide, narrowed only as far as the conversation
+/// beside it needs for the composer with icons only
+/// ([`composer::ICONS_ONLY_MIN`]): the drawer keeps its width before the
+/// composer keeps its labels. When even its narrowest leaves less, it
+/// covers the panel rather than part of the composer.
 pub(crate) fn drawer_fit(panel: f32, requested: f32, expanded: bool) -> DrawerFit {
     if expanded {
         return DrawerFit::Over;
     }
-    let pane = if panel - DRAWER_MIN >= composer::LABELS_FROM {
-        requested.clamp(DRAWER_MIN, panel - composer::LABELS_FROM)
-    } else if panel - DRAWER_MIN >= composer::ICONS_ONLY_MIN {
-        DRAWER_MIN
-    } else {
+    if panel - DRAWER_MIN < composer::ICONS_ONLY_MIN {
         return DrawerFit::Over;
-    };
+    }
+    let pane = requested.clamp(DRAWER_MIN, panel - composer::ICONS_ONLY_MIN);
     DrawerFit::Beside {
         pane,
         conversation: panel - pane,
@@ -1410,7 +1407,7 @@ mod tests {
         DrawerFit, EscInDrawer, build_tree, drawer_fit, esc_in_drawer, fenced, task_groups,
         visible_rows,
     };
-    use crate::composer::{ICONS_ONLY_MIN, LABELS_FROM};
+    use crate::composer::ICONS_ONLY_MIN;
 
     #[test]
     fn esc_in_the_drawer_stops_a_running_turn_before_closing() {
@@ -1443,9 +1440,9 @@ mod tests {
                             conversation >= ICONS_ONLY_MIN,
                             "{panel}/{requested}: {conversation}"
                         );
-                        // It narrows to keep the labels while it can.
-                        if panel - 180. >= LABELS_FROM {
-                            assert!(conversation >= LABELS_FROM, "{panel}/{requested}");
+                        // It keeps its width while the composer fits with icons.
+                        if panel - requested >= ICONS_ONLY_MIN {
+                            assert!(pane >= requested.max(180.) - 0.01, "{panel}/{requested}");
                         }
                     }
                     DrawerFit::Over => {
@@ -1462,15 +1459,15 @@ mod tests {
         assert_eq!(
             drawer_fit(688., 420., false),
             DrawerFit::Beside {
-                pane: 208.,
-                conversation: 480.
+                pane: 408.,
+                conversation: 280.
             }
         );
         assert_eq!(
             drawer_fit(560., 420., false),
             DrawerFit::Beside {
-                pane: 180.,
-                conversation: 380.
+                pane: 280.,
+                conversation: 280.
             }
         );
         assert_eq!(drawer_fit(400., 420., false), DrawerFit::Over);
