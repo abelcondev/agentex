@@ -5,7 +5,12 @@ use std::rc::Rc;
 use agentex_core::breakdown::Breakdown;
 use agentex_core::model_name::model_display_name;
 use gpui_kit::component::{
-    Side, Sizable as _, button::ButtonRounded, hover_card::HoverCard, menu::PopupMenu,
+    Side, Sizable as _, WindowExt as _,
+    button::ButtonRounded,
+    dialog::Dialog,
+    hover_card::HoverCard,
+    input::{InlineToken, InputContent, InputToken},
+    menu::PopupMenu,
     progress::ProgressCircle,
 };
 
@@ -30,27 +35,459 @@ pub(crate) struct Queued {
     pub(crate) mode: Followup,
 }
 
+/// Prefix for inline image reference tokens (`image:1`, `image:2`, ...).
+pub(crate) const IMAGE_TOKEN_PREFIX: &str = "image:";
+
+/// The prompt text for the 1-based `num`-th attached image: `"[Image #1]"`.
+pub(crate) fn image_ref_text(num: usize) -> String {
+    format!("[Image #{num}]")
+}
+
+/// An inline token representing the 1-based `num`-th attached image.
+pub(crate) fn image_token(num: usize) -> InlineToken {
+    let text = image_ref_text(num);
+    InlineToken::new(format!("{IMAGE_TOKEN_PREFIX}{num}"), text.clone()).with_label(text)
+}
+
+/// Parses a 0-based attachment index from an image token id (`"image:1"` -> `Some(0)`).
+pub(crate) fn image_token_index(id: &str) -> Option<usize> {
+    let num: usize = id.strip_prefix(IMAGE_TOKEN_PREFIX)?.parse().ok()?;
+    num.checked_sub(1)
+}
+
+/// Finds all `[Image #N]` (1-based `N >= 1`) spans in `text` that do not
+/// overlap `excluded` byte ranges (non-image inline tokens).
+fn find_image_refs(
+    text: &str,
+    excluded: &[std::ops::Range<usize>],
+) -> Vec<(std::ops::Range<usize>, usize)> {
+    const PREFIX: &str = "[Image #";
+    let mut matches = Vec::new();
+    let mut search = 0;
+    while let Some(rel) = text[search..].find(PREFIX) {
+        let start = search + rel;
+        let digits_start = start + PREFIX.len();
+        let rest = &text[digits_start..];
+        let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digit_len > 0 && rest.as_bytes().get(digit_len) == Some(&b']') {
+            let end = digits_start + digit_len + 1;
+            let overlaps_excluded = excluded.iter().any(|r| start < r.end && r.start < end);
+            if !overlaps_excluded
+                && let Ok(num) = rest[..digit_len].parse::<usize>()
+                && num >= 1
+            {
+                matches.push((start..end, num));
+                search = end;
+                continue;
+            }
+        }
+        search = start + PREFIX.len();
+    }
+    matches
+}
+
+/// Removes `[Image #<removed_num>]` (and one adjacent space when appropriate)
+/// and decrements every `[Image #K]` with `K > removed_num` to `[Image #(K-1)]`,
+/// preserving all other inline tokens (e.g. `@file` mentions) and mapping
+/// `cursor` to its updated byte offset.
+pub(crate) fn remove_image_reference(
+    content: &InputContent,
+    removed_num: usize,
+    cursor: usize,
+) -> (InputContent, usize) {
+    let text = content.text().as_ref();
+    let non_image_ranges: Vec<std::ops::Range<usize>> = content
+        .tokens()
+        .iter()
+        .filter(|span| !span.token().id().starts_with(IMAGE_TOKEN_PREFIX))
+        .map(|span| span.range())
+        .collect();
+
+    #[derive(Debug)]
+    enum Edit {
+        Remove(std::ops::Range<usize>),
+        Renumber {
+            range: std::ops::Range<usize>,
+            new_num: usize,
+        },
+    }
+
+    impl Edit {
+        fn range(&self) -> std::ops::Range<usize> {
+            match self {
+                Self::Remove(r) => r.clone(),
+                Self::Renumber { range, .. } => range.clone(),
+            }
+        }
+    }
+
+    let refs = find_image_refs(text, &non_image_ranges);
+    let mut edits: Vec<Edit> = Vec::new();
+    let mut prev_end = 0usize;
+    for (range, num) in refs {
+        if num == removed_num {
+            let bytes = text.as_bytes();
+            let space_before = range.start > prev_end
+                && bytes[range.start - 1] == b' '
+                && !non_image_ranges
+                    .iter()
+                    .any(|r| r.contains(&(range.start - 1)));
+            let space_after = range.end < bytes.len()
+                && bytes[range.end] == b' '
+                && !non_image_ranges.iter().any(|r| r.contains(&range.end));
+            let del = if space_before && space_after && range.end + 1 == bytes.len() {
+                (range.start - 1)..(range.end + 1)
+            } else if space_after {
+                range.start..(range.end + 1)
+            } else if space_before {
+                (range.start - 1)..range.end
+            } else {
+                range
+            };
+            prev_end = del.end;
+            edits.push(Edit::Remove(del));
+        } else if num > removed_num {
+            prev_end = range.end;
+            edits.push(Edit::Renumber {
+                range,
+                new_num: num - 1,
+            });
+        }
+    }
+
+    if edits.is_empty() {
+        return (content.clone(), cursor.min(text.len()));
+    }
+
+    // Build the new string and collect new/shifted token spans.
+    let mut new_text = String::with_capacity(text.len());
+    let mut new_tokens: Vec<(std::ops::Range<usize>, InlineToken)> = Vec::new();
+    let mut segments: Vec<(std::ops::Range<usize>, usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+
+    for edit in &edits {
+        let r = edit.range();
+        if r.start > pos {
+            let out_start = new_text.len();
+            new_text.push_str(&text[pos..r.start]);
+            segments.push((pos..r.start, out_start, new_text.len()));
+        }
+        let out_start = new_text.len();
+        match edit {
+            Edit::Remove(_) => {}
+            Edit::Renumber { new_num, .. } => {
+                let tok = image_token(*new_num);
+                new_text.push_str(tok.text().as_ref());
+                let out_end = new_text.len();
+                new_tokens.push((out_start..out_end, tok));
+            }
+        }
+        segments.push((r.clone(), out_start, new_text.len()));
+        pos = r.end;
+    }
+    if pos < text.len() {
+        let out_start = new_text.len();
+        new_text.push_str(&text[pos..]);
+        segments.push((pos..text.len(), out_start, new_text.len()));
+    }
+
+    let new_text_len = new_text.len();
+    let map_offset = |old: usize| -> usize {
+        for (old_r, new_start, new_end) in &segments {
+            if old <= old_r.start {
+                return *new_start;
+            }
+            if old < old_r.end {
+                let len_old = old_r.end - old_r.start;
+                let len_new = new_end - new_start;
+                if len_old == len_new {
+                    return new_start + (old - old_r.start);
+                }
+                return *new_end;
+            }
+        }
+        new_text_len
+    };
+
+    // Preserve all original tokens that did not overlap any edit.
+    for span in content.tokens() {
+        let r = span.range();
+        let overlaps = edits.iter().any(|e| {
+            let er = e.range();
+            r.start < er.end && er.start < r.end
+        });
+        if !overlaps {
+            let ns = map_offset(r.start);
+            let ne = map_offset(r.end);
+            if ns < ne && new_text.get(ns..ne) == Some(span.token().text().as_ref()) {
+                new_tokens.push((ns..ne, span.token().clone()));
+            }
+        }
+    }
+
+    new_tokens.sort_by_key(|(r, _)| r.start);
+    let mut updated = InputContent::new(new_text);
+    for (r, tok) in new_tokens {
+        if let Ok(next) = updated.clone().with_token(r, tok) {
+            updated = next;
+        }
+    }
+    let new_cursor = map_offset(cursor.min(text.len())).min(updated.text().len());
+    (updated, new_cursor)
+}
+
+/// Builds the lightbox preview dialog for an attached image.
+fn attachment_preview_dialog(
+    dialog: Dialog,
+    num: usize,
+    name: &SharedString,
+    preview: &Arc<Image>,
+    window: &Window,
+    cx: &App,
+) -> Dialog {
+    let p = style::palette(cx);
+    let viewport = window.viewport_size();
+    let dialog_w = (viewport.width - px(96.)).clamp(px(360.), px(880.));
+    let max_img_h = (viewport.height - px(200.)).clamp(px(220.), px(640.));
+    let max_img_w = (dialog_w - px(48.)).max(px(240.));
+
+    let header = h_flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .pb_2()
+        .border_b_1()
+        .border_color(p.hairline)
+        .child(
+            div()
+                .flex_none()
+                .px_1p5()
+                .py(px(2.))
+                .rounded(style::RADIUS_XS)
+                .bg(p.sunken)
+                .border_1()
+                .border_color(p.hairline_strong)
+                .font_family(cx.theme().mono_font_family.clone())
+                .type_style(style::CAPTION)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.ink_2)
+                .child(format!("#{num}")),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .type_style(style::TITLE)
+                .text_color(p.ink)
+                .child(name.clone()),
+        )
+        .child(
+            sidebar::icon_button("attachment-preview-close", IconName::Close, "Close (Esc)")
+                .tab_stop(false)
+                .on_click(|_, window, cx| window.close_dialog(cx)),
+        );
+
+    let body = div()
+        .w_full()
+        .p_2()
+        .rounded(style::RADIUS_MD)
+        .bg(p.sunken)
+        .border_1()
+        .border_color(p.hairline)
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .child(
+            img(preview.clone())
+                .max_w(max_img_w)
+                .max_h(max_img_h)
+                .rounded(style::RADIUS_SM)
+                .object_fit(ObjectFit::Contain),
+        );
+
+    dialog
+        .centered()
+        .width(dialog_w)
+        .close_button(false)
+        .overlay(true)
+        .overlay_closable(true)
+        .keyboard(true)
+        .title(header)
+        .child(body)
+}
+
 impl AgentexApp {
+    /// Inserts `[Image #num]` as an inline token at the composer's cursor,
+    /// adding surrounding spaces only when adjacent text is not whitespace.
+    pub(crate) fn insert_image_reference(
+        &mut self,
+        num: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let token = image_token(num);
+        self.input.update(cx, |s, cx| {
+            let text = s.value().to_string();
+            let range = s.selected_range();
+            let start = range.start.min(text.len());
+            let end = range.end.min(text.len());
+            let need_leading = start > 0
+                && text[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| !c.is_whitespace());
+            let need_trailing = text[end..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_whitespace());
+
+            if need_leading {
+                s.replace(" ", window, cx);
+            }
+            if s.replace_with_token(token.clone(), window, cx).is_err() {
+                s.replace(token.text().to_string(), window, cx);
+            }
+            if need_trailing {
+                s.insert(" ", window, cx);
+            }
+        });
+    }
+
+    /// Removes the `index`-th attachment, removes its `[Image #N]` reference
+    /// from the composer if present, and renumbers any higher references.
+    pub(crate) fn remove_attachment(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.attachments.len() {
+            return;
+        }
+        self.attachments.remove(index);
+        let removed_num = index + 1;
+        let content = self.input.read(cx).content();
+        let old_cursor = self.input.read(cx).selected_range().end;
+        let (updated, new_cursor) = remove_image_reference(&content, removed_num, old_cursor);
+        if updated != content {
+            self.input.update(cx, |s, cx| {
+                s.set_value(updated, window, cx);
+                s.set_selected_range(new_cursor..new_cursor, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Opens the click-to-enlarge lightbox modal for the `index`-th attachment.
+    pub(crate) fn open_attachment_preview(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(attached) = self.attachments.get(index) else {
+            return;
+        };
+        let num = index + 1;
+        let name = attached.name.clone();
+        let preview = attached.preview.clone();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            attachment_preview_dialog(dialog, num, &name, &preview, window, cx)
+        });
+    }
+
     pub(crate) fn render_attachments(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         if self.attachments.is_empty() {
             return None;
         }
+        let p = style::palette(cx);
+        let mono = cx.theme().mono_font_family.clone();
         Some(
-            AttachmentGroup::new("attachments").children(self.attachments.iter().enumerate().map(
-                |(i, a)| {
-                    Attachment::new()
-                        .id(("attachment", i))
-                        .small()
-                        .tooltip(a.name.clone())
-                        .media(AttachmentMedia::new().src(a.preview.clone()))
-                        .on_remove(cx.listener(move |this, _, _, cx| {
-                            if i < this.attachments.len() {
-                                this.attachments.remove(i);
-                            }
-                            cx.notify();
-                        }))
-                },
-            )),
+            h_flex()
+                .id("attachments")
+                .flex_wrap()
+                .gap_2p5()
+                .px_2()
+                .pt_1()
+                .children(self.attachments.iter().enumerate().map(|(i, a)| {
+                    let num = i + 1;
+                    let tip: SharedString = format!("{} — Click to preview", a.name).into();
+                    div()
+                        .relative()
+                        .size(px(64.))
+                        .flex_none()
+                        .child(
+                            div()
+                                .id(("attachment", i))
+                                .relative()
+                                .size_full()
+                                .rounded(style::RADIUS_MD)
+                                .overflow_hidden()
+                                .bg(p.sunken)
+                                .border_1()
+                                .border_color(p.hairline_strong)
+                                .hover(|s| s.border_color(p.muted))
+                                .cursor_pointer()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_attachment_preview(i, window, cx);
+                                }))
+                                .child(
+                                    img(a.preview.clone())
+                                        .size_full()
+                                        .object_fit(ObjectFit::Cover),
+                                )
+                                // `#1`, `#2`, ... badge with frosted dark scrim so it stays
+                                // legible over both bright and dark images in either theme.
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(4.))
+                                        .left(px(4.))
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(style::RADIUS_XS)
+                                        .bg(hsla(0., 0., 0.05, 0.72))
+                                        .border_1()
+                                        .border_color(hsla(0., 0., 1., 0.16))
+                                        .font_family(mono.clone())
+                                        .text_size(px(10.5))
+                                        .line_height(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(hsla(0., 0., 1., 0.95))
+                                        .child(format!("#{num}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id(("attachment-remove", i))
+                                .absolute()
+                                .top(px(-6.))
+                                .right(px(-6.))
+                                .size(px(18.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(p.overlay)
+                                .border_1()
+                                .border_color(p.hairline_strong)
+                                .text_color(p.muted)
+                                .hover(|s| s.bg(p.ink).text_color(p.on_primary).border_color(p.ink))
+                                .cursor_pointer()
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Remove attachment").build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.remove_attachment(i, window, cx);
+                                }))
+                                .child(Icon::new(Lucide::X).size(px(11.))),
+                        )
+                })),
         )
     }
 }
@@ -362,14 +799,33 @@ impl AgentexApp {
                     .pb_2()
                     .gap(px(10.))
                     .children(self.render_attachments(cx))
-                    .child(div().px_2().text_size(px(14.)).line_height(px(22.)).child(
-                        Textarea::new(&self.input).appearance(false).on_paste(
-                            move |item, _, cx| {
-                                this.update(cx, |this, cx| this.paste(item, cx))
-                                    .unwrap_or(false)
-                            },
+                    .child(
+                        div().px_2().text_size(px(14.)).line_height(px(22.)).child(
+                            Textarea::new(&self.input)
+                                .appearance(false)
+                                .token(|token, _, _| {
+                                    if token.token().id().starts_with(IMAGE_TOKEN_PREFIX) {
+                                        InputToken::new(token).icon(Lucide::Image)
+                                    } else {
+                                        InputToken::new(token)
+                                    }
+                                })
+                                .on_token_click({
+                                    let this = this.clone();
+                                    move |ev, window, cx| {
+                                        if let Some(ix) = image_token_index(ev.token().id()) {
+                                            let _ = this.update(cx, |this, cx| {
+                                                this.open_attachment_preview(ix, window, cx);
+                                            });
+                                        }
+                                    }
+                                })
+                                .on_paste(move |item, window, cx| {
+                                    this.update(cx, |this, cx| this.paste(item, window, cx))
+                                        .unwrap_or(false)
+                                }),
                         ),
-                    ))
+                    )
                     .child(self.render_composer_bar(&p, home, narrow, context_label, cx)),
             );
         let hint = self.edits_hint();
@@ -1079,8 +1535,74 @@ fn stop_tooltip(ending: &[agentex_core::tasks::TaskInfo]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContextInfo, capitalize, compact, greeting, percent, stop_tooltip};
+    use super::{
+        ContextInfo, capitalize, compact, greeting, image_token, image_token_index, percent,
+        remove_image_reference, stop_tooltip,
+    };
     use agentex_core::tasks::TaskInfo;
+    use gpui_kit::component::input::{InlineToken, InputContent};
+
+    #[test]
+    fn image_token_index_parses_one_based_ids() {
+        assert_eq!(image_token_index("image:1"), Some(0));
+        assert_eq!(image_token_index("image:3"), Some(2));
+        assert_eq!(image_token_index("image:0"), None);
+        assert_eq!(image_token_index("file.rs"), None);
+    }
+
+    #[test]
+    fn removing_image_reference_cleans_spacing_and_renumbers() {
+        // Sole token with trailing space collapses to empty.
+        let c = InputContent::new("[Image #1] ")
+            .with_token(0..10, image_token(1))
+            .unwrap();
+        let (out, cursor) = remove_image_reference(&c, 1, 11);
+        assert_eq!(out.text().as_ref(), "");
+        assert_eq!(out.tokens(), &[]);
+        assert_eq!(cursor, 0);
+
+        // Removing the middle token keeps single spacing and renumbers #3 -> #2.
+        let c = InputContent::new("check [Image #1] [Image #2] and [Image #3]")
+            .with_token(6..16, image_token(1))
+            .unwrap()
+            .with_token(17..27, image_token(2))
+            .unwrap()
+            .with_token(32..42, image_token(3))
+            .unwrap();
+        let (out, _) = remove_image_reference(&c, 2, 42);
+        assert_eq!(out.text().as_ref(), "check [Image #1] and [Image #2]");
+        assert_eq!(out.tokens().len(), 2);
+        assert_eq!(out.tokens()[0].token().id().as_ref(), "image:1");
+        assert_eq!(out.tokens()[1].token().id().as_ref(), "image:2");
+        assert_eq!(out.tokens()[1].token().text().as_ref(), "[Image #2]");
+    }
+
+    #[test]
+    fn removing_image_reference_preserves_file_mentions_and_handles_missing_token() {
+        let mention = InlineToken::new("src/main.rs", "@src/main.rs").with_label("main.rs");
+        let c = InputContent::new("see @src/main.rs [Image #1] [Image #2]")
+            .with_token(4..16, mention.clone())
+            .unwrap()
+            .with_token(17..27, image_token(1))
+            .unwrap()
+            .with_token(28..38, image_token(2))
+            .unwrap();
+        let (out, _) = remove_image_reference(&c, 1, 38);
+        assert_eq!(out.text().as_ref(), "see @src/main.rs [Image #1]");
+        assert_eq!(out.tokens().len(), 2);
+        assert_eq!(out.tokens()[0].token(), &mention);
+        assert_eq!(out.tokens()[0].range(), 4..16);
+        assert_eq!(out.tokens()[1].token().id().as_ref(), "image:1");
+
+        // If user already deleted [Image #1] from text, #2 still shifts to #1.
+        let c = InputContent::new("compare with [Image #2]")
+            .with_token(13..23, image_token(2))
+            .unwrap();
+        let (out, _) = remove_image_reference(&c, 1, 23);
+        assert_eq!(out.text().as_ref(), "compare with [Image #1]");
+        assert_eq!(out.tokens().len(), 1);
+        assert_eq!(out.tokens()[0].token().id().as_ref(), "image:1");
+    }
 
     #[test]
     fn the_stop_tooltip_names_the_background_tasks_it_ends() {
