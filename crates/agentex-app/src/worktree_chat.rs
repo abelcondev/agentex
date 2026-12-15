@@ -52,14 +52,24 @@ impl AgentexApp {
     /// Answers a start_worktree call of the chat whose state is in place
     /// (the open one, or a parked one swapped in for its event): the
     /// worktree chat of issue `issue` in that chat's project, found or
-    /// started with `prompt`.
+    /// started with `prompt`, on the `model` and `effort` the call names
+    /// (else the model last used). A model or effort that isn't available
+    /// fails the call before anything is made.
     pub(crate) fn start_issue_chat(
         &mut self,
         issue: u64,
         prompt: String,
+        (model, effort): (Option<String>, Option<String>),
         reply: StartReply,
         cx: &mut Context<Self>,
     ) {
+        let provider = match self.worktree_provider(model.as_deref(), effort.as_deref()) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = reply.send(Err(format!("{e:#}")));
+                return;
+            }
+        };
         let (project, key) = self.chat_project();
         // One agent per worktree: the issue's, if it has one.
         if let Some((session_id, path, branch)) = self.issue_worktree_at(&key, issue) {
@@ -113,7 +123,8 @@ impl AgentexApp {
                         if let Some(note) = &made.note {
                             notice = format!("{notice} {note}");
                         }
-                        let session_id = this.start_parked(made.path.clone(), prompt, notice, cx);
+                        let session_id =
+                            this.start_parked(made.path.clone(), provider, prompt, notice, cx);
                         let started = Started {
                             issue,
                             title,
@@ -144,21 +155,34 @@ impl AgentexApp {
         .detach();
     }
 
-    /// Starts a chat in `cwd` that sends `prompt` at once, without opening
-    /// it: it works parked, as a chat left while it works, and shows in the
-    /// sidebar. Its id.
+    /// The provider a worktree chat started from an issue runs on: the
+    /// model last used, as a new chat's, unless `model` or `effort` name
+    /// another ([`start::choose`]).
+    pub(crate) fn worktree_provider(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> anyhow::Result<ProviderConfig> {
+        let config = Config::load().unwrap_or_else(|_| self.config.clone());
+        let last = config
+            .provider(None)
+            .unwrap_or_else(|_| self.provider.clone());
+        start::choose(&config, &last, model, effort)
+    }
+
+    /// Starts a chat in `cwd` on `provider` that sends `prompt` at once,
+    /// without opening it: it works parked, as a chat left while it works,
+    /// and shows in the sidebar. Its id.
     fn start_parked(
         &mut self,
         cwd: PathBuf,
+        provider: ProviderConfig,
         prompt: String,
         notice: String,
         cx: &mut Context<Self>,
     ) -> String {
         let mcp = self.mcp_for(&cwd);
-        // As a new chat: the model last used, the saved default mode.
-        let provider = Config::load()
-            .and_then(|c| c.provider(None))
-            .unwrap_or_else(|_| self.provider.clone());
+        // As a new chat: the saved default mode.
         let mut agent = Agent::new(provider.clone(), cwd.clone());
         agent.set_mode(self.config.default_mode);
         let (permissions, rules_error) = load_permissions(&cwd);

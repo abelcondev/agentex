@@ -1,11 +1,13 @@
 //! The composer: the prompt box, its attachments and controls.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use agentex_core::breakdown::Breakdown;
 use agentex_core::model_name::model_display_name;
 use gpui_kit::component::{
-    Side, Sizable as _, button::ButtonRounded, hover_card::HoverCard, progress::ProgressCircle,
+    Side, Sizable as _, button::ButtonRounded, hover_card::HoverCard, menu::PopupMenu,
+    progress::ProgressCircle,
 };
 
 use super::*;
@@ -496,50 +498,8 @@ impl AgentexApp {
                 }
             });
         let mode_menu = shrink_button(mode_menu, narrow);
-        let model_name = model_display_name(&self.provider, &self.provider.model);
-        let model_label = match &self.provider.effort {
-            Some(e) => format!("{} {}", model_name, capitalize(e)),
-            None => model_name,
-        };
-        // (group, provider, model, its display name, what to switch to, current)
-        let mut providers: Vec<(&'static str, String, String, String, String, bool)> = Vec::new();
-        for p in self.config.providers.values() {
-            let group = if p.is_subscription() {
-                "Subscriptions"
-            } else {
-                "API keys"
-            };
-            for m in p.offered_models() {
-                let current = p.name == self.provider.name && m == self.provider.model;
-                let target = format!("{}/{m}", p.name);
-                let display = model_display_name(p, &m);
-                providers.push((group, p.name.clone(), m, display, target, current));
-            }
-        }
-        // The session's own model, when it is not one of the enabled ones
-        // (`/model provider/other-id`, or a model since turned off): shown
-        // checked under its provider, so the choice in force is visible.
-        let session = &self.provider;
-        if !providers
-            .iter()
-            .any(|(_, name, model, ..)| *name == session.name && *model == session.model)
-        {
-            let group = if session.is_subscription() {
-                "Subscriptions"
-            } else {
-                "API keys"
-            };
-            providers.push((
-                group,
-                session.name.clone(),
-                session.model.clone(),
-                model_display_name(session, &session.model),
-                format!("{}/{}", session.name, session.model),
-                true,
-            ));
-        }
-        // API keys first, as Settings lists them.
-        providers.sort_by_key(|e| e.0 != "API keys");
+        let model_label = model_label(&self.provider);
+        let choices = model_choices(&self.config, &self.provider);
         let efforts = self.provider.efforts();
         let current_effort = self.provider.effort.clone();
         let model_menu = shrink_button(
@@ -551,62 +511,28 @@ impl AgentexApp {
                 .dropdown_caret(!narrow)
                 .tooltip(format!("{model_label} — Model and reasoning effort"))
                 .dropdown_menu_with_anchor(Anchor::BottomRight, {
-                    let this = this.clone();
+                    let on_model: PickModel = {
+                        let this = this.clone();
+                        Rc::new(move |target, cx| {
+                            let _ = this.update(cx, |this, cx| this.switch_model(&target, cx));
+                        })
+                    };
+                    let on_effort: PickEffort = {
+                        let this = this.clone();
+                        Rc::new(move |level, cx| {
+                            let _ = this.update(cx, |this, cx| this.switch_effort(level, cx));
+                        })
+                    };
                     move |menu, _, cx| {
-                        let faint = style::palette(cx).muted;
-                        let mut menu = menu
-                            .check_side(Side::Right)
-                            .min_w(px(280.))
-                            .max_h(px(480.))
-                            .scrollable(true);
-                        let mut group = "";
-                        for (g, name, model, display, target, current) in &providers {
-                            if *g != group {
-                                if !group.is_empty() {
-                                    menu = menu.separator();
-                                }
-                                group = g;
-                                menu = menu.label(*g);
-                            }
-                            let this = this.clone();
-                            let (name, model) = (name.clone(), model.clone());
-                            let display = display.clone();
-                            let target = target.clone();
-                            let current = *current;
-                            menu = menu.item(
-                                PopupMenuItem::element(move |_, _| {
-                                    v_flex()
-                                        .w_full()
-                                        .py_0p5()
-                                        .child(div().text_sm().truncate().child(display.clone()))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(faint)
-                                                .truncate()
-                                                .child(format!("{model} · {name}")),
-                                        )
-                                })
-                                .checked(current)
-                                .on_click(move |_, _, cx| {
-                                    let _ =
-                                        this.update(cx, |this, cx| this.switch_model(&target, cx));
-                                }),
-                            );
-                        }
-                        menu = menu.separator().label("Effort");
-                        for level in efforts {
-                            let this = this.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(capitalize(level))
-                                    .checked(current_effort.as_deref() == Some(*level))
-                                    .on_click(move |_, _, cx| {
-                                        let _ = this
-                                            .update(cx, |this, cx| this.switch_effort(level, cx));
-                                    }),
-                            );
-                        }
-                        menu
+                        model_menu(
+                            menu,
+                            &choices,
+                            efforts,
+                            current_effort.as_deref(),
+                            &on_model,
+                            &on_effort,
+                            cx,
+                        )
                     }
                 }),
             narrow,
@@ -729,6 +655,132 @@ impl AgentexApp {
             .child(model_menu)
             .child(send)
     }
+}
+
+/// What picking a model does with its `provider/model`.
+pub(crate) type PickModel = Rc<dyn Fn(String, &mut App)>;
+/// What picking a reasoning effort does with it.
+pub(crate) type PickEffort = Rc<dyn Fn(&'static str, &mut App)>;
+
+/// One model the model picker offers.
+#[derive(Clone)]
+pub(crate) struct ModelChoice {
+    /// "API keys" or "Subscriptions".
+    group: &'static str,
+    provider: String,
+    model: String,
+    display: String,
+    /// `provider/model`, what to switch to.
+    target: String,
+    current: bool,
+}
+
+/// A model and its effort, as the picker's button shows them: "DeepSeek
+/// Chat High".
+pub(crate) fn model_label(p: &ProviderConfig) -> String {
+    let name = model_display_name(p, &p.model);
+    match &p.effort {
+        Some(e) => format!("{name} {}", capitalize(e)),
+        None => name,
+    }
+}
+
+/// The models the picker offers, `current` checked: every provider's
+/// enabled ones, API keys first as Settings lists them.
+pub(crate) fn model_choices(config: &Config, current: &ProviderConfig) -> Vec<ModelChoice> {
+    let group = |p: &ProviderConfig| {
+        if p.is_subscription() {
+            "Subscriptions"
+        } else {
+            "API keys"
+        }
+    };
+    let mut choices: Vec<ModelChoice> = Vec::new();
+    for p in config.providers.values() {
+        for m in p.offered_models() {
+            choices.push(ModelChoice {
+                group: group(p),
+                provider: p.name.clone(),
+                display: model_display_name(p, &m),
+                target: format!("{}/{m}", p.name),
+                current: p.name == current.name && m == current.model,
+                model: m,
+            });
+        }
+    }
+    // The current model, when it is not one of the enabled ones
+    // (`/model provider/other-id`, or a model since turned off): shown
+    // checked under its provider, so the choice in force is visible.
+    if !choices.iter().any(|c| c.current) {
+        choices.push(ModelChoice {
+            group: group(current),
+            provider: current.name.clone(),
+            model: current.model.clone(),
+            display: model_display_name(current, &current.model),
+            target: format!("{}/{}", current.name, current.model),
+            current: true,
+        });
+    }
+    choices.sort_by_key(|c| c.group != "API keys");
+    choices
+}
+
+/// The model picker's menu: the models by group, then the efforts.
+pub(crate) fn model_menu(
+    menu: PopupMenu,
+    choices: &[ModelChoice],
+    efforts: &'static [&'static str],
+    current_effort: Option<&str>,
+    on_model: &PickModel,
+    on_effort: &PickEffort,
+    cx: &App,
+) -> PopupMenu {
+    let faint = style::palette(cx).muted;
+    let mut menu = menu
+        .check_side(Side::Right)
+        .min_w(px(280.))
+        .max_h(px(480.))
+        .scrollable(true);
+    let mut group = "";
+    for c in choices {
+        if c.group != group {
+            if !group.is_empty() {
+                menu = menu.separator();
+            }
+            group = c.group;
+            menu = menu.label(c.group);
+        }
+        let c = c.clone();
+        let target = c.target.clone();
+        let on_model = on_model.clone();
+        menu = menu.item(
+            PopupMenuItem::element(move |_, _| {
+                v_flex()
+                    .w_full()
+                    .py_0p5()
+                    .child(div().text_sm().truncate().child(c.display.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(faint)
+                            .truncate()
+                            .child(format!("{} · {}", c.model, c.provider)),
+                    )
+            })
+            .checked(c.current)
+            .on_click(move |_, _, cx| on_model(target.clone(), cx)),
+        );
+    }
+    menu = menu.separator().label("Effort");
+    for level in efforts {
+        let on_effort = on_effort.clone();
+        menu = menu.item(
+            PopupMenuItem::new(capitalize(level))
+                .checked(current_effort == Some(*level))
+                .on_click(move |_, _, cx| on_effort(level, cx)),
+        );
+    }
+    menu
 }
 
 /// A Button is intrinsically sized and never shrinks itself. Give its label

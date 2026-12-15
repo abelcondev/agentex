@@ -173,6 +173,11 @@ pub enum AgentEvent {
         id: String,
         issue: u64,
         prompt: String,
+        /// The model and effort the call names for that chat, unchecked:
+        /// the UI checks them ([`crate::start_worktree::choose`]) before it
+        /// makes anything.
+        model: Option<String>,
+        effort: Option<String>,
         reply: oneshot::Sender<Result<crate::start_worktree::Started, String>>,
     },
     /// The agent changed its own mode (enter_plan_mode, or an approved plan).
@@ -2360,6 +2365,8 @@ pub(crate) async fn start_worktree(
         // Closed by the app, not left to the model: corrections come as
         // the issue's comments.
         prompt: crate::start_worktree::with_corrections(req.issue, &req.prompt),
+        model: req.model,
+        effort: req.effort,
         reply,
     });
     let started = tokio::select! {

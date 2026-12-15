@@ -321,6 +321,8 @@ mod tests {
                     id,
                     issue,
                     prompt,
+                    model,
+                    effort,
                     reply,
                 } = ev
                 {
@@ -331,6 +333,7 @@ mod tests {
                         (id.as_str(), issue, prompt.as_str()),
                         ("toolu_1", 5, sent.as_str())
                     );
+                    assert_eq!((model.as_deref(), effort), (Some("opus"), None));
                     let _ = reply.send(Ok(crate::start_worktree::Started {
                         issue,
                         title: String::new(),
@@ -345,7 +348,7 @@ mod tests {
         let (_, r) = post(
             &url,
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                "name": "start_worktree", "arguments": { "issue": 5, "prompt": "Go" },
+                "name": "start_worktree", "arguments": { "issue": 5, "prompt": "Go", "model": "opus" },
                 "_meta": { "claudecode/toolUseId": "toolu_1" } } }),
         )
         .await;

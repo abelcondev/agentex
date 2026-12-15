@@ -5,6 +5,7 @@
 //! them to the agent's workflow.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use gpui_kit::component::{Side, WindowExt as _, dialog::Dialog, progress::ProgressCircle};
 use serde::Deserialize;
@@ -181,6 +182,9 @@ pub(crate) struct Issues {
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
     pub(crate) opened: Option<Opened>,
+    /// The model and effort picked next to "Work on it in a worktree" for
+    /// the opened issue; `None`, the model last used.
+    pub(crate) worktree_model: Option<ProviderConfig>,
     pub(crate) search_input: Option<Entity<InputState>>,
     /// Answers for an older request are dropped.
     generation: u64,
@@ -729,14 +733,16 @@ impl AgentexApp {
     }
 
     /// Makes a task worktree in `project` on issue `number`'s branch (named
-    /// after its `title`) and starts its agent with `prompt`; opens the
-    /// issue's worktree instead when one was made meanwhile.
+    /// after its `title`) and starts its agent on `provider` with `prompt`;
+    /// opens the issue's worktree instead when one was made meanwhile.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_issue_worktree(
         &mut self,
         project: PathBuf,
         number: u64,
         title: &str,
         prompt: String,
+        provider: ProviderConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -744,6 +750,9 @@ impl AgentexApp {
             return;
         }
         self.new_worktree_task(Some(project), window, cx);
+        // The fresh chat runs on it, and so does its worktree's.
+        self.provider = provider.clone();
+        self.session.send(Command::SetProvider(provider));
         if let Some(draft) = self.worktree_draft_mut() {
             draft.issue = Some((issue_branch(number, title), prompt.clone()));
         }
@@ -867,9 +876,37 @@ impl AgentexApp {
         self.fetch_issues(page, cx);
     }
 
+    /// The model and effort a worktree made from the opened issue starts
+    /// on: the ones picked in its dialog, else the model last used.
+    fn issue_worktree_model(&self) -> ProviderConfig {
+        self.side.issues.worktree_model.clone().unwrap_or_else(|| {
+            self.worktree_provider(None, None)
+                .unwrap_or_else(|_| self.provider.clone())
+        })
+    }
+
+    /// Picks the model (`provider/model`) or effort a worktree made from
+    /// the opened issue starts on, as the composer's picker does for its
+    /// chat, but for that chat alone: nothing is saved.
+    fn pick_issue_worktree_model(
+        &mut self,
+        model: Option<&str>,
+        effort: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.issue_worktree_model();
+        let config = Config::load().unwrap_or_else(|_| self.config.clone());
+        if let Ok(p) = agentex_core::start_worktree::choose(&config, &current, model, effort) {
+            self.side.issues.worktree_model = Some(p);
+            cx.notify();
+        }
+    }
+
     /// Shows `issue` in a dialog, reading its body and comments.
     fn open_issue(&mut self, issue: Issue, window: &mut Window, cx: &mut Context<Self>) {
         let number = issue.number;
+        // Each issue starts from the model last used.
+        self.side.issues.worktree_model = None;
         self.side.issues.opened = Some(Opened {
             number,
             issue,
@@ -967,7 +1004,16 @@ impl AgentexApp {
             }
             WorkOn::MakeWorktree => {
                 let (project, _) = self.chat_project();
-                self.make_issue_worktree(project, issue.number, &issue.title, text, window, cx);
+                let provider = self.issue_worktree_model();
+                self.make_issue_worktree(
+                    project,
+                    issue.number,
+                    &issue.title,
+                    text,
+                    provider,
+                    window,
+                    cx,
+                );
             }
         }
         cx.notify();
@@ -1383,6 +1429,53 @@ impl AgentexApp {
                 .child(MarkView(mark))
                 .child(s.name.clone())
         });
+        // Making a worktree: the model and effort it starts on, as the
+        // composer picks them.
+        let model = (action == WorkOn::MakeWorktree).then(|| {
+            let current = self.issue_worktree_model();
+            let label = composer::model_label(&current);
+            let config = Config::load().unwrap_or_else(|_| self.config.clone());
+            let choices = composer::model_choices(&config, &current);
+            let efforts = current.efforts();
+            let current_effort = current.effort.clone();
+            let this = cx.entity().downgrade();
+            let on_model: composer::PickModel = {
+                let this = this.clone();
+                Rc::new(move |target, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.pick_issue_worktree_model(Some(&target), None, cx)
+                    });
+                })
+            };
+            let on_effort: composer::PickEffort = Rc::new(move |level, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.pick_issue_worktree_model(None, Some(level), cx)
+                });
+            });
+            Button::new("issue-model")
+                .ghost()
+                .tab_stop(false)
+                .h(px(36.))
+                .px_3()
+                .icon(Lucide::Brain)
+                .label(label.clone())
+                .dropdown_caret(true)
+                .disabled(creating)
+                .tooltip(format!(
+                    "{label} — The worktree chat's model and reasoning effort"
+                ))
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, cx| {
+                    composer::model_menu(
+                        menu,
+                        &choices,
+                        efforts,
+                        current_effort.as_deref(),
+                        &on_model,
+                        &on_effort,
+                        cx,
+                    )
+                })
+        });
         let footer = h_flex()
             .w_full()
             .gap_2()
@@ -1398,6 +1491,7 @@ impl AgentexApp {
                     .label("Open on GitHub")
                     .on_click(move |_, _, cx| cx.open_url(&url)),
             )
+            .children(model)
             .child(
                 Button::new("issue-work")
                     .primary()

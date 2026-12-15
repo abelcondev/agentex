@@ -397,7 +397,10 @@ impl AgentexApp {
             self.nav_back.push(self.session_id.clone());
             self.nav_forward.clear();
         }
-        self.reset(Some(made.path.clone()), cx);
+        // On the model the fresh chat's composer showed: the Issues pane may
+        // have picked it for this chat alone.
+        let provider = self.provider.clone();
+        self.reset_on(Some(made.path.clone()), Some(provider), cx);
         let mut notice = format!(
             "Working in {} on the new branch {}, from {}.",
             sidebar::folder_name(&made.path),
