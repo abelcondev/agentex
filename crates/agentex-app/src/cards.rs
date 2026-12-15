@@ -175,11 +175,9 @@ fn card(p: &Palette) -> Div {
         .w_full()
         .gap_3()
         .p_3()
-        .rounded(px(16.))
-        .border_1()
-        .border_color(p.hairline)
+        .rounded(style::RADIUS_LG)
         .bg(p.raised)
-        .shadow_xs()
+        .shadow(p.raised_shadow())
 }
 
 /// "1.", the label and, after it, the description in a muted color.
@@ -198,9 +196,9 @@ fn option_row(
         .gap_3()
         .px_3()
         .py_1p5()
-        .rounded(px(12.))
+        .rounded(style::RADIUS_SM)
         .cursor_pointer()
-        .text_sm()
+        .text_size(style::UI.size)
         .map(|row| {
             if selected {
                 row.bg(p.selected)
@@ -268,11 +266,10 @@ fn badge(text: &str, p: &Palette) -> Div {
         .max_w(px(320.))
         .truncate()
         .px_1p5()
-        .rounded(px(6.))
-        .border_1()
-        .border_color(p.hairline)
-        .text_xs()
-        .text_color(p.muted)
+        .rounded(style::RADIUS_SM)
+        .shadow(p.hairline_ring())
+        .text_size(style::LABEL.size)
+        .text_color(p.ink_2)
         .child(text.to_string())
 }
 
@@ -1074,11 +1071,11 @@ fn code_block(text: &str, p: &Palette, cx: &App) -> impl IntoElement + use<> {
         .overflow_y_scroll()
         .px_3()
         .py_2()
-        .rounded(px(10.))
-        .bg(p.panel)
+        .rounded(style::RADIUS_MD)
+        .bg(p.sunken)
         .border_1()
         .border_color(p.hairline)
-        .text_xs()
+        .text_size(px(12.))
         .font_family(cx.theme().mono_font_family.clone())
         .text_color(p.muted)
         .child(text.to_string())

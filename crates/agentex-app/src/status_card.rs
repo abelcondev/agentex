@@ -17,10 +17,9 @@ pub(crate) fn render(status: &StatusItem, cx: &mut Context<AgentexApp>) -> AnyEl
         .w_full()
         .gap_1p5()
         .p_4()
-        .rounded_lg()
-        .border_1()
-        .border_color(p.hairline)
-        .bg(p.panel);
+        .rounded(style::RADIUS_LG)
+        .bg(p.raised)
+        .shadow(p.raised_shadow());
     let mut heading = h_flex()
         .gap_2()
         .items_center()

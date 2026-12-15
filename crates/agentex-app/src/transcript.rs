@@ -302,8 +302,9 @@ impl DiffView {
         div()
             .w_full()
             .h(row * self.rows.min(MAX_DIFF_ROWS) as f32 + px(12.))
-            .rounded_md()
+            .rounded(style::RADIUS_MD)
             .overflow_hidden()
+            .bg(style::palette(cx).sunken)
             .border_1()
             .border_color(cx.theme().border)
             .child(
@@ -1372,10 +1373,13 @@ fn output_box_with_cap(
     let row = cx.theme().mono_font_size * 1.6;
     let box_ = div()
         .w_full()
-        .p_2()
-        .rounded_lg()
+        .px_3()
+        .py_2()
+        .rounded(style::RADIUS_MD)
         .bg(p.sunken)
-        .text_xs()
+        .border_1()
+        .border_color(p.hairline)
+        .text_size(px(12.))
         .font_family(cx.theme().mono_font_family.clone())
         .text_color(if error { cx.theme().danger } else { p.muted })
         .child(text.to_string());

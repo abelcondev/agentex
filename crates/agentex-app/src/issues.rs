@@ -1187,9 +1187,8 @@ impl AgentexApp {
                         .id(SharedString::from(format!("issue-label-{i}-{j}")))
                         .gap_1()
                         .px_1p5()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(p.hairline)
+                        .rounded_full()
+                        .shadow(p.hairline_ring())
                         .cursor_pointer()
                         .hover(|c| c.bg(p.hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1345,9 +1344,8 @@ impl AgentexApp {
             h_flex()
                 .gap_1()
                 .px_1p5()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(p.hairline)
+                .rounded_full()
+                .shadow(p.hairline_ring())
                 .child(
                     div()
                         .size(px(7.))

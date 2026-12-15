@@ -465,12 +465,14 @@ impl SettingsView {
                         h_flex()
                             .id(("settings-section", s as usize))
                             .w_full()
-                            .h(px(32.))
-                            .px_2()
+                            .h(style::ROW_HEIGHT)
+                            .pl(px(8.))
+                            .pr(px(10.))
                             .gap_2()
-                            .rounded_lg()
+                            .rounded(style::RADIUS_SM)
                             .cursor_pointer()
-                            .text_sm()
+                            .text_size(style::UI.size)
+                            .text_color(if selected { p.ink } else { p.ink_2 })
                             .when(selected, |d| d.bg(p.selected))
                             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
                             .child(s.icon().small().text_color(if selected {
@@ -1306,8 +1308,8 @@ impl SettingsView {
                         h_flex()
                             .p_0p5()
                             .gap_0p5()
-                            .rounded_lg()
-                            .bg(p.raised)
+                            .rounded(style::RADIUS_MD)
+                            .shadow(p.control_shadow())
                             .children(Appearance::ALL.into_iter().map(|look| {
                                 let (label, icon) = match look {
                                     Appearance::System => ("System", Lucide::Monitor),
@@ -1320,13 +1322,11 @@ impl SettingsView {
                                     .h(px(28.))
                                     .px_3()
                                     .gap_1p5()
-                                    .rounded_md()
+                                    .rounded(style::RADIUS_SM)
                                     .cursor_pointer()
-                                    .text_sm()
+                                    .text_size(style::UI.size)
                                     .text_color(if selected { p.ink } else { p.muted })
-                                    .when(selected, |d| {
-                                        d.bg(p.panel).border_1().border_color(p.hairline)
-                                    })
+                                    .when(selected, |d| d.bg(p.selected))
                                     .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
                                     .child(Icon::new(icon).small())
                                     .child(label)
@@ -1646,13 +1646,14 @@ fn sound_label(value: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
+/// A settings group: `raised` with `shadow-raised` and `radius-lg`, rows
+/// split by hairlines inside.
 fn card(p: &Palette) -> Div {
     v_flex()
         .w_full()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(p.hairline)
-        .overflow_hidden()
+        .rounded(style::RADIUS_LG)
+        .bg(p.raised)
+        .shadow(p.raised_shadow())
 }
 
 /// Row `ix` of a card; rows after the first have a line above them.
@@ -1708,10 +1709,9 @@ fn empty(text: &'static str, p: &Palette) -> impl IntoElement {
         .w_full()
         .px_3()
         .py_4()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(p.hairline)
-        .text_sm()
+        .rounded(style::RADIUS_LG)
+        .shadow(p.hairline_ring())
+        .text_size(style::UI.size)
         .text_color(p.muted)
         .child(text)
 }

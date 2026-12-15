@@ -427,15 +427,16 @@ impl AgentexApp {
                 v_flex().children(heading).child(
                     h_flex()
                         .id(("popup-row", i))
-                        .gap_2()
+                        .gap(px(10.))
                         .px_2()
-                        .py_1()
-                        .rounded(px(8.))
+                        .h(style::ROW_HEIGHT)
+                        .rounded(style::RADIUS_SM)
                         .cursor_pointer()
-                        .when(selected, |r| r.bg(cx.theme().accent))
-                        .hover(|r| r.bg(cx.theme().accent))
+                        .text_color(p.ink_2)
+                        .when(selected, |r| r.bg(p.hover).text_color(p.ink))
+                        .hover(|r| r.bg(p.hover).text_color(p.ink))
                         .child(icon.small().text_color(p.muted))
-                        .child(div().flex_none().text_sm().child(name))
+                        .child(div().flex_none().text_size(style::UI.size).child(name))
                         .child(
                             div()
                                 .flex_1()
@@ -468,12 +469,10 @@ impl AgentexApp {
                         e.bottom_full().mb_2()
                     }
                 })
-                .rounded(px(16.))
-                .bg(p.raised)
-                .border_1()
-                .border_color(p.hairline)
-                .shadow_lg()
-                .overflow_hidden()
+                // A menu: `overlay`, `radius-lg`, `shadow-overlay`.
+                .rounded(style::RADIUS_LG)
+                .bg(p.overlay)
+                .shadow(p.overlay_shadow())
                 .child(list)
                 .child(
                     div()
@@ -481,8 +480,8 @@ impl AgentexApp {
                         .py_1p5()
                         .border_t_1()
                         .border_color(p.hairline)
-                        .text_xs()
-                        .text_color(p.muted)
+                        .text_size(style::CAPTION.size)
+                        .text_color(p.faint)
                         .child(footer),
                 )
                 .into_any_element(),
