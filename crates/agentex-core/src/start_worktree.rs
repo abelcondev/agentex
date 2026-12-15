@@ -52,6 +52,7 @@ Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for t
 - `prompt` is all that agent gets; it doesn't see this conversation. Start with what to do and the issue's number, then add what was settled here that the issue doesn't say (decisions, constraints, findings). It can read the issue itself with `gh issue view`.
 - One agent per worktree: if the issue already has one, it is returned instead and the prompt isn't sent.
 - Fire and forget: you can't message or watch that chat afterwards; the user talks to it from now on. Don't wait for it or report on its work.
+- The user stays in this chat. Once the call succeeds, tell them in one short sentence that you handed the issue off (its number and the worktree's branch), and that the card here opens that chat; then end your turn.
 - The user asking for the work is the go-ahead; don't ask for confirmation first."
             .into(),
         schema: json!({
@@ -96,9 +97,9 @@ pub fn summarize(input: &Value) -> String {
 /// with a note for the model.
 pub fn result_text(started: &Started) -> String {
     let note = if started.existing {
-        "The issue already had this worktree chat; nothing new was started and the prompt was not sent. The user can open it from the card shown here."
+        "The issue already had this worktree chat; nothing new was started and the prompt was not sent. Tell the user in one short sentence that the issue is already being worked on in that worktree, which the card here opens; then end your turn."
     } else {
-        "The worktree chat started with the prompt. The user can open it from the card shown here and talks to it from now on; you don't follow up on it."
+        "The worktree chat started with the prompt. Tell the user in one short sentence that you handed the issue off to it (number and branch), and that the card here opens it; they talk to it from now on and you don't follow up on it. Then end your turn."
     };
     let mut v = serde_json::to_value(started).unwrap_or_default();
     v["note"] = json!(note);

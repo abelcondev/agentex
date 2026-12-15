@@ -36,9 +36,9 @@ pub(crate) fn started_by(item: &Item) -> Option<Started> {
 /// What the card's header says.
 pub(crate) fn card_header(started: &Started) -> &'static str {
     if started.existing {
-        "Opened the issue's worktree chat"
+        "Already in a worktree chat"
     } else {
-        "Started a worktree chat"
+        "Delegated to a worktree chat"
     }
 }
 
