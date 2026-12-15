@@ -312,6 +312,9 @@ struct AgentexApp {
     permission_focus: FocusHandle,
     /// The side pane's drawer, so Esc inside it closes it.
     side_focus: FocusHandle,
+    /// The window itself: holds the keys while nothing that takes them
+    /// shows (Settings open), so the app's shortcuts keep working.
+    root_focus: FocusHandle,
     /// Set when a permission card arrives; render moves focus to it.
     focus_permission: bool,
     /// The highlighted option of the card on top.
@@ -525,6 +528,7 @@ impl AgentexApp {
             plan: None,
             permission_focus: cx.focus_handle(),
             side_focus: cx.focus_handle(),
+            root_focus: cx.focus_handle(),
             focus_permission: false,
             card_row: 0,
             turn_failed: false,
@@ -1613,8 +1617,9 @@ impl AgentexApp {
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.take().is_none() {
-            // Settings hides the drawer: its keys go back to the composer.
-            self.release_side_focus(window, cx);
+            // Settings hides the drawer and the composer: their keys go to
+            // the window, so shortcuts still work.
+            window.focus(&self.root_focus, cx);
             let config = Config::load().unwrap_or_else(|_| self.config.clone());
             let current = self.provider.name.clone();
             let rt = self.rt.clone();
@@ -1650,6 +1655,7 @@ impl AgentexApp {
             self.settings = Some(view);
         } else {
             self.inbox.mark_read(&self.session_id);
+            self.input.update(cx, |s, cx| s.focus(window, cx));
         }
         cx.notify();
     }
@@ -2384,6 +2390,7 @@ impl Render for AgentexApp {
         let sidebar = self.sidebar_open.then(|| self.render_sidebar(window, cx));
 
         h_flex()
+            .track_focus(&self.root_focus)
             .key_context(APP_CONTEXT)
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
             .on_action(cx.listener(|this, _: &CycleMode, _, cx| this.cycle_mode(cx)))

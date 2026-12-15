@@ -477,6 +477,11 @@ impl AgentexApp {
             self.close_side(window, cx);
         } else {
             self.show_side_tab(self.side.tab, cx);
+            // Over the whole panel it hides the composer: take the keys, so
+            // typing can't go to a prompt nobody sees.
+            if self.drawer_fit(window) == Some(DrawerFit::Over) {
+                window.focus(&self.side_focus, cx);
+            }
         }
     }
 
@@ -566,6 +571,8 @@ impl AgentexApp {
         }
         if shows {
             window.focus(&self.side_focus, cx);
+        } else if self.settings.is_some() {
+            window.focus(&self.root_focus, cx);
         } else {
             self.input.update(cx, |s, cx| s.focus(window, cx));
         }
