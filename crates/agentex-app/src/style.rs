@@ -137,6 +137,9 @@ pub struct Palette {
     pub ember_soft: Hsla,
     /// In review, checks passing, added lines.
     pub success: Hsla,
+    /// Behind an added line; the diff view tints its lines from `success`
+    /// itself, so this is kept for the token set's sake.
+    #[allow(dead_code)]
     pub success_soft: Hsla,
     /// Merged worktrees: the merge icon only.
     pub merged: Hsla,
@@ -279,23 +282,6 @@ impl Palette {
         }
     }
 
-    /// The composer's ring while it has focus: `hairline-strong`, no glow.
-    pub fn raised_focus_shadow(&self) -> Vec<BoxShadow> {
-        if self.dark {
-            vec![
-                inset(1., 0., white(0.05)),
-                layer(0., 0., 1., self.hairline_strong),
-                layer(2., 10., 0., black(0.3)),
-            ]
-        } else {
-            vec![
-                layer(0., 0., 1., self.hairline_strong),
-                layer(1., 2., 0., black(0.04)),
-                layer(4., 14., 0., black(0.05)),
-            ]
-        }
-    }
-
     /// `shadow-overlay`: menus and popovers.
     pub fn overlay_shadow(&self) -> Vec<BoxShadow> {
         if self.dark {
@@ -321,11 +307,6 @@ impl Palette {
         }
     }
 
-    /// A hovered control's ring.
-    pub fn control_hover_shadow(&self) -> Vec<BoxShadow> {
-        vec![inset(0., 1., self.hairline_strong)]
-    }
-
     /// `shadow-primary`: the sheen that makes an ink fill read as a key.
     pub fn primary_shadow(&self) -> Vec<BoxShadow> {
         if self.dark {
@@ -341,11 +322,6 @@ impl Palette {
                 layer(1., 2., 0., black(0.25)),
             ]
         }
-    }
-
-    /// `shadow-focus`: a gap in the panel colour, then a solid ember ring.
-    pub fn focus_shadow(&self) -> Vec<BoxShadow> {
-        vec![layer(0., 0., 4., self.ember), layer(0., 0., 2., self.panel)]
     }
 
     /// A hairline ring drawn inside: code blocks, inline code, badges, kbd.

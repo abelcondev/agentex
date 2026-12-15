@@ -2147,7 +2147,7 @@ impl AgentexApp {
                         .child(
                             div()
                                 .font_family(fonts::mono())
-                                .text_size(px(11.5))
+                                .type_style(style::CODE_INLINE)
                                 .max_w(px(220.))
                                 .truncate()
                                 .child(header.branch.clone()),

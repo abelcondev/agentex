@@ -12,7 +12,7 @@ use gpui_kit::component::{
 
 use super::*;
 use crate::icons::Lucide;
-use crate::style::Palette;
+use crate::style::{Palette, TypeExt};
 
 /// An image waiting in the composer to go with the next prompt.
 pub(crate) struct Attached {
@@ -228,8 +228,7 @@ impl AgentexApp {
                 .child(
                     div()
                         .pb_8()
-                        .text_3xl()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .type_style(style::DISPLAY)
                         .child(greeting(chrono::Timelike::hour(&chrono::Local::now()))),
                 )
                 .child(
