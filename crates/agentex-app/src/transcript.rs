@@ -302,8 +302,9 @@ impl DiffView {
         div()
             .w_full()
             .h(row * self.rows.min(MAX_DIFF_ROWS) as f32 + px(12.))
-            .rounded_md()
+            .rounded(style::RADIUS_MD)
             .overflow_hidden()
+            .bg(style::palette(cx).sunken)
             .border_1()
             .border_color(cx.theme().border)
             .child(
@@ -494,22 +495,16 @@ fn tool_verb(name: &str, done: bool) -> &str {
     if done { past } else { now }
 }
 
-/// The icon and color of a file by its extension, as ZCode tints them.
-fn file_icon(path: &str) -> (Lucide, Hsla) {
+/// The icon of a file by its extension. Drawn in `muted`: chrome carries no
+/// colour, only code and status do.
+fn file_icon(path: &str) -> Lucide {
     let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-    let color = |hex: u32| -> Hsla { gpui::rgb(hex).into() };
     match ext.as_str() {
-        "json" | "toml" | "yaml" | "yml" | "lock" => (Lucide::Braces, color(0xf59e0b)),
-        "md" | "mdx" | "txt" => (Lucide::Info, color(0x3b82f6)),
-        "rs" => (Lucide::FileCode, color(0xf97316)),
-        "ts" | "tsx" => (Lucide::FileCode, color(0x3b82f6)),
-        "js" | "jsx" | "mjs" | "cjs" => (Lucide::FileCode, color(0xeab308)),
-        "py" => (Lucide::FileCode, color(0x60a5fa)),
-        "go" => (Lucide::FileCode, color(0x22d3ee)),
-        "html" | "css" | "scss" | "swift" | "kt" | "java" | "c" | "h" | "cpp" | "sh" => {
-            (Lucide::FileCode, color(0xa78bfa))
-        }
-        _ => (Lucide::FileText, color(0x9ca3af)),
+        "json" | "toml" | "yaml" | "yml" | "lock" => Lucide::Braces,
+        "md" | "mdx" | "txt" => Lucide::FileText,
+        "rs" | "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "py" | "go" | "html" | "css"
+        | "scss" | "swift" | "kt" | "java" | "c" | "h" | "cpp" | "sh" => Lucide::FileCode,
+        _ => Lucide::File,
     }
 }
 
@@ -604,11 +599,11 @@ impl AgentexApp {
             .gap_1()
             .pb_2()
             .border_b_1()
-            .border_color(p.border)
+            .border_color(p.hairline)
             .cursor_pointer()
             .text_sm()
             .text_color(p.muted)
-            .hover(|d| d.text_color(p.text))
+            .hover(|d| d.text_color(p.ink))
             .child(label)
             .child(
                 Icon::new(if open {
@@ -669,7 +664,7 @@ impl AgentexApp {
                     .cursor_pointer()
                     .text_sm()
                     .text_color(p.muted)
-                    .hover(|d| d.text_color(p.text))
+                    .hover(|d| d.text_color(p.ink))
                     .child(Icon::new(Lucide::Terminal).small())
                     .child(summary)
                     .when(failed && !open, |row| {
@@ -694,7 +689,7 @@ impl AgentexApp {
                         .pl_4()
                         .gap_2()
                         .border_l_1()
-                        .border_color(p.border)
+                        .border_color(p.hairline)
                         .children(range.map(|ix| self.render_item(ix, &items[ix], cx))),
                 )
             })
@@ -722,7 +717,17 @@ impl AgentexApp {
                     .w_full()
                     .gap_1()
                     .group(group.clone())
-                    .child(TextView::new(view).selectable(true))
+                    .child(
+                        div()
+                            .text_color(p.ink_2)
+                            .text_size(style::PROSE.size)
+                            .line_height(style::PROSE.line)
+                            .child(
+                                TextView::new(view)
+                                    .style(style::text_view_style(&p))
+                                    .selectable(true),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .gap_0p5()
@@ -833,23 +838,25 @@ impl AgentexApp {
                             .child(tool_verb(name, done).to_string()),
                     );
                 if file {
-                    let (icon, tint) = file_icon(summary);
+                    let icon = file_icon(summary);
                     let path = PathBuf::from(summary);
-                    row = row.child(Icon::new(icon).small().text_color(tint)).child(
-                        div()
-                            .id(("tool-path", ix))
-                            .min_w_0()
-                            .truncate()
-                            .hover(|d| d.underline())
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Open in the side pane").build(window, cx)
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.open_file(&path, cx);
-                            }))
-                            .child(summary.clone()),
-                    );
+                    row = row
+                        .child(Icon::new(icon).small().text_color(p.muted))
+                        .child(
+                            div()
+                                .id(("tool-path", ix))
+                                .min_w_0()
+                                .truncate()
+                                .hover(|d| d.underline())
+                                .tooltip(|window, cx| {
+                                    Tooltip::new("Open in the side pane").build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_file(&path, cx);
+                                }))
+                                .child(summary.clone()),
+                        );
                 } else if !summary.is_empty() {
                     row = row.child(
                         div()
@@ -963,7 +970,7 @@ impl AgentexApp {
                                 .flex_none()
                                 .text_xs()
                                 .text_color(p.faint)
-                                .hover(|d| d.text_color(p.text))
+                                .hover(|d| d.text_color(p.ink))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -1108,10 +1115,13 @@ impl AgentexApp {
                 col.child(
                     div()
                         .max_w(relative(0.8))
-                        .px_4()
-                        .py_2p5()
-                        .rounded(px(18.))
+                        .px(px(14.))
+                        .py(px(9.))
+                        .rounded(style::RADIUS_XL)
                         .bg(p.bubble)
+                        .text_color(p.ink)
+                        .text_size(style::PROSE.size)
+                        .line_height(style::PROSE.line)
                         .child(text.clone()),
                 )
             })
@@ -1363,10 +1373,13 @@ fn output_box_with_cap(
     let row = cx.theme().mono_font_size * 1.6;
     let box_ = div()
         .w_full()
-        .p_2()
-        .rounded_lg()
-        .bg(p.surface)
-        .text_xs()
+        .px_3()
+        .py_2()
+        .rounded(style::RADIUS_MD)
+        .bg(p.sunken)
+        .border_1()
+        .border_color(p.hairline)
+        .text_size(px(12.))
         .font_family(cx.theme().mono_font_family.clone())
         .text_color(if error { cx.theme().danger } else { p.muted })
         .child(text.to_string());

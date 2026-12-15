@@ -4,6 +4,7 @@ mod attention;
 mod bell;
 mod cards;
 mod composer;
+mod fonts;
 mod icons;
 mod issues;
 mod keep_current;
@@ -67,7 +68,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use tokio::sync::oneshot;
 
-use crate::style::Palette;
+use crate::style::{Palette, TypeExt};
 use crate::transcript::StatusItem;
 use agentex_core::status::StatusReport;
 use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
@@ -1939,7 +1940,7 @@ impl AgentexApp {
                                     .id("dirty-dot")
                                     .size(px(6.))
                                     .rounded_full()
-                                    .bg(p.warning)
+                                    .bg(p.muted)
                                     .tooltip(|window, cx| {
                                         Tooltip::new("Uncommitted changes").build(window, cx)
                                     }),
@@ -2089,11 +2090,8 @@ impl AgentexApp {
         let saved = self.sessions.iter().any(|s| s.id == self.session_id);
         let (id, cwd) = (self.session_id.clone(), self.cwd.clone());
         let running = self.running;
-        let menu = Button::new("session-menu")
-            .ghost()
-            .small()
-            .icon(IconName::Ellipsis)
-            .dropdown_menu(move |menu, _, _| {
+        let menu = sidebar::icon_button("session-menu", IconName::Ellipsis, "More").dropdown_menu(
+            move |menu, _, _| {
                 let (rename, fork) = (this.clone(), this.clone());
                 let (rename_id, fork_id, copy_id) = (id.clone(), id.clone(), id.clone());
                 let cwd = cwd.clone();
@@ -2128,7 +2126,8 @@ impl AgentexApp {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()))
                         }),
                 )
-            });
+            },
+        );
         let header = self
             .git_header
             .as_ref()
@@ -2138,19 +2137,23 @@ impl AgentexApp {
             Button::new("header-git")
                 .ghost()
                 .small()
+                .rounded(style::RADIUS_SM)
+                .h(style::BUTTON_SM_HEIGHT)
                 .child(
                     h_flex()
-                        .gap_1()
+                        .gap(px(6.))
+                        .text_color(p.muted)
                         .child(Icon::new(icons::Lucide::GitBranch).xsmall())
                         .child(
                             div()
-                                .text_xs()
+                                .font_family(fonts::mono())
+                                .type_style(style::CODE_INLINE)
                                 .max_w(px(220.))
                                 .truncate()
                                 .child(header.branch.clone()),
                         )
                         .when(header.dirty == Some(true), |d| {
-                            d.child(div().size(px(6.)).rounded_full().bg(p.warning))
+                            d.child(div().size(px(6.)).rounded_full().bg(p.muted))
                         }),
                 )
                 .tooltip("Branches and worktrees (read only)")
@@ -2181,10 +2184,12 @@ impl AgentexApp {
                 .id("session-header")
                 .h(style::HEADER_HEIGHT)
                 .flex_none()
-                .px_4()
-                .gap_2()
+                .pl_5()
+                .pr_3()
+                .gap(px(10.))
+                .bg(p.panel)
                 .border_b_1()
-                .border_color(p.border),
+                .border_color(p.hairline),
             cx,
         )
         .when(!self.sidebar_open, |row| {
@@ -2199,22 +2204,35 @@ impl AgentexApp {
                 .info(&self.cwd)
                 .filter(|f| f.linked.is_some() && self.settings.is_none())
                 .map(|f| {
-                    Button::new("header-back-local")
-                        .ghost()
-                        .small()
-                        .icon(IconName::ArrowLeft)
-                        .label(sidebar::folder_name(&f.project_cwd))
-                        .tooltip("The project's local chat")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.open_local_chat(window, cx)),
-                        )
+                    // A crumb back to the project.
+                    h_flex().child(
+                        h_flex()
+                            .id("header-back-local")
+                            .ml(px(-6.))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .gap(px(6.))
+                            .rounded(style::RADIUS_SM)
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .text_color(p.muted)
+                            .hover(|d| d.bg(p.hover).text_color(p.ink))
+                            .child(Icon::new(IconName::ArrowLeft).xsmall())
+                            .child(sidebar::folder_name(&f.project_cwd))
+                            .tooltip(|window, cx| {
+                                Tooltip::new("The project's local chat").build(window, cx)
+                            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_local_chat(window, cx)),
+                            ),
+                    )
                 }),
         )
         .child(
             div()
                 .id("header-folder")
                 .flex_none()
-                .text_color(p.muted)
+                .text_color(p.faint)
                 .child(
                     Icon::new(if self.settings.is_some() {
                         IconName::Settings
@@ -2234,7 +2252,8 @@ impl AgentexApp {
                 div()
                     .min_w_0()
                     .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .type_style(style::TITLE)
+                    .text_color(p.ink)
                     .child(title),
             ),
         })
@@ -2332,7 +2351,7 @@ impl Render for AgentexApp {
                 .min_h_0()
                 .w_full()
                 .border_t_1()
-                .border_color(p.border)
+                .border_color(p.hairline)
                 .child(view.clone())
                 .into_any_element(),
             None if self.side.open => {
@@ -2444,8 +2463,8 @@ impl Render for AgentexApp {
                 }),
             )
             .size_full()
-            .bg(p.window)
-            .text_color(p.text)
+            .bg(p.canvas)
+            .text_color(p.ink)
             .children(sidebar)
             .child(
                 div()
@@ -2456,12 +2475,19 @@ impl Render for AgentexApp {
                     .pr(style::PANEL_INSET)
                     .when(!self.sidebar_open, |d| d.pl(style::PANEL_INSET))
                     .child(
+                        // The panel: inset 4px, `radius-lg`, a hairline
+                        // ring as a shadow instead of a border.
                         v_flex()
                             .size_full()
                             .bg(p.panel)
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(p.border)
+                            .rounded(style::RADIUS_LG)
+                            .shadow(vec![BoxShadow {
+                                color: p.hairline,
+                                offset: point(px(0.), px(0.)),
+                                blur_radius: px(0.),
+                                spread_radius: px(1.),
+                                inset: false,
+                            }])
                             .overflow_hidden()
                             .child(self.render_header(cx))
                             .child(main),
@@ -2494,6 +2520,7 @@ fn main() {
         .with_assets(icons::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            fonts::register(cx);
             bind_keys(cx);
             terminal::bind_keys(cx);
             let options = WindowOptions {

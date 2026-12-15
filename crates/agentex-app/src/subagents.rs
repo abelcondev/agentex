@@ -19,13 +19,12 @@ use gpui_kit::component::{
     Icon, WindowExt as _,
     button::ButtonVariant,
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
-    spinner::Spinner,
 };
 
 use super::*;
 use crate::icons::Lucide;
 use crate::sidebar::{RowMenu, Sections, WorktreeGroup, folder_name};
-use crate::style::{self, Palette};
+use crate::style::{self, Palette, TypeExt};
 
 /// How a subagent's worktree folder is named, before its id.
 const FOLDER_PREFIX: &str = "agent-";
@@ -723,13 +722,15 @@ impl AgentexApp {
             .group(group.clone())
             .relative()
             .w_full()
-            .h(px(32.))
-            .pl(px(14.))
-            .pr_1()
+            .h(style::ROW_HEIGHT)
+            .pl(px(8.))
+            .pr(px(10.))
             .gap_2()
-            .rounded_lg()
+            .rounded(style::RADIUS_SM)
+            .type_style(style::UI)
+            .text_color(p.ink_2)
             .when(task.is_some(), |d| d.cursor_pointer())
-            .when(selected, |d| d.bg(p.selected))
+            .when(selected, |d| d.bg(p.selected).text_color(p.ink))
             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
             .child(subagent_mark(state, p))
             .child(
@@ -737,15 +738,14 @@ impl AgentexApp {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
-                    .when(state == SubagentState::Stopped, |d| d.text_color(p.muted))
+                    .when(state == SubagentState::Stopped, |d| d.text_color(p.faint))
                     .child(title),
             )
             .child(
                 h_flex()
                     .flex_none()
                     .gap_2()
-                    .text_xs()
+                    .type_style(style::CAPTION)
                     .text_color(p.faint)
                     .group_hover(group.clone(), |s| s.invisible())
                     .child(Icon::new(Lucide::Sparkles).xsmall())
@@ -788,26 +788,13 @@ impl AgentexApp {
 
 /// A subagent's state: a spinner while it works, else an icon.
 fn subagent_mark(state: SubagentState, p: &Palette) -> AnyElement {
-    let mark = match state {
-        SubagentState::Working => Spinner::new().xsmall().color(p.warning).into_any_element(),
-        s => {
-            let (icon, color) = match s {
-                SubagentState::Done => (Lucide::CircleCheck, p.info),
-                SubagentState::Failed => (Lucide::CircleAlert, p.danger),
-                _ => (Lucide::Circle, p.faint),
-            };
-            Icon::new(icon)
-                .xsmall()
-                .text_color(color)
-                .into_any_element()
-        }
+    let (icon, color) = match state {
+        SubagentState::Working => return crate::sidebar::working_mark(p),
+        SubagentState::Done => (Lucide::CircleCheck, p.success),
+        SubagentState::Failed => (Lucide::X, p.danger),
+        _ => (Lucide::Pause, p.faint),
     };
-    h_flex()
-        .size(px(14.))
-        .flex_none()
-        .justify_center()
-        .child(mark)
-        .into_any_element()
+    crate::sidebar::mark_box(Icon::new(icon).small().text_color(color))
 }
 
 #[cfg(test)]

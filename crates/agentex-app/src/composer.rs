@@ -12,7 +12,7 @@ use gpui_kit::component::{
 
 use super::*;
 use crate::icons::Lucide;
-use crate::style::Palette;
+use crate::style::{Palette, TypeExt};
 
 /// An image waiting in the composer to go with the next prompt.
 pub(crate) struct Attached {
@@ -228,8 +228,7 @@ impl AgentexApp {
                 .child(
                     div()
                         .pb_8()
-                        .text_3xl()
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .type_style(style::DISPLAY)
                         .child(greeting(chrono::Timelike::hour(&chrono::Local::now()))),
                 )
                 .child(
@@ -269,11 +268,11 @@ impl AgentexApp {
                             .child(
                                 v_flex()
                                     .w_full()
-                                    .max_w(style::CONTENT_WIDTH)
+                                    .max_w(style::CONTENT_WIDTH + px(64.))
                                     .mx_auto()
-                                    .px_6()
+                                    .px_8()
                                     .py_6()
-                                    .gap_4()
+                                    .gap_5()
                                     .children(rows),
                             ),
                     )
@@ -288,10 +287,11 @@ impl AgentexApp {
                                 .child(
                                     Button::new("scroll-to-bottom")
                                         .icon(IconName::ArrowDown)
-                                        .with_size(px(32.))
-                                        .rounded(ButtonRounded::Size(px(16.)))
-                                        .outline()
-                                        .bg(p.panel)
+                                        .with_size(px(30.))
+                                        .rounded(ButtonRounded::Size(px(15.)))
+                                        .ghost()
+                                        .bg(p.raised)
+                                        .shadow(p.raised_shadow())
                                         .tooltip("Scroll to bottom")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.scroll.scroll_to_bottom();
@@ -304,9 +304,9 @@ impl AgentexApp {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(style::CONTENT_WIDTH)
+                    .max_w(style::CONTENT_WIDTH + px(64.))
                     .mx_auto()
-                    .px_6()
+                    .px_8()
                     .pb_4()
                     .gap_2()
                     .children(self.render_todos(cx))
@@ -322,7 +322,8 @@ impl AgentexApp {
             .into_any_element()
     }
 
-    /// ZCode's composer: a rounded card with the prompt and, under it, the
+    /// The composer: a `raised` card (`radius-xl`, `shadow-raised`, no
+    /// border) with the prompt and, under it, the
     /// attach button, mode, context use, model and send. On the home
     /// screen a strip on top picks the project.
     fn render_composer(
@@ -340,11 +341,9 @@ impl AgentexApp {
         };
         let card = v_flex()
             .w_full()
-            .rounded(px(24.))
+            .rounded(style::RADIUS_XL)
             .bg(p.raised)
-            .border_1()
-            .border_color(p.border)
-            .overflow_hidden()
+            .shadow(p.raised_shadow())
             .drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths, window, cx)
@@ -352,12 +351,12 @@ impl AgentexApp {
             .when(home, |card| card.child(self.render_project_strip(&p, cx)))
             .child(
                 v_flex()
-                    .px_3()
-                    .pt_3()
+                    .px_2()
+                    .pt(px(14.))
                     .pb_2()
-                    .gap_2()
+                    .gap(px(10.))
                     .children(self.render_attachments(cx))
-                    .child(div().px_1().child(
+                    .child(div().px_2().text_size(px(14.)).line_height(px(22.)).child(
                         Textarea::new(&self.input).appearance(false).on_paste(
                             move |item, _, cx| {
                                 this.update(cx, |this, cx| this.paste(item, cx))
@@ -448,7 +447,7 @@ impl AgentexApp {
             .py_1p5()
             .gap_2()
             .border_b_1()
-            .border_color(p.border)
+            .border_color(p.hairline)
             .child(picker)
     }
 
@@ -463,13 +462,12 @@ impl AgentexApp {
         let this = cx.entity().downgrade();
         let mode = self.mode;
         let (title, _, icon) = mode_info(mode);
-        let mode_menu = Button::new("mode")
-            .ghost()
-            .small()
+        let mode_menu = chip(Button::new("mode"))
             .icon(icon)
             .when(!narrow, |b| b.label(title))
             .dropdown_caret(!narrow)
-            .when(mode == Mode::Bypass, |b| b.text_color(p.warning))
+            // Tool calls run without asking: keep that in sight.
+            .when(mode == Mode::Bypass, |b| b.text_color(p.ember))
             .tooltip(format!("{title} — Permission mode (Shift+Tab)"))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let this = this.clone();
@@ -503,9 +501,7 @@ impl AgentexApp {
         let efforts = self.provider.efforts();
         let current_effort = self.provider.effort.clone();
         let model_menu = shrink_button(
-            Button::new("model")
-                .ghost()
-                .small()
+            chip(Button::new("model"))
                 .icon(Lucide::Brain)
                 .when(!narrow, |b| b.label(&model_label))
                 .dropdown_caret(!narrow)
@@ -551,7 +547,7 @@ impl AgentexApp {
                 .child(
                     Icon::new(Lucide::CircleGauge)
                         .xsmall()
-                        .text_color(if pct >= 80. { p.warning } else { p.muted }),
+                        .text_color(if pct >= 80. { p.ember } else { p.muted }),
                 )
                 .tooltip(move |window, cx| {
                     Tooltip::new(format!("Context: {:.0}% used", pct)).build(window, cx)
@@ -567,7 +563,7 @@ impl AgentexApp {
                         ProgressCircle::new("context-ring")
                             .value(pct)
                             .size(px(16.))
-                            .color(if pct >= 80. { p.warning } else { p.muted }),
+                            .color(if pct >= 80. { p.ember } else { p.muted }),
                     ),
                 )
                 .content(move |_, _, cx| context_card(&info, cx))
@@ -580,7 +576,8 @@ impl AgentexApp {
             // ZCode's stop: a small filled square in the round button.
             div()
                 .id("stop")
-                .size(px(32.))
+                .size(style::BUTTON_HEIGHT)
+                .shadow(p.primary_shadow())
                 .flex_none()
                 .flex()
                 .items_center()
@@ -589,7 +586,7 @@ impl AgentexApp {
                 .cursor_pointer()
                 .bg(p.primary)
                 .hover(|d| d.opacity(0.9))
-                .child(div().size(px(10.)).rounded(px(2.)).bg(p.primary_text))
+                .child(div().size(px(10.)).rounded(px(2.)).bg(p.on_primary))
                 // Read on hover: Claude Code's background tasks start and
                 // end without a redraw of the composer.
                 .tooltip(move |window, cx| {
@@ -600,9 +597,10 @@ impl AgentexApp {
         } else {
             Button::new("send")
                 .icon(IconName::ArrowUp)
-                .rounded(ButtonRounded::Size(px(16.)))
-                .with_size(px(32.))
+                .rounded(ButtonRounded::Size(px(15.)))
+                .with_size(style::BUTTON_HEIGHT)
                 .primary()
+                .shadow(p.primary_shadow())
                 .when(!can_send, |b| b.opacity(0.5))
                 .tooltip(if self.running {
                     "Send (it waits for the running turn, or guides it)"
@@ -615,7 +613,7 @@ impl AgentexApp {
         h_flex()
             .w_full()
             .min_w_0()
-            .gap_1()
+            .gap(px(2.))
             .child(
                 sidebar::icon_button("attach", IconName::Plus, "Attach images or files")
                     .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
@@ -790,6 +788,19 @@ pub(crate) fn model_menu(
 /// Lets a labelled button give up width (its label ellipsizes) so the send
 /// button stays visible. A narrow, icon-only button keeps its full size:
 /// shrinking it would clip its dropdown caret.
+/// A chip in the composer's bar: a 26px ghost button, `radius-sm`, its label
+/// in `label` type and `muted`.
+pub(crate) fn chip(button: Button) -> Button {
+    button
+        .ghost()
+        .xsmall()
+        .rounded(style::RADIUS_SM)
+        .h(style::BUTTON_SM_HEIGHT)
+        .px_2()
+        .text_size(style::LABEL.size)
+        .font_weight(style::LABEL.weight)
+}
+
 fn shrink_button(button: impl IntoElement, narrow: bool) -> Div {
     if narrow {
         return div().flex_none().child(button);
@@ -819,15 +830,14 @@ impl ContextInfo {
     }
 }
 
-/// ZCode's `usage-chart-1` (theme-zai-dark / -light).
+/// The usage bar's fill: ink, since chrome carries no colour.
 fn chart_color(dark: bool) -> Hsla {
-    rgb(if dark { 0x4099ff } else { 0x0b7fff }).into()
+    style::palette_for(dark).ink_2
 }
 
-/// The color of the `i`th largest source: ZCode's chart color mixed into
-/// the surface, fainter for each smaller one.
+/// The color of the `i`th largest source: ink, fainter for each smaller one.
 fn source_color(i: usize, dark: bool) -> Hsla {
-    const MIX: [f32; 5] = [1., 0.78, 0.58, 0.42, 0.28];
+    const MIX: [f32; 5] = [1., 0.72, 0.5, 0.34, 0.22];
     chart_color(dark).opacity(MIX[i.min(MIX.len() - 1)])
 }
 
@@ -849,7 +859,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
             .child(
                 div()
                     .font_family(mono.clone())
-                    .text_color(p.text)
+                    .text_color(p.ink)
                     .child(value),
             )
     };
@@ -858,7 +868,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
         .w_full()
         .rounded_full()
         .overflow_hidden()
-        .bg(p.surface)
+        .bg(p.sunken)
         .child(
             h_flex()
                 .h_full()
@@ -884,7 +894,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
                             .flex_none()
                             .rounded(px(2.))
                             .border_1()
-                            .border_color(p.border)
+                            .border_color(p.hairline)
                             .bg(source_color(i, dark)),
                     )
                     .child(div().text_color(p.muted).child(source.label()))
@@ -892,7 +902,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
                     .child(
                         div()
                             .font_family(mono.clone())
-                            .text_color(p.text)
+                            .text_color(p.ink)
                             .child(percent(*share)),
                     )
             }));
@@ -903,7 +913,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
             .gap(px(6.))
             .pt_3()
             .border_t_1()
-            .border_color(p.border)
+            .border_color(p.hairline)
     };
     // The popover adds its own 12px padding: 320px wide in all, as ZCode.
     v_flex()
@@ -919,7 +929,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(p.text)
+                                .text_color(p.ink)
                                 .child("Context window"),
                         )
                         .child(div().flex_1())
@@ -957,7 +967,7 @@ fn context_card(info: &ContextInfo, cx: &App) -> Div {
                         div()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.text)
+                            .text_color(p.ink)
                             .child("Session tokens"),
                     )
                     .child(row("Input".into(), compact(u.input_tokens)))

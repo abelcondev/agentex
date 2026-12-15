@@ -583,7 +583,7 @@ impl Render for TerminalView {
             .when_some(cursor, |grid, c| {
                 let left = cell_width * c.col as f32;
                 let top = LINE_HEIGHT * c.row as f32;
-                let ink = p.text;
+                let ink = p.ink;
                 let mark = div().absolute().left(left).top(top);
                 let mark = match (focused, c.shape) {
                     (false, _) | (true, CursorShape::HollowBlock) => mark
@@ -628,7 +628,7 @@ impl Render for TerminalView {
             .font_family(cx.theme().mono_font_family.clone())
             .text_size(FONT_SIZE)
             .line_height(LINE_HEIGHT)
-            .text_color(p.text)
+            .text_color(p.ink)
             .when_some(self.error.clone(), |col, error| {
                 col.child(div().p_2().text_color(p.danger).child(error))
             })

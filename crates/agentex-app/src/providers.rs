@@ -662,19 +662,19 @@ impl ProvidersPage {
         cx.notify();
     }
 
-    /// Green when the provider can be used, orange when it needs a key or a
+    /// Green when the provider can be used, ember when it needs a key or a
     /// sign-in, grey while that is unknown.
     fn status_color(&self, p: &ProviderConfig, pal: &Palette) -> Hsla {
         if p.is_subscription() {
             match self.status_of(p.api) {
                 None => pal.faint,
                 Some(s) if s.logged_in => pal.success,
-                Some(_) => pal.warning,
+                Some(_) => pal.ember,
             }
         } else if p.has_key_source() {
             pal.success
         } else {
-            pal.warning
+            pal.ember
         }
     }
 
@@ -707,7 +707,7 @@ impl ProvidersPage {
             .p_2()
             .gap_0p5()
             .border_r_1()
-            .border_color(pal.border)
+            .border_color(pal.hairline)
             .child(heading("Providers"))
             .children(built_in)
             .when(!custom.is_empty(), |d| {
@@ -735,7 +735,7 @@ impl ProvidersPage {
             .rounded_md()
             .border_1()
             .border_color(if selected {
-                pal.border_hover
+                pal.hairline_strong
             } else {
                 transparent_black()
             })
@@ -782,12 +782,11 @@ impl ProvidersPage {
                 .id(id)
                 .gap_3()
                 .p_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(pal.border)
+                .rounded(style::RADIUS_LG)
                 .bg(pal.raised)
+                .shadow(pal.raised_shadow())
                 .cursor_pointer()
-                .hover(|d| d.border_color(pal.border_hover))
+                .hover(|d| d.border_color(pal.hairline_strong))
                 .child(plus_badge(pal))
                 .child(
                     v_flex()
@@ -958,7 +957,7 @@ impl ProvidersPage {
                 div()
                     .id("get-api-key")
                     .text_sm()
-                    .text_color(pal.text)
+                    .text_color(pal.ink)
                     .cursor_pointer()
                     .hover(|d| d.underline())
                     .child("Get API key")
@@ -1082,7 +1081,7 @@ impl ProvidersPage {
                         .gap_2()
                         .px_3()
                         .py_2()
-                        .when(shown > 0, |d| d.border_t_1().border_color(pal.border))
+                        .when(shown > 0, |d| d.border_t_1().border_color(pal.hairline))
                         .hover(|d| d.bg(pal.hover))
                         .child(
                             Switch::new(("model-switch", ix))
@@ -1239,9 +1238,10 @@ impl ProvidersPage {
             .when(!rows.is_empty(), |d| {
                 d.child(
                     v_flex()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(pal.border)
+                        .rounded(style::RADIUS_LG)
+                        .overflow_hidden()
+                        .bg(pal.raised)
+                        .shadow(pal.raised_shadow())
                         .children(rows),
                 )
             })
@@ -1283,10 +1283,9 @@ impl ProvidersPage {
         h_flex()
             .gap_3()
             .p_4()
-            .rounded_lg()
-            .border_1()
-            .border_color(pal.border)
+            .rounded(style::RADIUS_LG)
             .bg(pal.raised)
+            .shadow(pal.raised_shadow())
             .child(
                 v_flex()
                     .flex_1()
@@ -1306,7 +1305,7 @@ impl ProvidersPage {
                                 match status {
                                     None => pal.faint,
                                     Some(_) if ok => pal.success,
-                                    Some(_) => pal.warning,
+                                    Some(_) => pal.ember,
                                 },
                             ))
                             .child(
@@ -1314,7 +1313,7 @@ impl ProvidersPage {
                                     .flex_1()
                                     .min_w_0()
                                     .text_sm()
-                                    .text_color(if ok { pal.muted } else { pal.warning })
+                                    .text_color(if ok { pal.muted } else { pal.ember })
                                     .child(text),
                             ),
                     )
@@ -1354,33 +1353,9 @@ impl ProvidersPage {
     }
 }
 
-/// A provider's mark: its initial on a tile, in the brand's color for the
-/// built-ins.
+/// A provider's mark: a mono monogram, never a brand colour or logo.
 fn badge(name: &str, pal: &Palette) -> AnyElement {
-    let white: Hsla = hsla(0., 0., 1., 1.);
-    let (bg, fg): (Hsla, Hsla) = match name {
-        "deepseek" => (rgb(0x4d6bfe).into(), white),
-        "claude-code" => (rgb(0xd97757).into(), white),
-        "antigravity" => (rgb(0x4285f4).into(), white),
-        _ => (pal.surface, pal.text),
-    };
-    let initial = name
-        .chars()
-        .next()
-        .map_or_else(|| "?".to_string(), |c| c.to_uppercase().to_string());
-    div()
-        .size(px(22.))
-        .flex_none()
-        .rounded_md()
-        .bg(bg)
-        .text_color(fg)
-        .text_xs()
-        .font_weight(FontWeight::BOLD)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(initial)
-        .into_any_element()
+    crate::sidebar::monogram(name, px(22.), pal).into_any_element()
 }
 
 fn plus_badge(pal: &Palette) -> AnyElement {
@@ -1388,11 +1363,11 @@ fn plus_badge(pal: &Palette) -> AnyElement {
         .size(px(22.))
         .flex_none()
         .rounded_md()
-        .bg(pal.surface)
+        .bg(pal.sunken)
         .flex()
         .items_center()
         .justify_center()
-        .child(Icon::new(IconName::Plus).xsmall().text_color(pal.text))
+        .child(Icon::new(IconName::Plus).xsmall().text_color(pal.ink))
         .into_any_element()
 }
 
@@ -1400,11 +1375,10 @@ fn chip(text: &'static str, pal: &Palette) -> impl IntoElement {
     div()
         .flex_none()
         .px_1p5()
-        .rounded_sm()
-        .border_1()
-        .border_color(pal.border)
-        .text_xs()
-        .text_color(pal.muted)
+        .rounded(style::RADIUS_SM)
+        .shadow(pal.hairline_ring())
+        .text_size(style::LABEL.size)
+        .text_color(pal.ink_2)
         .child(text)
 }
 
@@ -1467,9 +1441,9 @@ impl Render for ProvidersPage {
                     .w_full()
                     .items_stretch()
                     .min_h(px(520.))
-                    .rounded_xl()
-                    .border_1()
-                    .border_color(pal.border)
+                    .rounded(style::RADIUS_LG)
+                    .bg(pal.raised)
+                    .shadow(pal.raised_shadow())
                     .child(list)
                     .child(div().flex_1().min_w_0().p_5().child(pane)),
             )

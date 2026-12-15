@@ -445,7 +445,7 @@ impl SettingsView {
             .p_2()
             .gap_0p5()
             .border_r_1()
-            .border_color(p.border)
+            .border_color(p.hairline)
             .children(Group::ALL.into_iter().enumerate().map(|(gix, group)| {
                 v_flex()
                     .w_full()
@@ -465,16 +465,18 @@ impl SettingsView {
                         h_flex()
                             .id(("settings-section", s as usize))
                             .w_full()
-                            .h(px(32.))
-                            .px_2()
+                            .h(style::ROW_HEIGHT)
+                            .pl(px(8.))
+                            .pr(px(10.))
                             .gap_2()
-                            .rounded_lg()
+                            .rounded(style::RADIUS_SM)
                             .cursor_pointer()
-                            .text_sm()
+                            .text_size(style::UI.size)
+                            .text_color(if selected { p.ink } else { p.ink_2 })
                             .when(selected, |d| d.bg(p.selected))
                             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
                             .child(s.icon().small().text_color(if selected {
-                                p.text
+                                p.ink
                             } else {
                                 p.muted
                             }))
@@ -579,7 +581,7 @@ impl SettingsView {
                         .child(div().text_xs().text_color(p.muted).child(text)),
                 )
                 .when(selected, |r| {
-                    r.child(Icon::new(IconName::Check).small().text_color(p.text))
+                    r.child(Icon::new(IconName::Check).small().text_color(p.ink))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_default_mode(m, cx)))
         }));
@@ -664,7 +666,7 @@ impl SettingsView {
                     Scope::Project => "This project's rules couldn't be read.",
                 }
                 .to_string(),
-                p.warning,
+                p.ember,
             ),
             Ok(saved) => {
                 let n = saved_rule_count(saved);
@@ -813,7 +815,7 @@ impl SettingsView {
                                     p.success,
                                     format!("{tools} tool{}", if *tools == 1 { "" } else { "s" }),
                                 ),
-                                Some(ServerState::Starting) => (p.warning, "starting".into()),
+                                Some(ServerState::Starting) => (p.muted, "starting".into()),
                                 Some(ServerState::Failed(e)) => (p.danger, first_line(e)),
                                 None => (p.faint, "not started".into()),
                             };
@@ -1031,7 +1033,7 @@ impl SettingsView {
                                     .child(
                                         div()
                                             .text_xs()
-                                            .text_color(if trusted { p.muted } else { p.warning })
+                                            .text_color(if trusted { p.muted } else { p.ember })
                                             .child(if trusted {
                                                 source.to_string()
                                             } else {
@@ -1057,7 +1059,7 @@ impl SettingsView {
             div()
                 .id("hooks-untrusted")
                 .text_xs()
-                .text_color(p.warning)
+                .text_color(p.ember)
                 .cursor_pointer()
                 .hover(|d| d.underline())
                 .child(format!(
@@ -1306,8 +1308,8 @@ impl SettingsView {
                         h_flex()
                             .p_0p5()
                             .gap_0p5()
-                            .rounded_lg()
-                            .bg(p.raised)
+                            .rounded(style::RADIUS_MD)
+                            .shadow(p.control_shadow())
                             .children(Appearance::ALL.into_iter().map(|look| {
                                 let (label, icon) = match look {
                                     Appearance::System => ("System", Lucide::Monitor),
@@ -1320,13 +1322,11 @@ impl SettingsView {
                                     .h(px(28.))
                                     .px_3()
                                     .gap_1p5()
-                                    .rounded_md()
+                                    .rounded(style::RADIUS_SM)
                                     .cursor_pointer()
-                                    .text_sm()
-                                    .text_color(if selected { p.text } else { p.muted })
-                                    .when(selected, |d| {
-                                        d.bg(p.panel).border_1().border_color(p.border)
-                                    })
+                                    .text_size(style::UI.size)
+                                    .text_color(if selected { p.ink } else { p.muted })
+                                    .when(selected, |d| d.bg(p.selected))
                                     .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
                                     .child(Icon::new(icon).small())
                                     .child(label)
@@ -1646,13 +1646,15 @@ fn sound_label(value: &str) -> String {
         .unwrap_or_else(|| value.to_string())
 }
 
+/// A settings group: `raised` with `shadow-raised` and `radius-lg`, rows
+/// split by hairlines inside.
 fn card(p: &Palette) -> Div {
     v_flex()
         .w_full()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(p.border)
+        .rounded(style::RADIUS_LG)
         .overflow_hidden()
+        .bg(p.raised)
+        .shadow(p.raised_shadow())
 }
 
 /// Row `ix` of a card; rows after the first have a line above them.
@@ -1664,7 +1666,7 @@ fn row(id: impl Into<ElementId>, ix: usize, p: &Palette) -> Stateful<Div> {
         .px_3()
         .py_2()
         .gap_3()
-        .when(ix > 0, |d| d.border_t_1().border_color(p.border))
+        .when(ix > 0, |d| d.border_t_1().border_color(p.hairline))
 }
 
 /// A list's title, with a button that opens the file it is saved in.
@@ -1708,10 +1710,9 @@ fn empty(text: &'static str, p: &Palette) -> impl IntoElement {
         .w_full()
         .px_3()
         .py_4()
-        .rounded(px(12.))
-        .border_1()
-        .border_color(p.border)
-        .text_sm()
+        .rounded(style::RADIUS_LG)
+        .shadow(p.hairline_ring())
+        .text_size(style::UI.size)
         .text_color(p.muted)
         .child(text)
 }
@@ -1734,7 +1735,7 @@ fn mono_line(text: String, p: &Palette, mono: &SharedString) -> impl IntoElement
 fn behavior_tag(b: Behavior, p: &Palette) -> impl IntoElement {
     let (label, color) = match b {
         Behavior::Allow => ("allow", p.success),
-        Behavior::Ask => ("ask", p.warning),
+        Behavior::Ask => ("ask", p.ember),
         Behavior::Deny => ("deny", p.danger),
     };
     div()

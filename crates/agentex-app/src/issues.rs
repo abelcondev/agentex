@@ -20,9 +20,6 @@ pub(crate) const PAGE: usize = 20;
 const NO_GH: &str = "The GitHub CLI (gh) isn't installed. Install it with `brew install gh`, \
      then sign in with `gh auth login` in the Terminal tab.";
 
-/// GitHub's color for done issues and merged pull requests.
-pub(crate) const DONE: u32 = 0xa371f7;
-
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum IssueState {
     #[default]
@@ -428,7 +425,7 @@ pub(crate) fn issue_mark(issue: &Issue, statuses: &[Status]) -> Mark {
 /// when closed otherwise.
 fn mark_color(mark: Mark, cx: &App) -> Hsla {
     match mark {
-        Mark::Done => rgb(DONE).into(),
+        Mark::Done => style::palette(cx).merged,
         Mark::NotPlanned => style::palette(cx).muted,
         _ => cx.theme().success,
     }
@@ -461,7 +458,7 @@ fn render_mark(mark: Mark, cx: &App) -> AnyElement {
                     .color(green),
             )
             .into_any_element(),
-        Mark::Done => icon(Lucide::CircleCheck, rgb(DONE).into()).into_any_element(),
+        Mark::Done => icon(Lucide::CircleCheck, p.merged).into_any_element(),
         Mark::NotPlanned => icon(Lucide::CircleSlash, p.muted).into_any_element(),
     }
 }
@@ -1190,9 +1187,8 @@ impl AgentexApp {
                         .id(SharedString::from(format!("issue-label-{i}-{j}")))
                         .gap_1()
                         .px_1p5()
-                        .rounded(px(10.))
-                        .border_1()
-                        .border_color(p.border)
+                        .rounded_full()
+                        .shadow(p.hairline_ring())
                         .cursor_pointer()
                         .hover(|c| c.bg(p.hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1259,7 +1255,7 @@ impl AgentexApp {
                     .child(
                         Icon::new(IconName::CircleAlert)
                             .small()
-                            .text_color(p.warning),
+                            .text_color(p.danger),
                     )
                     .child(div().flex_1().child(e.clone())),
             )
@@ -1348,9 +1344,8 @@ impl AgentexApp {
             h_flex()
                 .gap_1()
                 .px_1p5()
-                .rounded(px(10.))
-                .border_1()
-                .border_color(p.border)
+                .rounded_full()
+                .shadow(p.hairline_ring())
                 .child(
                     div()
                         .size(px(7.))
@@ -1363,7 +1358,7 @@ impl AgentexApp {
             .gap_1p5()
             .pb_3()
             .border_b_1()
-            .border_color(p.border)
+            .border_color(p.hairline)
             .child(
                 h_flex()
                     .items_start()

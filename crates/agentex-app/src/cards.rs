@@ -175,11 +175,9 @@ fn card(p: &Palette) -> Div {
         .w_full()
         .gap_3()
         .p_3()
-        .rounded(px(16.))
-        .border_1()
-        .border_color(p.border)
+        .rounded(style::RADIUS_LG)
         .bg(p.raised)
-        .shadow_xs()
+        .shadow(p.raised_shadow())
 }
 
 /// "1.", the label and, after it, the description in a muted color.
@@ -198,9 +196,9 @@ fn option_row(
         .gap_3()
         .px_3()
         .py_1p5()
-        .rounded(px(12.))
+        .rounded(style::RADIUS_SM)
         .cursor_pointer()
-        .text_sm()
+        .text_size(style::UI.size)
         .map(|row| {
             if selected {
                 row.bg(p.selected)
@@ -219,7 +217,7 @@ fn option_row(
                     div()
                         .min_w_0()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.text)
+                        .text_color(p.ink)
                         .child(label.into()),
                 )
                 .when(!description.is_empty(), |row| {
@@ -233,7 +231,7 @@ fn number(n: usize, selected: bool, p: &Palette) -> Div {
         .w_5()
         .flex_none()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(if selected { p.text } else { p.faint })
+        .text_color(if selected { p.ink } else { p.faint })
         .child(format!("{n}."))
 }
 
@@ -248,7 +246,7 @@ fn hint(text: &'static str, p: &Palette) -> Div {
         .child(
             Icon::new(Lucide::Keyboard)
                 .small()
-                .text_color(p.text)
+                .text_color(p.ink)
                 .flex_none(),
         )
         .child(div().flex_1().min_w_0().child(text))
@@ -268,11 +266,10 @@ fn badge(text: &str, p: &Palette) -> Div {
         .max_w(px(320.))
         .truncate()
         .px_1p5()
-        .rounded(px(6.))
-        .border_1()
-        .border_color(p.border)
-        .text_xs()
-        .text_color(p.muted)
+        .rounded(style::RADIUS_SM)
+        .shadow(p.hairline_ring())
+        .text_size(style::LABEL.size)
+        .text_color(p.ink_2)
         .child(text.to_string())
 }
 
@@ -394,7 +391,7 @@ impl AgentexApp {
                         .py_1()
                         .rounded(px(12.))
                         .border_1()
-                        .border_color(p.border)
+                        .border_color(p.hairline)
                         .bg(p.raised)
                         .child(div().flex_none().text_xs().text_color(p.muted).child(label))
                         .child(div().flex_1().min_w_0().truncate().child(text))
@@ -880,7 +877,7 @@ impl AgentexApp {
                                 .rounded(px(10.))
                                 .bg(p.panel)
                                 .border_1()
-                                .border_color(p.border)
+                                .border_color(p.hairline)
                                 .child(TextView::new(&pending.plan).selectable(true)),
                         ),
                 )
@@ -986,7 +983,7 @@ impl AgentexApp {
                 .py_1()
                 .rounded(px(12.))
                 .border_1()
-                .border_color(p.border)
+                .border_color(p.hairline)
                 .bg(p.raised)
                 .text_sm()
                 .child(
@@ -1044,7 +1041,7 @@ impl AgentexApp {
                                     "completed" => {
                                         (Icon::new(IconName::CircleCheck), p.success, p.faint)
                                     }
-                                    "in_progress" => (Icon::new(Lucide::CircleDot), p.text, p.text),
+                                    "in_progress" => (Icon::new(Lucide::CircleDot), p.ink, p.ink),
                                     _ => (Icon::new(Lucide::Circle), p.faint, p.muted),
                                 };
                                 h_flex()
@@ -1074,11 +1071,11 @@ fn code_block(text: &str, p: &Palette, cx: &App) -> impl IntoElement + use<> {
         .overflow_y_scroll()
         .px_3()
         .py_2()
-        .rounded(px(10.))
-        .bg(p.panel)
+        .rounded(style::RADIUS_MD)
+        .bg(p.sunken)
         .border_1()
-        .border_color(p.border)
-        .text_xs()
+        .border_color(p.hairline)
+        .text_size(px(12.))
         .font_family(cx.theme().mono_font_family.clone())
         .text_color(p.muted)
         .child(text.to_string())
@@ -1100,7 +1097,7 @@ fn checkbox(checked: bool, p: &Palette, cx: &App) -> impl IntoElement + use<> {
                     .text_color(cx.theme().primary_foreground)
                     .child(Icon::new(IconName::Check).xsmall())
             } else {
-                b.border_color(p.border)
+                b.border_color(p.hairline)
             }
         })
 }
