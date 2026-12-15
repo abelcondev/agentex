@@ -24,7 +24,7 @@ use gpui_kit::component::{
 use super::*;
 use crate::icons::Lucide;
 use crate::sidebar::{RowMenu, Sections, WorktreeGroup, folder_name};
-use crate::style::{self, Palette};
+use crate::style::{self, Palette, TypeExt};
 
 /// How a subagent's worktree folder is named, before its id.
 const FOLDER_PREFIX: &str = "agent-";
@@ -722,13 +722,15 @@ impl AgentexApp {
             .group(group.clone())
             .relative()
             .w_full()
-            .h(px(32.))
-            .pl(px(14.))
-            .pr_1()
+            .h(style::ROW_HEIGHT)
+            .pl(px(8.))
+            .pr(px(10.))
             .gap_2()
-            .rounded_lg()
+            .rounded(style::RADIUS_SM)
+            .type_style(style::UI)
+            .text_color(p.ink_2)
             .when(task.is_some(), |d| d.cursor_pointer())
-            .when(selected, |d| d.bg(p.selected))
+            .when(selected, |d| d.bg(p.selected).text_color(p.ink))
             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
             .child(subagent_mark(state, p))
             .child(
@@ -736,15 +738,14 @@ impl AgentexApp {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
-                    .when(state == SubagentState::Stopped, |d| d.text_color(p.muted))
+                    .when(state == SubagentState::Stopped, |d| d.text_color(p.faint))
                     .child(title),
             )
             .child(
                 h_flex()
                     .flex_none()
                     .gap_2()
-                    .text_xs()
+                    .type_style(style::CAPTION)
                     .text_color(p.faint)
                     .group_hover(group.clone(), |s| s.invisible())
                     .child(Icon::new(Lucide::Sparkles).xsmall())

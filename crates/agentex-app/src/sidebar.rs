@@ -14,7 +14,7 @@ use gpui_kit::component::{
 use super::*;
 use crate::attention::{Pr, PrState, Status};
 use crate::icons::Lucide;
-use crate::style::{self, Palette};
+use crate::style::{self, Palette, TypeExt};
 
 /// What a row's menu is built from: one builder, shared by its ⋯ button and by
 /// right-clicking the row.
@@ -477,13 +477,20 @@ pub(crate) fn title_of(meta: &SessionMeta) -> String {
     }
 }
 
-/// A small icon-only button in ZCode's muted style.
+/// A small ghost icon button: 26px, `radius-sm`, a `muted` icon.
 pub(crate) fn icon_button(
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,
     tooltip: impl Into<SharedString>,
 ) -> Button {
-    Button::new(id).ghost().small().icon(icon).tooltip(tooltip)
+    Button::new(id)
+        .ghost()
+        .small()
+        .icon(icon)
+        .tooltip(tooltip)
+        .rounded(style::RADIUS_SM)
+        .w(style::BUTTON_SM_HEIGHT)
+        .h(style::BUTTON_SM_HEIGHT)
 }
 
 impl AgentexApp {
@@ -1230,24 +1237,23 @@ impl AgentexApp {
             .child(
                 v_flex()
                     .px_2()
-                    .pb_3()
-                    .border_b_1()
-                    .border_color(p.hairline)
+                    .pb_1()
+                    .gap_px()
                     .child(
                         nav_row(
                             "new-worktree-task",
-                            Lucide::CirclePlus,
+                            IconName::Plus,
                             "New task in worktree",
                             &p,
                         )
-                        .child(div().text_xs().text_color(p.faint).child("⇧⌘N"))
+                        .child(kbd("⇧⌘N", &p))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.new_worktree_task(None, window, cx)
                         })),
                     )
                     .child(
                         nav_row("open-folder", IconName::FolderOpen, "Open folder", &p)
-                            .child(div().text_xs().text_color(p.faint).child("⌘O"))
+                            .child(kbd("⌘O", &p))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_folder(window, cx)),
                             ),
@@ -1261,6 +1267,9 @@ impl AgentexApp {
                     .overflow_y_scroll()
                     .px_2()
                     .pb_2()
+                    .flex()
+                    .flex_col()
+                    .gap_px()
                     .child(section_header("Projects", &p))
                     .children(
                         sections
@@ -1270,9 +1279,10 @@ impl AgentexApp {
                             .map(|(ix, project)| self.render_project(ix, project, &p, cx)),
                     )
                     .child(
-                        section_header("Worktrees", &p).pr_1().child(
+                        section_header("Worktrees", &p).pr_0p5().child(
                             icon_button("search-tasks", IconName::Search, "Search worktrees")
                                 .xsmall()
+                                .text_color(p.faint)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.toggle_search(window, cx)
                                 })),
@@ -1285,27 +1295,31 @@ impl AgentexApp {
                             .child(Input::new(s).small().cleanable(true))
                     }))
                     .when(sections.worktrees.is_empty(), |d| {
-                        d.child(div().px_2().py_1().text_sm().text_color(p.faint).child(
-                            if searching {
-                                "No matching worktrees"
-                            } else {
-                                "No worktrees"
-                            },
-                        ))
+                        d.child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .type_style(style::UI)
+                                .text_color(p.faint)
+                                .child(if searching {
+                                    "No matching worktrees"
+                                } else {
+                                    "No worktrees"
+                                }),
+                        )
                     })
                     .children(sections.worktrees.iter().map(|group| {
                         v_flex()
+                            .gap_px()
                             .child(
-                                div()
-                                    .px_2()
-                                    .pt_1()
-                                    .h(px(26.))
-                                    .flex()
-                                    .items_center()
-                                    .text_xs()
+                                h_flex()
+                                    .h(px(24.))
+                                    .pl(px(8.))
+                                    .pr(px(10.))
+                                    .gap(px(6.))
+                                    .type_style(style::CAPTION)
                                     .text_color(p.faint)
-                                    .truncate()
-                                    .child(folder_name(&group.project)),
+                                    .child(div().truncate().child(folder_name(&group.project))),
                             )
                             .children(
                                 group
@@ -1332,14 +1346,18 @@ impl AgentexApp {
             )
             .child(
                 v_flex()
-                    .px_2()
-                    .py_2()
+                    .mx_2()
+                    .pt_2()
+                    .pb_3()
                     .border_t_1()
                     .border_color(p.hairline)
                     .children(self.render_update_row(&p, cx))
                     .child(
                         nav_row("settings", IconName::Settings, "Settings", &p)
-                            .when(self.settings.is_some(), |r| r.bg(p.selected))
+                            .text_color(p.muted)
+                            .when(self.settings.is_some(), |r| {
+                                r.bg(p.selected).text_color(p.ink)
+                            })
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_settings(window, cx)),
                             ),
@@ -1412,15 +1430,17 @@ impl AgentexApp {
     ) -> Stateful<Div> {
         h_flex()
             .id("history-header")
-            .mt_2()
-            .h(px(30.))
-            .px_2()
-            .gap_1()
-            .rounded_lg()
+            .mt_4()
+            .h(px(28.))
+            .pl(px(8.))
+            .pr(px(10.))
+            .gap(px(6.))
+            .rounded(style::RADIUS_SM)
             .cursor_pointer()
-            .text_sm()
+            .type_style(style::CAPTION)
+            .font_weight(FontWeight::MEDIUM)
             .text_color(p.faint)
-            .hover(|d| d.bg(p.hover))
+            .hover(|d| d.text_color(p.muted))
             .child(
                 Icon::new(if open {
                     IconName::ChevronDown
@@ -1430,9 +1450,7 @@ impl AgentexApp {
                 .xsmall(),
             )
             .child(div().flex_1().child("History"))
-            .when(count > 0, |d| {
-                d.child(div().text_xs().child(count.to_string()))
-            })
+            .when(count > 0, |d| d.child(div().child(count.to_string())))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.history_open = !this.history_open;
                 cx.notify();
@@ -1461,10 +1479,12 @@ impl AgentexApp {
             h_flex()
                 .id("update")
                 .w_full()
-                .h(px(34.))
-                .px_2()
+                .h(style::ROW_HEIGHT)
+                .pl(px(8.))
+                .pr(px(10.))
                 .gap_2()
-                .rounded_lg()
+                .rounded(style::RADIUS_SM)
+                .type_style(style::UI)
                 .cursor_pointer()
                 .hover(|d| d.bg(p.hover))
                 .child(Icon::new(Lucide::CircleArrowUp).small().text_color(color))
@@ -1472,7 +1492,6 @@ impl AgentexApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_sm()
                         .text_color(color)
                         .overflow_hidden()
                         .text_ellipsis()
@@ -1563,12 +1582,15 @@ impl AgentexApp {
             .group(group.clone())
             .relative()
             .w_full()
-            .h(px(32.))
-            .px_2()
+            .h(style::ROW_HEIGHT)
+            .pl(px(8.))
+            .pr(px(10.))
             .gap_2()
-            .rounded_lg()
+            .rounded(style::RADIUS_SM)
             .cursor_pointer()
-            .when(selected, |d| d.bg(p.selected))
+            .type_style(style::UI)
+            .text_color(p.ink_2)
+            .when(selected, |d| d.bg(p.selected).text_color(p.ink))
             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
             .child(
                 Icon::new(crate::task_worktree::checkout_icon(false))
@@ -1581,8 +1603,7 @@ impl AgentexApp {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
-                    .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .when(unread, |d| d.text_color(p.ink).font_weight(style::EMPHASIS))
                     .child(folder_name(&project.cwd)),
             )
             .children(status.map(|s| status_mark(s, p)))
@@ -1590,7 +1611,7 @@ impl AgentexApp {
                 h_flex()
                     .flex_none()
                     .gap_2()
-                    .text_xs()
+                    .type_style(style::CAPTION)
                     .text_color(p.faint)
                     .group_hover(group.clone(), |s| s.invisible())
                     .children(branch.map(|b| {
@@ -1688,6 +1709,7 @@ impl AgentexApp {
         });
         let menu = (!row.placeholder).then(|| Self::session_menu(cx, meta.id.clone(), end));
         let mark = worktree_mark(status, pr.map(|pr| pr.state), p);
+        let needs = status.is_some_and(|s| s.needs_user());
         let state = match status {
             Some(s) => self.status_detail(&meta.id, s),
             None if pr.is_some_and(|pr| pr.state == PrState::Open) => {
@@ -1701,13 +1723,15 @@ impl AgentexApp {
             .group(group.clone())
             .relative()
             .w_full()
-            .h(px(32.))
-            .pl(px(14.))
-            .pr_1()
+            .h(style::ROW_HEIGHT)
+            .pl(px(8.))
+            .pr(px(10.))
             .gap_2()
-            .rounded_lg()
+            .rounded(style::RADIUS_SM)
             .cursor_pointer()
-            .when(selected, |d| d.bg(p.selected))
+            .type_style(style::UI)
+            .text_color(p.ink_2)
+            .when(selected, |d| d.bg(p.selected).text_color(p.ink))
             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
             .child(mark)
             .child(
@@ -1715,15 +1739,16 @@ impl AgentexApp {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .text_sm()
-                    .when(unread, |d| d.font_weight(FontWeight::SEMIBOLD))
+                    .when(unread || needs, |d| {
+                        d.text_color(p.ink).font_weight(style::EMPHASIS)
+                    })
                     .child(label),
             )
             .child(
                 h_flex()
                     .flex_none()
                     .gap_2()
-                    .text_xs()
+                    .type_style(style::CAPTION)
                     .text_color(p.faint)
                     .group_hover(group.clone(), |s| s.invisible())
                     .children(number.map(|(icon, n)| {
@@ -1819,27 +1844,21 @@ impl AgentexApp {
             .group(group.clone())
             .relative()
             .w_full()
-            .h(px(30.))
-            .pl(px(26.))
-            .pr_1()
+            .h(style::ROW_HEIGHT)
+            .pl(px(30.))
+            .pr(px(10.))
             .gap_2()
-            .rounded_lg()
+            .rounded(style::RADIUS_SM)
             .cursor_pointer()
-            .text_color(p.muted)
+            .type_style(style::UI)
+            .text_color(p.faint)
             .when(selected, |d| d.bg(p.selected))
             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .child(title_of(meta)),
-            )
+            .child(div().flex_1().min_w_0().truncate().child(title_of(meta)))
             .child(
                 div()
                     .flex_none()
-                    .text_xs()
+                    .type_style(style::CAPTION)
                     .text_color(p.faint)
                     .group_hover(group.clone(), |s| s.invisible())
                     .child(style::short_ago(meta.updated_at)),
@@ -1947,14 +1966,32 @@ struct WorktreeMenu {
 }
 
 /// A section's title: Projects, Worktrees.
+/// A group label: sentence case in `faint`, `space-4` above it.
 fn section_header(label: &'static str, p: &Palette) -> Div {
     h_flex()
-        .h(px(30.))
-        .px_2()
-        .pt_2()
-        .text_sm()
+        .mt_4()
+        .h(px(28.))
+        .pl(px(8.))
+        .pr(px(10.))
+        .gap(px(6.))
+        .type_style(style::CAPTION)
+        .font_weight(FontWeight::MEDIUM)
         .text_color(p.faint)
         .child(div().flex_1().child(label))
+}
+
+/// A keyboard shortcut: mono, faint, in a hairline ring.
+pub(crate) fn kbd(keys: &'static str, p: &Palette) -> Div {
+    div()
+        .flex_none()
+        .px(px(5.))
+        .rounded(style::RADIUS_XS)
+        .shadow(p.hairline_ring())
+        .font_family(crate::fonts::mono())
+        .text_size(px(11.))
+        .line_height(px(16.))
+        .text_color(p.faint)
+        .child(keys)
 }
 
 /// A worktree agent's state: working, needing the user, done with its PR
@@ -1982,14 +2019,17 @@ fn nav_row(
     h_flex()
         .id(id)
         .w_full()
-        .h(px(34.))
-        .px_2()
+        .h(style::ROW_HEIGHT)
+        .pl(px(8.))
+        .pr(px(10.))
         .gap_2()
-        .rounded_lg()
+        .rounded(style::RADIUS_SM)
         .cursor_pointer()
+        .type_style(style::UI)
+        .text_color(p.ink_2)
         .hover(|d| d.bg(p.hover))
         .child(Icon::new(icon).small().text_color(p.muted))
-        .child(div().flex_1().text_sm().child(label))
+        .child(div().flex_1().truncate().child(label))
 }
 
 #[cfg(test)]

@@ -12,8 +12,12 @@
 use std::sync::Arc;
 
 use gpui_kit::component::highlighter::HighlightTheme;
+use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::{ActiveTheme, theme::Theme};
-use gpui_kit::{App, BoxShadow, FontWeight, Hsla, Pixels, hsla, point, px, rgb};
+use gpui_kit::{
+    App, BoxShadow, FontWeight, HighlightStyle, Hsla, Pixels, StyleRefinement, Styled, hsla, point,
+    px, rgb,
+};
 
 /// Sidebar width when the app opens, and the range it can be dragged in.
 pub const SIDEBAR_WIDTH: Pixels = px(268.);
@@ -66,16 +70,20 @@ pub const DISPLAY: Type = ty(26., 32., 600.);
 pub const TITLE: Type = ty(14., 20., 600.);
 /// Assistant and user messages.
 pub const PROSE: Type = ty(14., 23., 400.);
-/// Sidebar rows, buttons, menu items.
-pub const UI: Type = ty(13., 18., 450.);
+/// Sidebar rows, buttons, menu items. The design asks for weight 450; the
+/// bundled static Geist has 400 and 500, and GPUI would round 450 up to 500,
+/// so rows use 400 and [`EMPHASIS`] keeps the step to a needs-you row.
+pub const UI: Type = ty(13., 18., 400.);
+/// A row that needs the user (the design's 550, one step above [`UI`]).
+pub const EMPHASIS: FontWeight = FontWeight::MEDIUM;
 /// Badges, chips, group labels.
 pub const LABEL: Type = ty(12., 16., 500.);
 /// Times, counts, hints under the composer.
 pub const CAPTION: Type = ty(11.5, 16., 400.);
 /// Code blocks and diffs.
 pub const CODE: Type = ty(12.5, 20., 400.);
-/// Branch names, paths, inline code.
-pub const CODE_INLINE: Type = ty(12., 16., 450.);
+/// Branch names, paths, inline code (the design's 450, as in [`UI`]).
+pub const CODE_INLINE: Type = ty(12., 16., 400.);
 
 /// Sets an element's text to a step of the type scale.
 pub trait TypeExt: gpui_kit::Styled + Sized {
@@ -396,6 +404,23 @@ fn highlight_theme(p: &Palette) -> Option<Arc<HighlightTheme>> {
     serde_json::from_value(json).ok().map(Arc::new)
 }
 
+/// Markdown in the design's terms: code blocks on `sunken` with a hairline
+/// ring and `radius-md`, inline code on `sunken`.
+pub fn text_view_style(p: &Palette) -> TextViewStyle {
+    let mut block = StyleRefinement::default()
+        .bg(p.sunken)
+        .border_color(p.hairline)
+        .rounded(RADIUS_MD);
+    block.text.font_family = Some(crate::fonts::mono().into());
+    TextViewStyle::default()
+        .code_block(block)
+        .inline_code(HighlightStyle {
+            background_color: Some(p.sunken),
+            color: Some(p.ink),
+            ..Default::default()
+        })
+}
+
 /// Gives the component library the design system's colors, fonts and
 /// corners, so inputs, menus, buttons, switches and lists match the app's own
 /// surfaces. Run it after every light/dark switch: switching reloads the
@@ -429,7 +454,8 @@ pub fn apply_component_theme(cx: &mut App) {
         c.secondary = p.hover;
         c.secondary_hover = p.selected;
         c.secondary_active = p.selected;
-        c.secondary_foreground = p.ink;
+        // Ghost buttons: a `muted` label.
+        c.secondary_foreground = p.muted;
         c.button = gpui_kit::transparent_black();
         c.button_hover = p.hover;
         c.button_active = p.selected;
