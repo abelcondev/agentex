@@ -636,8 +636,9 @@ const HELP_ANYWHERE: [&str; 5] = ["git", "gh", "cargo", "docker", "rustup"];
 pub const LOCAL_COMMAND_REFUSAL: &str = "Refused: this is the project's local chat, which only \
      reads the checkout, and this command isn't one known to only read. Writes are allowed only \
      under /tmp or $TMPDIR; `git fetch` runs, and `git pull --ff-only` while the checkout has no \
-     local changes. To make the change, propose working on it in a worktree (the user can \
-     start one from this chat), or file an issue for it.";
+     local changes. To make the change, hand its issue to a worktree chat with start_worktree; \
+     if it has none, propose filing one and, once the user agrees, file it (`gh issue create`) \
+     and hand it off. Don't create worktrees or branches here by hand.";
 
 /// Whether a session on the project's main checkout (`cwd`) runs this shell
 /// command: every part of it reads without changing the checkout. A part
@@ -1389,7 +1390,14 @@ fn split_command_vars(cmd: &str, redirects: bool, vars: &[String]) -> Option<Vec
                     match chars.next()? {
                         '"' => break,
                         '$' => word.push_str(&dollar(&mut chars, vars)?),
-                        '`' | '\\' => return None,
+                        '`' => return None,
+                        // An escaped `"`, `\`, `` ` `` or `$` is that
+                        // character, which expands nothing; any other
+                        // backslash is too much to be sure of.
+                        '\\' => match chars.next()? {
+                            ch @ ('$' | '`' | '"' | '\\') => word.push(ch),
+                            _ => return None,
+                        },
                         ch => word.push(ch),
                     }
                 }
@@ -1704,6 +1712,21 @@ mod tests {
     }
 
     #[test]
+    fn double_quote_escapes_are_plain_characters() {
+        assert_eq!(
+            split_command(r#"gh issue create -t "a \"b\" \\ \` \$HOME \$(rm x)" -b x"#),
+            Some(vec![
+                r#"gh issue create -t a "b" \ ` $HOME $(rm x) -b x"#.to_string()
+            ])
+        );
+        // Any other backslash is refused.
+        assert_eq!(split_command(r#"echo "a\nb""#), None);
+        // An escaped backslash leaves what follows it live.
+        assert_eq!(split_command(r#"echo "\\$HOME""#), None);
+        assert_eq!(split_command(r#"echo "\\`id`""#), None);
+    }
+
+    #[test]
     fn local_commands_only_read() {
         let cwd = std::env::current_dir().unwrap();
         for cmd in [
@@ -1747,6 +1770,11 @@ mod tests {
             "while true; do gh pr checks 3; sleep 5; done",
             "for a in x y; do for b in 1 2; do git log -n $b $a; done; done",
             "gh issue create --title T --body \"$(cat <<'EOF'\n## Problem\n\nIt `breaks` $HOME (see #3).\nEOF\n)\"",
+            // #313: escapes in double quotes are plain characters.
+            "gh issue create --title T --body \"Runs \\`git fetch && x\\` for \\$5, \\\"quoted\\\"\"",
+            "gh issue create --title \"Local chat: \\\"user denied\\\" stops it\" --body 'x'",
+            "gh issue create --title \"A \\\"quoted\\\" word\" --body 'x'",
+            "gh issue create --title T --body \"C:\\\\dir \\$(rm x)\"",
         ] {
             assert!(local_command(cmd, &cwd), "{cmd}");
         }
@@ -1828,6 +1856,12 @@ mod tests {
             "gh issue create --body \"$(cat <<EOF\n$(rm x)\nEOF\n)\"",
             "gh issue create --body \"$(cat <<'EOF'\nx\n)\"",
             "gh issue create --body \"$(cat x)\"",
+            "gh issue create --body \"a `rm x` b\"",
+            "gh issue create --body \"a \\\\`rm x` b\"",
+            "gh issue create --body \"a \\\\$(rm x) b\"",
+            "gh issue create --body \"a \\\\$HOME b\"",
+            "gh issue create --body \"line\\nline\"",
+            "gh issue create --body \"a\\\nb\"",
             "gh issue create --body \"$(cat <<'EOF'\nx\nEOF\n)\"; rm y",
             "gh issue create --body $(cat <<'EOF'\nx\nEOF\n) && rm y",
         ] {
