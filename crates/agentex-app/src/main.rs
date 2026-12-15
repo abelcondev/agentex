@@ -51,7 +51,6 @@ use agentex_core::{
 };
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
-    attachment::{Attachment, AttachmentGroup, AttachmentMedia},
     button::{Button, ButtonVariants},
     diff::{Diff, DiffFile, DiffState},
     h_flex,
@@ -1098,8 +1097,15 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// Adds an image to the composer, or says why it can't be.
-    fn attach(&mut self, image: anyhow::Result<ImageSource>, name: String, cx: &mut Context<Self>) {
+    /// Adds an image to the composer and inserts its `[Image #N]` reference at
+    /// the cursor, or reports why it couldn't be attached.
+    fn attach(
+        &mut self,
+        image: anyhow::Result<ImageSource>,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match image.and_then(|source| {
             let preview = preview(&source).ok_or_else(|| anyhow::anyhow!("cannot show it"))?;
             Ok(Attached {
@@ -1108,7 +1114,11 @@ impl AgentexApp {
                 name: name.clone().into(),
             })
         }) {
-            Ok(a) => self.attachments.push(a),
+            Ok(a) => {
+                self.attachments.push(a);
+                let num = self.attachments.len();
+                self.insert_image_reference(num, window, cx);
+            }
             Err(e) => self
                 .items
                 .push(Item::Error(format!("Could not attach {name}: {e:#}"))),
@@ -1118,19 +1128,19 @@ impl AgentexApp {
 
     /// Takes a paste holding images or image files; `false` leaves the rest
     /// (text, other files) to the composer.
-    fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+    fn paste(&mut self, item: &ClipboardItem, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut took = false;
         for entry in item.entries() {
             match entry {
                 ClipboardEntry::Image(image) => {
                     let source = images::from_bytes(image.bytes.clone());
-                    self.attach(source, "Pasted image".into(), cx);
+                    self.attach(source, "Pasted image".into(), window, cx);
                     took = true;
                 }
                 ClipboardEntry::ExternalPaths(paths) => {
                     for path in paths.paths() {
                         if images::is_image_path(path) {
-                            self.attach_file(path, cx);
+                            self.attach_file(path, window, cx);
                             took = true;
                         }
                     }
@@ -1141,12 +1151,12 @@ impl AgentexApp {
         took
     }
 
-    fn attach_file(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
+    fn attach_file(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
         let name = path.file_name().map_or_else(
             || path.display().to_string(),
             |n| n.to_string_lossy().into(),
         );
-        self.attach(images::load(path), name, cx);
+        self.attach(images::load(path), name, window, cx);
     }
 
     /// Files dropped on the composer: images are attached, other paths are
@@ -1155,7 +1165,7 @@ impl AgentexApp {
         let mut typed = Vec::new();
         for path in paths.paths() {
             if images::is_image_path(path) {
-                self.attach_file(path, cx);
+                self.attach_file(path, window, cx);
             } else {
                 typed.push(path.display().to_string());
             }

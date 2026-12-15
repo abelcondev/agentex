@@ -16,8 +16,7 @@ use std::rc::Rc;
 use agentex_core::tasks::TaskInfo;
 use agentex_core::worktree::{self as task_wt, BranchCheck, EndCheck};
 use gpui_kit::component::{
-    Icon, WindowExt as _,
-    button::ButtonVariant,
+    Icon,
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
 };
 
@@ -586,9 +585,7 @@ impl AgentexApp {
                     Ok(removal) => {
                         Self::remove_subagent_dialog(removal, cx.entity().downgrade(), window, cx)
                     }
-                    Err(e) => window.open_alert_dialog(cx, move |alert, _, _| {
-                        alert.title("Can't delete this").description(e.clone())
-                    }),
+                    Err(e) => style::open_alert(window, cx, "Can't delete this", e),
                 }
             });
         })
@@ -609,26 +606,24 @@ impl AgentexApp {
             (None, true) => "Delete the branch and discard its work?",
             (None, false) => "Delete this branch?",
         };
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let (this, removal) = (this.clone(), removal.clone());
-            alert
-                .title(title)
-                .description(description.clone())
-                .show_cancel(true)
-                .ok_text(if force {
-                    "Discard and delete"
-                } else {
-                    "Delete"
-                })
-                .ok_variant(ButtonVariant::Danger)
-                .on_ok(move |_, window, cx| {
-                    let removal = removal.clone();
-                    let _ = this.update(cx, |this, cx| {
-                        this.remove_subagent(removal, force, window, cx)
-                    });
-                    true
-                })
-        });
+        let ok_text = if force {
+            "Discard and delete"
+        } else {
+            "Delete"
+        };
+        style::open_confirm_danger(
+            window,
+            cx,
+            title,
+            description,
+            ok_text,
+            move |window, cx| {
+                let removal = removal.clone();
+                let _ = this.update(cx, |this, cx| {
+                    this.remove_subagent(removal, force, window, cx)
+                });
+            },
+        );
     }
 
     fn remove_subagent(
@@ -655,9 +650,7 @@ impl AgentexApp {
                         this.subagent_worktrees.retain(|w| *w != wt);
                         this.items.push(Item::Notice(notice));
                     }
-                    Err(e) => window.open_alert_dialog(cx, move |alert, _, _| {
-                        alert.title("Couldn't delete it").description(e.clone())
-                    }),
+                    Err(e) => style::open_alert(window, cx, "Couldn't delete it", e),
                 }
                 cx.notify();
             });
