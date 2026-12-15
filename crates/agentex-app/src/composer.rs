@@ -370,7 +370,7 @@ impl AgentexApp {
                             },
                         ),
                     ))
-                    .child(self.render_composer_bar(&p, home, narrow, context_label, cx)),
+                    .child(self.render_composer_bar(&p, home, narrow, context_label, window, cx)),
             );
         let hint = self.edits_hint();
         v_flex()
@@ -433,6 +433,7 @@ impl AgentexApp {
         home: bool,
         narrow: bool,
         context_label: bool,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let this = cx.entity().downgrade();
@@ -475,59 +476,56 @@ impl AgentexApp {
         let mode_menu = shrink_button(mode_menu, narrow);
         let model_label = model_label(&self.provider);
         let model_name = model_display_name(&self.provider, &self.provider.model);
-        let effort = self.provider.effort.as_deref().map(capitalize);
-        let choices = model_choices(&self.config, &self.provider);
-        let efforts = self.provider.efforts();
-        let current_effort = self.provider.effort.clone();
-        let model_menu = shrink_button(
-            chip(Button::new("model"))
-                .when(narrow, |b| {
-                    icon_chip(b.child(chip_body(Lucide::Brain, None)))
-                })
-                .when(!narrow, |b| {
-                    // The model in ink, its effort a step quieter.
-                    b.child(
-                        h_flex()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(p.ink)
-                                    .child(model_name),
-                            )
-                            .children(
-                                effort.map(|e| div().flex_none().text_color(p.muted).child(e)),
-                            ),
-                    )
-                })
-                .dropdown_caret(!narrow)
-                .tooltip(format!("{model_label} — Model and reasoning effort"))
-                .dropdown_menu_with_anchor(Anchor::BottomRight, {
-                    let on_model: PickModel = {
-                        let this = this.clone();
-                        Rc::new(move |target, cx| {
-                            let _ = this.update(cx, |this, cx| this.switch_model(&target, cx));
-                        })
-                    };
-                    let on_effort: PickEffort = {
-                        let this = this.clone();
-                        Rc::new(move |level, cx| {
-                            let _ = this.update(cx, |this, cx| this.switch_effort(level, cx));
-                        })
-                    };
-                    move |menu, _, cx| {
-                        model_menu(
-                            menu,
-                            &choices,
-                            efforts,
-                            current_effort.as_deref(),
-                            &on_model,
-                            &on_effort,
-                            cx,
+        let effort = self.provider.effort.as_deref().map(effort_label);
+        let viewport_width: f32 = window.viewport_size().width.into();
+        let model_trigger = chip(Button::new("model"))
+            .when(narrow, |b| {
+                icon_chip(b.child(chip_body(Lucide::Brain, None)))
+            })
+            .when(!narrow, |b| {
+                // The model in ink, its effort a step quieter.
+                b.child(
+                    h_flex()
+                        .min_w_0()
+                        .gap_1()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(p.ink)
+                                .child(model_name),
                         )
+                        .children(effort.map(|e| div().flex_none().text_color(p.muted).child(e))),
+                )
+            })
+            .dropdown_caret(!narrow)
+            .tooltip(format!("{model_label} — Model and reasoning effort"));
+        let model_menu = shrink_button(
+            Popover::new("composer-model-picker")
+                .anchor(Anchor::BottomRight)
+                .open(self.model_picker_open)
+                .p_0()
+                .overflow_hidden()
+                .bg(p.overlay)
+                .on_open_change(cx.listener(|this, open: &bool, window, cx| {
+                    this.model_picker_open = *open;
+                    if *open {
+                        if let Ok(c) = Config::load() {
+                            this.config = c;
+                        }
+                        this.model_provider_filter = None;
+                        if let Some(input) = &this.model_search {
+                            input.update(cx, |input, cx| {
+                                input.set_value(String::new(), window, cx);
+                                input.focus(window, cx);
+                            });
+                        }
                     }
+                    cx.notify();
+                }))
+                .trigger(model_trigger)
+                .when(self.model_picker_open, |pop| {
+                    pop.child(self.render_model_picker(p, viewport_width, cx))
                 }),
             narrow,
         );
@@ -671,6 +669,593 @@ impl AgentexApp {
             .child(model_menu)
             .child(send)
     }
+
+    /// Two-pane model and reasoning effort popover: a compact vertical
+    /// provider filter rail, a searchable model list, and a reasoning effort
+    /// pane for the active model. On narrow windows, the reasoning pane stacks
+    /// cleanly below the model list.
+    fn render_model_picker(
+        &self,
+        p: &Palette,
+        viewport_width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let choices = model_choices(&self.config, &self.provider);
+        let providers = provider_tabs(&choices);
+        let query = self
+            .model_search
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let active_provider = self
+            .model_provider_filter
+            .as_deref()
+            .filter(|id| providers.iter().any(|tab| tab.id == *id));
+        let filtered = filter_model_choices(&choices, active_provider, &query);
+        let efforts = self.provider.efforts();
+        let current_effort = self.provider.effort.clone();
+        let selected_name = model_display_name(&self.provider, &self.provider.model);
+        let wide = viewport_width >= MODEL_PICKER_WIDE_FROM;
+
+        let rail = v_flex()
+            .w(px(MODEL_RAIL_WIDTH))
+            .flex_none()
+            .h_full()
+            .bg(p.sunken)
+            .border_r_1()
+            .border_color(p.hairline)
+            .py_2()
+            .px(px(6.))
+            .gap_1()
+            .items_center()
+            .child(
+                div()
+                    .id("model-rail-all")
+                    .size(style::ICON_BUTTON)
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(style::RADIUS_SM)
+                    .cursor_pointer()
+                    .when(active_provider.is_none(), |d| {
+                        d.bg(p.selected).text_color(p.ink)
+                    })
+                    .when(active_provider.is_some(), |d| {
+                        d.text_color(p.muted)
+                            .hover(|d| d.bg(p.hover).text_color(p.ink))
+                    })
+                    .tooltip(|window, cx| Tooltip::new("All providers").build(window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.model_provider_filter = None;
+                        cx.notify();
+                    }))
+                    .child(Icon::new(Lucide::Sparkles).small()),
+            )
+            .when(!providers.is_empty(), |rail| {
+                rail.child(div().w(px(20.)).h(px(1.)).my(px(2.)).bg(p.hairline))
+                    .child(
+                        div()
+                            .id("model-rail-providers")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(v_flex().w_full().items_center().gap_1().children(
+                                providers.iter().enumerate().map(|(ix, tab)| {
+                                    let is_selected = active_provider == Some(tab.id.as_str());
+                                    let has_current = tab.id == self.provider.name;
+                                    let provider_id = tab.id.clone();
+                                    let tip = format!(
+                                        "{} ({} {})",
+                                        tab.label,
+                                        tab.count,
+                                        if tab.count == 1 { "model" } else { "models" }
+                                    );
+                                    div()
+                                        .id(("model-rail-provider", ix))
+                                        .relative()
+                                        .size(style::ICON_BUTTON)
+                                        .flex_none()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(style::RADIUS_SM)
+                                        .cursor_pointer()
+                                        .when(is_selected, |d| d.bg(p.selected).text_color(p.ink))
+                                        .when(!is_selected, |d| {
+                                            d.text_color(if has_current {
+                                                p.ink_2
+                                            } else {
+                                                p.muted
+                                            })
+                                            .hover(|d| d.bg(p.hover).text_color(p.ink))
+                                        })
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.model_provider_filter =
+                                                if this.model_provider_filter.as_deref()
+                                                    == Some(provider_id.as_str())
+                                                {
+                                                    None
+                                                } else {
+                                                    Some(provider_id.clone())
+                                                };
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(tab.monogram.clone()),
+                                        )
+                                        .when(has_current && !is_selected, |d| {
+                                            d.child(
+                                                div()
+                                                    .absolute()
+                                                    .bottom(px(3.))
+                                                    .right(px(3.))
+                                                    .size(px(4.))
+                                                    .rounded_full()
+                                                    .bg(p.muted),
+                                            )
+                                        })
+                                }),
+                            )),
+                    )
+            });
+
+        let model_pane = v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(
+                h_flex()
+                    .h(px(36.))
+                    .flex_none()
+                    .px_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(p.hairline)
+                    .children(self.model_search.as_ref().map(|input| {
+                        Input::new(input)
+                            .small()
+                            .appearance(false)
+                            .cleanable(true)
+                            .prefix(Icon::new(IconName::Search).small().text_color(p.faint))
+                    })),
+            )
+            .child(
+                div()
+                    .id("model-picker-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.model_scroll)
+                    .vertical_scrollbar(&self.model_scroll)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .p(px(6.))
+                            .gap(px(2.))
+                            .when(filtered.is_empty(), |col| {
+                                col.child(
+                                    v_flex()
+                                        .w_full()
+                                        .py_6()
+                                        .px_3()
+                                        .gap_2()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .type_style(style::CAPTION)
+                                                .text_color(p.faint)
+                                                .child("No matching models"),
+                                        )
+                                        .when(active_provider.is_some(), |box_| {
+                                            box_.child(
+                                                Button::new("model-show-all")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .label("Show all providers")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.model_provider_filter = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                )
+                            })
+                            .children(filtered.into_iter().enumerate().map(|(ix, c)| {
+                                let target = c.target.clone();
+                                let monogram = provider_monogram(&c.provider);
+                                let tip =
+                                    format!("{} · {}", c.model, provider_display_name(&c.provider));
+                                h_flex()
+                                    .id(("model-picker-row", ix))
+                                    .w_full()
+                                    .h(style::ROW_HEIGHT)
+                                    .px_2()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded(style::RADIUS_SM)
+                                    .cursor_pointer()
+                                    .when(c.current, |d| d.bg(p.selected))
+                                    .when(!c.current, |d| d.hover(|d| d.bg(p.hover)))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tip.clone()).build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.switch_model(&target, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(18.))
+                                            .flex_none()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(style::RADIUS_XS)
+                                            .bg(p.sunken)
+                                            .border_1()
+                                            .border_color(p.hairline)
+                                            .text_size(px(9.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if c.current { p.ink } else { p.muted })
+                                            .child(monogram),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .type_style(style::UI)
+                                            .text_color(if c.current { p.ink } else { p.ink_2 })
+                                            .when(c.current, |d| d.font_weight(style::EMPHASIS))
+                                            .child(c.display),
+                                    )
+                                    .when(c.current, |d| {
+                                        d.child(
+                                            Icon::new(IconName::Check)
+                                                .small()
+                                                .text_color(p.ink)
+                                                .flex_none(),
+                                        )
+                                    })
+                            })),
+                    ),
+            );
+
+        if wide {
+            let reasoning_pane = v_flex()
+                .w(px(REASONING_PANE_WIDTH))
+                .flex_none()
+                .h_full()
+                .border_l_1()
+                .border_color(p.hairline)
+                .child(
+                    h_flex()
+                        .h(px(36.))
+                        .flex_none()
+                        .px_3()
+                        .gap_2()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(p.hairline)
+                        .child(
+                            div()
+                                .flex_none()
+                                .type_style(style::LABEL)
+                                .text_color(p.ink)
+                                .child("Reasoning"),
+                        )
+                        .child(div().flex_1().min_w_0())
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(96.))
+                                .truncate()
+                                .type_style(style::CAPTION)
+                                .text_color(p.faint)
+                                .child(selected_name),
+                        ),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .p(px(6.))
+                        .gap(px(2.))
+                        .when(efforts.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .px_2()
+                                    .py_2()
+                                    .type_style(style::CAPTION)
+                                    .text_color(p.faint)
+                                    .child("Not configurable for this model."),
+                            )
+                        })
+                        .children(efforts.iter().enumerate().map(|(ix, level)| {
+                            let active = current_effort.as_deref() == Some(*level);
+                            let level = *level;
+                            h_flex()
+                                .id(("model-effort-row", ix))
+                                .w_full()
+                                .h(style::ROW_HEIGHT)
+                                .px_2()
+                                .gap_2()
+                                .items_center()
+                                .rounded(style::RADIUS_SM)
+                                .cursor_pointer()
+                                .when(active, |d| d.bg(p.selected))
+                                .when(!active, |d| d.hover(|d| d.bg(p.hover)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.switch_effort(level, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .type_style(style::UI)
+                                        .text_color(if active { p.ink } else { p.ink_2 })
+                                        .when(active, |d| d.font_weight(style::EMPHASIS))
+                                        .child(effort_label(level)),
+                                )
+                                .when(active, |d| {
+                                    d.child(
+                                        Icon::new(IconName::Check)
+                                            .small()
+                                            .text_color(p.ink)
+                                            .flex_none(),
+                                    )
+                                })
+                        })),
+                );
+            h_flex()
+                .w(px(MODEL_PICKER_WIDTH))
+                .h(px(MODEL_PICKER_HEIGHT))
+                .items_stretch()
+                .overflow_hidden()
+                .child(rail)
+                .child(model_pane)
+                .child(reasoning_pane)
+                .into_any_element()
+        } else {
+            let width = (viewport_width - 24.).clamp(280., 420.);
+            let reasoning_footer = v_flex()
+                .w_full()
+                .border_t_1()
+                .border_color(p.hairline)
+                .p_2()
+                .gap(px(6.))
+                .child(
+                    h_flex()
+                        .px_1()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_none()
+                                .type_style(style::LABEL)
+                                .text_color(p.ink)
+                                .child("Reasoning"),
+                        )
+                        .child(div().flex_1().min_w_0())
+                        .child(
+                            div()
+                                .min_w_0()
+                                .max_w(px(160.))
+                                .truncate()
+                                .type_style(style::CAPTION)
+                                .text_color(p.faint)
+                                .child(selected_name),
+                        ),
+                )
+                .when(efforts.is_empty(), |col| {
+                    col.child(
+                        div()
+                            .px_1()
+                            .type_style(style::CAPTION)
+                            .text_color(p.faint)
+                            .child("Not configurable for this model."),
+                    )
+                })
+                .when(!efforts.is_empty(), |col| {
+                    col.child(h_flex().flex_wrap().gap_1().children(
+                        efforts.iter().enumerate().map(|(ix, level)| {
+                            let active = current_effort.as_deref() == Some(*level);
+                            let level = *level;
+                            h_flex()
+                                .id(("model-effort-pill", ix))
+                                .h(style::BUTTON_SM_HEIGHT)
+                                .px_2()
+                                .gap_1()
+                                .items_center()
+                                .rounded(style::RADIUS_SM)
+                                .cursor_pointer()
+                                .when(active, |d| d.bg(p.selected).text_color(p.ink))
+                                .when(!active, |d| {
+                                    d.bg(p.sunken)
+                                        .text_color(p.ink_2)
+                                        .hover(|d| d.bg(p.hover).text_color(p.ink))
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.switch_effort(level, cx);
+                                }))
+                                .child(div().type_style(style::LABEL).child(effort_label(level)))
+                                .when(active, |d| {
+                                    d.child(Icon::new(IconName::Check).small().flex_none())
+                                })
+                        }),
+                    ))
+                });
+            v_flex()
+                .w(px(width))
+                .overflow_hidden()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .h(px(224.))
+                        .items_stretch()
+                        .overflow_hidden()
+                        .child(rail)
+                        .child(model_pane),
+                )
+                .child(reasoning_footer)
+                .into_any_element()
+        }
+    }
+}
+
+/// Minimum window width for the side-by-side two-pane model popover; below
+/// this the reasoning pane stacks under the model list.
+const MODEL_PICKER_WIDE_FROM: f32 = 560.;
+const MODEL_PICKER_WIDTH: f32 = 520.;
+const MODEL_PICKER_HEIGHT: f32 = 328.;
+const MODEL_RAIL_WIDTH: f32 = 42.;
+const REASONING_PANE_WIDTH: f32 = 192.;
+
+/// One provider entry in the model picker's left filter rail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProviderTab {
+    id: String,
+    label: String,
+    monogram: String,
+    count: usize,
+}
+
+/// Unique providers in the order they appear in `choices`, with their model
+/// counts, for the left filter rail.
+fn provider_tabs(choices: &[ModelChoice]) -> Vec<ProviderTab> {
+    let mut tabs: Vec<ProviderTab> = Vec::new();
+    for c in choices {
+        if let Some(tab) = tabs.iter_mut().find(|t| t.id == c.provider) {
+            tab.count += 1;
+        } else {
+            tabs.push(ProviderTab {
+                id: c.provider.clone(),
+                label: provider_display_name(&c.provider),
+                monogram: provider_monogram(&c.provider),
+                count: 1,
+            });
+        }
+    }
+    tabs
+}
+
+/// Filters `choices` by optional provider id and case-insensitive search
+/// tokens across model display name, raw model id, and provider name.
+fn filter_model_choices(
+    choices: &[ModelChoice],
+    provider_filter: Option<&str>,
+    query: &str,
+) -> Vec<ModelChoice> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|t| t.to_ascii_lowercase())
+        .collect();
+    choices
+        .iter()
+        .filter(|c| {
+            if let Some(prov) = provider_filter
+                && c.provider != prov
+            {
+                return false;
+            }
+            if tokens.is_empty() {
+                return true;
+            }
+            let haystack = format!(
+                "{} {} {} {}",
+                c.display.to_ascii_lowercase(),
+                c.model.to_ascii_lowercase(),
+                c.provider.to_ascii_lowercase(),
+                provider_display_name(&c.provider).to_ascii_lowercase(),
+            );
+            tokens.iter().all(|t| haystack.contains(t.as_str()))
+        })
+        .cloned()
+        .collect()
+}
+
+/// A human-friendly label for a reasoning effort level ("xhigh" → "Extra High").
+pub(crate) fn effort_label(level: &str) -> String {
+    match level.to_ascii_lowercase().as_str() {
+        "none" => "None".into(),
+        "minimal" => "Minimal".into(),
+        "low" => "Low".into(),
+        "medium" => "Medium".into(),
+        "high" => "High".into(),
+        "xhigh" => "Extra High".into(),
+        "max" => "Max".into(),
+        _ => capitalize(level),
+    }
+}
+
+/// A 1–2 letter monogram for a provider in the compact rail and model rows.
+fn provider_monogram(provider: &str) -> String {
+    match provider.to_ascii_lowercase().as_str() {
+        "claude-code" => "CC".into(),
+        "antigravity" => "AG".into(),
+        "anthropic" => "AN".into(),
+        "openai" => "OA".into(),
+        "deepseek" => "DS".into(),
+        "openrouter" => "OR".into(),
+        "google" | "gemini" => "GM".into(),
+        "zai" | "zhipu" => "ZA".into(),
+        "ollama" => "OL".into(),
+        "groq" => "GQ".into(),
+        "mistral" => "MS".into(),
+        "xai" => "XA".into(),
+        other => {
+            let parts: Vec<&str> = other
+                .split(['-', '_', ' '])
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.len() >= 2 {
+                let mut out = String::new();
+                for part in parts.iter().take(2) {
+                    if let Some(ch) = part.chars().find(|c| c.is_ascii_alphanumeric()) {
+                        out.push(ch.to_ascii_uppercase());
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+            let out: String = other
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(2)
+                .map(|c| c.to_ascii_uppercase())
+                .collect();
+            if out.is_empty() { "?".into() } else { out }
+        }
+    }
+}
+
+/// A readable provider name for tooltips and search matching.
+fn provider_display_name(provider: &str) -> String {
+    match provider.to_ascii_lowercase().as_str() {
+        "claude-code" => "Claude Code".into(),
+        "antigravity" => "Antigravity".into(),
+        "anthropic" => "Anthropic".into(),
+        "openai" => "OpenAI".into(),
+        "deepseek" => "DeepSeek".into(),
+        "openrouter" => "OpenRouter".into(),
+        "xai" => "xAI".into(),
+        "zai" => "Z.AI".into(),
+        _ => provider
+            .split(['-', '_'])
+            .filter(|s| !s.is_empty())
+            .map(capitalize)
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
 }
 
 /// What picking a model does with its `provider/model`.
@@ -696,7 +1281,7 @@ pub(crate) struct ModelChoice {
 pub(crate) fn model_label(p: &ProviderConfig) -> String {
     let name = model_display_name(p, &p.model);
     match &p.effort {
-        Some(e) => format!("{name} {}", capitalize(e)),
+        Some(e) => format!("{name} {}", effort_label(e)),
         None => name,
     }
 }
@@ -791,7 +1376,7 @@ pub(crate) fn model_menu(
     for level in efforts {
         let on_effort = on_effort.clone();
         menu = menu.item(
-            PopupMenuItem::new(capitalize(level))
+            PopupMenuItem::new(effort_label(level))
                 .checked(current_effort == Some(*level))
                 .on_click(move |_, _, cx| on_effort(level, cx)),
         );
@@ -1079,7 +1664,10 @@ fn stop_tooltip(ending: &[agentex_core::tasks::TaskInfo]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContextInfo, capitalize, compact, greeting, percent, stop_tooltip};
+    use super::{
+        ContextInfo, ModelChoice, capitalize, compact, effort_label, filter_model_choices,
+        greeting, percent, provider_display_name, provider_monogram, provider_tabs, stop_tooltip,
+    };
     use agentex_core::tasks::TaskInfo;
 
     #[test]
@@ -1138,5 +1726,75 @@ mod tests {
         assert!(greeting(21).starts_with("Evening"));
         assert!(greeting(2).starts_with("Evening"));
         assert_eq!(capitalize("xhigh"), "Xhigh");
+    }
+
+    #[test]
+    fn effort_labels_and_provider_badges() {
+        assert_eq!(effort_label("low"), "Low");
+        assert_eq!(effort_label("medium"), "Medium");
+        assert_eq!(effort_label("high"), "High");
+        assert_eq!(effort_label("xhigh"), "Extra High");
+        assert_eq!(effort_label("max"), "Max");
+        assert_eq!(effort_label("minimal"), "Minimal");
+        assert_eq!(effort_label("none"), "None");
+        assert_eq!(effort_label("custom"), "Custom");
+
+        assert_eq!(provider_monogram("claude-code"), "CC");
+        assert_eq!(provider_monogram("antigravity"), "AG");
+        assert_eq!(provider_monogram("openai"), "OA");
+        assert_eq!(provider_monogram("deepseek"), "DS");
+        assert_eq!(provider_monogram("my-proxy"), "MP");
+        assert_eq!(provider_monogram("local"), "LO");
+        assert_eq!(provider_monogram(""), "?");
+
+        assert_eq!(provider_display_name("claude-code"), "Claude Code");
+        assert_eq!(provider_display_name("openai"), "OpenAI");
+        assert_eq!(provider_display_name("my-local_llm"), "My Local Llm");
+    }
+
+    #[test]
+    fn provider_tabs_and_search_filtering() {
+        let choice = |provider: &str, model: &str, display: &str, current: bool| ModelChoice {
+            group: "API keys",
+            provider: provider.into(),
+            model: model.into(),
+            display: display.into(),
+            target: format!("{provider}/{model}"),
+            current,
+        };
+        let choices = vec![
+            choice("anthropic", "claude-opus-4", "Claude Opus 4", true),
+            choice("anthropic", "claude-sonnet-4", "Claude Sonnet 4", false),
+            choice("deepseek", "deepseek-chat", "DeepSeek Chat", false),
+            choice("claude-code", "default", "Claude Code", false),
+        ];
+
+        let tabs = provider_tabs(&choices);
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(tabs[0].id, "anthropic");
+        assert_eq!(tabs[0].count, 2);
+        assert_eq!(tabs[1].id, "deepseek");
+        assert_eq!(tabs[1].count, 1);
+        assert_eq!(tabs[2].id, "claude-code");
+        assert_eq!(tabs[2].monogram, "CC");
+
+        // Multi-word query across display name and provider.
+        let hits = filter_model_choices(&choices, None, "claude opus");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].model, "claude-opus-4");
+
+        // Provider filter combined with query.
+        let hits = filter_model_choices(&choices, Some("anthropic"), "sonnet");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].model, "claude-sonnet-4");
+
+        // Query matching provider display name.
+        let hits = filter_model_choices(&choices, None, "claude code");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].provider, "claude-code");
+
+        // Provider filter excludes matches in other providers.
+        let hits = filter_model_choices(&choices, Some("deepseek"), "opus");
+        assert!(hits.is_empty());
     }
 }

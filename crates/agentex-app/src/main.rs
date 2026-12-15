@@ -230,6 +230,11 @@ struct AgentexApp {
     /// The header's read-only branch popover, while open.
     git_menu: Option<Entity<InputState>>,
     git_menu_open: bool,
+    /// The composer's two-pane model and reasoning effort popover.
+    model_picker_open: bool,
+    model_search: Option<Entity<InputState>>,
+    model_provider_filter: Option<String>,
+    model_scroll: ScrollHandle,
     git_snapshot: Option<worktree::GitSnapshot>,
     git_loading: bool,
     git_cwd: Option<PathBuf>,
@@ -492,6 +497,10 @@ impl AgentexApp {
             project_hidden: Default::default(),
             git_menu: None,
             git_menu_open: false,
+            model_picker_open: false,
+            model_search: None,
+            model_provider_filter: None,
+            model_scroll: ScrollHandle::new(),
             git_snapshot: None,
             git_loading: false,
             git_cwd: None,
@@ -572,6 +581,10 @@ impl AgentexApp {
         let sub = cx.subscribe(&git_menu, |_, _, _: &InputEvent, cx| cx.notify());
         this._subscriptions.push(sub);
         this.git_menu = Some(git_menu);
+        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models..."));
+        let sub = cx.subscribe(&model_search, |_, _, _: &InputEvent, cx| cx.notify());
+        this._subscriptions.push(sub);
+        this.model_search = Some(model_search);
         this.refresh_sessions();
         this.watch_subagents(cx);
         this.watch_running_tasks(cx);
@@ -800,6 +813,7 @@ impl AgentexApp {
         self.renaming = None;
         self.settings = None;
         self.git_menu_open = false;
+        self.model_picker_open = false;
         self.git_snapshot = None;
         self.git_header = None;
         self.refresh_git_header(cx);
