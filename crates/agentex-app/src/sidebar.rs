@@ -1,11 +1,12 @@
-//! The left sidebar, as ZCode lays it out: window controls, New task, the
-//! task list (projects, each with its sessions), and settings at the foot.
+//! The left sidebar: window controls, the project switcher, New task in
+//! worktree, then one project's local chat, worktrees and history, and
+//! settings at the foot.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui_kit::component::{
-    Icon, WindowExt,
+    Icon, Side, WindowExt,
     button::ButtonVariant,
     menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     spinner::Spinner,
@@ -261,7 +262,6 @@ pub(crate) struct WorktreeRow<'a> {
 
 /// The worktree agents of one project, newest first.
 pub(crate) struct WorktreeGroup<'a> {
-    pub(crate) project: PathBuf,
     pub(crate) key: PathBuf,
     pub(crate) rows: Vec<WorktreeRow<'a>>,
     /// Claude Code subagents' worktrees, which have no chat of their own.
@@ -374,7 +374,6 @@ pub(crate) fn sections<'a>(
                 {
                     Some(group) => group.rows.push(row),
                     None => out.worktrees.push(WorktreeGroup {
-                        project: folder.project_cwd.clone(),
                         key: folder.project_key.clone(),
                         rows: vec![row],
                         subagents: Vec::new(),
@@ -922,7 +921,8 @@ impl AgentexApp {
 
     /// Takes a folder out of the task list: its tasks and files stay, and it
     /// comes back when it is opened or a task is made in it.
-    pub(crate) fn hide_project(&mut self, cwd: &Path, cx: &mut Context<Self>) {
+    /// The open project, taken out, gives the sidebar to the next one listed.
+    pub(crate) fn hide_project(&mut self, cwd: &Path, window: &mut Window, cx: &mut Context<Self>) {
         if !self
             .hidden_folders
             .iter()
@@ -931,6 +931,25 @@ impl AgentexApp {
             self.hidden_folders = launch::hide_folder(cwd);
         }
         self.refresh_sessions();
+        let key = self.project_key(cwd);
+        if key == self.project_key(&self.cwd) {
+            let next = sections(
+                &self.sessions,
+                &self.cwd,
+                "",
+                &self.project_hidden,
+                None,
+                &self.archived,
+                &self.worktrees,
+            )
+            .projects
+            .into_iter()
+            .find(|p| p.key != key)
+            .map(|p| p.cwd);
+            if let Some(next) = next {
+                self.pick_project(next, window, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -1183,12 +1202,31 @@ impl AgentexApp {
             .map(|s| s.read(cx).value().to_string())
             .unwrap_or_default();
         let placeholder = self.new_task_placeholder();
+        let fresh = self.fresh(placeholder.as_ref());
+        // The sidebar shows one project: the open conversation's. It shows
+        // even when it was removed from the list.
+        let active = self.project_key(&self.cwd);
+        let mut hidden = self.project_hidden.clone();
+        hidden.remove(&active);
+        if let Some(folder) = self.worktrees.info(&self.cwd) {
+            hidden.remove(&folder.key);
+        }
+        let all = sections(
+            &self.sessions,
+            &self.cwd,
+            "",
+            &hidden,
+            fresh,
+            &self.archived,
+            &self.worktrees,
+        );
+        let switcher = self.render_switcher(&all, &active, &p, cx);
         let mut sections = sections(
             &self.sessions,
             &self.cwd,
             &filter,
-            &self.project_hidden,
-            self.fresh(placeholder.as_ref()),
+            &hidden,
+            fresh,
             &self.archived,
             &self.worktrees,
         );
@@ -1197,9 +1235,16 @@ impl AgentexApp {
             &self.subagent_worktrees,
             &self.subagent_tasks,
             &filter,
-            &self.project_hidden,
+            &hidden,
             &self.worktrees,
         );
+        sections.projects.retain(|p| p.key == active);
+        sections.worktrees.retain(|g| g.key == active);
+        sections.history.retain(|m| {
+            self.worktrees
+                .info(&m.cwd)
+                .is_some_and(|f| f.project_key == active)
+        });
         let controls = self.drag_area(
             h_flex()
                 .id("sidebar-controls")
@@ -1234,30 +1279,20 @@ impl AgentexApp {
                             .on_click(cx.listener(|this, _, _, cx| this.go_forward(cx))),
                     ),
             )
+            .child(div().px_2().pb(px(6.)).child(switcher))
             .child(
-                v_flex()
-                    .px_2()
-                    .pb_1()
-                    .gap_px()
-                    .child(
-                        nav_row(
-                            "new-worktree-task",
-                            IconName::Plus,
-                            "New task in worktree",
-                            &p,
-                        )
-                        .child(kbd("⇧⌘N", &p))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.new_worktree_task(None, window, cx)
-                        })),
+                v_flex().px_2().pb_1().gap_px().child(
+                    nav_row(
+                        "new-worktree-task",
+                        IconName::Plus,
+                        "New task in worktree",
+                        &p,
                     )
-                    .child(
-                        nav_row("open-folder", IconName::FolderOpen, "Open folder", &p)
-                            .child(kbd("⌘O", &p))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.open_folder(window, cx)),
-                            ),
+                    .child(kbd("⇧⌘N", &p))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.new_worktree_task(None, window, cx)),
                     ),
+                ),
             )
             .child(
                 div()
@@ -1270,7 +1305,6 @@ impl AgentexApp {
                     .flex()
                     .flex_col()
                     .gap_px()
-                    .child(section_header("Projects", &p))
                     .children(
                         sections
                             .projects
@@ -1308,32 +1342,18 @@ impl AgentexApp {
                                 }),
                         )
                     })
-                    .children(sections.worktrees.iter().map(|group| {
-                        v_flex()
-                            .gap_px()
-                            .child(
-                                h_flex()
-                                    .h(px(24.))
-                                    .pl(px(8.))
-                                    .pr(px(10.))
-                                    .gap(px(6.))
-                                    .type_style(style::CAPTION)
-                                    .text_color(p.faint)
-                                    .child(div().truncate().child(folder_name(&group.project))),
-                            )
-                            .children(
-                                group
-                                    .rows
-                                    .iter()
-                                    .map(|row| self.render_worktree_row(row, &p, window, cx)),
-                            )
-                            .children(
-                                group
-                                    .subagents
-                                    .iter()
-                                    .map(|row| self.render_subagent_row(row, &p, cx)),
-                            )
-                    }))
+                    .children({
+                        let mut rows = Vec::new();
+                        for group in &sections.worktrees {
+                            for row in &group.rows {
+                                rows.push(self.render_worktree_row(row, &p, window, cx));
+                            }
+                            for row in &group.subagents {
+                                rows.push(self.render_subagent_row(row, &p, cx).into_any_element());
+                            }
+                        }
+                        rows
+                    })
                     .child(self.render_history_header(history_open, sections.history.len(), &p, cx))
                     .when(history_open, |d| {
                         d.children(
@@ -1375,6 +1395,197 @@ impl AgentexApp {
                     .cursor_col_resize()
                     .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| NoDragImage)),
             )
+    }
+
+    /// Whether a task in the project `key` needs the user, or ended unseen:
+    /// its local chat or one of its worktrees' agents.
+    fn project_needs_you(&self, all: &Sections<'_>, key: &Path) -> bool {
+        let needs = |meta: &SessionMeta| {
+            self.status_at(&meta.id, Some(&meta.cwd))
+                .is_some_and(|s| s.needs_user() || s == Status::Done)
+        };
+        all.projects
+            .iter()
+            .filter(|p| p.key == key)
+            .filter_map(|p| p.local)
+            .chain(
+                all.worktrees
+                    .iter()
+                    .filter(|g| g.key == key)
+                    .flat_map(|g| g.rows.iter().map(|r| r.meta)),
+            )
+            .any(needs)
+    }
+
+    /// The project switcher on top of the sidebar: a `raised` key with the
+    /// open project's monogram, name, branch and worktree count. It opens a
+    /// menu of the projects, then Open folder.
+    fn render_switcher(
+        &self,
+        all: &Sections<'_>,
+        active: &Path,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let project_cwd = all
+            .projects
+            .iter()
+            .find(|row| row.key == active)
+            .map(|row| row.cwd.clone())
+            .unwrap_or_else(|| {
+                self.worktrees
+                    .info(&self.cwd)
+                    .map_or_else(|| self.cwd.clone(), |f| f.project_cwd.clone())
+            });
+        let name = folder_name(&project_cwd);
+        let branch = self
+            .worktrees
+            .info(&project_cwd)
+            .and_then(|f| f.branch.clone())
+            .filter(|b| !b.is_empty());
+        let worktrees = all
+            .worktrees
+            .iter()
+            .filter(|g| g.key == active)
+            .map(|g| g.rows.iter().filter(|r| !r.placeholder).count())
+            .sum::<usize>();
+        let caption = match (&branch, worktrees) {
+            (Some(b), 0) => b.clone(),
+            (Some(b), n) => format!(
+                "{b} · {n} {}",
+                if n == 1 { "worktree" } else { "worktrees" }
+            ),
+            (None, 0) => "No branch".to_string(),
+            (None, n) => format!("{n} {}", if n == 1 { "worktree" } else { "worktrees" }),
+        };
+        let others_need_you = all
+            .projects
+            .iter()
+            .filter(|row| row.key != active)
+            .any(|row| self.project_needs_you(all, &row.key));
+        // The menu's projects: monogram, name, whether one needs the user.
+        let projects: Vec<(PathBuf, String, bool, bool)> = all
+            .projects
+            .iter()
+            .map(|row| {
+                let current = row.key == active;
+                let needs = !current && self.project_needs_you(all, &row.key);
+                (row.cwd.clone(), folder_name(&row.cwd), current, needs)
+            })
+            .collect();
+        let this = cx.entity().downgrade();
+        let key = h_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(monogram(&name, px(24.), p))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_start()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .type_style(style::UI)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.ink)
+                            .text_left()
+                            .child(name.clone()),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .gap_1()
+                            .type_style(style::CAPTION)
+                            .text_color(p.faint)
+                            .child(Icon::new(Lucide::GitBranch).xsmall().flex_none())
+                            .child(div().min_w_0().truncate().child(caption)),
+                    ),
+            )
+            .when(others_need_you, |d| d.child(needs_mark(p)))
+            .child(
+                Icon::new(IconName::ChevronsUpDown)
+                    .small()
+                    .flex_none()
+                    .text_color(p.faint),
+            );
+        div()
+            .w_full()
+            .rounded(style::RADIUS_LG)
+            .bg(p.raised)
+            .shadow(p.raised_shadow())
+            .child(
+                Button::new("project-switcher")
+                    .ghost()
+                    .w_full()
+                    .h(px(46.))
+                    .px(px(8.))
+                    .rounded(style::RADIUS_LG)
+                    .child(key)
+                    .tooltip(project_cwd.display().to_string())
+                    .dropdown_menu(move |menu, _, cx| {
+                        let p = style::palette(cx);
+                        let mut menu = menu.check_side(Side::Right).min_w(px(248.));
+                        for (cwd, name, current, needs) in &projects {
+                            let (this, cwd) = (this.clone(), cwd.clone());
+                            let (name, needs) = (name.clone(), *needs);
+                            menu = menu.item(
+                                PopupMenuItem::element(move |_, _| {
+                                    h_flex()
+                                        .w_full()
+                                        .gap(px(10.))
+                                        .child(monogram(&name, px(20.), &p))
+                                        .child(
+                                            div().flex_1().min_w_0().truncate().child(name.clone()),
+                                        )
+                                        .when(needs, |d| d.child(needs_mark(&p)))
+                                })
+                                .checked(*current)
+                                .on_click(move |_, window, cx| {
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.pick_project(cwd.clone(), window, cx)
+                                    });
+                                }),
+                            );
+                        }
+                        let this = this.clone();
+                        menu.separator().item(
+                            PopupMenuItem::element(move |_, _| {
+                                h_flex()
+                                    .w_full()
+                                    .gap(px(10.))
+                                    .child(
+                                        h_flex().size(px(20.)).flex_none().justify_center().child(
+                                            Icon::new(IconName::FolderOpen)
+                                                .small()
+                                                .text_color(p.muted),
+                                        ),
+                                    )
+                                    .child(div().flex_1().child("Open folder"))
+                                    .child(kbd("⌘O", &p))
+                            })
+                            .on_click(move |_, window, cx| {
+                                let _ = this.update(cx, |this, cx| this.open_folder(window, cx));
+                            }),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Switches the sidebar to a project picked in the switcher and opens
+    /// its local chat; the app opens on it next time.
+    pub(crate) fn pick_project(
+        &mut self,
+        cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        launch::remember_folder(&cwd);
+        self.unhide_project(&cwd, cx);
+        self.open_project(cwd, window, cx);
     }
 
     /// In place of the composer for a conversation from History: it can't
@@ -1513,8 +1724,9 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// A project row: its local chat, with the branch checked out and when
-    /// it was last used. A click opens the chat, making it if there is none.
+    /// The project's local chat: read-only (an eye) unless the project lets
+    /// it edit, and when it was last used; the branch shows in the switcher.
+    /// A click opens the chat, making it if there is none.
     fn render_project(
         &self,
         ix: usize,
@@ -1528,11 +1740,7 @@ impl AgentexApp {
             self.settings.is_none() && local.is_some_and(|meta| meta.id == self.session_id);
         let status = local.and_then(|meta| self.status_at(&meta.id, Some(&meta.cwd)));
         let unread = local.is_some_and(|meta| self.inbox.unread(&meta.id).is_some());
-        let branch = self
-            .worktrees
-            .info(&project.cwd)
-            .and_then(|folder| folder.branch.clone())
-            .filter(|b| !b.is_empty());
+        let read_only = !self.local_edits_allowed_in(&project.cwd);
         let time = local
             .filter(|_| !project.fresh)
             .map(|meta| style::short_ago(meta.updated_at));
@@ -1559,8 +1767,8 @@ impl AgentexApp {
             .item(
                 PopupMenuItem::new("Remove from list")
                     .icon(Lucide::EyeOff)
-                    .on_click(move |_, _, cx| {
-                        let _ = hide.update(cx, |this, cx| this.hide_project(&a, cx));
+                    .on_click(move |_, window, cx| {
+                        let _ = hide.update(cx, |this, cx| this.hide_project(&a, window, cx));
                     }),
             )
             .separator()
@@ -1592,19 +1800,22 @@ impl AgentexApp {
             .text_color(p.ink_2)
             .when(selected, |d| d.bg(p.selected).text_color(p.ink))
             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
-            .child(
-                Icon::new(crate::task_worktree::checkout_icon(false))
-                    .small()
-                    .flex_none()
-                    .text_color(p.muted),
-            )
+            .child(mark_box(
+                if read_only {
+                    Icon::new(IconName::Eye)
+                } else {
+                    Icon::new(crate::task_worktree::checkout_icon(false))
+                }
+                .small()
+                .text_color(p.muted),
+            ))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .when(unread, |d| d.text_color(p.ink).font_weight(style::EMPHASIS))
-                    .child(folder_name(&project.cwd)),
+                    .child("Local chat"),
             )
             .children(status.map(|s| status_mark(s, p)))
             .child(
@@ -1614,12 +1825,6 @@ impl AgentexApp {
                     .type_style(style::CAPTION)
                     .text_color(p.faint)
                     .group_hover(group.clone(), |s| s.invisible())
-                    .children(branch.map(|b| {
-                        h_flex()
-                            .gap_0p5()
-                            .child(Icon::new(Lucide::GitBranch).xsmall())
-                            .child(div().max_w(px(80.)).truncate().child(b))
-                    }))
                     .children(time),
             )
             .child(
@@ -1639,7 +1844,15 @@ impl AgentexApp {
                     ),
             )
             .tooltip({
-                let path = project.cwd.display().to_string();
+                let path = format!(
+                    "{}\n{}",
+                    if read_only {
+                        "Read-only: coding happens in worktrees"
+                    } else {
+                        "Local chat: edits this checkout"
+                    },
+                    project.cwd.display()
+                );
                 move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(path.clone()).build(window, cx)
                 }
@@ -1965,7 +2178,6 @@ struct WorktreeMenu {
     delete_off: bool,
 }
 
-/// A section's title: Projects, Worktrees.
 /// A group label: sentence case in `faint`, `space-4` above it.
 fn section_header(label: &'static str, p: &Palette) -> Div {
     h_flex()
@@ -2446,7 +2658,7 @@ mod tests {
             Some("develop")
         );
         assert_eq!(got.worktrees.len(), 1);
-        assert_eq!(got.worktrees[0].project, main);
+        assert_eq!(got.worktrees[0].key, map.info(&main).unwrap().project_key);
         let rows: Vec<_> = got.worktrees[0]
             .rows
             .iter()

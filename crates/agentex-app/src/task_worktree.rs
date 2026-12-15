@@ -349,13 +349,18 @@ impl AgentexApp {
     /// checkout change files (`local_edits` in the user's config file);
     /// read once per folder.
     fn local_edits_allowed(&self) -> bool {
+        self.local_edits_allowed_in(&self.cwd)
+    }
+
+    /// The same for the project checked out at `cwd`.
+    pub(crate) fn local_edits_allowed_in(&self, cwd: &Path) -> bool {
         *self
             .local_edits
             .borrow_mut()
-            .entry(self.cwd.clone())
+            .entry(cwd.to_path_buf())
             .or_insert_with(|| {
                 let user = agentex_core::permissions::user_file();
-                agentex_core::permissions::local_edits_allowed(&user, &self.cwd).unwrap_or(false)
+                agentex_core::permissions::local_edits_allowed(&user, cwd).unwrap_or(false)
             })
     }
 

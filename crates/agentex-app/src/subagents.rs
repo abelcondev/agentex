@@ -309,7 +309,6 @@ pub(crate) fn add_rows<'a>(
         {
             Some(group) => group.subagents.push(row),
             None => sections.worktrees.push(WorktreeGroup {
-                project: wt.project_cwd.clone(),
                 key: wt.project_key.clone(),
                 rows: Vec::new(),
                 subagents: vec![row],
