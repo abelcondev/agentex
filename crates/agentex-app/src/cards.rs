@@ -1,16 +1,13 @@
 //! What waits for the user on top of the composer: permission, question
-//! and plan cards, the todo list and queued messages.
+//! and plan cards, and the todo list.
 //!
 //! The cards look like ZCode's: a rounded card docked on the composer with
 //! numbered options (click, a digit, or arrows/Tab and Enter), a muted
 //! preview of what is asked about, and a keyboard hint over Confirm.
 
-use std::time::{Duration, Instant};
-
 use super::*;
 use crate::icons::Lucide;
 use crate::style::{IconSize, Palette};
-use crate::transcript::duration_label;
 
 pub(crate) struct PendingPermission {
     pub(crate) tool: String,
@@ -273,146 +270,7 @@ fn badge(text: &str, p: &Palette) -> Div {
         .child(text.to_string())
 }
 
-/// The tool call the running turn is inside, which a waiting message waits
-/// for.
-struct Waiting<'a> {
-    name: &'a str,
-    summary: &'a str,
-    elapsed: Duration,
-}
-
-impl Waiting<'_> {
-    /// What the label calls it: the subagent's type ("subagent Explore"), or
-    /// the tool ("the bash call").
-    fn what(&self) -> String {
-        if self.name == agentex_core::tools::AGENT_TOOL {
-            format!("subagent {}", agent_name(self.summary))
-        } else {
-            format!("the {} call", self.name)
-        }
-    }
-}
-
-/// The type of an agent call from its summary ("explore the repo (Explore)"
-/// gives "Explore"); the description when it has none.
-fn agent_name(summary: &str) -> &str {
-    match summary.rsplit_once(" (") {
-        Some((description, rest))
-            if !description.is_empty() && rest.ends_with(')') && rest.len() > 1 =>
-        {
-            &rest[..rest.len() - 1]
-        }
-        _ => summary,
-    }
-}
-
-/// The label of a waiting message: queued or guided, and while a tool call
-/// runs, what it waits for and for how long.
-fn queued_label(mode: Followup, waiting: Option<&Waiting>) -> String {
-    match (mode, waiting) {
-        (Followup::Queue, None) => "Queued · next turn".into(),
-        (Followup::Guide, None) => "Guide · this turn".into(),
-        (Followup::Queue, Some(w)) => format!(
-            "Queued · waiting for {} ({})",
-            w.what(),
-            duration_label(w.elapsed)
-        ),
-        (Followup::Guide, Some(w)) => format!(
-            "Guide · joins after {} ({})",
-            w.what(),
-            duration_label(w.elapsed)
-        ),
-    }
-}
-
 impl AgentexApp {
-    /// The tool call the running turn is inside, if any: a call that has not
-    /// given its result yet, after the last message the user sent. With
-    /// parallel calls, the one running longest: it says what still blocks.
-    fn running_tool(&self) -> Option<Waiting<'_>> {
-        let mut running: Option<(&str, &str, Instant)> = None;
-        for item in self.items.iter().rev() {
-            match item {
-                // An older turn's call, if its result never came.
-                Item::User { .. } => break,
-                Item::Tool {
-                    name,
-                    summary,
-                    output: None,
-                    started,
-                    ..
-                } => {
-                    let earlier = match &running {
-                        Some((_, _, at)) => started < at,
-                        None => true,
-                    };
-                    if earlier {
-                        running = Some((name, summary, *started));
-                    }
-                }
-                _ => {}
-            }
-        }
-        running.map(|(name, summary, started)| Waiting {
-            name,
-            summary,
-            elapsed: started.elapsed(),
-        })
-    }
-
-    /// The messages waiting while the agent works.
-    pub(crate) fn render_queued(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.queued.is_empty() {
-            return None;
-        }
-        let p = style::palette(cx);
-        let waiting = if self.running {
-            self.running_tool()
-        } else {
-            None
-        };
-        Some(
-            v_flex()
-                .w_full()
-                .gap_1()
-                .text_sm()
-                .children(self.queued.iter().map(|q| {
-                    let id = q.id;
-                    let label = queued_label(q.mode, waiting.as_ref());
-                    let mut text = q.text.lines().next().unwrap_or("").to_string();
-                    if !q.attachments.is_empty() {
-                        text.push_str(&format!(" (+{} image)", q.attachments.len()));
-                    }
-                    h_flex()
-                        .id(("queued", id as usize))
-                        .gap_2()
-                        .pl_3()
-                        .pr_1()
-                        .py_1()
-                        .rounded(px(12.))
-                        .border_1()
-                        .border_color(p.hairline)
-                        .bg(p.raised)
-                        .child(div().flex_none().text_xs().text_color(p.muted).child(label))
-                        .child(div().flex_1().min_w_0().truncate().child(text))
-                        .when(self.running, |row| {
-                            row.child(
-                                sidebar::row_icon_button(("send-now", id as usize), Lucide::Send)
-                                    .tooltip("Stop and send now: cancels the running turn")
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| this.send_now(id, cx)),
-                                    ),
-                            )
-                        })
-                        .child(
-                            sidebar::row_icon_button(("unqueue", id as usize), Lucide::Pencil)
-                                .tooltip("Edit: take it back into the composer")
-                                .on_click(cx.listener(move |this, _, _, cx| this.unqueue(id, cx))),
-                        )
-                })),
-        )
-    }
-
     /// The card on top: a permission request, else the questions, else the
     /// plan. The others wait their turn.
     pub(crate) fn render_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1092,13 +950,9 @@ fn checkbox(checked: bool, p: &Palette, cx: &App) -> impl IntoElement + use<> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
-    use agentex_core::Followup;
-
     use super::{
-        Decision, PendingPermission, PermissionReply, Waiting, agent_name, digit_row, oneshot,
-        plan_confirm_approves, queued_label, step,
+        Decision, PendingPermission, PermissionReply, digit_row, oneshot, plan_confirm_approves,
+        step,
     };
 
     #[test]
@@ -1110,43 +964,6 @@ mod tests {
         assert!(!plan_confirm_approves(1, true));
         // The feedback row picked, even empty: keep planning.
         assert!(!plan_confirm_approves(1, false));
-    }
-
-    #[test]
-    fn queued_labels_say_what_they_wait_for() {
-        let explore = Waiting {
-            name: agentex_core::tools::AGENT_TOOL,
-            summary: "Map the repo (Explore)",
-            elapsed: Duration::from_secs(125),
-        };
-        assert_eq!(
-            queued_label(Followup::Queue, Some(&explore)),
-            "Queued · waiting for subagent Explore (2m 5s)"
-        );
-        assert_eq!(
-            queued_label(Followup::Guide, Some(&explore)),
-            "Guide · joins after subagent Explore (2m 5s)"
-        );
-        let bash = Waiting {
-            name: "bash",
-            summary: "cargo test",
-            elapsed: Duration::from_secs(43),
-        };
-        assert_eq!(
-            queued_label(Followup::Queue, Some(&bash)),
-            "Queued · waiting for the bash call (43s)"
-        );
-        assert_eq!(queued_label(Followup::Queue, None), "Queued · next turn");
-        assert_eq!(queued_label(Followup::Guide, None), "Guide · this turn");
-    }
-
-    #[test]
-    fn agent_names_come_from_the_summary() {
-        assert_eq!(agent_name("Map the repo (Explore)"), "Explore");
-        assert_eq!(agent_name("Map the repo"), "Map the repo");
-        assert_eq!(agent_name("a (b) (Explore)"), "Explore");
-        assert_eq!(agent_name("odd ()"), "odd ()");
-        assert_eq!(agent_name("(Explore)"), "(Explore)");
     }
 
     fn permission(allow_always: bool, project_rules: &[&str]) -> PendingPermission {

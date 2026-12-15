@@ -224,7 +224,7 @@ impl AgentexApp {
             rewind_menu: None,
             restore_input: None,
             attachments: Vec::new(),
-            queued: Vec::new(),
+            pending_attachments: Vec::new(),
             questions: None,
             plan: None,
             card_row: 0,
@@ -342,7 +342,6 @@ mod tests {
             full_shown_lines: None,
             full_load_pending: false,
             live: String::new(),
-            started: std::time::Instant::now(),
             expanded: false,
         };
         let ok = Some((start::result_text(&s), false));

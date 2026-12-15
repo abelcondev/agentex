@@ -4380,9 +4380,7 @@ async fn claude_code_turns_it_starts_by_itself_run_live() {
 }
 
 /// Stopping a turn Claude Code started for the user sends the waiting
-/// message as a turn of its own: it is not given back with the rest. Only a
-/// message that can't join the turn stops it (a slash command here; see
-/// `send_now_and_a_prompt_between_turns_spare_claude_codes_background_agents`).
+/// message as a turn of its own: it is not given back with the rest.
 #[tokio::test]
 async fn send_now_keeps_the_message_that_stops_a_turn_claude_code_started() {
     let dir = TempDir::new();
@@ -4867,26 +4865,35 @@ async fn a_guide_joins_a_claude_code_turn_and_spares_its_background_agents() {
     assert_eq!(spike_status(&session).await, "completed");
 }
 
-/// "Send now" in a Claude Code turn guides it instead of stopping it; a
-/// message between turns starts a turn, and the background agent lives on
-/// through both.
+/// `interrupt_and_send` in a Claude Code turn interrupts it and sends the
+/// new message immediately, just like every other engine.
 #[tokio::test]
-async fn send_now_and_a_prompt_between_turns_spare_claude_codes_background_agents() {
+async fn interrupt_and_send_interrupts_a_claude_code_turn_and_sends_immediately() {
     let dir = TempDir::new();
     let (session, mut rx) = working_turn(&dir).await;
     let now = session.follow_up("now".into(), Followup::Queue);
     assert!(session.interrupt_and_send(now.id));
-    let events = allowed_events(&mut rx, 1).await;
-    assert!(events.contains(&"guided:now".to_string()), "{events:#?}");
+    let events = allowed_events(&mut rx, 2).await;
+    assert!(events.contains(&"dequeued:now".to_string()), "{events:#?}");
     assert!(
-        events.contains(&"text:folded:now".to_string()),
+        events.contains(&"text:reply:now".to_string()),
         "{events:#?}"
     );
     assert!(
         !events.iter().any(|e| e.starts_with("dropped")),
         "{events:#?}"
     );
-    // Between turns, the agent still running.
+    assert!(dir.path().join("interrupted.txt").exists());
+}
+
+/// A prompt sent between turns starts a turn without interrupting, so
+/// Claude Code's background agents live on.
+#[tokio::test]
+async fn a_prompt_between_turns_spares_claude_codes_background_agents() {
+    let dir = TempDir::new();
+    let (session, mut rx) = working_turn(&dir).await;
+    // Let the first turn finish naturally while the background agent runs.
+    let _ = allowed_events(&mut rx, 1).await;
     assert_eq!(session.stop_ends().len(), 1);
     session.send(Command::Prompt("next".into()));
     let events = allowed_events(&mut rx, 2).await;
