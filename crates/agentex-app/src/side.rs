@@ -504,6 +504,10 @@ impl AgentexApp {
         self.show_side_tab(tab, cx);
         if tab == SideTab::Terminal {
             self.focus_terminal(window, cx);
+        } else if !self.side_focus.contains_focused(window, cx) {
+            // Settings may have held the keys; leaving it must not leave
+            // them on a view that is gone.
+            window.focus(&self.side_focus, cx);
         }
     }
 

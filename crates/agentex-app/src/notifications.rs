@@ -279,9 +279,13 @@ impl AgentexApp {
                     // Waiting rows need no "new" mark: they wait until answered.
                     .when(fresh && e.at.is_some(), |d| d.bg(p.ember)),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_from_list(&id, cx);
                 this.inbox.mark_read(&id);
+                // A drawer over the whole panel would hide the task it opened.
+                if this.drawer_fit(window) == Some(side::DrawerFit::Over) {
+                    this.close_side(window, cx);
+                }
                 cx.notify();
             }))
             .into_any_element()
