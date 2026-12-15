@@ -315,6 +315,9 @@ struct AgentexApp {
     /// The window itself: holds the keys while nothing that takes them
     /// shows (Settings open), so the app's shortcuts keep working.
     root_focus: FocusHandle,
+    /// Set when another conversation opens: render closes a drawer that
+    /// covers the whole panel, so the user sees it and can type in it.
+    reveal_conversation: bool,
     /// Set when a permission card arrives; render moves focus to it.
     focus_permission: bool,
     /// The highlighted option of the card on top.
@@ -529,6 +532,7 @@ impl AgentexApp {
             permission_focus: cx.focus_handle(),
             side_focus: cx.focus_handle(),
             root_focus: cx.focus_handle(),
+            reveal_conversation: false,
             focus_permission: false,
             card_row: 0,
             turn_failed: false,
@@ -781,6 +785,7 @@ impl AgentexApp {
         self.git_header = None;
         self.refresh_git_header(cx);
         self.watch_running_tasks(cx);
+        self.reveal_conversation = true;
         if self.side.tree_root.as_deref() != Some(self.cwd.as_path()) {
             self.side.preview = None;
             self.side.open_dirs.clear();
@@ -1288,8 +1293,11 @@ impl AgentexApp {
                 ..
             } => {
                 self.session_id = session_id;
-                // The rail's tasks watch drops news for another id.
-                self.watch_running_tasks(cx);
+                // The rail's tasks watch drops news for another id (only for
+                // the open conversation: a parked one is swapped in briefly).
+                if open {
+                    self.watch_running_tasks(cx);
+                }
                 self.refresh_sessions();
                 self.items = items_from_history(&history, &marks, &self.cwd, cx);
                 self.expanded_groups.clear();
@@ -2352,6 +2360,12 @@ impl Render for AgentexApp {
                 s.set_value(prompt, window, cx);
                 s.focus(window, cx);
             });
+        }
+        if std::mem::take(&mut self.reveal_conversation)
+            && self.drawer_fit(window) == Some(side::DrawerFit::Over)
+        {
+            self.close_side(window, cx);
+            self.input.update(cx, |s, cx| s.focus(window, cx));
         }
         if std::mem::take(&mut self.focus_permission)
             && (!self.pending.is_empty() || self.questions.is_some() || self.plan.is_some())
