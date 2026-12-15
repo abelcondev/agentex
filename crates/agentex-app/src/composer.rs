@@ -466,6 +466,8 @@ impl AgentexApp {
             .icon(icon)
             .when(!narrow, |b| b.label(title))
             .dropdown_caret(!narrow)
+            // Tool calls run without asking: keep that in sight.
+            .when(mode == Mode::Bypass, |b| b.text_color(p.ember))
             .tooltip(format!("{title} — Permission mode (Shift+Tab)"))
             .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                 let this = this.clone();

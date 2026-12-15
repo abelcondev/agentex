@@ -1652,6 +1652,7 @@ fn card(p: &Palette) -> Div {
     v_flex()
         .w_full()
         .rounded(style::RADIUS_LG)
+        .overflow_hidden()
         .bg(p.raised)
         .shadow(p.raised_shadow())
 }
