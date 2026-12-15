@@ -1134,6 +1134,7 @@ impl Agent {
                 }
             }
             "usage_update" => {
+                self.note_context_window(update["size"].as_u64(), tx);
                 if let Some(used) = update["used"].as_u64().filter(|&u| u > 0) {
                     self.context_tokens = used;
                     let _ = tx.send(AgentEvent::ContextTokens(used));

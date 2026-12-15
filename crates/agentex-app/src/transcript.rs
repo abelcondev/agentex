@@ -708,11 +708,6 @@ impl AgentexApp {
             Item::Assistant { view, text } => {
                 let group = SharedString::from(format!("assistant-{ix}"));
                 let copy = text.clone();
-                // Fork from after this answer: before the next prompt.
-                let fork_at = self.items[ix + 1..].iter().find_map(|i| match i {
-                    Item::User { checkpoint, .. } => Some(*checkpoint),
-                    _ => None,
-                });
                 v_flex()
                     .w_full()
                     .gap_1()
@@ -742,29 +737,7 @@ impl AgentexApp {
                                             copy.clone(),
                                         ))
                                     }),
-                            )
-                            .when(!self.running && fork_at != Some(None), |row| {
-                                row.child(
-                                    sidebar::icon_button(
-                                        ("fork-answer", ix),
-                                        Lucide::GitFork,
-                                        "Fork from here: go on in a new session from this answer",
-                                    )
-                                    .size(style::ROW_BUTTON)
-                                    .rounded(style::RADIUS_SM)
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            // A task made in this folder: it
-                                            // comes back to the list if it was
-                                            // removed from it.
-                                            let cwd = this.cwd.clone();
-                                            this.unhide_project(&cwd, cx);
-                                            this.session.send(Command::Fork(fork_at.flatten()));
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                            }),
+                            ),
                     )
                     .into_any_element()
             }

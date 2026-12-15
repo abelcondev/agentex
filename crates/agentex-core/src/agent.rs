@@ -259,6 +259,10 @@ pub enum AgentEvent {
     /// request's input), sent with each [`AgentEvent::Usage`]; 0 after a
     /// clear or compaction until the next request.
     ContextTokens(u64),
+    /// The size of the model's context window, as its engine (Claude Code,
+    /// Antigravity) reports it. `None` after a switch to another model: the
+    /// provider's configured one, until the new model's is reported.
+    ContextWindow(Option<u64>),
     /// What the last request's context held, by source; sent with
     /// [`AgentEvent::ContextTokens`] after each request, and empty after a
     /// clear or compaction.
@@ -282,6 +286,9 @@ pub struct Agent {
     pub usage: Usage,
     /// Prompt size of the last request; drives compaction.
     pub context_tokens: u64,
+    /// The context window the engine reported for the model in use (see
+    /// [`AgentEvent::ContextWindow`]).
+    pub context_window: Option<u64>,
     pub(crate) state: ToolState,
     always_allow: HashSet<String>,
     /// Allow, deny and ask rules from the config files.
@@ -414,6 +421,7 @@ impl Agent {
             history: Vec::new(),
             usage: Usage::default(),
             context_tokens: 0,
+            context_window: None,
             state: ToolState::for_session(&session_id),
             always_allow: HashSet::new(),
             permissions: Permissions::default(),
@@ -547,7 +555,25 @@ impl Agent {
             self.engine_session = None;
             self.claude_state.background.clear();
         }
+        // Another model's window; an effort change keeps it.
+        if (&provider.name, &provider.model) != (&self.provider.name, &self.provider.model) {
+            self.context_window = None;
+        }
         self.provider = provider;
+    }
+
+    /// Notes the context window an engine reported, and tells the UI when it
+    /// is news.
+    pub(crate) fn note_context_window(
+        &mut self,
+        window: Option<u64>,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        let window = window.filter(|&w| w > 0);
+        if window.is_some() && window != self.context_window {
+            self.context_window = window;
+            let _ = tx.send(AgentEvent::ContextWindow(window));
+        }
     }
 
     /// Switches mode. Entering plan mode remembers the mode an approved plan
@@ -2756,7 +2782,10 @@ impl SessionHandle {
                     // loop. A later mode change by the agent itself (plan
                     // mode) must not be undone by a command read after it.
                     Command::SetMode(_) => {}
-                    Command::SetProvider(p) => agent.set_provider(p),
+                    Command::SetProvider(p) => {
+                        agent.set_provider(p);
+                        let _ = ev_tx.send(AgentEvent::ContextWindow(agent.context_window));
+                    }
                     Command::SetPermissions(p) => agent.permissions = p,
                     Command::Compact(instructions) => {
                         let _working = Working::start(&flag);
@@ -2794,6 +2823,7 @@ impl SessionHandle {
                         match agent.fork(id) {
                             Ok(ev) => {
                                 let _ = ev_tx.send(ev);
+                                let _ = ev_tx.send(AgentEvent::ContextTokens(agent.context_tokens));
                             }
                             Err(_) if agent.closing.load(Ordering::SeqCst) => {}
                             Err(e) => {
@@ -2808,6 +2838,7 @@ impl SessionHandle {
                             Ok(ev) => ev,
                             Err(e) => AgentEvent::Error(format!("rewind failed: {e:#}")),
                         });
+                        let _ = ev_tx.send(AgentEvent::ContextTokens(agent.context_tokens));
                     }
                     Command::Checkpoints(reply) => {
                         let _ = reply.send(agent.checkpoints());

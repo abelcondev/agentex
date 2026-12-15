@@ -288,6 +288,8 @@ struct AgentexApp {
     queued_tick: Option<Task<()>>,
     /// Tokens the conversation takes in the context window now.
     context_tokens: u64,
+    /// The context window the engine reported; `None` takes the provider's.
+    context_window: Option<u64>,
     /// What the context holds, by source (none from the Claude Code engine).
     context_breakdown: agentex_core::breakdown::Breakdown,
     /// The composer's placeholder: it differs on the home screen.
@@ -382,6 +384,7 @@ struct Conv {
     turn_started: Option<std::time::Instant>,
     expanded_groups: std::collections::HashSet<usize>,
     context_tokens: u64,
+    context_window: Option<u64>,
     context_breakdown: agentex_core::breakdown::Breakdown,
     running: bool,
     pending: VecDeque<PendingPermission>,
@@ -520,6 +523,7 @@ impl AgentexApp {
             todos: Vec::new(),
             usage: Usage::default(),
             context_tokens: 0,
+            context_window: None,
             context_breakdown: Default::default(),
             turn_started: None,
             expanded_groups: Default::default(),
@@ -631,6 +635,7 @@ impl AgentexApp {
             turn_started,
             expanded_groups,
             context_tokens,
+            context_window,
             context_breakdown,
             running,
             pending,
@@ -750,6 +755,7 @@ impl AgentexApp {
             turn_started: None,
             expanded_groups: Default::default(),
             context_tokens,
+            context_window: None,
             context_breakdown: Default::default(),
             running: false,
             pending: VecDeque::new(),
@@ -1384,6 +1390,7 @@ impl AgentexApp {
             AgentEvent::Todos(t) => self.todos = t,
             AgentEvent::Usage(u) => self.usage = u,
             AgentEvent::ContextTokens(t) => self.context_tokens = t,
+            AgentEvent::ContextWindow(w) => self.context_window = w,
             AgentEvent::ContextBreakdown(b) => self.context_breakdown = b,
             AgentEvent::TurnEnded => {
                 self.note_turn(false);
@@ -2238,6 +2245,9 @@ impl AgentexApp {
                 .pr(px(12.) + covered)
                 .gap(px(10.))
                 .bg(p.panel)
+                // `overflow_hidden` clips to a rectangle, not to the panel's
+                // radius: a square header would cover its top corners.
+                .rounded_t(style::RADIUS_LG)
                 .border_b_1()
                 .border_color(p.hairline),
             cx,

@@ -436,7 +436,10 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         AgentEvent::Rewound { report, .. } => format!("rewound:{report}"),
         AgentEvent::Forked { report, .. } => format!("forked:{report}"),
         AgentEvent::Retrying { .. } => "retrying".into(),
-        AgentEvent::Usage(_) | AgentEvent::ContextTokens(_) | AgentEvent::ContextBreakdown(_) => {
+        AgentEvent::Usage(_)
+        | AgentEvent::ContextTokens(_)
+        | AgentEvent::ContextWindow(_)
+        | AgentEvent::ContextBreakdown(_) => {
             return None;
         }
         AgentEvent::FollowupSent { text, guided, .. } => {
@@ -3847,7 +3850,7 @@ for line in sys.stdin:
     turns += 1
     out({"type": "system", "subtype": "init", "session_id": "cc-1"})
     out({"type": "stream_event", "parent_tool_use_id": None, "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "on it"}}})
-    out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "text", "text": "on it"}], "usage": {"input_tokens": 10, "cache_read_input_tokens": 90}}})
+    out({"type": "assistant", "parent_tool_use_id": None, "message": {"model": "claude-x", "content": [{"type": "text", "text": "on it"}], "usage": {"input_tokens": 10, "cache_read_input_tokens": 90 * turns}}})
     out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_use", "id": "t%d" % turns, "name": "Bash", "input": {"command": "rm -rf build"}}]}})
     out({"type": "control_request", "request_id": "p%d" % turns, "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf build"},
          "permission_suggestions": [{"type": "addRules", "rules": [{"toolName": "Bash", "ruleContent": "rm:*"}], "behavior": "allow", "destination": "localSettings"}]}})
@@ -3857,7 +3860,8 @@ for line in sys.stdin:
     # Before the result: agentex reads it as soon as the turn ends.
     with open("turns.txt", "w") as f:
         f.write(str(turns))
-    out({"type": "result", "subtype": "success", "is_error": False, "result": "done", "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 90}})
+    out({"type": "result", "subtype": "success", "is_error": False, "result": "done", "usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 90},
+         "modelUsage": {"claude-side": {"contextWindow": 1000000}, "claude-x": {"contextWindow": 200000}}})
 "#;
 
 #[tokio::test]
@@ -3927,7 +3931,17 @@ async fn claude_code_engine_maps_events_and_permissions() {
     let saved = agent.to_session();
     assert_eq!(saved.engine_session.as_deref(), Some("cc-1"));
     assert_eq!(agent.usage.output_tokens, 10);
-    assert_eq!(agent.context_tokens, 100);
+    // The second turn's, and the window of the model that answered.
+    assert_eq!(agent.context_tokens, 190);
+    assert_eq!(agent.context_window, Some(200_000));
+    // Another effort keeps the model's window; another model doesn't.
+    let mut other = agent.provider.clone();
+    other.effort = Some("high".into());
+    agent.set_provider(other.clone());
+    assert_eq!(agent.context_window, Some(200_000));
+    other.model = "sonnet".into();
+    agent.set_provider(other);
+    assert_eq!(agent.context_window, None);
     let tools: Vec<_> = agent
         .history
         .iter()
@@ -5837,6 +5851,7 @@ async fn antigravity_engine_maps_events_and_permissions() {
     assert_eq!(agent.usage.output_tokens, 10);
     assert_eq!(agent.usage.cache_read_tokens, 180);
     assert_eq!(agent.context_tokens, 1234);
+    assert_eq!(agent.context_window, Some(1_048_576));
     let blocks: Vec<&Block> = agent.history.iter().flat_map(|m| &m.content).collect();
     assert_eq!(
         blocks

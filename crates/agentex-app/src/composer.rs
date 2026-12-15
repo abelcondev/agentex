@@ -81,6 +81,9 @@ pub(crate) fn mode_info(mode: Mode) -> (&'static str, &'static str, Lucide) {
 /// The conversation's width from which the composer's mode and model show
 /// their labels; below it they are icons only.
 pub(crate) const LABELS_FROM: f32 = 480.;
+/// The width from which the context's tokens and share show beside its ring:
+/// below it they would squeeze the mode's and the model's labels.
+const CONTEXT_LABEL_FROM: f32 = LABELS_FROM + 80.;
 /// What the icons-only composer needs across: attach, mode, checkout,
 /// follow-up, context, model and send, with the card's and the column's
 /// padding.
@@ -197,12 +200,7 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // The conversation's own width: the main panel, less the drawer
-        // when it sits beside it.
-        let conversation = match self.drawer_fit(window) {
-            Some(side::DrawerFit::Beside { conversation, .. }) => conversation,
-            _ => self.panel_width(window),
-        };
+        let conversation = self.conversation_width(window);
         // Below this the mode and model labels no longer fit: icons only.
         let narrow = conversation < LABELS_FROM;
         let home = self.items.is_empty() && !self.running;
@@ -336,6 +334,7 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = style::palette(cx);
+        let context_label = self.conversation_width(window) >= CONTEXT_LABEL_FROM;
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         let this = cx.entity().downgrade();
         let context = if self.popup_open() {
@@ -371,7 +370,7 @@ impl AgentexApp {
                             },
                         ),
                     ))
-                    .child(self.render_composer_bar(&p, home, narrow, cx)),
+                    .child(self.render_composer_bar(&p, home, narrow, context_label, cx)),
             );
         let hint = self.edits_hint();
         v_flex()
@@ -418,12 +417,22 @@ impl AgentexApp {
             .map(|b| format!("Edits land on {b} in this checkout"))
     }
 
+    /// The conversation's own width: the main panel, less the drawer when it
+    /// sits beside it.
+    fn conversation_width(&self, window: &Window) -> f32 {
+        match self.drawer_fit(window) {
+            Some(side::DrawerFit::Beside { conversation, .. }) => conversation,
+            _ => self.panel_width(window),
+        }
+    }
+
     /// The row under the prompt.
     fn render_composer_bar(
         &self,
         p: &Palette,
         home: bool,
         narrow: bool,
+        context_label: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let this = cx.entity().downgrade();
@@ -524,7 +533,10 @@ impl AgentexApp {
         );
         let info = ContextInfo {
             used: self.context_tokens,
-            window: self.provider.context_window.max(1),
+            window: self
+                .context_window
+                .unwrap_or(self.provider.context_window)
+                .max(1),
             breakdown: self.context_breakdown,
             usage: self.usage,
         };
@@ -548,12 +560,25 @@ impl AgentexApp {
                 .open_delay(std::time::Duration::from_millis(100))
                 .close_delay(std::time::Duration::from_millis(150))
                 .trigger(
-                    div().id("context-ring-trigger").flex_none().px_1().child(
-                        ProgressCircle::new("context-ring")
-                            .value(pct)
-                            .size(px(14.))
-                            .color(if pct >= 80. { p.ember } else { p.faint }),
-                    ),
+                    h_flex()
+                        .id("context-ring-trigger")
+                        .flex_none()
+                        .px_1()
+                        .gap(px(6.))
+                        .child(
+                            ProgressCircle::new("context-ring")
+                                .value(pct)
+                                .size(px(14.))
+                                .color(if pct >= 80. { p.ember } else { p.faint }),
+                        )
+                        .children(info.label().filter(|_| context_label).map(|label| {
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(p.muted)
+                                .whitespace_nowrap()
+                                .child(label)
+                        })),
                 )
                 .content(move |_, _, cx| context_card(&info, cx))
                 .into_any_element()
@@ -839,6 +864,24 @@ impl ContextInfo {
     fn fraction(&self) -> f32 {
         (self.used as f32 / self.window as f32).clamp(0., 1.)
     }
+
+    /// What the composer shows beside the ring: "62k · 31%". `None` while
+    /// the context's size is unknown (a new or reopened chat, a compaction)
+    /// rather than a misleading 0%.
+    fn label(&self) -> Option<String> {
+        let tokens = match self.used {
+            0 => return None,
+            n @ 1..1_000 => n.to_string(),
+            n @ 1_000..999_500 => format!("{:.0}k", n as f64 / 1e3),
+            // Rounded first: 999_600 is "1M", not "999.6K".
+            n => compact(n.next_multiple_of(1_000)),
+        };
+        let share = match self.fraction() * 100. {
+            pct if pct < 1. => "<1%".to_string(),
+            pct => format!("{pct:.0}%"),
+        };
+        Some(format!("{tokens} · {share}"))
+    }
 }
 
 /// The usage bar's fill: ink, since chrome carries no colour.
@@ -1036,7 +1079,7 @@ fn stop_tooltip(ending: &[agentex_core::tasks::TaskInfo]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{capitalize, compact, greeting, percent, stop_tooltip};
+    use super::{ContextInfo, capitalize, compact, greeting, percent, stop_tooltip};
     use agentex_core::tasks::TaskInfo;
 
     #[test]
@@ -1068,6 +1111,24 @@ mod tests {
         assert_eq!(compact(1_808_277), "1.8M");
         assert_eq!(percent(0.0916), "9.2%");
         assert_eq!(percent(0.5), "50%");
+    }
+
+    #[test]
+    fn the_ring_label_shows_tokens_and_share() {
+        let label = |used, window| {
+            ContextInfo {
+                used,
+                window,
+                breakdown: Default::default(),
+                usage: Default::default(),
+            }
+            .label()
+        };
+        assert_eq!(label(0, 200_000), None);
+        assert_eq!(label(62_000, 200_000).unwrap(), "62k · 31%");
+        assert_eq!(label(800, 200_000).unwrap(), "800 · <1%");
+        assert_eq!(label(999_600, 1_000_000).unwrap(), "1M · 100%");
+        assert_eq!(label(250_000, 200_000).unwrap(), "250k · 100%");
     }
 
     #[test]

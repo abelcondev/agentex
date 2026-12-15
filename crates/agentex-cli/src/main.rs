@@ -1285,7 +1285,9 @@ async fn show_events(
                 streamed = false;
             }
             AgentEvent::Usage(u) => usage = Some(u),
-            AgentEvent::ContextTokens(_) | AgentEvent::ContextBreakdown(_) => {}
+            AgentEvent::ContextTokens(_)
+            | AgentEvent::ContextWindow(_)
+            | AgentEvent::ContextBreakdown(_) => {}
             AgentEvent::Compacted { summarized, kept } => {
                 println!(
                     "{DIM}[compacted: {summarized} earlier messages summarized, {kept} kept]{RESET}"
