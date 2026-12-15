@@ -1607,7 +1607,14 @@ impl AgentexApp {
         {
             if self.project_key(&self.cwd) != self.project_key(&cwd) {
                 self.new_worktree_task(Some(cwd), window, cx);
+                return;
             }
+            // The draft already works on it: just back to its composer.
+            if self.settings.take().is_some() {
+                self.inbox.mark_read(&self.session_id);
+            }
+            self.input.update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
             return;
         }
         self.open_project(cwd, window, cx);
