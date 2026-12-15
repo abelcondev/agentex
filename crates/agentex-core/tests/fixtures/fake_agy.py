@@ -14,9 +14,12 @@ What a prompt does depends on its text:
 - anything else: a thought, text, and `run_command rm -rf build`, asking
   first; the result says whether it ran.
 - `push`: a destructive `git push --force origin main`, asking first.
-- `worktree`: `git fetch origin && git worktree add …`, asking first.
 - `edit`: an `edit_file` of `notes.txt`, asking first.
-- `<system-reminder>…` (agentex explaining a refusal): text, `explained`.
+- `steps`: an `edit`, then, at each `<system-reminder>`, the next step: another
+  `edit`, then `ls`. A refused call ends the prompt, as in the real CLI.
+- `stubborn`: an `edit`, and another at every `<system-reminder>`.
+- `<system-reminder>…` (agentex explaining a refusal), with no steps left:
+  text, `explained`.
 """
 import json
 import os
@@ -110,6 +113,7 @@ def answer(rid, reason="end_turn"):
 
 
 turns = 0
+steps = []
 while True:
     msg = read()
     method, rid, params = msg.get("method"), msg.get("id"), msg.get("params", {})
@@ -163,11 +167,22 @@ while True:
         elif text.startswith("push"):
             command(sid, turns, "git push --force origin main")
             answer(rid)
-        elif text.startswith("worktree"):
-            command(sid, turns, "git fetch origin && git worktree add -b x ../x origin/main")
+        elif text.startswith("steps"):
+            steps = ["edit", "ls"]
+            edit(sid, turns)
+            answer(rid)
+        elif text.startswith("stubborn"):
+            steps = ["edit"] * 1000
+            edit(sid, turns)
             answer(rid)
         elif text.startswith("edit"):
             edit(sid, turns)
+            answer(rid)
+        elif text.startswith("<system-reminder>") and steps:
+            if steps.pop(0) == "edit":
+                edit(sid, turns)
+            else:
+                command(sid, turns, "ls")
             answer(rid)
         elif text.startswith("<system-reminder>"):
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "explained"}})

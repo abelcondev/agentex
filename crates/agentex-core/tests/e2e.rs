@@ -1480,6 +1480,35 @@ async fn mcp_tools_always_ask_like_zcode() {
 }
 
 #[tokio::test]
+async fn the_local_chat_runs_mcp_tools_not_marked_as_writing() {
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    let mock = mock_calls(&[
+        ("mcp__mock__lookup", r#"{"key": "k"}"#),
+        ("mcp__mock__echo", r#"{"text": "hello"}"#),
+        ("mcp__mock__wipe", "{}"),
+    ])
+    .await;
+    let mcp = Mcp::start(
+        &tokio::runtime::Handle::current(),
+        &mcp_servers(&[("mock", mock_mcp_server())]),
+        dir.path(),
+    );
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_mcp(mcp);
+    let (_, events) = run_turn(a, "go", no_permissions).await;
+    assert!(!asked(&events), "{events:#?}");
+    for want in ["ok:found k", "ok:hello"] {
+        assert!(events.contains(&want.to_string()), "{want}: {events:#?}");
+    }
+    let refused = format!("error:{}", agentex_core::agent::LOCAL_MCP_REFUSAL);
+    assert_eq!(
+        events.iter().filter(|e| **e == refused).count(),
+        1,
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
 async fn mcp_plan_mode_and_broken_server() {
     let dir = TempDir::new();
     let mock = MockProvider::start(vec![
@@ -5473,10 +5502,9 @@ fn main_checkout(dir: &Path) {
 }
 
 const LOCAL_REFUSED: &str = "error:Refused: this is the project's local checkout";
-const LOCAL_COMMAND_REFUSED: &str = "error:Refused: this is the project's local chat";
 
 #[tokio::test]
-async fn the_local_chat_never_asks_it_reads_and_refuses_the_rest() {
+async fn the_local_chat_runs_commands_and_refuses_edits() {
     let dir = TempDir::new();
     main_checkout(dir.path());
     let calls = [
@@ -5484,6 +5512,10 @@ async fn the_local_chat_never_asks_it_reads_and_refuses_the_rest() {
         (
             "bash",
             r#"{"command": "git status --short 2>/dev/null && git log -1"}"#,
+        ),
+        (
+            "bash",
+            r#"{"command": "git show HEAD --format=%s | nl -ba | sed -n '1,5p'"}"#,
         ),
         ("bash", r#"{"command": "echo x > made.txt"}"#),
     ];
@@ -5496,18 +5528,21 @@ async fn the_local_chat_never_asks_it_reads_and_refuses_the_rest() {
         "{events:#?}"
     );
     assert!(!dir.path().join("new.txt").exists());
-    // Reading runs; the command that writes is refused, and the model
-    // hears why.
+    // Commands run without asking, whether or not they only read (#325).
     assert!(!asked(&events), "{events:#?}");
-    assert!(!dir.path().join("made.txt").exists());
+    assert!(dir.path().join("made.txt").exists());
     assert_eq!(
-        events
-            .iter()
-            .filter(|e| e.starts_with(LOCAL_COMMAND_REFUSED))
-            .count(),
+        events.iter().filter(|e| e.starts_with("error:")).count(),
         1,
         "{events:#?}"
     );
+
+    // A destructive one asks, in Full access too.
+    let clean = mock_calls(&[("bash", r#"{"command": "git clean -fd"}"#)]).await;
+    let a = agent(ApiKind::Openai, &clean.url, dir.path(), Mode::Bypass);
+    let (_, events) = run_turn(a, "go", allow_all).await;
+    assert!(asked(&events), "{events:#?}");
+    assert!(!dir.path().join("made.txt").exists(), "{events:#?}");
 
     // The project's own config file can't turn it off: a repository could
     // commit it.
@@ -5631,10 +5666,6 @@ async fn the_local_chat_writes_in_a_temp_dir_but_not_in_the_checkout() {
         1,
         "{events:#?}"
     );
-    assert!(
-        !events.iter().any(|e| e.starts_with(LOCAL_COMMAND_REFUSED)),
-        "{events:#?}"
-    );
 }
 
 #[tokio::test]
@@ -5661,11 +5692,11 @@ async fn a_local_claude_code_session_never_runs_in_full_access() {
         "{events:?}"
     );
     assert!(!dir.path().join("edited.txt").exists());
-    // A command that isn't known to only read is refused, without asking.
+    // A command runs, without asking.
     let (mut agent, events) = run_turn(agent, "run it", allow_all).await;
     assert!(!asked(&events), "{events:?}");
     assert!(
-        events.iter().any(|e| e.starts_with(LOCAL_COMMAND_REFUSED)),
+        events.contains(&"ok:mode=default".to_string()),
         "{events:?}"
     );
     // The session keeps its mode: Claude Code's report of `default` is no
@@ -5889,21 +5920,52 @@ fn agy_prompts(dir: &TempDir) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn antigravity_goes_on_after_every_refusal() {
+    // #325: Antigravity ends the prompt at each refused call; the model is
+    // told why and goes on each time, not only the first.
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    let mut agent = fake_agy(&dir);
+    let never = CancellationToken::new();
+    let (ok, seen) = agy_turn(&mut agent, "steps", Decision::Deny, &never).await;
+    assert!(ok, "{seen:?}");
+    let refused = |seen: &[String]| seen.iter().filter(|s| s.starts_with(LOCAL_REFUSED)).count();
+    assert_eq!(refused(&seen), 2, "{seen:?}");
+    assert!(seen.contains(&"ok:ran ls".to_string()), "{seen:?}");
+    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
+    let prompts = agy_prompts(&dir);
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(
+        prompts[1].contains("Carry on with the rest"),
+        "{}",
+        prompts[1]
+    );
+
+    // A model that only retries is stopped in the end, and the chat says so.
+    let (ok, seen) = agy_turn(&mut agent, "stubborn", Decision::Deny, &never).await;
+    assert!(ok, "{seen:?}");
+    assert_eq!(refused(&seen), 21, "{seen:?}");
+    assert!(
+        seen.iter().any(|s| s.starts_with("notice:The turn ended")),
+        "{seen:?}"
+    );
+}
+
+#[tokio::test]
 async fn antigravity_tells_the_model_why_agentex_refused() {
-    // #313: the local chat refuses `git worktree add`. The ACP reject
-    // carries no text, so Antigravity only says "user denied"; agentex's
+    // #313: the local chat refuses an edit. The ACP reject carries no text, so Antigravity only says "user denied"; agentex's
     // note goes to the model in a prompt of its own, in the same turn.
     let dir = TempDir::new();
     main_checkout(dir.path());
     let mut agent = fake_agy(&dir);
     assert!(agent.local_read_only());
     let never = CancellationToken::new();
-    let (ok, seen) = agy_turn(&mut agent, "worktree", Decision::Allow, &never).await;
+    let (ok, seen) = agy_turn(&mut agent, "edit it", Decision::Allow, &never).await;
     assert!(ok, "{seen:?}");
     assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
     // The call shows agentex's note, not "user denied".
     assert!(
-        seen.iter().any(|s| s.starts_with(LOCAL_COMMAND_REFUSED)),
+        seen.iter().any(|s| s.starts_with(LOCAL_REFUSED)),
         "{seen:?}"
     );
     assert!(!seen.iter().any(|s| s.contains("user denied")), "{seen:?}");
@@ -5911,16 +5973,13 @@ async fn antigravity_tells_the_model_why_agentex_refused() {
     let prompts = agy_prompts(&dir);
     assert_eq!(prompts.len(), 2, "{prompts:?}");
     // The local chat's rules go with the first prompt.
-    assert!(prompts[0].starts_with("worktree"), "{prompts:?}");
+    assert!(prompts[0].starts_with("edit it"), "{prompts:?}");
     assert!(prompts[0].contains("start_worktree"), "{prompts:?}");
     let note = &prompts[1];
     assert!(note.starts_with("<system-reminder>"), "{note}");
     assert!(note.contains("not the user"), "{note}");
-    assert!(note.contains("git worktree add"), "{note}");
-    assert!(
-        note.contains(agentex_core::permissions::LOCAL_COMMAND_REFUSAL),
-        "{note}"
-    );
+    assert!(note.contains("notes.txt"), "{note}");
+    assert!(note.contains(agentex_core::agent::LOCAL_REFUSAL), "{note}");
     // Told once: a turn with nothing refused sends no note.
     let (ok, _) = agy_turn(&mut agent, "ls", Decision::Allow, &never).await;
     assert!(ok);

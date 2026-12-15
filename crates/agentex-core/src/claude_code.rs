@@ -1788,7 +1788,7 @@ impl Agent {
     /// bypassPermissions Claude Code would run everything, and in
     /// acceptEdits every edit, without a `can_use_tool` request, so agentex
     /// could not ask about a destructive command ([`Agent::destructive`])
-    /// or refuse what the local chat doesn't run; in `default` every edit
+    /// or refuse the local chat's edits; in `default` every edit
     /// and every command it doesn't know to be read-only comes to
     /// [`Agent::claude_permission`], which answers as the session's own
     /// mode would: in Full access, it allows all but destructive commands.
@@ -2553,14 +2553,17 @@ impl Agent {
         // Subscribed before the sync, so no switch falls in between.
         let mut modes = self.mode_cell.subscribe();
         self.sync_mode();
-        // The project's local chat first, whatever the mode: it never asks,
-        // it runs what only reads and refuses the rest.
+        // The project's local chat first, whatever the mode: it refuses
+        // edits and runs the rest, but a destructive command, asked about
+        // below.
         match self.local_verdict(&name, &shown) {
             Some(crate::agent::Verdict::Deny(reason)) => {
                 return json!({ "behavior": "deny", "message": reason });
             }
-            Some(_) => return json!({ "behavior": "allow", "updatedInput": input }),
-            None => {}
+            Some(crate::agent::Verdict::Allow) => {
+                return json!({ "behavior": "allow", "updatedInput": input });
+            }
+            Some(crate::agent::Verdict::Ask { .. }) | None => {}
         }
         // A destructive command is asked about in every mode, every time.
         let destructive = self.destructive(&name, &shown).is_some();
@@ -3123,18 +3126,18 @@ mod tests {
         }
         let (_, tx, cancel, r) = ask.await.unwrap();
         assert_eq!(r["behavior"], "deny");
-        // The local chat runs what only reads and refuses the rest, with no
-        // card, in every mode.
+        // The local chat runs commands and refuses edits, with no card, in
+        // every mode.
         let mut local = Agent::new(claude, main_dir);
         for mode in Mode::ALL {
             local.set_mode(mode);
-            let r = local
-                .claude_permission(&bash("ls -la 2>/dev/null"), &tx, &cancel)
-                .await;
-            assert_eq!(r["behavior"], "allow", "{mode:?}");
-            for cmd in ["cargo test", "git commit -am x", "rm -rf src"] {
+            for cmd in [
+                "ls -la 2>/dev/null",
+                "git show HEAD:a.txt | nl -ba | sed -n '1,5p'",
+                "cargo test",
+            ] {
                 let r = local.claude_permission(&bash(cmd), &tx, &cancel).await;
-                assert_eq!(r["behavior"], "deny", "{cmd} in {mode:?}");
+                assert_eq!(r["behavior"], "allow", "{cmd} in {mode:?}");
             }
             let edit = json!({ "tool_name": "Edit", "tool_use_id": "t2",
                 "input": { "file_path": "a.txt", "old_string": "a", "new_string": "b" } });
@@ -3142,6 +3145,19 @@ mod tests {
             assert_eq!(r["behavior"], "deny", "{mode:?}");
         }
         assert!(rx.try_recv().is_err());
+        // A destructive command asks there too.
+        let ask = tokio::spawn(async move {
+            local
+                .claude_permission(&bash("rm -rf src"), &tx, &cancel)
+                .await
+        });
+        match rx.recv().await {
+            Some(AgentEvent::PermissionRequest { reply, .. }) => {
+                reply.send(Decision::Allow).unwrap();
+            }
+            _ => panic!("expected a permission request"),
+        }
+        assert_eq!(ask.await.unwrap()["behavior"], "allow");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

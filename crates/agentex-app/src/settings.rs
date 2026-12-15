@@ -757,8 +757,8 @@ impl SettingsView {
                                 .flex_1()
                                 .child(div().text_sm().child("Allow edits in this project's local checkout"))
                                 .child(div().text_xs().text_color(p.muted).child(
-                                    "Off: a chat on the main checkout reads, runs read-only commands and files issues, \
-                                     whatever its mode; coding happens in worktrees. Folders outside git are never restricted. \
+                                    "Off: a chat on the main checkout can't use the file-editing tools, whatever its mode; \
+                                     shell commands run, and destructive ones ask. Coding happens in worktrees. Folders outside git are never restricted. \
                                      Saved in your config file, for all of the project's worktrees.",
                                 )),
                         )
