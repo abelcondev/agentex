@@ -34,7 +34,7 @@ use crate::icons::Lucide;
 use crate::notify;
 use crate::providers::{ProvidersEvent, ProvidersPage};
 use crate::sidebar::folder_name;
-use crate::style::{self, Palette};
+use crate::style::{self, IconSize, Palette};
 use crate::update::{self, State, Updater};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -475,7 +475,7 @@ impl SettingsView {
                             .text_color(if selected { p.ink } else { p.ink_2 })
                             .when(selected, |d| d.bg(p.selected))
                             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
-                            .child(s.icon().small().text_color(if selected {
+                            .child(s.icon().medium().text_color(if selected {
                                 p.ink
                             } else {
                                 p.muted
@@ -572,7 +572,7 @@ impl SettingsView {
             row(("mode", ix), ix, p)
                 .cursor_pointer()
                 .hover(|d| d.bg(p.hover))
-                .child(Icon::new(icon).small().text_color(p.muted))
+                .child(Icon::new(icon).medium().text_color(p.muted))
                 .child(
                     v_flex()
                         .flex_1()
@@ -581,7 +581,7 @@ impl SettingsView {
                         .child(div().text_xs().text_color(p.muted).child(text)),
                 )
                 .when(selected, |r| {
-                    r.child(Icon::new(IconName::Check).small().text_color(p.ink))
+                    r.child(Icon::new(IconName::Check).medium().text_color(p.ink))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| this.set_default_mode(m, cx)))
         }));
@@ -635,16 +635,16 @@ impl SettingsView {
                                         .child(text.clone()),
                                 )
                                 .child(
-                                    Button::new(SharedString::from(format!(
-                                        "remove-rule-{scope:?}-{ix}"
-                                    )))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Lucide::Trash)
+                                    crate::sidebar::row_icon_button(
+                                        SharedString::from(format!("remove-rule-{scope:?}-{ix}")),
+                                        Lucide::Trash,
+                                    )
                                     .tooltip("Remove")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_rule(scope, b, t.clone(), cx)
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.remove_rule(scope, b, t.clone(), cx)
+                                        },
+                                    )),
                                 )
                         }),
                 )
@@ -751,7 +751,7 @@ impl SettingsView {
             .child(
                 card(p).child(
                     row("local-edits-row", 0, p)
-                        .child(Icon::new(Lucide::PencilOff).small().text_color(p.muted))
+                        .child(Icon::new(Lucide::PencilOff).medium().text_color(p.muted))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -937,7 +937,7 @@ impl SettingsView {
                     row(("skill", ix), ix, p)
                         .cursor_pointer()
                         .hover(|d| d.bg(p.hover))
-                        .child(Icon::new(Lucide::Sparkles).small().text_color(p.muted))
+                        .child(Icon::new(Lucide::Sparkles).medium().text_color(p.muted))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -1099,7 +1099,7 @@ impl SettingsView {
                     row(("memory", ix), ix, p)
                         .cursor_pointer()
                         .hover(|d| d.bg(p.hover))
-                        .child(Icon::new(IconName::FileText).small().text_color(p.muted))
+                        .child(Icon::new(IconName::FileText).medium().text_color(p.muted))
                         .child(div().flex_1().min_w_0().text_sm().child(name.clone()))
                         .on_click(move |_, _, cx| cx.open_with_system(&path))
                 }))
@@ -1150,8 +1150,10 @@ impl SettingsView {
                                 Button::new("memory-reveal")
                                     .ghost()
                                     .xsmall()
-                                    .icon(IconName::FolderOpen)
-                                    .label("Show folder")
+                                    .child(crate::composer::chip_body(
+                                        IconName::FolderOpen,
+                                        Some("Show folder".into()),
+                                    ))
                                     .on_click(move |_, _, cx| {
                                         memory::ensure(&reveal);
                                         cx.reveal_path(&reveal)
@@ -1226,17 +1228,17 @@ impl SettingsView {
                                     .child(div().text_xs().text_color(p.muted).child(hint)),
                             )
                             .child(
-                                Button::new(("sound-preview", ix))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Lucide::Volume2)
-                                    .tooltip("Play")
-                                    .disabled(!on || preview.is_none())
-                                    .on_click(move |_, _, _| {
-                                        if let Some(path) = &preview {
-                                            notify::play_file(path);
-                                        }
-                                    }),
+                                crate::sidebar::row_icon_button(
+                                    ("sound-preview", ix),
+                                    Lucide::Volume2,
+                                )
+                                .tooltip("Play")
+                                .disabled(!on || preview.is_none())
+                                .on_click(move |_, _, _| {
+                                    if let Some(path) = &preview {
+                                        notify::play_file(path);
+                                    }
+                                }),
                             )
                             .child(
                                 Button::new(("sound-pick", ix))
@@ -1690,8 +1692,10 @@ fn subheading(title: &'static str, file: Option<PathBuf>, p: &Palette) -> impl I
             Button::new(SharedString::from(format!("open-{title}")))
                 .ghost()
                 .xsmall()
-                .icon(IconName::ExternalLink)
-                .label(label)
+                .child(crate::composer::chip_body(
+                    IconName::ExternalLink,
+                    Some(label.into()),
+                ))
                 .tooltip("Open the file")
                 .on_click(move |_, _, cx| {
                     if !path.exists() {

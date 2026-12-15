@@ -1,7 +1,6 @@
 //! agentex desktop app: a minimal GPUI front end for agentex-core.
 
 mod attention;
-mod bell;
 mod cards;
 mod composer;
 mod fonts;
@@ -9,6 +8,7 @@ mod icons;
 mod issues;
 mod keep_current;
 mod launch;
+mod notifications;
 mod notify;
 mod popup;
 mod providers;
@@ -68,7 +68,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use tokio::sync::oneshot;
 
-use crate::style::{Palette, TypeExt};
+use crate::style::{IconSize, Palette, TypeExt};
 use crate::transcript::StatusItem;
 use agentex_core::status::StatusReport;
 use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
@@ -91,6 +91,7 @@ actions!(
         KeepPlanning,
         ToggleSidebar,
         ToggleSidePane,
+        CloseSidePane,
         ToggleTerminal,
         GoBack,
         GoForward,
@@ -174,6 +175,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-o", OpenFolder, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-b", ToggleSidebar, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-j", ToggleSidePane, Some(APP_CONTEXT)),
+        // Inside the drawer; the terminal keeps Esc for the shell.
+        KeyBinding::new("escape", CloseSidePane, Some(side::SIDE_CONTEXT)),
         KeyBinding::new("ctrl-`", ToggleTerminal, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-[", GoBack, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-]", GoForward, Some(APP_CONTEXT)),
@@ -307,6 +310,14 @@ struct AgentexApp {
     /// Holds focus while a permission or question card waits, so its keys
     /// answer it.
     permission_focus: FocusHandle,
+    /// The side pane's drawer, so Esc inside it closes it.
+    side_focus: FocusHandle,
+    /// The window itself: holds the keys while nothing that takes them
+    /// shows (Settings open), so the app's shortcuts keep working.
+    root_focus: FocusHandle,
+    /// Set when another conversation opens: render closes a drawer that
+    /// covers the whole panel, so the user sees it and can type in it.
+    reveal_conversation: bool,
     /// Set when a permission card arrives; render moves focus to it.
     focus_permission: bool,
     /// The highlighted option of the card on top.
@@ -345,8 +356,6 @@ struct AgentexApp {
     /// The tasks that need the user, computed once per frame for the
     /// sidebar and the bell.
     needing: Vec<(String, attention::Status)>,
-    /// Whether the bell's popover is open.
-    bell_open: bool,
     /// Whether the window is the active one, so the user can see it.
     window_active: bool,
     _subscriptions: Vec<Subscription>,
@@ -521,6 +530,9 @@ impl AgentexApp {
             questions: None,
             plan: None,
             permission_focus: cx.focus_handle(),
+            side_focus: cx.focus_handle(),
+            root_focus: cx.focus_handle(),
+            reveal_conversation: false,
             focus_permission: false,
             card_row: 0,
             turn_failed: false,
@@ -542,7 +554,6 @@ impl AgentexApp {
             main_sync: Default::default(),
             needing: Vec::new(),
             held: Default::default(),
-            bell_open: false,
             window_active: true,
             _subscriptions: vec![subscription, updater_sub, activation],
         };
@@ -553,6 +564,7 @@ impl AgentexApp {
         this.git_menu = Some(git_menu);
         this.refresh_sessions();
         this.watch_subagents(cx);
+        this.watch_running_tasks(cx);
         let current = this.cwd.clone();
         this.unhide_project(&current, cx);
         // A project has one local chat, a worktree one agent: opening the
@@ -772,6 +784,8 @@ impl AgentexApp {
         self.git_snapshot = None;
         self.git_header = None;
         self.refresh_git_header(cx);
+        self.watch_running_tasks(cx);
+        self.reveal_conversation = true;
         if self.side.tree_root.as_deref() != Some(self.cwd.as_path()) {
             self.side.preview = None;
             self.side.open_dirs.clear();
@@ -1279,6 +1293,11 @@ impl AgentexApp {
                 ..
             } => {
                 self.session_id = session_id;
+                // The rail's tasks watch drops news for another id (only for
+                // the open conversation: a parked one is swapped in briefly).
+                if open {
+                    self.watch_running_tasks(cx);
+                }
                 self.refresh_sessions();
                 self.items = items_from_history(&history, &marks, &self.cwd, cx);
                 self.expanded_groups.clear();
@@ -1608,6 +1627,9 @@ impl AgentexApp {
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.take().is_none() {
+            // Settings hides the drawer and the composer: their keys go to
+            // the window, so shortcuts still work.
+            window.focus(&self.root_focus, cx);
             let config = Config::load().unwrap_or_else(|_| self.config.clone());
             let current = self.provider.name.clone();
             let rt = self.rt.clone();
@@ -1643,6 +1665,7 @@ impl AgentexApp {
             self.settings = Some(view);
         } else {
             self.inbox.mark_read(&self.session_id);
+            self.focus_home(window, cx);
         }
         cx.notify();
     }
@@ -1877,7 +1900,7 @@ impl AgentexApp {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Icon::new(icons::Lucide::GitBranch).small())
+                    .child(Icon::new(icons::Lucide::GitBranch).medium())
                     .child(
                         div()
                             .flex_1()
@@ -1885,7 +1908,7 @@ impl AgentexApp {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Branches & worktrees"),
                     )
-                    .when(self.git_loading, |d| d.child(Spinner::new().xsmall())),
+                    .when(self.git_loading, |d| d.child(Spinner::new().small())),
             )
             .when(show_search, |d| {
                 d.children(
@@ -1924,7 +1947,7 @@ impl AgentexApp {
                 .when(matches(&current), |d| {
                     d.child(
                         Icon::new(icons::Lucide::GitBranch)
-                            .small()
+                            .medium()
                             .text_color(p.muted)
                             .flex_none(),
                     )
@@ -1978,7 +2001,7 @@ impl AgentexApp {
                                     .gap_1()
                                     .child(
                                         Icon::new(icons::Lucide::GitBranch)
-                                            .small()
+                                            .medium()
                                             .text_color(p.muted)
                                             .flex_none(),
                                     )
@@ -2012,7 +2035,8 @@ impl AgentexApp {
                             IconName::Copy,
                             "Copy path",
                         )
-                        .xsmall()
+                        .size(style::ROW_BUTTON)
+                        .rounded(style::RADIUS_SM)
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
                         }),
@@ -2023,7 +2047,8 @@ impl AgentexApp {
                             IconName::FolderOpen,
                             "Reveal in Finder",
                         )
-                        .xsmall()
+                        .size(style::ROW_BUTTON)
+                        .rounded(style::RADIUS_SM)
                         .on_click({
                             let path = wt.path.clone();
                             move |_, _, cx| cx.open_with_system(&path)
@@ -2041,7 +2066,7 @@ impl AgentexApp {
                     .py_1()
                     .rounded_md()
                     .when(*branch == current, |d| d.text_color(p.faint))
-                    .child(Icon::new(icons::Lucide::GitBranch).xsmall())
+                    .child(Icon::new(icons::Lucide::GitBranch).medium())
                     .child(div().flex_1().text_sm().child(branch.clone()))
                     .when(*branch == current, |d| {
                         d.child(div().text_xs().text_color(p.faint).child("current"))
@@ -2070,8 +2095,10 @@ impl AgentexApp {
         div().child(body).into_any_element()
     }
 
-    /// The main panel's top row: the session's folder and title, its menu.
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The main panel's top row: the session's folder and title, its menu;
+    /// laid out left of the drawer's `covered` width, so nothing of it goes
+    /// under the drawer.
+    fn render_header(&self, covered: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let p = style::palette(cx);
         let renaming = self
             .renaming
@@ -2094,7 +2121,7 @@ impl AgentexApp {
                 let cwd = cwd.clone();
                 menu.item(
                     PopupMenuItem::new("Rename")
-                        .icon(icons::Lucide::Pencil)
+                        .icon(Icon::new(icons::Lucide::Pencil).medium())
                         .disabled(!saved)
                         .on_click(move |_, window, cx| {
                             let _ = rename.update(cx, |this, cx| {
@@ -2104,7 +2131,7 @@ impl AgentexApp {
                 )
                 .item(
                     PopupMenuItem::new("Fork")
-                        .icon(icons::Lucide::GitFork)
+                        .icon(Icon::new(icons::Lucide::GitFork).medium())
                         .disabled(!saved || running)
                         .on_click(move |_, _, cx| {
                             let _ = fork.update(cx, |this, cx| this.fork_session(&fork_id, cx));
@@ -2113,12 +2140,12 @@ impl AgentexApp {
                 .separator()
                 .item(
                     PopupMenuItem::new("Open in Finder")
-                        .icon(IconName::FolderOpen)
+                        .icon(Icon::new(IconName::FolderOpen).medium())
                         .on_click(move |_, _, cx| cx.open_with_system(&cwd)),
                 )
                 .item(
                     PopupMenuItem::new("Copy session ID")
-                        .icon(IconName::Copy)
+                        .icon(Icon::new(IconName::Copy).medium())
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy_id.clone()))
                         }),
@@ -2140,7 +2167,7 @@ impl AgentexApp {
                     h_flex()
                         .gap(px(6.))
                         .text_color(p.muted)
-                        .child(Icon::new(icons::Lucide::GitBranch).xsmall())
+                        .child(Icon::new(icons::Lucide::GitBranch).small())
                         .child(
                             div()
                                 .font_family(fonts::mono())
@@ -2182,7 +2209,7 @@ impl AgentexApp {
                 .h(style::HEADER_HEIGHT)
                 .flex_none()
                 .pl_5()
-                .pr_3()
+                .pr(px(12.) + covered)
                 .gap(px(10.))
                 .bg(p.panel)
                 .border_b_1()
@@ -2214,7 +2241,7 @@ impl AgentexApp {
                             .text_size(px(13.))
                             .text_color(p.muted)
                             .hover(|d| d.bg(p.hover).text_color(p.ink))
-                            .child(Icon::new(IconName::ArrowLeft).xsmall())
+                            .child(Icon::new(IconName::ArrowLeft).small())
                             .child(sidebar::folder_name(&f.project_cwd))
                             .tooltip(|window, cx| {
                                 Tooltip::new("The project's local chat").build(window, cx)
@@ -2236,7 +2263,7 @@ impl AgentexApp {
                     } else {
                         IconName::Folder
                     })
-                    .small(),
+                    .medium(),
                 )
                 .tooltip({
                     let path = self.cwd.display().to_string();
@@ -2258,33 +2285,31 @@ impl AgentexApp {
             let home = self.items.is_empty() && !self.running;
             row.child(menu).when(!home, |row| row.children(git_popover))
         })
-        .child(div().flex_1())
-        .child(self.render_bell("bell", cx))
-        .when(self.settings.is_none(), |row| {
-            row.child(
-                sidebar::icon_button(
-                    "toggle-side",
-                    if self.side.open {
-                        IconName::PanelRightClose
-                    } else {
-                        IconName::PanelRightOpen
-                    },
-                    "Files, terminal, tasks and issues (⌘J)",
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_side(cx))),
-            )
-        })
     }
 }
 
-/// Keep the conversation wide enough for the composer's fixed icons and
-/// send/stop control. Its labels shrink before the pane is reduced below 180.
-fn side_split(window: f32, sidebar: f32, requested: f32) -> (f32, f32) {
-    const MIN_CONVERSATION: f32 = 270.;
-    const MIN_PANE: f32 = 180.;
-    let available = (window - sidebar - 6.).max(MIN_CONVERSATION + MIN_PANE);
-    let pane = requested.clamp(MIN_PANE, available - MIN_CONVERSATION);
-    (pane, available - pane)
+impl AgentexApp {
+    /// The main panel's width: the window less the sidebar, the rail and
+    /// the panel's inset.
+    pub(crate) fn panel_width(&self, window: &Window) -> f32 {
+        let sidebar = if self.sidebar_open {
+            self.sidebar_width
+        } else {
+            style::PANEL_INSET
+        };
+        (window.bounds().size.width - sidebar - style::RAIL_WIDTH) / px(1.)
+    }
+
+    /// Where the side pane's drawer sits, when it shows.
+    pub(crate) fn drawer_fit(&self, window: &Window) -> Option<side::DrawerFit> {
+        (self.side.open && self.settings.is_none()).then(|| {
+            side::drawer_fit(
+                self.panel_width(window),
+                self.side.width / px(1.),
+                self.side.expanded,
+            )
+        })
+    }
 }
 
 impl Render for AgentexApp {
@@ -2336,12 +2361,29 @@ impl Render for AgentexApp {
                 s.focus(window, cx);
             });
         }
+        if std::mem::take(&mut self.reveal_conversation)
+            && self.drawer_fit(window) == Some(side::DrawerFit::Over)
+        {
+            self.close_side(window, cx);
+            self.focus_home(window, cx);
+        }
         if std::mem::take(&mut self.focus_permission)
             && (!self.pending.is_empty() || self.questions.is_some() || self.plan.is_some())
         {
+            // A card that takes the keys must be seen: a drawer over the
+            // whole panel would hide it, so it closes.
+            if self.drawer_fit(window) == Some(side::DrawerFit::Over) {
+                self.close_side(window, cx);
+            }
             window.focus(&self.permission_focus, cx);
         }
+        self.keep_keys_off_hidden_terminal(window, cx);
+        self.keep_keys_on_screen(window, cx);
         let p = style::palette(cx);
+        let fit = self.drawer_fit(window);
+        // Beside the drawer, the header, the conversation and its composer
+        // lay out in what it leaves uncovered.
+        let covered = px(side::covered_width(fit));
         let main: AnyElement = match &self.settings {
             Some(view) => div()
                 .flex_1()
@@ -2351,51 +2393,26 @@ impl Render for AgentexApp {
                 .border_color(p.hairline)
                 .child(view.clone())
                 .into_any_element(),
-            None if self.side.open => {
-                let expanded = self.side.expanded;
-                let (pane, _) = side_split(
-                    window.bounds().size.width / px(1.),
-                    if self.sidebar_open {
-                        self.sidebar_width
-                    } else {
-                        px(0.)
-                    } / px(1.),
-                    self.side.width / px(1.),
-                );
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .when(!expanded, |row| {
-                        row.child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .h_full()
-                                .child(self.render_conversation(window, cx)),
-                        )
-                        .child(
-                            div()
-                                .id("side-resize")
-                                .w(px(6.))
-                                .ml(px(-3.))
-                                .mr(px(-3.))
-                                .h_full()
-                                .flex_none()
-                                .cursor_col_resize()
-                                .on_drag(side::SideResize, |_, _, _, cx| {
-                                    cx.new(|_| sidebar::NoDragImage)
-                                }),
-                        )
-                    })
-                    .child(self.render_side(window, cx, Some(px(pane))))
-                    .into_any_element()
-            }
-            None => self.render_conversation(window, cx).into_any_element(),
+            None => v_flex()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .pr(covered)
+                .child(self.render_conversation(window, cx))
+                .into_any_element(),
         };
+        // The side pane: a drawer over the main panel.
+        let drawer = fit.map(|fit| {
+            let width = match fit {
+                side::DrawerFit::Beside { pane, .. } => Some(px(pane)),
+                side::DrawerFit::Over => None,
+            };
+            self.render_side(window, cx, width).into_any_element()
+        });
         let sidebar = self.sidebar_open.then(|| self.render_sidebar(window, cx));
 
         h_flex()
+            .track_focus(&self.root_focus)
             .key_context(APP_CONTEXT)
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
             .on_action(cx.listener(|this, _: &CycleMode, _, cx| this.cycle_mode(cx)))
@@ -2407,7 +2424,9 @@ impl Render for AgentexApp {
             }))
             .on_action(cx.listener(|this, _: &OpenFolder, window, cx| this.open_folder(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
-            .on_action(cx.listener(|this, _: &ToggleSidePane, _, cx| this.toggle_side(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleSidePane, window, cx| this.toggle_side(window, cx)),
+            )
             .on_action(
                 cx.listener(|this, _: &ToggleTerminal, window, cx| {
                     this.toggle_terminal(window, cx)
@@ -2469,12 +2488,12 @@ impl Render for AgentexApp {
                     .min_w_0()
                     .h_full()
                     .py(style::PANEL_INSET)
-                    .pr(style::PANEL_INSET)
                     .when(!self.sidebar_open, |d| d.pl(style::PANEL_INSET))
                     .child(
                         // The panel: inset 4px, `radius-lg`, a hairline
                         // ring as a shadow instead of a border.
                         v_flex()
+                            .relative()
                             .size_full()
                             .bg(p.panel)
                             .rounded(style::RADIUS_LG)
@@ -2486,10 +2505,12 @@ impl Render for AgentexApp {
                                 inset: false,
                             }])
                             .overflow_hidden()
-                            .child(self.render_header(cx))
-                            .child(main),
+                            .child(self.render_header(covered, cx))
+                            .child(main)
+                            .children(drawer),
                     ),
             )
+            .child(self.render_rail(cx))
     }
 }
 
@@ -2554,7 +2575,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{AgentexApp, Item, StatusItem, side_split};
+    use super::{AgentexApp, Item, StatusItem};
     use agentex_core::status::StatusReport;
     use std::path::PathBuf;
 
@@ -2587,25 +2608,5 @@ mod tests {
             panic!("expected status card");
         };
         assert_eq!(card.report.note.as_deref(), Some("Complete"));
-    }
-
-    #[test]
-    fn narrow_window_keeps_the_composer_usable_beside_the_pane() {
-        for width in [720., 800., 900., 1000., 1180.] {
-            let (pane, conversation) = side_split(width, 264., 420.);
-            assert!(conversation >= 270., "{width}: {conversation}");
-            assert!(pane >= 180., "{width}: {pane}");
-            let available = (width - 264. - 6.).max(270. + 180.);
-            assert!(
-                (pane + conversation - available).abs() < 0.01,
-                "{width}: {pane} + {conversation} != {available}"
-            );
-        }
-    }
-
-    #[test]
-    fn wide_window_keeps_the_requested_pane_width() {
-        assert_eq!(side_split(1180., 264., 420.), (420., 490.));
-        assert_eq!(side_split(1180., 0., 420.), (420., 754.));
     }
 }

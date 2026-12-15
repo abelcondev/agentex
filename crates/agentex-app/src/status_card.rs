@@ -7,6 +7,7 @@ use gpui_kit::{InteractiveElement, base::StyledExt};
 
 use super::*;
 use crate::icons::Lucide;
+use crate::style::IconSize;
 
 pub(crate) fn render(status: &StatusItem, cx: &mut Context<AgentexApp>) -> AnyElement {
     let card_id = status.id;
@@ -23,7 +24,7 @@ pub(crate) fn render(status: &StatusItem, cx: &mut Context<AgentexApp>) -> AnyEl
     let mut heading = h_flex()
         .gap_2()
         .items_center()
-        .child(Icon::new(Lucide::GitBranch).small().text_color(p.muted))
+        .child(Icon::new(Lucide::GitBranch).medium().text_color(p.muted))
         .child(div().text_sm().font_medium().child("Status"));
     heading = heading.child(
         div()
@@ -60,7 +61,7 @@ pub(crate) fn render(status: &StatusItem, cx: &mut Context<AgentexApp>) -> AnyEl
                 .gap_2()
                 .text_sm()
                 .items_start()
-                .child(Icon::new(icon).small().mt_0p5().text_color(p.muted))
+                .child(Icon::new(icon).medium().mt_0p5().text_color(p.muted))
                 .child(
                     div()
                         .id((

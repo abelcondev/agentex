@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::text::TextViewStyle;
-use gpui_kit::component::{ActiveTheme, theme::Theme};
+use gpui_kit::component::{ActiveTheme, Sizable, theme::Theme};
 use gpui_kit::{
     App, BoxShadow, FontWeight, HighlightStyle, Hsla, Pixels, StyleRefinement, Styled, hsla, point,
     px, rgb,
@@ -27,6 +27,8 @@ pub const SIDEBAR_MAX: f32 = 420.;
 pub const HEADER_HEIGHT: Pixels = px(48.);
 /// Room the traffic lights take at the left of the top row.
 pub const TRAFFIC_LIGHTS: Pixels = px(88.);
+/// The side pane's icon rail, on the window's right edge.
+pub const RAIL_WIDTH: Pixels = px(44.);
 /// Gap between the window edge and the main panel (`space-1`).
 pub const PANEL_INSET: Pixels = px(4.);
 /// Widest the transcript and the composer get.
@@ -36,6 +38,11 @@ pub const ROW_HEIGHT: Pixels = px(32.);
 /// Buttons: default and small.
 pub const BUTTON_HEIGHT: Pixels = px(30.);
 pub const BUTTON_SM_HEIGHT: Pixels = px(26.);
+/// A square ghost icon button in a rail or a header (radius `RADIUS_MD`).
+pub const ICON_BUTTON: Pixels = px(28.);
+/// A square ghost icon button inside a row (its ⋯ menu, a queued message's
+/// actions).
+pub const ROW_BUTTON: Pixels = px(24.);
 
 /// Concentric corners: an inner radius is the outer one minus the padding.
 pub const RADIUS_XS: Pixels = px(4.);
@@ -96,6 +103,20 @@ pub trait TypeExt: gpui_kit::Styled + Sized {
 
 impl<T: gpui_kit::Styled> TypeExt for T {}
 
+/// The design's icon sizes: Lucide at 16px (`medium`) in rows, rails,
+/// headers, buttons and menus; 14px (`small`) inside small chips and inline
+/// in captions. Nothing smaller: at 12px the 1.5 stroke reads thin and
+/// blurry. Idle controls are `muted`, the active or selected one `ink`,
+/// meta `faint`.
+pub trait IconSize: Sizable + Sized {
+    /// 16px: rows, rails, headers, buttons and menus.
+    fn medium(self) -> Self {
+        self.with_size(gpui_kit::component::Size::Medium)
+    }
+}
+
+impl<T: Sizable> IconSize for T {}
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub dark: bool,
@@ -145,7 +166,6 @@ pub struct Palette {
     pub merged: Hsla,
     /// Failed checks, errors, removed lines, destructive labels.
     pub danger: Hsla,
-    pub danger_soft: Hsla,
     pub syn_keyword: Hsla,
     pub syn_function: Hsla,
     pub syn_type: Hsla,
@@ -203,7 +223,6 @@ pub fn palette_for(dark: bool) -> Palette {
             success_soft: rgba(0x4cc38a, 0.10),
             merged: hex(0xa48bfa),
             danger: hex(0xff6369),
-            danger_soft: rgba(0xff6369, 0.10),
             syn_keyword: hex(0xc4a7ff),
             syn_function: hex(0x7cc4ff),
             syn_type: hex(0xf5c27a),
@@ -235,7 +254,6 @@ pub fn palette_for(dark: bool) -> Palette {
             success_soft: rgba(0x18794e, 0.08),
             merged: hex(0x6e56cf),
             danger: hex(0xcd2b31),
-            danger_soft: rgba(0xcd2b31, 0.07),
             syn_keyword: hex(0x7c3aed),
             syn_function: hex(0x1d6ac9),
             syn_type: hex(0x9a5b00),

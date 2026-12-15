@@ -7,7 +7,7 @@ use gpui_kit::component::{Icon, spinner::Spinner};
 
 use super::*;
 use crate::icons::Lucide;
-use crate::style::Palette;
+use crate::style::{IconSize, Palette};
 
 pub(crate) struct StatusItem {
     pub id: u64,
@@ -539,7 +539,7 @@ impl AgentexApp {
                     .gap_2()
                     .text_sm()
                     .text_color(p.faint)
-                    .child(Spinner::new().xsmall().color(p.faint))
+                    .child(Spinner::new().small().color(p.faint))
                     .child("Working…")
                     .into_any_element(),
             );
@@ -611,7 +611,7 @@ impl AgentexApp {
                 } else {
                     IconName::ChevronRight
                 })
-                .xsmall(),
+                .small(),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(Item::User { show_work, .. }) = this.items.get_mut(user) {
@@ -665,12 +665,12 @@ impl AgentexApp {
                     .text_sm()
                     .text_color(p.muted)
                     .hover(|d| d.text_color(p.ink))
-                    .child(Icon::new(Lucide::Terminal).small())
+                    .child(Icon::new(Lucide::Terminal).medium())
                     .child(summary)
                     .when(failed && !open, |row| {
                         row.child(
                             Icon::new(IconName::CircleAlert)
-                                .xsmall()
+                                .small()
                                 .text_color(cx.theme().danger),
                         )
                     })
@@ -735,7 +735,8 @@ impl AgentexApp {
                             .group_hover(group, |s| s.visible())
                             .child(
                                 sidebar::icon_button(("copy-answer", ix), IconName::Copy, "Copy")
-                                    .xsmall()
+                                    .size(style::ROW_BUTTON)
+                                    .rounded(style::RADIUS_SM)
                                     .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             copy.clone(),
@@ -749,7 +750,8 @@ impl AgentexApp {
                                         Lucide::GitFork,
                                         "Fork from here: go on in a new session from this answer",
                                     )
-                                    .xsmall()
+                                    .size(style::ROW_BUTTON)
+                                    .rounded(style::RADIUS_SM)
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
                                             // A task made in this folder: it
@@ -841,7 +843,7 @@ impl AgentexApp {
                     let icon = file_icon(summary);
                     let path = PathBuf::from(summary);
                     row = row
-                        .child(Icon::new(icon).small().text_color(p.muted))
+                        .child(Icon::new(icon).medium().text_color(p.muted))
                         .child(
                             div()
                                 .id(("tool-path", ix))
@@ -887,7 +889,7 @@ impl AgentexApp {
                         );
                 }
                 if !done {
-                    row = row.child(Spinner::new().xsmall().color(p.faint));
+                    row = row.child(Spinner::new().small().color(p.faint));
                 }
                 let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
                     if let Some(Item::Tool { expanded, .. }) = this.items.get_mut(ix) {
@@ -1134,7 +1136,8 @@ impl AgentexApp {
                         .when(!text.is_empty(), |row| {
                             row.child(
                                 sidebar::icon_button(("copy-prompt", ix), IconName::Copy, "Copy")
-                                    .xsmall()
+                                    .size(style::ROW_BUTTON)
+                                    .rounded(style::RADIUS_SM)
                                     .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             copy.clone(),
@@ -1149,7 +1152,8 @@ impl AgentexApp {
                                     IconName::Undo2,
                                     "Rewind: go back to before this message",
                                 )
-                                .xsmall()
+                                .size(style::ROW_BUTTON)
+                                .rounded(style::RADIUS_SM)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.rewind_menu = Some(id);

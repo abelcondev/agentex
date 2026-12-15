@@ -1,6 +1,5 @@
 //! The composer: the prompt box, its attachments and controls.
 
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use agentex_core::breakdown::Breakdown;
@@ -12,7 +11,7 @@ use gpui_kit::component::{
 
 use super::*;
 use crate::icons::Lucide;
-use crate::style::{Palette, TypeExt};
+use crate::style::{IconSize, Palette, TypeExt};
 
 /// An image waiting in the composer to go with the next prompt.
 pub(crate) struct Attached {
@@ -79,6 +78,14 @@ pub(crate) fn mode_info(mode: Mode) -> (&'static str, &'static str, Lucide) {
 }
 
 /// The order the mode menu lists them in, as ZCode does.
+/// The conversation's width from which the composer's mode and model show
+/// their labels; below it they are icons only.
+pub(crate) const LABELS_FROM: f32 = 480.;
+/// What the icons-only composer needs across: attach, mode, checkout,
+/// follow-up, context, model and send, with the card's and the column's
+/// padding.
+pub(crate) const ICONS_ONLY_MIN: f32 = 280.;
+
 pub(crate) const MODE_MENU: [Mode; 4] =
     [Mode::Plan, Mode::Default, Mode::AcceptEdits, Mode::Bypass];
 
@@ -190,21 +197,14 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // The conversation's own width, measured like the layout does:
-        // window minus the sidebar and the (clamped) side pane.
-        let window_w = window.bounds().size.width / px(1.);
-        let sidebar = if self.sidebar_open {
-            self.sidebar_width / px(1.)
-        } else {
-            0.
-        };
-        let conversation = if self.side.open && !self.side.expanded {
-            crate::side_split(window_w, sidebar, self.side.width / px(1.)).1
-        } else {
-            window_w - sidebar
+        // The conversation's own width: the main panel, less the drawer
+        // when it sits beside it.
+        let conversation = match self.drawer_fit(window) {
+            Some(side::DrawerFit::Beside { conversation, .. }) => conversation,
+            _ => self.panel_width(window),
         };
         // Below this the mode and model labels no longer fit: icons only.
-        let narrow = conversation < 480.;
+        let narrow = conversation < LABELS_FROM;
         let home = self.items.is_empty() && !self.running;
         let placeholder = if home {
             "Ask agentex anything, / for commands"
@@ -287,7 +287,7 @@ impl AgentexApp {
                                 .child(
                                     Button::new("scroll-to-bottom")
                                         .icon(IconName::ArrowDown)
-                                        .with_size(px(30.))
+                                        .size(px(30.))
                                         .rounded(ButtonRounded::Size(px(15.)))
                                         .ghost()
                                         .bg(p.raised)
@@ -326,7 +326,8 @@ impl AgentexApp {
     /// border; the ring lifts to `hairline-strong` while it has the keys)
     /// with the prompt and, under it, the attach button, access, branch,
     /// context use, model and send; under the card, a line saying where
-    /// edits land. On the home screen a strip on top picks the project.
+    /// edits land. On the home screen it works on the project picked in the
+    /// sidebar's switcher.
     fn render_composer(
         &self,
         home: bool,
@@ -355,7 +356,6 @@ impl AgentexApp {
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.drop_paths(paths, window, cx)
             }))
-            .when(home, |card| card.child(self.render_project_strip(&p, cx)))
             .child(
                 v_flex()
                     .px_2()
@@ -418,83 +418,6 @@ impl AgentexApp {
             .map(|b| format!("Edits land on {b} in this checkout"))
     }
 
-    /// Over the home screen's composer: the project picker.
-    fn render_project_strip(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
-        let this = cx.entity().downgrade();
-        let current = self.cwd.clone();
-        let current_key = self
-            .worktrees
-            .info(&current)
-            .map(|folder| folder.key.clone());
-        let folders: Vec<(PathBuf, Option<PathBuf>)> = sidebar::projects_with_worktrees(
-            &self.sessions,
-            &self.cwd,
-            "",
-            &self.project_hidden,
-            &self.worktrees,
-            true,
-        )
-        .into_iter()
-        .map(|project| {
-            let key = self
-                .worktrees
-                .info(&project.cwd)
-                .map(|folder| folder.key.clone());
-            (project.cwd, key)
-        })
-        .collect();
-        let picker = Button::new("project-picker")
-            .ghost()
-            .small()
-            .icon(IconName::Folder)
-            .label(sidebar::folder_name(&self.cwd))
-            .dropdown_caret(true)
-            .tooltip(self.cwd.display().to_string())
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.check_side(Side::Right).min_w(px(260.));
-                for (folder, target_key) in &folders {
-                    let this = this.clone();
-                    let target = folder.clone();
-                    let target_key = target_key.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(sidebar::folder_name(folder))
-                            .icon(IconName::Folder)
-                            .checked(target_key == current_key)
-                            .on_click(move |_, window, cx| {
-                                let _ = this.update(cx, |this, cx| {
-                                    let same = this
-                                        .worktrees
-                                        .info(&this.cwd)
-                                        .map(|folder| folder.key.clone())
-                                        == target_key;
-                                    if !same {
-                                        // The checkout choice carries over.
-                                        let worktree = this.worktree_draft().is_some();
-                                        this.new_task_in(Some(target.clone()), window, cx);
-                                        this.set_worktree_mode(worktree, cx);
-                                    }
-                                });
-                            }),
-                    );
-                }
-                let this = this.clone();
-                menu.separator().item(
-                    PopupMenuItem::new("Open folder…")
-                        .icon(IconName::FolderOpen)
-                        .on_click(move |_, window, cx| {
-                            let _ = this.update(cx, |this, cx| this.open_folder(window, cx));
-                        }),
-                )
-            });
-        h_flex()
-            .px_3()
-            .py_1p5()
-            .gap_2()
-            .border_b_1()
-            .border_color(p.hairline)
-            .child(picker)
-    }
-
     /// The row under the prompt.
     fn render_composer_bar(
         &self,
@@ -519,8 +442,7 @@ impl AgentexApp {
             format!("{title} — Permission mode (Shift+Tab)")
         };
         let mode_menu = chip(Button::new("mode"))
-            .icon(icon)
-            .when(!narrow, |b| b.label(label))
+            .child(chip_body(icon, (!narrow).then(|| label.into())))
             .when(narrow, icon_chip)
             .dropdown_caret(!narrow)
             // Tool calls run without asking: keep that in sight.
@@ -544,7 +466,7 @@ impl AgentexApp {
                                     .child(div().text_sm().child(title))
                                     .child(div().text_xs().text_color(faint).child(description))
                             })
-                            .icon(icon)
+                            .icon(Icon::new(icon).medium())
                             .checked(m == mode)
                             .on_click(move |_, _, cx| {
                                 let _ = this.update(cx, |this, cx| this.set_mode(m, cx));
@@ -563,7 +485,9 @@ impl AgentexApp {
         let current_effort = self.provider.effort.clone();
         let model_menu = shrink_button(
             chip(Button::new("model"))
-                .when(narrow, |b| icon_chip(b.icon(Lucide::Brain)))
+                .when(narrow, |b| {
+                    icon_chip(b.child(chip_body(Lucide::Brain, None)))
+                })
                 .when(!narrow, |b| {
                     // The model in ink, its effort a step quieter.
                     b.child(
@@ -624,7 +548,7 @@ impl AgentexApp {
                 .flex_none()
                 .child(
                     Icon::new(Lucide::CircleGauge)
-                        .xsmall()
+                        .small()
                         .text_color(if pct >= 80. { p.ember } else { p.faint }),
                 )
                 .tooltip(move |window, cx| {
@@ -676,7 +600,8 @@ impl AgentexApp {
             Button::new("send")
                 .icon(IconName::ArrowUp)
                 .rounded(ButtonRounded::Size(px(15.)))
-                .with_size(style::BUTTON_HEIGHT)
+                // Medium: a 16px arrow in the 30px round button.
+                .size(style::BUTTON_HEIGHT)
                 .primary()
                 .shadow(p.primary_shadow())
                 .when(!can_send, |b| b.opacity(0.5))
@@ -693,7 +618,10 @@ impl AgentexApp {
             .min_w_0()
             .gap(px(2.))
             .child(
+                // A chip's height, with the 16px icon of a button.
                 sidebar::icon_button("attach", Lucide::Paperclip, "Attach images or files")
+                    .size(style::BUTTON_SM_HEIGHT)
+                    .rounded(style::RADIUS_SM)
                     .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
             )
             .child(mode_menu)
@@ -706,7 +634,7 @@ impl AgentexApp {
                 row.child(shrink_button(
                     Button::new("followup")
                         .ghost()
-                        .xsmall()
+                        .small()
                         .icon(match self.followup {
                             Followup::Queue => Lucide::ListTodo,
                             Followup::Guide => Lucide::CornerDownRight,
@@ -871,12 +799,24 @@ pub(crate) fn model_menu(
 pub(crate) fn chip(button: Button) -> Button {
     button
         .ghost()
+        // Extra small keeps the label at 12px; the icon goes in through
+        // [`chip_body`], since the button would draw it at 12px.
         .xsmall()
         .rounded(style::RADIUS_SM)
         .h(style::BUTTON_SM_HEIGHT)
         .px_2()
         .text_size(style::LABEL.size)
         .font_weight(style::LABEL.weight)
+}
+
+/// A chip's contents: its icon at the design's chip size (14px) and, when
+/// there is one, its label, which ellipsizes when the bar runs short.
+pub(crate) fn chip_body(icon: impl Into<Icon>, label: Option<SharedString>) -> Div {
+    h_flex()
+        .min_w_0()
+        .gap_1()
+        .child(icon.into().small().flex_none())
+        .children(label.map(|label| div().min_w_0().truncate().child(label)))
 }
 
 /// A chip showing only its icon: square, since a chip's side padding would

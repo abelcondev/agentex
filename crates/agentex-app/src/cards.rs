@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::icons::Lucide;
-use crate::style::Palette;
+use crate::style::{IconSize, Palette};
 use crate::transcript::duration_label;
 
 pub(crate) struct PendingPermission {
@@ -245,7 +245,7 @@ fn hint(text: &'static str, p: &Palette) -> Div {
         .text_color(p.muted)
         .child(
             Icon::new(Lucide::Keyboard)
-                .small()
+                .medium()
                 .text_color(p.ink)
                 .flex_none(),
         )
@@ -397,10 +397,7 @@ impl AgentexApp {
                         .child(div().flex_1().min_w_0().truncate().child(text))
                         .when(self.running, |row| {
                             row.child(
-                                Button::new(("send-now", id as usize))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Lucide::Send)
+                                sidebar::row_icon_button(("send-now", id as usize), Lucide::Send)
                                     .tooltip("Stop and send now: cancels the running turn")
                                     .on_click(
                                         cx.listener(move |this, _, _, cx| this.send_now(id, cx)),
@@ -408,10 +405,7 @@ impl AgentexApp {
                             )
                         })
                         .child(
-                            Button::new(("unqueue", id as usize))
-                                .ghost()
-                                .xsmall()
-                                .icon(Lucide::Pencil)
+                            sidebar::row_icon_button(("unqueue", id as usize), Lucide::Pencil)
                                 .tooltip("Edit: take it back into the composer")
                                 .on_click(cx.listener(move |this, _, _, cx| this.unqueue(id, cx))),
                         )
@@ -652,10 +646,7 @@ impl AgentexApp {
                 .text_xs()
                 .text_color(p.faint)
                 .child(
-                    Button::new("previous-question")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::ChevronLeft)
+                    sidebar::row_icon_button("previous-question", IconName::ChevronLeft)
                         .disabled(page == 0)
                         .tooltip("Previous question")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -669,10 +660,7 @@ impl AgentexApp {
                         .child(format!("{} / {count}", page + 1)),
                 )
                 .child(
-                    Button::new("next-question")
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::ChevronRight)
+                    sidebar::row_icon_button("next-question", IconName::ChevronRight)
                         .disabled(page + 1 >= count)
                         .tooltip("Next question")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1000,7 +988,7 @@ impl AgentexApp {
                             this.todos_open = !this.todos_open;
                             cx.notify();
                         }))
-                        .child(Icon::new(Lucide::ListTodo).small().text_color(p.muted))
+                        .child(Icon::new(Lucide::ListTodo).medium().text_color(p.muted))
                         .child(div().font_weight(FontWeight::MEDIUM).child("Todo"))
                         .child(
                             div()
@@ -1047,7 +1035,7 @@ impl AgentexApp {
                                 h_flex()
                                     .gap_2()
                                     .py_1()
-                                    .child(icon.small().text_color(icon_color))
+                                    .child(icon.medium().text_color(icon_color))
                                     .child(
                                         div()
                                             .min_w_0()
@@ -1095,7 +1083,7 @@ fn checkbox(checked: bool, p: &Palette, cx: &App) -> impl IntoElement + use<> {
                 b.border_color(cx.theme().primary)
                     .bg(cx.theme().primary)
                     .text_color(cx.theme().primary_foreground)
-                    .child(Icon::new(IconName::Check).xsmall())
+                    .child(Icon::new(IconName::Check).small())
             } else {
                 b.border_color(p.hairline)
             }

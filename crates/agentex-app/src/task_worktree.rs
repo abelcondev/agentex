@@ -14,7 +14,7 @@ use gpui_kit::component::{Side, WindowExt as _, button::ButtonVariant, spinner::
 
 use super::*;
 use crate::icons::Lucide;
-use crate::style::Palette;
+use crate::style::{IconSize, Palette};
 
 /// The home composer's "New worktree" choice, for the fresh task it was
 /// picked in. The worktree is made when the first prompt is sent.
@@ -269,13 +269,18 @@ impl AgentexApp {
             .font_family(crate::fonts::mono())
             .font_weight(style::CODE_INLINE.weight)
             .text_size(px(11.5))
-            .icon(chip_icon)
             .tooltip(tooltip);
-        chip = match &branch {
-            Some(b) if !narrow => chip.label(short_branch(b, CHIP_BRANCH_CHARS)),
+        let label: Option<SharedString> = match &branch {
+            Some(b) if !narrow => Some(short_branch(b, CHIP_BRANCH_CHARS).into()),
             // Outside git the picker still says what it picks.
-            None if pick && !narrow => chip.label("Local"),
-            _ => crate::composer::icon_chip(chip),
+            None if pick && !narrow => Some("Local".into()),
+            _ => None,
+        };
+        chip = match label {
+            Some(label) => chip.child(crate::composer::chip_body(chip_icon, Some(label))),
+            None => {
+                crate::composer::icon_chip(chip.child(crate::composer::chip_body(chip_icon, None)))
+            }
         };
         let this = cx.entity().downgrade();
         let chip = if pick {
@@ -288,7 +293,7 @@ impl AgentexApp {
                         let this = this.clone();
                         menu = menu.item(
                             PopupMenuItem::new(label)
-                                .icon(checkout_icon(value))
+                                .icon(Icon::new(checkout_icon(value)).medium())
                                 .checked(value == on)
                                 .on_click(move |_, _, cx| {
                                     let _ = this
@@ -308,7 +313,7 @@ impl AgentexApp {
                 if let Some(b) = branch.clone() {
                     menu = menu.item(
                         PopupMenuItem::element(move |_, _| div().text_sm().child(b.clone()))
-                            .icon(Lucide::GitBranch)
+                            .icon(Icon::new(Lucide::GitBranch).medium())
                             .disabled(true),
                     );
                 }
@@ -318,19 +323,23 @@ impl AgentexApp {
                     PopupMenuItem::element(move |_, _| {
                         div().text_xs().text_color(faint).child(shown.clone())
                     })
-                    .icon(icon)
+                    .icon(Icon::new(icon).medium())
                     .disabled(true),
                 )
                 .separator()
                 .item(
                     PopupMenuItem::new("Open folder")
-                        .icon(Lucide::FolderOpen)
+                        .icon(Icon::new(Lucide::FolderOpen).medium())
                         .disabled(gone)
                         .on_click(move |_, _, cx| cx.open_with_system(&open)),
                 )
-                .item(PopupMenuItem::new("Copy path").icon(Lucide::Copy).on_click(
-                    move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())),
-                ))
+                .item(
+                    PopupMenuItem::new("Copy path")
+                        .icon(Icon::new(Lucide::Copy).medium())
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                        }),
+                )
             })
         };
         chip.into_any_element()
@@ -380,7 +389,7 @@ impl AgentexApp {
         if draft.creating.is_some() {
             return Some(
                 row.text_color(p.muted)
-                    .child(Spinner::new().xsmall())
+                    .child(Spinner::new().small())
                     .child(format!(
                         "Creating worktree for {}…",
                         sidebar::folder_name(&draft.project)

@@ -1,17 +1,15 @@
-//! The bell in the header, left of the side pane toggle: how many tasks need the user, and a
-//! popover listing them (see [`crate::attention`]), then the notices of
+//! The side pane's Notifications tab, the bell at the rail's foot: the
+//! tasks that need the user (see [`crate::attention`]), then the notices of
 //! turns that ended unseen and of tasks that started needing the user. A
-//! click opens the task.
-
-use gpui_kit::component::popover::Popover;
+//! click opens the task and marks its notice read.
 
 use super::*;
 use crate::attention::Status;
 use crate::icons::Lucide;
 use crate::sidebar::{folder_name, title_of};
-use crate::style::{self, Palette};
+use crate::style::{self, IconSize, Palette};
 
-/// A row of the popover.
+/// A row of the list.
 struct Entry {
     session_id: String,
     title: String,
@@ -29,7 +27,7 @@ impl AgentexApp {
         self.sessions.iter().find(|m| m.id == id)
     }
 
-    /// The popover's rows: tasks that need the user, then the inbox,
+    /// The list's rows: tasks that need the user, then the inbox,
     /// without the tasks already listed as needing the user.
     fn bell_entries(&self) -> (Vec<Entry>, Vec<Entry>) {
         let waiting: Vec<Entry> = self
@@ -70,67 +68,19 @@ impl AgentexApp {
         (waiting, recent)
     }
 
-    /// The bell button with its count, and its popover.
-    pub(crate) fn render_bell(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
-        let p = style::palette(cx);
+    /// How many tasks need the user, and how many notices are unread
+    /// (not counting those tasks): the rail's dot and the pane's header.
+    pub(crate) fn notification_counts(&self) -> (usize, usize) {
+        let (waiting, recent) = self.bell_entries();
+        (waiting.len(), recent.iter().filter(|e| !e.read).count())
+    }
+
+    /// The Notifications tab: its actions, then what needs the user, then
+    /// the recent notices.
+    pub(crate) fn render_notifications(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let (waiting, recent) = self.bell_entries();
         let unread = recent.iter().filter(|e| !e.read).count();
-        let count = waiting.len() + unread;
-        // The most urgent color: waiting, then failed, then finished.
-        let failed = recent
-            .iter()
-            .any(|e| !e.read && e.status == Status::Blocked);
-        // Only what waits on the user is ember; a soft fill behind the count.
-        let (color, fill) = if !waiting.is_empty() {
-            (p.ember, p.ember_soft)
-        } else if failed {
-            (p.danger, p.danger_soft)
-        } else {
-            (p.ink_2, p.selected)
-        };
-        let badge = (count > 0).then(|| {
-            div()
-                .absolute()
-                .top(px(1.))
-                .right(px(1.))
-                .min_w(px(14.))
-                .h(px(14.))
-                .px(px(3.))
-                .rounded_full()
-                .bg(p.panel)
-                .child(div().absolute().inset_0().rounded_full().bg(fill))
-                .text_color(color)
-                .text_size(px(9.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(if count > 9 {
-                    "9+".to_string()
-                } else {
-                    count.to_string()
-                })
-        });
-        let body = self.render_inbox(waiting, recent, unread, &p, cx);
-        div()
-            .relative()
-            .child(
-                Popover::new(id)
-                    .anchor(Anchor::TopRight)
-                    .open(self.bell_open)
-                    .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                        this.bell_open = *open;
-                        cx.notify();
-                    }))
-                    .trigger(sidebar::icon_button(
-                        SharedString::from(format!("{id}-button")),
-                        IconName::Bell,
-                        "Notifications",
-                    ))
-                    .child(body),
-            )
-            .children(badge)
-            .into_any_element()
+        self.render_inbox(waiting, recent, unread, p, cx)
     }
 
     fn render_inbox(
@@ -152,56 +102,46 @@ impl AgentexApp {
                 .text_color(p.faint)
                 .child(text)
         };
-        let count = waiting.len() + unread;
         v_flex()
-            .w(px(360.))
-            .child(
-                h_flex()
-                    .pl_2()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Notifications"),
-                    )
-                    .when(count > 0, |d| {
-                        d.child(
-                            div()
-                                .px_1p5()
-                                .rounded_full()
-                                .bg(p.hover)
-                                .text_xs()
-                                .text_color(p.muted)
-                                .child(count.to_string()),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .when(unread > 0, |d| {
-                        d.child(
-                            sidebar::icon_button(
-                                "bell-read-all",
-                                IconName::Check,
-                                "Mark all as read",
+            .size_full()
+            .when(unread > 0 || !recent.is_empty(), |d| {
+                d.child(
+                    h_flex()
+                        .flex_none()
+                        .px_2()
+                        .pt_2()
+                        .gap_1()
+                        .child(div().flex_1())
+                        .when(unread > 0, |d| {
+                            d.child(
+                                sidebar::icon_button(
+                                    "bell-read-all",
+                                    IconName::Check,
+                                    "Mark all as read",
+                                )
+                                .size(style::ROW_BUTTON)
+                                .rounded(style::RADIUS_SM)
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.inbox.mark_all_read();
+                                        cx.notify();
+                                    },
+                                )),
                             )
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.inbox.mark_all_read();
-                                cx.notify();
-                            })),
-                        )
-                    })
-                    .when(!recent.is_empty(), |d| {
-                        d.child(
-                            sidebar::icon_button("bell-clear", Lucide::Trash, "Clear finished")
-                                .xsmall()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.inbox.clear();
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            )
+                        })
+                        .when(!recent.is_empty(), |d| {
+                            d.child(
+                                sidebar::icon_button("bell-clear", Lucide::Trash, "Clear finished")
+                                    .size(style::ROW_BUTTON)
+                                    .rounded(style::RADIUS_SM)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.inbox.clear();
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            })
             .when(empty, |d| {
                 d.child(
                     v_flex()
@@ -215,7 +155,7 @@ impl AgentexApp {
                                 .bg(p.hover)
                                 .justify_center()
                                 .text_color(p.muted)
-                                .child(Icon::new(Lucide::BellOff).small()),
+                                .child(Icon::new(Lucide::BellOff).medium()),
                         )
                         .child(div().text_sm().child("You're all caught up"))
                         .child(
@@ -229,7 +169,10 @@ impl AgentexApp {
             .child(
                 v_flex()
                     .id("bell-list")
-                    .max_h(px(440.))
+                    .flex_1()
+                    .min_h_0()
+                    .px_2()
+                    .pb_2()
                     .overflow_y_scroll()
                     .when(!waiting.is_empty(), |d| {
                         d.child(label("Needs you")).children(
@@ -271,7 +214,7 @@ impl AgentexApp {
             .bg(color.opacity(0.14))
             .text_color(color)
             .when(!fresh, |d| d.opacity(0.55))
-            .child(icon.small());
+            .child(icon.medium());
         h_flex()
             .id((kind, ix))
             .px_2()
@@ -336,10 +279,16 @@ impl AgentexApp {
                     // Waiting rows need no "new" mark: they wait until answered.
                     .when(fresh && e.at.is_some(), |d| d.bg(p.ember)),
             )
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.bell_open = false;
+            .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_from_list(&id, cx);
                 this.inbox.mark_read(&id);
+                // A drawer over the whole panel would hide the task it opened;
+                // beside it, the keys go to that task's composer.
+                if this.drawer_fit(window) == Some(side::DrawerFit::Over) {
+                    this.close_side(window, cx);
+                } else {
+                    this.focus_home(window, cx);
+                }
                 cx.notify();
             }))
             .into_any_element()

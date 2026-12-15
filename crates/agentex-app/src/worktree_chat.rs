@@ -281,7 +281,7 @@ impl AgentexApp {
                     .gap_2()
                     .text_xs()
                     .text_color(p.faint)
-                    .child(Icon::new(Lucide::GitBranch).xsmall().text_color(p.success))
+                    .child(Icon::new(Lucide::GitBranch).small().text_color(p.success))
                     .child(card_header(&started)),
             )
             .child(
