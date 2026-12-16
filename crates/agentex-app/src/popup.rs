@@ -230,7 +230,7 @@ impl AgentexApp {
                 return;
             }
             Some(Trigger::Slash(query)) => {
-                let cwd = self.conv.cwd.clone();
+                let cwd = self.conv().cwd.clone();
                 let skills = self.popup_data.skills.get_or_insert_with(|| {
                     agentex_core::skills::discover(&cwd)
                         .skills
@@ -260,12 +260,12 @@ impl AgentexApp {
     }
 
     fn load_files(&mut self, cx: &mut Context<Self>) {
+        let root = self.conv().cwd.clone();
         let data = &mut self.popup_data;
-        if data.loading || data.root.as_deref() == Some(self.conv.cwd.as_path()) {
+        if data.loading || data.root.as_deref() == Some(root.as_path()) {
             return;
         }
         data.loading = true;
-        let root = self.conv.cwd.clone();
         let task = cx.background_executor().spawn(async move {
             let (files, _) = tools::project_files(&root, MAX_FILES);
             let dirs = folders(&files);

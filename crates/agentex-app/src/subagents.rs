@@ -535,7 +535,12 @@ impl AgentexApp {
     fn subagent_mains(&self) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = Vec::new();
         let mut keys = HashSet::new();
-        for cwd in self.sessions.iter().map(|s| &s.cwd).chain([&self.conv.cwd]) {
+        for cwd in self
+            .sessions
+            .iter()
+            .map(|s| &s.cwd)
+            .chain([&self.conv().cwd])
+        {
             if let Some(f) = self.worktrees.info(cwd)
                 && keys.insert(f.project_key.clone())
             {
@@ -570,7 +575,7 @@ impl AgentexApp {
     /// Opens the chat a subagent belongs to, on its task in background activity.
     pub(super) fn open_subagent(&mut self, task: LiveTask, cx: &mut Context<Self>) {
         self.open_from_list(&task.session_id, cx);
-        if task.session_id == self.conv.session_id {
+        if task.session_id == self.conv().session_id {
             self.reveal_conversation = true;
             self.show_activity(Some(task.info), cx);
         } else {
@@ -650,7 +655,7 @@ impl AgentexApp {
                 match done {
                     Ok((notice, wt)) => {
                         this.subagent_worktrees.retain(|w| *w != wt);
-                        this.conv.items.push(Item::Notice(notice));
+                        this.conv_mut().items.push(Item::Notice(notice));
                     }
                     Err(e) => style::open_alert(window, cx, "Couldn't delete it", e),
                 }
@@ -716,7 +721,7 @@ impl AgentexApp {
                 match done {
                     Ok((notice, wt)) => {
                         this.subagent_worktrees.retain(|w| *w != wt);
-                        this.conv.items.push(Item::Notice(notice));
+                        this.conv_mut().items.push(Item::Notice(notice));
                     }
                     Err(e) => style::open_alert(window, cx, "Couldn't delete it", e),
                 }
@@ -740,7 +745,7 @@ impl AgentexApp {
         let group = SharedString::from(format!("subagent-{}", wt.id));
         let removing = self.ending.contains(&wt.busy_key());
         let selected = row.task.is_some_and(|t| {
-            t.session_id == self.conv.session_id && self.activity.selected(&t.info.id)
+            t.session_id == self.conv().session_id && self.activity.selected(&t.info.id)
         }) && self.settings.is_none();
         let when = row
             .task

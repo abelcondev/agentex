@@ -15,8 +15,8 @@ use crate::cards::{PendingPermission, PendingPlan, PendingQuestions};
 use crate::composer::Attached;
 use crate::transcript::Item;
 
-/// One conversation's state. Both the active conversation (`AgentexApp::conv`)
-/// and parked background conversations (`AgentexApp::parked`) use this type;
+/// One conversation's state. Every live conversation (active or background)
+/// lives in `AgentexApp::conversations` keyed by its stable runtime `token`;
 /// window-owned UI state lives separately on `AgentexApp`.
 pub(crate) struct Conversation {
     /// Tells this conversation's events from others'.
@@ -122,5 +122,20 @@ impl Conversation {
             || self.has_card()
             || !self.pending_attachments.is_empty()
             || self.session.background_busy()
+    }
+
+    /// Drops the permission cards nobody waits for any more: the session
+    /// answered them (a mode switch allowed the call) or stopped waiting.
+    /// Returns whether any card was dropped.
+    pub(crate) fn drop_answered_cards(&mut self) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|p| !p.reply.is_closed());
+        if self.pending.len() != before {
+            self.card_row = 0;
+            self.focus_permission = self.has_card();
+            true
+        } else {
+            false
+        }
     }
 }
