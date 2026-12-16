@@ -255,7 +255,14 @@ while True:
         send({"id": rid, "result": {"turn": {"id": turn_id, "items": [], "status": "inProgress"}}})
         notify("turn/started", {"threadId": tid, "turn": {"id": turn_id, "items": [], "status": "inProgress"}})
 
-        if text.startswith("mcp:"):
+        if text.startswith("suite-exit"):
+            sys.exit(17)
+        if text.startswith("suite-error"):
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "failed",
+                                          "error": {"message": "fixture failure"}},
+            })
+        elif text.startswith("mcp:"):
             scenario = text[4:]
             server, tool, args = "agentex", "start_worktree", {"issue": 346, "prompt": "fix it"}
             if scenario == "external":
