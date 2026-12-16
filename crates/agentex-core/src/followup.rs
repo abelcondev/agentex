@@ -80,25 +80,6 @@ impl Inbox {
         pending
     }
 
-    /// Puts message `id` first and makes it a guide, so it joins the
-    /// running turn at its next step. False if it is no longer waiting or
-    /// can't guide (images, a slash command): then nothing changes.
-    pub(crate) fn guide_now(&self, id: u64) -> bool {
-        let mut s = self.0.lock().unwrap();
-        let Some(at) = s.items.iter().position(|p| p.id == id) else {
-            return false;
-        };
-        if !can_guide(&s.items[at].prompt) {
-            return false;
-        }
-        let mut pending = s.items.remove(at);
-        pending.mode = Followup::Guide;
-        s.items.insert(0, pending);
-        drop(s);
-        self.1.notify_one();
-        true
-    }
-
     /// Waits until a guide may have come (see [`Self::take_guides`]): it
     /// can wake for one taken already, never misses one pushed after it
     /// was last woken.
@@ -217,23 +198,6 @@ mod tests {
         // Promoting what is already first changes nothing.
         assert!(inbox.promote(c.id));
         assert_eq!(inbox.pop().map(|p| p.id), Some(c.id));
-    }
-
-    #[test]
-    fn guide_now_makes_a_queued_message_the_first_guide() {
-        let inbox = Inbox::default();
-        let a = inbox.push("first".into(), Followup::Queue);
-        let b = inbox.push("now".into(), Followup::Queue);
-        let c = inbox.push("/compact".into(), Followup::Queue);
-        assert!(inbox.guide_now(b.id));
-        assert!(!inbox.guide_now(c.id), "slash commands can't guide");
-        assert!(!inbox.guide_now(99), "not waiting anymore");
-        assert_eq!(
-            inbox.list().iter().map(|p| p.id).collect::<Vec<_>>(),
-            [b.id, a.id, c.id]
-        );
-        let guides = inbox.take_guides();
-        assert_eq!(guides.iter().map(|p| p.id).collect::<Vec<_>>(), [b.id]);
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 //! The conversation: its items and how each one renders.
 
 use std::ops::Range;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::component::{Icon, spinner::Spinner};
 
@@ -53,8 +53,6 @@ pub(crate) enum Item {
         full_load_pending: bool,
         /// Output streamed while the call runs; cleared when it ends.
         live: String,
-        /// When the call started: how long a follow-up waits for it.
-        started: Instant,
         expanded: bool,
     },
     Error(String),
@@ -151,7 +149,6 @@ pub(crate) fn apply(items: &mut Vec<Item>, live: &mut Live, ev: &AgentEvent, cx:
                 full_shown_lines: None,
                 full_load_pending: false,
                 live: String::new(),
-                started: Instant::now(),
                 expanded: false,
             })
         }
@@ -1281,7 +1278,6 @@ pub(crate) fn items_from_history(
                     full_shown_lines: None,
                     full_load_pending: false,
                     live: String::new(),
-                    started: Instant::now(),
                     expanded: false,
                 }),
                 (

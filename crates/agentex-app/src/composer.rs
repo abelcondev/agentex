@@ -26,15 +26,6 @@ pub(crate) struct Attached {
     pub(crate) name: SharedString,
 }
 
-/// A message sent while a turn runs, waiting to go to the model.
-pub(crate) struct Queued {
-    pub(crate) id: u64,
-    pub(crate) text: String,
-    /// Kept to show it once sent, or to give it back if it is dropped.
-    pub(crate) attachments: Vec<Attached>,
-    pub(crate) mode: Followup,
-}
-
 /// Prefix for inline image reference tokens (`image:1`, `image:2`, ...).
 pub(crate) const IMAGE_TOKEN_PREFIX: &str = "image:";
 
@@ -746,7 +737,6 @@ impl AgentexApp {
                     .gap_2()
                     .children(self.render_todos(cx))
                     .children(self.render_card(cx))
-                    .children(self.render_queued(cx))
                     // A conversation from History is only read: a note
                     // takes the composer's place.
                     .map(|col| match self.render_history_note(&p, cx) {
@@ -1076,7 +1066,7 @@ impl AgentexApp {
                         .text_color(p.faint)
                 })
                 .tooltip(if self.running {
-                    "Send (it waits for the running turn, or guides it)"
+                    "Stop current turn and send (Enter)"
                 } else {
                     "Send (Enter)"
                 })
@@ -1100,31 +1090,6 @@ impl AgentexApp {
                 narrow,
             ))
             .child(div().flex_1().min_w_0())
-            .when(self.running, |row| {
-                row.child(shrink_button(
-                    Button::new("followup")
-                        .ghost()
-                        .small()
-                        .icon(match self.followup {
-                            Followup::Queue => Lucide::ListTodo,
-                            Followup::Guide => Lucide::CornerDownRight,
-                        })
-                        .when(!narrow, |b| b.label(match self.followup {
-                            Followup::Queue => "Queue",
-                            Followup::Guide => "Guide",
-                        }))
-                        .tooltip(match self.followup {
-                            Followup::Queue => {
-                                "Messages sent now wait for the next turn. Click to guide the running turn instead."
-                            }
-                            Followup::Guide => {
-                                "Messages sent now join the running turn. Click to queue them instead."
-                            }
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.toggle_followup(cx))),
-                    narrow,
-                ))
-            })
             .child(ring)
             .child(model_menu)
             .child(send)

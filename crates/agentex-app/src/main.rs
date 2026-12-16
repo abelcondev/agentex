@@ -72,7 +72,7 @@ use crate::style::{IconSize, Palette, TypeExt};
 use crate::transcript::StatusItem;
 use agentex_core::status::StatusReport;
 use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
-use composer::{Attached, Queued};
+use composer::Attached;
 use settings::{SettingsEvent, SettingsView};
 use transcript::{DiffView, Item, first_lines, items_from_history, preview};
 
@@ -288,8 +288,6 @@ struct AgentexApp {
     turn_started: Option<std::time::Instant>,
     /// Tool groups opened by a click, by their first item.
     expanded_groups: std::collections::HashSet<usize>,
-    /// The one timer that moves a waiting follow-up's "… (12m)".
-    queued_tick: Option<Task<()>>,
     /// Tokens the conversation takes in the context window now.
     context_tokens: u64,
     /// The context window the engine reported; `None` takes the provider's.
@@ -311,10 +309,9 @@ struct AgentexApp {
     attachments: Vec<Attached>,
     /// The unsent prompts of the chats that are neither open nor parked.
     drafts: draft::Drafts,
-    /// How messages sent while a turn runs are delivered.
-    followup: Followup,
-    /// Those messages, oldest first, until they are sent.
-    queued: Vec<Queued>,
+    /// Attachments of in-flight interrupt-and-send prompts, kept until
+    /// `FollowupSent` or `FollowupsDropped` arrives.
+    pending_attachments: Vec<(u64, Vec<Attached>)>,
     questions: Option<PendingQuestions>,
     plan: Option<PendingPlan>,
     /// Holds focus while a permission or question card waits, so its keys
@@ -395,7 +392,7 @@ struct Conv {
     rewind_menu: Option<u32>,
     restore_input: Option<InputContent>,
     attachments: Vec<Attached>,
-    queued: Vec<Queued>,
+    pending_attachments: Vec<(u64, Vec<Attached>)>,
     questions: Option<PendingQuestions>,
     plan: Option<PendingPlan>,
     card_row: usize,
@@ -410,7 +407,7 @@ impl Conv {
             || !self.pending.is_empty()
             || self.questions.is_some()
             || self.plan.is_some()
-            || !self.queued.is_empty()
+            || !self.pending_attachments.is_empty()
             || self.session.background_busy()
     }
 }
@@ -465,7 +462,6 @@ impl AgentexApp {
             .with_hooks(hooks);
         let session_id = agent.session_id.clone();
         let (session, events) = Self::start_session(&rt, agent, 1, cx);
-        let followup = config.followup;
         let updater = {
             let (rt, auto) = (rt.clone(), config.check_updates);
             cx.new(|cx| update::Updater::new(rt, auto, cx))
@@ -535,7 +531,6 @@ impl AgentexApp {
             context_breakdown: Default::default(),
             turn_started: None,
             expanded_groups: Default::default(),
-            queued_tick: None,
             placeholder: "",
             running: false,
             pending: VecDeque::new(),
@@ -543,8 +538,7 @@ impl AgentexApp {
             restore_input: None,
             attachments: Vec::new(),
             drafts: Default::default(),
-            followup,
-            queued: Vec::new(),
+            pending_attachments: Vec::new(),
             questions: None,
             plan: None,
             permission_focus: cx.focus_handle(),
@@ -654,7 +648,7 @@ impl AgentexApp {
             rewind_menu,
             restore_input,
             attachments,
-            queued,
+            pending_attachments,
             questions,
             plan,
             card_row,
@@ -774,7 +768,7 @@ impl AgentexApp {
             rewind_menu: None,
             restore_input: None,
             attachments: Vec::new(),
-            queued: Vec::new(),
+            pending_attachments: Vec::new(),
             questions: None,
             plan: None,
             card_row: 0,
@@ -827,7 +821,6 @@ impl AgentexApp {
         }
         self.refresh_sessions();
         self.scroll.scroll_to_bottom();
-        self.tick_queued(cx);
         cx.notify();
     }
 
@@ -986,18 +979,15 @@ impl AgentexApp {
             self.unhide_project(&cwd, cx);
             let pending = self.session.follow_up(
                 Prompt {
-                    text: text.clone(),
+                    text,
                     images: attachments.iter().map(|a| a.source.clone()).collect(),
                 },
-                self.followup,
+                Followup::Queue,
             );
-            self.queued.push(Queued {
-                id: pending.id,
-                text,
-                attachments,
-                mode: pending.mode,
-            });
-            self.tick_queued(cx);
+            if !attachments.is_empty() {
+                self.pending_attachments.push((pending.id, attachments));
+            }
+            self.session.interrupt_and_send(pending.id);
             cx.notify();
             return;
         }
@@ -1223,11 +1213,11 @@ impl AgentexApp {
         match ev {
             AgentEvent::TurnStarted => self.note_turn(true),
             AgentEvent::FollowupSent { id, text, .. } => {
-                let images = match self.queued.iter().position(|q| q.id == id) {
+                let images = match self.pending_attachments.iter().position(|(k, _)| *k == id) {
                     Some(at) => self
-                        .queued
+                        .pending_attachments
                         .remove(at)
-                        .attachments
+                        .1
                         .into_iter()
                         .map(|a| a.preview)
                         .collect(),
@@ -1240,9 +1230,13 @@ impl AgentexApp {
                 // Back into the composer, before whatever is typed there.
                 let mut texts = Vec::new();
                 for p in dropped {
-                    if let Some(at) = self.queued.iter().position(|q| q.id == p.id) {
-                        let q = self.queued.remove(at);
-                        self.attachments.extend(q.attachments);
+                    if let Some(at) = self
+                        .pending_attachments
+                        .iter()
+                        .position(|(k, _)| *k == p.id)
+                    {
+                        let (_, attachments) = self.pending_attachments.remove(at);
+                        self.attachments.extend(attachments);
                     }
                     if !p.prompt.text.is_empty() {
                         texts.push(p.prompt.text);
@@ -1611,71 +1605,6 @@ impl AgentexApp {
             self.session.cancel();
             cx.notify();
         }
-    }
-
-    /// Stops the running turn and sends waiting message `id` now, as a turn
-    /// of its own, before the other waiting messages.
-    fn send_now(&mut self, id: u64, cx: &mut Context<Self>) {
-        if !self.session.interrupt_and_send(id) {
-            return; // Already sent.
-        }
-        cx.notify();
-    }
-
-    /// Redraws now and then while a follow-up waits in a running turn, so
-    /// its "waiting for … (12m)" moves: one timer for all of them.
-    fn tick_queued(&mut self, cx: &mut Context<Self>) {
-        if self.queued_tick.is_some() || self.queued.is_empty() || !self.running {
-            return;
-        }
-        self.queued_tick = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(10))
-                    .await;
-                let keep = this.update(cx, |this, cx| {
-                    let keep = this.running && !this.queued.is_empty();
-                    if keep {
-                        cx.notify();
-                    } else {
-                        this.queued_tick = None;
-                    }
-                    keep
-                });
-                if !keep.unwrap_or(false) {
-                    break;
-                }
-            }
-        }));
-    }
-
-    /// Takes back a message that is waiting, into the composer.
-    fn unqueue(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.session.remove_pending(id).is_none() {
-            return; // Already sent.
-        }
-        if let Some(at) = self.queued.iter().position(|q| q.id == id) {
-            let q = self.queued.remove(at);
-            self.attachments.extend(q.attachments);
-            let content = self.composer_content(cx);
-            let typed = content.text().trim();
-            self.restore_input = Some(if typed.is_empty() {
-                q.text.into()
-            } else {
-                format!("{}\n\n{typed}", q.text).into()
-            });
-        }
-        cx.notify();
-    }
-
-    fn toggle_followup(&mut self, cx: &mut Context<Self>) {
-        self.followup = self.followup.toggle();
-        self.config.followup = self.followup;
-        if let Err(e) = Config::save_followup(self.followup) {
-            self.items
-                .push(Item::Error(format!("could not save the setting: {e:#}")));
-        }
-        cx.notify();
     }
 
     fn cycle_mode(&mut self, cx: &mut Context<Self>) {
