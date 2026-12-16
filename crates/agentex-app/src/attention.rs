@@ -731,6 +731,13 @@ impl AgentexApp {
             cx.spawn(async move |this, cx| {
                 let read = task.await;
                 let _ = this.update(cx, |this, cx| {
+                    let newly_merged = read.as_ref().is_ok_and(|prs| {
+                        prs.iter().any(|(branch, pr)| {
+                            pr.state == PrState::Merged
+                                && this.prs.get(&repo, branch).map(|old| old.state)
+                                    != Some(PrState::Merged)
+                        })
+                    });
                     let quiet = this.prs.finish(&repo, read, started);
                     for id in this.task_ids() {
                         let open = id == this.conv().session_id;
@@ -742,6 +749,10 @@ impl AgentexApp {
                     }
                     // A turn that ended while this read ran needs another.
                     this.refresh_prs(cx);
+                    if newly_merged && !quiet {
+                        this.main_sync.mark_due(&repo);
+                        this.refresh_main(cx);
+                    }
                     cx.notify();
                 });
             })

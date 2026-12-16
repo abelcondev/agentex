@@ -89,7 +89,8 @@ const LOCAL: &str = "\
 This session is the project's local chat: it runs on the user's main checkout, where code isn't changed. \
 Shell commands run without asking, except destructive ones, which the user confirms. \
 The file-editing tools are refused outside /tmp and $TMPDIR, whatever the mode; a refusal comes from agentex, not the user. \
-Don't use the shell to change the checkout instead (`sed -i`, redirections, `git commit`): the user may be working in it.
+Don't use the shell to change the checkout instead (`sed -i`, redirections, `git commit`): the user may be working in it. \
+`git fetch` and `git pull --ff-only` are allowed when the main checkout is clean (no uncommitted changes to tracked files).
 
 To change code:
 - When the change has a GitHub issue, hand it to its own worktree chat with start_worktree.
@@ -302,10 +303,17 @@ mod tests {
 
     #[test]
     fn the_prompts_explain_instead_of_shouting() {
-        for text in [BASE, PARTNER, DELEGATING, PLAN_ON, PLAN_OFF, TASK] {
+        for text in [BASE, PARTNER, DELEGATING, PLAN_ON, PLAN_OFF, TASK, LOCAL] {
             assert_eq!(emphasis(text), None, "{text}");
         }
         assert_eq!(emphasis("You MUST do it"), Some("MUST"));
+    }
+
+    #[test]
+    fn local_section_documents_clean_ff_only_pull() {
+        let local = local_section();
+        assert!(local.contains("git fetch"), "{local}");
+        assert!(local.contains("git pull --ff-only"), "{local}");
     }
 
     #[test]

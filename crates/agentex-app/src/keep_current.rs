@@ -23,7 +23,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use agentex_core::keep_current::{self as keep, NotPushed, Options, Outcome, Skip, Trouble};
+use agentex_core::keep_current::{
+    self as keep, MainOutcome, NotPushed, Options, Outcome, Skip, Trouble,
+};
 
 use super::*;
 
@@ -67,6 +69,14 @@ impl MainSync {
     fn set_done(&mut self, repo: &Path) {
         self.repos
             .insert(repo.to_path_buf(), (Some(Instant::now()), false));
+    }
+
+    /// Marks `repo` as due for an immediate main check on the next
+    /// [`AgentexApp::refresh_main`] pass (e.g. after a PR merges there).
+    pub(crate) fn mark_due(&mut self, repo: &Path) {
+        if let Some((at, _)) = self.repos.get_mut(repo) {
+            *at = None;
+        }
     }
 
     pub(crate) fn trouble(&self, key: &Path) -> Option<&Trouble> {
@@ -217,6 +227,33 @@ impl AgentexApp {
         self.main_sync.blocks_submit(key)
     }
 
+    /// Every visible git project repository on disk the app knows: its
+    /// canonical key and main checkout folder.
+    fn project_repos(&self) -> HashMap<PathBuf, PathBuf> {
+        let mut out = HashMap::new();
+        let cwds = self
+            .conversations()
+            .map(|c| c.cwd.clone())
+            .chain(self.sessions.iter().map(|m| m.cwd.clone()));
+        for cwd in cwds {
+            let Some(info) = self.worktrees.info(&cwd) else {
+                continue;
+            };
+            if self.project_hidden.contains(&info.project_key) {
+                continue;
+            }
+            if info.linked.is_none()
+                && info.branch.is_none()
+                && !info.project_cwd.join(".git").exists()
+            {
+                continue;
+            }
+            out.entry(info.project_key.clone())
+                .or_insert_with(|| info.project_cwd.clone());
+        }
+        out
+    }
+
     /// Every task worktree on disk the app knows, by repository: where to
     /// run git for the repository, and each worktree's key and folder.
     fn task_worktrees(&self) -> HashMap<PathBuf, (PathBuf, Vec<(PathBuf, PathBuf)>)> {
@@ -266,23 +303,25 @@ impl AgentexApp {
         }
     }
 
-    /// Looks at main in each repository with task worktrees when due (every
-    /// [`MAIN_EVERY`]), then updates the idle ones. The setting off, it
-    /// only reads whether flagged tasks are still blocked.
+    /// Looks at main in each visible repository when due (every [`MAIN_EVERY`]),
+    /// fast-forwards a clean idle main checkout on the default branch, then
+    /// updates idle task worktrees. The setting off, it only reads whether
+    /// flagged tasks are still blocked.
     pub(crate) fn refresh_main(&mut self, cx: &mut Context<Self>) {
         self.recheck_main_trouble(cx);
         if !self.config.keep_tasks_current {
             return;
         }
         let now = Instant::now();
-        for (repo, (dir, _)) in self.task_worktrees() {
+        for (repo, dir) in self.project_repos() {
             if !dir.is_dir() || !self.main_sync.due(&repo, now) {
                 continue;
             }
             self.main_sync.set_busy(&repo);
+            let fetch_dir = dir.clone();
             let fetched = cx
                 .background_executor()
-                .spawn(async move { keep::fetch_if_moved(&dir) });
+                .spawn(async move { keep::fetch_if_moved(&fetch_dir) });
             cx.spawn(async move |this, cx| {
                 let fetched = fetched.await;
                 let _ = this.update(cx, |this, cx| {
@@ -290,17 +329,57 @@ impl AgentexApp {
                         // Offline: the last fetch still answers.
                         eprintln!("keeping tasks current: {e}");
                     }
-                    let queue: VecDeque<(PathBuf, PathBuf)> = this
-                        .task_worktrees()
-                        .remove(&repo)
-                        .map(|(_, tasks)| tasks)
-                        .unwrap_or_default()
-                        .into();
-                    this.next_update(repo, queue, Options::default(), None, cx);
+                    this.sync_main_then_tasks(repo, dir, cx);
                 });
             })
             .detach();
         }
+    }
+
+    /// Fast-forwards `repo`'s main checkout (`dir`) when idle, then drains
+    /// its idle task worktrees.
+    fn sync_main_then_tasks(&mut self, repo: PathBuf, dir: PathBuf, cx: &mut Context<Self>) {
+        if !self.idle_task(&repo, &dir) {
+            let queue = self.task_queue(&repo);
+            self.next_update(repo, queue, Options::default(), None, cx);
+            return;
+        }
+        self.main_sync.updating.insert(repo.clone());
+        cx.notify();
+        let sync_dir = dir.clone();
+        let synced = cx
+            .background_executor()
+            .spawn(async move { keep::sync_main(&sync_dir, false) });
+        cx.spawn(async move |this, cx| {
+            let out = synced.await;
+            let _ = this.update(cx, |this, cx| {
+                this.main_sync.updating.remove(&repo);
+                match &out {
+                    Ok(MainOutcome::Updated { .. }) => {
+                        if this
+                            .worktrees
+                            .info(&this.conv().cwd)
+                            .is_some_and(|f| f.key == repo)
+                        {
+                            this.refresh_git_header(cx);
+                        }
+                    }
+                    Err(e) => eprintln!("syncing main checkout {}: {e}", dir.display()),
+                    Ok(_) => {}
+                }
+                let queue = this.task_queue(&repo);
+                this.next_update(repo, queue, Options::default(), None, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn task_queue(&self, repo: &Path) -> VecDeque<(PathBuf, PathBuf)> {
+        self.task_worktrees()
+            .remove(repo)
+            .map(|(_, tasks)| tasks)
+            .unwrap_or_default()
+            .into()
     }
 
     /// Updates the first idle worktree of `queue`, checked now on the UI
@@ -690,6 +769,14 @@ mod tests {
         assert!(!s.repo_busy(repo));
         assert!(!s.due(repo, t0 + MAIN_EVERY / 2));
         assert!(s.due(repo, t0 + MAIN_EVERY));
+        // Marking due forces an immediate check once idle, not while busy.
+        s.repos.insert(repo.into(), (Some(t0), false));
+        assert!(!s.due(repo, t0 + MAIN_EVERY / 2));
+        s.mark_due(repo);
+        assert!(s.due(repo, t0 + MAIN_EVERY / 2));
+        s.set_busy(repo);
+        s.mark_due(repo);
+        assert!(!s.due(repo, t0 + MAIN_EVERY / 2));
     }
 
     #[test]

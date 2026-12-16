@@ -1,9 +1,11 @@
-//! Keeping task branches current with main. When the remote's default
-//! branch moves (a pull request merged), each idle task branch gets it
-//! merged in, so the task's own pull request stays easy to merge. A merge
-//! never rewrites history: no rebase, no force push. A conflict is undone at
-//! once, leaving the worktree as it was, and goes to the task's own agent,
-//! which has the context to resolve it.
+//! Keeping task branches and clean main checkouts current with main. When
+//! the remote's default branch moves (a pull request merged), a clean main
+//! checkout on the default branch is fast-forwarded (`--ff-only`, see
+//! [`sync_main`]), and each idle task branch gets main merged in, so the
+//! task's own pull request stays easy to merge. A merge never rewrites
+//! history: no rebase, no force push. A conflict is undone at once, leaving
+//! the worktree as it was, and goes to the task's own agent, which has the
+//! context to resolve it.
 //!
 //! Only branches agentex made for a task (see [`crate::worktree::create`])
 //! are touched, in their own linked worktree, and only when nothing is
@@ -23,7 +25,8 @@ use std::sync::Mutex;
 
 use crate::prompt::REMINDER_TAG;
 use crate::worktree::{
-    FETCH_TIMEOUT, base_ref, git, git_for, git_ok, has_origin, head_of, is_merged, task_key,
+    FETCH_TIMEOUT, base_ref, git, git_for, git_ok, has_origin, head_of, is_main_checkout,
+    is_merged, ref_exists, task_key,
 };
 
 /// The git config key that remembers the last update of a task branch:
@@ -143,6 +146,15 @@ fn in_progress(path: &Path) -> bool {
 /// `git status --porcelain` with untracked files; ignored files don't count.
 fn status(path: &Path) -> Result<String, String> {
     git(path, &["status", "--porcelain", "--untracked-files=normal"])
+}
+
+/// Whether any tracked file has staged or unstaged changes.
+fn tracked_dirty(path: &Path) -> Result<bool, String> {
+    Ok(
+        !git(path, &["status", "--porcelain", "--untracked-files=no"])?
+            .trim()
+            .is_empty(),
+    )
 }
 
 /// A task worktree's folder and branch, or why it isn't one.
@@ -660,6 +672,105 @@ pub fn take_reminder(cwd: &Path) -> Option<String> {
         }
         State::Failed { .. } => None,
     }
+}
+
+/// Why a project's main checkout was left alone by [`sync_main`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MainSkip {
+    /// Not a git repository's main checkout (a linked worktree, bare repo, or
+    /// outside git).
+    NotMain,
+    /// Detached `HEAD`, or checked out on a branch other than origin's default
+    /// branch.
+    NotDefaultBranch,
+    /// Uncommitted changes to tracked files.
+    Dirty,
+    /// A merge, rebase, cherry-pick, revert or bisect is under way.
+    InProgress,
+    /// No `origin` with a default branch to follow.
+    NoBase,
+    /// The local default branch diverged from `origin/<default>` and cannot be
+    /// fast-forwarded.
+    Diverged,
+}
+
+/// What [`sync_main`] did on a project's main checkout.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MainOutcome {
+    /// Already has everything in `origin/<default>` (equal or ahead).
+    Current,
+    /// Fast-forwarded the default branch to `origin/<default>`.
+    Updated {
+        branch: String,
+        /// What was fast-forwarded to, e.g. `origin/main`.
+        base: String,
+        /// Previous `HEAD` commit, or `None` when the branch was unborn.
+        from: Option<String>,
+        /// New `HEAD` commit.
+        to: String,
+    },
+    Skipped(MainSkip),
+}
+
+/// Fast-forwards (`--ff-only`) a project's main checkout to
+/// `origin/<default-branch>` (as last fetched, unless `fetch` is true) when it
+/// is safe to do so:
+/// - `path` is inside the repository's main checkout,
+/// - `HEAD` is on the default branch (not detached, not a feature branch),
+/// - no merge, rebase, cherry-pick, revert or bisect is under way,
+/// - there are no uncommitted changes to tracked files,
+/// - the branch can be fast-forwarded cleanly (including from an unborn
+///   branch on a newly initialized repo) without diverging or forcing.
+pub fn sync_main(path: &Path, fetch: bool) -> Result<MainOutcome, String> {
+    if !is_main_checkout(path) {
+        return Ok(MainOutcome::Skipped(MainSkip::NotMain));
+    }
+    let top = PathBuf::from(git(path, &["rev-parse", "--show-toplevel"])?.trim());
+    let Some(branch) = branch_of(&top) else {
+        return Ok(MainOutcome::Skipped(MainSkip::NotDefaultBranch));
+    };
+    if in_progress(&top) {
+        return Ok(MainOutcome::Skipped(MainSkip::InProgress));
+    }
+    if tracked_dirty(&top)? {
+        return Ok(MainOutcome::Skipped(MainSkip::Dirty));
+    }
+    if !has_origin(&top) {
+        return Ok(MainOutcome::Skipped(MainSkip::NoBase));
+    }
+    if fetch {
+        crate::worktree::fetch(&top)?;
+    }
+    let Some(base) = base_ref(&top) else {
+        return Ok(MainOutcome::Skipped(MainSkip::NoBase));
+    };
+    let default_branch = base.strip_prefix("origin/").unwrap_or(&base);
+    if branch != default_branch {
+        return Ok(MainOutcome::Skipped(MainSkip::NotDefaultBranch));
+    }
+    let base_sha = rev(&top, &base)?;
+    let branch_ref = format!("refs/heads/{branch}");
+    let head = if ref_exists(&top, &branch_ref) {
+        Some(rev(&top, "HEAD")?)
+    } else {
+        None
+    };
+    if let Some(ref head) = head {
+        if head == &base_sha || ancestor(&top, &base_sha, head) {
+            return Ok(MainOutcome::Current);
+        }
+        if !ancestor(&top, head, &base_sha) {
+            return Ok(MainOutcome::Skipped(MainSkip::Diverged));
+        }
+    }
+    quiet_git(&top, &["merge", "--ff-only", "--quiet", &base_sha])?;
+    let to = head_of(&top)?;
+    Ok(MainOutcome::Updated {
+        branch,
+        base,
+        from: head,
+        to,
+    })
 }
 
 /// [`take_reminder`] off the async runtime's threads.
@@ -1243,5 +1354,183 @@ mod tests {
         );
         assert_eq!(parse_state("nonsense"), None);
         assert_eq!(parse_state("merged"), None);
+    }
+
+    #[test]
+    fn sync_main_fast_forwards_clean_main_checkout() {
+        let f = Fixture::new("sync-main-clean");
+        let before = head(&f.proj);
+        assert_eq!(sync_main(&f.proj, false).unwrap(), MainOutcome::Current);
+
+        f.land("new.txt", "from origin\n");
+        let origin_tip = rev(&f.proj, "origin/main").unwrap();
+        // Untracked files that don't collide don't block a clean fast-forward.
+        fs::write(f.proj.join("local-note.txt"), "keep me\n").unwrap();
+
+        let out = sync_main(&f.proj, false).unwrap();
+        assert_eq!(
+            out,
+            MainOutcome::Updated {
+                branch: "main".into(),
+                base: "origin/main".into(),
+                from: Some(before),
+                to: origin_tip.clone(),
+            }
+        );
+        assert_eq!(head(&f.proj), origin_tip);
+        assert_eq!(
+            fs::read_to_string(f.proj.join("new.txt")).unwrap(),
+            "from origin\n"
+        );
+        assert_eq!(
+            fs::read_to_string(f.proj.join("local-note.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert_eq!(sync_main(&f.proj, false).unwrap(), MainOutcome::Current);
+    }
+
+    #[test]
+    fn sync_main_fast_forwards_unborn_default_branch() {
+        let f = Fixture::new("sync-main-unborn");
+        let fresh = f.dir.join("fresh");
+        run(&f.dir, &["init", "-q", "-b", "main", "fresh"]);
+        run(&fresh, &["remote", "add", "origin", "../origin.git"]);
+        assert!(fetch_if_moved(&fresh).unwrap());
+
+        let origin_tip = rev(&fresh, "origin/main").unwrap();
+        let out = sync_main(&fresh, false).unwrap();
+        assert_eq!(
+            out,
+            MainOutcome::Updated {
+                branch: "main".into(),
+                base: "origin/main".into(),
+                from: None,
+                to: origin_tip.clone(),
+            }
+        );
+        assert_eq!(head(&fresh), origin_tip);
+        assert_eq!(
+            fs::read_to_string(fresh.join("README")).unwrap(),
+            "one\ntwo\nthree\n"
+        );
+    }
+
+    #[test]
+    fn sync_main_skips_dirty_tracked_changes() {
+        let f = Fixture::new("sync-main-dirty");
+        let before = head(&f.proj);
+        f.land("other.txt", "from origin\n");
+
+        // Unstaged modification to a tracked file.
+        fs::write(f.proj.join("README"), "edited\n").unwrap();
+        assert_eq!(
+            sync_main(&f.proj, false).unwrap(),
+            MainOutcome::Skipped(MainSkip::Dirty)
+        );
+        assert_eq!(head(&f.proj), before);
+
+        // Staged modification to a tracked file.
+        run(&f.proj, &["add", "README"]);
+        assert_eq!(
+            sync_main(&f.proj, false).unwrap(),
+            MainOutcome::Skipped(MainSkip::Dirty)
+        );
+        assert_eq!(head(&f.proj), before);
+
+        // Once clean again, fast-forward succeeds.
+        run(&f.proj, &["reset", "-q", "--hard", "HEAD"]);
+        assert!(matches!(
+            sync_main(&f.proj, false).unwrap(),
+            MainOutcome::Updated { .. }
+        ));
+    }
+
+    #[test]
+    fn sync_main_skips_feature_branch_and_detached_head() {
+        let f = Fixture::new("sync-main-branch");
+        let before = head(&f.proj);
+        f.land("other.txt", "from origin\n");
+
+        run(&f.proj, &["checkout", "-q", "-b", "feature"]);
+        assert_eq!(
+            sync_main(&f.proj, false).unwrap(),
+            MainOutcome::Skipped(MainSkip::NotDefaultBranch)
+        );
+        assert_eq!(head(&f.proj), before);
+
+        run(&f.proj, &["checkout", "-q", "--detach", "HEAD"]);
+        assert_eq!(
+            sync_main(&f.proj, false).unwrap(),
+            MainOutcome::Skipped(MainSkip::NotDefaultBranch)
+        );
+        assert_eq!(head(&f.proj), before);
+    }
+
+    #[test]
+    fn sync_main_skips_diverged_and_preserves_ahead() {
+        let f = Fixture::new("sync-main-diverged");
+        commit(&f.proj, "local.txt", "local commit\n");
+        let local_head = head(&f.proj);
+
+        // Ahead of origin/main: already has everything in origin/main.
+        assert_eq!(sync_main(&f.proj, false).unwrap(), MainOutcome::Current);
+        assert_eq!(head(&f.proj), local_head);
+
+        // Now origin/main advances too: diverged, must not merge or force.
+        f.land("remote.txt", "remote commit\n");
+        assert_eq!(
+            sync_main(&f.proj, false).unwrap(),
+            MainOutcome::Skipped(MainSkip::Diverged)
+        );
+        assert_eq!(head(&f.proj), local_head);
+    }
+
+    #[test]
+    fn sync_main_skips_linked_worktree_and_in_progress_merge() {
+        let f = Fixture::new("sync-main-guards");
+        let t = f.task("Some task");
+        f.land("other.txt", "from origin\n");
+
+        assert_eq!(
+            sync_main(&t.path, false).unwrap(),
+            MainOutcome::Skipped(MainSkip::NotMain)
+        );
+
+        let before = head(&f.proj);
+        let merge_head = PathBuf::from(
+            git(
+                &f.proj,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--git-path",
+                    "MERGE_HEAD",
+                ],
+            )
+            .unwrap()
+            .trim(),
+        );
+        fs::write(&merge_head, format!("{before}\n")).unwrap();
+        assert_eq!(
+            sync_main(&f.proj, false).unwrap(),
+            MainOutcome::Skipped(MainSkip::InProgress)
+        );
+        assert_eq!(head(&f.proj), before);
+        fs::remove_file(&merge_head).unwrap();
+    }
+
+    #[test]
+    fn sync_main_does_not_overwrite_conflicting_untracked_file() {
+        let f = Fixture::new("sync-main-untracked-clash");
+        let before = head(&f.proj);
+        f.land("clash.txt", "from origin\n");
+        fs::write(f.proj.join("clash.txt"), "local untracked\n").unwrap();
+
+        assert!(sync_main(&f.proj, false).is_err());
+        assert_eq!(head(&f.proj), before);
+        assert_eq!(
+            fs::read_to_string(f.proj.join("clash.txt")).unwrap(),
+            "local untracked\n"
+        );
     }
 }
