@@ -26,7 +26,7 @@ const PR_MAX_AGE: Duration = Duration::from_secs(180);
 /// A turn in a task makes its repository due at once anyway.
 const PR_SETTLED_AGE: Duration = Duration::from_secs(900);
 /// Longest a finished turn's notice waits for its pull request's re-read.
-const HOLD_MAX: Duration = Duration::from_secs(60);
+pub(crate) const HOLD_MAX: Duration = Duration::from_secs(60);
 /// How often the app looks for stale pull requests.
 pub(crate) const PR_TICK: Duration = Duration::from_secs(60);
 /// Pull requests read per repository, newest first.
@@ -368,21 +368,21 @@ impl PrCache {
 
     /// Whether a pull request of the branch was read, even if a turn ran
     /// there since.
-    fn had_pr(&self, repo: &Path, branch: &str) -> bool {
+    pub(crate) fn had_pr(&self, repo: &Path, branch: &str) -> bool {
         self.repos
             .get(repo)
             .is_some_and(|r| r.prs.contains_key(branch))
     }
 
     /// Whether a turn ran on the branch since its pull request was read.
-    fn is_stale(&self, repo: &Path, branch: &str) -> bool {
+    pub(crate) fn is_stale(&self, repo: &Path, branch: &str) -> bool {
         self.repos
             .get(repo)
             .is_some_and(|r| r.stale.contains_key(branch))
     }
 
     /// Whether the branch's pull request was read and won't change.
-    fn settled(&self, repo: &Path, branch: &str) -> bool {
+    pub(crate) fn settled(&self, repo: &Path, branch: &str) -> bool {
         self.get(repo, branch).is_some_and(Pr::settled)
     }
 
@@ -395,7 +395,7 @@ impl PrCache {
 
     /// Whether `repo` should be read now: never read, a turn ran there since
     /// the last read started, or that read is older than `max_age`.
-    fn due(&self, repo: &Path, max_age: Duration, now: Instant) -> bool {
+    pub(crate) fn due(&self, repo: &Path, max_age: Duration, now: Instant) -> bool {
         let Some(r) = self.repos.get(repo) else {
             return true;
         };
@@ -408,14 +408,14 @@ impl PrCache {
         r.stale.values().any(|t| *t > at) || now.duration_since(at) >= max_age
     }
 
-    fn start(&mut self, repo: &Path) {
+    pub(crate) fn start(&mut self, repo: &Path) {
         self.repos.entry(repo.to_path_buf()).or_default().loading = true;
     }
 
     /// Stores a read that started at `started`. Returns whether what it
     /// found should only be noted, not notified: it failed, or it is the
     /// repository's first good read.
-    fn finish(
+    pub(crate) fn finish(
         &mut self,
         repo: &Path,
         read: Result<HashMap<String, Pr>, String>,
@@ -437,15 +437,15 @@ impl PrCache {
 
 /// A task's branch: the repository it belongs to, where to run `gh`, and
 /// the branch name. Only tasks in a linked worktree have one.
-struct TaskBranch {
-    repo: PathBuf,
-    dir: PathBuf,
-    branch: String,
+pub(crate) struct TaskBranch {
+    pub(crate) repo: PathBuf,
+    pub(crate) dir: PathBuf,
+    pub(crate) branch: String,
 }
 
 impl AgentexApp {
-    fn task_branch(&self, cwd: &Path) -> Option<TaskBranch> {
-        let info = self.worktrees.info(cwd)?;
+    pub(crate) fn task_branch(&self, cwd: &Path) -> Option<TaskBranch> {
+        let info = self.workspace.worktrees().info(cwd)?;
         let linked = info.linked.as_ref()?;
         (!linked.branch.is_empty()).then(|| TaskBranch {
             repo: info.project_key.clone(),
@@ -457,16 +457,13 @@ impl AgentexApp {
     /// The pull request of the task's branch, if one was read.
     pub(crate) fn pr_for(&self, cwd: &Path) -> Option<&Pr> {
         let t = self.task_branch(cwd)?;
-        self.prs.get(&t.repo, &t.branch)
+        self.notifications.pr(&t.repo, &t.branch)
     }
 
     fn cwd_of(&self, id: &str) -> Option<&Path> {
-        self.conversation(id).map(|c| c.cwd.as_path()).or_else(|| {
-            self.sessions
-                .iter()
-                .find(|m| m.id == id)
-                .map(|m| m.cwd.as_path())
-        })
+        self.conversation(id)
+            .map(|c| c.cwd.as_path())
+            .or_else(|| self.workspace.session(id).map(|m| m.cwd.as_path()))
     }
 
     /// The card a live conversation waits on, and whether it runs.
@@ -492,14 +489,16 @@ impl AgentexApp {
     /// [`Self::status`] for a task whose folder is known.
     pub(crate) fn status_at(&self, id: &str, cwd: Option<&Path>) -> Option<Status> {
         let (running, card) = self.live(id);
-        derive(Signals {
+        let branch = cwd.and_then(|c| self.task_branch(c));
+        self.notifications.status_from_signals(
+            id,
             running,
             card,
-            turn_end: self.turn_ends.get(id).copied(),
-            unread: self.inbox.unread(id) == Some(Status::Done),
-            pr: cwd.and_then(|c| self.pr_for(c)).map(|p| p.state),
-            main_conflict: cwd.is_some_and(|c| self.main_trouble(c).is_some()),
-        })
+            branch
+                .as_ref()
+                .map(|t| (t.repo.as_path(), t.branch.as_str())),
+            cwd.is_some_and(|c| self.main_trouble(c).is_some()),
+        )
     }
 
     /// What the task waits on, in a few words, for the hover card and the
@@ -510,7 +509,7 @@ impl AgentexApp {
             Status::Question | Status::Plan => self
                 .waiting_on(id)
                 .unwrap_or_else(|| "Asks you a question".into()),
-            Status::Blocked => match self.turn_ends.get(id) {
+            Status::Blocked => match self.notifications.turn_end(id) {
                 Some(TurnEnd::Failed) => "Blocked: the last turn failed".into(),
                 _ => match self.cwd_of(id).and_then(|c| self.main_trouble(c)) {
                     Some(Trouble::Conflict(files)) if files.is_empty() => {
@@ -550,14 +549,14 @@ impl AgentexApp {
         let mut seen = HashSet::new();
         self.conversations()
             .map(|c| c.session_id.as_str())
-            .chain(self.sessions.iter().map(|m| m.id.as_str()))
+            .chain(self.workspace.sessions().iter().map(|m| m.id.as_str()))
             .filter(|id| seen.insert(*id))
             .map(String::from)
             .collect()
     }
 
     /// The tasks that need the user, most urgent first, then newest. The
-    /// render computes it once per frame into `needing`.
+    /// render computes it once per frame into `notifications.needing`.
     pub(crate) fn needing_user(&self) -> Vec<(String, Status)> {
         let mut seen = HashSet::new();
         // Live conversations first: their folder and, unsaved, no date.
@@ -565,7 +564,8 @@ impl AgentexApp {
             .conversations()
             .map(|c| (c.session_id.as_str(), c.cwd.as_path(), u64::MAX))
             .chain(
-                self.sessions
+                self.workspace
+                    .sessions()
                     .iter()
                     .map(|m| (m.id.as_str(), m.cwd.as_path(), m.updated_at)),
             );
@@ -576,7 +576,7 @@ impl AgentexApp {
             if at != u64::MAX {
                 *e = at;
             }
-            if !seen.insert(id) || self.deleting.contains(id) {
+            if !seen.insert(id) || self.workspace.is_deleting(id) {
                 continue;
             }
             if let Some(s) = self.status_at(id, Some(cwd)).filter(|s| s.needs_user()) {
@@ -593,16 +593,15 @@ impl AgentexApp {
     /// read of a repository's pull requests).
     pub(crate) fn note_status(&mut self, id: &str, open: bool, quiet: bool) {
         let now = self.status(id);
-        let before = self.attention.insert(id.to_string(), now).flatten();
-        if now == before || quiet {
-            return;
-        }
-        if let Some(s) = now.filter(|s| s.needs_user())
-            && !self.seen(open)
-        {
-            self.inbox.push(id, s, session::now_ms());
-            self.sounds.play(&self.config.sounds, s.cue());
-        }
+        self.notifications.note_status(
+            id,
+            now,
+            open,
+            self.settings.is_some(),
+            quiet,
+            &self.config.sounds,
+            session::now_ms(),
+        );
     }
 
     /// A turn ended or started in conversation `token`.
@@ -620,12 +619,10 @@ impl AgentexApp {
             return;
         };
         if started {
-            self.turn_ends.remove(&id);
+            self.notifications.record_turn_started(&id);
             return;
         }
-        if let Some(t) = self.task_branch(&cwd) {
-            self.prs.mark_stale(&t.repo, &t.branch, Instant::now());
-        }
+        let branch = self.task_branch(&cwd);
         let end = if turn_failed {
             TurnEnd::Failed
         } else if asks {
@@ -633,28 +630,19 @@ impl AgentexApp {
         } else {
             TurnEnd::Done
         };
-        self.turn_ends.insert(id, end);
+        self.notifications.record_turn_ended(
+            id,
+            end,
+            branch
+                .as_ref()
+                .map(|t| (t.repo.as_path(), t.branch.as_str())),
+            Instant::now(),
+        );
     }
 
-    /// Holds the notice of the turn that just ended unseen in conversation
-    /// `token` if its branch had a pull request: the read after the turn may
-    /// find it ready or failing, and then that is the only notice. Released
-    /// by [`Self::release_held`].
-    pub(crate) fn hold_finished(&mut self, token: u64, cx: &mut Context<Self>) -> bool {
-        let Some((id, cwd)) = self
-            .conversations
-            .get(&token)
-            .map(|c| (c.session_id.clone(), c.cwd.clone()))
-        else {
-            return false;
-        };
-        let Some(t) = self.task_branch(&cwd) else {
-            return false;
-        };
-        if !self.prs.had_pr(&t.repo, &t.branch) {
-            return false;
-        }
-        self.held.insert(id.clone(), Instant::now());
+    /// Schedules the deadline that releases a held "finished" notice after
+    /// [`HOLD_MAX`] if its branch's pull request hasn't been re-read yet.
+    pub(crate) fn spawn_hold_release(&mut self, id: String, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(HOLD_MAX).await;
             let _ = this.update(cx, |this, cx| {
@@ -663,38 +651,28 @@ impl AgentexApp {
             });
         })
         .detach();
-        true
     }
 
     /// Sends a held "finished" notice once its branch's pull request was read
     /// again (or, with `force`, after [`HOLD_MAX`]), unless the task now needs
     /// the user ([`Self::note_status`] told them), works again, or was seen.
     fn release_held(&mut self, id: &str, force: bool) {
-        let Some(&since) = self.held.get(id) else {
-            return;
-        };
-        let stale = self
-            .cwd_of(id)
-            .and_then(|c| self.task_branch(c))
-            .is_some_and(|t| self.prs.is_stale(&t.repo, &t.branch));
-        if stale && !force && since.elapsed() < HOLD_MAX {
-            return;
-        }
-        self.held.remove(id);
         let open = id == self.conv().session_id;
         let status = self.status(id);
-        if self.seen(open) || status.is_some_and(|s| s.needs_user() || s == Status::Working) {
-            return;
-        }
-        self.inbox.push(id, Status::Done, session::now_ms());
-        self.sounds.play(&self.config.sounds, Status::Done.cue());
-    }
-
-    /// Drops what the attention state remembers of a deleted task.
-    pub(crate) fn forget_attention(&mut self, id: &str) {
-        self.held.remove(id);
-        self.turn_ends.remove(id);
-        self.attention.remove(id);
+        let branch = self.cwd_of(id).and_then(|c| self.task_branch(c));
+        self.notifications.release_held(
+            id,
+            status,
+            open,
+            self.settings.is_some(),
+            branch
+                .as_ref()
+                .map(|t| (t.repo.as_path(), t.branch.as_str())),
+            force,
+            &self.config.sounds,
+            Instant::now(),
+            session::now_ms(),
+        );
     }
 
     /// Reads the pull requests of repositories with task branches when due:
@@ -706,7 +684,8 @@ impl AgentexApp {
         // Each repository: where to run gh, and whether all is settled.
         let mut repos: HashMap<PathBuf, (PathBuf, bool)> = HashMap::new();
         let cwds = self
-            .sessions
+            .workspace
+            .sessions()
             .iter()
             .map(|m| m.cwd.clone())
             .chain(self.conversations().map(|c| c.cwd.clone()));
@@ -714,16 +693,16 @@ impl AgentexApp {
             let Some(t) = self.task_branch(&cwd) else {
                 continue;
             };
-            let settled = self.prs.settled(&t.repo, &t.branch);
+            let settled = self.notifications.prs().settled(&t.repo, &t.branch);
             let e = repos.entry(t.repo).or_insert((t.dir, true));
             e.1 &= settled;
         }
         for (repo, (dir, settled)) in repos {
             let max_age = if settled { PR_SETTLED_AGE } else { PR_MAX_AGE };
-            if !dir.is_dir() || !self.prs.due(&repo, max_age, now) {
+            if !dir.is_dir() || !self.notifications.prs().due(&repo, max_age, now) {
                 continue;
             }
-            self.prs.start(&repo);
+            self.notifications.prs_mut().start(&repo);
             let started = Instant::now();
             let task = cx
                 .background_executor()
@@ -731,13 +710,12 @@ impl AgentexApp {
             cx.spawn(async move |this, cx| {
                 let read = task.await;
                 let _ = this.update(cx, |this, cx| {
-                    let quiet = this.prs.finish(&repo, read, started);
+                    let quiet = this.notifications.prs_mut().finish(&repo, read, started);
                     for id in this.task_ids() {
                         let open = id == this.conv().session_id;
                         this.note_status(&id, open, quiet);
                     }
-                    let held: Vec<String> = this.held.keys().cloned().collect();
-                    for id in held {
+                    for id in this.notifications.held_ids() {
                         this.release_held(&id, false);
                     }
                     // A turn that ended while this read ran needs another.

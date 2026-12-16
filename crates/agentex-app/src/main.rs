@@ -31,6 +31,7 @@ mod terminal;
 mod titles;
 mod transcript;
 mod update;
+mod workspace;
 mod worktree;
 mod worktree_chat;
 
@@ -230,23 +231,13 @@ struct AgentexApp {
     conversations: std::collections::BTreeMap<u64, Conversation>,
     /// The runtime identity of the currently open conversation.
     active: u64,
-    /// Every saved session, for the sidebar; re-read when one changes.
-    sessions: Vec<SessionMeta>,
+    /// Project, session catalog, worktree grouping, visibility, and navigation state.
+    workspace: workspace::Workspace,
     session_io: session_io::SessionIo,
-    titles: titles::Titles,
     sidebar_open: bool,
     sidebar_width: Pixels,
-    /// Sessions `/clear` moved to History, as saved.
-    archived: std::collections::HashSet<String>,
     /// Whether the sidebar's History section is open.
     history_open: bool,
-    /// Folders the task list leaves out, as saved; a folder comes back when
-    /// it is opened or a task is made in it.
-    hidden_folders: Vec<PathBuf>,
-    /// Filesystem-derived linked-worktree grouping; no git per render.
-    worktrees: worktree::WorktreeMap,
-    /// Canonical hidden-folder keys, computed with the worktree refresh.
-    project_hidden: std::collections::HashSet<PathBuf>,
     /// The header's read-only branch popover, while open.
     git_menu: Option<Entity<InputState>>,
     git_menu_open: bool,
@@ -268,10 +259,6 @@ struct AgentexApp {
     main_checkout: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
     git_header_pending: bool,
     git_menu_pending: bool,
-    /// Tasks deleted while their agent still worked: a cancelled turn saves
-    /// the session when it ends, so the file goes once it has, and the task
-    /// stays out of the list meanwhile.
-    deleting: std::collections::HashSet<String>,
     /// "New worktree" picked in the open fresh task's composer.
     worktree_draft: Option<task_worktree::WorktreeDraft>,
     /// Issues whose worktree chat a start_worktree call is making, by
@@ -290,9 +277,6 @@ struct AgentexApp {
     sidebar_search: Option<Entity<InputState>>,
     /// The session being renamed in the sidebar, and its name field.
     renaming: Option<(String, Entity<InputState>)>,
-    /// Sessions to go back and forward to, most recent last.
-    nav_back: Vec<String>,
-    nav_forward: Vec<String>,
     /// A press on an empty part of a top row: moving now moves the window.
     window_drag: bool,
     activity: activity::Activity,
@@ -326,26 +310,10 @@ struct AgentexApp {
     idle_seq: u64,
     /// Finds and installs new releases; Settings › About shares it.
     updater: Entity<update::Updater>,
-    /// Finished turns the user wasn't looking at, behind the bell.
-    inbox: notify::Inbox,
-    sounds: notify::Player,
-    /// How each task's last turn ended, until its next one starts.
-    turn_ends: std::collections::HashMap<String, attention::TurnEnd>,
-    /// The state each task was last seen in, to notice when one starts
-    /// needing the user.
-    attention: std::collections::HashMap<String, Option<attention::Status>>,
-    /// The pull requests of task branches.
-    prs: attention::PrCache,
+    /// Notification inbox, unread marks, attention tracking, PR cache, and sounds.
+    notifications: notify::Notifications,
     /// Task branches kept current with main, and those that conflict.
     main_sync: keep_current::MainSync,
-    /// Finished turns whose notice waits for their branch's pull request to
-    /// be read again, and since when.
-    held: std::collections::HashMap<String, std::time::Instant>,
-    /// The tasks that need the user, computed once per frame for the
-    /// sidebar and the bell.
-    needing: Vec<(String, attention::Status)>,
-    /// Whether the window is the active one, so the user can see it.
-    window_active: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -405,8 +373,9 @@ impl AgentexApp {
         };
         let updater_sub = cx.observe(&updater, |_, _, cx| cx.notify());
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            this.window_active = window.is_window_active();
-            if this.window_active {
+            this.notifications
+                .set_window_active(window.is_window_active());
+            if this.notifications.window_active() {
                 this.mark_open_read(cx);
             }
         });
@@ -423,16 +392,11 @@ impl AgentexApp {
             config,
             conversations: std::collections::BTreeMap::from([(1, conv)]),
             active: 1,
-            sessions: Vec::new(),
+            workspace: workspace::Workspace::new(sidebar::archived_sessions(), hidden_folders),
             session_io: session_io::SessionIo::startup(initial_prompt),
-            titles: Default::default(),
             sidebar_open: true,
             sidebar_width: style::SIDEBAR_WIDTH,
-            archived: sidebar::archived_sessions(),
             history_open: false,
-            hidden_folders,
-            worktrees: Default::default(),
-            project_hidden: Default::default(),
             git_menu: None,
             git_menu_open: false,
             model_picker_open: false,
@@ -447,7 +411,6 @@ impl AgentexApp {
             main_checkout: Default::default(),
             git_header_pending: false,
             git_menu_pending: false,
-            deleting: Default::default(),
             worktree_draft: None,
             issue_starts: Default::default(),
             ending: Default::default(),
@@ -456,8 +419,6 @@ impl AgentexApp {
             subagent_watch: None,
             sidebar_search: None,
             renaming: None,
-            nav_back: Vec::new(),
-            nav_forward: Vec::new(),
             window_drag: false,
             activity: Default::default(),
             side: Default::default(),
@@ -477,15 +438,8 @@ impl AgentexApp {
             next_token: 1,
             idle_seq: 0,
             updater,
-            inbox: Default::default(),
-            sounds: Default::default(),
-            turn_ends: Default::default(),
-            attention: Default::default(),
-            prs: Default::default(),
+            notifications: Default::default(),
             main_sync: Default::default(),
-            needing: Vec::new(),
-            held: Default::default(),
-            window_active: true,
             _subscriptions: vec![subscription, updater_sub, activation],
         };
         let git_menu =
@@ -695,7 +649,7 @@ impl AgentexApp {
             || conv.session.has_running_tasks()
             || conv.session.has_unsaved_changes()
             || conv.unseen_error
-            || self.titles.pending(&conv.session_id)
+            || self.workspace.title_pending(&conv.session_id)
             || self.provider_save_pending(conv)
             || !conv.session.is_persisted()
     }
@@ -736,7 +690,7 @@ impl AgentexApp {
                         && !c.unseen_error
                         && !c.session.has_unsaved_changes()
                         && c.session.is_persisted()
-                        && !self.titles.pending(&c.session_id)
+                        && !self.workspace.title_pending(&c.session_id)
                         && (c.session.working()
                             || self.provider_save_pending(c)
                             || c.session.background_busy()
@@ -828,7 +782,7 @@ impl AgentexApp {
                 || old.session.has_pending_followups()
                 || old.session.has_running_tasks()
                 || old.session.has_unsaved_changes()
-                || self.titles.pending(&old.session_id)
+                || self.workspace.title_pending(&old.session_id)
                 || self.provider_save_pending(old)
         });
         if keep {
@@ -854,9 +808,7 @@ impl AgentexApp {
         }
         self.reclaim_idle_conversations(cx);
         let id = self.conv().session_id.clone();
-        self.inbox.mark_read(&id);
-        // Seen now: a held "finished" notice has nothing left to say.
-        self.held.remove(&id);
+        self.notifications.mark_opened(&id);
         self.forget_popup_files();
         let has_card = self.conv().has_card();
         self.conv_mut().focus_permission = has_card;
@@ -1676,41 +1628,44 @@ impl AgentexApp {
         restate
     }
 
-    /// Whether the user sees the conversation an event is for: it's the open
-    /// one, shown (not Settings), in the active window.
-    fn seen(&self, open: bool) -> bool {
-        open && self.window_active && self.settings.is_none()
-    }
-
     /// A turn ended: if the user didn't see it, it goes in the inbox and
     /// sounds, as finished unless it now needs the user (then
     /// [`Self::note_status`] told them).
     fn turn_ended_unseen(&mut self, token: u64, cx: &mut Context<Self>) {
-        if self.seen(self.is_active(token)) {
-            return;
-        }
-        let Some(id) = self.conversations.get(&token).map(|c| c.session_id.clone()) else {
+        let open = self.is_active(token);
+        let Some((id, cwd)) = self
+            .conversations
+            .get(&token)
+            .map(|c| (c.session_id.clone(), c.cwd.clone()))
+        else {
             return;
         };
-        if self.status(&id).is_some_and(|s| s.needs_user()) {
-            return;
+        let status = self.status(&id);
+        let branch = self.task_branch(&cwd);
+        let outcome = self.notifications.notify_turn_finished(
+            &id,
+            status,
+            open,
+            self.settings.is_some(),
+            branch
+                .as_ref()
+                .map(|t| (t.repo.as_path(), t.branch.as_str())),
+            &self.config.sounds,
+            std::time::Instant::now(),
+            session::now_ms(),
+        );
+        if outcome == notify::FinishNotice::Held {
+            self.spawn_hold_release(id, cx);
         }
-        // Its pull request is read again first: one notice, the final one.
-        if self.hold_finished(token, cx) {
-            return;
-        }
-        let done = attention::Status::Done;
-        self.inbox.push(&id, done, session::now_ms());
-        self.sounds.play(&self.config.sounds, done.cue());
     }
 
     /// The open conversation is in view again: its notice is read.
     fn mark_open_read(&mut self, cx: &mut Context<Self>) {
         let id = self.conv().session_id.clone();
-        if self.seen(true) {
-            self.held.remove(&id);
-        }
-        if self.settings.is_none() && self.inbox.mark_read(&id) {
+        if self
+            .notifications
+            .mark_open_read(&id, self.settings.is_some())
+        {
             cx.notify();
         }
     }
@@ -1885,7 +1840,7 @@ impl AgentexApp {
             self.settings = Some(view);
         } else {
             let id = self.conv().session_id.clone();
-            self.inbox.mark_read(&id);
+            self.notifications.mark_read(&id);
             self.focus_home(window, cx);
         }
         cx.notify();
@@ -2026,9 +1981,8 @@ impl AgentexApp {
         let mut agents = Vec::new();
         for c in self.conversations() {
             let label = self
-                .sessions
-                .iter()
-                .find(|s| s.id == c.session_id)
+                .workspace
+                .session(&c.session_id)
                 .map(sidebar::title_of)
                 .unwrap_or_else(|| "New task".into());
             let tasks = c
@@ -2049,9 +2003,8 @@ impl AgentexApp {
 
     /// The current session's title, as the sidebar lists it.
     fn session_title(&self) -> String {
-        self.sessions
-            .iter()
-            .find(|s| s.id == self.conv().session_id)
+        self.workspace
+            .session(&self.conv().session_id)
             .map(sidebar::title_of)
             .unwrap_or_else(|| "New task".into())
     }
@@ -2337,7 +2290,7 @@ impl AgentexApp {
             self.session_title()
         };
         let this = cx.entity().downgrade();
-        let saved = self.sessions.iter().any(|s| s.id == self.conv().session_id);
+        let saved = self.workspace.is_saved(&self.conv().session_id);
         let (id, cwd) = (self.conv().session_id.clone(), self.conv().cwd.clone());
         let running = self.conv().running;
         let menu = sidebar::icon_button("session-menu", IconName::Ellipsis, "More").dropdown_menu(
@@ -2453,7 +2406,8 @@ impl AgentexApp {
         })
         // In a worktree's chat: back to its project's local chat.
         .children(
-            self.worktrees
+            self.workspace
+                .worktrees()
                 .info(&self.conv().cwd)
                 .filter(|f| f.linked.is_some() && self.settings.is_none())
                 .map(|f| {
@@ -2544,7 +2498,8 @@ impl AgentexApp {
 impl Render for AgentexApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.finish_launch(window, cx);
-        self.needing = self.needing_user();
+        let needing = self.needing_user();
+        self.notifications.set_needing(needing);
         if let Some(p) = self.conv_mut().questions.as_mut()
             && p.other.is_empty()
         {

@@ -536,12 +536,13 @@ impl AgentexApp {
         let mut out: Vec<PathBuf> = Vec::new();
         let mut keys = HashSet::new();
         for cwd in self
-            .sessions
+            .workspace
+            .sessions()
             .iter()
             .map(|s| &s.cwd)
             .chain([&self.conv().cwd])
         {
-            if let Some(f) = self.worktrees.info(cwd)
+            if let Some(f) = self.workspace.worktrees().info(cwd)
                 && keys.insert(f.project_key.clone())
             {
                 out.push(f.project_cwd.clone());

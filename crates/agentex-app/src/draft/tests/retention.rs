@@ -55,7 +55,7 @@ fn idle_background_chats_are_bounded_lru_and_restore_drafts_attachments_and_unre
     for (id, token) in &bg {
         t.app.update(cx, |app, cx| {
             app.dispatch(*token, AgentEvent::TurnEnded, cx);
-            assert_eq!(app.inbox.unread(id), Some(Status::Done));
+            assert_eq!(app.notifications.unread(id), Some(Status::Done));
         });
     }
     t.draw(cx);
@@ -69,14 +69,14 @@ fn idle_background_chats_are_bounded_lru_and_restore_drafts_attachments_and_unre
                 "oldest idle chat should be evicted"
             );
             assert_eq!(
-                app.inbox.unread(id),
+                app.notifications.unread(id),
                 Some(Status::Done),
                 "eviction must preserve unread state"
             );
         }
         for (id, _) in &bg[evicted_count..] {
             assert!(app.parked(id).is_some(), "newest idle chats stay warm");
-            assert_eq!(app.inbox.unread(id), Some(Status::Done));
+            assert_eq!(app.notifications.unread(id), Some(Status::Done));
         }
     });
 
@@ -98,7 +98,7 @@ fn idle_background_chats_are_bounded_lru_and_restore_drafts_attachments_and_unre
     t.app.read_with(cx, |app, cx| {
         assert_eq!(app.conv().session_id, evicted_id);
         assert_ne!(app.conv().token, evicted_token);
-        assert_eq!(app.inbox.unread(&evicted_id), None);
+        assert_eq!(app.notifications.unread(&evicted_id), None);
         assert!(
             app.conv()
                 .items
@@ -346,7 +346,7 @@ fn repeated_reopen_cycles_keep_handles_bounded_and_preserve_drafts(cx: &mut Test
                 )
             );
             t.app.read_with(cx, |app, _| {
-                assert_eq!(app.inbox.unread(id), None);
+                assert_eq!(app.notifications.unread(id), None);
                 assert!(app.conversations.len() <= 1 + MAX_IDLE_BACKGROUND);
             });
             // Clear draft before next round so attachments don't accumulate.

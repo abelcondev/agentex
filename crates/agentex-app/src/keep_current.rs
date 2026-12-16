@@ -200,20 +200,21 @@ type Alert = (String, String);
 impl AgentexApp {
     /// What blocks the task in `cwd`, as last found.
     pub(crate) fn main_trouble(&self, cwd: &Path) -> Option<&Trouble> {
-        let key = &self.worktrees.info(cwd)?.key;
+        let key = &self.workspace.worktrees().info(cwd)?.key;
         self.main_sync.trouble(key)
     }
 
     /// Whether main is being merged into the task in `cwd`.
     pub(crate) fn updating_from_main(&self, cwd: &Path) -> bool {
-        self.worktrees
+        self.workspace
+            .worktrees()
             .info(cwd)
             .is_some_and(|f| self.main_sync.updating(&f.key))
     }
 
     /// Why a prompt to the open task can't be sent now.
     pub(crate) fn submit_blocked_by_main(&self) -> Option<&'static str> {
-        let key = &self.worktrees.info(&self.conv().cwd)?.key;
+        let key = &self.workspace.worktrees().info(&self.conv().cwd)?.key;
         self.main_sync.blocks_submit(key)
     }
 
@@ -225,9 +226,9 @@ impl AgentexApp {
         let cwds = self
             .conversations()
             .map(|c| c.cwd.clone())
-            .chain(self.sessions.iter().map(|m| m.cwd.clone()));
+            .chain(self.workspace.sessions().iter().map(|m| m.cwd.clone()));
         for cwd in cwds {
-            let Some(info) = self.worktrees.info(&cwd) else {
+            let Some(info) = self.workspace.worktrees().info(&cwd) else {
                 continue;
             };
             if !info.linked.as_ref().is_some_and(|l| l.exists) || !seen.insert(info.key.clone()) {
@@ -411,11 +412,13 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> Option<Alert> {
         if matches!(pushed, Ok(Ok(())))
-            && let Some(info) = self.worktrees.info(cwd)
+            && let Some(info) = self.workspace.worktrees().info(cwd)
         {
             // The pull request's head moved: read it again.
             let repo = info.project_key.clone();
-            self.prs.mark_stale(&repo, branch, Instant::now());
+            self.notifications
+                .prs_mut()
+                .mark_stale(&repo, branch, Instant::now());
             self.refresh_prs(cx);
         }
         if let Err(e) = pushed {
@@ -430,7 +433,8 @@ impl AgentexApp {
     fn say(&mut self, key: &Path, cwd: &Path, line: Option<String>, manual: bool) -> Option<Alert> {
         let line = line?;
         let open = self
-            .worktrees
+            .workspace
+            .worktrees()
             .info(&self.conv().cwd)
             .is_some_and(|f| f.key == key);
         if open {
@@ -451,12 +455,18 @@ impl AgentexApp {
         self.conversations()
             .map(|c| (c.session_id.as_str(), c.cwd.as_path()))
             .chain(
-                self.sessions
+                self.workspace
+                    .sessions()
                     .iter()
                     .map(|m| (m.id.as_str(), m.cwd.as_path())),
             )
             .filter(|(id, cwd)| {
-                seen.insert(*id) && self.worktrees.info(cwd).is_some_and(|f| f.key == key)
+                seen.insert(*id)
+                    && self
+                        .workspace
+                        .worktrees()
+                        .info(cwd)
+                        .is_some_and(|f| f.key == key)
             })
             .map(|(id, _)| id.to_string())
             .collect()
@@ -471,7 +481,7 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(info) = self.worktrees.info(&cwd) else {
+        let Some(info) = self.workspace.worktrees().info(&cwd) else {
             return;
         };
         let (key, repo) = (info.key.clone(), info.project_key.clone());
@@ -545,7 +555,7 @@ impl AgentexApp {
         let Some(cwd) = self.conversations.get(&token).map(|c| c.cwd.clone()) else {
             return;
         };
-        let Some(key) = self.worktrees.info(&cwd).map(|f| f.key.clone()) else {
+        let Some(key) = self.workspace.worktrees().info(&cwd).map(|f| f.key.clone()) else {
             return;
         };
         if self.main_sync.trouble(&key).is_none() || self.main_sync.updating(&key) {
