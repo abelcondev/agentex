@@ -133,6 +133,7 @@ impl AgentexApp {
 mod tests {
     mod activity;
     mod isolation;
+    mod scroll;
     use std::path::PathBuf;
 
     use agentex_core::{

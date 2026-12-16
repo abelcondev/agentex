@@ -837,7 +837,9 @@ impl AgentexApp {
             self.show_side_tab(self.side.tab, cx);
         }
         self.refresh_sessions(cx);
-        self.scroll.scroll_to_bottom();
+        // Start pinned, independent of the previous transcript's offset and
+        // any pending scroll requests on its handle.
+        self.scroll = ScrollHandle::new();
         cx.notify();
     }
 
@@ -1114,7 +1116,7 @@ impl AgentexApp {
         // A new task shows in the sidebar at once, so it can be left and
         // gone back to while it works.
         self.refresh_sessions(cx);
-        self.scroll.scroll_to_bottom();
+        self.scroll_to_bottom();
         cx.notify();
     }
 
@@ -1202,6 +1204,14 @@ impl AgentexApp {
     /// Whether the transcript is scrolled to (or near) its end.
     fn at_bottom(&self) -> bool {
         at_bottom(&self.scroll)
+    }
+
+    /// Snaps the transcript to its current end and asks GPUI to keep it pinned
+    /// through the next layout pass, so `at_bottom()` updates on the same frame.
+    pub(crate) fn scroll_to_bottom(&self) {
+        self.scroll
+            .set_offset(point(self.scroll.offset().x, -self.scroll.max_offset().y));
+        self.scroll.scroll_to_bottom();
     }
 
     /// Runs `f` on the tool row of call `id`, wherever it is now: the open
@@ -1397,7 +1407,7 @@ impl AgentexApp {
                     self.restore_input = Some(prompt.into());
                 }
                 if open {
-                    self.scroll.scroll_to_bottom();
+                    self.scroll = ScrollHandle::new();
                 }
             }
             AgentEvent::Question {

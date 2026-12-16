@@ -686,6 +686,13 @@ impl AgentexApp {
         let p = style::palette(cx);
         let at_bottom = self.at_bottom();
         let scroll = self.scroll.clone();
+        // GPUI consumes scroll_to_bottom once, using that layout's bounds.
+        // Keep following through later text measurement, window resizes, and
+        // composer height changes only if the last layout was pinned (also true
+        // for a fresh handle, or while overscrolling past the bottom).
+        if -scroll.offset().y >= scroll.max_offset().y {
+            scroll.scroll_to_bottom();
+        }
         v_flex()
             .flex_1()
             .min_h_0()
@@ -736,7 +743,7 @@ impl AgentexApp {
                                         .shadow(p.raised_shadow())
                                         .tooltip("Scroll to bottom")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.scroll.scroll_to_bottom();
+                                            this.scroll_to_bottom();
                                             cx.notify();
                                         })),
                                 ),
