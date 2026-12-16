@@ -509,10 +509,7 @@ pub(crate) fn row_icon_button(id: impl Into<ElementId>, icon: impl Into<Icon>) -
 }
 
 impl AgentexApp {
-    /// Re-reads the saved sessions.
-    pub(crate) fn refresh_sessions(&mut self) {
-        let revision = self.titles.revision();
-        let mut list = session::list(None);
+    pub(super) fn merge_sessions(&mut self, revision: u64, mut list: Vec<SessionMeta>) {
         // Deleted while its agent still worked: it is gone, though its file
         // is not yet.
         list.retain(|m| !self.deleting.contains(&m.id));
@@ -549,29 +546,6 @@ impl AgentexApp {
         }
         unsaved.append(&mut list);
         self.titles.apply(revision, unsaved, &mut self.sessions);
-        let folders: Vec<PathBuf> = self
-            .sessions
-            .iter()
-            .map(|s| s.cwd.clone())
-            .chain([self.cwd.clone()])
-            .collect();
-        self.worktrees.refresh(folders.iter().cloned());
-        // Project rows show their main checkout's branch, also for a project
-        // with only worktree tasks: its folder needs mapping too.
-        let mains: Vec<PathBuf> = folders
-            .iter()
-            .filter_map(|cwd| self.worktrees.info(cwd))
-            .map(|f| f.project_cwd.clone())
-            .filter(|main| self.worktrees.info(main).is_none())
-            .collect();
-        if !mains.is_empty() {
-            self.worktrees.refresh(folders.into_iter().chain(mains));
-        }
-        self.project_hidden = self
-            .hidden_folders
-            .iter()
-            .map(|cwd| crate::worktree::path_key(cwd))
-            .collect();
     }
 
     /// Whether any conversation in `cwd`, open or parked, works or waits
@@ -711,6 +685,7 @@ impl AgentexApp {
             .map_or_else(|| crate::worktree::path_key(&cwd), |f| f.key.clone());
         match self.chat_of(&key, true) {
             Some(id) if id == self.session_id => {
+                self.session_io.cancel_open();
                 if self.settings.take().is_some() {
                     self.inbox.mark_read(&self.session_id);
                 }
@@ -745,9 +720,10 @@ impl AgentexApp {
     /// Opens a session from the sidebar, remembering the current one for Back.
     pub(crate) fn go_to_session(&mut self, id: &str, cx: &mut Context<Self>) {
         if id == self.session_id {
+            self.session_io.cancel_open();
             return;
         }
-        if self.is_saved(&self.session_id) {
+        if self.is_saved(&self.session_id) && self.nav_back.last() != Some(&self.session_id) {
             self.nav_back.push(self.session_id.clone());
         }
         self.nav_forward.clear();
@@ -862,7 +838,7 @@ impl AgentexApp {
                 self.items
                     .push(Item::Error(format!("could not rename the task: {e:#}")));
             }
-            self.refresh_sessions();
+            self.refresh_sessions(cx);
         }
         cx.notify();
     }
@@ -906,7 +882,7 @@ impl AgentexApp {
                             cx,
                         );
                     }
-                    this.refresh_sessions();
+                    this.refresh_sessions(cx);
                     cx.notify();
                 }
             });
@@ -952,6 +928,8 @@ impl AgentexApp {
             self.items
                 .push(Item::Error(format!("could not delete the task: {e:#}")));
         }
+        self.session_io.forget(id);
+        self.sessions.retain(|s| s.id != id);
         self.nav_back.retain(|s| s != id);
         self.nav_forward.retain(|s| s != id);
         self.inbox.forget(id);
@@ -959,7 +937,7 @@ impl AgentexApp {
         if self.archived.contains(id) {
             self.archived = write_archived(&archived_file(), id, false);
         }
-        self.refresh_sessions();
+        self.refresh_sessions(cx);
         cx.notify();
     }
 
@@ -973,8 +951,9 @@ impl AgentexApp {
             .any(|d| crate::worktree::path_key(d) == crate::worktree::path_key(cwd))
         {
             self.hidden_folders = launch::hide_folder(cwd);
+            self.project_hidden.insert(crate::worktree::path_key(cwd));
         }
-        self.refresh_sessions();
+        self.refresh_sessions(cx);
         let key = self.project_key(cwd);
         if key == self.project_key(&self.cwd) {
             let next = sections(
@@ -999,14 +978,22 @@ impl AgentexApp {
 
     /// Puts a folder back in the task list, if it was taken out.
     pub(crate) fn unhide_project(&mut self, cwd: &Path, cx: &mut Context<Self>) {
+        if self.hidden_folders.is_empty() {
+            return;
+        }
         let mut targets = vec![cwd.to_path_buf()];
-        // A new worktree may have no cached folder yet at startup. This is an
-        // event handler, not rendering, so resolve its mapping directly.
-        if let Some(linked) = self
-            .worktrees
-            .linked(cwd)
-            .or_else(|| crate::worktree::linked_worktree(cwd))
-        {
+        // Startup and saved chats already have both identities from the
+        // worker. Only a newly created folder may be missing from the map.
+        if let Some(info) = self.worktrees.info(cwd) {
+            if !self.project_hidden.contains(&info.key)
+                && !self.project_hidden.contains(&info.project_key)
+            {
+                return;
+            }
+            if let Some(linked) = &info.linked {
+                targets.push(linked.main_cwd.clone());
+            }
+        } else if let Some(linked) = crate::worktree::linked_worktree(cwd) {
             targets.push(linked.main_cwd);
         }
         let mut changed = false;
@@ -1022,7 +1009,7 @@ impl AgentexApp {
             }
         }
         if changed {
-            self.refresh_sessions();
+            self.refresh_sessions(cx);
         }
         cx.notify();
     }
@@ -1136,13 +1123,15 @@ impl AgentexApp {
         if !failures.is_empty() {
             self.items.push(Item::Error(failures.join("\n")));
         }
-        self.refresh_sessions();
+        self.refresh_sessions(cx);
         cx.notify();
     }
 
     /// Drops what remembers a task: Back and Forward, its bell entry, its
     /// draft, the transcripts of its agents, and a rename in progress.
     fn forget_task(&mut self, id: &str) {
+        self.session_io.forget(id);
+        self.sessions.retain(|s| s.id != id);
         self.nav_back.retain(|s| s != id);
         self.nav_forward.retain(|s| s != id);
         self.inbox.forget(id);
@@ -1187,7 +1176,7 @@ impl AgentexApp {
             let _ = session::remove(&id);
             let _ = this.update(cx, |this, cx| {
                 this.deleting.remove(&id);
-                this.refresh_sessions();
+                this.refresh_sessions(cx);
                 cx.notify();
             });
         })

@@ -95,6 +95,7 @@ impl AgentexApp {
     /// Picks "New worktree" (`on`) or "Local" for the open fresh task.
     /// Leaving "New worktree" while the worktree is being made drops it.
     pub(crate) fn set_worktree_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.session_io.cancel_open();
         if !on {
             self.worktree_draft = None;
             cx.notify();
@@ -641,7 +642,7 @@ impl AgentexApp {
                     Ok((check, ended)) => this.after_end(&check, ended, &ending, cx),
                     Err(e) => style::open_alert(window, cx, "Couldn't delete the worktree", e),
                 }
-                this.refresh_sessions();
+                this.refresh_sessions(cx);
                 cx.notify();
             });
         })
@@ -678,10 +679,15 @@ impl AgentexApp {
             (None, Some(b)) => format!(" The branch {b} is kept."),
             _ => String::new(),
         };
-        self.items.push(Item::Notice(format!(
+        let notice = format!(
             "Deleted the worktree {} and its chat.{branch}",
             sidebar::folder_name(&check.path)
-        )));
+        );
+        if self.session_io.loading() {
+            self.session_io.notice = Some(notice);
+        } else {
+            self.items.push(Item::Notice(notice));
+        }
     }
 }
 
