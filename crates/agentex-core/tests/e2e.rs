@@ -6226,6 +6226,16 @@ async fn codex_turn(
 async fn codex_mcp_approvals() {
     for (scenario, action) in [
         ("local", "accept"),
+        ("no_bridge", "accept"),
+        ("lookalike", "decline"),
+        ("invalid", "decline"),
+        ("uncorrelated", "decline"),
+        ("ask", "decline"),
+        ("local_ask", "decline"),
+        ("local_deny", "cancel"),
+        ("default", "decline"),
+        ("edits", "decline"),
+        ("plan", "decline"),
         ("external", "accept"),
         ("deny", "decline"),
         ("stop", "cancel"),
@@ -6239,16 +6249,25 @@ async fn codex_mcp_approvals() {
         ("input", "cancel"),
     ] {
         let dir = TempDir::new();
-        if scenario == "local" {
+        if !matches!(scenario, "no_bridge" | "deny" | "stop" | "dropped") {
             main_checkout(dir.path());
         }
         let mut agent = fake_codex(&dir);
-        if scenario == "policy" {
-            agent = agent.with_permissions(rules(&[], &["mcp__agentex__start_worktree"], &[]));
-            agent.set_mode(Mode::Default);
-        } else {
-            agent.set_mode(Mode::Bypass);
-        }
+        let mcp = "mcp__agentex__start_worktree";
+        agent = agent.with_permissions(match scenario {
+            "policy" => rules(&[], &[mcp], &[]),
+            "local_deny" => rules(&[], &["start_worktree"], &[]),
+            "ask" => rules(&[mcp], &[], &[mcp]),
+            "local_ask" => rules(&[], &[], &["start_worktree"]),
+            _ => Permissions::default(),
+        });
+        agent.set_mode(match scenario {
+            "default" => Mode::Default,
+            "edits" => Mode::AcceptEdits,
+            "plan" => Mode::Plan,
+            _ => Mode::Bypass,
+        });
+        let mut handoffs = Vec::new();
         let cancel = CancellationToken::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let prompt = format!("mcp:{scenario}");
@@ -6261,6 +6280,10 @@ async fn codex_mcp_approvals() {
             let mut notices = Vec::new();
             while let Some(event) = rx.recv().await {
                 match event {
+                    AgentEvent::StartWorktree { issue, reply, .. } => {
+                        handoffs.push(issue);
+                        reply.send(Err("no repository".into())).unwrap();
+                    }
                     AgentEvent::PermissionRequest {
                         tool,
                         summary,
@@ -6274,7 +6297,7 @@ async fn codex_mcp_approvals() {
                         match scenario {
                             "stop" => cancel.cancel(),
                             "dropped" => drop(reply),
-                            "deny" => reply.send(Decision::Deny).unwrap(),
+                            _ if action == "decline" => reply.send(Decision::Deny).unwrap(),
                             _ => reply.send(Decision::Allow).unwrap(),
                         }
                     }
@@ -6285,6 +6308,15 @@ async fn codex_mcp_approvals() {
             (cards, notices)
         };
         let (_, (cards, notices)) = tokio::join!(run, ui);
+        assert_eq!(
+            handoffs,
+            if scenario == "local" {
+                vec![346]
+            } else {
+                vec![]
+            },
+            "{scenario}"
+        );
         let log = std::fs::read_to_string(dir.path().join("calls.jsonl")).unwrap();
         let replies: Vec<Value> = log
             .lines()
@@ -6307,10 +6339,15 @@ async fn codex_mcp_approvals() {
                 .count(),
             usize::from(action == "accept")
         );
-        if matches!(scenario, "local" | "external" | "deny" | "stop" | "dropped") {
+        if action == "decline" || matches!(scenario, "external" | "no_bridge" | "stop" | "dropped")
+        {
             assert_eq!(cards.len(), 1);
             let details = if scenario == "external" {
                 ["docs", "search", "codex"]
+            } else if scenario == "invalid" {
+                ["agentex", "start_worktree", "0"]
+            } else if scenario == "lookalike" {
+                ["agentex", "start.worktree", "346"]
             } else {
                 ["agentex", "start_worktree", "346"]
             };
