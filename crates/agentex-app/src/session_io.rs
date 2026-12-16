@@ -13,6 +13,7 @@ pub(super) struct SessionIo {
     latest: Option<String>,
     reading: bool,
     wanted: Option<String>,
+    pub(super) activity_target: Option<subagents::LiveTask>,
     pub(super) notice: Option<String>,
 }
 
@@ -35,6 +36,7 @@ impl SessionIo {
         self.prompt = None;
         self.latest = None;
         self.wanted = None;
+        self.activity_target = None;
         self.notice = None;
     }
 
@@ -190,7 +192,13 @@ impl AgentexApp {
                 }
                 let notice = app.session_io.notice.take();
                 let prompt = app.session_io.prompt.take();
+                let target = app.session_io.activity_target.take();
                 app.install_history(result, cx);
+                if let Some(task) = target
+                    && task.session_id == app.session_id
+                {
+                    app.show_activity(Some(task.info), cx);
+                }
                 app.session_io.prompt = prompt;
                 if let Some(text) = notice {
                     app.items.push(Item::Notice(text));

@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -2554,6 +2554,8 @@ pub struct SessionHandle {
     /// The agent's [`Agent::mode_cell`]: a mode switch is set here at once,
     /// so a running turn sees it.
     mode: tokio::sync::watch::Sender<Mode>,
+    /// Number of `Command::SetProvider` commands queued or currently saving.
+    pending_provider_saves: Arc<AtomicUsize>,
 }
 
 /// The turn the session loop is in: the token that stops it and, for that
@@ -2622,7 +2624,16 @@ impl SessionHandle {
         let signal = crate::tasks::Signal::default();
         shells.set_signal(signal.clone());
         claude_tasks.set_signal(signal.clone());
+        let pending_provider_saves = Arc::new(AtomicUsize::new(0));
+        let pending_saves = pending_provider_saves.clone();
         rt.spawn(async move {
+            struct ClearOnExit(Arc<AtomicUsize>);
+            impl Drop for ClearOnExit {
+                fn drop(&mut self) {
+                    self.0.store(0, Ordering::SeqCst);
+                }
+            }
+            let _clear_pending_saves = ClearOnExit(pending_saves.clone());
             // Gives back the follow-ups that will not run.
             fn drop_queue(queue: &Inbox, ev_tx: &mpsc::UnboundedSender<AgentEvent>) {
                 let dropped = queue.take_all();
@@ -2816,8 +2827,14 @@ impl SessionHandle {
                     // mode) must not be undone by a command read after it.
                     Command::SetMode(_) => {}
                     Command::SetProvider(p) => {
+                        let _working = Working::start(&flag);
                         agent.set_provider(p);
                         let _ = ev_tx.send(AgentEvent::ContextWindow(agent.context_window));
+                        if let Err(e) = agent.save() {
+                            let _ = ev_tx
+                                .send(AgentEvent::Error(format!("could not save session: {e:#}")));
+                        }
+                        pending_saves.fetch_sub(1, Ordering::SeqCst);
                     }
                     Command::SetPermissions(p) => agent.permissions = p,
                     Command::Compact(instructions) => {
@@ -2911,6 +2928,7 @@ impl SessionHandle {
                 claude_tasks,
                 tasks_changed: signal,
                 mode,
+                pending_provider_saves,
             },
             ev_rx,
         )
@@ -2922,7 +2940,18 @@ impl SessionHandle {
         if let Command::SetMode(m) = cmd {
             self.mode.send_replace(m);
         }
-        let _ = self.cmd.send(cmd);
+        let provider_save = matches!(cmd, Command::SetProvider(_));
+        if provider_save {
+            self.pending_provider_saves.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.cmd.send(cmd).is_err() && provider_save {
+            self.pending_provider_saves.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether a [`Command::SetProvider`] save is still queued or in flight.
+    pub fn provider_save_pending(&self) -> bool {
+        self.pending_provider_saves.load(Ordering::SeqCst) > 0
     }
 
     /// Sends a message while a turn may be running: `Guide` joins the
@@ -3582,5 +3611,136 @@ mod tests {
             "the cancelled turn did not end"
         );
         assert!(!saved.exists(), "the turn that ended after closing saved");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn set_provider_persists_model_and_effort_for_saved_sessions_and_tracks_pending() {
+        let agent = rename_fixture();
+        agent.save().unwrap();
+        let id = agent.session_id.clone();
+        let (handle, _events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+        assert!(!handle.provider_save_pending());
+
+        let mut next = ProviderConfig::new(
+            "openai",
+            crate::config::ApiKind::Openai,
+            "http://unused",
+            "gpt-5",
+        );
+        next.effort = Some("high".into());
+        handle.send(Command::SetProvider(next));
+
+        // The session loop cannot run until this task yields.
+        assert!(handle.provider_save_pending());
+        let before = Session::load(&id).unwrap();
+        assert_eq!(before.provider, "mock");
+        assert_eq!(before.model, "mock-model");
+        assert_eq!(before.effort, None);
+
+        let (reply, done) = oneshot::channel();
+        handle.send(Command::Id(reply));
+        assert_eq!(done.await.unwrap(), id);
+        assert!(!handle.provider_save_pending());
+
+        let saved = Session::load(&id).unwrap();
+        assert_eq!(saved.provider, "openai");
+        assert_eq!(saved.model, "gpt-5");
+        assert_eq!(saved.effort.as_deref(), Some("high"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn set_provider_does_not_create_session_file_for_empty_unsaved_chat() {
+        session::test_data_dir();
+        let provider = ProviderConfig::new(
+            "mock",
+            crate::config::ApiKind::Openai,
+            "http://unused",
+            "mock-model",
+        );
+        let agent = Agent::new(provider.clone(), std::env::temp_dir());
+        let id = agent.session_id.clone();
+        let saved = session::sessions_dir().join(format!("{id}.json"));
+        let (handle, _events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+
+        let mut next = provider;
+        next.model = "other-model".into();
+        next.effort = Some("low".into());
+        handle.send(Command::SetProvider(next));
+
+        let (reply, done) = oneshot::channel();
+        handle.send(Command::Id(reply));
+        assert_eq!(done.await.unwrap(), id);
+        assert!(!handle.provider_save_pending());
+        assert!(
+            !saved.exists(),
+            "unsaved chat must not create a session file"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_provider_persists_after_a_failed_turn() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        session::test_data_dir();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let body = r#"{"error":{"message":"rate limited"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut provider = ProviderConfig::new(
+            "openai",
+            crate::config::ApiKind::Openai,
+            &format!("http://{addr}"),
+            "old-model",
+        );
+        provider.api_key = Some("test-key".into());
+        provider.effort = Some("low".into());
+        let agent = Agent::new(provider.clone(), std::env::temp_dir());
+        let id = agent.session_id.clone();
+        let (handle, mut events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+
+        handle.send(Command::Prompt("hello".into()));
+        let mut saw_error = false;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(ev) = events.recv().await {
+                if matches!(ev, AgentEvent::Error(_)) {
+                    saw_error = true;
+                }
+                if matches!(ev, AgentEvent::TurnEnded) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the failed turn did not end");
+        assert!(saw_error, "expected the 429 turn to emit an error");
+
+        let before = Session::load(&id).unwrap();
+        assert_eq!(before.model, "old-model");
+        assert_eq!(before.effort.as_deref(), Some("low"));
+
+        let mut next = provider;
+        next.model = "new-model".into();
+        next.effort = Some("high".into());
+        handle.send(Command::SetProvider(next));
+
+        let (reply, done) = oneshot::channel();
+        handle.send(Command::Id(reply));
+        assert_eq!(done.await.unwrap(), id);
+
+        let after = Session::load(&id).unwrap();
+        assert_eq!(after.model, "new-model");
+        assert_eq!(after.effort.as_deref(), Some("high"));
     }
 }

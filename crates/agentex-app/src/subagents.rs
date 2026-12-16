@@ -1,7 +1,7 @@
 //! The worktrees Claude Code's subagents code in (its Agent tool with
 //! `isolation: "worktree"`): `<repo>/.claude/worktrees/agent-<id>`, on a
 //! branch `worktree-agent-<id>`, where `<id>` is the subagent's task id in
-//! Tasks. They have no chat of their own, so WORKTREES lists them from git's
+//! background activity. They have no chat of their own, so WORKTREES lists them from git's
 //! records next to the session worktrees, with their task's state while a
 //! live session has it. One left without a task, or a `worktree-agent-*`
 //! branch left without its worktree, shows as stopped until deleted.
@@ -76,7 +76,7 @@ impl SubagentWorktree {
 /// A live session's subagent task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiveTask {
-    /// The session whose Tasks has it.
+    /// The session that owns the task.
     pub(crate) session_id: String,
     pub(crate) info: TaskInfo,
 }
@@ -416,6 +416,28 @@ fn commits(n: usize) -> String {
     }
 }
 
+/// Title and description for the immediate subagent delete confirmation,
+/// before running git checks.
+fn initial_confirm_copy(wt: &SubagentWorktree) -> (&'static str, String) {
+    if wt.path.is_some() {
+        (
+            "Delete this worktree?",
+            format!(
+                "Removes the subagent's worktree {}. It has no chat of its own.",
+                wt.name()
+            ),
+        )
+    } else {
+        (
+            "Delete this branch?",
+            format!(
+                "Deletes the branch {}, left by a subagent whose worktree is gone.",
+                wt.scaffold()
+            ),
+        )
+    }
+}
+
 /// Looks at what deleting `wt` would lose: its worktree, and the scaffold
 /// branch unless that is the one checked out there.
 fn check_removal(wt: SubagentWorktree) -> Result<Removal, String> {
@@ -547,22 +569,46 @@ impl AgentexApp {
         }
     }
 
-    /// Opens the chat a subagent belongs to, on its task in Tasks.
-    fn open_subagent(&mut self, task: LiveTask, cx: &mut Context<Self>) {
+    /// Opens the chat a subagent belongs to, on its task in background activity.
+    pub(super) fn open_subagent(&mut self, task: LiveTask, cx: &mut Context<Self>) {
         self.open_from_list(&task.session_id, cx);
-        if task.session_id != self.session_id {
-            return;
+        if task.session_id == self.session_id {
+            self.reveal_conversation = true;
+            self.show_activity(Some(task.info), cx);
+        } else {
+            self.session_io.activity_target = Some(task);
         }
-        if !task.info.running {
-            self.side.older_tasks = true;
-        }
-        self.side.open_tasks.insert(task.info.id.clone());
-        self.show_side_tab(side::SideTab::Tasks, cx);
     }
 
-    /// Delete on a subagent's row: looks at what would be lost (fetching
-    /// first), then asks, as for a session's worktree.
+    /// Delete on a subagent's row: asks immediately, then checks what would be
+    /// lost (fetching first) and removes it — or asks again to confirm
+    /// discarding risky work.
     fn confirm_remove_subagent(
+        &mut self,
+        wt: SubagentWorktree,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = wt.busy_key();
+        if self.ending.contains(&key) {
+            return;
+        }
+        let (title, description) = initial_confirm_copy(&wt);
+        let this = cx.entity().downgrade();
+        style::open_confirm_danger(
+            window,
+            cx,
+            title,
+            description,
+            "Delete",
+            move |window, cx| {
+                let wt = wt.clone();
+                let _ = this.update(cx, |this, cx| this.begin_remove_subagent(wt, window, cx));
+            },
+        );
+    }
+
+    fn begin_remove_subagent(
         &mut self,
         wt: SubagentWorktree,
         window: &mut Window,
@@ -573,20 +619,44 @@ impl AgentexApp {
             return;
         }
         cx.notify();
-        let check = cx
-            .background_executor()
-            .spawn(async move { check_removal(wt) });
         cx.spawn_in(window, async move |this, cx| {
-            let check = check.await;
+            let check = cx
+                .background_executor()
+                .spawn(async move { check_removal(wt) })
+                .await;
+            let removal = match check {
+                Ok(removal) if removal.risks().is_empty() => removal,
+                other => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.ending.remove(&key);
+                        cx.notify();
+                        match other {
+                            Ok(removal) => Self::remove_subagent_dialog(
+                                removal,
+                                cx.entity().downgrade(),
+                                window,
+                                cx,
+                            ),
+                            Err(e) => style::open_alert(window, cx, "Couldn't delete it", e),
+                        }
+                    });
+                    return;
+                }
+            };
+            let done = cx
+                .background_executor()
+                .spawn(async move { remove(&removal, false).map(|n| (n, removal.wt)) })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.ending.remove(&key);
-                cx.notify();
-                match check {
-                    Ok(removal) => {
-                        Self::remove_subagent_dialog(removal, cx.entity().downgrade(), window, cx)
+                match done {
+                    Ok((notice, wt)) => {
+                        this.subagent_worktrees.retain(|w| *w != wt);
+                        this.items.push(Item::Notice(notice));
                     }
-                    Err(e) => style::open_alert(window, cx, "Can't delete this", e),
+                    Err(e) => style::open_alert(window, cx, "Couldn't delete it", e),
                 }
+                cx.notify();
             });
         })
         .detach();
@@ -659,7 +729,7 @@ impl AgentexApp {
     }
 
     /// A subagent's worktree: its state, its task's description, the
-    /// subagent mark and when it last changed. It opens its chat on Tasks.
+    /// subagent mark and when it last changed. It opens its chat on its activity.
     pub(crate) fn render_subagent_row(
         &self,
         row: &SubagentRow<'_>,
@@ -671,25 +741,28 @@ impl AgentexApp {
         let title = row.title();
         let group = SharedString::from(format!("subagent-{}", wt.id));
         let removing = self.ending.contains(&wt.busy_key());
-        let selected = row.task.is_some_and(|t| {
-            t.session_id == self.session_id
-                && self.side.open
-                && self.side.tab == side::SideTab::Tasks
-                && self.side.open_tasks.contains(&t.info.id)
-        }) && self.settings.is_none();
+        let selected = row
+            .task
+            .is_some_and(|t| t.session_id == self.session_id && self.activity.selected(&t.info.id))
+            && self.settings.is_none();
         let when = row
             .task
             .map(|t| t.info.ended_ms.max(t.info.started_ms))
             .filter(|ms| *ms > 0)
             .unwrap_or(wt.modified_ms);
-        let mut tip = format!("{title} · Subagent · {}", state.label());
+        let state_label = if removing {
+            "Deleting…"
+        } else {
+            state.label()
+        };
+        let mut tip = format!("{title} · Subagent · {state_label}");
         match (&wt.path, &wt.branch) {
             (Some((path, _)), _) => tip.push_str(&format!(" · {}", path.display())),
             (None, Some(b)) => tip.push_str(&format!(" · branch {b}, no worktree")),
             (None, None) => {}
         }
         // Deleting a worktree a subagent still codes in would pull it out
-        // from under it: stop it in Tasks first.
+        // from under it: stop it in background activity first.
         let delete_off = removing || state == SubagentState::Working;
         let this = cx.entity().downgrade();
         let menu_wt = wt.clone();
@@ -724,7 +797,11 @@ impl AgentexApp {
             .when(task.is_some(), |d| d.cursor_pointer())
             .when(selected, |d| d.bg(p.selected).text_color(p.ink))
             .when(!selected, |d| d.hover(|d| d.bg(p.hover)))
-            .child(subagent_mark(state, p))
+            .child(if removing {
+                crate::sidebar::working_mark(p)
+            } else {
+                subagent_mark(state, p)
+            })
             .child(
                 div()
                     .flex_1()
@@ -795,8 +872,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        LiveTask, SubagentRow, SubagentState, SubagentWorktree, add_rows, check_removal, remove,
-        scan,
+        LiveTask, SubagentRow, SubagentState, SubagentWorktree, add_rows, check_removal,
+        initial_confirm_copy, remove, scan,
     };
     use crate::sidebar::{WorktreeRow, sections};
     use crate::worktree::fixtures::git;
@@ -1047,6 +1124,57 @@ mod tests {
             SubagentState::Stopped
         );
         assert_eq!(state(None), SubagentState::Stopped);
+    }
+
+    #[test]
+    fn immediate_subagent_delete_copy_matches_worktree_or_branch() {
+        let wt_dir = SubagentWorktree {
+            id: "a1".into(),
+            project_cwd: "/p".into(),
+            project_key: "/p".into(),
+            path: Some((
+                PathBuf::from("/p/.claude/worktrees/agent-a1"),
+                PathBuf::from("/p/.claude/worktrees/agent-a1"),
+            )),
+            branch: Some("worktree-agent-a1".into()),
+            modified_ms: 0,
+        };
+        assert_eq!(
+            initial_confirm_copy(&wt_dir),
+            (
+                "Delete this worktree?",
+                "Removes the subagent's worktree agent-a1. It has no chat of its own.".into(),
+            )
+        );
+
+        let branch_only = SubagentWorktree {
+            path: None,
+            ..wt_dir
+        };
+        assert_eq!(
+            initial_confirm_copy(&branch_only),
+            (
+                "Delete this branch?",
+                "Deletes the branch worktree-agent-a1, left by a subagent whose worktree is gone."
+                    .into(),
+            )
+        );
+    }
+
+    #[test]
+    fn dirty_subagent_worktree_requires_discard_confirmation() {
+        let (main, _wt, agent) = repo("dirty-subagent");
+        std::fs::write(agent.join("uncommitted.txt"), "wip\n").unwrap();
+        let wt = scan(&main).into_iter().find(|w| w.id == "a1").unwrap();
+        let removal = check_removal(wt).unwrap();
+        assert_eq!(removal.risks(), ["1 uncommitted change"]);
+        // Non-forced removal refuses so dirty work is never silently discarded.
+        assert!(remove(&removal, false).is_err());
+        assert!(agent.exists());
+        // Explicit discard removes the worktree.
+        remove(&removal, true).unwrap();
+        assert!(!agent.exists());
+        let _ = std::fs::remove_dir_all(main.parent().unwrap());
     }
 
     #[test]

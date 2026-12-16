@@ -1965,8 +1965,9 @@ impl AgentexApp {
         let group = SharedString::from(format!("session-{}", meta.id));
         // A worktree on disk: Update from main waits until nothing works
         // there; Delete (which stops its agent) only for git work under way.
+        let ending = self.ending_task(&meta.cwd);
         let end = self.can_end_task(&meta.cwd).then(|| {
-            let git_busy = self.ending_task(&meta.cwd) || self.updating_from_main(&meta.cwd);
+            let git_busy = ending || self.updating_from_main(&meta.cwd);
             WorktreeMenu {
                 cwd: meta.cwd.clone(),
                 update_off: git_busy || self.folder_busy(&meta.cwd),
@@ -1974,14 +1975,22 @@ impl AgentexApp {
             }
         });
         let menu = (!row.placeholder).then(|| Self::session_menu(cx, meta.id.clone(), end));
-        let mark = worktree_mark(status, pr.map(|pr| pr.state), p);
-        let needs = status.is_some_and(|s| s.needs_user());
-        let state = match status {
-            Some(s) => self.status_detail(&meta.id, s),
-            None if pr.is_some_and(|pr| pr.state == PrState::Open) => {
-                pr.map(Pr::describe).unwrap_or_default()
+        let mark = if ending {
+            working_mark(p)
+        } else {
+            worktree_mark(status, pr.map(|pr| pr.state), p)
+        };
+        let needs = !ending && status.is_some_and(|s| s.needs_user());
+        let state = if ending {
+            "Deleting…".to_string()
+        } else {
+            match status {
+                Some(s) => self.status_detail(&meta.id, s),
+                None if pr.is_some_and(|pr| pr.state == PrState::Open) => {
+                    pr.map(Pr::describe).unwrap_or_default()
+                }
+                None => "Stopped".to_string(),
             }
-            None => "Stopped".to_string(),
         };
         let tip = format!("{} · {state}", title_of(meta));
         let body = h_flex()
