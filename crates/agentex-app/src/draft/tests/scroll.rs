@@ -1,11 +1,27 @@
 //! Exercise the actual sidebar routes, transcript layout and input events.
 use super::{Fixture, Message, session, test_home};
 use crate::{AgentEvent, worktree::fixtures};
-use agentex_core::{message::Role, tools::Todo};
+use agentex_core::{
+    message::Role,
+    tasks::{TaskInfo, TaskKind},
+    tools::Todo,
+};
 use gpui_kit::{
     Modifiers, ScrollDelta, ScrollEvent, ScrollHandle, TestAppContext, VisualTestContext, point,
     px, size,
 };
+
+fn running_activity_task() -> TaskInfo {
+    TaskInfo {
+        id: "bg-1".into(),
+        title: "Background task".into(),
+        command: "cargo test --locked".into(),
+        kind: TaskKind::Shell,
+        running: true,
+        started_ms: crate::session::now_ms(),
+        ..Default::default()
+    }
+}
 
 fn long_chat(cwd: std::path::PathBuf) -> String {
     let id = Fixture::save(cwd);
@@ -83,8 +99,9 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
         assert_eq!(scroll.bounds().size.height, height);
         bottom(&t, cx);
 
-        // Todo panel visibility preserves follow-at-bottom when pinned.
+        // Activity badge and todo panel visibility preserve follow-at-bottom when pinned.
         t.app.update(cx, |app, cx| {
+            app.activity.tasks = vec![running_activity_task()];
             app.dispatch(
                 app.token,
                 AgentEvent::Todos(vec![Todo {
@@ -93,14 +110,19 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
                 }]),
                 cx,
             );
+            cx.notify();
         });
         t.draw(cx);
+        assert!(cx.debug_bounds("badge").is_some());
         assert!(scroll.bounds().size.height < height);
         bottom(&t, cx);
         t.app.update(cx, |app, cx| {
+            app.activity.tasks.clear();
             app.dispatch(app.token, AgentEvent::Todos(Vec::new()), cx);
+            cx.notify();
         });
         t.draw(cx);
+        assert!(cx.debug_bounds("badge").is_none());
         assert_eq!(scroll.bounds().size.height, height);
         bottom(&t, cx);
 
@@ -117,15 +139,15 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
         assert_eq!(scroll.bounds().size.height, height);
         assert_eq!(scroll.offset(), reading);
 
-        // Streaming, updates in other chats, and task badge visibility changes
-        // must not pull a reader down.
+        // Streaming, updates in other chats, and activity badge / todo
+        // visibility changes must not pull a reader down.
         t.app.update(cx, |app, cx| {
             assert_eq!(app.session_id, local);
             app.dispatch(token, AgentEvent::TextDelta("background".into()), cx);
             if parked {
                 app.dispatch(app.token, AgentEvent::TextDelta("stream".into()), cx);
             }
-            app.side.tasks_running = !app.side.tasks_running;
+            app.activity.tasks = vec![running_activity_task()];
             app.dispatch(
                 app.token,
                 AgentEvent::Todos(vec![Todo {
@@ -137,13 +159,17 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
             cx.notify();
         });
         t.draw(cx);
+        assert!(cx.debug_bounds("badge").is_some());
+        assert!(scroll.bounds().size.height < height);
         assert_eq!(scroll.offset(), reading);
         t.app.update(cx, |app, cx| {
             app.dispatch(app.token, AgentEvent::Todos(Vec::new()), cx);
-            app.side.tasks_running = false;
+            app.activity.tasks.clear();
             cx.notify();
         });
         t.draw(cx);
+        assert!(cx.debug_bounds("badge").is_none());
+        assert_eq!(scroll.bounds().size.height, height);
         assert_eq!(scroll.offset(), reading);
 
         // Down arrow returns to bottom and clears the scrolled-up state.
