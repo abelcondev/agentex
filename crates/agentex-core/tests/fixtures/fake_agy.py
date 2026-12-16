@@ -150,7 +150,11 @@ while True:
         turns += 1
         sid = params["sessionId"]
         text = params["prompt"][-1]["text"]
-        if text.startswith("/compact"):
+        if text.startswith("suite-exit"):
+            sys.exit(17)
+        if text.startswith("suite-error"):
+            send({"id": rid, "error": {"code": -32603, "message": "fixture failure"}})
+        elif text.startswith("/compact"):
             answer(rid)
         elif text.startswith("slow"):
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "started"}})

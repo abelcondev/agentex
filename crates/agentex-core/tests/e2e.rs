@@ -5777,7 +5777,7 @@ fn agy_calls(dir: &TempDir) -> Vec<(String, Value)> {
 
 /// Runs `prompt` as a turn, answering permission requests with `decision`;
 /// whether it succeeded, and what it showed (see `describe`).
-async fn agy_turn(
+async fn engine_turn(
     agent: &mut Agent,
     prompt: &str,
     decision: Decision,
@@ -5815,7 +5815,7 @@ async fn antigravity_engine_maps_events_and_permissions() {
     agent.set_mode(Mode::Default);
     let never = CancellationToken::new();
 
-    let (ok, seen) = agy_turn(&mut agent, "prompt 1", Decision::Allow, &never).await;
+    let (ok, seen) = engine_turn(&mut agent, "prompt 1", Decision::Allow, &never).await;
     assert!(ok, "{seen:?}");
     for want in [
         "thinking:hmm",
@@ -5827,7 +5827,7 @@ async fn antigravity_engine_maps_events_and_permissions() {
     ] {
         assert!(seen.contains(&want.to_string()), "{want}: {seen:?}");
     }
-    let (ok, seen) = agy_turn(&mut agent, "prompt 2", Decision::Deny, &never).await;
+    let (ok, seen) = engine_turn(&mut agent, "prompt 2", Decision::Deny, &never).await;
     assert!(ok, "{seen:?}");
     assert!(
         seen.contains(&"error:user denied permission".to_string()),
@@ -5877,7 +5877,7 @@ async fn antigravity_engine_maps_events_and_permissions() {
     // model doesn't take is told, not fatal.
     agent.provider.model = "gemini-4-carbon".into();
     agent.provider.effort = Some("max".into());
-    let (ok, seen) = agy_turn(&mut agent, "ls", Decision::Allow, &never).await;
+    let (ok, seen) = engine_turn(&mut agent, "ls", Decision::Allow, &never).await;
     assert!(ok, "{seen:?}");
     assert!(
         seen.iter()
@@ -5897,13 +5897,13 @@ async fn antigravity_full_access_asks_only_about_destructive_commands() {
     let mut agent = fake_agy(&dir);
     agent.set_mode(Mode::Bypass);
     let never = CancellationToken::new();
-    let (ok, seen) = agy_turn(&mut agent, "ls", Decision::Deny, &never).await;
+    let (ok, seen) = engine_turn(&mut agent, "ls", Decision::Deny, &never).await;
     assert!(ok, "{seen:?}");
     assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
     assert!(seen.contains(&"ok:ran ls".to_string()), "{seen:?}");
-    let (_, seen) = agy_turn(&mut agent, "go", Decision::Deny, &never).await;
+    let (_, seen) = engine_turn(&mut agent, "go", Decision::Deny, &never).await;
     assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
-    let (_, seen) = agy_turn(&mut agent, "push", Decision::Deny, &never).await;
+    let (_, seen) = engine_turn(&mut agent, "push", Decision::Deny, &never).await;
     assert!(
         seen.iter()
             .any(|s| s.starts_with("ask:bash:git push --force origin main")),
@@ -5923,7 +5923,7 @@ async fn antigravity_full_access_asks_only_about_destructive_commands() {
 
     // Accept edits is Antigravity's own `accept-edits`.
     agent.set_mode(Mode::AcceptEdits);
-    let (ok, seen) = agy_turn(&mut agent, "ls", Decision::Deny, &never).await;
+    let (ok, seen) = engine_turn(&mut agent, "ls", Decision::Deny, &never).await;
     assert!(ok, "{seen:?}");
     assert!(
         agy_calls(&dir)
@@ -5949,7 +5949,7 @@ async fn antigravity_goes_on_after_every_refusal() {
     main_checkout(dir.path());
     let mut agent = fake_agy(&dir);
     let never = CancellationToken::new();
-    let (ok, seen) = agy_turn(&mut agent, "steps", Decision::Deny, &never).await;
+    let (ok, seen) = engine_turn(&mut agent, "steps", Decision::Deny, &never).await;
     assert!(ok, "{seen:?}");
     let refused = |seen: &[String]| seen.iter().filter(|s| s.starts_with(LOCAL_REFUSED)).count();
     assert_eq!(refused(&seen), 2, "{seen:?}");
@@ -5964,7 +5964,7 @@ async fn antigravity_goes_on_after_every_refusal() {
     );
 
     // A model that only retries is stopped in the end, and the chat says so.
-    let (ok, seen) = agy_turn(&mut agent, "stubborn", Decision::Deny, &never).await;
+    let (ok, seen) = engine_turn(&mut agent, "stubborn", Decision::Deny, &never).await;
     assert!(ok, "{seen:?}");
     assert_eq!(refused(&seen), 21, "{seen:?}");
     assert!(
@@ -5982,7 +5982,7 @@ async fn antigravity_tells_the_model_why_agentex_refused() {
     let mut agent = fake_agy(&dir);
     assert!(agent.local_read_only());
     let never = CancellationToken::new();
-    let (ok, seen) = agy_turn(&mut agent, "edit it", Decision::Allow, &never).await;
+    let (ok, seen) = engine_turn(&mut agent, "edit it", Decision::Allow, &never).await;
     assert!(ok, "{seen:?}");
     assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
     // The call shows agentex's note, not "user denied".
@@ -6003,7 +6003,7 @@ async fn antigravity_tells_the_model_why_agentex_refused() {
     assert!(note.contains("notes.txt"), "{note}");
     assert!(note.contains(agentex_core::agent::LOCAL_REFUSAL), "{note}");
     // Told once: a turn with nothing refused sends no note.
-    let (ok, _) = agy_turn(&mut agent, "ls", Decision::Allow, &never).await;
+    let (ok, _) = engine_turn(&mut agent, "ls", Decision::Allow, &never).await;
     assert!(ok);
     assert_eq!(agy_prompts(&dir).len(), 3);
     // The follow-up isn't in the chat as the user's message.
@@ -6026,7 +6026,7 @@ async fn antigravity_tells_the_model_why_agentex_refused() {
     let dir = TempDir::new();
     let mut agent = fake_agy(&dir);
     agent.set_mode(Mode::Plan);
-    let (ok, seen) = agy_turn(&mut agent, "edit it", Decision::Allow, &never).await;
+    let (ok, seen) = engine_turn(&mut agent, "edit it", Decision::Allow, &never).await;
     assert!(ok, "{seen:?}");
     assert!(
         seen.iter()
@@ -6036,7 +6036,7 @@ async fn antigravity_tells_the_model_why_agentex_refused() {
     assert!(seen.contains(&"text:explained".to_string()), "{seen:?}");
     // The user's own "deny" is theirs: nothing more is sent.
     agent.set_mode(Mode::Default);
-    let (ok, seen) = agy_turn(&mut agent, "edit it", Decision::Deny, &never).await;
+    let (ok, seen) = engine_turn(&mut agent, "edit it", Decision::Deny, &never).await;
     assert!(ok, "{seen:?}");
     assert!(!seen.contains(&"text:explained".to_string()), "{seen:?}");
     assert_eq!(agy_prompts(&dir).len(), 3);
@@ -6047,7 +6047,7 @@ async fn antigravity_plans_and_switches_its_own_mode() {
     let dir = TempDir::new();
     let mut agent = fake_agy(&dir);
     agent.set_mode(Mode::Default);
-    let (ok, seen) = agy_turn(
+    let (ok, seen) = engine_turn(
         &mut agent,
         "plan it",
         Decision::Allow,
@@ -6065,7 +6065,7 @@ async fn antigravity_cancel_stops_the_turn() {
     let dir = TempDir::new();
     let mut agent = fake_agy(&dir);
     let cancel = CancellationToken::new();
-    let (ok, seen) = agy_turn(&mut agent, "slow", Decision::Allow, &cancel).await;
+    let (ok, seen) = engine_turn(&mut agent, "slow", Decision::Allow, &cancel).await;
     assert!(!ok, "{seen:?}");
     assert!(
         agy_calls(&dir)
@@ -6073,7 +6073,8 @@ async fn antigravity_cancel_stops_the_turn() {
             .any(|(m, p)| m == "session/cancel" && p["sessionId"] == "s1")
     );
     // The process lives on for the next turn.
-    let (ok, seen) = agy_turn(&mut agent, "ls", Decision::Allow, &CancellationToken::new()).await;
+    let (ok, seen) =
+        engine_turn(&mut agent, "ls", Decision::Allow, &CancellationToken::new()).await;
     assert!(ok, "{seen:?}");
     assert_eq!(
         agy_calls(&dir)
@@ -6089,13 +6090,17 @@ async fn antigravity_resumes_a_saved_conversation_or_carries_the_chat() {
     let dir = TempDir::new();
     let mut agent = fake_agy(&dir);
     let never = CancellationToken::new();
-    assert!(agy_turn(&mut agent, "ls", Decision::Allow, &never).await.0);
+    assert!(
+        engine_turn(&mut agent, "ls", Decision::Allow, &never)
+            .await
+            .0
+    );
     let provider = agent.provider.clone();
 
     // Reopened, it loads its conversation; what it replays is not shown.
     let mut session = agent.to_session();
     let mut reopened = Agent::resume(session.clone(), provider.clone());
-    let (ok, seen) = agy_turn(&mut reopened, "ls", Decision::Allow, &never).await;
+    let (ok, seen) = engine_turn(&mut reopened, "ls", Decision::Allow, &never).await;
     assert!(ok, "{seen:?}");
     assert!(!seen.contains(&"text:replayed".to_string()), "{seen:?}");
     assert!(
@@ -6108,7 +6113,7 @@ async fn antigravity_resumes_a_saved_conversation_or_carries_the_chat() {
     // A conversation Antigravity lost starts afresh with the chat's history.
     session.engine_session = Some("gone".into());
     let mut lost = Agent::resume(session, provider);
-    let (ok, seen) = agy_turn(&mut lost, "ls again", Decision::Allow, &never).await;
+    let (ok, seen) = engine_turn(&mut lost, "ls again", Decision::Allow, &never).await;
     assert!(ok, "{seen:?}");
     assert!(
         seen.iter()
@@ -6613,3 +6618,6 @@ async fn codex_signed_out_and_model_list() {
         "{errors:?}"
     );
 }
+
+#[path = "e2e/engine_behavior.rs"]
+mod engine_behavior;
