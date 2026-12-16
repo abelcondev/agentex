@@ -453,9 +453,9 @@ impl AgentexApp {
         self.ending.contains(cwd)
     }
 
-    /// Delete on a worktree's row: looks at what removing the worktree in
-    /// `cwd` would lose (fetching first, which takes a moment), then asks.
-    /// Agreed to, the worktree goes, and `chat`, its agent, with it.
+    /// Delete on a worktree's row: asks immediately, then stops its agent,
+    /// checks what removing the worktree in `cwd` would lose (fetching first),
+    /// and removes it — or asks again to confirm discarding risky work.
     pub(crate) fn confirm_end_task(
         &mut self,
         cwd: PathBuf,
@@ -463,26 +463,96 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.ending.contains(&cwd) {
+            return;
+        }
+        let ending = self.ending_of(cwd, chat);
+        Self::confirm_end_task_dialog(ending, cx.entity().downgrade(), window, cx);
+    }
+
+    fn confirm_end_task_dialog(
+        ending: Ending,
+        this: WeakEntity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let description = confirm_end_task_lines(&ending).join("\n\n");
+        style::open_confirm_danger(
+            window,
+            cx,
+            "Delete this worktree?",
+            description,
+            "Delete",
+            move |window, cx| {
+                let ending = ending.clone();
+                let _ = this.update(cx, |this, cx| this.begin_end_task(ending, window, cx));
+            },
+        );
+    }
+
+    /// Runs after the user confirms Delete: stops the worktree's agents, runs
+    /// `check_end` off the UI thread, and either deletes directly (when safe)
+    /// or prompts for explicit discard confirmation if work would be lost.
+    fn begin_end_task(&mut self, ending: Ending, window: &mut Window, cx: &mut Context<Self>) {
+        let cwd = ending.cwd.clone();
         if !self.ending.insert(cwd.clone()) {
             return;
         }
         cx.notify();
-        let dir = cwd.clone();
-        let check = cx
-            .background_executor()
-            .spawn(async move { task_wt::check_end(&dir) });
+        let stopped = self.stop_agents_in(&cwd);
         cx.spawn_in(window, async move |this, cx| {
-            let check = check.await;
+            if !stopped.is_empty() {
+                // This runs on gpui's executor: its timer, never
+                // `tokio::time` (see `remove_when_idle`).
+                let limit = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_secs(30));
+                let idle = futures::future::join_all(stopped.iter().map(|s| s.idle()));
+                futures::future::select(std::pin::pin!(idle), limit).await;
+                drop(stopped);
+            }
+            let dir = cwd.clone();
+            let check = cx
+                .background_executor()
+                .spawn(async move { task_wt::check_end(&dir) })
+                .await;
+            let check = match check {
+                Ok(check) if check.safe() => check,
+                other => {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.ending.remove(&cwd);
+                        cx.notify();
+                        match other {
+                            Ok(check) => {
+                                let ending = this.ending_of(cwd.clone(), ending.chat.clone());
+                                Self::end_task_dialog(
+                                    check,
+                                    ending,
+                                    cx.entity().downgrade(),
+                                    window,
+                                    cx,
+                                )
+                            }
+                            Err(e) => {
+                                style::open_alert(window, cx, "Couldn't delete the worktree", e)
+                            }
+                        }
+                    });
+                    return;
+                }
+            };
+            let ended = cx
+                .background_executor()
+                .spawn(async move { task_wt::end(&check, false).map(|e| (check, e)) })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.ending.remove(&cwd);
-                cx.notify();
-                match check {
-                    Ok(check) => {
-                        let ending = this.ending_of(cwd, chat);
-                        Self::end_task_dialog(check, ending, cx.entity().downgrade(), window, cx)
-                    }
-                    Err(e) => style::open_alert(window, cx, "Can't delete this worktree", e),
+                match ended {
+                    Ok((check, ended)) => this.after_end(&check, ended, &ending, cx),
+                    Err(e) => style::open_alert(window, cx, "Couldn't delete the worktree", e),
                 }
+                this.refresh_sessions(cx);
+                cx.notify();
             });
         })
         .detach();
@@ -705,6 +775,24 @@ struct Ending {
     older: usize,
 }
 
+/// The initial delete confirmation dialog's paragraphs, shown immediately
+/// before running git checks.
+fn confirm_end_task_lines(ending: &Ending) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Removes the worktree {} and deletes its chat.",
+        sidebar::folder_name(&ending.cwd)
+    )];
+    if ending.busy {
+        lines.push("Its agent is stopped first.".into());
+    }
+    match ending.older {
+        0 => {}
+        1 => lines.push("Its older chat stays in History, read-only.".into()),
+        n => lines.push(format!("Its {n} older chats stay in History, read-only.")),
+    }
+    lines
+}
+
 /// The delete dialog's paragraphs: what goes, what stays, what is lost.
 fn end_task_lines(check: &EndCheck, ending: &Ending) -> Vec<String> {
     let mut lines = vec![format!(
@@ -768,7 +856,9 @@ fn short_branch(branch: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Ending, checkout_icon, draft_branch, end_task_lines, short_branch};
+    use super::{
+        Ending, checkout_icon, confirm_end_task_lines, draft_branch, end_task_lines, short_branch,
+    };
     use crate::icons::Lucide;
     use agentex_core::worktree::EndCheck;
     use std::path::PathBuf;
@@ -797,6 +887,54 @@ mod tests {
             busy,
             older,
         }
+    }
+
+    #[test]
+    fn immediate_delete_dialog_describes_worktree_agent_and_older_chats() {
+        assert_eq!(
+            confirm_end_task_lines(&ending(false, 0)),
+            ["Removes the worktree fix-288 and deletes its chat."]
+        );
+        assert_eq!(
+            confirm_end_task_lines(&ending(true, 1)),
+            [
+                "Removes the worktree fix-288 and deletes its chat.",
+                "Its agent is stopped first.",
+                "Its older chat stays in History, read-only.",
+            ]
+        );
+        assert_eq!(
+            confirm_end_task_lines(&ending(false, 3)),
+            [
+                "Removes the worktree fix-288 and deletes its chat.",
+                "Its 3 older chats stay in History, read-only.",
+            ]
+        );
+    }
+
+    #[test]
+    fn post_confirm_check_gates_discard_prompt_on_risks() {
+        // Clean merged worktree: safe, deletes directly after single Delete click.
+        assert!(check().safe());
+
+        // Clean worktree with unmerged commits on a named branch: branch is kept,
+        // so nothing is lost and no discard confirmation is needed.
+        let mut unmerged_branch = check();
+        unmerged_branch.merged = false;
+        unmerged_branch.unpushed = 2;
+        assert!(unmerged_branch.safe());
+
+        // Uncommitted changes: not safe, prompts for explicit discard confirmation.
+        let mut dirty = check();
+        dirty.changes = 1;
+        assert!(!dirty.safe());
+
+        // Detached HEAD with unpushed commits: not safe, prompts for discard.
+        let mut detached = check();
+        detached.branch = None;
+        detached.merged = false;
+        detached.unpushed = 1;
+        assert!(!detached.safe());
     }
 
     #[test]

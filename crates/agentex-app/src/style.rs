@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::{AlertDialog, DialogFooter};
+use gpui_kit::component::dialog::{AlertDialog, DialogEntrance, DialogFooter};
 use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::{ActiveTheme, FocusableExt as _, Sizable, WindowExt as _, theme::Theme};
@@ -544,6 +544,7 @@ fn styled_alert(
     alert
         .width(px(420.))
         .centered()
+        .entrance(DialogEntrance::None)
         .p(px(20.))
         .bg(p.overlay)
         .border_color(p.hairline_strong)
@@ -710,5 +711,40 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[gpui_kit::test]
+    fn alert_dialogs_open_without_slide_down_entrance(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::Root;
+        use gpui_kit::{AppContext as _, Context, IntoElement, Render};
+
+        struct Host;
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full()
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| Host);
+            Root::new(host, window, cx)
+        });
+        cx.update(|window, cx| {
+            open_confirm_danger(window, cx, "Delete?", "Body", "Delete", |_, _| {});
+            assert!(window.has_active_dialog(cx));
+        });
+        cx.refresh().unwrap();
+        // With DialogEntrance::None, closing settles immediately without a
+        // reverse slide-down animation.
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            assert!(!window.has_active_dialog(cx));
+            open_alert(window, cx, "Notice", "Done");
+            assert!(window.has_active_dialog(cx));
+        });
+        cx.refresh().unwrap();
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| assert!(!window.has_active_dialog(cx)));
     }
 }
