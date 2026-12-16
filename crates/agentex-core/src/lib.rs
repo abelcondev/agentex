@@ -6,6 +6,7 @@ pub mod breakdown;
 pub mod bridge;
 pub mod checkpoint;
 pub mod claude_code;
+pub mod codex;
 pub mod compact;
 pub mod config;
 pub mod destructive;

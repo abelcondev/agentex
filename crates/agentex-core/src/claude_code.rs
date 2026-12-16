@@ -1862,6 +1862,11 @@ impl Agent {
                 .run_antigravity(text.join("\n\n"), Vec::new(), tx, cancel)
                 .await;
         }
+        if self.provider.api == crate::config::ApiKind::Codex {
+            return self
+                .run_codex(text.join("\n\n"), Vec::new(), tx, cancel)
+                .await;
+        }
         self.claude_code(&text.join("\n\n"), &[], true, tx, cancel)
             .await
     }

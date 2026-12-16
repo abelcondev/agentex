@@ -44,6 +44,11 @@ pub fn antigravity_prompt() -> String {
     PARTNER.to_string()
 }
 
+/// What agentex adds to Codex's developer instructions.
+pub fn codex_prompt() -> String {
+    PARTNER.to_string()
+}
+
 /// What agentex adds to Claude Code's system prompt.
 pub fn claude_code_prompt() -> String {
     format!("{PARTNER}\n\n{DELEGATING}")

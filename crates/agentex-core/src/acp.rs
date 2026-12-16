@@ -201,10 +201,14 @@ impl Client {
         Ok(id)
     }
 
-    /// Sends a notification (`session/cancel`).
+    /// Sends a notification (`session/cancel`, `initialized`).
     pub async fn notify(&mut self, method: &str, params: Value) -> Result<()> {
-        self.write(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
-            .await
+        let msg = if params.is_null() {
+            json!({ "jsonrpc": "2.0", "method": method })
+        } else {
+            json!({ "jsonrpc": "2.0", "method": method, "params": params })
+        };
+        self.write(&msg).await
     }
 
     /// Answers the agent's request `id`.

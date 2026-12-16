@@ -32,6 +32,11 @@ pub fn model_display_name(p: &ProviderConfig, id: &str) -> String {
     {
         return name;
     }
+    if p.api == ApiKind::Codex
+        && let Some(name) = crate::codex::model_name(id)
+    {
+        return name;
+    }
     format_model_id(id)
 }
 

@@ -1,0 +1,1906 @@
+//! The Codex engine: a session that runs on the user's ChatGPT subscription
+//! through the official Codex CLI, `codex app-server`, unmodified.
+//!
+//! agentex never reads, stores or sends OpenAI credentials: the CLI owns the
+//! login (`codex login`) and runs the agent loop and its own tools. agentex
+//! talks to it over stdin/stdout in JSON-RPC 2.0 (`codex app-server`, reusing
+//! the stdio transport in [`crate::acp`]) and turns its v2 notifications into
+//! [`AgentEvent`]s, so the UIs show it like any other session.
+//!
+//! One `codex app-server` process serves a session and is kept between turns.
+//! The model, effort, approval policy, sandbox policy and plan mode are passed
+//! on each `turn/start`; a saved session is reopened with `thread/resume`.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use serde_json::{Map, Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
+
+use crate::acp::{self, Incoming};
+use crate::agent::{Agent, AgentEvent, Decision, Mode};
+use crate::ask::{Choice, Question};
+use crate::claude_code::{Model, append};
+use crate::image::ImageSource;
+use crate::mcp::ServerConfig;
+use crate::message::{Block, Message, Role, Usage};
+use crate::tools::Todo;
+
+/// Fallback models offered for the engine until `model/list` discovers the
+/// account's catalog: `default` leaves Codex's own choice.
+pub const MODELS: [&str; 4] = ["default", "gpt-5.4", "gpt-5.3-codex", "gpt-5.4-mini"];
+
+/// The reasoning efforts Codex accepts, lowest first.
+pub const EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
+
+/// How long a cancelled turn may take to stop before the process is killed.
+const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
+
+/// How long starting or resuming a thread (or compacting) may take.
+const START_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a quick metadata request (`account/read`, `model/list`) may take.
+const META_TIMEOUT: Duration = Duration::from_secs(30);
+
+const SIGN_IN_HINT: &str = "Sign in to Codex in Settings › Providers, or run `codex login`.";
+
+const INSTALL_HINT: &str =
+    "Install the Codex CLI (https://github.com/openai/codex) and sign in with `codex login`.";
+
+/// Arguments passed to `codex` when launching the app-server.
+const APP_SERVER_ARGS: [&str; 3] = ["app-server", "-c", "thread_unload_delay_secs=0"];
+
+/// The executable a provider's `base_url` names: `codex` when empty.
+pub fn program(base_url: &str) -> &str {
+    match base_url.trim() {
+        "" => "codex",
+        p => p,
+    }
+}
+
+/// Whether Codex is installed and signed in, for Settings.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    /// `codex --version`; `None` when it could not be run.
+    pub version: Option<String>,
+    pub logged_in: bool,
+    /// The account or sign-in method, as `codex login status` reports it.
+    pub account: Option<String>,
+    /// Why the status is unknown.
+    pub error: Option<String>,
+}
+
+impl Status {
+    /// One line for the user.
+    pub fn summary(&self) -> String {
+        let Some(version) = &self.version else {
+            return format!(
+                "Codex not found{}. {INSTALL_HINT}",
+                self.error
+                    .as_deref()
+                    .map(|e| format!(" ({e})"))
+                    .unwrap_or_default()
+            );
+        };
+        if !self.logged_in {
+            return format!("Codex {version}: not signed in. Sign in to use your subscription.");
+        }
+        let mut s = format!("Codex {version}: signed in");
+        if let Some(a) = &self.account {
+            if a.contains('@') {
+                s.push_str(&format!(" as {a}"));
+            } else {
+                s.push_str(&format!(" ({a})"));
+            }
+        }
+        s.push('.');
+        s
+    }
+}
+
+/// Parses an account or sign-in method from `codex login status` output
+/// (e.g. `Logged in using ChatGPT` or `Logged in as user@example.com`).
+fn parse_login_status(out: &str) -> Option<String> {
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Logged in using ") {
+            let val = rest.trim_end_matches('.').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("Logged in as ") {
+            let val = rest
+                .split(" (")
+                .next()
+                .unwrap_or(rest)
+                .trim_end_matches('.')
+                .trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Runs `program args` with a timeout: whether it succeeded, and its stdout
+/// and stderr.
+async fn run_cli(program: &str, args: &[&str]) -> Result<(bool, String, String)> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(20),
+        tokio::process::Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("timed out")??;
+    Ok((
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        String::from_utf8_lossy(&out.stderr).trim().to_string(),
+    ))
+}
+
+/// Asks the `codex` at `base_url` whether it is installed and signed in.
+/// Only the CLI's own status command is run; no credentials are read.
+pub async fn status(base_url: &str) -> Status {
+    let program = program(base_url);
+    let mut status = Status::default();
+    match run_cli(program, &["--version"]).await {
+        Ok((true, v, _)) => {
+            status.version = Some(v.split_whitespace().last().unwrap_or(&v).to_string());
+        }
+        Ok((false, _, err)) => {
+            status.error = Some(err);
+            return status;
+        }
+        Err(e) => {
+            status.error = Some(format!("{e:#}"));
+            return status;
+        }
+    }
+    match run_cli(program, &["login", "status"]).await {
+        Ok((ok, out, err)) => {
+            status.logged_in = ok;
+            let combined = if out.is_empty() { &err } else { &out };
+            status.account = ok.then(|| parse_login_status(combined)).flatten();
+        }
+        Err(e) => status.error = Some(format!("{e:#}")),
+    }
+    status
+}
+
+/// Where the models `codex` offers are kept, so the UIs can name them before a
+/// session runs.
+fn models_path() -> PathBuf {
+    crate::config::config_dir().join("codex-models.json")
+}
+
+/// The models Codex offers, with its names for them, as a session or
+/// [`list_models`] last saw them.
+pub fn models() -> Arc<Vec<Model>> {
+    crate::claude_code::models_at(&models_path())
+}
+
+/// Codex's display name for model `id`, when it has told us.
+pub fn model_name(id: &str) -> Option<String> {
+    models()
+        .iter()
+        .find(|m| m.value == id)
+        .map(|m| m.display_name.clone())
+}
+
+/// Performs the `initialize` + `initialized` handshake on a freshly spawned
+/// `codex app-server` client.
+async fn handshake(client: &mut acp::Client, timeout: Duration) -> Result<Value> {
+    let resp = client
+        .call(
+            "initialize",
+            json!({
+                "clientInfo": {
+                    "name": "agentex",
+                    "title": "agentex",
+                    "version": env!("CARGO_PKG_VERSION"),
+                },
+                "capabilities": {
+                    "experimentalApi": true,
+                },
+            }),
+            timeout,
+        )
+        .await?;
+    client.notify("initialized", Value::Null).await?;
+    Ok(resp)
+}
+
+/// Parses one page of `model/list` entries into [`Model`]s.
+fn parse_model_page(data: &Value) -> Vec<Model> {
+    data.as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| !m["hidden"].as_bool().unwrap_or(false))
+        .filter_map(|m| {
+            let value = m["model"].as_str().or_else(|| m["id"].as_str())?.trim();
+            if value.is_empty() {
+                return None;
+            }
+            let display_name = m["displayName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(value)
+                .to_string();
+            let description = m["description"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            Some(Model {
+                value: value.to_string(),
+                display_name,
+                resolved: None,
+                description,
+            })
+        })
+        .collect()
+}
+
+/// Fetches all pages from `model/list` on an initialized client.
+async fn fetch_models(client: &mut acp::Client) -> Result<Vec<Model>> {
+    let mut all = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut params = json!({ "includeHidden": false });
+        if let Some(c) = &cursor {
+            params["cursor"] = json!(c);
+        }
+        let resp = client.call("model/list", params, META_TIMEOUT).await?;
+        for m in parse_model_page(&resp["data"]) {
+            if seen.insert(m.value.clone()) {
+                all.push(m);
+            }
+        }
+        match resp["nextCursor"].as_str().filter(|c| !c.is_empty()) {
+            Some(next) if cursor.as_deref() != Some(next) => cursor = Some(next.to_string()),
+            _ => break,
+        }
+    }
+    Ok(all)
+}
+
+/// Asks `codex app-server`'s `model/list` which models the account offers,
+/// and remembers them for [`models`]. Nothing is billed.
+pub async fn list_models(base_url: &str) -> Result<Vec<Model>> {
+    let program = program(base_url);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut client = acp::Client::spawn(program, &APP_SERVER_ARGS, &cwd, "Codex")
+        .with_context(|| INSTALL_HINT.to_string())?;
+    handshake(&mut client, META_TIMEOUT).await?;
+    check_account(&mut client).await?;
+    let models = fetch_models(&mut client).await.map_err(signed_in)?;
+    if models.is_empty() {
+        return Err(anyhow!("`{program}` listed no models. {SIGN_IN_HINT}"));
+    }
+    crate::claude_code::remember_models_at(&models_path(), &models);
+    Ok(models)
+}
+
+/// Verifies the account is signed in via `account/read` when the server
+/// requires OpenAI auth.
+async fn check_account(client: &mut acp::Client) -> Result<()> {
+    let resp = match client
+        .call(
+            "account/read",
+            json!({ "refreshToken": false }),
+            META_TIMEOUT,
+        )
+        .await
+    {
+        Ok(r) => r,
+        // Older or custom servers without `account/read`: let `thread/start`
+        // report any auth failure.
+        Err(e)
+            if e.downcast_ref::<acp::RpcError>()
+                .is_some_and(|r| r.code == acp::METHOD_NOT_FOUND) =>
+        {
+            return Ok(());
+        }
+        Err(e) => return Err(signed_in(e)),
+    };
+    if resp["requiresOpenaiAuth"].as_bool().unwrap_or(false) && resp["account"].is_null() {
+        return Err(anyhow!("Codex is not signed in. {SIGN_IN_HINT}"));
+    }
+    Ok(())
+}
+
+/// Codex `config` overrides for agentex's MCP servers (including the local
+/// chat's `start_worktree` bridge).
+pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>, bridge: Option<&str>) -> Option<Value> {
+    if servers.is_empty() && bridge.is_none() {
+        return None;
+    }
+    let mut map = Map::new();
+    for (name, s) in servers {
+        let key: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let mut entry = json!({
+            "command": s.command,
+            "args": s.args,
+        });
+        if !s.env.is_empty() {
+            entry["env"] = json!(s.env);
+        }
+        map.insert(key, entry);
+    }
+    if let Some(url) = bridge {
+        map.insert(crate::bridge::SERVER.into(), json!({ "url": url }));
+    }
+    Some(json!({ "mcp_servers": Value::Object(map) }))
+}
+
+/// Maps agentex's mode (and local read-only state) to Codex's `approvalPolicy`
+/// and `SandboxMode` (for `thread/start` / `thread/resume`).
+fn thread_policy(mode: Mode, local_read_only: bool) -> (&'static str, &'static str) {
+    if local_read_only {
+        return ("untrusted", "read-only");
+    }
+    match mode {
+        Mode::Plan => ("on-request", "read-only"),
+        Mode::Default | Mode::AcceptEdits => ("untrusted", "workspace-write"),
+        // Full access still routes commands through agentex so destructive
+        // commands always prompt the user.
+        Mode::Bypass => ("untrusted", "danger-full-access"),
+    }
+}
+
+/// Maps agentex's mode (and local read-only state) to Codex's `approvalPolicy`
+/// and `SandboxPolicy` (for `turn/start`).
+fn turn_policy(mode: Mode, local_read_only: bool) -> (&'static str, Value) {
+    if local_read_only {
+        return ("untrusted", json!({ "type": "readOnly" }));
+    }
+    match mode {
+        Mode::Plan => ("on-request", json!({ "type": "readOnly" })),
+        Mode::Default | Mode::AcceptEdits => ("untrusted", json!({ "type": "workspaceWrite" })),
+        Mode::Bypass => ("untrusted", json!({ "type": "dangerFullAccess" })),
+    }
+}
+
+/// Builds the `UserInput` array for `turn/start`.
+fn turn_input(text: &str, images: &[ImageSource]) -> Value {
+    let mut items: Vec<Value> = images
+        .iter()
+        .map(|i| json!({ "type": "image", "url": i.data_url() }))
+        .collect();
+    if !text.is_empty() || items.is_empty() {
+        items.push(json!({ "type": "text", "text": text }));
+    }
+    Value::Array(items)
+}
+
+/// Adds streamed `text` to the conversation: to the last block if it is of
+/// the same kind, else as a new block.
+fn push_text(history: &mut Vec<Message>, text: &str, thinking: bool) {
+    if let Some(m) = history.last_mut()
+        && m.role == Role::Assistant
+    {
+        match (m.content.last_mut(), thinking) {
+            (Some(Block::Text { text: t }), false) => return t.push_str(text),
+            (Some(Block::Thinking { thinking: t, .. }), true) => return t.push_str(text),
+            _ => {}
+        }
+    }
+    let block = if thinking {
+        Block::Thinking {
+            thinking: text.into(),
+            signature: None,
+        }
+    } else {
+        Block::Text { text: text.into() }
+    };
+    append(history, Role::Assistant, block);
+}
+
+/// What the model is told when Codex tries to edit in plan mode.
+pub const PLAN_REFUSAL: &str = "Refused: the session is in plan mode, which changes nothing. \
+     Finish the plan and present it; the user leaves plan mode to carry it out.";
+
+/// An error that means the user is not signed in, with how to sign in.
+fn signed_in(e: anyhow::Error) -> anyhow::Error {
+    let msg = format!("{e:#}");
+    let lower = msg.to_ascii_lowercase();
+    let is_auth = e
+        .downcast_ref::<acp::RpcError>()
+        .is_some_and(|r| r.code == acp::AUTH_REQUIRED)
+        || lower.contains("not signed in")
+        || lower.contains("not logged in")
+        || lower.contains("authentication required")
+        || lower.contains("unauthorized")
+        || lower.contains("login required");
+    if is_auth && !msg.contains("codex login") {
+        anyhow!("Codex is not signed in. {SIGN_IN_HINT}")
+    } else {
+        e
+    }
+}
+
+/// Formats `changes` from a Codex `fileChange` item into `(tool_name, input,
+/// diff, paths)`.
+fn describe_file_changes(
+    changes: &Value,
+    cwd: &Path,
+) -> (String, Value, Option<String>, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut diffs = Vec::new();
+    for ch in changes.as_array().into_iter().flatten() {
+        if let Some(p) = ch["path"].as_str() {
+            paths.push(p.to_string());
+        }
+        if let Some(d) = ch["diff"].as_str()
+            && !d.trim().is_empty()
+        {
+            diffs.push(d.to_string());
+        }
+    }
+    let first_path = paths.first().cloned().unwrap_or_default();
+    let is_add = changes
+        .as_array()
+        .is_some_and(|a| a.len() == 1 && a[0]["kind"]["type"].as_str() == Some("add"));
+    let name = if is_add { "write" } else { "edit" }.to_string();
+    let rel_first = Path::new(&first_path)
+        .strip_prefix(cwd)
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| first_path.clone());
+    let input = json!({
+        "path": first_path,
+        "paths": paths,
+        "summary_path": rel_first,
+    });
+    let diff = (!diffs.is_empty()).then(|| diffs.join("\n"));
+    (name, input, diff, paths)
+}
+
+/// Extracts text from an MCP `McpToolCallResult`.
+fn mcp_result_text(item: &Value) -> String {
+    if let Some(msg) = item["error"]["message"].as_str()
+        && !msg.is_empty()
+    {
+        return msg.to_string();
+    }
+    if let Some(content) = item["result"]["content"].as_array() {
+        let parts: Vec<&str> = content
+            .iter()
+            .filter_map(|c| c["text"].as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            return parts.join("\n");
+        }
+    }
+    if !item["result"]["structuredContent"].is_null() {
+        return item["result"]["structuredContent"].to_string();
+    }
+    if item["status"].as_str() == Some("failed") {
+        "Failed.".into()
+    } else {
+        "Done.".into()
+    }
+}
+
+/// Converts a Codex `TurnPlanStep` status to agentex's [`Todo`] status.
+fn plan_step_status(status: &str) -> &'static str {
+    match status {
+        "inProgress" => "in_progress",
+        "completed" => "completed",
+        _ => "pending",
+    }
+}
+
+/// Formats a `PermissionsRequestApprovalParams` into a short readable summary.
+fn summarize_permissions(params: &Value) -> String {
+    let mut parts = Vec::new();
+    let perms = &params["permissions"];
+    if let Some(fs) = perms.get("fileSystem").filter(|v| !v.is_null()) {
+        let mut paths = Vec::new();
+        for key in ["read", "write"] {
+            if let Some(arr) = fs[key].as_array() {
+                for p in arr.iter().filter_map(Value::as_str) {
+                    paths.push(format!("{key}:{p}"));
+                }
+            }
+        }
+        if let Some(entries) = fs["entries"].as_array() {
+            for e in entries {
+                let mode = e["access"].as_str().unwrap_or("access");
+                let target = e["path"]["path"]
+                    .as_str()
+                    .or_else(|| e["path"]["pattern"].as_str())
+                    .unwrap_or("*");
+                paths.push(format!("{mode}:{target}"));
+            }
+        }
+        if paths.is_empty() {
+            parts.push("filesystem access".to_string());
+        } else {
+            parts.push(format!("fs({})", paths.join(", ")));
+        }
+    }
+    if perms["network"]["enabled"].as_bool() == Some(true) {
+        parts.push("network access".to_string());
+    }
+    if let Some(reason) = params["reason"].as_str().filter(|r| !r.trim().is_empty()) {
+        if parts.is_empty() {
+            return reason.trim().to_string();
+        }
+        return format!("{} — {}", parts.join(", "), reason.trim());
+    }
+    if parts.is_empty() {
+        "additional permissions".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// A running `codex app-server` process and its thread.
+pub struct Engine {
+    client: acp::Client,
+    /// The Codex thread id it serves.
+    thread: String,
+    /// The MCP servers it was started with; a change restarts the process.
+    mcp: BTreeMap<String, ServerConfig>,
+    /// The URL of agentex's own MCP server it was started with.
+    bridge: Option<String>,
+    /// Codex's default model for this thread (from `thread/start` or `thread/resume`),
+    /// needed when building `collaborationMode.settings.model`.
+    default_model: Option<String>,
+    /// Whether the last turn was started in `plan` collaboration mode, so we
+    /// explicitly send `default` collaboration mode when leaving Plan mode.
+    in_plan_collab: bool,
+    /// Last cumulative thread token usage reported by `thread/tokenUsage/updated`,
+    /// so we add only deltas to `Agent::usage`.
+    last_total_usage: Usage,
+}
+
+impl Engine {
+    /// Starts `codex app-server` in `cwd` and opens a thread: resuming
+    /// `resume` when possible, else starting a new one. Also returns whether
+    /// it resumed.
+    #[allow(clippy::too_many_arguments)]
+    async fn start(
+        program: &str,
+        cwd: &Path,
+        mcp: BTreeMap<String, ServerConfig>,
+        bridge: Option<String>,
+        resume: Option<&str>,
+        model: Option<&str>,
+        mode: Mode,
+        local_read_only: bool,
+        developer_instructions: &str,
+    ) -> Result<(Self, bool)> {
+        let program = self::program(program);
+        let mut client = acp::Client::spawn(program, &APP_SERVER_ARGS, cwd, "Codex")
+            .with_context(|| INSTALL_HINT.to_string())?;
+        handshake(&mut client, START_TIMEOUT).await?;
+        check_account(&mut client).await?;
+
+        let (approval_policy, sandbox_mode) = thread_policy(mode, local_read_only);
+        let config = mcp_config(&mcp, bridge.as_deref());
+        let mut base_params = json!({
+            "cwd": cwd,
+            "approvalPolicy": approval_policy,
+            "sandbox": sandbox_mode,
+            "developerInstructions": developer_instructions,
+        });
+        if let Some(m) = model {
+            base_params["model"] = json!(m);
+        }
+        if let Some(cfg) = config {
+            base_params["config"] = cfg;
+        }
+
+        let mut resumed = false;
+        let mut opened = None;
+        if let Some(id) = resume {
+            let mut resume_params = base_params.clone();
+            resume_params["threadId"] = json!(id);
+            if let Ok(r) = client
+                .call("thread/resume", resume_params, START_TIMEOUT)
+                .await
+            {
+                let tid = r["thread"]["id"].as_str().unwrap_or(id).to_string();
+                opened = Some((tid, r));
+                resumed = true;
+            }
+        }
+        let (thread, resp) = match opened {
+            Some(o) => o,
+            None => {
+                let r = client
+                    .call("thread/start", base_params, START_TIMEOUT)
+                    .await
+                    .map_err(signed_in)?;
+                let id = r["thread"]["id"]
+                    .as_str()
+                    .context("Codex opened no thread")?
+                    .to_string();
+                (id, r)
+            }
+        };
+
+        let default_model = resp["model"]
+            .as_str()
+            .filter(|m| !m.is_empty())
+            .map(String::from);
+
+        Ok((
+            Self {
+                client,
+                thread,
+                mcp,
+                bridge,
+                default_model,
+                in_plan_collab: mode == Mode::Plan,
+                last_total_usage: Usage::default(),
+            },
+            resumed,
+        ))
+    }
+}
+
+/// Tracked metadata for an in-flight `fileChange` item so
+/// `item/fileChange/requestApproval` can show its paths and unified diff.
+#[derive(Clone, Debug)]
+struct FileChangeInfo {
+    name: String,
+    input: Value,
+    diff: Option<String>,
+    paths: Vec<String>,
+}
+
+/// What a single Codex turn tracks while streaming.
+#[derive(Default)]
+struct TurnState {
+    /// Tool items announced via `AgentEvent::ToolCall`.
+    called: HashSet<String>,
+    /// Tool items completed via `AgentEvent::ToolResult`.
+    finished: HashSet<String>,
+    /// Agent/plan items that already streamed deltas.
+    streamed_items: HashSet<String>,
+    /// File change metadata keyed by `itemId`.
+    file_changes: HashMap<String, FileChangeInfo>,
+    /// Refusal notes for items agentex declined on its own (local read-only /
+    /// plan mode), keyed by `itemId`.
+    refused_items: HashMap<String, String>,
+}
+
+impl Agent {
+    /// Runs one turn on Codex; see [`Agent::run_turn`].
+    pub(crate) async fn run_codex(
+        &mut self,
+        text: String,
+        images: Vec<ImageSource>,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        self.codex_session(&text, &images, true, tx, cancel).await
+    }
+
+    /// Runs Codex's `thread/compact/start`.
+    pub async fn compact_codex(
+        &mut self,
+        _instructions: Option<&str>,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let _ = tx.send(AgentEvent::TurnStarted);
+        let result = self.codex_compact_inner(tx, cancel).await;
+        let ok = match result {
+            Ok(ok) => ok,
+            Err(e) => {
+                let _ = tx.send(AgentEvent::Error(format!("{e:#}")));
+                self.codex = None;
+                false
+            }
+        };
+        if let Err(e) = self.save() {
+            let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
+        }
+        let _ = tx.send(AgentEvent::TurnEnded);
+        ok && !cancel.is_cancelled()
+    }
+
+    async fn codex_compact_inner(
+        &mut self,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        self.ensure_bridge(tx).await;
+        self.codex_engine(tx).await?;
+        let engine = self.codex.as_mut().expect("started above");
+        let thread = engine.thread.clone();
+        let req_id = engine
+            .client
+            .send_request("thread/compact/start", json!({ "threadId": thread }))
+            .await?;
+        let deadline = tokio::time::Instant::now() + START_TIMEOUT;
+        loop {
+            let engine = self.codex.as_mut().expect("started above");
+            let msg = tokio::select! {
+                _ = cancel.cancelled() => return Ok(false),
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(anyhow!("Codex did not answer `thread/compact/start`"));
+                }
+                msg = engine.client.next() => msg,
+            };
+            let Some(msg) = msg else {
+                let err = engine.client.stopped().await;
+                self.codex = None;
+                return Err(err);
+            };
+            match msg {
+                Incoming::Response { id, result } if id == req_id => {
+                    result.map_err(anyhow::Error::from).map_err(signed_in)?;
+                    self.context_tokens = 0;
+                    let _ = tx.send(AgentEvent::ContextTokens(0));
+                    let _ = tx.send(AgentEvent::Notice("Conversation compacted.".into()));
+                    return Ok(true);
+                }
+                Incoming::Notification { method, params } => {
+                    if method == "thread/compacted" {
+                        self.context_tokens = 0;
+                        let _ = tx.send(AgentEvent::ContextTokens(0));
+                    } else if method == "thread/tokenUsage/updated" {
+                        self.codex_token_usage(&params["tokenUsage"], tx);
+                    }
+                }
+                Incoming::Request { id, .. } => {
+                    let engine = self.codex.as_mut().expect("running");
+                    engine
+                        .client
+                        .respond_error(&id, acp::METHOD_NOT_FOUND, "not supported by agentex")
+                        .await?;
+                }
+                Incoming::Response { .. } => {}
+            }
+        }
+    }
+
+    /// Sends `text` as a Codex turn, running project checks when files changed.
+    async fn codex_session(
+        &mut self,
+        text: &str,
+        images: &[ImageSource],
+        record: bool,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let _ = tx.send(AgentEvent::TurnStarted);
+        self.begin_turn();
+        if record {
+            self.review_checks(tx).await;
+        }
+        let mut checks = match record {
+            true => self.start_checks().await,
+            false => None,
+        };
+        let mut result = self.codex_turn(text, images, record, tx, cancel).await;
+        while let (Ok(true), Some(c)) = (&result, &mut checks) {
+            let Some(feedback) = self.run_checks(c, tx, cancel).await else {
+                break;
+            };
+            result = self.codex_turn(&feedback, &[], true, tx, cancel).await;
+        }
+        let ok = match result {
+            Ok(ok) => ok,
+            Err(e) => {
+                let _ = tx.send(AgentEvent::Error(format!("{e:#}")));
+                self.codex = None;
+                false
+            }
+        };
+        if let Err(e) = self.save() {
+            let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
+        }
+        let _ = tx.send(AgentEvent::TurnEnded);
+        ok && !cancel.is_cancelled()
+    }
+
+    /// agentex's MCP servers, the ones Codex gets.
+    fn codex_mcp(&self) -> BTreeMap<String, ServerConfig> {
+        self.mcp
+            .as_ref()
+            .map(|m| m.configs().clone())
+            .unwrap_or_default()
+    }
+
+    /// Starts `codex app-server` if needed (or restarts if it exited or MCP
+    /// servers changed).
+    async fn codex_engine(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) -> Result<()> {
+        self.sync_mode();
+        let mcp = self.codex_mcp();
+        let bridge = self.bridge_url();
+        if let Some(e) = self.codex.as_mut()
+            && (e.client.exited() || e.mcp != mcp || e.bridge != bridge)
+        {
+            self.codex = None;
+        }
+        if self.codex.is_none() {
+            let resume = self.engine_session.clone();
+            let model = match self.provider.model.trim() {
+                "" | "default" => None,
+                m => Some(m),
+            };
+            let local_read_only = self.local_read_only();
+            let (engine, resumed) = Engine::start(
+                &self.provider.base_url,
+                &self.cwd,
+                mcp,
+                bridge,
+                resume.as_deref(),
+                model,
+                self.mode,
+                local_read_only,
+                &crate::prompt::codex_prompt(),
+            )
+            .await?;
+            if resume.is_some() && !resumed {
+                let _ = tx.send(AgentEvent::Notice(
+                    "Codex could not reopen its thread; it starts a new one with this chat's history."
+                        .into(),
+                ));
+                self.engine_session = None;
+            }
+            self.codex = Some(engine);
+        }
+        Ok(())
+    }
+
+    /// Runs one `turn/start` and streams notifications & interactive requests
+    /// until `turn/completed`.
+    async fn codex_turn(
+        &mut self,
+        text: &str,
+        images: &[ImageSource],
+        record: bool,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        self.ensure_bridge(tx).await;
+        self.codex_engine(tx).await?;
+        self.sync_mode();
+
+        let reminders: Vec<String> = if record {
+            self.claude_carried_conversation()
+                .into_iter()
+                .chain(self.claude_task_reminder())
+                .chain(self.checks_reminder.take())
+                .chain(self.update_reminder.take())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let sent = std::iter::once(text.to_string())
+            .chain(reminders)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+
+        let local_read_only = self.local_read_only();
+        let (approval_policy, sandbox_policy) = turn_policy(self.mode, local_read_only);
+        let configured_model = match self.provider.model.trim() {
+            "" | "default" => None,
+            m => Some(m.to_string()),
+        };
+        let effort = self.provider.effort.clone();
+
+        let engine = self.codex.as_mut().expect("started above");
+        let thread = engine.thread.clone();
+        let effective_model = configured_model
+            .clone()
+            .or_else(|| engine.default_model.clone());
+
+        let mut params = json!({
+            "threadId": thread,
+            "input": turn_input(&sent, images),
+            "cwd": self.cwd,
+            "approvalPolicy": approval_policy,
+            "sandboxPolicy": sandbox_policy,
+        });
+        if let Some(m) = &configured_model {
+            params["model"] = json!(m);
+        }
+        if let Some(e) = &effort {
+            params["effort"] = json!(e);
+        }
+        if self.mode == Mode::Plan {
+            if let Some(m) = &effective_model {
+                params["collaborationMode"] = json!({
+                    "mode": "plan",
+                    "settings": {
+                        "model": m,
+                        "reasoning_effort": effort,
+                        "developer_instructions": Value::Null,
+                    },
+                });
+            }
+            engine.in_plan_collab = true;
+        } else if engine.in_plan_collab {
+            if let Some(m) = &effective_model {
+                params["collaborationMode"] = json!({
+                    "mode": "default",
+                    "settings": {
+                        "model": m,
+                        "reasoning_effort": effort,
+                        "developer_instructions": Value::Null,
+                    },
+                });
+            }
+            engine.in_plan_collab = false;
+        }
+
+        let start_req_id = engine.client.send_request("turn/start", params).await?;
+        if record {
+            self.record_prompt(text, images);
+        }
+        if self.engine_session.as_deref() != Some(&thread) {
+            self.engine_session = Some(thread.clone());
+            self.save()?;
+        }
+
+        let mut state = TurnState::default();
+        let mut turn_id: Option<String> = None;
+        let mut interrupted = false;
+        let mut interrupt_sent = false;
+        let mut deadline: Option<tokio::time::Instant> = None;
+
+        loop {
+            let engine = self.codex.as_mut().expect("started above");
+            let msg = tokio::select! {
+                _ = cancel.cancelled(), if !interrupted => {
+                    interrupted = true;
+                    deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
+                    if let Some(tid) = &turn_id {
+                        interrupt_sent = true;
+                        let _ = engine
+                            .client
+                            .send_request(
+                                "turn/interrupt",
+                                json!({ "threadId": thread, "turnId": tid }),
+                            )
+                            .await;
+                    }
+                    continue;
+                }
+                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
+                    if deadline.is_some() => {
+                    self.codex = None;
+                    return Ok(false);
+                }
+                msg = engine.client.next() => msg,
+            };
+            let Some(msg) = msg else {
+                let err = engine.client.stopped().await;
+                self.codex = None;
+                return Err(err);
+            };
+            match msg {
+                Incoming::Response { id, result } if id == start_req_id => {
+                    let r = result.map_err(anyhow::Error::from).map_err(signed_in)?;
+                    if let Some(tid) = r["turn"]["id"].as_str() {
+                        turn_id = Some(tid.to_string());
+                        if interrupted && !interrupt_sent {
+                            interrupt_sent = true;
+                            let engine = self.codex.as_mut().expect("running");
+                            let _ = engine
+                                .client
+                                .send_request(
+                                    "turn/interrupt",
+                                    json!({ "threadId": thread, "turnId": tid }),
+                                )
+                                .await;
+                        }
+                    }
+                    // If the turn already completed synchronously in the response.
+                    if let Some(status) = r["turn"]["status"].as_str()
+                        && status != "inProgress"
+                    {
+                        return self.codex_finish_turn(&r["turn"], interrupted, tx);
+                    }
+                }
+                Incoming::Response { .. } => {}
+                Incoming::Notification { method, params } => {
+                    if let Some(tid) = params["threadId"].as_str()
+                        && tid != thread
+                    {
+                        continue;
+                    }
+                    match method.as_str() {
+                        "turn/started" => {
+                            if let Some(tid) = params["turn"]["id"].as_str() {
+                                turn_id = Some(tid.to_string());
+                                if interrupted && !interrupt_sent {
+                                    interrupt_sent = true;
+                                    let engine = self.codex.as_mut().expect("running");
+                                    let _ = engine
+                                        .client
+                                        .send_request(
+                                            "turn/interrupt",
+                                            json!({ "threadId": thread, "turnId": tid }),
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                        "turn/completed" => {
+                            return self.codex_finish_turn(&params["turn"], interrupted, tx);
+                        }
+                        _ => self.codex_notification(&method, &params, &mut state, tx),
+                    }
+                }
+                Incoming::Request { id, method, params } => {
+                    self.codex_request(&id, &method, &params, &mut state, tx, cancel)
+                        .await?;
+                }
+            }
+        }
+    }
+
+    fn codex_finish_turn(
+        &self,
+        turn: &Value,
+        interrupted: bool,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<bool> {
+        match turn["status"].as_str().unwrap_or("completed") {
+            "completed" => Ok(!interrupted),
+            "interrupted" => Ok(false),
+            "failed" => {
+                let msg = turn["error"]["message"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Codex turn failed");
+                Err(signed_in(anyhow!("{msg}")))
+            }
+            other => {
+                let _ = tx.send(AgentEvent::Notice(format!(
+                    "Codex ended the turn: {other}."
+                )));
+                Ok(!interrupted)
+            }
+        }
+    }
+
+    /// Maps one Codex v2 notification to [`AgentEvent`]s and history.
+    fn codex_notification(
+        &mut self,
+        method: &str,
+        params: &Value,
+        state: &mut TurnState,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        match method {
+            "item/agentMessage/delta" => {
+                let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty()) else {
+                    return;
+                };
+                if let Some(id) = params["itemId"].as_str() {
+                    state.streamed_items.insert(id.to_string());
+                }
+                push_text(&mut self.history, delta, false);
+                let _ = tx.send(AgentEvent::TextDelta(delta.to_string()));
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty()) else {
+                    return;
+                };
+                if let Some(id) = params["itemId"].as_str() {
+                    state.streamed_items.insert(id.to_string());
+                }
+                push_text(&mut self.history, delta, true);
+                let _ = tx.send(AgentEvent::ThinkingDelta(delta.to_string()));
+            }
+            "item/plan/delta" => {
+                let Some(delta) = params["delta"].as_str().filter(|s| !s.is_empty()) else {
+                    return;
+                };
+                if let Some(id) = params["itemId"].as_str() {
+                    state.streamed_items.insert(id.to_string());
+                }
+                push_text(&mut self.history, delta, false);
+                let _ = tx.send(AgentEvent::TextDelta(delta.to_string()));
+            }
+            "item/commandExecution/outputDelta" | "item/fileChange/outputDelta" => {
+                if let (Some(id), Some(delta)) =
+                    (params["itemId"].as_str(), params["delta"].as_str())
+                    && !delta.is_empty()
+                {
+                    let _ = tx.send(AgentEvent::ToolOutput {
+                        id: id.to_string(),
+                        text: delta.to_string(),
+                    });
+                }
+            }
+            "item/mcpToolCall/progress" => {
+                if let (Some(id), Some(message)) =
+                    (params["itemId"].as_str(), params["message"].as_str())
+                    && !message.is_empty()
+                {
+                    let _ = tx.send(AgentEvent::ToolOutput {
+                        id: id.to_string(),
+                        text: format!("{message}\n"),
+                    });
+                }
+            }
+            "item/started" => self.codex_item_started(&params["item"], state, tx),
+            "item/completed" => self.codex_item_completed(&params["item"], state, tx),
+            "turn/plan/updated" => {
+                let todos: Vec<Todo> = params["plan"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|s| {
+                        Some(Todo {
+                            content: s["step"].as_str()?.to_string(),
+                            status: plan_step_status(s["status"].as_str().unwrap_or("pending"))
+                                .to_string(),
+                        })
+                    })
+                    .collect();
+                self.state.todos = todos.clone();
+                let _ = tx.send(AgentEvent::Todos(todos));
+            }
+            "thread/tokenUsage/updated" => {
+                self.codex_token_usage(&params["tokenUsage"], tx);
+            }
+            "thread/compacted" => {
+                self.context_tokens = 0;
+                let _ = tx.send(AgentEvent::ContextTokens(0));
+            }
+            "error" => {
+                if params["willRetry"].as_bool() == Some(true)
+                    && let Some(msg) = params["error"]["message"].as_str()
+                    && !msg.is_empty()
+                {
+                    let _ = tx.send(AgentEvent::Notice(format!("Codex retrying: {msg}")));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn codex_item_started(
+        &mut self,
+        item: &Value,
+        state: &mut TurnState,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        let Some(id) = item["id"].as_str().map(String::from) else {
+            return;
+        };
+        match item["type"].as_str().unwrap_or("") {
+            "commandExecution" => {
+                if !state.called.insert(id.clone()) {
+                    return;
+                }
+                let cmd = item["command"].as_str().unwrap_or("");
+                let input = json!({ "command": cmd });
+                let summary = crate::tools::summarize_in("bash", &input, &self.cwd);
+                let _ = tx.send(AgentEvent::ToolCall {
+                    id: id.clone(),
+                    name: "bash".into(),
+                    summary,
+                    input: input.clone(),
+                    diff: None,
+                });
+                append(
+                    &mut self.history,
+                    Role::Assistant,
+                    Block::ToolUse {
+                        id,
+                        name: "bash".into(),
+                        input,
+                    },
+                );
+            }
+            "fileChange" => {
+                let (name, input, diff, paths) = describe_file_changes(&item["changes"], &self.cwd);
+                state.file_changes.insert(
+                    id.clone(),
+                    FileChangeInfo {
+                        name: name.clone(),
+                        input: input.clone(),
+                        diff: diff.clone(),
+                        paths: paths.clone(),
+                    },
+                );
+                if !state.called.insert(id.clone()) {
+                    return;
+                }
+                let summary = if paths.len() > 1 {
+                    paths.join(", ")
+                } else {
+                    crate::tools::summarize_in(&name, &input, &self.cwd)
+                };
+                let _ = tx.send(AgentEvent::ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    summary,
+                    input: input.clone(),
+                    diff,
+                });
+                append(
+                    &mut self.history,
+                    Role::Assistant,
+                    Block::ToolUse { id, name, input },
+                );
+            }
+            "mcpToolCall" => {
+                if !state.called.insert(id.clone()) {
+                    return;
+                }
+                let raw_name = crate::mcp::tool_name(
+                    item["server"].as_str().unwrap_or(""),
+                    item["tool"].as_str().unwrap_or(""),
+                );
+                let name = crate::bridge::local_name(&raw_name).map_or(raw_name, String::from);
+                let input = item["arguments"].clone();
+                let summary = crate::tools::summarize_in(&name, &input, &self.cwd);
+                let _ = tx.send(AgentEvent::ToolCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    summary,
+                    input: input.clone(),
+                    diff: None,
+                });
+                append(
+                    &mut self.history,
+                    Role::Assistant,
+                    Block::ToolUse { id, name, input },
+                );
+            }
+            "webSearch" => {
+                if !state.called.insert(id.clone()) {
+                    return;
+                }
+                let input = json!({ "query": item["query"].as_str().unwrap_or("") });
+                let summary = crate::tools::summarize_in("web_search", &input, &self.cwd);
+                let _ = tx.send(AgentEvent::ToolCall {
+                    id: id.clone(),
+                    name: "web_search".into(),
+                    summary,
+                    input: input.clone(),
+                    diff: None,
+                });
+                append(
+                    &mut self.history,
+                    Role::Assistant,
+                    Block::ToolUse {
+                        id,
+                        name: "web_search".into(),
+                        input,
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn codex_item_completed(
+        &mut self,
+        item: &Value,
+        state: &mut TurnState,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        let Some(id) = item["id"].as_str().map(String::from) else {
+            return;
+        };
+        match item["type"].as_str().unwrap_or("") {
+            "agentMessage" | "plan" => {
+                if !state.streamed_items.contains(&id)
+                    && let Some(text) = item["text"].as_str()
+                    && !text.is_empty()
+                {
+                    push_text(&mut self.history, text, false);
+                    let _ = tx.send(AgentEvent::TextDelta(text.to_string()));
+                }
+            }
+            "commandExecution" => {
+                self.codex_item_started(item, state, tx);
+                if !state.finished.insert(id.clone()) {
+                    return;
+                }
+                let status = item["status"].as_str().unwrap_or("");
+                let exit = item["exitCode"].as_i64();
+                let refused = state.refused_items.remove(&id);
+                let is_error = refused.is_some()
+                    || matches!(status, "failed" | "declined")
+                    || exit.is_some_and(|c| c != 0);
+                let content = if let Some(note) = refused {
+                    note
+                } else if let Some(out) =
+                    item["aggregatedOutput"].as_str().filter(|s| !s.is_empty())
+                {
+                    out.to_string()
+                } else if status == "declined" {
+                    "User denied permission.".into()
+                } else if is_error {
+                    "Failed.".into()
+                } else {
+                    "Done.".into()
+                };
+                self.emit_tool_result(id, content, is_error, tx);
+            }
+            "fileChange" => {
+                self.codex_item_started(item, state, tx);
+                if !state.finished.insert(id.clone()) {
+                    return;
+                }
+                let info = state.file_changes.remove(&id);
+                let status = item["status"].as_str().unwrap_or("");
+                let refused = state.refused_items.remove(&id);
+                let is_error = refused.is_some() || matches!(status, "failed" | "declined");
+                let content = if let Some(note) = refused {
+                    note
+                } else if status == "declined" {
+                    "User denied permission.".into()
+                } else if is_error {
+                    "Failed.".into()
+                } else {
+                    let paths = info
+                        .map(|i| i.paths)
+                        .unwrap_or_else(|| describe_file_changes(&item["changes"], &self.cwd).3);
+                    if paths.is_empty() {
+                        "Done.".into()
+                    } else {
+                        format!("Updated {}", paths.join(", "))
+                    }
+                };
+                self.emit_tool_result(id, content, is_error, tx);
+            }
+            "mcpToolCall" => {
+                self.codex_item_started(item, state, tx);
+                if !state.finished.insert(id.clone()) {
+                    return;
+                }
+                let is_error =
+                    item["status"].as_str() == Some("failed") || !item["error"].is_null();
+                let content = mcp_result_text(item);
+                self.emit_tool_result(id, content, is_error, tx);
+            }
+            "webSearch" => {
+                self.codex_item_started(item, state, tx);
+                if !state.finished.insert(id.clone()) {
+                    return;
+                }
+                let query = item["query"].as_str().unwrap_or("");
+                let content = if query.is_empty() {
+                    "Done.".into()
+                } else {
+                    format!("Searched: {query}")
+                };
+                self.emit_tool_result(id, content, false, tx);
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_tool_result(
+        &mut self,
+        id: String,
+        content: String,
+        is_error: bool,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        let _ = tx.send(AgentEvent::ToolResult {
+            id: id.clone(),
+            content: content.clone(),
+            is_error,
+            full_output: None,
+            total_lines: None,
+        });
+        append(
+            &mut self.history,
+            Role::User,
+            Block::ToolResult {
+                tool_use_id: id,
+                content,
+                is_error,
+                images: Vec::new(),
+                output: None,
+            },
+        );
+    }
+
+    /// Updates session usage and context window from `thread/tokenUsage/updated`.
+    fn codex_token_usage(&mut self, u: &Value, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        self.note_context_window(u["modelContextWindow"].as_u64(), tx);
+        let last = &u["last"];
+        let ctx = last["inputTokens"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .or_else(|| last["totalTokens"].as_u64().filter(|&n| n > 0));
+        if let Some(used) = ctx {
+            self.context_tokens = used;
+        }
+        let total = &u["total"];
+        let n = |k: &str| total[k].as_u64().unwrap_or(0);
+        let reported = Usage {
+            input_tokens: n("inputTokens") + n("cacheWriteInputTokens"),
+            output_tokens: n("outputTokens"),
+            cache_read_tokens: n("cachedInputTokens"),
+        };
+        let prev = self
+            .codex
+            .as_ref()
+            .map(|e| e.last_total_usage)
+            .unwrap_or_default();
+        self.usage = Usage {
+            input_tokens: self
+                .usage
+                .input_tokens
+                .saturating_add(reported.input_tokens.saturating_sub(prev.input_tokens)),
+            output_tokens: self
+                .usage
+                .output_tokens
+                .saturating_add(reported.output_tokens.saturating_sub(prev.output_tokens)),
+            cache_read_tokens: self.usage.cache_read_tokens.saturating_add(
+                reported
+                    .cache_read_tokens
+                    .saturating_sub(prev.cache_read_tokens),
+            ),
+        };
+        if let Some(e) = self.codex.as_mut() {
+            e.last_total_usage = reported;
+        }
+        let _ = tx.send(AgentEvent::Usage(self.usage));
+        let _ = tx.send(AgentEvent::ContextTokens(self.context_tokens));
+    }
+
+    /// Answers an interactive server request from `codex app-server`.
+    async fn codex_request(
+        &mut self,
+        id: &Value,
+        method: &str,
+        params: &Value,
+        state: &mut TurnState,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        match method {
+            "item/commandExecution/requestApproval" => {
+                let answer = self.codex_command_approval(params, state, tx, cancel).await;
+                let engine = self.codex.as_mut().expect("running");
+                engine.client.respond(id, answer).await
+            }
+            "item/fileChange/requestApproval" => {
+                let answer = self
+                    .codex_file_change_approval(params, state, tx, cancel)
+                    .await;
+                let engine = self.codex.as_mut().expect("running");
+                engine.client.respond(id, answer).await
+            }
+            "item/permissions/requestApproval" => {
+                let answer = self.codex_permissions_approval(params, tx, cancel).await;
+                let engine = self.codex.as_mut().expect("running");
+                engine.client.respond(id, answer).await
+            }
+            "item/tool/requestUserInput" => {
+                let answer = self.codex_user_input(params, tx, cancel).await;
+                let engine = self.codex.as_mut().expect("running");
+                engine.client.respond(id, answer).await
+            }
+            _ => {
+                let engine = self.codex.as_mut().expect("running");
+                engine
+                    .client
+                    .respond_error(id, acp::METHOD_NOT_FOUND, "not supported by agentex")
+                    .await
+            }
+        }
+    }
+
+    /// Answers `item/commandExecution/requestApproval`.
+    async fn codex_command_approval(
+        &mut self,
+        params: &Value,
+        state: &mut TurnState,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Value {
+        let cmd = params["command"].as_str().unwrap_or("");
+        let mut input = json!({ "command": cmd });
+        if let Some(reason) = params["reason"].as_str().filter(|r| !r.is_empty()) {
+            input["description"] = json!(reason);
+        }
+        let item_id = params["itemId"].as_str().map(String::from);
+
+        let mut modes = self.mode_cell.subscribe();
+        self.sync_mode();
+        match self.local_verdict("bash", &input) {
+            Some(crate::agent::Verdict::Deny(note)) => {
+                if let Some(id) = item_id {
+                    state.refused_items.insert(id, note);
+                }
+                return json!({ "decision": "decline" });
+            }
+            Some(crate::agent::Verdict::Allow) => return json!({ "decision": "accept" }),
+            Some(crate::agent::Verdict::Ask { .. }) | None => {}
+        }
+        let destructive = self.destructive("bash", &input).is_some();
+        if !destructive && (self.mode == Mode::Bypass || self.task_allows("bash", &input)) {
+            return json!({ "decision": "accept" });
+        }
+
+        let (reply, mut rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::PermissionRequest {
+            tool: "bash".into(),
+            summary: crate::tools::summarize_in("bash", &input, &self.cwd),
+            diff: None,
+            allow_always: !destructive,
+            project_rules: Vec::new(),
+            reply,
+        });
+        let decision = loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return json!({ "decision": "cancel" }),
+                d = &mut rx => break d.unwrap_or(Decision::Deny),
+                Ok(()) = modes.changed(), if !destructive => {
+                    self.sync_mode();
+                    if self.mode == Mode::Bypass || self.task_allows("bash", &input) {
+                        break Decision::Allow;
+                    }
+                }
+            }
+        };
+        match decision {
+            Decision::Allow => json!({ "decision": "accept" }),
+            Decision::AllowAlways | Decision::AllowProject => {
+                json!({ "decision": "acceptForSession" })
+            }
+            Decision::Deny => json!({ "decision": "decline" }),
+        }
+    }
+
+    /// Answers `item/fileChange/requestApproval`.
+    async fn codex_file_change_approval(
+        &mut self,
+        params: &Value,
+        state: &mut TurnState,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Value {
+        let item_id = params["itemId"].as_str().map(String::from);
+        let info = item_id
+            .as_deref()
+            .and_then(|id| state.file_changes.get(id))
+            .cloned();
+        let (name, input, diff, summary) = match info {
+            Some(i) => {
+                let summary = if i.paths.len() > 1 {
+                    i.paths.join(", ")
+                } else {
+                    crate::tools::summarize_in(&i.name, &i.input, &self.cwd)
+                };
+                (i.name, i.input, i.diff, summary)
+            }
+            None => {
+                let path = params["grantRoot"].as_str().unwrap_or("");
+                let input = json!({ "path": path });
+                let summary = params["reason"]
+                    .as_str()
+                    .filter(|r| !r.is_empty())
+                    .map(String::from)
+                    .unwrap_or_else(|| crate::tools::summarize_in("edit", &input, &self.cwd));
+                ("edit".into(), input, None, summary)
+            }
+        };
+
+        let mut modes = self.mode_cell.subscribe();
+        self.sync_mode();
+        match self.local_verdict(&name, &input) {
+            Some(crate::agent::Verdict::Deny(note)) => {
+                if let Some(id) = item_id {
+                    state.refused_items.insert(id, note);
+                }
+                return json!({ "decision": "decline" });
+            }
+            Some(crate::agent::Verdict::Allow) => return json!({ "decision": "accept" }),
+            Some(crate::agent::Verdict::Ask { .. }) | None => {}
+        }
+        if self.mode == Mode::Plan {
+            if let Some(id) = item_id {
+                state.refused_items.insert(id, PLAN_REFUSAL.into());
+            }
+            return json!({ "decision": "decline" });
+        }
+        if matches!(self.mode, Mode::Bypass | Mode::AcceptEdits) {
+            return json!({ "decision": "accept" });
+        }
+
+        let (reply, mut rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::PermissionRequest {
+            tool: name,
+            summary,
+            diff,
+            allow_always: true,
+            project_rules: Vec::new(),
+            reply,
+        });
+        let decision = loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return json!({ "decision": "cancel" }),
+                d = &mut rx => break d.unwrap_or(Decision::Deny),
+                Ok(()) = modes.changed() => {
+                    self.sync_mode();
+                    if matches!(self.mode, Mode::Bypass | Mode::AcceptEdits) {
+                        break Decision::Allow;
+                    }
+                }
+            }
+        };
+        match decision {
+            Decision::Allow => json!({ "decision": "accept" }),
+            Decision::AllowAlways | Decision::AllowProject => {
+                json!({ "decision": "acceptForSession" })
+            }
+            Decision::Deny => json!({ "decision": "decline" }),
+        }
+    }
+
+    /// Answers `item/permissions/requestApproval`.
+    async fn codex_permissions_approval(
+        &mut self,
+        params: &Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Value {
+        let mut modes = self.mode_cell.subscribe();
+        self.sync_mode();
+        if self.mode == Mode::Bypass {
+            return json!({ "permissions": params["permissions"], "scope": "session" });
+        }
+        if self.mode == Mode::Plan {
+            return json!({ "permissions": {}, "scope": "turn" });
+        }
+
+        let (reply, mut rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::PermissionRequest {
+            tool: "permissions".into(),
+            summary: summarize_permissions(params),
+            diff: None,
+            allow_always: true,
+            project_rules: Vec::new(),
+            reply,
+        });
+        let decision = loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return json!({ "permissions": {}, "scope": "turn" }),
+                d = &mut rx => break d.unwrap_or(Decision::Deny),
+                Ok(()) = modes.changed() => {
+                    self.sync_mode();
+                    if self.mode == Mode::Bypass {
+                        break Decision::AllowAlways;
+                    }
+                }
+            }
+        };
+        match decision {
+            Decision::Allow => json!({ "permissions": params["permissions"], "scope": "turn" }),
+            Decision::AllowAlways | Decision::AllowProject => {
+                json!({ "permissions": params["permissions"], "scope": "session" })
+            }
+            Decision::Deny => json!({ "permissions": {}, "scope": "turn" }),
+        }
+    }
+
+    /// Answers `item/tool/requestUserInput` via [`AgentEvent::Question`].
+    async fn codex_user_input(
+        &mut self,
+        params: &Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Value {
+        let item_id = params["itemId"].as_str().unwrap_or("question").to_string();
+        let mut q_ids = Vec::new();
+        let mut questions = Vec::new();
+        for q in params["questions"].as_array().into_iter().flatten() {
+            let Some(qid) = q["id"].as_str() else {
+                continue;
+            };
+            let options: Vec<Choice> = q["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| {
+                    Some(Choice {
+                        label: o["label"].as_str()?.to_string(),
+                        description: o["description"].as_str().unwrap_or("").to_string(),
+                    })
+                })
+                .collect();
+            q_ids.push(qid.to_string());
+            questions.push(Question {
+                question: q["question"].as_str().unwrap_or("").to_string(),
+                header: q["header"].as_str().unwrap_or("").to_string(),
+                options,
+                multi_select: false,
+            });
+        }
+        if questions.is_empty() {
+            return json!({ "answers": {} });
+        }
+
+        let (reply, rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::Question {
+            id: item_id,
+            questions,
+            reply,
+        });
+        let answers = tokio::select! {
+            _ = cancel.cancelled() => Vec::new(),
+            ans = rx => ans.unwrap_or_default(),
+        };
+        let mut out = Map::new();
+        for (qid, ans) in q_ids.into_iter().zip(answers) {
+            let list = match ans.filter(|s| !s.trim().is_empty()) {
+                Some(s) => vec![Value::String(s)],
+                None => Vec::new(),
+            };
+            out.insert(qid, json!({ "answers": list }));
+        }
+        json!({ "answers": Value::Object(out) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_parses_login_output() {
+        assert_eq!(
+            parse_login_status("Logged in using ChatGPT"),
+            Some("ChatGPT".into())
+        );
+        assert_eq!(
+            parse_login_status("Logged in as dev@example.com (Plus)."),
+            Some("dev@example.com".into())
+        );
+        assert_eq!(parse_login_status("Not logged in"), None);
+
+        let s = Status {
+            version: Some("0.178.0".into()),
+            logged_in: true,
+            account: Some("ChatGPT".into()),
+            error: None,
+        };
+        assert_eq!(s.summary(), "Codex 0.178.0: signed in (ChatGPT).");
+
+        let s_email = Status {
+            version: Some("0.178.0".into()),
+            logged_in: true,
+            account: Some("dev@example.com".into()),
+            error: None,
+        };
+        assert_eq!(
+            s_email.summary(),
+            "Codex 0.178.0: signed in as dev@example.com."
+        );
+
+        assert!(Status::default().summary().starts_with("Codex not found"));
+    }
+
+    #[tokio::test]
+    async fn status_of_a_missing_cli() {
+        let s = status("/nonexistent/codex").await;
+        assert!(s.version.is_none() && !s.logged_in);
+        assert!(s.summary().contains("codex login"), "{}", s.summary());
+    }
+
+    #[test]
+    fn model_page_skips_hidden_and_uses_display_name() {
+        let data = json!([
+            { "id": "m1", "model": "gpt-5.4", "displayName": "GPT-5.4", "description": "Flagship", "hidden": false },
+            { "id": "m2", "model": "hidden-model", "displayName": "Hidden", "hidden": true },
+            { "id": "m3", "model": "gpt-5.3-codex", "displayName": "", "hidden": false },
+        ]);
+        let models = parse_model_page(&data);
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].value, "gpt-5.4");
+        assert_eq!(models[0].display_name, "GPT-5.4");
+        assert_eq!(models[0].description.as_deref(), Some("Flagship"));
+        assert_eq!(models[1].value, "gpt-5.3-codex");
+        assert_eq!(models[1].display_name, "gpt-5.3-codex");
+    }
+
+    #[test]
+    fn policies_match_modes() {
+        assert_eq!(
+            thread_policy(Mode::Plan, false),
+            ("on-request", "read-only")
+        );
+        assert_eq!(
+            thread_policy(Mode::Default, false),
+            ("untrusted", "workspace-write")
+        );
+        assert_eq!(
+            thread_policy(Mode::AcceptEdits, false),
+            ("untrusted", "workspace-write")
+        );
+        assert_eq!(
+            thread_policy(Mode::Bypass, false),
+            ("untrusted", "danger-full-access")
+        );
+        assert_eq!(
+            thread_policy(Mode::Bypass, true),
+            ("untrusted", "read-only")
+        );
+
+        assert_eq!(
+            turn_policy(Mode::Plan, false),
+            ("on-request", json!({ "type": "readOnly" }))
+        );
+        assert_eq!(
+            turn_policy(Mode::Bypass, false),
+            ("untrusted", json!({ "type": "dangerFullAccess" }))
+        );
+    }
+
+    #[test]
+    fn turn_input_places_images_first() {
+        let img = ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: "AAAA".into(),
+        };
+        assert_eq!(
+            turn_input("check this", &[img]),
+            json!([
+                { "type": "image", "url": "data:image/png;base64,AAAA" },
+                { "type": "text", "text": "check this" },
+            ])
+        );
+    }
+
+    #[test]
+    fn mcp_config_builds_codex_override() {
+        let mut servers = BTreeMap::new();
+        servers.insert(
+            "plugin:kit:db".to_string(),
+            ServerConfig {
+                command: "db-mcp".into(),
+                args: vec!["--ro".into()],
+                env: BTreeMap::from([("TOKEN".to_string(), "t".to_string())]),
+            },
+        );
+        assert_eq!(
+            mcp_config(&servers, Some("http://127.0.0.1:1/mcp/s")),
+            Some(json!({
+                "mcp_servers": {
+                    "plugin_kit_db": {
+                        "command": "db-mcp",
+                        "args": ["--ro"],
+                        "env": { "TOKEN": "t" },
+                    },
+                    "agentex": { "url": "http://127.0.0.1:1/mcp/s" },
+                }
+            }))
+        );
+        assert_eq!(mcp_config(&BTreeMap::new(), None), None);
+    }
+}

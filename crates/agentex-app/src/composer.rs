@@ -1626,6 +1626,7 @@ fn provider_monogram(provider: &str) -> String {
     match provider.to_ascii_lowercase().as_str() {
         "claude-code" => "CC".into(),
         "antigravity" => "AG".into(),
+        "codex" => "CX".into(),
         "anthropic" => "AN".into(),
         "openai" => "OA".into(),
         "deepseek" => "DS".into(),
@@ -1668,6 +1669,7 @@ fn provider_display_name(provider: &str) -> String {
     match provider.to_ascii_lowercase().as_str() {
         "claude-code" => "Claude Code".into(),
         "antigravity" => "Antigravity".into(),
+        "codex" => "Codex".into(),
         "anthropic" => "Anthropic".into(),
         "openai" => "OpenAI".into(),
         "deepseek" => "DeepSeek".into(),
