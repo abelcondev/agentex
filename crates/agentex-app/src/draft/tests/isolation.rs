@@ -212,3 +212,119 @@ fn failed_rename_reports_to_its_owner_even_after_switching(cx: &mut TestAppConte
             .read_with(cx, |app, _| assert_eq!(app.session_title(), "A chat"));
     }
 }
+
+#[gpui_kit::test]
+fn composer_pickers_and_slash_commands_persist_model_and_effort_across_switches(
+    cx: &mut TestAppContext,
+) {
+    let (t, cx) = Fixture::open(cx);
+    let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
+
+    // Composer model and effort pickers on an idle saved chat.
+    t.go(&a, cx);
+    t.app.update(cx, |app, cx| {
+        app.switch_model("mock/picker-model", cx);
+        app.switch_effort("high", cx);
+        assert_eq!(after_commands(&app.session), a);
+        assert!(!app.session.provider_save_pending());
+    });
+    t.go(&b, cx);
+    t.app.read_with(cx, |app, _| {
+        assert!(app.parked(&a).is_none());
+    });
+    t.go(&a, cx);
+    t.app.read_with(cx, |app, _| {
+        assert_eq!(app.provider.name, "mock");
+        assert_eq!(app.provider.model, "picker-model");
+        assert_eq!(app.provider.effort.as_deref(), Some("high"));
+    });
+
+    // `/model` and `/effort` slash commands on an idle saved chat.
+    t.app.update_in(cx, |app, window, cx| {
+        app.set_composer("/model mock/slash-model", window, cx);
+        app.submit(window, cx);
+        app.set_composer("/effort low", window, cx);
+        app.submit(window, cx);
+        assert_eq!(after_commands(&app.session), a);
+        assert!(!app.session.provider_save_pending());
+    });
+    t.go(&b, cx);
+    t.app.read_with(cx, |app, _| {
+        assert!(app.parked(&a).is_none());
+    });
+    t.go(&a, cx);
+    t.app.read_with(cx, |app, _| {
+        assert_eq!(app.provider.name, "mock");
+        assert_eq!(app.provider.model, "slash-model");
+        assert_eq!(app.provider.effort.as_deref(), Some("low"));
+    });
+}
+
+#[gpui_kit::test]
+fn rapid_switch_after_model_change_and_after_failed_turn_preserves_selection(
+    cx: &mut TestAppContext,
+) {
+    let (t, cx) = Fixture::open(cx);
+    let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
+    // Keep `b` parked so `open_session(&b)` switches synchronously in the same turn.
+    t.start(&b, cx);
+
+    // Simulate a chat that just finished a failed turn and is now idle.
+    t.go(&a, cx);
+    t.app.update(cx, |app, cx| {
+        app.dispatch(app.token, AgentEvent::TurnStarted, cx);
+        app.dispatch(app.token, AgentEvent::Error("rate limited".into()), cx);
+        app.dispatch(app.token, AgentEvent::TurnEnded, cx);
+        assert!(!app.running && app.turn_failed);
+
+        // Switch model/effort and immediately leave for `b` without waiting on the save.
+        app.switch_model("mock/rapid-model", cx);
+        app.switch_effort("xhigh", cx);
+        app.open_session(&b, cx);
+        assert_eq!(app.session_id, b);
+    });
+
+    // Immediately switch back to `a`: must not revert to the old model/effort.
+    t.go(&a, cx);
+    t.app.read_with(cx, |app, _| {
+        assert_eq!(app.provider.model, "rapid-model");
+        assert_eq!(app.provider.effort.as_deref(), Some("xhigh"));
+        assert_eq!(after_commands(&app.session), a);
+        assert!(!app.session.provider_save_pending());
+    });
+
+    // Leave `a` once idle (dropped, not parked) and reopen from disk.
+    t.go(&b, cx);
+    t.app.read_with(cx, |app, _| {
+        assert!(app.parked(&a).is_none());
+    });
+    t.go(&a, cx);
+    t.app.read_with(cx, |app, _| {
+        assert_eq!(app.provider.model, "rapid-model");
+        assert_eq!(app.provider.effort.as_deref(), Some("xhigh"));
+    });
+    let saved = session::Session::load(&a).unwrap();
+    assert_eq!(saved.model, "rapid-model");
+    assert_eq!(saved.effort.as_deref(), Some("xhigh"));
+}
+
+#[gpui_kit::test]
+fn unsaved_chat_model_change_does_not_create_session_file_or_park_empty_chat(
+    cx: &mut TestAppContext,
+) {
+    let (t, cx) = Fixture::open(cx);
+    let b = t.saved_chat(cx);
+    let unsaved_id = t.app.update(cx, |app, cx| {
+        let id = app.session_id.clone();
+        assert!(!app.is_saved(&id));
+        app.switch_model("mock/unsaved-model", cx);
+        app.switch_effort("medium", cx);
+        assert_eq!(after_commands(&app.session), id);
+        id
+    });
+    t.go(&b, cx);
+    t.app.read_with(cx, |app, _| {
+        assert!(app.parked(&unsaved_id).is_none());
+    });
+    assert!(session::Session::load(&unsaved_id).is_err());
+}

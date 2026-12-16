@@ -251,6 +251,7 @@ while True:
                 "nextCursor": None,
             }})
     elif method == "thread/start":
+        bridge = params.get("config", {}).get("mcp_servers", {}).get("agentex", {}).get("url")
         threads += 1
         tid = f"th{threads}"
         send({"id": rid, "result": {
@@ -411,10 +412,14 @@ while True:
                                           "error": {"message": "fixture failure"}},
             })
         elif text.startswith("mcp:"):
-            scenario = text[4:]
+            scenario = text.splitlines()[0][4:]
             server, tool, args = "agentex", "start_worktree", {"issue": 346, "prompt": "fix it"}
             if scenario == "external":
                 server, tool, args = "docs", "search", {"q": "codex"}
+            elif scenario == "lookalike":
+                tool = "start.worktree"
+            elif scenario == "invalid":
+                args["issue"] = 0
             request = {
                 "threadId": tid, "turnId": turn_id, "serverName": server, "environmentId": None,
                 "mode": "form", "message": f"Run {tool}?",
@@ -422,7 +427,9 @@ while True:
                 "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": tool,
                           "tool_params": args, "persist": "session"},
             }
-            if scenario == "url":
+            if scenario == "uncorrelated":
+                request["turnId"] = None
+            elif scenario == "url":
                 request.update(mode="url", url="https://example.org", elicitationId="1")
                 del request["requestedSchema"]
             elif scenario == "fields":
@@ -437,6 +444,17 @@ while True:
                 request["turnId"] = "another-turn"
             result = server_request("mcpServer/elicitation/request", request)
             if result.get("action") == "accept":
+                if scenario == "local":
+                    from http.client import HTTPConnection
+                    from urllib.parse import urlsplit
+                    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                       "params": {"name": tool, "arguments": args}}).encode()
+                    url = urlsplit(bridge)
+                    conn = HTTPConnection(url.netloc, timeout=5)
+                    conn.request("POST", url.path, body, {"Content-Type": "application/json"})
+                    response = json.load(conn.getresponse())
+                    conn.close()
+                    assert "no repository" in response["result"]["content"][0]["text"]
                 log({"method": "simulated/run", "params": args})
             notify("turn/completed", {
                 "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "completed"},

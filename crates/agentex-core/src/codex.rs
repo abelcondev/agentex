@@ -1867,6 +1867,10 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Value {
+        use crate::agent::Verdict;
+        use crate::permissions::Behavior;
+        use crate::start_worktree::TOOL;
+
         let thread = &self.codex.as_ref().expect("running").thread;
         // turnId is nullable when app-server cannot correlate an elicitation.
         if params["threadId"] != *thread
@@ -1902,17 +1906,47 @@ impl Agent {
         let name = crate::mcp::tool_name(server, tool);
         let input = &meta["tool_params"];
         self.sync_mode();
-        if let crate::agent::Verdict::Deny(note) = self.verdict(&name, input) {
+
+        let verdict = self.verdict(&name, input);
+        if let Verdict::Deny(note) = verdict {
             return cancel_elicitation(tx, &note);
         }
         if cancel.is_cancelled() {
             return cancel_elicitation(tx, "turn interrupted");
         }
+        // MCP display names are lossy. Only trust the exact tool on the
+        // bridge configured for this engine and still owned by this chat.
+        if self.mode == Mode::Bypass
+            && server == crate::bridge::SERVER
+            && tool == TOOL
+            && self.local_read_only()
+            && self.bridge_url().is_some_and(|url| {
+                self.codex.as_ref().expect("running").bridge.as_ref() == Some(&url)
+            })
+        {
+            let local = self.verdict(TOOL, input);
+            if let Verdict::Deny(note) = local {
+                return cancel_elicitation(tx, &note);
+            }
+            // Local Chat can otherwise allow calls even under an ask rule.
+            let ask = [name.as_str(), TOOL].iter().any(|tool| {
+                self.permissions
+                    .matches(Behavior::Ask, tool, input, &self.cwd)
+            });
+            if matches!((verdict, local), (Verdict::Allow, Verdict::Allow))
+                && !ask
+                && params["turnId"].is_string()
+                && params["environmentId"].is_null()
+                && crate::start_worktree::parse(input).is_ok()
+            {
+                return json!({"action":"accept","content":{},"_meta":null});
+            }
+        }
         let mut summary = format!("{server} / {tool} — {message}");
         if !input.is_null() {
             summary.push_str(&format!(" {input}"));
         }
-        // A grant in agentex never answers a separate Codex challenge.
+        // All other Codex challenges still require a one-time decision.
         let (reply, rx) = oneshot::channel();
         let _ = tx.send(AgentEvent::PermissionRequest {
             tool: name,
