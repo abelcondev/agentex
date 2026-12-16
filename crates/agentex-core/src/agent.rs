@@ -651,7 +651,7 @@ impl Agent {
         Session {
             id: self.session_id.clone(),
             cwd: self.cwd.clone(),
-            title: self.title.clone().unwrap_or_else(|| self.derived_title()),
+            title: self.resolved_title().into_owned(),
             custom_title: self.title.clone(),
             provider: self.provider.name.clone(),
             model: self.provider.model.clone(),
@@ -669,9 +669,35 @@ impl Agent {
         }
     }
 
-    /// The title from the first prompt, kept across compaction.
-    fn derived_title(&self) -> String {
-        session::derived_title(&self.history, &self.compacted_title)
+    pub(crate) fn session_ref(&self) -> session::SessionRef<'_> {
+        session::SessionRef {
+            id: &self.session_id,
+            cwd: &self.cwd,
+            title: self.resolved_title(),
+            custom_title: self.title.as_deref(),
+            provider: &self.provider.name,
+            model: &self.provider.model,
+            effort: self.provider.effort.as_deref(),
+            mode: self.mode,
+            pre_plan_mode: (self.mode == Mode::Plan).then_some(self.pre_plan_mode),
+            created_at: self.created_at,
+            updated_at: session::now_ms(),
+            usage: self.usage,
+            history: &self.history,
+            checkpoints: &self.checkpoints,
+            rewind_notices: &self.rewind_notices,
+            todos: &self.state.todos,
+            engine_session: self.engine_session.as_deref(),
+        }
+    }
+
+    /// The custom title if set, otherwise the title derived from the first
+    /// prompt (kept across compaction).
+    fn resolved_title(&self) -> std::borrow::Cow<'_, str> {
+        match &self.title {
+            Some(title) => std::borrow::Cow::Borrowed(title.as_str()),
+            None => session::derived_title_cow(&self.history, &self.compacted_title),
+        }
     }
 
     /// Saves the session; empty conversations are not written, nor is one
@@ -680,7 +706,7 @@ impl Agent {
         if self.closing.load(Ordering::SeqCst) || self.history.is_empty() {
             return Ok(());
         }
-        self.to_session().save()
+        self.session_ref().save()
     }
 
     fn rename(&mut self, id: &str, title: String) -> anyhow::Result<()> {
@@ -3760,5 +3786,134 @@ mod tests {
         let after = Session::load(&id).unwrap();
         assert_eq!(after.model, "new-model");
         assert_eq!(after.effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn agent_session_ref_matches_to_session_and_respects_closing_and_titles() {
+        session::test_data_dir();
+        let mut provider = ProviderConfig::new(
+            "anthropic",
+            crate::config::ApiKind::Anthropic,
+            "http://unused",
+            "claude",
+        );
+        provider.effort = Some("medium".into());
+        let mut agent = Agent::new(provider, PathBuf::from("/tmp/proj"));
+        agent.mode = Mode::Plan;
+        agent.pre_plan_mode = Mode::AcceptEdits;
+        agent.engine_session = Some("eng-42".into());
+        agent.history = vec![Message::user_text("  first\nline  "), assistant(&["reply"])];
+        agent
+            .checkpoints
+            .push(checkpoint::Checkpoint::new(1, "first line", 0));
+        agent.rewind_notices.push("notice".into());
+
+        // Compare borrowed SessionRef JSON with owned Session JSON (aligned timestamp).
+        let mut owned = agent.to_session();
+        let mut borrowed = agent.session_ref();
+        owned.updated_at = 12345;
+        borrowed.updated_at = 12345;
+        assert_eq!(
+            serde_json::to_vec(&borrowed).unwrap(),
+            serde_json::to_vec(&owned).unwrap()
+        );
+        assert_eq!(borrowed.title, "first line");
+        assert_eq!(borrowed.custom_title, None);
+
+        // Compacted title is preserved when history starts with a compaction summary.
+        agent.compacted_title = "original prompt".into();
+        agent.history = vec![
+            Message::user_text(format!("{}\n\nsummary", crate::compact::SUMMARY_MARKER)),
+            Message::user_text("follow up"),
+        ];
+        assert_eq!(agent.session_ref().title, "original prompt");
+        assert_eq!(agent.to_session().title, "original prompt");
+
+        // Custom title overrides derived/compacted title.
+        agent.title = Some("Custom Name".into());
+        assert_eq!(agent.session_ref().title, "Custom Name");
+        assert_eq!(agent.session_ref().custom_title, Some("Custom Name"));
+
+        // Closing prevents save from writing.
+        agent.closing.store(true, Ordering::SeqCst);
+        let id = agent.session_id.clone();
+        let file = session::sessions_dir().join(format!("{id}.json"));
+        agent.save().unwrap();
+        assert!(!file.exists(), "closing agent must not write session file");
+    }
+
+    #[test]
+    fn fork_and_rewind_persist_expected_sessions_with_borrowed_saves() {
+        session::test_data_dir();
+        let work = std::env::temp_dir().join(format!("agentex-fork-rewind-{}", session::new_id()));
+        std::fs::create_dir_all(&work).unwrap();
+        let tracked = work.join("file.txt");
+        std::fs::write(&tracked, "v2").unwrap();
+
+        let provider = ProviderConfig::new(
+            "mock",
+            crate::config::ApiKind::Anthropic,
+            "http://unused",
+            "mock-model",
+        );
+        let mut agent = Agent::new(provider, work.clone());
+        agent.history = vec![
+            Message::user_text("first prompt"),
+            assistant(&["first answer"]),
+            Message::user_text("second prompt"),
+            assistant(&["second answer"]),
+        ];
+        let mut cp1 = checkpoint::Checkpoint::new(1, "first prompt", 0);
+        cp1.files.push(checkpoint::FileSnapshot {
+            path: tracked.clone(),
+            before: checkpoint::Before::Content("v0".into()),
+        });
+        let mut cp2 = checkpoint::Checkpoint::new(2, "second prompt", 2);
+        cp2.files.push(checkpoint::FileSnapshot {
+            path: tracked.clone(),
+            before: checkpoint::Before::Content("v1".into()),
+        });
+        agent.checkpoints = vec![cp1, cp2];
+
+        // Fork from before checkpoint 2.
+        let parent_id = agent.session_id.clone();
+        let fork_ev = agent.fork(Some(2)).unwrap();
+        let fork_id = match fork_ev {
+            AgentEvent::Forked {
+                parent, session_id, ..
+            } => {
+                assert_eq!(parent, parent_id);
+                session_id
+            }
+            _ => panic!("expected AgentEvent::Forked"),
+        };
+
+        let parent_saved = Session::load(&parent_id).unwrap();
+        assert_eq!(parent_saved.history.len(), 4);
+        assert_eq!(parent_saved.checkpoints.len(), 2);
+
+        let fork_saved = Session::load(&fork_id).unwrap();
+        assert_eq!(fork_saved.history.len(), 2);
+        assert_eq!(fork_saved.checkpoints.len(), 1);
+        assert_eq!(fork_saved.rewind_notices.len(), 1);
+        assert_eq!(fork_saved.title, "first prompt");
+
+        // Code-only rewind on the fork restores the file, keeps history, and persists notice.
+        agent.rewind(1, checkpoint::Scope::Code).unwrap();
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "v0");
+        let after_code_rewind = Session::load(&fork_id).unwrap();
+        assert_eq!(after_code_rewind.history.len(), 2);
+        assert_eq!(after_code_rewind.rewind_notices.len(), 2);
+
+        // Conversation + code rewind to checkpoint 1 empties history and removes the file.
+        std::fs::write(&tracked, "v3").unwrap();
+        agent.rewind(1, checkpoint::Scope::Both).unwrap();
+        assert_eq!(std::fs::read_to_string(&tracked).unwrap(), "v0");
+        assert!(
+            Session::load(&fork_id).is_err(),
+            "rewinding all history should remove the session file"
+        );
+
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

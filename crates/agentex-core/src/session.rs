@@ -4,7 +4,9 @@
 //! History is stored exactly as it was sent, including thinking blocks and
 //! their signatures, so a resumed conversation replays byte-for-byte.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,6 +58,37 @@ pub struct Session {
     /// session that runs on one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_session: Option<String>,
+}
+
+/// Borrowed view of a [`Session`] for zero-copy serialization during saves.
+///
+/// Field names, order, and `skip_serializing_if` attributes must match
+/// [`Session`] so both serialize to identical JSON.
+#[derive(Debug, Serialize)]
+pub(crate) struct SessionRef<'a> {
+    pub id: &'a str,
+    pub cwd: &'a Path,
+    pub title: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<&'a str>,
+    pub provider: &'a str,
+    pub model: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<&'a str>,
+    pub mode: Mode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_plan_mode: Option<Mode>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub usage: Usage,
+    pub history: &'a [Message],
+    pub checkpoints: &'a [Checkpoint],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub rewind_notices: &'a [String],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub todos: &'a [Todo],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_session: Option<&'a str>,
 }
 
 /// A session without its history, for listings.
@@ -149,10 +182,14 @@ pub fn is_compacted(history: &[Message]) -> bool {
 /// The title of `history`: after compaction the first prompt is gone, so it
 /// is `before` (the title the session had), when there is one.
 pub fn derived_title(history: &[Message], before: &str) -> String {
+    derived_title_cow(history, before).into_owned()
+}
+
+pub(crate) fn derived_title_cow<'a>(history: &[Message], before: &'a str) -> Cow<'a, str> {
     if is_compacted(history) && !before.is_empty() {
-        before.to_string()
+        Cow::Borrowed(before)
     } else {
-        title_from(history)
+        Cow::Owned(title_from(history))
     }
 }
 
@@ -172,27 +209,95 @@ pub fn title_from(history: &[Message]) -> String {
             _ => None,
         })
         .unwrap_or_default();
-    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match line.char_indices().nth(80) {
-        Some((i, _)) => format!("{}…", &line[..i]),
-        None => line,
+    let mut out = String::new();
+    let mut chars = 0usize;
+    for word in text.split_whitespace() {
+        if chars > 0 {
+            if chars == 80 {
+                out.push('…');
+                return out;
+            }
+            out.push(' ');
+            chars += 1;
+        }
+        for ch in word.chars() {
+            if chars == 80 {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            chars += 1;
+        }
     }
+    out
 }
 
-impl Session {
-    /// Writes the session atomically (temp file + rename).
-    pub fn save(&self) -> Result<()> {
-        let path = path_for(&self.id)?;
+const SAVE_BUFFER_BYTES: usize = 64 * 1024;
+
+impl SessionRef<'_> {
+    /// Writes the session atomically (temp file + rename) without cloning
+    /// history/checkpoints or buffering the entire JSON in memory.
+    pub(crate) fn save(&self) -> Result<()> {
+        let path = path_for(self.id)?;
+        self.save_to_path(&path)
+    }
+
+    fn save_to_path(&self, path: &Path) -> Result<()> {
         let dir = path.parent().expect("sessions dir");
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         // Unique per write, so two saves at once never share a temp file.
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path.with_extension(format!("json.{}-{n}.tmp", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_vec(self)?)
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("writing {}", path.display()))?;
+        let write_result = (|| -> Result<()> {
+            let file = std::fs::File::create(&tmp)
+                .with_context(|| format!("creating {}", tmp.display()))?;
+            let mut writer = std::io::BufWriter::with_capacity(SAVE_BUFFER_BYTES, file);
+            serde_json::to_writer(&mut writer, self)
+                .with_context(|| format!("serializing {}", path.display()))?;
+            writer
+                .flush()
+                .with_context(|| format!("writing {}", tmp.display()))?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("writing {}", path.display()));
+        }
         Ok(())
+    }
+}
+
+impl Session {
+    pub(crate) fn as_ref(&self) -> SessionRef<'_> {
+        SessionRef {
+            id: &self.id,
+            cwd: &self.cwd,
+            title: Cow::Borrowed(&self.title),
+            custom_title: self.custom_title.as_deref(),
+            provider: &self.provider,
+            model: &self.model,
+            effort: self.effort.as_deref(),
+            mode: self.mode,
+            pre_plan_mode: self.pre_plan_mode,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            usage: self.usage,
+            history: &self.history,
+            checkpoints: &self.checkpoints,
+            rewind_notices: &self.rewind_notices,
+            todos: &self.todos,
+            engine_session: self.engine_session.as_deref(),
+        }
+    }
+
+    /// Writes the session atomically (temp file + rename).
+    pub fn save(&self) -> Result<()> {
+        self.as_ref().save()
     }
 
     pub fn load(id: &str) -> Result<Self> {
@@ -555,5 +660,243 @@ mod tests {
         assert!(!saved.contains("coordinated") && !saved.contains("workspace"));
         let meta: SessionMeta = serde_json::from_str(json).unwrap();
         assert_eq!(meta.id, "s1");
+    }
+
+    #[test]
+    fn old_minimal_session_loads_and_round_trips() {
+        test_data_dir();
+        let id = new_id();
+        let path = path_for(&id).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Minimal legacy payload: omits title, custom_title, effort,
+        // pre_plan_mode, usage, rewind_notices, todos, engine_session, and
+        // optional checkpoint arrays.
+        let legacy = serde_json::json!({
+            "id": id,
+            "cwd": "/tmp/legacy",
+            "provider": "anthropic",
+            "model": "claude-3",
+            "mode": "default",
+            "created_at": 100,
+            "updated_at": 200,
+            "history": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+            "checkpoints": [{"id": 1, "prompt": "hello", "created_at": 100, "message_index": 0}]
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+
+        let loaded = Session::load(&id).unwrap();
+        assert_eq!(loaded.id, id);
+        assert_eq!(loaded.title, "");
+        assert_eq!(loaded.custom_title, None);
+        assert_eq!(loaded.effort, None);
+        assert_eq!(loaded.pre_plan_mode, None);
+        assert_eq!(loaded.history.len(), 1);
+        assert_eq!(loaded.checkpoints.len(), 1);
+        assert!(loaded.checkpoints[0].files.is_empty());
+        assert!(loaded.checkpoints[0].untracked.is_empty());
+
+        loaded.save().unwrap();
+        let reloaded = Session::load(&id).unwrap();
+        assert_eq!(
+            serde_json::to_value(&reloaded).unwrap(),
+            serde_json::to_value(&loaded).unwrap()
+        );
+    }
+
+    #[test]
+    fn session_ref_serializes_identically_to_session() {
+        use crate::checkpoint::{Before, FileSnapshot};
+        use crate::tools::Todo;
+
+        let mut cp = Checkpoint::new(1, "fix bug", 0);
+        cp.files.push(FileSnapshot {
+            path: PathBuf::from("/tmp/proj/a.rs"),
+            before: Before::Missing,
+        });
+        cp.files.push(FileSnapshot {
+            path: PathBuf::from("/tmp/proj/b.rs"),
+            before: Before::Content("old".into()),
+        });
+        cp.files.push(FileSnapshot {
+            path: PathBuf::from("/tmp/proj/c.bin"),
+            before: Before::Unavailable("binary".into()),
+        });
+        cp.untracked.push("bash: cargo test".into());
+
+        let full = Session {
+            id: "s-full".into(),
+            cwd: PathBuf::from("/tmp/proj"),
+            title: "Custom".into(),
+            custom_title: Some("Custom".into()),
+            provider: "anthropic".into(),
+            model: "claude".into(),
+            effort: Some("high".into()),
+            mode: Mode::Plan,
+            pre_plan_mode: Some(Mode::AcceptEdits),
+            created_at: 10,
+            updated_at: 20,
+            usage: Usage {
+                input_tokens: 100,
+                output_tokens: 50,
+                cache_read_tokens: 25,
+            },
+            history: vec![
+                Message::user_text("fix bug"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![
+                        Block::Thinking {
+                            thinking: "plan".into(),
+                            signature: Some("sig".into()),
+                        },
+                        Block::Text {
+                            text: "done".into(),
+                        },
+                    ],
+                },
+            ],
+            checkpoints: vec![cp],
+            rewind_notices: vec!["rewound".into()],
+            todos: vec![Todo {
+                content: "ship it".into(),
+                status: "in_progress".into(),
+            }],
+            engine_session: Some("eng-1".into()),
+        };
+        assert_eq!(
+            serde_json::to_vec(&full.as_ref()).unwrap(),
+            serde_json::to_vec(&full).unwrap()
+        );
+
+        let minimal = Session {
+            id: "s-min".into(),
+            cwd: PathBuf::from("/tmp/proj"),
+            title: String::new(),
+            custom_title: None,
+            provider: "openai".into(),
+            model: "gpt".into(),
+            effort: None,
+            mode: Mode::Default,
+            pre_plan_mode: None,
+            created_at: 1,
+            updated_at: 2,
+            usage: Usage::default(),
+            history: Vec::new(),
+            checkpoints: Vec::new(),
+            rewind_notices: Vec::new(),
+            todos: Vec::new(),
+            engine_session: None,
+        };
+        let min_bytes = serde_json::to_vec(&minimal.as_ref()).unwrap();
+        assert_eq!(min_bytes, serde_json::to_vec(&minimal).unwrap());
+        let min_str = String::from_utf8(min_bytes).unwrap();
+        for omitted in [
+            "custom_title",
+            "effort",
+            "pre_plan_mode",
+            "rewind_notices",
+            "todos",
+            "engine_session",
+        ] {
+            assert!(!min_str.contains(omitted), "unexpected key {omitted}");
+        }
+    }
+
+    #[test]
+    fn title_from_truncates_at_80_chars_and_collapses_whitespace() {
+        let exact_80 = "a".repeat(80);
+        assert_eq!(title_from(&[Message::user_text(&exact_80)]), exact_80);
+
+        let over_80 = format!("{}b", "a".repeat(80));
+        assert_eq!(
+            title_from(&[Message::user_text(&over_80)]),
+            format!("{}…", "a".repeat(80))
+        );
+
+        // 80 chars followed by whitespace and another word must truncate with ellipsis.
+        let space_at_80 = format!("{} next", "a".repeat(80));
+        assert_eq!(
+            title_from(&[Message::user_text(&space_at_80)]),
+            format!("{}…", "a".repeat(80))
+        );
+
+        // Multi-byte UTF-8 characters are counted by char, not byte.
+        let multibyte = "é".repeat(81);
+        assert_eq!(
+            title_from(&[Message::user_text(&multibyte)]),
+            format!("{}…", "é".repeat(80))
+        );
+
+        // Large prompt with excess whitespace.
+        let huge = format!("  hello\n\tworld  {}", "x ".repeat(10_000));
+        let title = title_from(&[Message::user_text(&huge)]);
+        assert_eq!(title.chars().count(), 81);
+        assert!(title.starts_with("hello world x "));
+        assert!(title.ends_with('…'));
+    }
+
+    #[test]
+    fn interrupted_write_preserves_previous_session_and_cleans_up_temp_file() {
+        let dir = test_data_dir().join(format!("interrupted-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s1.json");
+
+        let mut s = Session {
+            id: "s1".into(),
+            cwd: PathBuf::from("/tmp/proj"),
+            title: "v1".into(),
+            custom_title: None,
+            provider: "mock".into(),
+            model: "m".into(),
+            effort: None,
+            mode: Mode::Default,
+            pre_plan_mode: None,
+            created_at: 1,
+            updated_at: 10,
+            usage: Usage::default(),
+            history: vec![Message::user_text("v1")],
+            checkpoints: Vec::new(),
+            rewind_notices: Vec::new(),
+            todos: Vec::new(),
+            engine_session: None,
+        };
+        s.as_ref().save_to_path(&path).unwrap();
+
+        // Simulate a crashed writer that left a half-written temp file next to s1.json.
+        let partial_tmp = dir.join("s1.json.9999-0.tmp");
+        std::fs::write(&partial_tmp, r#"{"id":"s1","history":[{"role":"us"#).unwrap();
+
+        let mut index = SessionIndex::new();
+        let metas = index.refresh_in(&dir);
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].title, "v1");
+        let loaded: Session =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(loaded.title, "v1");
+
+        // A subsequent atomic save replaces s1.json cleanly.
+        s.title = "v2".into();
+        s.updated_at = 20;
+        s.as_ref().save_to_path(&path).unwrap();
+        let metas = index.refresh_in(&dir);
+        assert_eq!(metas.len(), 1);
+        assert_eq!(metas[0].title, "v2");
+
+        // A failed rename (destination is a directory) removes its temp file.
+        let blocked = dir.join("blocked.json");
+        std::fs::create_dir_all(&blocked).unwrap();
+        s.id = "blocked".into();
+        assert!(s.as_ref().save_to_path(&blocked).is_err());
+        let leftover_blocked_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("blocked.json."))
+            .collect();
+        assert!(
+            leftover_blocked_tmps.is_empty(),
+            "failed save left temp files behind: {leftover_blocked_tmps:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
