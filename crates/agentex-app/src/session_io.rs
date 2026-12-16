@@ -86,7 +86,7 @@ impl AgentexApp {
     pub(crate) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
         // First turns must be selectable even before the worker starts.
         let list = std::mem::take(&mut self.sessions);
-        self.merge_sessions(list);
+        self.merge_sessions(self.titles.revision(), list);
         let Some(scanner) = self.session_io.scanner.take() else {
             self.session_io.dirty = true;
             return;
@@ -95,6 +95,7 @@ impl AgentexApp {
     }
 
     fn scan_sessions(&mut self, mut scanner: Scanner, cx: &mut Context<Self>) {
+        let revision = self.titles.revision();
         let folders = std::iter::once(self.cwd.clone())
             .chain(self.parked.iter().map(|c| c.cwd.clone()))
             .collect();
@@ -112,14 +113,14 @@ impl AgentexApp {
                     return;
                 }
                 app.session_io.scanner = Some(scanner);
-                app.apply_snapshot(snapshot, cx);
+                app.apply_snapshot(revision, snapshot, cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+    fn apply_snapshot(&mut self, revision: u64, snapshot: Snapshot, cx: &mut Context<Self>) {
         let latest = std::mem::take(&mut self.session_io.latest);
         let target = latest.then(|| {
             snapshot
@@ -130,7 +131,7 @@ impl AgentexApp {
         });
         self.worktrees = snapshot.worktrees;
         self.project_hidden = snapshot.hidden;
-        self.merge_sessions(snapshot.saved);
+        self.merge_sessions(revision, snapshot.saved);
         if std::mem::take(&mut self.session_io.startup) {
             let cwd = self.cwd.clone();
             self.unhide_project(&cwd, cx);
@@ -159,6 +160,7 @@ impl AgentexApp {
             return;
         }
         self.session_io.reading = true;
+        let revision = self.titles.revision();
         let id = id.to_owned();
         let task = cx.background_executor().spawn(async move {
             let result = Session::load(&id);
@@ -171,7 +173,8 @@ impl AgentexApp {
                 let Some(wanted) = app.session_io.wanted.take() else {
                     return;
                 };
-                if wanted != id {
+                // An inactive rename can replace the file during this read.
+                if wanted != id || revision != app.titles.revision() {
                     app.request_history(&wanted, cx);
                     return;
                 }
