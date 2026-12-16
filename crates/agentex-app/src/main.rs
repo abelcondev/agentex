@@ -796,9 +796,12 @@ impl AgentexApp {
     /// Parks the conversation just left, with its draft, if it still works;
     /// else ends it, and its draft waits under `key`.
     fn leave(&mut self, mut old: Conv, key: draft::DraftKey, draft: draft::Draft) {
-        // Reopening from disk before a queued rename finishes would start
-        // a second agent with the old title.
-        if old.busy() || self.titles.pending(&old.session_id) {
+        // Reopening from disk before a queued rename or provider save finishes
+        // would start a second agent with stale metadata.
+        let saving_provider = old.session.provider_save_pending()
+            && (self.is_saved(&old.session_id)
+                || old.items.iter().any(|i| matches!(i, Item::User { .. })));
+        if old.busy() || self.titles.pending(&old.session_id) || saving_provider {
             old.restore_input = draft.content;
             old.attachments = draft.images;
             self.parked.push(old);
