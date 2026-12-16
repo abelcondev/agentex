@@ -1,6 +1,6 @@
 //! What runs in the background of a session, for a UI to list and stop:
 //! shells started with `run_in_background`, and the background tasks of
-//! Claude Code itself (its subagents and workflows among them).
+//! Claude Code and Codex (including read-only subagent activity).
 //! See [`crate::SessionHandle::tasks`].
 //!
 //! With `AGENTEX_DEBUG_TASKS` set, [`debug_tasks!`] prints what a run and a
@@ -79,6 +79,12 @@ pub struct TaskInfo {
 }
 
 impl TaskInfo {
+    /// Whether [`crate::SessionHandle::stop_task`] can stop this task.
+    /// Codex subagents are observable but have no per-agent stop RPC.
+    pub fn can_stop(&self) -> bool {
+        self.running && !self.id.starts_with("codex:agent:")
+    }
+
     /// Whether it ended badly: a failed agent, a shell that exited non-zero.
     pub fn failed(&self) -> bool {
         if self.running {

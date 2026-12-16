@@ -11,6 +11,8 @@
 //! The model, effort, approval policy, sandbox policy and plan mode are passed
 //! on each `turn/start`; a saved session is reopened with `thread/resume`.
 
+pub(crate) mod background;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -558,6 +560,28 @@ fn summarize_permissions(params: &Value) -> String {
     }
 }
 
+/// How long we wait for an in-flight `thread/backgroundTerminals/list` at turn
+/// end or resume before moving on.
+const BG_LIST_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often an idle Codex session refreshes live background terminals so
+/// terminals that exit on their own between turns transition out of running.
+const TERMINAL_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+struct PendingList {
+    req_id: u64,
+    accumulated: Vec<background::BackgroundTerminal>,
+}
+
+/// Non-blocking state for `thread/backgroundTerminals/{list,terminate}` RPCs.
+#[derive(Default)]
+struct BackgroundSync {
+    pending_list: Option<PendingList>,
+    refresh_queued: bool,
+    pending_terminates: HashMap<u64, String>,
+    unsupported: bool,
+}
+
 /// A running `codex app-server` process and its thread.
 pub struct Engine {
     client: acp::Client,
@@ -576,6 +600,7 @@ pub struct Engine {
     /// Last cumulative thread token usage reported by `thread/tokenUsage/updated`,
     /// so we add only deltas to `Agent::usage`.
     last_total_usage: Usage,
+    bg_sync: BackgroundSync,
 }
 
 impl Engine {
@@ -658,9 +683,157 @@ impl Engine {
                 default_model,
                 in_plan_collab: mode == Mode::Plan,
                 last_total_usage: Usage::default(),
+                bg_sync: BackgroundSync::default(),
             },
             resumed,
         ))
+    }
+
+    /// Sends a non-blocking `thread/backgroundTerminals/list` request if one is
+    /// not already in flight; otherwise queues a follow-up refresh.
+    async fn request_background_terminals(&mut self) {
+        if self.bg_sync.unsupported {
+            return;
+        }
+        if self.bg_sync.pending_list.is_some() {
+            self.bg_sync.refresh_queued = true;
+            return;
+        }
+        if let Ok(req_id) = self
+            .client
+            .send_request(
+                "thread/backgroundTerminals/list",
+                json!({ "threadId": self.thread }),
+            )
+            .await
+        {
+            self.bg_sync.pending_list = Some(PendingList {
+                req_id,
+                accumulated: Vec::new(),
+            });
+        }
+    }
+
+    /// Sends a non-blocking `thread/backgroundTerminals/terminate` request for
+    /// one process on this thread.
+    async fn request_terminate_terminal(&mut self, req: background::StopTerminal) {
+        if req.thread != self.thread || self.bg_sync.unsupported {
+            return;
+        }
+        if let Ok(req_id) = self
+            .client
+            .send_request(
+                "thread/backgroundTerminals/terminate",
+                json!({ "threadId": req.thread, "processId": req.process_id }),
+            )
+            .await
+        {
+            self.bg_sync
+                .pending_terminates
+                .insert(req_id, req.process_id);
+        }
+    }
+
+    /// Handles a JSON-RPC response if it belongs to a pending background
+    /// terminal `list` or `terminate` request.
+    async fn handle_background_response(
+        &mut self,
+        id: u64,
+        result: Result<Value, acp::RpcError>,
+        bg: &background::Background,
+    ) -> bool {
+        if self
+            .bg_sync
+            .pending_list
+            .as_ref()
+            .is_some_and(|p| p.req_id == id)
+        {
+            let mut pending = self.bg_sync.pending_list.take().unwrap();
+            match result {
+                Ok(resp) => {
+                    pending
+                        .accumulated
+                        .extend(background::BackgroundTerminal::parse_list(&resp["data"]));
+                    if let Some(cursor) = resp["nextCursor"].as_str().filter(|s| !s.is_empty()) {
+                        if let Ok(req_id) = self
+                            .client
+                            .send_request(
+                                "thread/backgroundTerminals/list",
+                                json!({ "threadId": self.thread, "cursor": cursor }),
+                            )
+                            .await
+                        {
+                            self.bg_sync.pending_list = Some(PendingList {
+                                req_id,
+                                accumulated: pending.accumulated,
+                            });
+                            return true;
+                        }
+                    } else {
+                        bg.reconcile_terminals(&self.thread, &pending.accumulated);
+                    }
+                    if std::mem::take(&mut self.bg_sync.refresh_queued) {
+                        self.request_background_terminals().await;
+                    }
+                }
+                Err(err) => {
+                    if err.code == acp::METHOD_NOT_FOUND {
+                        self.bg_sync.unsupported = true;
+                    }
+                    self.bg_sync.refresh_queued = false;
+                }
+            }
+            return true;
+        }
+        if let Some(process_id) = self.bg_sync.pending_terminates.remove(&id) {
+            match result {
+                Ok(resp) if resp["terminated"].as_bool() == Some(true) => {
+                    bg.mark_terminal_stopped(&self.thread, &process_id);
+                }
+                Err(err) if err.code == acp::METHOD_NOT_FOUND => {
+                    self.bg_sync.unsupported = true;
+                }
+                _ => {}
+            }
+            self.request_background_terminals().await;
+            return true;
+        }
+        false
+    }
+
+    /// Ensures one fresh `thread/backgroundTerminals/list` round-trip finishes
+    /// (best-effort, bounded by [`BG_LIST_TIMEOUT`]).
+    async fn flush_background_terminals(&mut self, bg: &background::Background) {
+        if self.bg_sync.unsupported {
+            return;
+        }
+        self.request_background_terminals().await;
+        let deadline = tokio::time::Instant::now() + BG_LIST_TIMEOUT;
+        while self.bg_sync.pending_list.is_some() {
+            let msg = tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => break,
+                msg = self.client.next() => msg,
+            };
+            let Some(msg) = msg else {
+                break;
+            };
+            match msg {
+                Incoming::Response { id, result } => {
+                    self.handle_background_response(id, result, bg).await;
+                }
+                Incoming::Notification { method, params }
+                    if method == "item/commandExecution/outputDelta"
+                        && params["threadId"].as_str() == Some(self.thread.as_str()) =>
+                {
+                    if let (Some(id), Some(delta)) =
+                        (params["itemId"].as_str(), params["delta"].as_str())
+                    {
+                        bg.append_item_output(&self.thread, id, delta);
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -703,6 +876,73 @@ struct TurnState {
 }
 
 impl Agent {
+    fn drop_codex(&mut self) {
+        self.codex = None;
+        self.codex_state.background.forget_running();
+    }
+
+    /// Handles Codex background terminal stop requests, idle notifications,
+    /// periodic liveness refreshes while terminals are running, and process
+    /// exit while no turn is running.
+    pub(crate) async fn codex_idle(&mut self) {
+        let Some(engine) = self.codex.as_mut() else {
+            return std::future::pending().await;
+        };
+        let thread = engine.thread.clone();
+        let poll = self.codex_state.background.has_running_terminals(&thread)
+            && !engine.bg_sync.unsupported;
+        tokio::select! {
+            Some(req) = self.codex_state.stops.0.recv() => {
+                engine.request_terminate_terminal(req).await;
+            }
+            _ = tokio::time::sleep(TERMINAL_POLL_INTERVAL), if poll => {
+                engine.request_background_terminals().await;
+            }
+            msg = engine.client.next() => {
+                let Some(msg) = msg else {
+                    self.drop_codex();
+                    return;
+                };
+                match msg {
+                    Incoming::Response { id, result } => {
+                        engine
+                            .handle_background_response(id, result, &self.codex_state.background)
+                            .await;
+                    }
+                    Incoming::Notification { method, params } => {
+                        if params["threadId"].as_str() != Some(thread.as_str()) {
+                            return;
+                        }
+                        match method.as_str() {
+                            "item/commandExecution/outputDelta" => {
+                                if let (Some(id), Some(delta)) =
+                                    (params["itemId"].as_str(), params["delta"].as_str())
+                                {
+                                    self.codex_state
+                                        .background
+                                        .append_item_output(&thread, id, delta);
+                                }
+                            }
+                            "item/commandExecution/terminalInteraction" => {
+                                engine.request_background_terminals().await;
+                            }
+                            "thread/closed" => {
+                                self.codex_state.background.forget_running();
+                            }
+                            _ => {}
+                        }
+                    }
+                    Incoming::Request { id, .. } => {
+                        let _ = engine
+                            .client
+                            .respond_error(&id, acp::METHOD_NOT_FOUND, "not supported while idle")
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
     /// Runs one turn on Codex; see [`Agent::run_turn`].
     pub(crate) async fn run_codex(
         &mut self,
@@ -727,7 +967,7 @@ impl Agent {
             Ok(ok) => ok,
             Err(e) => {
                 let _ = tx.send(AgentEvent::Error(format!("{e:#}")));
-                self.codex = None;
+                self.drop_codex();
                 false
             }
         };
@@ -763,7 +1003,7 @@ impl Agent {
             };
             let Some(msg) = msg else {
                 let err = engine.client.stopped().await;
-                self.codex = None;
+                self.drop_codex();
                 return Err(err);
             };
             match msg {
@@ -832,7 +1072,7 @@ impl Agent {
             Ok(ok) => ok,
             Err(e) => {
                 let _ = tx.send(AgentEvent::Error(format!("{e:#}")));
-                self.codex = None;
+                self.drop_codex();
                 false
             }
         };
@@ -860,7 +1100,7 @@ impl Agent {
         if let Some(e) = self.codex.as_mut()
             && (e.client.exited() || e.mcp != mcp || e.bridge != bridge)
         {
-            self.codex = None;
+            self.drop_codex();
         }
         if self.codex.is_none() {
             let resume = self.engine_session.clone();
@@ -869,7 +1109,7 @@ impl Agent {
                 m => Some(m),
             };
             let local_read_only = self.local_read_only();
-            let (engine, resumed) = Engine::start(
+            let (mut engine, resumed) = Engine::start(
                 &self.provider.base_url,
                 &self.cwd,
                 mcp,
@@ -887,6 +1127,11 @@ impl Agent {
                         .into(),
                 ));
                 self.engine_session = None;
+                self.codex_state.background.clear();
+            } else if resumed {
+                engine
+                    .flush_background_terminals(&self.codex_state.background)
+                    .await;
             }
             self.codex = Some(engine);
         }
@@ -986,6 +1231,8 @@ impl Agent {
 
         let mut state = TurnState::default();
         let mut interrupted = false;
+        let background = background::Turn(self.codex_state.background.clone());
+        let mut saw_terminal_candidate = false;
         let mut interrupt_sent = false;
         let mut deadline: Option<tokio::time::Instant> = None;
 
@@ -1007,16 +1254,20 @@ impl Agent {
                     }
                     continue;
                 }
+                Some(req) = self.codex_state.stops.0.recv() => {
+                    engine.request_terminate_terminal(req).await;
+                    continue;
+                }
                 _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
                     if deadline.is_some() => {
-                    self.codex = None;
+                    self.drop_codex();
                     return Ok(false);
                 }
                 msg = engine.client.next() => msg,
             };
             let Some(msg) = msg else {
                 let err = engine.client.stopped().await;
-                self.codex = None;
+                self.drop_codex();
                 return Err(err);
             };
             match msg {
@@ -1043,10 +1294,66 @@ impl Agent {
                         return self.codex_finish_turn(&r["turn"], interrupted, tx);
                     }
                 }
-                Incoming::Response { .. } => {}
+                Incoming::Response { id, result } => {
+                    let engine = self.codex.as_mut().expect("running");
+                    engine
+                        .handle_background_response(id, result, &self.codex_state.background)
+                        .await;
+                }
                 Incoming::Notification { method, params } => {
                     if let Some(tid) = params["threadId"].as_str()
                         && tid != thread
+                    {
+                        continue;
+                    }
+                    if matches!(method.as_str(), "item/started" | "item/completed")
+                        && params["threadId"] == thread
+                        && let Some(turn) = state.turn_id.as_deref()
+                        && params["turnId"] == turn
+                    {
+                        background.observe(&thread, &params["item"]);
+                    }
+                    if method == "item/commandExecution/outputDelta"
+                        && params["threadId"] == thread
+                        && let (Some(id), Some(delta)) =
+                            (params["itemId"].as_str(), params["delta"].as_str())
+                    {
+                        self.codex_state
+                            .background
+                            .append_item_output(&thread, id, delta);
+                    }
+                    if method == "item/commandExecution/terminalInteraction"
+                        && params["threadId"] == thread
+                    {
+                        saw_terminal_candidate = true;
+                        let engine = self.codex.as_mut().expect("running");
+                        engine.request_background_terminals().await;
+                    }
+                    if method == "item/completed"
+                        && params["threadId"] == thread
+                        && params["item"]["type"] == "commandExecution"
+                    {
+                        if let (Some(id), Some(out)) = (
+                            params["item"]["id"].as_str(),
+                            params["item"]["aggregatedOutput"].as_str(),
+                        ) {
+                            self.codex_state
+                                .background
+                                .set_item_output(&thread, id, out);
+                        }
+                        if params["item"]["processId"]
+                            .as_str()
+                            .is_some_and(|s| !s.is_empty())
+                        {
+                            saw_terminal_candidate = true;
+                            let engine = self.codex.as_mut().expect("running");
+                            engine.request_background_terminals().await;
+                        }
+                    }
+                    if matches!(method.as_str(), "turn/started" | "turn/completed")
+                        && let (Some(active), Some(event)) =
+                            (state.turn_id.as_deref(), params["turn"]["id"].as_str())
+                        && active != event
                     {
                         continue;
                     }
@@ -1068,6 +1375,14 @@ impl Agent {
                             }
                         }
                         "turn/completed" => {
+                            if saw_terminal_candidate
+                                || self.codex_state.background.has_running_terminals(&thread)
+                            {
+                                let engine = self.codex.as_mut().expect("running");
+                                engine
+                                    .flush_background_terminals(&self.codex_state.background)
+                                    .await;
+                            }
                             return self.codex_finish_turn(&params["turn"], interrupted, tx);
                         }
                         _ => self.codex_notification(&method, &params, &mut state, tx),

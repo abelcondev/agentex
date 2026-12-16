@@ -6621,3 +6621,252 @@ async fn codex_signed_out_and_model_list() {
 
 #[path = "e2e/engine_behavior.rs"]
 mod engine_behavior;
+
+#[tokio::test]
+async fn codex_background_agents_are_read_only_and_scoped() {
+    use agentex_core::tasks::{MAX_TASK_OUTPUT, TaskKind};
+    let dir = TempDir::new();
+    let (session, mut rx) =
+        SessionHandle::spawn(&tokio::runtime::Handle::current(), fake_codex(&dir));
+    let mut changes = session.tasks_changes();
+    let output = session.tasks_output_changes();
+    session.send(Command::Prompt("slow-agents".into()));
+    tokio::time::timeout(Duration::from_secs(10), changes.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let tasks = session.tasks();
+    assert_eq!(tasks.len(), 1);
+    let task = &tasks[0];
+    assert_eq!(task.kind, TaskKind::Agent);
+    assert!(task.running && !task.can_stop());
+    assert!(!session.stop_task(&task.id));
+    assert!(!codex_calls(&dir).iter().any(|(m, _)| m == "turn/interrupt"));
+    session.cancel();
+    raw_events(&mut rx, 1).await;
+    assert!(session.tasks().is_empty());
+    assert!(changes.has_changed().unwrap());
+
+    session.send(Command::Prompt("agents-done".into()));
+    raw_events(&mut rx, 1).await;
+    let tasks = session.tasks();
+    assert_eq!(tasks.len(), 1);
+    let done = &tasks[0];
+    assert_eq!(done.title, "Review");
+    assert_eq!(done.status, "completed");
+    assert!(!done.running && done.output.is_empty());
+    assert!(output.has_changed().unwrap());
+    let message = session.task_output(&done.id).unwrap();
+    assert!(message.ends_with('!') && message.len() == MAX_TASK_OUTPUT - 1);
+}
+
+#[tokio::test]
+async fn codex_forgets_unfinished_agents_when_observation_ends() {
+    for prompt in ["agents", "agents-exit"] {
+        let dir = TempDir::new();
+        let (session, mut rx) =
+            SessionHandle::spawn(&tokio::runtime::Handle::current(), fake_codex(&dir));
+        let changes = session.tasks_changes();
+        session.send(Command::Prompt(prompt.into()));
+        raw_events(&mut rx, 1).await;
+        assert!(changes.has_changed().unwrap());
+        assert!(session.tasks().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn antigravity_execute_is_not_a_background_signal() {
+    let dir = TempDir::new();
+    let (session, mut rx) =
+        SessionHandle::spawn(&tokio::runtime::Handle::current(), fake_agy(&dir));
+    let changes = session.tasks_changes();
+    session.send(Command::Prompt("foreground".into()));
+    raw_events(&mut rx, 1).await;
+    assert!(!changes.has_changed().unwrap());
+    assert!(session.tasks().is_empty());
+    assert!(!session.stop_task("run"));
+    assert_eq!(session.task_output("run"), None);
+}
+
+#[tokio::test]
+async fn codex_background_terminals_list_output_stop_and_pagination() {
+    use agentex_core::tasks::{MAX_TASK_OUTPUT, TaskKind};
+    let dir = TempDir::new();
+    let (session, mut rx) =
+        SessionHandle::spawn(&tokio::runtime::Handle::current(), fake_codex(&dir));
+    let mut changes = session.tasks_changes();
+
+    session.send(Command::Prompt("bg-term-multi".into()));
+    raw_events(&mut rx, 1).await;
+    assert!(changes.has_changed().unwrap());
+    let _ = changes.borrow_and_update();
+
+    let tasks = session.tasks();
+    // Two paginated background terminals; foreground command with processId is excluded.
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    let t1 = tasks.iter().find(|t| t.title == "npm run dev").unwrap();
+    let t2 = tasks.iter().find(|t| t.title == "cargo watch").unwrap();
+    assert_eq!(t1.kind, TaskKind::Shell);
+    assert!(t1.running && t1.can_stop());
+    assert!(t2.running && t2.can_stop());
+    assert!(t1.id.starts_with("codex:terminal:"));
+    assert!(t1.output.is_empty());
+
+    let out = session.task_output(&t1.id).unwrap();
+    assert!(out.ends_with("ready\n"));
+    assert!(out.len() <= MAX_TASK_OUTPUT);
+
+    // Stopping one terminal while idle uses thread/backgroundTerminals/terminate,
+    // never turn/interrupt, and leaves the other terminal running.
+    assert!(session.stop_task(&t1.id));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            changes.changed().await.unwrap();
+            let now = session.tasks();
+            if now.iter().any(|t| t.id == t1.id && !t.running) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let after_stop = session.tasks();
+    let stopped = after_stop.iter().find(|t| t.id == t1.id).unwrap();
+    let still_running = after_stop.iter().find(|t| t.id == t2.id).unwrap();
+    assert!(!stopped.running && stopped.stopped() && !stopped.can_stop());
+    assert!(still_running.running && still_running.can_stop());
+    assert!(!codex_calls(&dir).iter().any(|(m, _)| m == "turn/interrupt"));
+    assert!(
+        codex_calls(&dir)
+            .iter()
+            .any(|(m, p)| m == "thread/backgroundTerminals/terminate" && p["processId"] == "proc-1")
+    );
+
+    // When the remaining terminal disappears from list, it transitions to completed.
+    session.send(Command::Prompt("bg-term-exit".into()));
+    raw_events(&mut rx, 1).await;
+    let after_exit = session.tasks();
+    let finished = after_exit.iter().find(|t| t.id == t2.id).unwrap();
+    assert!(!finished.running && finished.status == "completed");
+}
+
+#[tokio::test]
+async fn codex_stop_terminal_during_turn_does_not_interrupt_turn() {
+    let dir = TempDir::new();
+    let (session, mut rx) =
+        SessionHandle::spawn(&tokio::runtime::Handle::current(), fake_codex(&dir));
+    let mut changes = session.tasks_changes();
+
+    session.send(Command::Prompt("slow-bg-term".into()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            changes.changed().await.unwrap();
+            if session.tasks().iter().any(|t| t.running) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let term = session.tasks().into_iter().next().unwrap();
+    assert_eq!(term.title, "python -m http.server");
+    assert_eq!(session.task_output(&term.id).as_deref(), Some("serving\n"));
+    assert!(term.can_stop());
+
+    // Stop the background terminal while the turn is still in progress.
+    assert!(session.stop_task(&term.id));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            changes.changed().await.unwrap();
+            if session
+                .tasks()
+                .iter()
+                .any(|t| t.id == term.id && !t.running)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // Must not have interrupted the turn.
+    assert!(!codex_calls(&dir).iter().any(|(m, _)| m == "turn/interrupt"));
+    let stopped = session.tasks().into_iter().next().unwrap();
+    assert!(!stopped.running && stopped.stopped());
+
+    session.cancel();
+    raw_events(&mut rx, 1).await;
+}
+
+#[tokio::test]
+async fn codex_background_terminals_unsupported_disconnect_resume_and_isolation() {
+    // 1. Server without experimental backgroundTerminals RPC degrades cleanly.
+    {
+        let dir = TempDir::new();
+        std::fs::write(dir.path().join("no-bg-terminals"), "").unwrap();
+        let (session, mut rx) =
+            SessionHandle::spawn(&tokio::runtime::Handle::current(), fake_codex(&dir));
+        let changes = session.tasks_changes();
+        session.send(Command::Prompt("bg-term".into()));
+        raw_events(&mut rx, 1).await;
+        assert!(!changes.has_changed().unwrap());
+        assert!(session.tasks().is_empty());
+        assert!(!session.stop_task("codex:terminal:th1:proc-1"));
+    }
+
+    // 2. Two sessions are isolated, and disconnect forgets running terminals.
+    {
+        let dir_a = TempDir::new();
+        let dir_b = TempDir::new();
+        let (sess_a, mut rx_a) =
+            SessionHandle::spawn(&tokio::runtime::Handle::current(), fake_codex(&dir_a));
+        let (sess_b, mut rx_b) =
+            SessionHandle::spawn(&tokio::runtime::Handle::current(), fake_codex(&dir_b));
+
+        sess_a.send(Command::Prompt("bg-term".into()));
+        raw_events(&mut rx_a, 1).await;
+        let tasks_a = sess_a.tasks();
+        assert_eq!(tasks_a.len(), 1);
+        assert!(tasks_a[0].running);
+
+        sess_b.send(Command::Prompt("plan".into()));
+        raw_events(&mut rx_b, 1).await;
+        assert!(sess_b.tasks().is_empty());
+        assert!(!sess_b.stop_task(&tasks_a[0].id));
+        assert!(sess_a.tasks()[0].running);
+
+        // Crash/disconnect drops running terminals without leaving stale running entries.
+        sess_a.send(Command::Prompt("suite-exit".into()));
+        raw_events(&mut rx_a, 1).await;
+        assert!(sess_a.tasks().iter().all(|t| !t.running));
+    }
+
+    // 3. Resuming a saved thread syncs its live background terminals.
+    {
+        let dir = TempDir::new();
+        let mut first = fake_codex(&dir);
+        let never = CancellationToken::new();
+        assert!(
+            codex_turn(&mut first, "ls", Decision::Allow, None, &never)
+                .await
+                .0
+        );
+        let saved = first.to_session();
+        assert!(saved.engine_session.is_some());
+
+        std::fs::write(dir.path().join("resumed-bg-term"), "").unwrap();
+        let cfg = first.provider.clone();
+        let mut resumed = Agent::resume(saved, cfg);
+        resumed.set_mode(Mode::Bypass);
+        let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), resumed);
+        session.send(Command::Prompt("plan".into()));
+        raw_events(&mut rx, 1).await;
+        let tasks = session.tasks();
+        assert_eq!(tasks.len(), 1, "{tasks:?}");
+        assert_eq!(tasks[0].title, "tail -f app.log");
+        assert!(tasks[0].running && tasks[0].can_stop());
+    }
+}
