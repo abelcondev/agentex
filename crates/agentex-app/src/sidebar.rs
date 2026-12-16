@@ -511,6 +511,7 @@ pub(crate) fn row_icon_button(id: impl Into<ElementId>, icon: impl Into<Icon>) -
 impl AgentexApp {
     /// Re-reads the saved sessions.
     pub(crate) fn refresh_sessions(&mut self) {
+        let revision = self.titles.revision();
         let mut list = session::list(None);
         // Deleted while its agent still worked: it is gone, though its file
         // is not yet.
@@ -547,7 +548,7 @@ impl AgentexApp {
             }
         }
         unsaved.append(&mut list);
-        self.sessions = unsaved;
+        self.titles.apply(revision, unsaved, &mut self.sessions);
         let folders: Vec<PathBuf> = self
             .sessions
             .iter()
@@ -857,7 +858,7 @@ impl AgentexApp {
         }
         let title = input.read(cx).value().trim().to_string();
         if save && !title.is_empty() {
-            if let Err(e) = self.rename_session(&id, &title) {
+            if let Err(e) = self.rename_session(&id, &title, cx) {
                 self.items
                     .push(Item::Error(format!("could not rename the task: {e:#}")));
             }
@@ -866,26 +867,52 @@ impl AgentexApp {
         cx.notify();
     }
 
-    fn rename_session(&mut self, id: &str, title: &str) -> anyhow::Result<()> {
-        if id == self.session_id {
-            self.session.send(Command::Rename(title.to_string()));
-            // The agent saves it; show it now.
-            if let Some(m) = self.sessions.iter_mut().find(|s| s.id == id) {
-                m.title = title.to_string();
-            }
+    fn rename_session(
+        &mut self,
+        id: &str,
+        title: &str,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let (session, token) = if id == self.session_id {
+            (&self.session, self.token)
+        } else if let Some(c) = self.parked(id) {
+            (&c.session, c.token)
+        } else {
+            let mut saved = Session::load(id)?;
+            saved.custom_title = Some(title.to_string());
+            saved.title = title.to_string();
+            saved.save()?;
+            self.titles.invalidate_scans();
             return Ok(());
-        }
-        if let Some(c) = self.parked(id) {
-            c.session.send(Command::Rename(title.to_string()));
-            if let Some(m) = self.sessions.iter_mut().find(|s| s.id == id) {
-                m.title = title.to_string();
-            }
-            return Ok(());
-        }
-        let mut saved = Session::load(id)?;
-        saved.custom_title = Some(title.to_string());
-        saved.title = title.to_string();
-        saved.save()
+        };
+        let (reply, result) = oneshot::channel();
+        session.send(Command::Rename {
+            id: id.into(),
+            title: title.into(),
+            reply,
+        });
+        let request = self.titles.begin(id, title, &mut self.sessions);
+        let id = id.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = result
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("session closed")));
+            let _ = this.update(cx, |this, cx| {
+                if this.titles.finish(&id, request) {
+                    if let Err(e) = result {
+                        this.dispatch(
+                            token,
+                            AgentEvent::Error(format!("could not rename the task: {e:#}")),
+                            cx,
+                        );
+                    }
+                    this.refresh_sessions();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        Ok(())
     }
 
     /// Deletes a saved session; the open one is replaced by a new task.
@@ -2309,6 +2336,54 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         }
+    }
+
+    #[test]
+    fn delayed_renames_survive_switches_and_stale_scans() {
+        let mut titles = titles::Titles::default();
+        let scan = |a, b| vec![meta("a", "/", a), meta("b", "/", b)];
+        let mut rows = scan("old a", "old b");
+        let a = titles.begin("a", "new a", &mut rows);
+        assert!(titles.pending("a")); // switching to b must park a
+        let b = titles.begin("b", "new b", &mut rows);
+        let delayed = titles.revision();
+        titles.apply(delayed, scan("old a", "old b"), &mut rows);
+        assert_eq!(rows[0].title, "new a");
+        assert_eq!(rows[1].title, "new b");
+
+        assert!(titles.finish("a", a));
+        titles.apply(titles.revision(), scan("new a", "old b"), &mut rows);
+        titles.apply(delayed, scan("old a", "old b"), &mut rows);
+        assert_eq!(rows[0].title, "new a");
+        assert_eq!(rows[1].title, "new b");
+        // b failed. Its next scan restores the persisted title.
+        assert!(titles.finish("b", b));
+        titles.apply(titles.revision(), scan("new a", "old b"), &mut rows);
+        assert_eq!(rows[1].title, "old b");
+    }
+
+    #[test]
+    fn successive_renames_only_release_the_latest_request() {
+        let mut titles = titles::Titles::default();
+        let scan = |name| vec![meta("id", "/", name)];
+        let mut rows = scan("original");
+        let first = titles.begin("id", "first", &mut rows);
+        let second = titles.begin("id", "second", &mut rows);
+        assert!(!titles.finish("id", first));
+        titles.apply(titles.revision(), scan("first"), &mut rows);
+        assert_eq!(rows[0].title, "second");
+        assert!(titles.finish("id", second));
+        titles.apply(titles.revision(), scan("first"), &mut rows);
+        assert_eq!(rows[0].title, "first");
+        assert!(!titles.pending("id"));
+
+        // A synchronous rename of the now inactive session also invalidates
+        // a scan started before the write.
+        let delayed = titles.revision();
+        titles.invalidate_scans();
+        titles.apply(titles.revision(), scan("inactive"), &mut rows);
+        titles.apply(delayed, scan("first"), &mut rows);
+        assert_eq!(rows[0].title, "inactive");
     }
 
     #[test]

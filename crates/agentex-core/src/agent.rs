@@ -679,6 +679,18 @@ impl Agent {
         self.to_session().save()
     }
 
+    fn rename(&mut self, id: &str, title: String) -> anyhow::Result<()> {
+        anyhow::ensure!(id == self.session_id, "session changed");
+        anyhow::ensure!(!self.history.is_empty(), "session has no history to save");
+        let previous = self.title.replace(title);
+        if let Err(error) = self.save() {
+            // A later turn must not resurrect a failed rename.
+            self.title = previous;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn todos(&self) -> &[Todo] {
         &self.state.todos
     }
@@ -2510,7 +2522,11 @@ pub enum Command {
     /// The id of the session's file right now (it changes on clear and fork).
     Id(oneshot::Sender<String>),
     /// Sets the session's title (the user renamed it).
-    Rename(String),
+    Rename {
+        id: String,
+        title: String,
+        reply: oneshot::Sender<anyhow::Result<()>>,
+    },
     /// Sends the waiting follow-ups, and the notifications of background
     /// shells that ended, if no turn is running (sent by
     /// [`SessionHandle::follow_up`] and when a background task ends).
@@ -2869,13 +2885,9 @@ impl SessionHandle {
                     Command::Id(reply) => {
                         let _ = reply.send(agent.session_id.clone());
                     }
-                    Command::Rename(title) => {
+                    Command::Rename { id, title, reply } => {
                         let _working = Working::start(&flag);
-                        agent.title = Some(title);
-                        if let Err(e) = agent.save() {
-                            let _ = ev_tx
-                                .send(AgentEvent::Error(format!("could not save session: {e:#}")));
-                        }
+                        let _ = reply.send(agent.rename(&id, title));
                     }
                     Command::Close => break,
                 }
@@ -3397,6 +3409,53 @@ mod tests {
         .await
         .expect("the session loop did not end");
         events
+    }
+
+    fn rename_fixture() -> Agent {
+        session::test_data_dir();
+        let provider = ProviderConfig::new(
+            "mock",
+            crate::config::ApiKind::Anthropic,
+            "http://unused",
+            "mock-model",
+        );
+        let mut agent = Agent::new(provider, std::env::temp_dir());
+        agent.history = vec![Message::user_text("go"), assistant(&["first"])];
+        agent.title = Some("original".into());
+        agent
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rename_acknowledges_the_write_after_a_delayed_save() {
+        let agent = rename_fixture();
+        agent.save().unwrap();
+        let id = agent.session_id.clone();
+        let (handle, _events) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+        let (reply, result) = oneshot::channel();
+        handle.send(Command::Rename {
+            id: id.clone(),
+            title: "new".into(),
+            reply,
+        });
+        // The session loop cannot run until this task yields.
+        let delayed = Session::load(&id).unwrap();
+        assert_eq!(delayed.title, "original");
+        result.await.unwrap().unwrap();
+        let saved = Session::load(&id).unwrap();
+        assert_eq!(saved.title, "new");
+        assert_eq!(saved.custom_title.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn rename_failure_restores_the_title_for_later_saves() {
+        let mut agent = rename_fixture();
+        let id = agent.session_id.clone();
+        let target = session::sessions_dir().join(format!("{id}.json"));
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(agent.rename(&id, "failed".into()).is_err());
+        std::fs::remove_dir(target).unwrap();
+        agent.save().unwrap();
+        assert_eq!(Session::load(&id).unwrap().title, "original");
     }
 
     #[tokio::test]
