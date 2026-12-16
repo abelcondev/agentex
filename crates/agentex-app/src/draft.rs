@@ -19,6 +19,14 @@ pub(crate) struct Draft {
 }
 
 impl Draft {
+    pub(crate) fn background(content: Option<InputContent>, images: Vec<Attached>) -> Self {
+        Self {
+            content,
+            images,
+            issue: None,
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.images.is_empty() && self.content.as_ref().is_none_or(|c| c.text().is_empty())
     }
@@ -134,6 +142,7 @@ impl AgentexApp {
 mod tests {
     mod activity;
     mod isolation;
+    mod retention;
     mod scroll;
     use std::path::PathBuf;
 

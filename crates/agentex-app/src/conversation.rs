@@ -15,6 +15,11 @@ use crate::cards::{PendingPermission, PendingPlan, PendingQuestions};
 use crate::composer::Attached;
 use crate::transcript::Item;
 
+/// Maximum number of idle, safely persisted background conversations kept warm
+/// in memory. Older idle background conversations beyond this bound are evicted
+/// (after preserving their drafts/attachments) and reloaded from disk on reopen.
+pub(crate) const MAX_IDLE_BACKGROUND: usize = 2;
+
 /// One conversation's state. Every live conversation (active or background)
 /// lives in `AgentexApp::conversations` keyed by its stable runtime `token`;
 /// window-owned UI state lives separately on `AgentexApp`.
@@ -65,6 +70,15 @@ pub(crate) struct Conversation {
     pub(crate) focus_permission: bool,
     /// Whether the running turn hit an error, for its notice.
     pub(crate) turn_failed: bool,
+    /// Monotonic sequence assigned when a background conversation becomes idle
+    /// and safely evictable, for LRU eviction beyond [`MAX_IDLE_BACKGROUND`].
+    pub(crate) idle_seq: Option<u64>,
+    /// Whether an error arrived while this conversation was in the background
+    /// (not yet seen by the user). Protects unsaved UI error notices from eviction.
+    pub(crate) unseen_error: bool,
+    /// Wakes reclamation when a background conversation's tokio-side blocker
+    /// (turn teardown, provider save, or background tasks) clears.
+    pub(crate) reclaim_watch: Option<Task<()>>,
 }
 
 impl Conversation {
@@ -108,6 +122,9 @@ impl Conversation {
             card_row: 0,
             focus_permission: false,
             turn_failed: false,
+            idle_seq: None,
+            unseen_error: false,
+            reclaim_watch: None,
         }
     }
 

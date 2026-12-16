@@ -883,6 +883,7 @@ impl AgentexApp {
                             cx,
                         );
                     }
+                    this.reclaim_idle_conversations(cx);
                     this.refresh_sessions(cx);
                     cx.notify();
                 }

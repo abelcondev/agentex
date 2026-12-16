@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -370,6 +370,10 @@ pub struct Agent {
     /// Set while the session is closing (see [`SessionHandle::close`]): it is
     /// being deleted, so it must not save itself again.
     closing: Arc<AtomicBool>,
+    /// Whether this session has a saved file on disk (resumed or saved).
+    persisted: Arc<AtomicBool>,
+    /// Whether the last save failed, leaving in-memory results ahead of disk.
+    unsaved: Arc<AtomicBool>,
     /// When the current turn started: for the elapsed-time reminders.
     turn_started: Instant,
     /// How many of the context thresholds the model was told about (see
@@ -465,6 +469,8 @@ impl Agent {
             engine_session: None,
             claude_state: Default::default(),
             closing: Arc::new(AtomicBool::new(false)),
+            persisted: Arc::new(AtomicBool::new(false)),
+            unsaved: Arc::new(AtomicBool::new(false)),
             turn_started: Instant::now(),
             context_reported: 0,
         }
@@ -545,6 +551,7 @@ impl Agent {
         agent.checkpoints = session.checkpoints;
         agent.rewind_notices = session.rewind_notices;
         agent.engine_session = session.engine_session;
+        agent.persisted.store(true, Ordering::SeqCst);
         agent
     }
 
@@ -645,6 +652,8 @@ impl Agent {
         self.codex = None;
         self.codex_state.background.clear();
         self.engine_session = None;
+        self.persisted.store(false, Ordering::SeqCst);
+        self.unsaved.store(false, Ordering::SeqCst);
     }
 
     pub fn to_session(&self) -> Session {
@@ -706,16 +715,28 @@ impl Agent {
         if self.closing.load(Ordering::SeqCst) || self.history.is_empty() {
             return Ok(());
         }
-        self.session_ref().save()
+        match self.session_ref().save() {
+            Ok(()) => {
+                self.persisted.store(true, Ordering::SeqCst);
+                self.unsaved.store(false, Ordering::SeqCst);
+                Ok(())
+            }
+            Err(e) => {
+                self.unsaved.store(true, Ordering::SeqCst);
+                Err(e)
+            }
+        }
     }
 
     fn rename(&mut self, id: &str, title: String) -> anyhow::Result<()> {
         anyhow::ensure!(id == self.session_id, "session changed");
         anyhow::ensure!(!self.history.is_empty(), "session has no history to save");
+        let was_unsaved = self.unsaved.load(Ordering::SeqCst);
         let previous = self.title.replace(title);
         if let Err(error) = self.save() {
             // A later turn must not resurrect a failed rename.
             self.title = previous;
+            self.unsaved.store(was_unsaved, Ordering::SeqCst);
             return Err(error);
         }
         Ok(())
@@ -780,6 +801,8 @@ impl Agent {
         if self.history.is_empty() {
             // Nothing left to resume: drop the file rather than keep a stale one.
             let _ = session::remove(&self.session_id);
+            self.persisted.store(false, Ordering::SeqCst);
+            self.unsaved.store(false, Ordering::SeqCst);
         } else {
             self.save()?;
         }
@@ -807,6 +830,7 @@ impl Agent {
             .transpose()?;
         self.save()?;
         let parent = std::mem::replace(&mut self.session_id, session::new_id());
+        self.persisted.store(false, Ordering::SeqCst);
         self.created_at = session::now_ms();
         self.state.set_session(&self.session_id);
         let prompt = pos.map(|pos| {
@@ -2586,7 +2610,11 @@ pub struct SessionHandle {
     /// so a running turn sees it.
     mode: tokio::sync::watch::Sender<Mode>,
     /// Number of `Command::SetProvider` commands queued or currently saving.
-    pending_provider_saves: Arc<AtomicUsize>,
+    pending_provider_saves: tokio::sync::watch::Sender<usize>,
+    /// Shared with [`Agent::persisted`].
+    persisted: Arc<AtomicBool>,
+    /// Shared with [`Agent::unsaved`].
+    unsaved: Arc<AtomicBool>,
 }
 
 /// The turn the session loop is in: the token that stops it and, for that
@@ -2657,13 +2685,15 @@ impl SessionHandle {
         shells.set_signal(signal.clone());
         claude_tasks.set_signal(signal.clone());
         codex_tasks.set_signal(signal.clone());
-        let pending_provider_saves = Arc::new(AtomicUsize::new(0));
+        let (pending_provider_saves, _) = tokio::sync::watch::channel(0usize);
         let pending_saves = pending_provider_saves.clone();
+        let persisted = agent.persisted.clone();
+        let unsaved = agent.unsaved.clone();
         rt.spawn(async move {
-            struct ClearOnExit(Arc<AtomicUsize>);
+            struct ClearOnExit(tokio::sync::watch::Sender<usize>);
             impl Drop for ClearOnExit {
                 fn drop(&mut self) {
-                    self.0.store(0, Ordering::SeqCst);
+                    self.0.send_replace(0);
                 }
             }
             let _clear_pending_saves = ClearOnExit(pending_saves.clone());
@@ -2877,7 +2907,7 @@ impl SessionHandle {
                             let _ = ev_tx
                                 .send(AgentEvent::Error(format!("could not save session: {e:#}")));
                         }
-                        pending_saves.fetch_sub(1, Ordering::SeqCst);
+                        pending_saves.send_modify(|n| *n = n.saturating_sub(1));
                     }
                     Command::SetPermissions(p) => agent.permissions = p,
                     Command::Compact(instructions) => {
@@ -2973,6 +3003,8 @@ impl SessionHandle {
                 tasks_changed: signal,
                 mode,
                 pending_provider_saves,
+                persisted,
+                unsaved,
             },
             ev_rx,
         )
@@ -2986,16 +3018,47 @@ impl SessionHandle {
         }
         let provider_save = matches!(cmd, Command::SetProvider(_));
         if provider_save {
-            self.pending_provider_saves.fetch_add(1, Ordering::SeqCst);
+            self.pending_provider_saves.send_modify(|n| *n += 1);
         }
         if self.cmd.send(cmd).is_err() && provider_save {
-            self.pending_provider_saves.fetch_sub(1, Ordering::SeqCst);
+            self.pending_provider_saves
+                .send_modify(|n| *n = n.saturating_sub(1));
         }
     }
 
     /// Whether a [`Command::SetProvider`] save is still queued or in flight.
     pub fn provider_save_pending(&self) -> bool {
-        self.pending_provider_saves.load(Ordering::SeqCst) > 0
+        *self.pending_provider_saves.borrow() > 0
+    }
+
+    /// Waits until no [`Command::SetProvider`] save is queued or in flight.
+    pub async fn wait_provider_saves(&self) {
+        let _ = self
+            .pending_provider_saves
+            .subscribe()
+            .wait_for(|n| *n == 0)
+            .await;
+    }
+
+    /// Whether this session has a persisted file on disk.
+    pub fn is_persisted(&self) -> bool {
+        self.persisted.load(Ordering::SeqCst)
+    }
+
+    /// Whether a save failed, leaving in-memory state ahead of disk.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.unsaved.load(Ordering::SeqCst)
+    }
+
+    /// Whether any follow-up prompts are queued in the inbox.
+    pub fn has_pending_followups(&self) -> bool {
+        !self.inbox.is_empty()
+    }
+
+    /// Whether any background task (shell, Claude Code task, or Codex task)
+    /// is still running or waiting to report back.
+    pub fn has_running_tasks(&self) -> bool {
+        self.shells.any_running() || self.claude_tasks.busy() || self.codex_tasks.any_running()
     }
 
     /// Sends a message while a turn may be running: `Guide` joins the
@@ -3915,5 +3978,89 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test]
+    async fn save_failure_marks_unsaved_until_a_later_save_succeeds() {
+        session::test_data_dir();
+        let provider = ProviderConfig::new(
+            "mock",
+            crate::config::ApiKind::Openai,
+            "http://127.0.0.1:1",
+            "old-model",
+        );
+        let mut agent = Agent::new(provider.clone(), PathBuf::from("/tmp/proj"));
+        agent.history = vec![Message::user_text("hello"), assistant(&["world"])];
+        agent.save().unwrap();
+        let id = agent.session_id.clone();
+
+        let (handle, _rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+        assert!(handle.is_persisted());
+        assert!(!handle.has_unsaved_changes());
+
+        // Block atomic replacement of this session file so save() fails.
+        let file = session::sessions_dir().join(format!("{id}.json"));
+        let backup = file.with_extension("backup");
+        std::fs::rename(&file, &backup).unwrap();
+        std::fs::create_dir(&file).unwrap();
+
+        let mut failed_provider = provider.clone();
+        failed_provider.model = "unsaved-model".into();
+        handle.send(Command::SetProvider(failed_provider));
+        handle.wait_provider_saves().await;
+        let (reply, done) = oneshot::channel();
+        handle.send(Command::Id(reply));
+        assert_eq!(done.await.unwrap(), id);
+        assert!(handle.has_unsaved_changes());
+
+        // Restore the session file and save again: unsaved clears.
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&backup, &file).unwrap();
+
+        let mut saved_provider = provider;
+        saved_provider.model = "saved-model".into();
+        handle.send(Command::SetProvider(saved_provider));
+        handle.wait_provider_saves().await;
+        let (reply, done) = oneshot::channel();
+        handle.send(Command::Id(reply));
+        assert_eq!(done.await.unwrap(), id);
+        assert!(!handle.has_unsaved_changes());
+        assert!(handle.is_persisted());
+        assert_eq!(Session::load(&id).unwrap().model, "saved-model");
+    }
+
+    #[tokio::test]
+    async fn failed_rename_reverts_title_without_marking_clean_session_unsaved() {
+        session::test_data_dir();
+        let provider = ProviderConfig::new(
+            "mock",
+            crate::config::ApiKind::Openai,
+            "http://127.0.0.1:1",
+            "m",
+        );
+        let mut agent = Agent::new(provider, PathBuf::from("/tmp/proj"));
+        agent.history = vec![Message::user_text("hello")];
+        agent.save().unwrap();
+        let id = agent.session_id.clone();
+
+        let (handle, _rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+        assert!(!handle.has_unsaved_changes());
+
+        let file = session::sessions_dir().join(format!("{id}.json"));
+        let backup = file.with_extension("backup");
+        std::fs::rename(&file, &backup).unwrap();
+        std::fs::create_dir(&file).unwrap();
+
+        let (reply, res) = oneshot::channel();
+        handle.send(Command::Rename {
+            id: id.clone(),
+            title: "Attempt".into(),
+            reply,
+        });
+        assert!(res.await.unwrap().is_err());
+        assert!(!handle.has_unsaved_changes());
+
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&backup, &file).unwrap();
     }
 }

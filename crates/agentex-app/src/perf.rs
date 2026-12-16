@@ -54,6 +54,14 @@ fn seed(count: usize) -> PathBuf {
     cwd
 }
 
+fn current_rss_kib() -> Option<u64> {
+    let out = std::process::Command::new("ps")
+        .args(["-p", &std::process::id().to_string(), "-o", "rss="])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 fn report(name: &str, mut samples: Vec<Duration>, batch: u32) {
     samples.sort_unstable();
     let median = samples[samples.len() / 2].as_secs_f64() * 1e6 / f64::from(batch);
@@ -167,4 +175,34 @@ fn baseline(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     report("burst 10x100", bursts, 1);
+
+    // Run 4 rounds of 20 background chats (80 total) transitioning to idle,
+    // measuring retained conversation handles and RSS after all chats settle.
+    let mut round_tokens = tokens;
+    for round in 0..4 {
+        let start = if round == 0 { 10 } else { round * 20 };
+        let end = (round + 1) * 20;
+        for i in start..end {
+            let id = format!("bench-{i:04}");
+            app.update(cx, |app, cx| app.open_from_list(&id, cx));
+            cx.run_until_parked();
+            app.update(cx, |app, _| {
+                assert_eq!(app.conv().session_id, id);
+                app.conv_mut().running = true;
+                round_tokens.push(app.conv().token);
+            });
+        }
+        app.update(cx, |app, cx| app.open_from_list("bench-0199", cx));
+        cx.run_until_parked();
+        app.update(cx, |app, cx| {
+            for token in round_tokens.drain(..) {
+                app.dispatch(token, AgentEvent::TurnEnded, cx);
+            }
+        });
+        cx.run_until_parked();
+    }
+    let idle_handles = app.read_with(cx, |app, _| app.conversations.len());
+    let idle_rss_kib = current_rss_kib().unwrap_or(0);
+    println!("PERF idle handles 80bg {idle_handles}");
+    println!("PERF idle rss_kib 80bg {idle_rss_kib}");
 }
