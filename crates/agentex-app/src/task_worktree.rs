@@ -49,14 +49,14 @@ impl AgentexApp {
     fn task_project(&self, project: Option<PathBuf>) -> PathBuf {
         project.unwrap_or_else(|| {
             self.worktrees
-                .info(&self.cwd)
-                .map_or_else(|| self.cwd.clone(), |f| f.project_cwd.clone())
+                .info(&self.conv.cwd)
+                .map_or_else(|| self.conv.cwd.clone(), |f| f.project_cwd.clone())
         })
     }
 
     /// The open conversation's "New worktree" choice, to name its branch.
     pub(crate) fn worktree_draft_mut(&mut self) -> Option<&mut WorktreeDraft> {
-        let session = &self.session_id;
+        let session = &self.conv.session_id;
         self.worktree_draft
             .as_mut()
             .filter(|d| &d.session == session)
@@ -66,7 +66,7 @@ impl AgentexApp {
     pub(crate) fn worktree_draft(&self) -> Option<&WorktreeDraft> {
         self.worktree_draft
             .as_ref()
-            .filter(|d| d.session == self.session_id)
+            .filter(|d| d.session == self.conv.session_id)
     }
 
     /// Whether the open conversation's worktree is being made.
@@ -84,7 +84,7 @@ impl AgentexApp {
     ) {
         let project = self.task_project(project);
         // Already making one here: keep at it.
-        if !(self.creating_worktree() && self.cwd == project) {
+        if !(self.creating_worktree() && self.conv.cwd == project) {
             self.new_task_in(Some(project), window, cx);
             self.go_to_fresh(true, cx);
         }
@@ -106,7 +106,7 @@ impl AgentexApp {
         }
         let project = self.task_project(None);
         self.worktree_draft = Some(WorktreeDraft {
-            session: self.session_id.clone(),
+            session: self.conv.session_id.clone(),
             project: project.clone(),
             base: None,
             creating: None,
@@ -114,7 +114,7 @@ impl AgentexApp {
             issue: None,
         });
         // Said in the strip: no claim of origin/main where it falls back.
-        let session = self.session_id.clone();
+        let session = self.conv.session_id.clone();
         let base = cx
             .background_executor()
             .spawn(async move { task_wt::planned_base(&project) });
@@ -147,7 +147,7 @@ impl AgentexApp {
     ) {
         self.next_token += 1;
         let id = self.next_token;
-        let session = self.session_id.clone();
+        let session = self.conv.session_id.clone();
         let Some(draft) = self
             .worktree_draft
             .as_mut()
@@ -225,7 +225,7 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let draft = self.worktree_draft().filter(|_| pick);
-        let linked = self.worktrees.linked(&self.cwd);
+        let linked = self.worktrees.linked(&self.conv.cwd);
         let worktree = draft.is_some() || linked.is_some();
         let branch = match (draft, &linked) {
             (Some(_), _) => Some("new branch".to_string()),
@@ -234,16 +234,16 @@ impl AgentexApp {
             (None, None) => self
                 .git_header
                 .as_ref()
-                .and_then(|(cwd, h)| (cwd == &self.cwd).then(|| h.branch.clone()))
+                .and_then(|(cwd, h)| (cwd == &self.conv.cwd).then(|| h.branch.clone()))
                 .or_else(|| {
                     self.worktrees
-                        .info(&self.cwd)
+                        .info(&self.conv.cwd)
                         .and_then(|f| f.branch.clone())
                 }),
         }
         .filter(|b| !b.is_empty());
         let icon = checkout_icon(worktree);
-        let path = self.cwd.display().to_string();
+        let path = self.conv.cwd.display().to_string();
         // The project's local chat: a git checkout that is not a worktree,
         // where sessions don't change files unless the project allows it.
         let no_edits = !worktree && branch.is_some() && !self.local_edits_allowed();
@@ -305,7 +305,7 @@ impl AgentexApp {
                     menu
                 })
         } else {
-            let dir = self.cwd.clone();
+            let dir = self.conv.cwd.clone();
             // A worktree removed since: nothing to open there.
             let gone = linked.as_ref().is_some_and(|w| !w.exists);
             chip.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, cx| {
@@ -360,15 +360,15 @@ impl AgentexApp {
         *self
             .main_checkout
             .borrow_mut()
-            .entry(self.cwd.clone())
-            .or_insert_with(|| agentex_core::worktree::is_main_checkout(&self.cwd))
+            .entry(self.conv.cwd.clone())
+            .or_insert_with(|| agentex_core::worktree::is_main_checkout(&self.conv.cwd))
     }
 
     /// Whether the user lets a session on the open folder's project's main
     /// checkout change files (`local_edits` in the user's config file);
     /// read once per folder.
     fn local_edits_allowed(&self) -> bool {
-        self.local_edits_allowed_in(&self.cwd)
+        self.local_edits_allowed_in(&self.conv.cwd)
     }
 
     /// The same for the project checked out at `cwd`.
@@ -417,13 +417,13 @@ impl AgentexApp {
     ) {
         // As `new_task_in`, but the worktree is not remembered as the folder
         // to open next time: it goes when the task ends.
-        if self.is_saved(&self.session_id) {
-            self.nav_back.push(self.session_id.clone());
+        if self.is_saved(&self.conv.session_id) {
+            self.nav_back.push(self.conv.session_id.clone());
             self.nav_forward.clear();
         }
         // On the model the fresh chat's composer showed: the Issues pane may
         // have picked it for this chat alone.
-        let provider = self.provider.clone();
+        let provider = self.conv.provider.clone();
         // The prompt leaves with its images: the fresh chat keeps no draft.
         let images = self.take_draft(cx).images;
         self.reset_on(Some(made.path.clone()), Some(provider), cx);
@@ -436,9 +436,9 @@ impl AgentexApp {
         if let Some(note) = made.note {
             notice = format!("{notice} {note}");
         }
-        self.items.push(Item::Notice(notice));
+        self.conv.items.push(Item::Notice(notice));
         self.set_composer(text, window, cx);
-        self.attachments = images;
+        self.conv.attachments = images;
         self.submit(window, cx);
     }
 
@@ -621,16 +621,7 @@ impl AgentexApp {
     fn stop_agents_in(&self, cwd: &Path) -> Vec<SessionHandle> {
         let key = self.folder_key(cwd);
         let mut stopped = Vec::new();
-        let open_busy = self.running
-            || !self.pending.is_empty()
-            || self.questions.is_some()
-            || self.plan.is_some()
-            || self.session.background_busy();
-        if open_busy && self.folder_key(&self.cwd) == key {
-            self.session.cancel();
-            stopped.push(self.session.clone());
-        }
-        for c in &self.parked {
+        for c in self.conversations() {
             if c.busy() && self.folder_key(&c.cwd) == key {
                 c.session.cancel();
                 stopped.push(c.session.clone());
@@ -732,7 +723,7 @@ impl AgentexApp {
             .worktrees
             .info(&ending.cwd)
             .map_or_else(|| check.main.clone(), |f| f.project_cwd.clone());
-        let open = self.session_id == ending.chat;
+        let open = self.conv.session_id == ending.chat;
         self.remove_session(&ending.chat, Some(project.clone()), cx);
         if !open {
             return;
@@ -740,7 +731,7 @@ impl AgentexApp {
         let key = self.project_key(&project);
         if let Some(local) = self
             .chat_of(&key, false)
-            .filter(|id| self.is_saved(id) && *id != self.session_id)
+            .filter(|id| self.is_saved(id) && *id != self.conv.session_id)
         {
             self.go_to_session(&local, cx);
         }
@@ -756,7 +747,7 @@ impl AgentexApp {
         if self.session_io.loading() {
             self.session_io.notice = Some(notice);
         } else {
-            self.items.push(Item::Notice(notice));
+            self.conv.items.push(Item::Notice(notice));
         }
     }
 }

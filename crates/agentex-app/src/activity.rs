@@ -300,7 +300,7 @@ impl AgentexApp {
 
     pub(super) fn watch_activity(&mut self, cx: &mut Context<Self>) {
         self.activity = Activity::default();
-        let mut changes = self.session.tasks_changes();
+        let mut changes = self.conv.session.tasks_changes();
         self.refresh_tasks(cx);
         self.activity._changes = Some(cx.spawn(async move |this, cx| {
             while changes.changed().await.is_ok() {
@@ -323,7 +323,7 @@ impl AgentexApp {
         }
         self.activity.target = target;
         cx.notify();
-        let mut output = self.session.tasks_output_changes();
+        let mut output = self.conv.session.tasks_output_changes();
         self.refresh_task_models();
         self.refresh_task_outputs_quiet();
         self.tick_tasks(cx);
@@ -346,7 +346,7 @@ impl AgentexApp {
     /// Reads the task list, and the output of the open tasks; redraws only
     /// if something is different.
     fn refresh_tasks(&mut self, cx: &mut Context<Self>) {
-        let tasks = self.session.tasks();
+        let tasks = self.conv.session.tasks();
         let changed = tasks != self.activity.tasks;
         if self.activity.open {
             self.name_task_models(&tasks);
@@ -377,7 +377,7 @@ impl AgentexApp {
             if t.model.is_empty() || names.contains_key(&t.model) {
                 continue;
             }
-            let name = model_display_name(&self.provider, &t.model);
+            let name = model_display_name(&self.conv.provider, &t.model);
             names.insert(t.model.clone(), name);
         }
         if names != self.activity.task_models {
@@ -397,7 +397,7 @@ impl AgentexApp {
             .activity
             .open_tasks
             .iter()
-            .filter_map(|id| Some((id.clone(), self.session.task_output(id)?)))
+            .filter_map(|id| Some((id.clone(), self.conv.session.task_output(id)?)))
             .collect();
         let changed = outputs != self.activity.task_outputs;
         self.activity.task_outputs = outputs;
@@ -673,9 +673,12 @@ impl AgentexApp {
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.activity.open_tasks.remove(&id) {
                     this.activity.open_tasks.insert(id.clone());
-                    this.activity
-                        .task_outputs
-                        .extend(this.session.task_output(&id).map(|out| (id.clone(), out)));
+                    this.activity.task_outputs.extend(
+                        this.conv
+                            .session
+                            .task_output(&id)
+                            .map(|out| (id.clone(), out)),
+                    );
                 } else {
                     this.activity.task_outputs.remove(&id);
                 }
@@ -714,7 +717,7 @@ impl AgentexApp {
                         .tooltip("Stop")
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            this.session.stop_task(&stop_id);
+                            this.conv.session.stop_task(&stop_id);
                             this.refresh_tasks(cx);
                         })),
                 )

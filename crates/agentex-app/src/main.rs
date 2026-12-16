@@ -4,6 +4,7 @@ mod activity;
 mod attention;
 mod cards;
 mod composer;
+mod conversation;
 mod draft;
 mod fonts;
 mod icons;
@@ -33,7 +34,6 @@ mod update;
 mod worktree;
 mod worktree_chat;
 
-use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -52,15 +52,14 @@ use agentex_core::{
     permissions::Permissions,
     plan::PlanReply,
     session::{self, SessionMeta},
-    slash,
-    tools::{self, Todo},
+    slash, tools,
 };
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     diff::{Diff, DiffFile, DiffState},
     h_flex,
-    input::{Input, InputContent, InputEvent, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{DropdownMenu, PopupMenuItem},
     popover::Popover,
     scroll::ScrollableElement,
@@ -79,6 +78,7 @@ use crate::transcript::StatusItem;
 use agentex_core::status::StatusReport;
 use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
 use composer::Attached;
+use conversation::Conversation;
 use settings::{SettingsEvent, SettingsView};
 use transcript::{DiffView, Item, first_lines, items_from_history, preview};
 
@@ -210,13 +210,8 @@ fn bind_keys(cx: &mut App) {
 struct AgentexApp {
     rt: tokio::runtime::Handle,
     config: Config,
-    provider: ProviderConfig,
-    cwd: PathBuf,
-    /// MCP servers, running in `cwd`; restarted when the folder changes.
-    mcp: Option<Arc<Mcp>>,
-    mode: Mode,
-    session: SessionHandle,
-    session_id: String,
+    /// The open conversation; parked background chats use the same type.
+    conv: Conversation,
     /// Every saved session, for the sidebar; re-read when one changes.
     sessions: Vec<SessionMeta>,
     session_io: session_io::SessionIo,
@@ -289,39 +284,10 @@ struct AgentexApp {
     popup_data: popup::PopupData,
     /// The settings view, shown instead of the conversation when `Some`.
     settings: Option<Entity<SettingsView>>,
-    items: Vec<Item>,
-    todos: Vec<Todo>,
-    usage: Usage,
-    /// When the running turn started, for "Worked for …".
-    turn_started: Option<std::time::Instant>,
-    /// Tool groups opened by a click, by their first item.
-    expanded_groups: std::collections::HashSet<usize>,
-    /// Tokens the conversation takes in the context window now.
-    context_tokens: u64,
-    /// The context window the engine reported; `None` takes the provider's.
-    context_window: Option<u64>,
-    /// What the context holds, by source (none from the Claude Code engine).
-    context_breakdown: agentex_core::breakdown::Breakdown,
     /// The composer's placeholder: it differs on the home screen.
     placeholder: &'static str,
-    running: bool,
-    /// Permission requests in arrival order; the first is shown. Background
-    /// agents can ask while the main turn does, or after it ended.
-    pending: VecDeque<PendingPermission>,
-    /// The checkpoint whose rewind choices are showing.
-    rewind_menu: Option<u32>,
-    /// What to put in the composer at the next render: a rewound prompt, or
-    /// the draft of the chat just opened. A parked chat keeps its draft here.
-    restore_input: Option<InputContent>,
-    /// Images pasted or dropped into the composer.
-    attachments: Vec<Attached>,
     /// The unsent prompts of the chats that are neither open nor parked.
     drafts: draft::Drafts,
-    /// Attachments of in-flight interrupt-and-send prompts, kept until
-    /// `FollowupSent` or `FollowupsDropped` arrives.
-    pending_attachments: Vec<(u64, Vec<Attached>)>,
-    questions: Option<PendingQuestions>,
-    plan: Option<PendingPlan>,
     /// Holds focus while a permission or question card waits, so its keys
     /// answer it.
     permission_focus: FocusHandle,
@@ -333,24 +299,15 @@ struct AgentexApp {
     /// Set when another conversation opens: render closes a drawer that
     /// covers the whole panel, so the user sees it and can type in it.
     reveal_conversation: bool,
-    /// Set when a permission card arrives; render moves focus to it.
-    focus_permission: bool,
-    /// The highlighted option of the card on top.
-    card_row: usize,
-    /// Whether the running turn hit an error, for its notice.
-    turn_failed: bool,
     /// Whether the todo panel shows the whole list.
     todos_open: bool,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
     status_card_id: u64,
-    /// Tells the open conversation's events from parked ones'.
-    token: u64,
     next_token: u64,
-    events: Task<()>,
     /// Conversations left while they worked (or waited on a card): they go
     /// on in the background and come back when opened again.
-    parked: Vec<Conv>,
+    parked: Vec<Conversation>,
     /// Finds and installs new releases; Settings › About shares it.
     updater: Entity<update::Updater>,
     /// Finished turns the user wasn't looking at, behind the bell.
@@ -374,50 +331,6 @@ struct AgentexApp {
     /// Whether the window is the active one, so the user can see it.
     window_active: bool,
     _subscriptions: Vec<Subscription>,
-}
-
-/// One conversation's state. The open one lives in `AgentexApp`'s fields of
-/// the same names; `AgentexApp::swap_conv` trades them with a parked one.
-struct Conv {
-    token: u64,
-    session: SessionHandle,
-    events: Task<()>,
-    session_id: String,
-    provider: ProviderConfig,
-    cwd: PathBuf,
-    mcp: Option<Arc<Mcp>>,
-    mode: Mode,
-    items: Vec<Item>,
-    todos: Vec<Todo>,
-    usage: Usage,
-    turn_started: Option<std::time::Instant>,
-    expanded_groups: std::collections::HashSet<usize>,
-    context_tokens: u64,
-    context_window: Option<u64>,
-    context_breakdown: agentex_core::breakdown::Breakdown,
-    running: bool,
-    pending: VecDeque<PendingPermission>,
-    rewind_menu: Option<u32>,
-    restore_input: Option<InputContent>,
-    attachments: Vec<Attached>,
-    pending_attachments: Vec<(u64, Vec<Attached>)>,
-    questions: Option<PendingQuestions>,
-    plan: Option<PendingPlan>,
-    card_row: usize,
-    focus_permission: bool,
-    turn_failed: bool,
-}
-
-impl Conv {
-    /// Whether leaving it would cut work short or leave a card unanswered.
-    fn busy(&self) -> bool {
-        self.running
-            || !self.pending.is_empty()
-            || self.questions.is_some()
-            || self.plan.is_some()
-            || !self.pending_attachments.is_empty()
-            || self.session.background_busy()
-    }
 }
 
 impl AgentexApp {
@@ -481,15 +394,18 @@ impl AgentexApp {
                 this.mark_open_read(cx);
             }
         });
+        let items = rules_error
+            .into_iter()
+            .chain(hooks_error)
+            .map(Item::Error)
+            .collect();
+        let conv = Conversation::new(
+            1, session, events, session_id, provider, cwd, mcp, mode, items,
+        );
         let mut this = Self {
             rt,
             config,
-            provider,
-            cwd,
-            mcp,
-            mode,
-            session,
-            session_id,
+            conv,
             sessions: Vec::new(),
             session_io: session_io::SessionIo::startup(initial_prompt),
             titles: Default::default(),
@@ -529,44 +445,19 @@ impl AgentexApp {
             activity: Default::default(),
             side: Default::default(),
             settings: None,
-            items: rules_error
-                .into_iter()
-                .chain(hooks_error)
-                .map(Item::Error)
-                .collect(),
             status_card_id: 0,
-            todos: Vec::new(),
-            usage: Usage::default(),
-            context_tokens: 0,
-            context_window: None,
-            context_breakdown: Default::default(),
-            turn_started: None,
-            expanded_groups: Default::default(),
             placeholder: "",
-            running: false,
-            pending: VecDeque::new(),
-            rewind_menu: None,
-            restore_input: None,
-            attachments: Vec::new(),
             drafts: Default::default(),
-            pending_attachments: Vec::new(),
-            questions: None,
-            plan: None,
             permission_focus: cx.focus_handle(),
             side_focus: cx.focus_handle(),
             root_focus: cx.focus_handle(),
             reveal_conversation: false,
-            focus_permission: false,
-            card_row: 0,
-            turn_failed: false,
             todos_open: false,
             popup: None,
             popup_data: Default::default(),
             input,
             scroll: ScrollHandle::new(),
-            token: 1,
             next_token: 1,
-            events,
             parked: Vec::new(),
             updater,
             inbox: Default::default(),
@@ -629,39 +520,23 @@ impl AgentexApp {
     }
 
     /// Trades the open conversation's state with `c`'s.
-    fn swap_conv(&mut self, c: &mut Conv) {
-        macro_rules! swap {
-            ($($f:ident),*) => { $(std::mem::swap(&mut self.$f, &mut c.$f);)* };
-        }
-        swap!(
-            token,
-            session,
-            events,
-            session_id,
-            provider,
-            cwd,
-            mcp,
-            mode,
-            items,
-            todos,
-            usage,
-            turn_started,
-            expanded_groups,
-            context_tokens,
-            context_window,
-            context_breakdown,
-            running,
-            pending,
-            rewind_menu,
-            restore_input,
-            attachments,
-            pending_attachments,
-            questions,
-            plan,
-            card_row,
-            focus_permission,
-            turn_failed
-        );
+    fn swap_conv(&mut self, c: &mut Conversation) {
+        std::mem::swap(&mut self.conv, c);
+    }
+
+    /// All live conversations: the open one first, then parked ones.
+    pub(crate) fn conversations(&self) -> impl Iterator<Item = &Conversation> {
+        std::iter::once(&self.conv).chain(self.parked.iter())
+    }
+
+    /// All live conversations mutably: the open one first, then parked ones.
+    pub(crate) fn conversations_mut(&mut self) -> impl Iterator<Item = &mut Conversation> {
+        std::iter::once(&mut self.conv).chain(self.parked.iter_mut())
+    }
+
+    /// A live conversation (open or parked) by session id.
+    pub(crate) fn conversation(&self, id: &str) -> Option<&Conversation> {
+        self.conversations().find(|c| c.session_id == id)
     }
 
     fn dispatch(&mut self, token: u64, ev: AgentEvent, cx: &mut Context<Self>) {
@@ -671,7 +546,7 @@ impl AgentexApp {
     /// Hands an ordered batch to the conversation it came from: the open one, or a
     /// parked one, swapped in just for it.
     fn dispatch_batch(&mut self, token: u64, batch: Vec<AgentEvent>, cx: &mut Context<Self>) {
-        if token == self.token {
+        if token == self.conv.token {
             return self.on_batch(batch, true, cx);
         }
         let Some(at) = self.parked.iter().position(|c| c.token == token) else {
@@ -685,7 +560,7 @@ impl AgentexApp {
     }
 
     /// The parked conversation of a session, if it was left working.
-    pub(crate) fn parked(&self, id: &str) -> Option<&Conv> {
+    pub(crate) fn parked(&self, id: &str) -> Option<&Conversation> {
         self.parked.iter().find(|c| c.session_id == id)
     }
 
@@ -702,13 +577,13 @@ impl AgentexApp {
         provider: Option<ProviderConfig>,
         cx: &mut Context<Self>,
     ) {
-        let cwd = cwd.unwrap_or_else(|| self.cwd.clone());
+        let cwd = cwd.unwrap_or_else(|| self.conv.cwd.clone());
         let mcp = self.mcp_for(&cwd);
         // The model last used, in any chat (see `Config::save_last_used`).
         let provider = provider.unwrap_or_else(|| {
             Config::load()
                 .and_then(|c| c.provider(None))
-                .unwrap_or_else(|_| self.provider.clone())
+                .unwrap_or_else(|_| self.conv.provider.clone())
         });
         let mut agent = Agent::new(provider.clone(), cwd);
         // The saved default: a mode picked in the composer was that
@@ -720,9 +595,8 @@ impl AgentexApp {
     /// The MCP servers for `cwd`: the open conversation's or a parked one's
     /// if they run there, else new ones.
     fn mcp_for(&self, cwd: &std::path::Path) -> Option<Arc<Mcp>> {
-        std::iter::once(&self.mcp)
-            .chain(self.parked.iter().map(|c| &c.mcp))
-            .flatten()
+        self.conversations()
+            .filter_map(|c| c.mcp.as_ref())
             .find(|m| worktree::path_key(m.cwd()) == worktree::path_key(cwd))
             .cloned()
             .or_else(|| Mcp::start(&self.rt, &self.config.mcp_servers, cwd))
@@ -757,35 +631,12 @@ impl AgentexApp {
         let (todos, usage, context_tokens) =
             (agent.todos().to_vec(), agent.usage, agent.context_tokens);
         let (session, events) = Self::start_session(&self.rt, agent, token, cx);
-        let mut conv = Conv {
-            token,
-            session,
-            events,
-            session_id,
-            provider,
-            cwd,
-            mcp,
-            mode,
-            items,
-            todos,
-            usage,
-            turn_started: None,
-            expanded_groups: Default::default(),
-            context_tokens,
-            context_window: None,
-            context_breakdown: Default::default(),
-            running: false,
-            pending: VecDeque::new(),
-            rewind_menu: None,
-            restore_input: None,
-            attachments: Vec::new(),
-            pending_attachments: Vec::new(),
-            questions: None,
-            plan: None,
-            card_row: 0,
-            focus_permission: false,
-            turn_failed: false,
-        };
+        let mut conv = Conversation::new(
+            token, session, events, session_id, provider, cwd, mcp, mode, items,
+        );
+        conv.todos = todos;
+        conv.usage = usage;
+        conv.context_tokens = context_tokens;
         let (key, draft) = (self.draft_key(), self.take_draft(cx));
         self.swap_conv(&mut conv);
         self.leave(conv, key, draft);
@@ -795,7 +646,7 @@ impl AgentexApp {
 
     /// Parks the conversation just left, with its draft, if it still works;
     /// else ends it, and its draft waits under `key`.
-    fn leave(&mut self, mut old: Conv, key: draft::DraftKey, draft: draft::Draft) {
+    fn leave(&mut self, mut old: Conversation, key: draft::DraftKey, draft: draft::Draft) {
         // Reopening from disk before a queued rename or provider save finishes
         // would start a second agent with stale metadata.
         let saving_provider = old.session.provider_save_pending()
@@ -814,12 +665,11 @@ impl AgentexApp {
     /// What follows opening another conversation.
     fn after_switch(&mut self, cx: &mut Context<Self>) {
         self.session_io.cancel_open();
-        self.inbox.mark_read(&self.session_id);
+        self.inbox.mark_read(&self.conv.session_id);
         // Seen now: a held "finished" notice has nothing left to say.
-        self.held.remove(&self.session_id);
+        self.held.remove(&self.conv.session_id);
         self.forget_popup_files();
-        self.focus_permission =
-            !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
+        self.conv.focus_permission = self.conv.has_card();
         self.renaming = None;
         self.settings = None;
         self.git_menu_open = false;
@@ -829,7 +679,7 @@ impl AgentexApp {
         self.refresh_git_header(cx);
         self.watch_activity(cx);
         self.reveal_conversation = true;
-        if self.side.tree_root.as_deref() != Some(self.cwd.as_path()) {
+        if self.side.tree_root.as_deref() != Some(self.conv.cwd.as_path()) {
             self.side.preview = None;
             self.side.open_dirs.clear();
         }
@@ -845,7 +695,7 @@ impl AgentexApp {
 
     fn open_session(&mut self, id: &str, cx: &mut Context<Self>) {
         self.session_io.cancel_open();
-        if id == self.session_id {
+        if id == self.conv.session_id {
             return;
         }
         // Left while it worked: it comes back as it is now.
@@ -858,7 +708,7 @@ impl AgentexApp {
             self.swap_conv(&mut c);
             self.leave(c, key, draft);
             // Never opened before (start_worktree made it): an empty composer.
-            self.restore_input.get_or_insert_with(|| "".into());
+            self.conv.restore_input.get_or_insert_with(|| "".into());
             self.after_switch(cx);
             return;
         }
@@ -869,20 +719,20 @@ impl AgentexApp {
         let saved = match result {
             Ok(s) => s,
             Err(e) => {
-                self.items.push(Item::Error(format!("{e:#}")));
+                self.conv.items.push(Item::Error(format!("{e:#}")));
                 cx.notify();
                 return;
             }
         };
         // Keep the session's provider and model if that provider still exists.
-        let provider = slash::resumed_provider(&self.config, &saved, &self.provider);
+        let provider = slash::resumed_provider(&self.config, &saved, &self.conv.provider);
         let mcp = self.mcp_for(&saved.cwd);
         self.install(Agent::resume(saved, provider.clone()), provider, mcp, cx);
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().trim().to_string();
-        if text.is_empty() && self.attachments.is_empty() {
+        if text.is_empty() && self.conv.attachments.is_empty() {
             return;
         }
         self.session_io.cancel_open();
@@ -898,24 +748,24 @@ impl AgentexApp {
         // Main is being merged into this task's branch: the prompt stays in
         // the composer until that's done (a second or so).
         if let Some(why) = self.submit_blocked_by_main() {
-            self.items.push(Item::Notice(why.into()));
+            self.conv.items.push(Item::Notice(why.into()));
             self.scroll.scroll_to_bottom();
             cx.notify();
             return;
         }
         // Said here, so the prompt and its images stay in the composer.
-        if !self.attachments.is_empty() && !self.provider.supports_images() {
-            self.items.push(Item::Error(format!(
+        if !self.conv.attachments.is_empty() && !self.conv.provider.supports_images() {
+            self.conv.items.push(Item::Error(format!(
                 "{} ({}/{}). Remove the images, or pick a model with vision; set `images = true` in the provider's config if this one has it.",
                 images::UNSUPPORTED,
-                self.provider.name,
-                self.provider.model
+                self.conv.provider.name,
+                self.conv.provider.model
             )));
             self.scroll.scroll_to_bottom();
             cx.notify();
             return;
         }
-        if self.attachments.is_empty() && slash::is_status(&text) {
+        if self.conv.attachments.is_empty() && slash::is_status(&text) {
             self.input.update(cx, |s, cx| s.set_value("", window, cx));
             self.show_status(cx);
             return;
@@ -924,64 +774,64 @@ impl AgentexApp {
         // /help, /plugins and /skill (without a name) only show or save text.
         let command = text.split_whitespace().next().unwrap_or("");
         let plugins = slash::plugins_args(&text).map(str::to_string);
-        if self.attachments.is_empty()
+        if self.conv.attachments.is_empty()
             && (command == "/help" || slash::is_skill_list(&text) || plugins.is_some())
         {
             let reply = if command == "/help" {
-                slash::help(slash::Client::App, &text["/help".len()..], &self.cwd)
+                slash::help(slash::Client::App, &text["/help".len()..], &self.conv.cwd)
             } else if let Some(args) = &plugins {
                 agentex_core::plugins::command(args)
             } else {
-                slash::skills(&self.cwd)
+                slash::skills(&self.conv.cwd)
             };
             self.input.update(cx, |s, cx| s.set_value("", window, cx));
-            self.items.push(Item::Notice(reply));
+            self.conv.items.push(Item::Notice(reply));
             self.scroll.scroll_to_bottom();
             cx.notify();
             return;
         }
-        if self.attachments.is_empty()
+        if self.conv.attachments.is_empty()
             && matches!(command, "/mode" | "/model" | "/effort" | "/variant")
         {
             let args = &text[command.len()..];
             let reply = if command == "/mode" {
-                let r = slash::mode(self.mode, args);
+                let r = slash::mode(self.conv.mode, args);
                 if let Some(m) = r.switch {
                     self.switch_mode(m);
                 }
                 r.text
             } else if command != "/model" {
-                let r = slash::effort(&self.provider, args);
+                let r = slash::effort(&self.conv.provider, args);
                 if let Some(p) = r.switch {
                     if let Ok(c) = Config::load() {
                         self.config = c;
                     }
-                    self.provider = p.clone();
-                    self.session.send(Command::SetProvider(p));
+                    self.conv.provider = p.clone();
+                    self.conv.session.send(Command::SetProvider(p));
                 }
                 r.text
             } else {
                 if let Ok(c) = Config::load() {
                     self.config = c;
                 }
-                let r = slash::model(&self.config, &self.provider, args);
+                let r = slash::model(&self.config, &self.conv.provider, args);
                 if let Some(p) = r.switch {
                     if let Ok(c) = Config::load() {
                         self.config = c;
                     }
-                    self.provider = p.clone();
-                    self.session.send(Command::SetProvider(p));
+                    self.conv.provider = p.clone();
+                    self.conv.session.send(Command::SetProvider(p));
                 }
                 r.text
             };
             self.input.update(cx, |s, cx| s.set_value("", window, cx));
-            self.items.push(Item::Notice(reply));
+            self.conv.items.push(Item::Notice(reply));
             self.scroll.scroll_to_bottom();
             cx.notify();
             return;
         }
-        if self.running {
-            if self.attachments.is_empty()
+        if self.conv.running {
+            if self.conv.attachments.is_empty()
                 && [
                     "/new",
                     "/clear",
@@ -992,7 +842,7 @@ impl AgentexApp {
                 ]
                 .contains(&command)
             {
-                self.items.push(Item::Error(format!(
+                self.conv.items.push(Item::Error(format!(
                     "{command} can't run while the agent works; wait for the turn to end, or Stop it"
                 )));
                 self.scroll.scroll_to_bottom();
@@ -1000,12 +850,12 @@ impl AgentexApp {
                 return;
             }
             self.input.update(cx, |s, cx| s.set_value("", window, cx));
-            let attachments = std::mem::take(&mut self.attachments);
+            let attachments = std::mem::take(&mut self.conv.attachments);
             // More work in this folder: it comes back to the list if it was
             // removed from it.
-            let cwd = self.cwd.clone();
+            let cwd = self.conv.cwd.clone();
             self.unhide_project(&cwd, cx);
-            let pending = self.session.follow_up(
+            let pending = self.conv.session.follow_up(
                 Prompt {
                     text,
                     images: attachments.iter().map(|a| a.source.clone()).collect(),
@@ -1013,13 +863,15 @@ impl AgentexApp {
                 Followup::Queue,
             );
             if !attachments.is_empty() {
-                self.pending_attachments.push((pending.id, attachments));
+                self.conv
+                    .pending_attachments
+                    .push((pending.id, attachments));
             }
-            self.session.interrupt_and_send(pending.id);
+            self.conv.session.interrupt_and_send(pending.id);
             cx.notify();
             return;
         }
-        if self.attachments.is_empty() {
+        if self.conv.attachments.is_empty() {
             if matches!(text.as_str(), "/new" | "/clear") {
                 self.input.update(cx, |s, cx| s.set_value("", window, cx));
                 self.clear_to_history(cx);
@@ -1032,7 +884,7 @@ impl AgentexApp {
                     self.refresh_sessions(cx);
                     return;
                 }
-                match slash::resume(&command[1..], args, &self.cwd, &self.session_id) {
+                match slash::resume(&command[1..], args, &self.conv.cwd, &self.conv.session_id) {
                     Ok(target) => {
                         self.input.update(cx, |s, cx| s.set_value("", window, cx));
                         match target {
@@ -1040,7 +892,7 @@ impl AgentexApp {
                                 self.settings = None;
                                 self.sidebar_open = true;
                                 self.refresh_sessions(cx);
-                                self.items.push(Item::Notice(
+                                self.conv.items.push(Item::Notice(
                                     "Pick a task in the sidebar to resume it".into(),
                                 ));
                                 cx.notify();
@@ -1049,7 +901,7 @@ impl AgentexApp {
                         }
                     }
                     Err(text) => {
-                        self.items.push(Item::Notice(text));
+                        self.conv.items.push(Item::Notice(text));
                         self.scroll.scroll_to_bottom();
                         cx.notify();
                     }
@@ -1066,11 +918,11 @@ impl AgentexApp {
                         self.input.update(cx, |s, cx| s.set_value("", window, cx));
                         // A task made in this folder: it comes back to the
                         // list if it was removed from it.
-                        let cwd = self.cwd.clone();
+                        let cwd = self.conv.cwd.clone();
                         self.unhide_project(&cwd, cx);
-                        self.session.send(Command::Fork(id));
+                        self.conv.session.send(Command::Fork(id));
                     }
-                    Err(_) => self.items.push(Item::Error(
+                    Err(_) => self.conv.items.push(Item::Error(
                         "usage: /fork [latest|ID]; or open a prompt's rewind menu and pick Fork from here"
                             .into(),
                     )),
@@ -1081,36 +933,36 @@ impl AgentexApp {
             }
         }
         self.input.update(cx, |s, cx| s.set_value("", window, cx));
-        if command == "/compact" && self.attachments.is_empty() {
+        if command == "/compact" && self.conv.attachments.is_empty() {
             let args = text.trim()["/compact".len()..].trim();
-            self.running = true;
-            self.session.send(Command::Compact(
+            self.conv.running = true;
+            self.conv.session.send(Command::Compact(
                 (!args.is_empty()).then(|| args.to_string()),
             ));
             cx.notify();
             return;
         }
-        let attached = std::mem::take(&mut self.attachments);
+        let attached = std::mem::take(&mut self.conv.attachments);
         // A task made in this folder: it comes back to the list if it was
         // removed from it.
-        let cwd = self.cwd.clone();
+        let cwd = self.conv.cwd.clone();
         self.unhide_project(&cwd, cx);
-        self.items.push(Item::User {
+        self.conv.items.push(Item::User {
             text: text.clone().into(),
             images: attached.iter().map(|a| a.preview.clone()).collect(),
             checkpoint: None,
             elapsed: None,
             show_work: false,
         });
-        self.turn_started = Some(std::time::Instant::now());
-        self.rewind_menu = None;
-        self.running = true;
-        self.session.send(Command::Prompt(Prompt {
+        self.conv.turn_started = Some(std::time::Instant::now());
+        self.conv.rewind_menu = None;
+        self.conv.running = true;
+        self.conv.session.send(Command::Prompt(Prompt {
             text,
             images: attached.into_iter().map(|a| a.source).collect(),
         }));
         // New chats start on the model last used.
-        if let Err(e) = Config::save_last_used(&self.provider) {
+        if let Err(e) = Config::save_last_used(&self.conv.provider) {
             eprintln!("could not save the model last used: {e:#}");
         }
         // A new task shows in the sidebar at once, so it can be left and
@@ -1138,11 +990,12 @@ impl AgentexApp {
             })
         }) {
             Ok(a) => {
-                self.attachments.push(a);
-                let num = self.attachments.len();
+                self.conv.attachments.push(a);
+                let num = self.conv.attachments.len();
                 self.insert_image_reference(num, window, cx);
             }
             Err(e) => self
+                .conv
                 .items
                 .push(Item::Error(format!("Could not attach {name}: {e:#}"))),
         }
@@ -1218,10 +1071,8 @@ impl AgentexApp {
     /// transcript or a parked conversation's.
     pub(crate) fn with_tool_item(&mut self, id: &str, mut f: impl FnMut(&mut Item)) {
         let is_call = |item: &Item| matches!(item, Item::Tool { id: tid, .. } if tid == id);
-        let lists =
-            std::iter::once(&mut self.items).chain(self.parked.iter_mut().map(|c| &mut c.items));
-        for items in lists {
-            if let Some(item) = items.iter_mut().rev().find(|item| is_call(item)) {
+        for c in self.conversations_mut() {
+            if let Some(item) = c.items.iter_mut().rev().find(|item| is_call(item)) {
                 f(item);
                 return;
             }
@@ -1250,24 +1101,33 @@ impl AgentexApp {
         let mut restate = !streaming::is_delta(&ev);
         let ended = matches!(ev, AgentEvent::TurnEnded);
         let mut live = transcript::Live {
-            running: self.running,
-            failed: self.turn_failed,
-            started: self.turn_started.take(),
+            running: self.conv.running,
+            failed: self.conv.turn_failed,
+            started: self.conv.turn_started.take(),
         };
-        transcript::apply(&mut self.items, &mut live, &ev, cx);
-        (self.running, self.turn_failed, self.turn_started) =
-            (live.running, live.failed, live.started);
+        transcript::apply(&mut self.conv.items, &mut live, &ev, cx);
+        (
+            self.conv.running,
+            self.conv.turn_failed,
+            self.conv.turn_started,
+        ) = (live.running, live.failed, live.started);
         // A mode switch may have answered a card: the call goes on.
-        if !self.pending.is_empty() {
-            let before = self.pending.len();
+        if !self.conv.pending.is_empty() {
+            let before = self.conv.pending.len();
             self.drop_answered_cards();
-            restate |= self.pending.len() != before;
+            restate |= self.conv.pending.len() != before;
         }
         match ev {
             AgentEvent::TurnStarted => self.note_turn(true),
             AgentEvent::FollowupSent { id, text, .. } => {
-                let images = match self.pending_attachments.iter().position(|(k, _)| *k == id) {
+                let images = match self
+                    .conv
+                    .pending_attachments
+                    .iter()
+                    .position(|(k, _)| *k == id)
+                {
                     Some(at) => self
+                        .conv
                         .pending_attachments
                         .remove(at)
                         .1
@@ -1276,20 +1136,21 @@ impl AgentexApp {
                         .collect(),
                     None => Vec::new(),
                 };
-                self.items.push(Item::user(text, images));
-                self.rewind_menu = None;
+                self.conv.items.push(Item::user(text, images));
+                self.conv.rewind_menu = None;
             }
             AgentEvent::FollowupsDropped(dropped) => {
                 // Back into the composer, before whatever is typed there.
                 let mut texts = Vec::new();
                 for p in dropped {
                     if let Some(at) = self
+                        .conv
                         .pending_attachments
                         .iter()
                         .position(|(k, _)| *k == p.id)
                     {
-                        let (_, attachments) = self.pending_attachments.remove(at);
-                        self.attachments.extend(attachments);
+                        let (_, attachments) = self.conv.pending_attachments.remove(at);
+                        self.conv.attachments.extend(attachments);
                     }
                     if !p.prompt.text.is_empty() {
                         texts.push(p.prompt.text);
@@ -1300,11 +1161,11 @@ impl AgentexApp {
                 let typed = if open {
                     Some(self.composer_content(cx))
                 } else {
-                    self.restore_input.take()
+                    self.conv.restore_input.take()
                 };
                 let typed = typed.map(|c| c.text().trim().to_string());
                 texts.extend(typed.filter(|t| !t.is_empty()));
-                self.restore_input = Some(texts.join("\n\n").into());
+                self.conv.restore_input = Some(texts.join("\n\n").into());
             }
             AgentEvent::TextDelta(_)
             | AgentEvent::ThinkingDelta(_)
@@ -1324,26 +1185,28 @@ impl AgentexApp {
                 reply,
             } => {
                 let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
-                self.pending.push_back(PendingPermission {
+                self.conv.pending.push_back(PendingPermission {
                     tool,
                     summary,
                     diff,
                     allow_always,
                     project_rules,
-                    rules_file: if self.provider.api == agentex_core::config::ApiKind::ClaudeCode {
+                    rules_file: if self.conv.provider.api
+                        == agentex_core::config::ApiKind::ClaudeCode
+                    {
                         cards::CLAUDE_RULES
                     } else {
                         cards::AGENTEX_RULES
                     },
                     reply: PermissionReply::Tool(reply),
                 });
-                if self.pending.len() == 1 {
-                    self.card_row = 0;
+                if self.conv.pending.len() == 1 {
+                    self.conv.card_row = 0;
                 }
-                self.focus_permission = true;
+                self.conv.focus_permission = true;
             }
             AgentEvent::HookReview { hooks, reply } => {
-                self.pending.push_back(PendingPermission {
+                self.conv.pending.push_back(PendingPermission {
                     tool: String::new(),
                     summary: hooks.join("\n"),
                     diff: None,
@@ -1352,13 +1215,14 @@ impl AgentexApp {
                     rules_file: cards::AGENTEX_RULES,
                     reply: PermissionReply::HookTrust(reply),
                 });
-                if self.pending.len() == 1 {
-                    self.card_row = 0;
+                if self.conv.pending.len() == 1 {
+                    self.conv.card_row = 0;
                 }
-                self.focus_permission = true;
+                self.conv.focus_permission = true;
             }
             AgentEvent::Checkpoint { id } => {
                 if let Some(Item::User { checkpoint, .. }) = self
+                    .conv
                     .items
                     .iter_mut()
                     .rev()
@@ -1374,13 +1238,13 @@ impl AgentexApp {
                 marks,
                 todos,
             } => {
-                self.items = items_from_history(&history, &marks, &self.cwd, cx);
-                self.expanded_groups.clear();
-                self.items.push(Item::Notice(report));
-                self.todos = todos;
-                self.rewind_menu = None;
+                self.conv.items = items_from_history(&history, &marks, &self.conv.cwd, cx);
+                self.conv.expanded_groups.clear();
+                self.conv.items.push(Item::Notice(report));
+                self.conv.todos = todos;
+                self.conv.rewind_menu = None;
                 if let Some(prompt) = prompt {
-                    self.restore_input = Some(prompt.into());
+                    self.conv.restore_input = Some(prompt.into());
                 }
             }
             AgentEvent::Forked {
@@ -1392,19 +1256,19 @@ impl AgentexApp {
                 todos,
                 ..
             } => {
-                self.session_id = session_id;
+                self.conv.session_id = session_id;
                 // A parked conversation may be swapped in briefly.
                 if open {
                     self.watch_activity(cx);
                 }
                 self.refresh_sessions(cx);
-                self.items = items_from_history(&history, &marks, &self.cwd, cx);
-                self.expanded_groups.clear();
-                self.items.push(Item::Notice(report));
-                self.todos = todos;
-                self.rewind_menu = None;
+                self.conv.items = items_from_history(&history, &marks, &self.conv.cwd, cx);
+                self.conv.expanded_groups.clear();
+                self.conv.items.push(Item::Notice(report));
+                self.conv.todos = todos;
+                self.conv.rewind_menu = None;
                 if let Some(prompt) = prompt {
-                    self.restore_input = Some(prompt.into());
+                    self.conv.restore_input = Some(prompt.into());
                 }
                 if open {
                     self.scroll = ScrollHandle::new();
@@ -1413,7 +1277,7 @@ impl AgentexApp {
             AgentEvent::Question {
                 questions, reply, ..
             } => {
-                self.questions = Some(PendingQuestions {
+                self.conv.questions = Some(PendingQuestions {
                     picked: vec![Vec::new(); questions.len()],
                     page: 0,
                     questions,
@@ -1421,25 +1285,25 @@ impl AgentexApp {
                     other: Vec::new(),
                     reply,
                 });
-                if self.pending.is_empty() {
-                    self.card_row = 0;
+                if self.conv.pending.is_empty() {
+                    self.conv.card_row = 0;
                 }
-                self.focus_permission = true;
+                self.conv.focus_permission = true;
             }
             AgentEvent::PlanApproval { plan, reply, .. } => {
-                self.plan = Some(PendingPlan {
+                self.conv.plan = Some(PendingPlan {
                     plan: cx.new(|cx| TextViewState::markdown(&plan, cx)),
                     feedback: None,
                     reply,
                 });
-                if self.pending.is_empty() && self.questions.is_none() {
-                    self.card_row = 0;
+                if self.conv.pending.is_empty() && self.conv.questions.is_none() {
+                    self.conv.card_row = 0;
                 }
-                self.focus_permission = true;
+                self.conv.focus_permission = true;
             }
             AgentEvent::ModeChanged(m) => {
-                let was = std::mem::replace(&mut self.mode, m);
-                self.items.push(Item::Notice(match m {
+                let was = std::mem::replace(&mut self.conv.mode, m);
+                self.conv.items.push(Item::Notice(match m {
                     Mode::Plan => {
                         "Plan mode on: the model will plan before changing anything".into()
                     }
@@ -1457,11 +1321,11 @@ impl AgentexApp {
                 reply,
                 ..
             } => self.start_issue_chat(issue, prompt, (model, effort), reply, cx),
-            AgentEvent::Todos(t) => self.todos = t,
-            AgentEvent::Usage(u) => self.usage = u,
-            AgentEvent::ContextTokens(t) => self.context_tokens = t,
-            AgentEvent::ContextWindow(w) => self.context_window = w,
-            AgentEvent::ContextBreakdown(b) => self.context_breakdown = b,
+            AgentEvent::Todos(t) => self.conv.todos = t,
+            AgentEvent::Usage(u) => self.conv.usage = u,
+            AgentEvent::ContextTokens(t) => self.conv.context_tokens = t,
+            AgentEvent::ContextWindow(w) => self.conv.context_window = w,
+            AgentEvent::ContextBreakdown(b) => self.conv.context_breakdown = b,
             AgentEvent::TurnEnded => {
                 self.note_turn(false);
                 // The agent may have merged main and resolved a conflict:
@@ -1477,17 +1341,22 @@ impl AgentexApp {
                 // Drop only the prompts nobody waits for any more (a cancelled
                 // turn's): a background agent may still be waiting on one, and
                 // dropping its reply would deny it unanswered.
-                self.pending.retain(|p| !p.reply.is_closed());
-                if self.questions.as_ref().is_some_and(|q| q.reply.is_closed()) {
-                    self.questions = None;
+                self.conv.pending.retain(|p| !p.reply.is_closed());
+                if self
+                    .conv
+                    .questions
+                    .as_ref()
+                    .is_some_and(|q| q.reply.is_closed())
+                {
+                    self.conv.questions = None;
                 }
-                if self.plan.as_ref().is_some_and(|p| p.reply.is_closed()) {
-                    self.plan = None;
+                if self.conv.plan.as_ref().is_some_and(|p| p.reply.is_closed()) {
+                    self.conv.plan = None;
                 }
             }
         }
         if restate {
-            let id = self.session_id.clone();
+            let id = self.conv.session_id.clone();
             self.note_status(&id, open, false);
         }
         if ended {
@@ -1511,7 +1380,7 @@ impl AgentexApp {
             return;
         }
         if self
-            .status(&self.session_id)
+            .status(&self.conv.session_id)
             .is_some_and(|s| s.needs_user())
         {
             return;
@@ -1521,25 +1390,27 @@ impl AgentexApp {
             return;
         }
         let done = attention::Status::Done;
-        self.inbox.push(&self.session_id, done, session::now_ms());
+        self.inbox
+            .push(&self.conv.session_id, done, session::now_ms());
         self.sounds.play(&self.config.sounds, done.cue());
     }
 
     /// The open conversation is in view again: its notice is read.
     fn mark_open_read(&mut self, cx: &mut Context<Self>) {
         if self.seen(true) {
-            self.held.remove(&self.session_id);
+            self.held.remove(&self.conv.session_id);
         }
-        if self.settings.is_none() && self.inbox.mark_read(&self.session_id) {
+        if self.settings.is_none() && self.inbox.mark_read(&self.conv.session_id) {
             cx.notify();
         }
     }
 
     fn respond(&mut self, decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = self.pending.pop_front() {
-            self.card_row = 0;
-            self.focus_permission =
-                !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
+        if let Some(p) = self.conv.pending.pop_front() {
+            self.conv.card_row = 0;
+            self.conv.focus_permission = !self.conv.pending.is_empty()
+                || self.conv.questions.is_some()
+                || self.conv.plan.is_some();
             match p.reply {
                 PermissionReply::Tool(reply) => {
                     let _ = reply.send(decision);
@@ -1559,7 +1430,7 @@ impl AgentexApp {
     /// toggles it, a single-choice one moves on to the next question (or
     /// sends the answers after the last).
     fn pick(&mut self, option: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = self.questions.as_mut() else {
+        let Some(p) = self.conv.questions.as_mut() else {
             return;
         };
         if p.questions[p.page].multi_select {
@@ -1570,7 +1441,7 @@ impl AgentexApp {
     }
 
     fn toggle_option(&mut self, option: usize, cx: &mut Context<Self>) {
-        if let Some(p) = self.questions.as_mut() {
+        if let Some(p) = self.conv.questions.as_mut() {
             let picked = &mut p.picked[p.page];
             match picked.iter().position(|&i| i == option) {
                 Some(at) => {
@@ -1584,7 +1455,7 @@ impl AgentexApp {
 
     /// Continue: the next question, or Submit after the last.
     fn advance_questions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match &self.questions {
+        match &self.conv.questions {
             Some(p) if p.is_last_page() => self.answer_questions(true, window, cx),
             Some(_) => self.turn_question_page(1, window, cx),
             None => {}
@@ -1592,11 +1463,11 @@ impl AgentexApp {
     }
 
     fn turn_question_page(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = self.questions.as_mut() {
+        if let Some(p) = self.conv.questions.as_mut() {
             let page = p.page as isize + delta;
             if (0..p.questions.len() as isize).contains(&page) {
                 p.page = page as usize;
-                self.card_row = 0;
+                self.conv.card_row = 0;
                 window.focus(&self.permission_focus, cx);
             }
         }
@@ -1605,7 +1476,7 @@ impl AgentexApp {
 
     /// Sends the answers, or none when `submit` is false (skipped).
     fn answer_questions(&mut self, submit: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = self.questions.take() {
+        if let Some(p) = self.conv.questions.take() {
             let answers = if submit { p.answers(cx) } else { Vec::new() };
             let _ = p.reply.send(answers);
         }
@@ -1614,8 +1485,9 @@ impl AgentexApp {
 
     /// Focus goes to the next card, or back to the composer.
     fn after_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.card_row = 0;
-        if self.pending.is_empty() && self.questions.is_none() && self.plan.is_none() {
+        self.conv.card_row = 0;
+        if self.conv.pending.is_empty() && self.conv.questions.is_none() && self.conv.plan.is_none()
+        {
             self.input.update(cx, |s, cx| s.focus(window, cx));
         } else {
             window.focus(&self.permission_focus, cx);
@@ -1625,7 +1497,7 @@ impl AgentexApp {
 
     /// Approves the plan, or keeps planning with the typed feedback.
     fn answer_plan(&mut self, approve: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = self.plan.take() {
+        if let Some(p) = self.conv.plan.take() {
             let reply = if approve {
                 PlanReply::Approve
             } else {
@@ -1641,23 +1513,24 @@ impl AgentexApp {
     /// highlighted and no feedback typed; otherwise keeps planning with it.
     fn confirm_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed = self
+            .conv
             .plan
             .as_ref()
             .and_then(|p| p.feedback.as_ref())
             .is_some_and(|f| !f.read(cx).value().trim().is_empty());
-        let approve = cards::plan_confirm_approves(self.card_row, typed);
+        let approve = cards::plan_confirm_approves(self.conv.card_row, typed);
         self.answer_plan(approve, window, cx);
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
-        if self.running {
-            self.session.cancel();
+        if self.conv.running {
+            self.conv.session.cancel();
             cx.notify();
         }
     }
 
     fn cycle_mode(&mut self, cx: &mut Context<Self>) {
-        self.set_mode(self.mode.next(), cx);
+        self.set_mode(self.conv.mode.next(), cx);
     }
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1666,9 +1539,9 @@ impl AgentexApp {
             // the window, so shortcuts still work.
             window.focus(&self.root_focus, cx);
             let config = Config::load().unwrap_or_else(|_| self.config.clone());
-            let current = self.provider.name.clone();
+            let current = self.conv.provider.name.clone();
             let rt = self.rt.clone();
-            let (cwd, mcp) = (self.cwd.clone(), self.mcp.clone());
+            let (cwd, mcp) = (self.conv.cwd.clone(), self.conv.mcp.clone());
             let updater = self.updater.clone();
             let view =
                 cx.new(|cx| SettingsView::new(rt, config, current, cwd, mcp, updater, window, cx));
@@ -1678,13 +1551,13 @@ impl AgentexApp {
                         if let Ok(c) = Config::load() {
                             this.config = c;
                         }
-                        this.provider = p.clone();
-                        this.session.send(Command::SetProvider(p.clone()));
+                        this.conv.provider = p.clone();
+                        this.conv.session.send(Command::SetProvider(p.clone()));
                     }
                     SettingsEvent::DefaultMode(m) => this.config.default_mode = *m,
                     SettingsEvent::Permissions(p) => {
                         this.local_edits.borrow_mut().clear();
-                        this.session.send(Command::SetPermissions(p.clone()))
+                        this.conv.session.send(Command::SetPermissions(p.clone()))
                     }
                     SettingsEvent::Appearance(look) => {
                         this.config.appearance = *look;
@@ -1699,7 +1572,7 @@ impl AgentexApp {
             self._subscriptions.push(sub);
             self.settings = Some(view);
         } else {
-            self.inbox.mark_read(&self.session_id);
+            self.inbox.mark_read(&self.conv.session_id);
             self.focus_home(window, cx);
         }
         cx.notify();
@@ -1708,12 +1581,7 @@ impl AgentexApp {
     /// Installs the downloaded update, after asking when a task would be cut
     /// short.
     fn restart_to_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let busy = self.running
-            || !self.pending.is_empty()
-            || self.questions.is_some()
-            || self.plan.is_some()
-            || self.session.background_busy()
-            || self.parked.iter().any(Conv::busy);
+        let busy = self.conversations().any(Conversation::busy);
         let updater = self.updater.clone();
         if !busy {
             updater.update(cx, |u, cx| u.restart(cx));
@@ -1787,8 +1655,8 @@ impl AgentexApp {
     /// transcript's local items: it is neither sent to the model nor saved in
     /// session history, so a later visit always asks the live sources again.
     fn show_status(&mut self, cx: &mut Context<Self>) {
-        let cwd = self.cwd.clone();
-        let tasks = self.session.tasks();
+        let cwd = self.conv.cwd.clone();
+        let tasks = self.conv.session.tasks();
         let agents = self.worktree_agents();
         self.status_card_id = self.status_card_id.wrapping_add(1);
         let card_id = self.status_card_id;
@@ -1797,7 +1665,7 @@ impl AgentexApp {
             rows: Vec::new(),
             note: Some("Reading status…".into()),
         };
-        self.items.push(Item::Status(StatusItem {
+        self.conv.items.push(Item::Status(StatusItem {
             id: card_id,
             report,
         }));
@@ -1810,8 +1678,8 @@ impl AgentexApp {
             let report = task.await;
             let _ = this.update(cx, |this, cx| {
                 let follow = at_bottom(&this.scroll);
-                let mut updated = Self::fill_status_card(&mut this.items, card_id, &report);
-                for conversation in &mut this.parked {
+                let mut updated = false;
+                for conversation in this.conversations_mut() {
                     updated |= Self::fill_status_card(&mut conversation.items, card_id, &report);
                 }
                 if updated {
@@ -1826,29 +1694,23 @@ impl AgentexApp {
     }
 
     fn worktree_agents(&self) -> Vec<agentex_core::status::WorktreeAgent> {
-        let mut conversations: Vec<(&str, &SessionHandle, &PathBuf)> =
-            vec![(&self.session_id, &self.session, &self.cwd)];
-        conversations.extend(
-            self.parked
-                .iter()
-                .map(|c| (c.session_id.as_str(), &c.session, &c.cwd)),
-        );
         let mut agents = Vec::new();
-        for (id, session, cwd) in conversations {
+        for c in self.conversations() {
             let label = self
                 .sessions
                 .iter()
-                .find(|s| s.id == id)
+                .find(|s| s.id == c.session_id)
                 .map(sidebar::title_of)
                 .unwrap_or_else(|| "New task".into());
-            let tasks = session
+            let tasks = c
+                .session
                 .tasks()
                 .into_iter()
                 .filter(|t| t.running)
                 .map(|t| format!("{}: {}", t.kind.label(), t.title))
                 .collect();
             agents.push(agentex_core::status::WorktreeAgent {
-                cwd: cwd.clone(),
+                cwd: c.cwd.clone(),
                 label,
                 tasks,
             });
@@ -1860,7 +1722,7 @@ impl AgentexApp {
     fn session_title(&self) -> String {
         self.sessions
             .iter()
-            .find(|s| s.id == self.session_id)
+            .find(|s| s.id == self.conv.session_id)
             .map(sidebar::title_of)
             .unwrap_or_else(|| "New task".into())
     }
@@ -1879,7 +1741,7 @@ impl AgentexApp {
         self.git_loading = true;
         let menu = std::mem::take(&mut self.git_menu_pending);
         let _ = std::mem::take(&mut self.git_header_pending);
-        let cwd = self.cwd.clone();
+        let cwd = self.conv.cwd.clone();
         self.git_cwd = Some(cwd.clone());
         let task = cx
             .background_executor()
@@ -1888,7 +1750,7 @@ impl AgentexApp {
             let (cwd, (header, snapshot)) = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.git_loading = false;
-                if this.cwd == cwd {
+                if this.conv.cwd == cwd {
                     if let Some(snapshot) = snapshot {
                         this.git_snapshot = Some(snapshot);
                     }
@@ -2138,7 +2000,7 @@ impl AgentexApp {
         let renaming = self
             .renaming
             .as_ref()
-            .filter(|(id, _)| *id == self.session_id && self.settings.is_none())
+            .filter(|(id, _)| *id == self.conv.session_id && self.settings.is_none())
             .map(|(_, input)| input.clone());
         let title = if self.settings.is_some() {
             "Settings".to_string()
@@ -2146,9 +2008,9 @@ impl AgentexApp {
             self.session_title()
         };
         let this = cx.entity().downgrade();
-        let saved = self.sessions.iter().any(|s| s.id == self.session_id);
-        let (id, cwd) = (self.session_id.clone(), self.cwd.clone());
-        let running = self.running;
+        let saved = self.sessions.iter().any(|s| s.id == self.conv.session_id);
+        let (id, cwd) = (self.conv.session_id.clone(), self.conv.cwd.clone());
+        let running = self.conv.running;
         let menu = sidebar::icon_button("session-menu", IconName::Ellipsis, "More").dropdown_menu(
             move |menu, _, _| {
                 let (rename, fork) = (this.clone(), this.clone());
@@ -2190,7 +2052,7 @@ impl AgentexApp {
         let header = self
             .git_header
             .as_ref()
-            .filter(|(cwd, _)| cwd == &self.cwd)
+            .filter(|(cwd, _)| cwd == &self.conv.cwd)
             .map(|(_, h)| h);
         let git_button = header.map(|header| {
             Button::new("header-git")
@@ -2263,7 +2125,7 @@ impl AgentexApp {
         // In a worktree's chat: back to its project's local chat.
         .children(
             self.worktrees
-                .info(&self.cwd)
+                .info(&self.conv.cwd)
                 .filter(|f| f.linked.is_some() && self.settings.is_none())
                 .map(|f| {
                     // A crumb back to the project.
@@ -2304,7 +2166,7 @@ impl AgentexApp {
                     .medium(),
                 )
                 .tooltip({
-                    let path = self.cwd.display().to_string();
+                    let path = self.conv.cwd.display().to_string();
                     move |window, cx| Tooltip::new(path.clone()).build(window, cx)
                 }),
         )
@@ -2320,7 +2182,7 @@ impl AgentexApp {
             ),
         })
         .when(self.settings.is_none(), |row| {
-            let home = self.items.is_empty() && !self.running;
+            let home = self.conv.items.is_empty() && !self.conv.running;
             row.child(menu).when(!home, |row| row.children(git_popover))
         })
     }
@@ -2354,7 +2216,7 @@ impl Render for AgentexApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.finish_launch(window, cx);
         self.needing = self.needing_user();
-        if let Some(p) = self.questions.as_mut()
+        if let Some(p) = self.conv.questions.as_mut()
             && p.other.is_empty()
         {
             p.other = p
@@ -2373,7 +2235,7 @@ impl Render for AgentexApp {
                 self._subscriptions.push(sub);
             }
         }
-        if let Some(p) = self.plan.as_mut()
+        if let Some(p) = self.conv.plan.as_mut()
             && p.feedback.is_none()
         {
             let feedback = cx.new(|cx| {
@@ -2385,7 +2247,7 @@ impl Render for AgentexApp {
                     // Clicking into the field picks its row, so the card's
                     // highlight, Enter and Confirm agree on what is sent.
                     InputEvent::Focus => {
-                        this.card_row = 1;
+                        this.conv.card_row = 1;
                         cx.notify();
                     }
                     _ => {}
@@ -2394,7 +2256,7 @@ impl Render for AgentexApp {
             self._subscriptions.push(sub);
             p.feedback = Some(feedback);
         }
-        if let Some(content) = self.restore_input.take() {
+        if let Some(content) = self.conv.restore_input.take() {
             self.set_composer(content, window, cx);
             // Unless a task's name is being typed.
             if self.renaming.is_none() {
@@ -2407,8 +2269,10 @@ impl Render for AgentexApp {
             self.close_side(window, cx);
             self.focus_home(window, cx);
         }
-        if std::mem::take(&mut self.focus_permission)
-            && (!self.pending.is_empty() || self.questions.is_some() || self.plan.is_some())
+        if std::mem::take(&mut self.conv.focus_permission)
+            && (!self.conv.pending.is_empty()
+                || self.conv.questions.is_some()
+                || self.conv.plan.is_some())
         {
             // A card that takes the keys must be seen: a drawer over the
             // whole panel would hide it, so it closes.

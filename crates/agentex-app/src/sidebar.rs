@@ -515,9 +515,12 @@ impl AgentexApp {
         list.retain(|m| !self.deleting.contains(&m.id));
         // A task on its first turn isn't saved yet: list it anyway, so it
         // can be gone back to while it works.
-        let open =
-            self.running
-                .then_some((&self.session_id, &self.cwd, &self.provider, &self.items));
+        let open = self.conv.running.then_some((
+            &self.conv.session_id,
+            &self.conv.cwd,
+            &self.conv.provider,
+            &self.conv.items,
+        ));
         let parked = self
             .parked
             .iter()
@@ -558,16 +561,8 @@ impl AgentexApp {
                 .map_or_else(|| dir.to_path_buf(), |f| f.key.clone())
         };
         let target = key(cwd);
-        let open_busy = self.running
-            || !self.pending.is_empty()
-            || self.questions.is_some()
-            || self.plan.is_some()
-            || self.session.background_busy();
-        (open_busy && key(&self.cwd) == target)
-            || self
-                .parked
-                .iter()
-                .any(|c| c.busy() && key(&c.cwd) == target)
+        self.conversations()
+            .any(|c| c.busy() && key(&c.cwd) == target)
     }
 
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
@@ -583,23 +578,27 @@ impl AgentexApp {
     /// Whether the open conversation is a fresh, unsaved task: no prompt sent
     /// yet and nothing listed for its session id.
     pub(crate) fn is_empty_new_task(&self) -> bool {
-        !self.running
-            && self.pending.is_empty()
-            && self.questions.is_none()
-            && self.plan.is_none()
-            && !self.items.iter().any(|i| matches!(i, Item::User { .. }))
-            && !self.sessions.iter().any(|s| s.id == self.session_id)
+        !self.conv.running
+            && self.conv.pending.is_empty()
+            && self.conv.questions.is_none()
+            && self.conv.plan.is_none()
+            && !self
+                .conv
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::User { .. }))
+            && !self.sessions.iter().any(|s| s.id == self.conv.session_id)
     }
 
     /// The sidebar row for the open fresh task, until its first prompt is
     /// sent and it becomes a real (unsaved, then saved) session row.
     fn new_task_placeholder(&self) -> Option<SessionMeta> {
         self.is_empty_new_task().then(|| SessionMeta {
-            id: self.session_id.clone(),
-            cwd: self.cwd.clone(),
+            id: self.conv.session_id.clone(),
+            cwd: self.conv.cwd.clone(),
             title: String::new(),
-            provider: self.provider.name.clone(),
-            model: self.provider.model.clone(),
+            provider: self.conv.provider.name.clone(),
+            model: self.conv.provider.model.clone(),
             created_at: session::now_ms(),
             updated_at: session::now_ms(),
         })
@@ -627,7 +626,7 @@ impl AgentexApp {
         };
         let all = sections(
             &self.sessions,
-            &self.cwd,
+            &self.conv.cwd,
             "",
             &Default::default(),
             self.fresh(placeholder.as_ref()),
@@ -645,7 +644,7 @@ impl AgentexApp {
     /// Whether the open conversation is one from History: it can be read,
     /// not continued.
     pub(crate) fn read_only(&self) -> bool {
-        self.settings.is_none() && self.in_history(&self.session_id)
+        self.settings.is_none() && self.in_history(&self.conv.session_id)
     }
 
     /// The chat a folder opens: a project's local chat, or a worktree's
@@ -684,10 +683,10 @@ impl AgentexApp {
             .info(&cwd)
             .map_or_else(|| crate::worktree::path_key(&cwd), |f| f.key.clone());
         match self.chat_of(&key, true) {
-            Some(id) if id == self.session_id => {
+            Some(id) if id == self.conv.session_id => {
                 self.session_io.cancel_open();
                 if self.settings.take().is_some() {
-                    self.inbox.mark_read(&self.session_id);
+                    self.inbox.mark_read(&self.conv.session_id);
                 }
                 self.unhide_project(&cwd, cx);
                 self.input.update(cx, |s, cx| s.focus(window, cx));
@@ -703,28 +702,30 @@ impl AgentexApp {
     pub(crate) fn open_local_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project = self
             .worktrees
-            .info(&self.cwd)
-            .map_or_else(|| self.cwd.clone(), |f| f.project_cwd.clone());
+            .info(&self.conv.cwd)
+            .map_or_else(|| self.conv.cwd.clone(), |f| f.project_cwd.clone());
         self.open_project(project, window, cx);
     }
 
     /// `/clear` and `/new`: the open conversation goes to History and a
     /// fresh one takes its place, in the same project row or worktree.
     pub(crate) fn clear_to_history(&mut self, cx: &mut Context<Self>) {
-        if self.is_saved(&self.session_id) {
-            self.archived = write_archived(&archived_file(), &self.session_id, true);
+        if self.is_saved(&self.conv.session_id) {
+            self.archived = write_archived(&archived_file(), &self.conv.session_id, true);
         }
         self.reset(None, cx);
     }
 
     /// Opens a session from the sidebar, remembering the current one for Back.
     pub(crate) fn go_to_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        if id == self.session_id {
+        if id == self.conv.session_id {
             self.session_io.cancel_open();
             return;
         }
-        if self.is_saved(&self.session_id) && self.nav_back.last() != Some(&self.session_id) {
-            self.nav_back.push(self.session_id.clone());
+        if self.is_saved(&self.conv.session_id)
+            && self.nav_back.last() != Some(&self.conv.session_id)
+        {
+            self.nav_back.push(self.conv.session_id.clone());
         }
         self.nav_forward.clear();
         self.open_session(id, cx);
@@ -733,7 +734,7 @@ impl AgentexApp {
     /// Opens a session picked in the sidebar or the bell, closing Settings.
     pub(crate) fn open_from_list(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.settings.take().is_some() {
-            self.inbox.mark_read(&self.session_id);
+            self.inbox.mark_read(&self.conv.session_id);
             cx.notify();
         }
         self.go_to_session(id, cx)
@@ -746,22 +747,22 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = cwd.clone().unwrap_or_else(|| self.cwd.clone());
+        let target = cwd.clone().unwrap_or_else(|| self.conv.cwd.clone());
         // An unsaved fresh task is not worth another empty row: keep it and
         // make sure its project is visible.
-        if self.is_empty_new_task() && target == self.cwd {
+        if self.is_empty_new_task() && target == self.conv.cwd {
             // A plain new task works here: back to "Local".
             self.go_to_fresh(false, cx);
             self.unhide_project(&target, cx);
             if self.settings.take().is_some() {
-                self.inbox.mark_read(&self.session_id);
+                self.inbox.mark_read(&self.conv.session_id);
             }
             self.input.update(cx, |s, cx| s.focus(window, cx));
             cx.notify();
             return;
         }
-        if self.is_saved(&self.session_id) {
-            self.nav_back.push(self.session_id.clone());
+        if self.is_saved(&self.conv.session_id) {
+            self.nav_back.push(self.conv.session_id.clone());
             self.nav_forward.clear();
         }
         if let Some(cwd) = &cwd {
@@ -773,8 +774,8 @@ impl AgentexApp {
     pub(crate) fn go_back(&mut self, cx: &mut Context<Self>) {
         while let Some(id) = self.nav_back.pop() {
             if self.is_saved(&id) {
-                if self.is_saved(&self.session_id) {
-                    self.nav_forward.push(self.session_id.clone());
+                if self.is_saved(&self.conv.session_id) {
+                    self.nav_forward.push(self.conv.session_id.clone());
                 }
                 self.open_session(&id, cx);
                 return;
@@ -785,8 +786,8 @@ impl AgentexApp {
     pub(crate) fn go_forward(&mut self, cx: &mut Context<Self>) {
         while let Some(id) = self.nav_forward.pop() {
             if self.is_saved(&id) {
-                if self.is_saved(&self.session_id) {
-                    self.nav_back.push(self.session_id.clone());
+                if self.is_saved(&self.conv.session_id) {
+                    self.nav_back.push(self.conv.session_id.clone());
                 }
                 self.open_session(&id, cx);
                 return;
@@ -835,7 +836,8 @@ impl AgentexApp {
         let title = input.read(cx).value().trim().to_string();
         if save && !title.is_empty() {
             if let Err(e) = self.rename_session(&id, &title, cx) {
-                self.items
+                self.conv
+                    .items
                     .push(Item::Error(format!("could not rename the task: {e:#}")));
             }
             self.refresh_sessions(cx);
@@ -849,9 +851,7 @@ impl AgentexApp {
         title: &str,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<()> {
-        let (session, token) = if id == self.session_id {
-            (&self.session, self.token)
-        } else if let Some(c) = self.parked(id) {
+        let (session, token) = if let Some(c) = self.conversation(id) {
             (&c.session, c.token)
         } else {
             let mut saved = Session::load(id)?;
@@ -893,7 +893,7 @@ impl AgentexApp {
 
     /// Deletes a saved session; the open one is replaced by a new task.
     pub(crate) fn delete_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        if (self.running && id == self.session_id) || self.parked(id).is_some_and(|c| c.running) {
+        if self.conversation(id).is_some_and(|c| c.running) {
             return;
         }
         self.remove_session(id, None, cx);
@@ -913,10 +913,10 @@ impl AgentexApp {
         if let Some(at) = self.parked.iter().position(|c| c.session_id == id) {
             let session = self.parked.remove(at).session;
             self.remove_when_idle(session, id.to_string(), cx);
-        } else if id == self.session_id {
+        } else if id == self.conv.session_id {
             // What it was doing ends, and a new task takes its place.
-            let old_session = self.session.clone();
-            self.session.close();
+            let old_session = self.conv.session.clone();
+            self.conv.session.close();
             self.reset(replace_in, cx);
             let parked = self
                 .parked
@@ -925,7 +925,8 @@ impl AgentexApp {
                 .map(|at| self.parked.remove(at).session);
             self.remove_when_idle(parked.unwrap_or(old_session), id.to_string(), cx);
         } else if let Err(e) = session::remove(id) {
-            self.items
+            self.conv
+                .items
                 .push(Item::Error(format!("could not delete the task: {e:#}")));
         }
         self.session_io.forget(id);
@@ -955,10 +956,10 @@ impl AgentexApp {
         }
         self.refresh_sessions(cx);
         let key = self.project_key(cwd);
-        if key == self.project_key(&self.cwd) {
+        if key == self.project_key(&self.conv.cwd) {
             let next = sections(
                 &self.sessions,
-                &self.cwd,
+                &self.conv.cwd,
                 "",
                 &self.project_hidden,
                 None,
@@ -1081,8 +1082,8 @@ impl AgentexApp {
         }
         // The open conversation goes last when it belongs to this visible
         // project; what replaces it is a new task.
-        let open_id = self.session_id.clone();
-        let open = self.in_project(&self.cwd, &project_key);
+        let open_id = self.conv.session_id.clone();
+        let open = self.in_project(&self.conv.cwd, &project_key);
         let mut failures = Vec::new();
         for id in &ids {
             if *id == open_id {
@@ -1105,8 +1106,8 @@ impl AgentexApp {
         }
         if open {
             // What it was doing ends, and a new task takes its place.
-            let old_session = self.session.clone();
-            self.session.close();
+            let old_session = self.conv.session.clone();
+            self.conv.session.close();
             self.reset(None, cx);
             // A closed session saves nothing more, but its loop may still
             // be ending: its file goes once it has.
@@ -1121,7 +1122,7 @@ impl AgentexApp {
         // `reset` above replaces the open conversation's items; report the
         // failures on the new conversation instead of losing them.
         if !failures.is_empty() {
-            self.items.push(Item::Error(failures.join("\n")));
+            self.conv.items.push(Item::Error(failures.join("\n")));
         }
         self.refresh_sessions(cx);
         cx.notify();
@@ -1185,17 +1186,17 @@ impl AgentexApp {
 
     /// Opens a session and forks it: the copy goes on, the original stays.
     pub(crate) fn fork_session(&mut self, id: &str, cx: &mut Context<Self>) {
-        if id != self.session_id {
+        if id != self.conv.session_id {
             self.go_to_session(id, cx);
         }
-        if self.running || id != self.session_id {
+        if self.conv.running || id != self.conv.session_id {
             return;
         }
         // The copy is a task in this folder: it comes back to the list if it
         // was removed from it.
-        let cwd = self.cwd.clone();
+        let cwd = self.conv.cwd.clone();
         self.unhide_project(&cwd, cx);
-        self.session.send(Command::Fork(None));
+        self.conv.session.send(Command::Fork(None));
     }
 
     /// Mouse handlers that move the window from an empty part of a top row.
@@ -1236,15 +1237,15 @@ impl AgentexApp {
         let fresh = self.fresh(placeholder.as_ref());
         // The sidebar shows one project: the open conversation's. It shows
         // even when it was removed from the list.
-        let active = self.project_key(&self.cwd);
+        let active = self.project_key(&self.conv.cwd);
         let mut hidden = self.project_hidden.clone();
         hidden.remove(&active);
-        if let Some(folder) = self.worktrees.info(&self.cwd) {
+        if let Some(folder) = self.worktrees.info(&self.conv.cwd) {
             hidden.remove(&folder.key);
         }
         let all = sections(
             &self.sessions,
-            &self.cwd,
+            &self.conv.cwd,
             "",
             &hidden,
             fresh,
@@ -1254,7 +1255,7 @@ impl AgentexApp {
         let switcher = self.render_switcher(&all, &active, &p, cx);
         let mut sections = sections(
             &self.sessions,
-            &self.cwd,
+            &self.conv.cwd,
             &filter,
             &hidden,
             fresh,
@@ -1466,8 +1467,8 @@ impl AgentexApp {
             .map(|row| row.cwd.clone())
             .unwrap_or_else(|| {
                 self.worktrees
-                    .info(&self.cwd)
-                    .map_or_else(|| self.cwd.clone(), |f| f.project_cwd.clone())
+                    .info(&self.conv.cwd)
+                    .map_or_else(|| self.conv.cwd.clone(), |f| f.project_cwd.clone())
             });
         let name = folder_name(&project_cwd);
         let branch = self
@@ -1620,7 +1621,7 @@ impl AgentexApp {
         self.unhide_project(&cwd, cx);
         if self.is_empty_new_task() && self.worktree_draft().is_some() && !self.creating_worktree()
         {
-            if self.project_key(&self.cwd) != self.project_key(&cwd) {
+            if self.project_key(&self.conv.cwd) != self.project_key(&cwd) {
                 // What is typed moves with it.
                 let moved = self.take_draft(cx);
                 self.new_worktree_task(Some(cwd), window, cx);
@@ -1632,7 +1633,7 @@ impl AgentexApp {
             }
             // The draft already works on it: just back to its composer.
             if self.settings.take().is_some() {
-                self.inbox.mark_read(&self.session_id);
+                self.inbox.mark_read(&self.conv.session_id);
             }
             // As after any switch: a drawer over the whole panel would hide it.
             self.reveal_conversation = true;
@@ -1792,7 +1793,7 @@ impl AgentexApp {
         let group = SharedString::from(format!("project-{ix}"));
         let local = project.local;
         let selected =
-            self.settings.is_none() && local.is_some_and(|meta| meta.id == self.session_id);
+            self.settings.is_none() && local.is_some_and(|meta| meta.id == self.conv.session_id);
         let status = local.and_then(|meta| self.status_at(&meta.id, Some(&meta.cwd)));
         let unread = local.is_some_and(|meta| self.inbox.unread(&meta.id).is_some());
         // A git checkout's local chat doesn't edit unless the project lets it.
@@ -1943,7 +1944,7 @@ impl AgentexApp {
                 .into_any_element();
         }
         let id = meta.id.clone();
-        let selected = meta.id == self.session_id && self.settings.is_none();
+        let selected = meta.id == self.conv.session_id && self.settings.is_none();
         let status = self.status_at(&meta.id, Some(&meta.cwd));
         let pr = self.pr_for(&meta.cwd);
         let unread = self.inbox.unread(&meta.id).is_some();
@@ -2088,7 +2089,7 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = meta.id.clone();
-        let selected = meta.id == self.session_id && self.settings.is_none();
+        let selected = meta.id == self.conv.session_id && self.settings.is_none();
         let group = SharedString::from(format!("history-{}", meta.id));
         let this = cx.entity().downgrade();
         let delete_id = meta.id.clone();

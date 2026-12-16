@@ -75,9 +75,9 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
     cx.simulate_resize(size(px(720.), px(650.)));
     t.draw(cx);
     let token = t.app.update(cx, |app, cx| {
-        assert_eq!(app.session_id, task);
-        app.dispatch(app.token, AgentEvent::TurnStarted, cx);
-        app.token
+        assert_eq!(app.conv.session_id, task);
+        app.dispatch(app.conv.token, AgentEvent::TurnStarted, cx);
+        app.conv.token
     });
     for (parked, start) in [(false, false), (false, true), (true, false)] {
         read_earlier(&bottom(&t, cx), cx);
@@ -103,7 +103,7 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
         t.app.update(cx, |app, cx| {
             app.activity.tasks = vec![running_activity_task()];
             app.dispatch(
-                app.token,
+                app.conv.token,
                 AgentEvent::Todos(vec![Todo {
                     content: "Check scroll".into(),
                     status: "in_progress".into(),
@@ -118,7 +118,7 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
         bottom(&t, cx);
         t.app.update(cx, |app, cx| {
             app.activity.tasks.clear();
-            app.dispatch(app.token, AgentEvent::Todos(Vec::new()), cx);
+            app.dispatch(app.conv.token, AgentEvent::Todos(Vec::new()), cx);
             cx.notify();
         });
         t.draw(cx);
@@ -142,14 +142,14 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
         // Streaming, updates in other chats, and activity badge / todo
         // visibility changes must not pull a reader down.
         t.app.update(cx, |app, cx| {
-            assert_eq!(app.session_id, local);
+            assert_eq!(app.conv.session_id, local);
             app.dispatch(token, AgentEvent::TextDelta("background".into()), cx);
             if parked {
-                app.dispatch(app.token, AgentEvent::TextDelta("stream".into()), cx);
+                app.dispatch(app.conv.token, AgentEvent::TextDelta("stream".into()), cx);
             }
             app.activity.tasks = vec![running_activity_task()];
             app.dispatch(
-                app.token,
+                app.conv.token,
                 AgentEvent::Todos(vec![Todo {
                     content: "Background task".into(),
                     status: "in_progress".into(),
@@ -163,7 +163,7 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
         assert!(scroll.bounds().size.height < height);
         assert_eq!(scroll.offset(), reading);
         t.app.update(cx, |app, cx| {
-            app.dispatch(app.token, AgentEvent::Todos(Vec::new()), cx);
+            app.dispatch(app.conv.token, AgentEvent::Todos(Vec::new()), cx);
             app.activity.tasks.clear();
             cx.notify();
         });
@@ -179,7 +179,7 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
 
         if start {
             t.app.update(cx, |app, cx| {
-                app.dispatch(app.token, AgentEvent::TurnStarted, cx)
+                app.dispatch(app.conv.token, AgentEvent::TurnStarted, cx)
             });
         }
         if parked {
@@ -189,7 +189,10 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
                 app.open_local_chat(window, cx);
             });
             t.draw(cx);
-            assert_eq!(t.app.read_with(cx, |app, _| app.session_id.clone()), local);
+            assert_eq!(
+                t.app.read_with(cx, |app, _| app.conv.session_id.clone()),
+                local
+            );
             bottom(&t, cx);
         }
         t.go(&task, cx);
@@ -211,7 +214,10 @@ fn stale_load_cannot_move_the_current_reader(cx: &mut TestAppContext) {
         app.open_from_list(&id, cx);
     });
     t.draw(cx);
-    assert_eq!(t.app.read_with(cx, |app, _| app.session_id.clone()), id);
+    assert_eq!(
+        t.app.read_with(cx, |app, _| app.conv.session_id.clone()),
+        id
+    );
     assert_eq!(scroll.offset(), reading);
 }
 
@@ -229,7 +235,10 @@ fn narrow_window_and_multiline_composer_preserve_scroll_behavior(cx: &mut TestAp
         app.open_local_chat(window, cx);
     });
     t.draw(cx);
-    assert_eq!(t.app.read_with(cx, |app, _| app.session_id.clone()), local);
+    assert_eq!(
+        t.app.read_with(cx, |app, _| app.conv.session_id.clone()),
+        local
+    );
     let scroll = bottom(&t, cx);
     let height = scroll.bounds().size.height;
 

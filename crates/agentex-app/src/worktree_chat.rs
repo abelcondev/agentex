@@ -166,7 +166,7 @@ impl AgentexApp {
         let config = Config::load().unwrap_or_else(|_| self.config.clone());
         let last = config
             .provider(None)
-            .unwrap_or_else(|_| self.provider.clone());
+            .unwrap_or_else(|_| self.conv.provider.clone());
         start::choose(&config, &last, model, effort)
     }
 
@@ -202,35 +202,20 @@ impl AgentexApp {
         self.unhide_project(&cwd, cx);
         let (session, events) = Self::start_session(&self.rt, agent, token, cx);
         session.send(Command::Prompt(prompt.into()));
-        self.parked.push(Conv {
+        let mut conv = Conversation::new(
             token,
             session,
             events,
-            session_id: session_id.clone(),
+            session_id.clone(),
             provider,
             cwd,
             mcp,
             mode,
             items,
-            todos: Vec::new(),
-            usage: Default::default(),
-            turn_started: Some(std::time::Instant::now()),
-            expanded_groups: Default::default(),
-            context_tokens: 0,
-            context_window: None,
-            context_breakdown: Default::default(),
-            running: true,
-            pending: VecDeque::new(),
-            rewind_menu: None,
-            restore_input: None,
-            attachments: Vec::new(),
-            pending_attachments: Vec::new(),
-            questions: None,
-            plan: None,
-            card_row: 0,
-            focus_permission: false,
-            turn_failed: false,
-        });
+        );
+        conv.running = true;
+        conv.turn_started = Some(std::time::Instant::now());
+        self.parked.push(conv);
         // In the sidebar at once, and found by the next call for the issue.
         self.refresh_sessions(cx);
         session_id

@@ -274,10 +274,10 @@ impl AgentexApp {
     /// The card on top: a permission request, else the questions, else the
     /// plan. The others wait their turn.
     pub(crate) fn render_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.pending.is_empty() {
+        if !self.conv.pending.is_empty() {
             self.render_permission(cx)
                 .map(IntoElement::into_any_element)
-        } else if self.questions.is_some() {
+        } else if self.conv.questions.is_some() {
             self.render_questions(cx).map(IntoElement::into_any_element)
         } else {
             self.render_plan(cx).map(IntoElement::into_any_element)
@@ -301,12 +301,12 @@ impl AgentexApp {
             "down" | "right" => self.move_card_row(1, window, cx),
             "enter" => self.confirm_card(window, cx),
             "space" => {
-                if self.pending.is_empty()
-                    && let Some(q) = &self.questions
+                if self.conv.pending.is_empty()
+                    && let Some(q) = &self.conv.questions
                     && q.questions[q.page].multi_select
-                    && self.card_row < q.questions[q.page].options.len()
+                    && self.conv.card_row < q.questions[q.page].options.len()
                 {
-                    let row = self.card_row;
+                    let row = self.conv.card_row;
                     self.toggle_option(row, cx);
                 }
             }
@@ -314,7 +314,7 @@ impl AgentexApp {
                 let Some(row) = digit_row(key, self.card_rows()) else {
                     return;
                 };
-                self.card_row = row;
+                self.conv.card_row = row;
                 self.activate_row(row, window, cx);
             }
         }
@@ -323,12 +323,12 @@ impl AgentexApp {
 
     /// How many rows the card on top has.
     fn card_rows(&self) -> usize {
-        if let Some(p) = self.pending.front() {
+        if let Some(p) = self.conv.pending.front() {
             p.options().len()
-        } else if let Some(q) = &self.questions {
+        } else if let Some(q) = &self.conv.questions {
             // The options, then the typed answer.
             q.questions[q.page].options.len() + 1
-        } else if self.plan.is_some() {
+        } else if self.conv.plan.is_some() {
             // Approve, then the feedback for "Keep planning".
             2
         } else {
@@ -342,7 +342,7 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.card_row = step(self.card_row, delta, self.card_rows());
+        self.conv.card_row = step(self.conv.card_row, delta, self.card_rows());
         self.focus_card_row(window, cx);
         cx.notify();
     }
@@ -350,14 +350,16 @@ impl AgentexApp {
     /// The last row of a question or plan card is a text field: moving onto
     /// it focuses it, moving off gives focus back to the card.
     fn focus_card_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let field = if !self.pending.is_empty() {
+        let field = if !self.conv.pending.is_empty() {
             None
-        } else if let Some(q) = &self.questions {
-            (self.card_row == q.questions[q.page].options.len())
+        } else if let Some(q) = &self.conv.questions {
+            (self.conv.card_row == q.questions[q.page].options.len())
                 .then(|| q.other.get(q.page).cloned())
                 .flatten()
-        } else if let Some(p) = &self.plan {
-            (self.card_row == 1).then(|| p.feedback.clone()).flatten()
+        } else if let Some(p) = &self.conv.plan {
+            (self.conv.card_row == 1)
+                .then(|| p.feedback.clone())
+                .flatten()
         } else {
             None
         };
@@ -369,34 +371,35 @@ impl AgentexApp {
 
     /// Enter: picks the highlighted row.
     fn confirm_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending.is_empty()
-            && let Some(q) = &self.questions
+        if self.conv.pending.is_empty()
+            && let Some(q) = &self.conv.questions
             && q.questions[q.page].multi_select
-            && self.card_row < q.questions[q.page].options.len()
+            && self.conv.card_row < q.questions[q.page].options.len()
         {
             // As in ZCode, Enter on a multiple-choice question moves on.
             return self.advance_questions(window, cx);
         }
-        if self.pending.is_empty() && self.questions.is_none() && self.plan.is_some() {
+        if self.conv.pending.is_empty() && self.conv.questions.is_none() && self.conv.plan.is_some()
+        {
             return self.confirm_plan(window, cx);
         }
-        self.activate_row(self.card_row, window, cx);
+        self.activate_row(self.conv.card_row, window, cx);
     }
 
     fn activate_row(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = self.pending.front() {
+        if let Some(p) = self.conv.pending.front() {
             if let Some(o) = p.options().get(row) {
                 let decision = o.decision;
                 self.respond(decision, window, cx);
             }
-        } else if let Some(q) = &self.questions {
+        } else if let Some(q) = &self.conv.questions {
             let options = q.questions[q.page].options.len();
             if row < options {
                 self.pick(row, window, cx);
             } else {
                 self.focus_card_row(window, cx);
             }
-        } else if self.plan.is_some() {
+        } else if self.conv.plan.is_some() {
             if row == 0 {
                 self.answer_plan(true, window, cx);
             } else {
@@ -406,11 +409,11 @@ impl AgentexApp {
     }
 
     pub(crate) fn render_permission(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let pending = self.pending.front()?;
+        let pending = self.conv.pending.front()?;
         let p = style::palette(cx);
         let hooks = matches!(pending.reply, PermissionReply::HookTrust(_));
         let options = pending.options();
-        let selected = self.card_row.min(options.len() - 1);
+        let selected = self.conv.card_row.min(options.len() - 1);
         let (title, question) = if hooks {
             (
                 "Trust this project's hooks?".to_string(),
@@ -423,8 +426,8 @@ impl AgentexApp {
             Some(d) => d.render(cx).into_any_element(),
             None => code_block(&first_lines(&pending.summary, 12), &p, cx).into_any_element(),
         };
-        let more = if self.pending.len() > 1 {
-            format!("{} more waiting", self.pending.len() - 1)
+        let more = if self.conv.pending.len() > 1 {
+            format!("{} more waiting", self.conv.pending.len() - 1)
         } else {
             String::new()
         };
@@ -460,7 +463,7 @@ impl AgentexApp {
                             &p,
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.card_row = i;
+                            this.conv.card_row = i;
                             this.activate_row(i, window, cx)
                         }))
                     },
@@ -487,7 +490,7 @@ impl AgentexApp {
     }
 
     pub(crate) fn render_questions(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let pending = self.questions.as_ref()?;
+        let pending = self.conv.questions.as_ref()?;
         let p = style::palette(cx);
         let page = pending.page;
         let q = &pending.questions[page];
@@ -526,7 +529,7 @@ impl AgentexApp {
                         })),
                 )
         });
-        let row = self.card_row.min(typed_row);
+        let row = self.conv.card_row.min(typed_row);
         Some(
             card(&p)
                 .key_context(QUESTION_CONTEXT)
@@ -618,7 +621,7 @@ impl AgentexApp {
                                 .items_start()
                             };
                             row_el.on_click(cx.listener(move |this, _, window, cx| {
-                                this.card_row = oi;
+                                this.conv.card_row = oi;
                                 this.pick(oi, window, cx)
                             }))
                         }))
@@ -686,7 +689,7 @@ impl AgentexApp {
     }
 
     pub(crate) fn render_plan(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let pending = self.plan.as_ref()?;
+        let pending = self.conv.plan.as_ref()?;
         let p = style::palette(cx);
         let typed = pending
             .feedback
@@ -694,7 +697,7 @@ impl AgentexApp {
             .is_some_and(|f| !f.read(cx).value().trim().is_empty());
         // Typed feedback is what Enter and Confirm send, so it is the
         // highlighted row.
-        let row = if plan_confirm_approves(self.card_row, typed) {
+        let row = if plan_confirm_approves(self.conv.card_row, typed) {
             0
         } else {
             1
@@ -806,20 +809,22 @@ impl AgentexApp {
     /// ZCode's todo panel: one row with the current task and the count,
     /// opening to the whole list.
     pub(crate) fn render_todos(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.todos.is_empty() || self.todos.iter().all(|t| t.status == "completed") {
+        if self.conv.todos.is_empty() || self.conv.todos.iter().all(|t| t.status == "completed") {
             return None;
         }
         let p = style::palette(cx);
         let done = self
+            .conv
             .todos
             .iter()
             .filter(|t| t.status == "completed")
             .count();
         let current = self
+            .conv
             .todos
             .iter()
             .find(|t| t.status == "in_progress")
-            .or_else(|| self.todos.iter().find(|t| t.status != "completed"))
+            .or_else(|| self.conv.todos.iter().find(|t| t.status != "completed"))
             .map_or(String::new(), |t| t.content.clone());
         let open = self.todos_open;
         Some(
@@ -862,7 +867,7 @@ impl AgentexApp {
                                 .text_xs()
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_color(p.faint)
-                                .child(format!("{done}/{}", self.todos.len())),
+                                .child(format!("{done}/{}", self.conv.todos.len())),
                         )
                         .child(
                             Icon::new(if open {
@@ -882,7 +887,7 @@ impl AgentexApp {
                             .overflow_y_scroll()
                             .px_2()
                             .pb_1()
-                            .children(self.todos.iter().map(|t| {
+                            .children(self.conv.todos.iter().map(|t| {
                                 let (icon, icon_color, text_color) = match t.status.as_str() {
                                     "completed" => {
                                         (Icon::new(IconName::CircleCheck), p.success, p.faint)
