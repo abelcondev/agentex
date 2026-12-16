@@ -101,6 +101,7 @@ impl AgentexApp {
     /// or the local one: each has its own draft. The composer's own switch
     /// between them (`set_worktree_mode`) keeps what is typed instead.
     pub(crate) fn go_to_fresh(&mut self, worktree: bool, cx: &mut Context<Self>) {
+        self.session_io.cancel_open();
         if self.worktree_draft().is_some() == worktree {
             return;
         }
@@ -176,10 +177,18 @@ mod tests {
 
     impl Fixture {
         fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+            Self::open_in(cx, folder(&test_home()), None)
+        }
+
+        fn open_in(
+            cx: &mut TestAppContext,
+            cwd: PathBuf,
+            prompt: Option<String>,
+        ) -> (Self, &mut VisualTestContext) {
             // Git runs on real threads.
             cx.executor().allow_parking();
             let home = test_home();
-            let cwd = folder(&home);
+
             let rt = tokio::runtime::Runtime::new().unwrap();
             let handle = rt.handle().clone();
             cx.update(|cx| {
@@ -187,15 +196,21 @@ mod tests {
                 cx.set_global(crate::Look(Default::default()));
             });
             let (app, cx) =
-                cx.add_window_view(|window, cx| AgentexApp::new(handle, cwd, None, window, cx));
+                cx.add_window_view(|window, cx| AgentexApp::new(handle, cwd, prompt, window, cx));
             let fixture = Self { app, home, _rt: rt };
             (fixture, cx)
         }
 
         /// A saved chat in a folder of its own.
         fn saved_chat(&self, cx: &mut VisualTestContext) -> String {
+            let id = Self::save(folder(&self.home));
+            self.app.update(cx, |app, cx| app.refresh_sessions(cx));
+            id
+        }
+
+        fn save(cwd: PathBuf) -> String {
             let provider = Config::load().unwrap().provider(None).unwrap();
-            let agent = Agent::new(provider.clone(), folder(&self.home));
+            let agent = Agent::new(provider.clone(), cwd);
             let saved = session::Session {
                 id: agent.session_id.clone(),
                 cwd: agent.cwd.clone(),
@@ -216,7 +231,6 @@ mod tests {
                 engine_session: None,
             };
             saved.save().unwrap();
-            self.app.update(cx, |app, _| app.refresh_sessions());
             saved.id
         }
 
@@ -263,6 +277,109 @@ mod tests {
 
     fn held(text: &str, images: &[&str]) -> (String, Vec<String>) {
         (text.into(), images.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[gpui_kit::test]
+    fn startup_resumes_the_folder_before_handling_the_launch_command(cx: &mut TestAppContext) {
+        let cwd = folder(&test_home());
+        let id = Fixture::save(cwd.clone());
+        let (t, cx) = Fixture::open_in(cx, cwd, Some("/resume".into()));
+        t.draw(cx);
+        t.app.read_with(cx, |app, _| {
+            assert_eq!(app.session_id, id);
+            assert!(app.worktrees.info(&app.cwd).is_some());
+            assert!(matches!(app.items.last(), Some(crate::Item::Notice(s)) if s.contains("Pick a task")));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn newer_selection_beats_startup_and_late_history_errors(cx: &mut TestAppContext) {
+        let cwd = folder(&test_home());
+        let startup = Fixture::save(cwd.clone());
+        let (t, cx) = Fixture::open_in(cx, cwd, None);
+        let other = t.saved_chat(cx);
+        t.app.update(cx, |app, cx| {
+            app.open_from_list("missing", cx);
+            app.open_from_list(&other, cx);
+            assert_ne!(app.session_id, other);
+        });
+        t.draw(cx);
+        t.app.read_with(cx, |app, _| {
+            assert_eq!(app.session_id, other);
+            assert!(app.is_saved(&startup));
+            assert!(
+                !app.items
+                    .iter()
+                    .any(|item| matches!(item, crate::Item::Error(_)))
+            );
+        });
+        t.write("unsent", cx);
+        t.app.update(cx, |app, cx| {
+            app.open_from_list(&startup, cx);
+            app.open_from_list(&other, cx);
+        });
+        t.draw(cx);
+        assert_eq!(t.composer(cx), held("unsent", &[]));
+        t.app
+            .update(cx, |app, cx| app.open_from_list("missing", cx));
+        t.draw(cx);
+        t.app.read_with(cx, |app, _| {
+            assert_eq!(app.session_id, other);
+            assert!(matches!(app.items.last(), Some(crate::Item::Error(_))));
+        });
+        assert_eq!(t.composer(cx), held("unsent", &[]));
+    }
+
+    #[gpui_kit::test]
+    fn refresh_burst_keeps_first_turn_and_pending_title(cx: &mut TestAppContext) {
+        let (t, cx) = Fixture::open(cx);
+        let saved = t.saved_chat(cx);
+        t.draw(cx);
+        t.app.update(cx, |app, cx| {
+            app.refresh_sessions(cx);
+            app.titles.begin(&saved, "renamed", &mut app.sessions);
+            app.running = true;
+            for _ in 0..10 {
+                app.refresh_sessions(cx);
+            }
+            assert!(app.is_saved(&app.session_id));
+        });
+        t.draw(cx);
+        t.app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.sessions
+                    .iter()
+                    .filter(|m| m.id == app.session_id)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                app.sessions.iter().find(|m| m.id == saved).unwrap().title,
+                "renamed"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn continue_respects_edits_while_the_scan_runs(cx: &mut TestAppContext) {
+        let (t, cx) = Fixture::open(cx);
+        t.draw(cx);
+        let cwd = t.app.read_with(cx, |app, _| app.cwd.clone());
+        let saved = Fixture::save(cwd);
+        t.app.update_in(cx, |app, window, cx| {
+            app.set_composer("/continue", window, cx);
+            app.submit(window, cx);
+            app.set_composer("changed", window, cx);
+        });
+        t.draw(cx);
+        assert_eq!(t.composer(cx), held("changed", &[]));
+        t.app.update_in(cx, |app, window, cx| {
+            app.set_composer("/continue", window, cx);
+            app.submit(window, cx);
+        });
+        t.draw(cx);
+        t.app
+            .read_with(cx, |app, _| assert_eq!(app.session_id, saved));
     }
 
     #[gpui_kit::test]
