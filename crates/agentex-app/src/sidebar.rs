@@ -2323,7 +2323,7 @@ mod tests {
 
     #[test]
     fn delayed_renames_survive_switches_and_stale_scans() {
-        let mut titles = titles::Titles::default();
+        let mut titles = crate::titles::Titles::default();
         let scan = |a, b| vec![meta("a", "/", a), meta("b", "/", b)];
         let mut rows = scan("old a", "old b");
         let a = titles.begin("a", "new a", &mut rows);
@@ -2347,7 +2347,7 @@ mod tests {
 
     #[test]
     fn successive_renames_only_release_the_latest_request() {
-        let mut titles = titles::Titles::default();
+        let mut titles = crate::titles::Titles::default();
         let scan = |name| vec![meta("id", "/", name)];
         let mut rows = scan("original");
         let first = titles.begin("id", "first", &mut rows);
