@@ -357,6 +357,7 @@ pub struct Agent {
     pub(crate) agy: Option<crate::antigravity::Engine>,
     /// The `codex app-server` process of a Codex session, while it runs.
     pub(crate) codex: Option<crate::codex::Engine>,
+    pub(crate) codex_state: crate::codex::background::CodexState,
     /// The MCP server that gives an engine's local chat start_worktree
     /// (see [`crate::bridge`]), once started.
     pub(crate) bridge: Option<crate::bridge::Bridge>,
@@ -459,6 +460,7 @@ impl Agent {
             claude: None,
             agy: None,
             codex: None,
+            codex_state: Default::default(),
             bridge: None,
             engine_session: None,
             claude_state: Default::default(),
@@ -558,6 +560,7 @@ impl Agent {
             self.codex = None;
             self.engine_session = None;
             self.claude_state.background.clear();
+            self.codex_state.background.clear();
         }
         // Another model's window; an effort change keeps it.
         if (&provider.name, &provider.model) != (&self.provider.name, &self.provider.model) {
@@ -640,6 +643,7 @@ impl Agent {
         self.claude = None;
         self.agy = None;
         self.codex = None;
+        self.codex_state.background.clear();
         self.engine_session = None;
     }
 
@@ -2549,6 +2553,7 @@ pub struct SessionHandle {
     working: tokio::sync::watch::Sender<bool>,
     /// Set by [`Self::close`]: the session is being deleted.
     closing: Arc<AtomicBool>,
+    codex_tasks: crate::codex::background::Background,
     claude_tasks: crate::claude_code::Background,
     tasks_changed: crate::tasks::Signal,
     /// The agent's [`Agent::mode_cell`]: a mode switch is set here at once,
@@ -2622,8 +2627,10 @@ impl SessionHandle {
         agent.publish_mode();
         let mode = agent.mode_cell.clone();
         let signal = crate::tasks::Signal::default();
+        let codex_tasks = agent.codex_state.background.clone();
         shells.set_signal(signal.clone());
         claude_tasks.set_signal(signal.clone());
+        codex_tasks.set_signal(signal.clone());
         let pending_provider_saves = Arc::new(AtomicUsize::new(0));
         let pending_saves = pending_provider_saves.clone();
         rt.spawn(async move {
@@ -2718,9 +2725,19 @@ impl SessionHandle {
                         Some(cmd) => cmd,
                         None => break,
                     },
-                    // Claude Code writes between turns: news of its tasks,
-                    // and the turns it starts by itself.
-                    idle = agent.claude_idle() => {
+                    // Engine work between turns: Claude Code's task news and
+                    // unprompted turns, or Codex's background terminal stops
+                    // and liveness refreshes.
+                    idle = async {
+                        if agent.claude.is_some() {
+                            agent.claude_idle().await
+                        } else if agent.codex.is_some() {
+                            agent.codex_idle().await;
+                            None
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
                         if stop.load(Ordering::SeqCst) {
                             break;
                         }
@@ -2925,6 +2942,7 @@ impl SessionHandle {
                 shells,
                 working,
                 closing,
+                codex_tasks,
                 claude_tasks,
                 tasks_changed: signal,
                 mode,
@@ -3084,28 +3102,28 @@ impl SessionHandle {
     }
 
     /// What runs in the background, oldest first: shells, including those
-    /// that ended, and Claude Code's own tasks in its sessions (its
-    /// subagents among them). Without their output: read that
-    /// with [`Self::task_output`].
+    /// that ended, Claude Code tasks, and Codex background terminals and
+    /// subagents. Without their output: read that with [`Self::task_output`].
     pub fn tasks(&self) -> Vec<crate::tasks::TaskInfo> {
         let mut tasks = self.shells.tasks();
         tasks.extend(self.claude_tasks.list());
+        tasks.extend(self.codex_tasks.list());
         tasks.sort_by_key(|t| t.started_ms);
         crate::tasks::nest(tasks)
     }
 
-    /// The latest output of task `id` (shells, and Claude Code's tasks once
-    /// they have some), at most [`crate::tasks::MAX_TASK_OUTPUT`] bytes.
+    /// The latest output of task `id`, at most [`crate::tasks::MAX_TASK_OUTPUT`] bytes.
     pub fn task_output(&self, id: &str) -> Option<String> {
         self.shells
             .output(id)
             .or_else(|| self.claude_tasks.output(id))
+            .or_else(|| self.codex_tasks.output(id))
     }
 
-    /// Stops background task `id`; false if it isn't running. A Claude Code
-    /// task is stopped by its process, and ends a moment later.
+    /// Stops background task `id`; false if it isn't running or cannot be stopped individually. A Claude Code
+    /// or Codex task is stopped by its process, and ends a moment later.
     pub fn stop_task(&self, id: &str) -> bool {
-        self.shells.stop(id) || self.claude_tasks.stop(id)
+        self.shells.stop(id) || self.claude_tasks.stop(id) || self.codex_tasks.stop(id)
     }
 }
 

@@ -154,9 +154,43 @@ def emit_usage(tid, turn_id):
     })
 
 
+bg_terminals = {}
+
+
+def handle_bg_rpc(method, rid, params):
+    if method == "thread/backgroundTerminals/list":
+        if os.path.exists("no-bg-terminals"):
+            send({"id": rid, "error": {"code": -32601, "message": "method not found"}})
+            return True
+        tid = params.get("threadId", "")
+        items = list(bg_terminals.get(tid, []))
+        cursor = params.get("cursor")
+        if len(items) > 1 and not cursor:
+            send({"id": rid, "result": {"data": items[:1], "nextCursor": "p2"}})
+        elif len(items) > 1 and cursor == "p2":
+            send({"id": rid, "result": {"data": items[1:], "nextCursor": None}})
+        else:
+            send({"id": rid, "result": {"data": items, "nextCursor": None}})
+        return True
+    if method == "thread/backgroundTerminals/terminate":
+        if os.path.exists("no-bg-terminals"):
+            send({"id": rid, "error": {"code": -32601, "message": "method not found"}})
+            return True
+        tid = params.get("threadId", "")
+        pid = params.get("processId", "")
+        items = bg_terminals.get(tid, [])
+        before = len(items)
+        bg_terminals[tid] = [t for t in items if t["processId"] != pid]
+        send({"id": rid, "result": {"terminated": len(bg_terminals[tid]) < before}})
+        return True
+    return False
+
+
 while True:
     msg = read()
     method, rid, params = msg.get("method"), msg.get("id"), msg.get("params", {}) or {}
+    if handle_bg_rpc(method, rid, params):
+        continue
     if method == "initialize":
         send({"id": rid, "result": {"userAgent": "fake-codex/0.178.0"}})
     elif method == "initialized":
@@ -234,6 +268,16 @@ while True:
         if tid == "gone":
             send({"id": rid, "error": {"code": -32603, "message": "thread not found"}})
             continue
+        if os.path.exists("resumed-bg-term"):
+            bg_terminals[tid] = [{
+                "itemId": "resumed-item",
+                "processId": "resumed-proc",
+                "command": "tail -f app.log",
+                "cwd": os.getcwd(),
+                "osPid": 999,
+                "cpuPercent": 0.1,
+                "rssKb": 1024,
+            }]
         send({"id": rid, "result": {
             "thread": {"id": tid},
             "model": params.get("model") or "gpt-5.4",
@@ -255,6 +299,110 @@ while True:
         text = next((i.get("text", "") for i in inputs if i.get("type") == "text"), "")
         send({"id": rid, "result": {"turn": {"id": turn_id, "items": [], "status": "inProgress"}}})
         notify("turn/started", {"threadId": tid, "turn": {"id": turn_id, "items": [], "status": "inProgress"}})
+
+        if text.startswith(("agents", "slow-agents")):
+            def emit(item, owner=tid, turn=turn_id):
+                notify("item/completed", {"threadId": owner, "turnId": turn, "item": item,
+                                          "completedAtMs": 2})
+
+            activity = dict(type="subAgentActivity", id="a", agentThreadId="worker",
+                            kind="started", agentPath="/review", model="test")
+            emit(dict(activity, agentThreadId="foreign"), owner="other")
+            emit(dict(activity, agentThreadId="stale"), turn="old")
+            emit(dict(activity, agentThreadId="unknown", kind="interacted"))
+            emit(dict(type="commandExecution", id="cmd", command="sleep 1", processId="42",
+                      source="unifiedExecStartup", status="completed", exitCode=0))
+            emit(activity)
+            call = dict(type="collabAgentToolCall", id="spawn", tool="spawnAgent",
+                        senderThreadId=tid, receiverThreadIds=["worker"], status="completed",
+                        prompt="Review", agentsStates={"worker": {"status": "running"}})
+            emit(call)
+            emit(call)
+            if text.startswith("agents-exit"):
+                sys.exit(17)
+            if text.startswith("agents"):
+                if text.startswith("agents-done"):
+                    emit(dict(activity, kind="completed", id="b"))
+                    emit(dict(call, id="wait", tool="wait", agentsStates={
+                        "worker": {"status": "completed", "message": "é" * 40000 + "!"}}))
+                notify("turn/completed", {"threadId": tid, "turn": {"id": turn_id,
+                                          "items": [], "status": "completed"}})
+                continue
+
+        if text.startswith("bg-term"):
+            if text == "bg-term-exit":
+                bg_terminals[tid] = []
+            else:
+                bg_terminals.setdefault(tid, [])
+                term1 = {
+                    "itemId": "bg1",
+                    "processId": "proc-1",
+                    "command": "npm run dev",
+                    "cwd": os.getcwd(),
+                    "osPid": 1234,
+                    "cpuPercent": 0.5,
+                    "rssKb": 2048,
+                }
+                term2 = {
+                    "itemId": "bg2",
+                    "processId": "proc-2",
+                    "command": "cargo watch",
+                    "cwd": os.getcwd(),
+                    "osPid": 1235,
+                    "cpuPercent": 0.2,
+                    "rssKb": 4096,
+                }
+                bg_terminals[tid] = [term1, term2] if text == "bg-term-multi" else [term1]
+                # Foreground command with processId not in bg_terminals must not appear.
+                notify("item/completed", {
+                    "threadId": tid, "turnId": turn_id, "completedAtMs": 2,
+                    "item": {"id": "fg1", "type": "commandExecution", "command": "echo hi",
+                             "processId": "fg-proc", "status": "completed", "exitCode": 0},
+                })
+                notify("item/commandExecution/outputDelta", {
+                    "threadId": tid, "turnId": turn_id, "itemId": "bg1",
+                    "delta": "é" * 40000 + "ready\n",
+                })
+                notify("item/completed", {
+                    "threadId": tid, "turnId": turn_id, "completedAtMs": 3,
+                    "item": {"id": "bg1", "type": "commandExecution", "command": "npm run dev",
+                             "processId": "proc-1", "status": "completed", "exitCode": 0},
+                })
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "completed"},
+            })
+            continue
+
+        if text.startswith("slow-bg-term"):
+            bg_terminals[tid] = [{
+                "itemId": "bg-slow",
+                "processId": "proc-slow",
+                "command": "python -m http.server",
+                "cwd": os.getcwd(),
+                "osPid": 2222,
+                "cpuPercent": 0.1,
+                "rssKb": 1024,
+            }]
+            notify("item/commandExecution/outputDelta", {
+                "threadId": tid, "turnId": turn_id, "itemId": "bg-slow",
+                "delta": "serving\n",
+            })
+            notify("item/commandExecution/terminalInteraction", {
+                "threadId": tid, "turnId": turn_id, "itemId": "bg-slow",
+                "processId": "proc-slow", "stdin": "",
+            })
+            while True:
+                m = read()
+                mm, mrid, mparams = m.get("method"), m.get("id"), m.get("params", {}) or {}
+                if handle_bg_rpc(mm, mrid, mparams):
+                    continue
+                if mm == "turn/interrupt":
+                    send({"id": mrid, "result": {}})
+                    break
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "interrupted"},
+            })
+            continue
 
         if text.startswith("suite-exit"):
             sys.exit(17)
@@ -317,8 +465,11 @@ while True:
             })
             while True:
                 m = read()
-                if m.get("method") == "turn/interrupt":
-                    send({"id": m["id"], "result": {}})
+                mm, mrid, mparams = m.get("method"), m.get("id"), m.get("params", {}) or {}
+                if handle_bg_rpc(mm, mrid, mparams):
+                    continue
+                if mm == "turn/interrupt":
+                    send({"id": mrid, "result": {}})
                     break
             notify("turn/completed", {
                 "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "interrupted"},

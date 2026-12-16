@@ -156,6 +156,12 @@ while True:
             send({"id": rid, "error": {"code": -32603, "message": "fixture failure"}})
         elif text.startswith("/compact"):
             answer(rid)
+        elif text.startswith("foreground"):
+            update(sid, {"sessionUpdate": "tool_call", "toolCallId": "run",
+                         "title": "Background shell", "kind": "execute", "status": "in_progress"})
+            update(sid, {"sessionUpdate": "tool_call_update", "toolCallId": "run",
+                         "status": "completed"})
+            answer(rid)
         elif text.startswith("slow"):
             update(sid, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "started"}})
             while read().get("method") != "session/cancel":
