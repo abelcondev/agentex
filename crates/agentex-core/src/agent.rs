@@ -3989,7 +3989,7 @@ mod tests {
             "http://127.0.0.1:1",
             "old-model",
         );
-        let mut agent = Agent::new(provider.clone(), PathBuf::from("/tmp/proj"));
+        let mut agent = Agent::new(provider.clone(), PathBuf::from("/tmp/proj-save-failure"));
         agent.history = vec![Message::user_text("hello"), assistant(&["world"])];
         agent.save().unwrap();
         let id = agent.session_id.clone();
@@ -4027,6 +4027,7 @@ mod tests {
         assert!(!handle.has_unsaved_changes());
         assert!(handle.is_persisted());
         assert_eq!(Session::load(&id).unwrap().model, "saved-model");
+        let _ = session::remove(&id);
     }
 
     #[tokio::test]
@@ -4038,7 +4039,7 @@ mod tests {
             "http://127.0.0.1:1",
             "m",
         );
-        let mut agent = Agent::new(provider, PathBuf::from("/tmp/proj"));
+        let mut agent = Agent::new(provider, PathBuf::from("/tmp/proj-failed-rename"));
         agent.history = vec![Message::user_text("hello")];
         agent.save().unwrap();
         let id = agent.session_id.clone();
@@ -4062,5 +4063,6 @@ mod tests {
 
         std::fs::remove_dir(&file).unwrap();
         std::fs::rename(&backup, &file).unwrap();
+        let _ = session::remove(&id);
     }
 }
