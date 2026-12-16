@@ -4,6 +4,7 @@
 //! History is stored exactly as it was sent, including thinking blocks and
 //! their signatures, so a resumed conversation replays byte-for-byte.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -58,7 +59,7 @@ pub struct Session {
 }
 
 /// A session without its history, for listings.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SessionMeta {
     pub id: String,
     pub cwd: PathBuf,
@@ -214,24 +215,104 @@ pub fn remove(id: &str) -> Result<()> {
 /// Saved sessions, most recently updated first; only those for `cwd` if given.
 /// Unreadable files are skipped.
 pub fn list(cwd: Option<&Path>) -> Vec<SessionMeta> {
-    let mut out: Vec<SessionMeta> = read_all()
-        .into_iter()
-        .filter(|m: &SessionMeta| cwd.is_none_or(|c| m.cwd == c))
+    scan(&sessions_dir(), cwd, |path| read_meta(&path))
+}
+
+fn read_meta(path: &Path) -> Option<SessionMeta> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+fn scan(
+    dir: &Path,
+    cwd: Option<&Path>,
+    read: impl FnMut(PathBuf) -> Option<SessionMeta>,
+) -> Vec<SessionMeta> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| path.extension().is_some_and(|x| x == "json"))
+        .filter_map(read)
+        .filter(|m| cwd.is_none_or(|c| m.cwd == c))
         .collect();
     out.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
     out
 }
 
-/// Every saved session as `T`; unreadable files are skipped.
-fn read_all<T: serde::de::DeserializeOwned>() -> Vec<T> {
-    let Ok(entries) = std::fs::read_dir(sessions_dir()) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
-        .collect()
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+    // Rename can preserve size and mtime. ctime also catches in-place
+    // edits by tools that restore the original mtime.
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(not(unix))]
+    created: SystemTime,
+}
+
+impl FileStamp {
+    fn for_path(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        let m = path.metadata().ok()?;
+        Some(Self {
+            len: m.len(),
+            modified: m.modified().ok()?,
+            #[cfg(unix)]
+            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+            #[cfg(not(unix))]
+            created: m.created().ok()?,
+        })
+    }
+}
+
+/// Reusable metadata for all saved sessions. Keep one per listing worker.
+#[derive(Default)]
+pub struct SessionIndex {
+    entries: HashMap<PathBuf, (FileStamp, SessionMeta)>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+impl SessionIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Like `list(None)`, reusing metadata for unchanged files.
+    pub fn refresh(&mut self) -> Vec<SessionMeta> {
+        self.refresh_in(&sessions_dir())
+    }
+
+    fn refresh_in(&mut self, dir: &Path) -> Vec<SessionMeta> {
+        // Rebuild from current paths so deletions and directory switches
+        // evict old entries even when the directory disappears.
+        let mut previous = std::mem::take(&mut self.entries);
+        scan(dir, None, |path| {
+            let stamp = FileStamp::for_path(&path);
+            let cached = previous
+                .remove(&path)
+                .filter(|(old, _)| Some(old) == stamp.as_ref());
+            let meta = match cached {
+                Some((_, meta)) => meta,
+                None => {
+                    #[cfg(test)]
+                    {
+                        self.reads += 1;
+                    }
+                    read_meta(&path)?
+                }
+            };
+            if let Some(stamp) = stamp {
+                self.entries.insert(path, (stamp, meta.clone()));
+            }
+            Some(meta)
+        })
+    }
 }
 
 /// The most recently updated session for `cwd`.
@@ -295,6 +376,89 @@ pub fn ago(ms: u64) -> String {
 mod tests {
     use super::*;
     use crate::message::Block;
+
+    fn fixture(id: &str, updated: u64) -> String {
+        serde_json::json!({
+            "id": id, "cwd": format!("/{id}"), "provider": "test", "model": "m",
+            "created_at": 1, "updated_at": updated, "history": [], "legacy": true
+        })
+        .to_string()
+    }
+
+    fn check_scan(index: &mut SessionIndex, dir: &Path, reads: usize) -> Vec<SessionMeta> {
+        index.reads = 0;
+        let rows = index.refresh_in(dir);
+        assert_eq!(index.reads, reads);
+        assert_eq!(rows, scan(dir, None, |path| read_meta(&path)));
+        rows
+    }
+
+    #[test]
+    fn index_only_reads_new_or_changed_sessions() {
+        use std::fs;
+
+        let dir = test_data_dir().join(new_id());
+        fs::create_dir_all(&dir).unwrap();
+        let mut index = SessionIndex::new();
+        let a = dir.join("a.json");
+        let b = dir.join("b.json");
+        let tmp = dir.join("a.json.tmp");
+        fs::write(&a, fixture("a", 1)).unwrap();
+        fs::write(&b, fixture("b", 2)).unwrap();
+        fs::write(&tmp, fixture("a", 4)).unwrap();
+        assert_eq!(check_scan(&mut index, &dir, 2)[0].id, "b");
+        check_scan(&mut index, &dir, 0);
+
+        fs::write(&a, fixture("a", 3)).unwrap();
+        // Make the timestamp change deterministic even on coarse filesystems.
+        fs::File::options()
+            .write(true)
+            .open(&a)
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(check_scan(&mut index, &dir, 1)[0].id, "a");
+        fs::File::options()
+            .write(true)
+            .open(&tmp)
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        fs::rename(&tmp, &a).unwrap();
+        assert_eq!(check_scan(&mut index, &dir, 1)[0].updated_at, 4);
+        fs::remove_file(&b).unwrap();
+        assert_eq!(check_scan(&mut index, &dir, 0).len(), 1);
+        fs::write(&b, fixture("b", 4)).unwrap();
+        check_scan(&mut index, &dir, 1);
+        check_scan(&mut index, &dir, 0);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(check_scan(&mut index, &dir, 0).is_empty());
+        assert!(index.entries.is_empty());
+    }
+
+    #[test]
+    fn index_retries_bad_json_and_forgets_previous_directory() {
+        use std::fs;
+
+        let root = test_data_dir().join(new_id());
+        let first = root.join("first");
+        let second = root.join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+        let mut index = SessionIndex::new();
+        let path = first.join("s.json");
+        fs::write(&path, fixture("s", 1)).unwrap();
+        check_scan(&mut index, &first, 1);
+        fs::write(&path, "{").unwrap();
+        assert!(check_scan(&mut index, &first, 1).is_empty());
+        check_scan(&mut index, &first, 1);
+        fs::write(&path, fixture("s", 2)).unwrap();
+        assert_eq!(check_scan(&mut index, &first, 1)[0].updated_at, 2);
+        fs::write(second.join("s.json"), fixture("s", 3)).unwrap();
+        assert_eq!(check_scan(&mut index, &second, 1)[0].updated_at, 3);
+        check_scan(&mut index, &first, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn title_skips_the_compaction_summary() {
@@ -373,6 +537,7 @@ mod tests {
         assert!(Session::load("../etc").is_err());
 
         assert!(dir.join("sessions").is_dir());
+        assert!(SessionIndex::new().refresh().iter().any(|m| m.id == s.id));
     }
 
     /// Sessions saved while the coordination board existed (#228) carry a
