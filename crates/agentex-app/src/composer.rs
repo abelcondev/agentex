@@ -664,7 +664,18 @@ impl AgentexApp {
                         .gap_2()
                         .children(self.render_card(cx))
                         .children(self.render_worktree_status(&style::palette(cx)))
-                        .child(self.render_composer(true, narrow, window, cx)),
+                        .child(
+                            v_flex()
+                                .relative()
+                                .w_full()
+                                .gap_2()
+                                .children(self.render_activity(
+                                    conversation.min(720. + 64.),
+                                    window,
+                                    cx,
+                                ))
+                                .child(self.render_composer(true, narrow, window, cx)),
+                        ),
                 )
                 .into_any_element();
         }
@@ -679,6 +690,7 @@ impl AgentexApp {
             .child(
                 div()
                     .relative()
+                    .overflow_hidden()
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -702,10 +714,11 @@ impl AgentexApp {
                                     .children(rows),
                             ),
                     )
-                    .when(!at_bottom, |area| {
+                    .when(self.activity.show_arrow(at_bottom), |area| {
                         area.child(
                             h_flex()
                                 .absolute()
+                                .debug_selector(|| "arrow".into())
                                 .bottom_3()
                                 .left_0()
                                 .right_0()
@@ -741,7 +754,14 @@ impl AgentexApp {
                     // takes the composer's place.
                     .map(|col| match self.render_history_note(&p, cx) {
                         Some(note) => col.child(note),
-                        None => col.child(self.render_composer(false, narrow, window, cx)),
+                        None => col.child(
+                            v_flex()
+                                .relative()
+                                .w_full()
+                                .gap_2()
+                                .children(self.render_activity(conversation, window, cx))
+                                .child(self.render_composer(false, narrow, window, cx)),
+                        ),
                     }),
             )
             .into_any_element()

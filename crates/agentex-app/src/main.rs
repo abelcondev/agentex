@@ -1,5 +1,6 @@
 //! agentex desktop app: a minimal GPUI front end for agentex-core.
 
+mod activity;
 mod attention;
 mod cards;
 mod composer;
@@ -281,7 +282,7 @@ struct AgentexApp {
     nav_forward: Vec<String>,
     /// A press on an empty part of a top row: moving now moves the window.
     window_drag: bool,
-    /// Review, Files and Tasks, on the right of the conversation.
+    activity: activity::Activity,
     side: side::SidePane,
     /// The `/` or `@` popup over the composer.
     popup: Option<popup::Popup>,
@@ -525,6 +526,7 @@ impl AgentexApp {
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             window_drag: false,
+            activity: Default::default(),
             side: Default::default(),
             settings: None,
             items: rules_error
@@ -589,7 +591,7 @@ impl AgentexApp {
         this.model_search = Some(model_search);
         this.refresh_sessions(cx);
         this.watch_subagents(cx);
-        this.watch_running_tasks(cx);
+        this.watch_activity(cx);
         this.watch_prs(cx);
         let deferred = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
@@ -822,7 +824,7 @@ impl AgentexApp {
         self.git_snapshot = None;
         self.git_header = None;
         self.refresh_git_header(cx);
-        self.watch_running_tasks(cx);
+        self.watch_activity(cx);
         self.reveal_conversation = true;
         if self.side.tree_root.as_deref() != Some(self.cwd.as_path()) {
             self.side.preview = None;
@@ -1378,10 +1380,9 @@ impl AgentexApp {
                 ..
             } => {
                 self.session_id = session_id;
-                // The rail's tasks watch drops news for another id (only for
-                // the open conversation: a parked one is swapped in briefly).
+                // A parked conversation may be swapped in briefly.
                 if open {
-                    self.watch_running_tasks(cx);
+                    self.watch_activity(cx);
                 }
                 self.refresh_sessions(cx);
                 self.items = items_from_history(&history, &marks, &self.cwd, cx);

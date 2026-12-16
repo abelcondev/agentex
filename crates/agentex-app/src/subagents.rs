@@ -1,7 +1,7 @@
 //! The worktrees Claude Code's subagents code in (its Agent tool with
 //! `isolation: "worktree"`): `<repo>/.claude/worktrees/agent-<id>`, on a
 //! branch `worktree-agent-<id>`, where `<id>` is the subagent's task id in
-//! Tasks. They have no chat of their own, so WORKTREES lists them from git's
+//! background activity. They have no chat of their own, so WORKTREES lists them from git's
 //! records next to the session worktrees, with their task's state while a
 //! live session has it. One left without a task, or a `worktree-agent-*`
 //! branch left without its worktree, shows as stopped until deleted.
@@ -76,7 +76,7 @@ impl SubagentWorktree {
 /// A live session's subagent task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiveTask {
-    /// The session whose Tasks has it.
+    /// The session that owns the task.
     pub(crate) session_id: String,
     pub(crate) info: TaskInfo,
 }
@@ -547,17 +547,15 @@ impl AgentexApp {
         }
     }
 
-    /// Opens the chat a subagent belongs to, on its task in Tasks.
-    fn open_subagent(&mut self, task: LiveTask, cx: &mut Context<Self>) {
+    /// Opens the chat a subagent belongs to, on its task in background activity.
+    pub(super) fn open_subagent(&mut self, task: LiveTask, cx: &mut Context<Self>) {
         self.open_from_list(&task.session_id, cx);
-        if task.session_id != self.session_id {
-            return;
+        if task.session_id == self.session_id {
+            self.reveal_conversation = true;
+            self.show_activity(Some(task.info), cx);
+        } else {
+            self.session_io.activity_target = Some(task);
         }
-        if !task.info.running {
-            self.side.older_tasks = true;
-        }
-        self.side.open_tasks.insert(task.info.id.clone());
-        self.show_side_tab(side::SideTab::Tasks, cx);
     }
 
     /// Delete on a subagent's row: looks at what would be lost (fetching
@@ -659,7 +657,7 @@ impl AgentexApp {
     }
 
     /// A subagent's worktree: its state, its task's description, the
-    /// subagent mark and when it last changed. It opens its chat on Tasks.
+    /// subagent mark and when it last changed. It opens its chat on its activity.
     pub(crate) fn render_subagent_row(
         &self,
         row: &SubagentRow<'_>,
@@ -671,12 +669,10 @@ impl AgentexApp {
         let title = row.title();
         let group = SharedString::from(format!("subagent-{}", wt.id));
         let removing = self.ending.contains(&wt.busy_key());
-        let selected = row.task.is_some_and(|t| {
-            t.session_id == self.session_id
-                && self.side.open
-                && self.side.tab == side::SideTab::Tasks
-                && self.side.open_tasks.contains(&t.info.id)
-        }) && self.settings.is_none();
+        let selected = row
+            .task
+            .is_some_and(|t| t.session_id == self.session_id && self.activity.selected(&t.info.id))
+            && self.settings.is_none();
         let when = row
             .task
             .map(|t| t.info.ended_ms.max(t.info.started_ms))
@@ -689,7 +685,7 @@ impl AgentexApp {
             (None, None) => {}
         }
         // Deleting a worktree a subagent still codes in would pull it out
-        // from under it: stop it in Tasks first.
+        // from under it: stop it in background activity first.
         let delete_off = removing || state == SubagentState::Working;
         let this = cx.entity().downgrade();
         let menu_wt = wt.clone();
