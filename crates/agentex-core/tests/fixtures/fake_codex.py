@@ -255,7 +255,38 @@ while True:
         send({"id": rid, "result": {"turn": {"id": turn_id, "items": [], "status": "inProgress"}}})
         notify("turn/started", {"threadId": tid, "turn": {"id": turn_id, "items": [], "status": "inProgress"}})
 
-        if text.startswith("slow"):
+        if text.startswith("mcp:"):
+            scenario = text[4:]
+            server, tool, args = "agentex", "start_worktree", {"issue": 346, "prompt": "fix it"}
+            if scenario == "external":
+                server, tool, args = "docs", "search", {"q": "codex"}
+            request = {
+                "threadId": tid, "turnId": turn_id, "serverName": server, "environmentId": None,
+                "mode": "form", "message": f"Run {tool}?",
+                "requestedSchema": {"type": "object", "properties": {}},
+                "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": tool,
+                          "tool_params": args, "persist": "session"},
+            }
+            if scenario == "url":
+                request.update(mode="url", url="https://example.org", elicitationId="1")
+                del request["requestedSchema"]
+            elif scenario == "fields":
+                request["requestedSchema"]["properties"]["name"] = {"type": "string"}
+            elif scenario == "input":
+                request["_meta"]["codex_requires_user_input"] = True
+            elif scenario == "ordinary":
+                request["_meta"] = None
+            elif scenario == "foreign":
+                request["threadId"] = "another-chat"
+            elif scenario == "stale":
+                request["turnId"] = "another-turn"
+            result = server_request("mcpServer/elicitation/request", request)
+            if result.get("action") == "accept":
+                log({"method": "simulated/run", "params": args})
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "completed"},
+            })
+        elif text.startswith("slow"):
             notify("item/agentMessage/delta", {
                 "threadId": tid, "turnId": turn_id, "itemId": f"m{turns}", "delta": "started",
             })

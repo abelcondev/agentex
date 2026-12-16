@@ -6218,6 +6218,111 @@ async fn codex_turn(
 }
 
 #[tokio::test]
+async fn codex_mcp_approvals() {
+    for (scenario, action) in [
+        ("local", "accept"),
+        ("external", "accept"),
+        ("deny", "decline"),
+        ("stop", "cancel"),
+        ("dropped", "cancel"),
+        ("url", "cancel"),
+        ("fields", "cancel"),
+        ("ordinary", "cancel"),
+        ("foreign", "cancel"),
+        ("stale", "cancel"),
+        ("policy", "cancel"),
+        ("input", "cancel"),
+    ] {
+        let dir = TempDir::new();
+        if scenario == "local" {
+            main_checkout(dir.path());
+        }
+        let mut agent = fake_codex(&dir);
+        if scenario == "policy" {
+            agent = agent.with_permissions(rules(&[], &["mcp__agentex__start_worktree"], &[]));
+            agent.set_mode(Mode::Default);
+        } else {
+            agent.set_mode(Mode::Bypass);
+        }
+        let cancel = CancellationToken::new();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let prompt = format!("mcp:{scenario}");
+        let run = async {
+            agent.run_turn(prompt, &tx, &cancel).await;
+            drop(tx);
+        };
+        let ui = async {
+            let mut cards = Vec::new();
+            let mut notices = Vec::new();
+            while let Some(event) = rx.recv().await {
+                match event {
+                    AgentEvent::PermissionRequest {
+                        tool,
+                        summary,
+                        allow_always,
+                        project_rules,
+                        reply,
+                        ..
+                    } => {
+                        assert!(!allow_always && project_rules.is_empty());
+                        cards.push(format!("{tool} {summary}"));
+                        match scenario {
+                            "stop" => cancel.cancel(),
+                            "dropped" => drop(reply),
+                            "deny" => reply.send(Decision::Deny).unwrap(),
+                            _ => reply.send(Decision::Allow).unwrap(),
+                        }
+                    }
+                    AgentEvent::Notice(n) => notices.push(n),
+                    _ => {}
+                }
+            }
+            (cards, notices)
+        };
+        let (_, (cards, notices)) = tokio::join!(run, ui);
+        let log = std::fs::read_to_string(dir.path().join("calls.jsonl")).unwrap();
+        let replies: Vec<Value> = log
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .filter(|m| m["id"].as_str().is_some_and(|id| id.starts_with("srv-")))
+            .collect();
+        assert_eq!(replies.len(), 1);
+        let expected = match action {
+            "accept" => json!({"action":"accept","content":{},"_meta":null}),
+            "decline" => json!({"action":"decline","content":null,"_meta":null}),
+            _ => {
+                json!({"action":"cancel","content":null,"_meta":{"codex_approval_cancellation_reason":"interrupted"}})
+            }
+        };
+        assert_eq!(replies[0]["result"], expected, "{scenario}: {replies:?}");
+        assert_eq!(
+            codex_calls(&dir)
+                .iter()
+                .filter(|(m, _)| m == "simulated/run")
+                .count(),
+            usize::from(action == "accept")
+        );
+        if matches!(scenario, "local" | "external" | "deny" | "stop" | "dropped") {
+            assert_eq!(cards.len(), 1);
+            let details = if scenario == "external" {
+                ["docs", "search", "codex"]
+            } else {
+                ["agentex", "start_worktree", "346"]
+            };
+            assert!(details.iter().all(|s| cards[0].contains(s)), "{cards:?}");
+        } else {
+            assert!(cards.is_empty());
+        }
+        if action == "cancel" && scenario != "stop" {
+            assert!(
+                notices.iter().any(|n| n.contains("MCP")),
+                "{scenario}: {notices:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn codex_engine_maps_events_approvals_and_usage() {
     let dir = TempDir::new();
     let mut agent = fake_codex(&dir);
