@@ -50,7 +50,7 @@ app sources. Only the test module and script need to be added.
     mkdir "$tmp/$tag"
     git archive "$tag" | tar -x -C "$tmp/$tag"
     cp scripts/perf.sh "$tmp/$tag/scripts/"
-    cp crates/agentex-app/src/perf.rs "$tmp/$tag/crates/agentex-app/src/"
+    git show 442ea38:crates/agentex-app/src/perf.rs > "$tmp/$tag/crates/agentex-app/src/perf.rs"
     printf '\n#[cfg(test)]\nmod perf;\n' >> "$tmp/$tag/crates/agentex-app/src/main.rs"
     for run in 1 2 3; do "$tmp/$tag/scripts/perf.sh"; done
   done
@@ -106,3 +106,73 @@ shared load, the differences do not establish a regression.
    PID). Record 30 seconds idle, then repeat the scroll and switch sequence.
    Report mean CPU (100% per core) and peak RSS (KiB divided by 1024 for MiB)
    separately for idle and activity. Quit the app to clean up.
+
+## Multi-agent regression checks
+
+Run `scripts/perf.sh --smoke` for the same isolated debug test as
+`app (local)` on PRs and the macOS job on main. Run
+`scripts/perf.sh --soak | tee soak.log` for the release workload.
+Both start with 1,000 saved sessions. Each cycle opens ten distinct sessions,
+leaves nine running in the background and installs the mixed-height 5,000-item
+transcript in the visible chat. Ten fake senders feed the production event
+forwarder round-robin. Each burst sends 300 single-byte deltas per chat.
+Ending the turns and switching sessions exercises normal idle eviction.
+Smoke runs two cycles of two bursts. Soak runs 100 cycles of 20 bursts
+(6 million deltas), then samples idle CPU for 30 seconds.
+
+Read the `STRESS` lines as follows.
+
+- `pending_max` is the cycle maximum across bursts of total submitted
+  but unapplied deltas after runnable work settles, including partial batches.
+  With 128-event batches expect 10 × 44 = 440. A full batch left in any
+  chat fails the test. After advancing GPUI's clock by one flush interval,
+  every chat must match its expected text exactly, with zero backlog.
+- `handles` counts retained conversations with session handles after turn end.
+  All must have stopped and at most one active plus two idle may remain.
+  These checks and correct session selection gate CI regardless of host speed.
+- `switch_p95_ms` and `burst_p95_ms` measure nearest-rank wall time through
+  GPUI settling after a switch or a preloaded burst, including the simulated
+  flush for bursts. They exclude physical display presentation and real timer
+  waits. Use the manual procedure above for native frame times.
+- `rss_kib` samples process RSS after each cycle. `peak_rss_kib` is the
+  process high-water mark through the workload. `idle_cpu_pct` measures
+  user plus system CPU time divided by elapsed wall time (100% per core)
+  while pumping the idle test window every 100 ms. This includes the test
+  driver and Tokio workers and excludes the native macOS event loop.
+
+Compare like workloads on the same Mac using three alternating runs per
+revision and the environment notes above. Run plain `scripts/perf.sh` for
+the historical medians, since the table's single-event burst and synchronous
+switch request have different boundaries from the new p95s. For future
+changes use the same soak on the base and candidate. Investigate a median
+increase over 20% for any latency or peak RSS, over one percentage point
+for idle CPU, or RSS growth over 32 MiB between the medians of cycles 10–19
+and 90–99. Repeat on an idle host before treating a breach as a regression.
+These are review thresholds, not timing assertions in CI.
+
+### Phase 3 comparison
+
+On 2026-12-16 with the same M4, OS, Rust and storage as the release table,
+three release runs on the #359 branch based on 58d4260 gave these medians.
+The soak shared the machine, so use these for orientation and repeat
+breaches under controlled load.
+
+| Operation | v0.7.1 | Phase 3 | Change |
+|---|---:|---:|---:|
+| List 1,000 cold (ms) | 17.308 | 18.608 | +7.5% |
+| List 1,000 warm (ms) | 16.770 | 18.032 | +7.5% |
+| Layout 5,000 (µs) | 5.548 | 5.550 | +0.04% |
+| Burst across 10 chats (µs) | 178.042 | 195.583 | +9.9% |
+
+Switch requests now return asynchronously (2.208 µs median), so comparing
+them directly with the old 5.531 ms synchronous load would overstate gains.
+The incremental layout update took 0.027 µs and the 5,000-item streaming
+frame took 1.138 ms. Neither has a matching v0.7.1 measurement.
+
+One initial release soak on this machine recorded 34.5 ms switch p95,
+38.8 ms burst p95, 479.8 MiB peak RSS and 0.42% idle CPU. All 100 cycles
+retained three handles and drained 440 pending deltas to zero after each
+flush. **Memory warrants investigation.** The early-to-late RSS increase
+(`rss_growth_mib`) was 298.7 MiB, above the 32 MiB review threshold.
+The headless process includes GPUI test infrastructure. Profile allocations
+and repeat in the native app before attributing this to retained chat state.

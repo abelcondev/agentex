@@ -212,56 +212,7 @@ fn baseline(cx: &mut TestAppContext) {
     // 5,000-item mixed-height virtualized transcript: incremental sync, initial
     // frame, streaming delta frames, scroll frames, and peak RSS.
     cx.simulate_resize(size(px(900.), px(720.)));
-    let token = app.update(cx, |app, cx| {
-        let mut items = Vec::with_capacity(5000);
-        for turn in 0..1000usize {
-            items.push(Item::user(format!("Prompt for turn {turn}"), Vec::new()));
-            items.push(Item::Thinking {
-                text: format!("Thinking through step {turn}"),
-                expanded: false,
-            });
-            for t in 0..2 {
-                let out = format!("line 1\nline 2\nline 3\nok {turn}-{t}");
-                items.push(Item::Tool {
-                    id: format!("t-{turn}-{t}"),
-                    name: if t == 0 { "read" } else { "bash" }.into(),
-                    summary: format!("src/file_{turn}.rs"),
-                    diff: Box::new(None),
-                    output: Some((out.clone(), false)),
-                    output_view: Box::new(Some((out, 4))),
-                    output_expanded: false,
-                    full_output: None,
-                    output_total: None,
-                    full_text: None,
-                    full_shown_lines: None,
-                    full_load_pending: false,
-                    live: String::new(),
-                    expanded: false,
-                });
-            }
-            let md = if turn % 4 == 0 {
-                format!(
-                    "### Answer {turn}\n\n{}\n\n```rust\nfn example_{turn}() -> usize {{ {turn} }}\n```",
-                    "A synthetic **markdown** paragraph with `code`. ".repeat(6)
-                )
-            } else {
-                format!("Concise answer {turn} with `inline` code.")
-            };
-            let view = cx.new(|cx| TextViewState::markdown(&md, cx));
-            items.push(Item::Assistant { view, text: md });
-        }
-        assert_eq!(items.len(), 5000);
-        let token = {
-            let conv = app.conv_mut();
-            conv.items = items;
-            conv.running = true;
-            conv.transcript.invalidate_all();
-            conv.token
-        };
-        app.sync_active_transcript();
-        cx.notify();
-        token
-    });
+    let token = app.update(cx, install_transcript);
     let initial_start = Instant::now();
     cx.run_until_parked();
     report(
@@ -323,12 +274,15 @@ fn baseline(cx: &mut TestAppContext) {
     println!("PERF transcript 5000 peak rss {peak_rss_mib:.2} MiB");
 }
 
-fn peak_rss_bytes() -> u64 {
+fn process_usage() -> libc::rusage {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-    if rc != 0 {
-        return 0;
-    }
+    assert_eq!(rc, 0);
+    usage
+}
+
+fn peak_rss_bytes() -> u64 {
+    let usage = process_usage();
     #[cfg(target_os = "macos")]
     {
         usage.ru_maxrss as u64
@@ -336,5 +290,192 @@ fn peak_rss_bytes() -> u64 {
     #[cfg(not(target_os = "macos"))]
     {
         (usage.ru_maxrss as u64) * 1024
+    }
+}
+
+fn install_transcript(app: &mut AgentexApp, cx: &mut gpui_kit::Context<AgentexApp>) -> u64 {
+    let mut items = Vec::with_capacity(5000);
+    for turn in 0..1000usize {
+        items.push(Item::user(format!("Prompt for turn {turn}"), Vec::new()));
+        items.push(Item::Thinking {
+            text: format!("Thinking through step {turn}"),
+            expanded: false,
+        });
+        for t in 0..2 {
+            let out = format!("line 1\nline 2\nline 3\nok {turn}-{t}");
+            items.push(Item::Tool {
+                id: format!("t-{turn}-{t}"),
+                name: if t == 0 { "read" } else { "bash" }.into(),
+                summary: format!("src/file_{turn}.rs"),
+                diff: Box::new(None),
+                output: Some((out.clone(), false)),
+                output_view: Box::new(Some((out, 4))),
+                output_expanded: false,
+                full_output: None,
+                output_total: None,
+                full_text: None,
+                full_shown_lines: None,
+                full_load_pending: false,
+                live: String::new(),
+                expanded: false,
+            });
+        }
+        let md = if turn % 4 == 0 {
+            format!(
+                "### Answer {turn}\n\n{}\n\n```rust\nfn example_{turn}() -> usize {{ {turn} }}\n```",
+                "A synthetic **markdown** paragraph with `code`. ".repeat(6)
+            )
+        } else {
+            format!("Concise answer {turn} with `inline` code.")
+        };
+        let view = cx.new(|cx| TextViewState::markdown(&md, cx));
+        items.push(Item::Assistant { view, text: md });
+    }
+    assert_eq!(items.len(), 5000);
+    let token = {
+        let conv = app.conv_mut();
+        conv.items = items;
+        conv.running = true;
+        conv.transcript.invalidate_all();
+        conv.token
+    };
+    app.sync_active_transcript();
+    cx.notify();
+    token
+}
+
+fn cpu_seconds() -> f64 {
+    let usage = process_usage();
+    [usage.ru_utime, usage.ru_stime]
+        .iter()
+        .map(|t| t.tv_sec as f64 + t.tv_usec as f64 / 1e6)
+        .sum()
+}
+
+fn tail(items: &[Item]) -> &str {
+    let Some(Item::Assistant { text, .. }) = items.last() else {
+        panic!("missing assistant tail")
+    };
+    text
+}
+
+#[gpui_kit::test]
+#[ignore = "isolated by scripts/perf.sh --smoke or --soak"]
+fn stress(cx: &mut TestAppContext) {
+    let soak = std::env::var("AGENTEX_PERF_MODE").unwrap() == "--soak";
+    let cwd = seed(1000);
+    assert_eq!(session::list(None).len(), 1000);
+    cx.executor().allow_parking();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Look(Default::default()));
+    });
+    let (app, cx) = cx
+        .add_window_view(|window, cx| AgentexApp::new(rt.handle().clone(), cwd, None, window, cx));
+    cx.simulate_resize(size(px(900.), px(720.)));
+    cx.run_until_parked();
+    let mut switches = vec![];
+    let mut bursts = vec![];
+    let mut resident = vec![];
+    for cycle in 0..if soak { 100 } else { 2 } {
+        let mut chats = vec![];
+        for i in 0..10 {
+            let id = format!("bench-{:04}", cycle * 10 + i);
+            let start = Instant::now();
+            app.update(cx, |app, cx| app.open_from_list(&id, cx));
+            cx.run_until_parked();
+            switches.push(start.elapsed());
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let chat = app.update(cx, |app, cx| {
+                assert_eq!(app.conv().session_id, id);
+                if i == 9 {
+                    install_transcript(app, cx);
+                }
+                let token = app.conv().token;
+                let task = AgentexApp::forward_events(token, rx, cx);
+                tx.send(AgentEvent::TurnStarted).unwrap();
+                (token, tx, task, tail(&app.conv().items).to_owned())
+            });
+            chats.push(chat);
+            cx.run_until_parked();
+        }
+
+        // Leave a partial batch pending until the production flush deadline.
+        // Each ASCII byte represents exactly one submitted delta.
+        let mut max_pending = 0;
+        for round in 0..if soak { 20 } else { 2 } {
+            for _ in 0..300 {
+                for (i, (_, tx, _, expected)) in chats.iter_mut().enumerate() {
+                    let ch = char::from(b'a' + i as u8 + (round % 2) * 10);
+                    tx.send(AgentEvent::TextDelta(ch.to_string())).unwrap();
+                    expected.push(ch);
+                }
+            }
+            let start = Instant::now();
+            cx.run_until_parked();
+            let backlog = app.read_with(cx, |app, _| {
+                chats
+                    .iter()
+                    .map(|(token, _, _, expected)| {
+                        let conv = &app.conversations[token];
+                        assert!(conv.running);
+                        let pending = expected.len() - tail(&conv.items).len();
+                        assert!(pending < 128, "chat {token} has {pending} pending deltas");
+                        pending
+                    })
+                    .sum::<usize>()
+            });
+            max_pending = max_pending.max(backlog);
+            cx.executor().advance_clock(super::streaming::INTERVAL);
+            cx.run_until_parked();
+            bursts.push(start.elapsed());
+            app.read_with(cx, |app, _| {
+                for (token, _, _, expected) in &chats {
+                    assert_eq!(tail(&app.conversations[token].items), expected);
+                }
+            });
+        }
+        for (_, tx, _, _) in &chats {
+            tx.send(AgentEvent::TurnEnded).unwrap();
+        }
+        cx.run_until_parked();
+        drop(chats);
+        let handles = app.read_with(cx, |app, _| {
+            assert!(app.conversations().all(|c| !c.running));
+            app.conversations.len()
+        });
+        assert!(handles <= 1 + super::conversation::MAX_IDLE_BACKGROUND);
+        let rss = current_rss_kib().unwrap();
+        resident.push(rss);
+        println!(
+            "STRESS cycle={cycle} pending_max={max_pending} pending_after_flush=0 handles={handles} rss_kib={rss}"
+        );
+    }
+    for (name, mut samples) in [("switch", switches), ("burst", bursts)] {
+        samples.sort_unstable();
+        let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+        println!("STRESS {name}_p95_ms={:.3}", p95.as_secs_f64() * 1000.);
+    }
+    println!("STRESS peak_rss_kib={}", peak_rss_bytes() / 1024);
+    if soak {
+        let median = |samples: &mut [u64]| {
+            samples.sort_unstable();
+            (samples[4] + samples[5]) as f64 / 2.
+        };
+        let growth = median(&mut resident[90..100]) - median(&mut resident[10..20]);
+        println!("STRESS rss_growth_mib={:.2}", growth / 1024.);
+        let start = Instant::now();
+        let cpu = cpu_seconds();
+        for _ in 0..300 {
+            let tick = Duration::from_millis(100);
+            std::thread::sleep(tick);
+            cx.executor().advance_clock(tick);
+            cx.run_until_parked();
+        }
+        println!(
+            "STRESS idle_cpu_pct={:.3}",
+            (cpu_seconds() - cpu) * 100. / start.elapsed().as_secs_f64()
+        );
     }
 }

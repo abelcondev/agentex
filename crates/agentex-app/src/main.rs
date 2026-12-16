@@ -469,8 +469,16 @@ impl AgentexApp {
         token: u64,
         cx: &mut Context<Self>,
     ) -> (SessionHandle, Task<()>) {
-        let (session, mut rx) = SessionHandle::spawn(rt, agent);
-        let task = cx.spawn(async move |this, cx| {
+        let (session, rx) = SessionHandle::spawn(rt, agent);
+        (session, Self::forward_events(token, rx, cx))
+    }
+
+    fn forward_events(
+        token: u64,
+        mut rx: tokio::sync::mpsc::UnboundedReceiver<AgentEvent>,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             while let Some(batch) = streaming::receive(&mut rx, || async {
                 executor.timer(streaming::INTERVAL).await
@@ -486,8 +494,7 @@ impl AgentexApp {
                 // Give input and other conversations a turn even under a backlog.
                 tokio::task::yield_now().await;
             }
-        });
-        (session, task)
+        })
     }
 
     /// The currently open conversation.
