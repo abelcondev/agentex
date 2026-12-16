@@ -111,11 +111,26 @@ actions!(
 /// How far from the end of the transcript, in pixels, still counts as
 /// following it: new output keeps it scrolled to the end.
 const FOLLOW_SLACK: f32 = 48.;
+/// Overscan above and below the visible transcript viewport.
+const TRANSCRIPT_OVERDRAW: Pixels = px(600.);
+/// Estimated row height for unmeasured off-screen rows so the scrollbar thumb
+/// starts proportional without measuring all items upfront.
+const ESTIMATED_ROW_HEIGHT: Pixels = px(48.);
+
+fn new_transcript_list(row_count: usize) -> ListState {
+    let state = ListState::new(row_count, ListAlignment::Top, TRANSCRIPT_OVERDRAW)
+        .with_uniform_item_height(ESTIMATED_ROW_HEIGHT);
+    state.set_follow_mode(FollowMode::Tail);
+    state
+}
 
 /// Whether a transcript is scrolled to (or near) its end.
-pub(crate) fn at_bottom(scroll: &ScrollHandle) -> bool {
-    let max = scroll.max_offset().y;
-    let offset = -scroll.offset().y;
+pub(crate) fn at_bottom(scroll: &ListState) -> bool {
+    if scroll.is_following_tail() {
+        return true;
+    }
+    let max = scroll.max_offset_for_scrollbar().y;
+    let offset = -scroll.scroll_px_offset_for_scrollbar().y;
     max - offset <= px(FOLLOW_SLACK)
 }
 
@@ -305,7 +320,7 @@ struct AgentexApp {
     /// Whether the todo panel shows the whole list.
     todos_open: bool,
     input: Entity<TextareaState>,
-    scroll: ScrollHandle,
+    scroll: ListState,
     status_card_id: u64,
     next_token: u64,
     idle_seq: u64,
@@ -458,7 +473,7 @@ impl AgentexApp {
             popup: None,
             popup_data: Default::default(),
             input,
-            scroll: ScrollHandle::new(),
+            scroll: new_transcript_list(0),
             next_token: 1,
             idle_seq: 0,
             updater,
@@ -864,7 +879,7 @@ impl AgentexApp {
         self.refresh_sessions(cx);
         // Start pinned, independent of the previous transcript's offset and
         // any pending scroll requests on its handle.
-        self.scroll = ScrollHandle::new();
+        self.reset_transcript_scroll();
         cx.notify();
     }
 
@@ -931,7 +946,7 @@ impl AgentexApp {
         // the composer until that's done (a second or so).
         if let Some(why) = self.submit_blocked_by_main() {
             self.conv_mut().items.push(Item::Notice(why.into()));
-            self.scroll.scroll_to_bottom();
+            self.scroll_to_bottom();
             cx.notify();
             return;
         }
@@ -944,7 +959,7 @@ impl AgentexApp {
                 self.conv().provider.model
             );
             self.conv_mut().items.push(Item::Error(err));
-            self.scroll.scroll_to_bottom();
+            self.scroll_to_bottom();
             cx.notify();
             return;
         }
@@ -969,7 +984,7 @@ impl AgentexApp {
             };
             self.input.update(cx, |s, cx| s.set_value("", window, cx));
             self.conv_mut().items.push(Item::Notice(reply));
-            self.scroll.scroll_to_bottom();
+            self.scroll_to_bottom();
             cx.notify();
             return;
         }
@@ -1009,7 +1024,7 @@ impl AgentexApp {
             };
             self.input.update(cx, |s, cx| s.set_value("", window, cx));
             self.conv_mut().items.push(Item::Notice(reply));
-            self.scroll.scroll_to_bottom();
+            self.scroll_to_bottom();
             cx.notify();
             return;
         }
@@ -1028,7 +1043,7 @@ impl AgentexApp {
                 self.conv_mut().items.push(Item::Error(format!(
                     "{command} can't run while the agent works; wait for the turn to end, or Stop it"
                 )));
-                self.scroll.scroll_to_bottom();
+                self.scroll_to_bottom();
                 cx.notify();
                 return;
             }
@@ -1090,7 +1105,7 @@ impl AgentexApp {
                     }
                     Err(text) => {
                         self.conv_mut().items.push(Item::Notice(text));
-                        self.scroll.scroll_to_bottom();
+                        self.scroll_to_bottom();
                         cx.notify();
                     }
                 }
@@ -1115,7 +1130,7 @@ impl AgentexApp {
                             .into(),
                     )),
                 }
-                self.scroll.scroll_to_bottom();
+                self.scroll_to_bottom();
                 cx.notify();
                 return;
             }
@@ -1247,12 +1262,59 @@ impl AgentexApp {
         at_bottom(&self.scroll)
     }
 
-    /// Snaps the transcript to its current end and asks GPUI to keep it pinned
-    /// through the next layout pass, so `at_bottom()` updates on the same frame.
-    pub(crate) fn scroll_to_bottom(&self) {
-        self.scroll
-            .set_offset(point(self.scroll.offset().x, -self.scroll.max_offset().y));
-        self.scroll.scroll_to_bottom();
+    /// Synchronizes the active conversation's incremental transcript layout
+    /// cache with `self.scroll` (`ListState`), applying only the minimal
+    /// reset, splice, or per-row remeasurement.
+    pub(crate) fn sync_active_transcript(&mut self) {
+        let running = self.conv().running;
+        let sync = {
+            let conv = self.conv_mut();
+            conv.transcript.sync(&conv.items, running)
+        };
+        if let Some(count) = sync.reset {
+            let following = self.scroll.is_following_tail();
+            self.scroll
+                .reset_with_uniform_height(count, ESTIMATED_ROW_HEIGHT);
+            if following {
+                self.scroll.set_follow_mode(FollowMode::Tail);
+            }
+        } else if let Some((old_range, new_count)) = sync.splice {
+            self.scroll.splice(old_range, new_count);
+        } else if self.scroll.item_count() != self.conv().transcript.row_count() {
+            let count = self.conv().transcript.row_count();
+            let following = self.scroll.is_following_tail();
+            self.scroll
+                .reset_with_uniform_height(count, ESTIMATED_ROW_HEIGHT);
+            if following {
+                self.scroll.set_follow_mode(FollowMode::Tail);
+            }
+        }
+        if sync.remeasure_all {
+            self.scroll.remeasure();
+        } else {
+            for row_ix in sync.remeasure {
+                self.scroll.remeasure_items(row_ix..row_ix + 1);
+            }
+        }
+    }
+
+    /// Replaces `self.scroll` with a fresh `ListState` pinned to the end of
+    /// the active conversation.
+    fn reset_transcript_scroll(&mut self) {
+        let running = self.conv().running;
+        let count = {
+            let conv = self.conv_mut();
+            conv.transcript.sync(&conv.items, running);
+            conv.transcript.row_count()
+        };
+        self.scroll = new_transcript_list(count);
+    }
+
+    /// Snaps the transcript to its end and engages tail-following so
+    /// `at_bottom()` updates on the same frame.
+    pub(crate) fn scroll_to_bottom(&mut self) {
+        self.sync_active_transcript();
+        self.scroll.set_follow_mode(FollowMode::Tail);
     }
 
     /// Runs `f` on the tool row of call `id`, wherever it is now: the open
@@ -1260,8 +1322,15 @@ impl AgentexApp {
     pub(crate) fn with_tool_item(&mut self, id: &str, mut f: impl FnMut(&mut Item)) {
         let is_call = |item: &Item| matches!(item, Item::Tool { id: tid, .. } if tid == id);
         for c in self.conversations_mut() {
-            if let Some(item) = c.items.iter_mut().rev().find(|item| is_call(item)) {
+            if let Some((ix, item)) = c
+                .items
+                .iter_mut()
+                .enumerate()
+                .rev()
+                .find(|(_, item)| is_call(item))
+            {
                 f(item);
+                c.transcript.mark_item_changed(ix);
                 return;
             }
         }
@@ -1283,8 +1352,11 @@ impl AgentexApp {
         if reclaim {
             self.reclaim_idle_conversations(cx);
         }
-        if follow && self.is_active(token) {
-            self.scroll.scroll_to_bottom();
+        if self.is_active(token) {
+            self.sync_active_transcript();
+            if follow {
+                self.scroll.set_follow_mode(FollowMode::Tail);
+            }
         }
         if redraw {
             cx.notify();
@@ -1305,7 +1377,8 @@ impl AgentexApp {
                 failed: conv.turn_failed,
                 started: conv.turn_started.take(),
             };
-            transcript::apply(&mut conv.items, &mut live, &ev, cx);
+            let change = transcript::apply(&mut conv.items, &mut live, &ev, cx);
+            conv.transcript.note_change(change);
             (conv.running, conv.turn_failed, conv.turn_started) =
                 (live.running, live.failed, live.started);
             // A mode switch may have answered a card: the call goes on.
@@ -1444,6 +1517,7 @@ impl AgentexApp {
             } => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     conv.items = items_from_history(&history, &marks, &conv.cwd, cx);
+                    conv.transcript.invalidate_all();
                     conv.expanded_groups.clear();
                     conv.items.push(Item::Notice(report));
                     conv.todos = todos;
@@ -1465,6 +1539,7 @@ impl AgentexApp {
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     conv.session_id = session_id;
                     conv.items = items_from_history(&history, &marks, &conv.cwd, cx);
+                    conv.transcript.invalidate_all();
                     conv.expanded_groups.clear();
                     conv.items.push(Item::Notice(report));
                     conv.todos = todos;
@@ -1475,7 +1550,7 @@ impl AgentexApp {
                 }
                 if open {
                     self.watch_activity(cx);
-                    self.scroll = ScrollHandle::new();
+                    self.reset_transcript_scroll();
                 }
                 self.refresh_sessions(cx);
             }
@@ -1877,16 +1952,26 @@ impl AgentexApp {
         .detach();
     }
 
-    fn fill_status_card(items: &mut [Item], card_id: u64, report: &StatusReport) -> bool {
-        if let Some(Item::Status(card)) = items
+    fn fill_status_card_index(
+        items: &mut [Item],
+        card_id: u64,
+        report: &StatusReport,
+    ) -> Option<usize> {
+        if let Some((ix, Item::Status(card))) = items
             .iter_mut()
-            .find(|item| matches!(item, Item::Status(card) if card.id == card_id))
+            .enumerate()
+            .find(|(_, item)| matches!(item, Item::Status(card) if card.id == card_id))
         {
             card.report = report.clone();
-            true
+            Some(ix)
         } else {
-            false
+            None
         }
+    }
+
+    #[cfg(test)]
+    fn fill_status_card(items: &mut [Item], card_id: u64, report: &StatusReport) -> bool {
+        Self::fill_status_card_index(items, card_id, report).is_some()
     }
 
     /// Computes `/status` off the UI thread. The report lives only in the
@@ -1907,7 +1992,7 @@ impl AgentexApp {
             id: card_id,
             report,
         }));
-        self.scroll.scroll_to_bottom();
+        self.scroll_to_bottom();
         cx.notify();
         let task = cx
             .background_executor()
@@ -1918,11 +2003,17 @@ impl AgentexApp {
                 let follow = at_bottom(&this.scroll);
                 let mut updated = false;
                 for conversation in this.conversations_mut() {
-                    updated |= Self::fill_status_card(&mut conversation.items, card_id, &report);
+                    if let Some(ix) =
+                        Self::fill_status_card_index(&mut conversation.items, card_id, &report)
+                    {
+                        conversation.transcript.mark_item_changed(ix);
+                        updated = true;
+                    }
                 }
                 if updated {
+                    this.sync_active_transcript();
                     if follow {
-                        this.scroll.scroll_to_bottom();
+                        this.scroll.set_follow_mode(FollowMode::Tail);
                     }
                     cx.notify();
                 }

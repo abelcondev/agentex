@@ -85,14 +85,34 @@ pub(crate) struct Live {
     pub(crate) started: Option<std::time::Instant>,
 }
 
+/// What `apply` changed in `items`, so `TranscriptCache` can update
+/// incrementally without rebuilding completed turns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TranscriptChange {
+    None,
+    /// An existing item at `ix` changed in place (height may have changed,
+    /// layout structure did not).
+    ItemChanged(usize),
+    /// A tool result arrived at `ix` (may change `tool_in_flight` or emit a worktree card).
+    ToolResult(usize),
+    /// Structural change in the active tail (push, pop, TurnStarted/TurnEnded).
+    TailChanged,
+}
+
 /// Applies the events that make a transcript to its `items` and `live`
 /// state. Other events (cards, usage, rewinds…) are the caller's.
-pub(crate) fn apply(items: &mut Vec<Item>, live: &mut Live, ev: &AgentEvent, cx: &mut App) {
+pub(crate) fn apply(
+    items: &mut Vec<Item>,
+    live: &mut Live,
+    ev: &AgentEvent,
+    cx: &mut App,
+) -> TranscriptChange {
     match ev {
         AgentEvent::TurnStarted => {
             live.running = true;
             live.failed = false;
             live.started.get_or_insert_with(std::time::Instant::now);
+            TranscriptChange::TailChanged
         }
         AgentEvent::TurnEnded => {
             live.running = false;
@@ -106,11 +126,13 @@ pub(crate) fn apply(items: &mut Vec<Item>, live: &mut Live, ev: &AgentEvent, cx:
             {
                 *elapsed = Some(started.elapsed());
             }
+            TranscriptChange::TailChanged
         }
         AgentEvent::TextDelta(t) => match items.last_mut() {
             Some(Item::Assistant { view, text }) => {
                 text.push_str(t);
                 view.update(cx, |s, cx| s.push_str(t, cx));
+                TranscriptChange::ItemChanged(items.len() - 1)
             }
             _ => {
                 let view = cx.new(|cx| TextViewState::markdown(t, cx));
@@ -118,14 +140,21 @@ pub(crate) fn apply(items: &mut Vec<Item>, live: &mut Live, ev: &AgentEvent, cx:
                     view,
                     text: t.clone(),
                 });
+                TranscriptChange::TailChanged
             }
         },
         AgentEvent::ThinkingDelta(t) => match items.last_mut() {
-            Some(Item::Thinking { text, .. }) => text.push_str(t),
-            _ => items.push(Item::Thinking {
-                text: t.clone(),
-                expanded: false,
-            }),
+            Some(Item::Thinking { text, .. }) => {
+                text.push_str(t);
+                TranscriptChange::ItemChanged(items.len() - 1)
+            }
+            _ => {
+                items.push(Item::Thinking {
+                    text: t.clone(),
+                    expanded: false,
+                });
+                TranscriptChange::TailChanged
+            }
         },
         AgentEvent::ToolCall {
             id,
@@ -150,10 +179,11 @@ pub(crate) fn apply(items: &mut Vec<Item>, live: &mut Live, ev: &AgentEvent, cx:
                 full_load_pending: false,
                 live: String::new(),
                 expanded: false,
-            })
+            });
+            TranscriptChange::TailChanged
         }
         AgentEvent::ToolOutput { id, text } => {
-            for item in items.iter_mut().rev() {
+            for (ix, item) in items.iter_mut().enumerate().rev() {
                 if let Item::Tool { id: tid, live, .. } = item
                     && tid == id
                 {
@@ -165,9 +195,10 @@ pub(crate) fn apply(items: &mut Vec<Item>, live: &mut Live, ev: &AgentEvent, cx:
                         }
                         live.drain(..cut);
                     }
-                    break;
+                    return TranscriptChange::ItemChanged(ix);
                 }
             }
+            TranscriptChange::None
         }
         AgentEvent::ToolResult {
             id,
@@ -176,7 +207,7 @@ pub(crate) fn apply(items: &mut Vec<Item>, live: &mut Live, ev: &AgentEvent, cx:
             full_output,
             total_lines,
         } => {
-            for item in items.iter_mut().rev() {
+            for (ix, item) in items.iter_mut().enumerate().rev() {
                 if let Item::Tool {
                     id: tid,
                     output,
@@ -207,11 +238,15 @@ pub(crate) fn apply(items: &mut Vec<Item>, live: &mut Live, ev: &AgentEvent, cx:
                     *live = String::new();
                     *expanded = false;
                     *output_expanded = false;
-                    break;
+                    return TranscriptChange::ToolResult(ix);
                 }
             }
+            TranscriptChange::None
         }
-        AgentEvent::Notice(n) => items.push(Item::Notice(n.clone())),
+        AgentEvent::Notice(n) => {
+            items.push(Item::Notice(n.clone()));
+            TranscriptChange::TailChanged
+        }
         AgentEvent::Retrying {
             attempt,
             max,
@@ -236,15 +271,20 @@ pub(crate) fn apply(items: &mut Vec<Item>, live: &mut Live, ev: &AgentEvent, cx:
                     .take(200)
                     .collect::<String>()
             )));
+            TranscriptChange::TailChanged
         }
         AgentEvent::Error(e) => {
             live.failed |= live.running;
             items.push(Item::Error(e.clone()));
+            TranscriptChange::TailChanged
         }
-        AgentEvent::Compacted { summarized, kept } => items.push(Item::Notice(format!(
-            "Context compacted: {summarized} earlier messages summarized, {kept} kept"
-        ))),
-        _ => {}
+        AgentEvent::Compacted { summarized, kept } => {
+            items.push(Item::Notice(format!(
+                "Context compacted: {summarized} earlier messages summarized, {kept} kept"
+            )));
+            TranscriptChange::TailChanged
+        }
+        _ => TranscriptChange::None,
     }
 }
 
@@ -352,9 +392,356 @@ pub(crate) enum Row {
     },
 }
 
+/// One visible row in the virtualized transcript list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DisplayRow {
+    Row(Row),
+    /// Worktree card emitted at the end of the turn that started it,
+    /// storing the `Item::Tool` index that produced it.
+    WorktreeCard(usize),
+    /// The "Working…" spinner row while the turn is running with no tool in flight.
+    Working,
+}
+
+/// What changed in [`TranscriptCache`] during a sync, so `ListState` can apply
+/// the minimal reset, splice, or per-row remeasurement.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TranscriptSync {
+    /// If `Some(count)`, the whole list was rebuilt and `ListState` should reset to `count`.
+    pub(crate) reset: Option<usize>,
+    /// If `Some((old_range, new_count))`, splice that range in `ListState`.
+    pub(crate) splice: Option<(Range<usize>, usize)>,
+    /// Row indices whose rendered height may have changed.
+    pub(crate) remeasure: Vec<usize>,
+    /// Whether all rows need remeasurement (without changing row count).
+    pub(crate) remeasure_all: bool,
+}
+
+/// Incremental transcript row cache: keeps completed turns frozen so streaming
+/// deltas only touch the active tail or remeasure the single changing row.
+#[derive(Default)]
+pub(crate) struct TranscriptCache {
+    kinds: Vec<Kind>,
+    rows: Vec<DisplayRow>,
+    /// Start index in `items` of the last turn (last `Kind::User`, or `0`).
+    tail_item_start: usize,
+    /// Start index in `rows` corresponding to `tail_item_start`.
+    tail_row_start: usize,
+    running: bool,
+    dirty_all: bool,
+    dirty_tail: bool,
+    remeasure_items: Vec<usize>,
+    remeasure_work_users: Vec<usize>,
+    remeasure_all: bool,
+}
+
+impl TranscriptCache {
+    pub(crate) fn rows(&self) -> &[DisplayRow] {
+        &self.rows
+    }
+
+    pub(crate) fn kinds(&self) -> &[Kind] {
+        &self.kinds
+    }
+
+    pub(crate) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tail_starts(&self) -> (usize, usize) {
+        (self.tail_item_start, self.tail_row_start)
+    }
+
+    pub(crate) fn invalidate_all(&mut self) {
+        self.dirty_all = true;
+    }
+
+    pub(crate) fn note_change(&mut self, change: TranscriptChange) {
+        match change {
+            TranscriptChange::None => {}
+            TranscriptChange::ItemChanged(ix) => self.mark_item_changed(ix),
+            TranscriptChange::ToolResult(ix) => {
+                if ix < self.tail_item_start {
+                    self.dirty_all = true;
+                } else {
+                    self.dirty_tail = true;
+                    self.mark_item_changed(ix);
+                }
+            }
+            TranscriptChange::TailChanged => self.dirty_tail = true,
+        }
+    }
+
+    pub(crate) fn mark_item_changed(&mut self, ix: usize) {
+        if self.remeasure_items.last() != Some(&ix) {
+            self.remeasure_items.push(ix);
+        }
+    }
+
+    pub(crate) fn mark_work_changed(&mut self, user_ix: usize) {
+        if self.remeasure_work_users.last() != Some(&user_ix) {
+            self.remeasure_work_users.push(user_ix);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn mark_all_remeasure(&mut self) {
+        self.remeasure_all = true;
+    }
+
+    /// Synchronizes `self` with `items` and `running`, returning the minimal
+    /// delta to apply to `ListState`.
+    pub(crate) fn sync(&mut self, items: &[Item], running: bool) -> TranscriptSync {
+        let mut out = TranscriptSync::default();
+
+        // Full rebuild when explicitly invalidated, or when items shrank before
+        // the active tail (e.g. direct replacement in tests or rewind/fork).
+        if self.dirty_all || items.len() < self.tail_item_start {
+            self.kinds.clear();
+            self.kinds.extend(items.iter().map(Item::kind));
+            self.rows.clear();
+            self.tail_item_start = 0;
+            self.tail_row_start = 0;
+            self.append_turns(items, 0, running);
+            self.running = running;
+            self.dirty_all = false;
+            self.dirty_tail = false;
+            self.remeasure_items.clear();
+            self.remeasure_work_users.clear();
+            self.remeasure_all = false;
+            out.reset = Some(self.rows.len());
+            return out;
+        }
+
+        // Incremental tail rebuild when items were pushed/popped in the tail,
+        // `running` toggled, or a tail tool result arrived.
+        let structural =
+            self.dirty_tail || items.len() != self.kinds.len() || running != self.running;
+        if structural {
+            let old_len = self.rows.len();
+            let old_tail_row_start = self.tail_row_start;
+
+            self.kinds.truncate(self.tail_item_start);
+            self.kinds
+                .extend(items[self.tail_item_start..].iter().map(Item::kind));
+
+            let mut new_tail = Vec::new();
+            let (new_tail_item_start, new_tail_row_offset) = build_turns(
+                &self.kinds,
+                items,
+                self.tail_item_start,
+                running,
+                &mut new_tail,
+            );
+
+            let old_tail = &self.rows[old_tail_row_start..];
+            let common = old_tail
+                .iter()
+                .zip(&new_tail)
+                .take_while(|(a, b)| a == b)
+                .count();
+
+            let splice_start = old_tail_row_start + common;
+            let new_suffix_len = new_tail.len() - common;
+
+            self.rows.truncate(old_tail_row_start);
+            self.rows.extend(new_tail);
+            self.tail_item_start = new_tail_item_start;
+            self.tail_row_start = old_tail_row_start + new_tail_row_offset;
+            self.running = running;
+            self.dirty_tail = false;
+
+            if splice_start < old_len || new_suffix_len > 0 {
+                out.splice = Some((splice_start..old_len, new_suffix_len));
+                // The last row carries bottom padding (`pb_6`). When rows are
+                // appended or trimmed right after the previous/new last row,
+                // remeasure that boundary row so its padding updates.
+                if old_len > 0 && self.rows.len() > old_len && splice_start == old_len {
+                    push_unique(&mut out.remeasure, old_len - 1);
+                } else if !self.rows.is_empty()
+                    && self.rows.len() < old_len
+                    && splice_start == self.rows.len()
+                {
+                    push_unique(&mut out.remeasure, self.rows.len() - 1);
+                }
+            }
+        }
+
+        if self.remeasure_all {
+            self.remeasure_all = false;
+            self.remeasure_items.clear();
+            self.remeasure_work_users.clear();
+            out.remeasure_all = true;
+            return out;
+        }
+
+        let spliced_from = out.splice.as_ref().map(|(r, _)| r.start);
+        for item_ix in std::mem::take(&mut self.remeasure_items) {
+            if let Some(row_ix) = self.row_index_for_item(item_ix)
+                && spliced_from.is_none_or(|start| row_ix < start)
+            {
+                push_unique(&mut out.remeasure, row_ix);
+            }
+        }
+        for user_ix in std::mem::take(&mut self.remeasure_work_users) {
+            if let Some(row_ix) = self.row_index_for_work(user_ix)
+                && spliced_from.is_none_or(|start| row_ix < start)
+            {
+                push_unique(&mut out.remeasure, row_ix);
+            }
+        }
+        out
+    }
+
+    fn append_turns(&mut self, items: &[Item], from: usize, running: bool) {
+        let base_row = self.rows.len();
+        let (tail_item, tail_row_offset) =
+            build_turns(&self.kinds, items, from, running, &mut self.rows);
+        self.tail_item_start = tail_item;
+        self.tail_row_start = base_row + tail_row_offset;
+    }
+
+    /// Finds the `DisplayRow` index that renders `item_ix`.
+    pub(crate) fn row_index_for_item(&self, item_ix: usize) -> Option<usize> {
+        // Fast path for streaming deltas in the active tail.
+        if item_ix >= self.tail_item_start {
+            for row_ix in (self.tail_row_start..self.rows.len()).rev() {
+                if row_contains_item(&self.rows[row_ix], item_ix) {
+                    return Some(row_ix);
+                }
+            }
+        }
+        for (row_ix, row) in self.rows.iter().enumerate() {
+            if row_contains_item(row, item_ix) {
+                return Some(row_ix);
+            }
+        }
+        None
+    }
+
+    /// Finds the `DisplayRow::Row(Row::Work { user, .. })` index for `user_ix`.
+    pub(crate) fn row_index_for_work(&self, user_ix: usize) -> Option<usize> {
+        self.rows.iter().position(
+            |row| matches!(row, DisplayRow::Row(Row::Work { user, .. }) if *user == user_ix),
+        )
+    }
+}
+
+fn push_unique(vec: &mut Vec<usize>, value: usize) {
+    if !vec.contains(&value) {
+        vec.push(value);
+    }
+}
+
+fn row_contains_item(row: &DisplayRow, item_ix: usize) -> bool {
+    match row {
+        DisplayRow::Row(Row::Item(ix)) => *ix == item_ix,
+        DisplayRow::Row(Row::Tools(range)) | DisplayRow::Row(Row::Work { range, .. }) => {
+            range.contains(&item_ix)
+        }
+        DisplayRow::WorktreeCard(_) | DisplayRow::Working => false,
+    }
+}
+
+/// Whether a tool call in the latest turn is waiting for its result.
+pub(crate) fn tool_in_flight(items: &[Item]) -> bool {
+    items
+        .iter()
+        .rev()
+        .take_while(|item| !matches!(item, Item::User { .. }))
+        .any(|item| matches!(item, Item::Tool { output: None, .. }))
+}
+
+/// Lays out `items[from..]` into `out`, returning `(tail_item_start, tail_row_offset)`
+/// relative to `out`'s length at entry.
+fn build_turns(
+    kinds: &[Kind],
+    items: &[Item],
+    from: usize,
+    running: bool,
+    out: &mut Vec<DisplayRow>,
+) -> (usize, usize) {
+    let base = out.len();
+    let mut tail_item_start = from;
+    let mut tail_row_offset = 0;
+
+    let first_user = kinds[from..]
+        .iter()
+        .position(|k| *k == Kind::User)
+        .map_or(kinds.len(), |p| from + p);
+
+    if first_user > from {
+        for row in group(kinds, from..first_user) {
+            out.push(DisplayRow::Row(row));
+        }
+        append_worktree_cards(items, from..first_user, out);
+    }
+
+    let mut user = first_user;
+    while user < kinds.len() {
+        let end = kinds[user + 1..]
+            .iter()
+            .position(|k| *k == Kind::User)
+            .map_or(kinds.len(), |p| user + 1 + p);
+        if end == kinds.len() {
+            tail_item_start = user;
+            tail_row_offset = out.len() - base;
+        }
+        out.push(DisplayRow::Row(Row::Item(user)));
+        let body = user + 1..end;
+        if running && end == kinds.len() {
+            for row in group(kinds, body) {
+                out.push(DisplayRow::Row(row));
+            }
+        } else {
+            let mut answer = end;
+            while answer > body.start
+                && matches!(
+                    kinds[answer - 1],
+                    Kind::Assistant | Kind::Error | Kind::Notice
+                )
+            {
+                answer -= 1;
+            }
+            let work = body.start..answer;
+            if kinds[work.clone()]
+                .iter()
+                .any(|k| matches!(k, Kind::Tool | Kind::Thinking))
+            {
+                out.push(DisplayRow::Row(Row::Work { user, range: work }));
+            } else {
+                for row in group(kinds, work) {
+                    out.push(DisplayRow::Row(row));
+                }
+            }
+            for ix in answer..end {
+                out.push(DisplayRow::Row(Row::Item(ix)));
+            }
+        }
+        append_worktree_cards(items, user..end, out);
+        user = end;
+    }
+
+    if running && !tool_in_flight(items) {
+        out.push(DisplayRow::Working);
+    }
+
+    (tail_item_start, tail_row_offset)
+}
+
+fn append_worktree_cards(items: &[Item], range: Range<usize>, out: &mut Vec<DisplayRow>) {
+    for ix in range {
+        if crate::worktree_chat::started_by(&items[ix]).is_some() {
+            out.push(DisplayRow::WorktreeCard(ix));
+        }
+    }
+}
+
 /// Lays out the transcript as ZCode does: each finished turn folds the work
 /// before its answer under its prompt, and runs of tool calls fold into a
 /// summary line. The turn still running stays open.
+#[cfg(test)]
 pub(crate) fn layout(kinds: &[Kind], running: bool) -> Vec<Row> {
     let first_user = kinds
         .iter()
@@ -506,52 +893,74 @@ fn file_icon(path: &str) -> Lucide {
 }
 
 impl AgentexApp {
-    /// The transcript's rows, laid out ZCode's way.
-    pub(crate) fn render_transcript(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let kinds: Vec<Kind> = self.conv().items.iter().map(Item::kind).collect();
-        let mut rows: Vec<AnyElement> = Vec::new();
-        // The cards of the worktree chats a turn started close the turn:
-        // they stay in view when its work is folded.
-        let mut cards: Vec<AnyElement> = Vec::new();
-        for row in layout(&kinds, self.conv().running) {
-            let range = match &row {
-                Row::Item(ix) => *ix..*ix + 1,
-                Row::Tools(range) | Row::Work { range, .. } => range.clone(),
-            };
-            if matches!(row, Row::Item(ix) if kinds[ix] == Kind::User) {
-                rows.append(&mut cards);
-            }
-            rows.push(self.render_row(row, &kinds, cx));
-            for ix in range {
-                if let Some(started) = crate::worktree_chat::started_by(&self.conv().items[ix]) {
-                    cards.push(self.render_worktree_card(ix, started, cx));
+    /// Renders one row of the virtualized transcript list, centered within the
+    /// reading column with vertical spacing matching the original `py_6`/`gap_5`.
+    pub(crate) fn render_transcript_row(
+        &self,
+        row_ix: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let conv = self.conv();
+        let rows = conv.transcript.rows();
+        let row_count = rows.len();
+        let Some(display_row) = rows.get(row_ix).cloned() else {
+            return div().into_any_element();
+        };
+        let content = match display_row {
+            DisplayRow::Row(row) => self.render_row(row, conv.transcript.kinds(), cx),
+            DisplayRow::WorktreeCard(ix) => {
+                if let Some(started) = conv
+                    .items
+                    .get(ix)
+                    .and_then(crate::worktree_chat::started_by)
+                {
+                    self.render_worktree_card(ix, started, cx)
+                } else {
+                    div().into_any_element()
                 }
             }
-        }
-        rows.append(&mut cards);
-        if self.conv().running && !self.tool_in_flight() {
-            let p = style::palette(cx);
-            rows.push(
+            DisplayRow::Working => {
+                let p = style::palette(cx);
                 h_flex()
                     .gap_2()
                     .text_sm()
                     .text_color(p.faint)
                     .child(Spinner::new().small().color(p.faint))
                     .child("Working…")
-                    .into_any_element(),
-            );
-        }
-        rows
+                    .into_any_element()
+            }
+        };
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(style::CONTENT_WIDTH + px(64.))
+                    .px_8()
+                    .when(row_ix == 0, |d| d.pt_6())
+                    .when(row_ix > 0, |d| d.pt_5())
+                    .when(row_ix + 1 == row_count, |d| d.pb_6())
+                    .child(content),
+            )
+            .into_any_element()
     }
 
-    /// Whether a tool call is waiting for its result: its row has a spinner.
-    fn tool_in_flight(&self) -> bool {
-        self.conv()
-            .items
-            .iter()
-            .rev()
-            .take_while(|item| !matches!(item, Item::User { .. }))
-            .any(|item| matches!(item, Item::Tool { output: None, .. }))
+    fn set_rewind_menu(&mut self, menu: Option<u32>) {
+        let conv = self.conv_mut();
+        let prev = conv.rewind_menu;
+        if prev == menu {
+            return;
+        }
+        conv.rewind_menu = menu;
+        for target in [prev, menu].into_iter().flatten() {
+            if let Some(ix) = conv.items.iter().position(
+                |item| matches!(item, Item::User { checkpoint: Some(c), .. } if *c == target),
+            ) {
+                conv.transcript.mark_item_changed(ix);
+            }
+        }
     }
 
     fn render_row(&self, row: Row, kinds: &[Kind], cx: &mut Context<Self>) -> AnyElement {
@@ -612,8 +1021,10 @@ impl AgentexApp {
                 .small(),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(Item::User { show_work, .. }) = this.conv_mut().items.get_mut(user) {
+                let conv = this.conv_mut();
+                if let Some(Item::User { show_work, .. }) = conv.items.get_mut(user) {
                     *show_work = !*show_work;
+                    conv.transcript.mark_work_changed(user);
                     cx.notify();
                 }
             }));
@@ -673,10 +1084,11 @@ impl AgentexApp {
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let groups = &mut this.conv_mut().expanded_groups;
-                        if !groups.remove(&start) {
-                            groups.insert(start);
+                        let conv = this.conv_mut();
+                        if !conv.expanded_groups.remove(&start) {
+                            conv.expanded_groups.insert(start);
                         }
+                        conv.transcript.mark_item_changed(start);
                         cx.notify();
                     })),
             )
@@ -770,9 +1182,10 @@ impl AgentexApp {
                     )
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(Item::Thinking { expanded, .. }) = this.conv_mut().items.get_mut(ix)
-                    {
+                    let conv = this.conv_mut();
+                    if let Some(Item::Thinking { expanded, .. }) = conv.items.get_mut(ix) {
                         *expanded = !*expanded;
+                        conv.transcript.mark_item_changed(ix);
                         cx.notify();
                     }
                 }))
@@ -864,8 +1277,10 @@ impl AgentexApp {
                     row = row.child(Spinner::new().small().color(p.faint));
                 }
                 let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
-                    if let Some(Item::Tool { expanded, .. }) = this.conv_mut().items.get_mut(ix) {
+                    let conv = this.conv_mut();
+                    if let Some(Item::Tool { expanded, .. }) = conv.items.get_mut(ix) {
                         *expanded = !*expanded;
+                        conv.transcript.mark_item_changed(ix);
                         cx.notify();
                     }
                 };
@@ -967,14 +1382,16 @@ impl AgentexApp {
                                         })
                                         .unwrap_or((false, None, false));
                                     if !expanded && let Some(path) = saved {
+                                        let conv = this.conv_mut();
                                         if let Some(Item::Tool {
                                             output_expanded,
                                             full_load_pending,
                                             ..
-                                        }) = this.conv_mut().items.get_mut(ix)
+                                        }) = conv.items.get_mut(ix)
                                         {
                                             *full_load_pending = true;
                                             *output_expanded = true;
+                                            conv.transcript.mark_item_changed(ix);
                                         }
                                         cx.notify();
                                         let call_id = load_id.clone();
@@ -1016,13 +1433,16 @@ impl AgentexApp {
                                             .ok();
                                         })
                                         .detach();
-                                    } else if !pending
-                                        && let Some(Item::Tool {
+                                    } else if !pending {
+                                        let conv = this.conv_mut();
+                                        if let Some(Item::Tool {
                                             output_expanded, ..
-                                        }) = this.conv_mut().items.get_mut(ix)
-                                    {
-                                        *output_expanded = !*output_expanded;
-                                        cx.notify();
+                                        }) = conv.items.get_mut(ix)
+                                        {
+                                            *output_expanded = !*output_expanded;
+                                            conv.transcript.mark_item_changed(ix);
+                                            cx.notify();
+                                        }
                                     }
                                 }))
                                 .child(label),
@@ -1129,7 +1549,7 @@ impl AgentexApp {
                                 .rounded(style::RADIUS_SM)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        this.conv_mut().rewind_menu = Some(id);
+                                        this.set_rewind_menu(Some(id));
                                         cx.notify();
                                     },
                                 )),
@@ -1150,7 +1570,7 @@ impl AgentexApp {
                 .small()
                 .label(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.conv_mut().rewind_menu = None;
+                    this.set_rewind_menu(None);
                     this.conv().session.send(Command::Rewind { id, scope });
                     cx.notify();
                 }))
@@ -1172,7 +1592,7 @@ impl AgentexApp {
                             .label("Fork from here")
                             .tooltip("Go on in a new session from before this prompt; this one is kept as it is")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.conv_mut().rewind_menu = None;
+                                this.set_rewind_menu(None);
                                 // A task made in this folder: it comes back
                                 // to the list if it was removed from it.
                                 let cwd = this.conv().cwd.clone();
@@ -1187,7 +1607,7 @@ impl AgentexApp {
                             .small()
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.conv_mut().rewind_menu = None;
+                                this.set_rewind_menu(None);
                                 cx.notify();
                             })),
                     ),
@@ -1573,5 +1993,189 @@ mod tests {
             preview.starts_with("… 194 earlier lines\nline 195"),
             "{preview}"
         );
+    }
+
+    fn full_display_rows(items: &[super::Item], running: bool) -> Vec<super::DisplayRow> {
+        let mut fresh = super::TranscriptCache::default();
+        fresh.invalidate_all();
+        fresh.sync(items, running);
+        fresh.rows().to_vec()
+    }
+
+    fn make_tool(id: &str, name: &str, output: Option<(&str, bool)>) -> super::Item {
+        super::Item::Tool {
+            id: id.into(),
+            name: name.into(),
+            summary: String::new(),
+            diff: Box::new(None),
+            output: output.map(|(s, err)| (s.into(), err)),
+            output_view: Box::new(None),
+            output_expanded: false,
+            full_output: None,
+            output_total: None,
+            full_text: None,
+            full_shown_lines: None,
+            full_load_pending: false,
+            live: String::new(),
+            expanded: false,
+        }
+    }
+
+    #[test]
+    fn incremental_cache_matches_full_layout_across_streaming_lifecycle() {
+        let mut cache = super::TranscriptCache::default();
+        let mut items: Vec<super::Item> = Vec::new();
+        let mut running = false;
+
+        let check = |cache: &mut super::TranscriptCache, items: &[super::Item], running: bool| {
+            let sync = cache.sync(items, running);
+            assert_eq!(cache.rows(), full_display_rows(items, running).as_slice());
+            sync
+        };
+
+        // Preamble notice
+        items.push(super::Item::Notice("welcome".into()));
+        check(&mut cache, &items, running);
+
+        // Turn 1 starts: user -> thinking -> 2 tools (one start_worktree) -> assistant
+        items.push(super::Item::user("first prompt".into(), Vec::new()));
+        running = true;
+        check(&mut cache, &items, running);
+        assert!(matches!(
+            cache.rows().last(),
+            Some(super::DisplayRow::Working)
+        ));
+
+        items.push(super::Item::Thinking {
+            text: "hmm".into(),
+            expanded: false,
+        });
+        check(&mut cache, &items, running);
+
+        // Thinking delta in place: no splice, only remeasure
+        if let Some(super::Item::Thinking { text, .. }) = items.last_mut() {
+            text.push_str(" more");
+        }
+        cache.note_change(super::TranscriptChange::ItemChanged(items.len() - 1));
+        let sync = check(&mut cache, &items, running);
+        assert!(sync.reset.is_none());
+        assert!(sync.splice.is_none());
+        assert_eq!(sync.remeasure.len(), 1);
+
+        // Tool 1 in flight -> Working row disappears
+        items.push(make_tool("t1", "read", None));
+        check(&mut cache, &items, running);
+        assert!(!matches!(
+            cache.rows().last(),
+            Some(super::DisplayRow::Working)
+        ));
+
+        // Tool 1 output delta in place -> no splice
+        cache.note_change(super::TranscriptChange::ItemChanged(items.len() - 1));
+        let sync = check(&mut cache, &items, running);
+        assert!(sync.splice.is_none());
+
+        // Tool 1 result arrives (start_worktree with valid Started payload)
+        let started_json = serde_json::to_string(&agentex_core::start_worktree::Started {
+            issue: 356,
+            title: "Virtualize".into(),
+            branch: "virtualize-356".into(),
+            path: std::path::PathBuf::from("/tmp/wt"),
+            session_id: "sess-wt".into(),
+            existing: false,
+        })
+        .unwrap();
+        let wt_ix = items.len();
+        items.push(make_tool(
+            "t2",
+            agentex_core::start_worktree::TOOL,
+            Some((&started_json, false)),
+        ));
+        if let super::Item::Tool { output, .. } = &mut items[wt_ix - 1] {
+            *output = Some(("ok".into(), false));
+        }
+        cache.note_change(super::TranscriptChange::ToolResult(wt_ix));
+        check(&mut cache, &items, running);
+        assert!(
+            cache
+                .rows()
+                .contains(&super::DisplayRow::WorktreeCard(wt_ix))
+        );
+
+        // Turn 1 ends -> folds work into Row::Work, keeps WorktreeCard
+        running = false;
+        cache.note_change(super::TranscriptChange::TailChanged);
+        check(&mut cache, &items, running);
+        assert!(
+            cache
+                .rows()
+                .iter()
+                .any(|r| matches!(r, super::DisplayRow::Row(super::Row::Work { .. })))
+        );
+        assert!(
+            cache
+                .rows()
+                .contains(&super::DisplayRow::WorktreeCard(wt_ix))
+        );
+
+        // Turn 2 starts -> Turn 1 is frozen, tail_item_start advances to Turn 2's user
+        let turn2_user = items.len();
+        items.push(super::Item::user("second prompt".into(), Vec::new()));
+        running = true;
+        let sync = check(&mut cache, &items, running);
+        assert!(sync.reset.is_none());
+        let (tail_item, tail_row) = cache.tail_starts();
+        assert_eq!(tail_item, turn2_user);
+        assert!(tail_row > 0);
+        if let Some((range, _)) = sync.splice {
+            assert!(range.start >= tail_row);
+        }
+
+        // Rewind shrinks items before tail -> triggers clean reset
+        items.truncate(2);
+        running = false;
+        cache.invalidate_all();
+        let sync = check(&mut cache, &items, running);
+        assert_eq!(sync.reset, Some(cache.row_count()));
+    }
+
+    #[test]
+    fn streaming_deltas_on_5000_items_do_not_rebuild_completed_turns() {
+        let mut items: Vec<super::Item> = Vec::with_capacity(5000);
+        for i in 0..1000 {
+            items.push(super::Item::user(format!("Prompt {i}"), Vec::new()));
+            items.push(super::Item::Thinking {
+                text: "thinking".into(),
+                expanded: false,
+            });
+            items.push(make_tool(&format!("a-{i}"), "read", Some(("ok", false))));
+            items.push(make_tool(&format!("b-{i}"), "bash", Some(("ok", false))));
+            items.push(super::Item::Notice(format!("Answer {i}")));
+        }
+        assert_eq!(items.len(), 5000);
+
+        let mut cache = super::TranscriptCache::default();
+        let initial = cache.sync(&items, true);
+        assert_eq!(
+            initial.splice.as_ref().map(|(_, n)| *n),
+            Some(cache.row_count())
+        );
+        let (tail_item, tail_row) = cache.tail_starts();
+        assert_eq!(tail_item, 4995);
+        assert!(tail_row > 2000);
+
+        // Simulate 50 streaming deltas on the last item: zero reset, zero splice,
+        // only remeasuring the single last content row.
+        for _ in 0..50 {
+            if let Some(super::Item::Notice(s)) = items.last_mut() {
+                s.push_str(" delta");
+            }
+            cache.note_change(super::TranscriptChange::ItemChanged(items.len() - 1));
+            let sync = cache.sync(&items, true);
+            assert!(sync.reset.is_none());
+            assert!(sync.splice.is_none());
+            assert_eq!(sync.remeasure.len(), 1);
+            assert!(sync.remeasure[0] >= tail_row);
+        }
     }
 }

@@ -13,7 +13,7 @@ use gpui_kit::{Task, component::input::InputContent};
 
 use crate::cards::{PendingPermission, PendingPlan, PendingQuestions};
 use crate::composer::Attached;
-use crate::transcript::Item;
+use crate::transcript::{Item, TranscriptCache};
 
 /// Maximum number of idle, safely persisted background conversations kept warm
 /// in memory. Older idle background conversations beyond this bound are evicted
@@ -36,6 +36,7 @@ pub(crate) struct Conversation {
     pub(crate) mcp: Option<Arc<Mcp>>,
     pub(crate) mode: Mode,
     pub(crate) items: Vec<Item>,
+    pub(crate) transcript: TranscriptCache,
     pub(crate) todos: Vec<Todo>,
     pub(crate) usage: Usage,
     /// When the running turn started, for "Worked for …".
@@ -104,6 +105,7 @@ impl Conversation {
             mcp,
             mode,
             items,
+            transcript: TranscriptCache::default(),
             todos: Vec::new(),
             usage: Usage::default(),
             turn_started: None,
