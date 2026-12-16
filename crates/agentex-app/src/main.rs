@@ -22,6 +22,7 @@ mod style;
 mod subagents;
 mod task_worktree;
 mod terminal;
+mod titles;
 mod transcript;
 mod update;
 mod worktree;
@@ -213,6 +214,7 @@ struct AgentexApp {
     session_id: String,
     /// Every saved session, for the sidebar; re-read when one changes.
     sessions: Vec<SessionMeta>,
+    titles: titles::Titles,
     sidebar_open: bool,
     sidebar_width: Pixels,
     /// Sessions `/clear` moved to History, as saved.
@@ -483,6 +485,7 @@ impl AgentexApp {
             session,
             session_id,
             sessions: session::list(None),
+            titles: Default::default(),
             sidebar_open: true,
             sidebar_width: style::SIDEBAR_WIDTH,
             archived: sidebar::archived_sessions(),
@@ -785,7 +788,9 @@ impl AgentexApp {
     /// Parks the conversation just left, with its draft, if it still works;
     /// else ends it, and its draft waits under `key`.
     fn leave(&mut self, mut old: Conv, key: draft::DraftKey, draft: draft::Draft) {
-        if old.busy() {
+        // Reopening from disk before a queued rename finishes would start
+        // a second agent with the old title.
+        if old.busy() || self.titles.pending(&old.session_id) {
             old.restore_input = draft.content;
             old.attachments = draft.images;
             self.parked.push(old);
