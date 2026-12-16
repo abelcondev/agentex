@@ -232,7 +232,7 @@ impl AgentexApp {
             turn_failed: false,
         });
         // In the sidebar at once, and found by the next call for the issue.
-        self.refresh_sessions();
+        self.refresh_sessions(cx);
         session_id
     }
 

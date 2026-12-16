@@ -641,7 +641,7 @@ impl AgentexApp {
                     Ok((check, ended)) => this.after_end(&check, ended, &ending, cx),
                     Err(e) => style::open_alert(window, cx, "Couldn't delete the worktree", e),
                 }
-                this.refresh_sessions();
+                this.refresh_sessions(cx);
                 cx.notify();
             });
         })
@@ -678,10 +678,15 @@ impl AgentexApp {
             (None, Some(b)) => format!(" The branch {b} is kept."),
             _ => String::new(),
         };
-        self.items.push(Item::Notice(format!(
+        let notice = format!(
             "Deleted the worktree {} and its chat.{branch}",
             sidebar::folder_name(&check.path)
-        )));
+        );
+        if self.session_io.loading() {
+            self.session_io.notice = Some(notice);
+        } else {
+            self.items.push(Item::Notice(notice));
+        }
     }
 }
 

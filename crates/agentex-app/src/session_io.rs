@@ -1,0 +1,199 @@
+//! One scan and one history read at a time per window. A scan never holds
+//! up navigation. Only the UI owns live conversations and drafts.
+use super::*;
+use std::collections::HashSet;
+
+#[derive(Default)]
+pub(super) struct SessionIo {
+    scanning: bool,
+    dirty: bool,
+    startup: bool,
+    prompt: Option<String>,
+    latest: bool,
+    reading: bool,
+    wanted: Option<String>,
+    pub(super) notice: Option<String>,
+}
+
+impl SessionIo {
+    pub(super) fn loading(&self) -> bool {
+        self.wanted.is_some()
+    }
+    pub(super) fn startup(prompt: Option<String>) -> Self {
+        Self {
+            startup: true,
+            prompt,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn cancel_open(&mut self) {
+        self.startup = false;
+        self.prompt = None;
+        self.latest = false;
+        self.wanted = None;
+        self.notice = None;
+    }
+
+    pub(super) fn forget(&mut self, id: &str) {
+        if self.wanted.as_deref() == Some(id) {
+            self.cancel_open();
+        }
+    }
+
+    pub(super) fn resume_latest(&mut self) {
+        self.latest = true;
+    }
+}
+
+#[derive(Default)]
+struct Scanner;
+
+struct Snapshot {
+    saved: Vec<SessionMeta>,
+    worktrees: worktree::WorktreeMap,
+    hidden: HashSet<PathBuf>,
+}
+
+impl Scanner {
+    fn scan(&mut self, mut folders: Vec<PathBuf>, hidden: Vec<PathBuf>) -> Snapshot {
+        let saved = session::list(None);
+        folders.extend(saved.iter().map(|m| m.cwd.clone()));
+        let mut worktrees = worktree::WorktreeMap::default();
+        worktrees.refresh(folders.iter().cloned());
+        // Project rows also show the branch for mains with only worktree tasks.
+        let mains: HashSet<_> = folders
+            .iter()
+            .filter_map(|cwd| worktrees.info(cwd))
+            .map(|f| f.project_cwd.clone())
+            .filter(|main| worktrees.info(main).is_none())
+            .collect();
+        if !mains.is_empty() {
+            worktrees.refresh(folders.into_iter().chain(mains));
+        }
+        let hidden = hidden.iter().map(|p| worktree::path_key(p)).collect();
+        Snapshot {
+            saved,
+            worktrees,
+            hidden,
+        }
+    }
+}
+
+impl AgentexApp {
+    pub(crate) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
+        // First turns must be selectable even before the worker starts.
+        let list = std::mem::take(&mut self.sessions);
+        self.merge_sessions(list);
+        if self.session_io.scanning {
+            self.session_io.dirty = true;
+            return;
+        }
+        self.session_io.scanning = true;
+        self.scan_sessions(Scanner, cx);
+    }
+
+    fn scan_sessions(&mut self, mut scanner: Scanner, cx: &mut Context<Self>) {
+        let folders = std::iter::once(self.cwd.clone())
+            .chain(self.parked.iter().map(|c| c.cwd.clone()))
+            .collect();
+        let hidden = self.hidden_folders.clone();
+        let task = cx.background_executor().spawn(async move {
+            let snapshot = scanner.scan(folders, hidden);
+            (scanner, snapshot)
+        });
+        cx.spawn(async move |this, cx| {
+            let (scanner, snapshot) = task.await;
+            let _ = this.update(cx, |app, cx| {
+                // A save, rename, deletion or switch overtook this scan.
+                if std::mem::take(&mut app.session_io.dirty) {
+                    app.scan_sessions(scanner, cx);
+                    return;
+                }
+                app.session_io.scanning = false;
+                app.apply_snapshot(snapshot, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+        let latest = std::mem::take(&mut self.session_io.latest);
+        let target = latest.then(|| {
+            snapshot
+                .saved
+                .iter()
+                .find(|m| m.cwd == self.cwd && m.id != self.session_id)
+                .map(|m| m.id.clone())
+        });
+        self.worktrees = snapshot.worktrees;
+        self.project_hidden = snapshot.hidden;
+        self.merge_sessions(snapshot.saved);
+        if std::mem::take(&mut self.session_io.startup) {
+            let cwd = self.cwd.clone();
+            self.unhide_project(&cwd, cx);
+            if let Some(info) = self.worktrees.info(&cwd)
+                && let Some(id) = self.chat_of(&info.key, false)
+            {
+                self.request_history(&id, cx);
+            }
+        } else if let Some(target) = target {
+            if let Some(id) = target {
+                self.restore_input = Some("".into());
+                self.open_session(&id, cx);
+            } else {
+                self.items.push(Item::Notice(format!(
+                    "No other saved sessions for {}.",
+                    self.cwd.display()
+                )));
+                self.scroll.scroll_to_bottom();
+            }
+        }
+    }
+
+    pub(super) fn request_history(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.session_io.wanted = Some(id.to_owned());
+        if self.session_io.reading {
+            return;
+        }
+        self.session_io.reading = true;
+        let id = id.to_owned();
+        let task = cx.background_executor().spawn(async move {
+            let result = Session::load(&id);
+            (id, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (id, result) = task.await;
+            let _ = this.update(cx, |app, cx| {
+                app.session_io.reading = false;
+                let Some(wanted) = app.session_io.wanted.take() else {
+                    return;
+                };
+                if wanted != id {
+                    app.request_history(&wanted, cx);
+                    return;
+                }
+                let notice = app.session_io.notice.take();
+                let prompt = app.session_io.prompt.take();
+                app.install_history(result, cx);
+                app.session_io.prompt = prompt;
+                if let Some(text) = notice {
+                    app.items.push(Item::Notice(text));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn finish_launch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.session_io.startup
+            && self.session_io.wanted.is_none()
+            && let Some(prompt) = self.session_io.prompt.take()
+        {
+            self.set_composer(prompt, window, cx);
+            self.submit(window, cx);
+        }
+    }
+}

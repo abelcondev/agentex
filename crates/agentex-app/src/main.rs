@@ -13,6 +13,7 @@ mod notifications;
 mod notify;
 mod popup;
 mod providers;
+mod session_io;
 mod settings;
 mod side;
 mod sidebar;
@@ -213,6 +214,7 @@ struct AgentexApp {
     session_id: String,
     /// Every saved session, for the sidebar; re-read when one changes.
     sessions: Vec<SessionMeta>,
+    session_io: session_io::SessionIo,
     sidebar_open: bool,
     sidebar_width: Pixels,
     /// Sessions `/clear` moved to History, as saved.
@@ -482,7 +484,8 @@ impl AgentexApp {
             mode,
             session,
             session_id,
-            sessions: session::list(None),
+            sessions: Vec::new(),
+            session_io: session_io::SessionIo::startup(initial_prompt),
             sidebar_open: true,
             sidebar_width: style::SIDEBAR_WIDTH,
             archived: sidebar::archived_sessions(),
@@ -578,26 +581,15 @@ impl AgentexApp {
         let sub = cx.subscribe(&model_search, |_, _, _: &InputEvent, cx| cx.notify());
         this._subscriptions.push(sub);
         this.model_search = Some(model_search);
-        this.refresh_sessions();
+        this.refresh_sessions(cx);
         this.watch_subagents(cx);
         this.watch_running_tasks(cx);
-        let current = this.cwd.clone();
-        this.unhide_project(&current, cx);
-        // A project has one local chat, a worktree one agent: opening the
-        // folder opens it.
-        if let Some(id) = this.chat_of(&worktree::path_key(&current), false) {
-            this.open_session(&id, cx);
-        }
         this.watch_prs(cx);
         let deferred = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let _ = deferred.update(cx, |this, cx| this.refresh_git_header(cx));
         })
         .detach();
-        if let Some(prompt) = initial_prompt {
-            this.set_composer(prompt, window, cx);
-            this.submit(window, cx);
-        }
         this
     }
 
@@ -797,6 +789,7 @@ impl AgentexApp {
 
     /// What follows opening another conversation.
     fn after_switch(&mut self, cx: &mut Context<Self>) {
+        self.session_io.cancel_open();
         self.inbox.mark_read(&self.session_id);
         // Seen now: a held "finished" notice has nothing left to say.
         self.held.remove(&self.session_id);
@@ -819,12 +812,16 @@ impl AgentexApp {
         if self.side.open {
             self.show_side_tab(self.side.tab, cx);
         }
-        self.refresh_sessions();
+        self.refresh_sessions(cx);
         self.scroll.scroll_to_bottom();
         cx.notify();
     }
 
     fn open_session(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.session_io.cancel_open();
+        if id == self.session_id {
+            return;
+        }
         // Left while it worked: it comes back as it is now.
         if let Some(at) = self.parked.iter().position(|c| c.session_id == id) {
             let mut c = self.parked.remove(at);
@@ -839,7 +836,11 @@ impl AgentexApp {
             self.after_switch(cx);
             return;
         }
-        let saved = match Session::load(id) {
+        self.request_history(id, cx);
+    }
+
+    fn install_history(&mut self, result: anyhow::Result<Session>, cx: &mut Context<Self>) {
+        let saved = match result {
             Ok(s) => s,
             Err(e) => {
                 self.items.push(Item::Error(format!("{e:#}")));
@@ -858,6 +859,7 @@ impl AgentexApp {
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
+        self.session_io.cancel_open();
         // A conversation from History is only read.
         if self.read_only() {
             return;
@@ -999,6 +1001,11 @@ impl AgentexApp {
             }
             if matches!(command, "/resume" | "/continue") {
                 let args = &text[command.len()..];
+                if args.trim() == "latest" || (command == "/continue" && args.trim().is_empty()) {
+                    self.session_io.resume_latest();
+                    self.refresh_sessions(cx);
+                    return;
+                }
                 match slash::resume(&command[1..], args, &self.cwd, &self.session_id) {
                     Ok(target) => {
                         self.input.update(cx, |s, cx| s.set_value("", window, cx));
@@ -1006,7 +1013,7 @@ impl AgentexApp {
                             slash::ResumeTarget::Pick => {
                                 self.settings = None;
                                 self.sidebar_open = true;
-                                self.refresh_sessions();
+                                self.refresh_sessions(cx);
                                 self.items.push(Item::Notice(
                                     "Pick a task in the sidebar to resume it".into(),
                                 ));
@@ -1082,7 +1089,7 @@ impl AgentexApp {
         }
         // A new task shows in the sidebar at once, so it can be left and
         // gone back to while it works.
-        self.refresh_sessions();
+        self.refresh_sessions(cx);
         self.scroll.scroll_to_bottom();
         cx.notify();
     }
@@ -1345,7 +1352,7 @@ impl AgentexApp {
                 if open {
                     self.watch_running_tasks(cx);
                 }
-                self.refresh_sessions();
+                self.refresh_sessions(cx);
                 self.items = items_from_history(&history, &marks, &self.cwd, cx);
                 self.expanded_groups.clear();
                 self.items.push(Item::Notice(report));
@@ -1418,7 +1425,7 @@ impl AgentexApp {
                 // The turn may have added or removed files.
                 self.forget_popup_files();
                 // The session was saved (and maybe titled).
-                self.refresh_sessions();
+                self.refresh_sessions(cx);
                 if open {
                     self.refresh_git_header(cx);
                 }
@@ -2303,6 +2310,7 @@ impl AgentexApp {
 
 impl Render for AgentexApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.finish_launch(window, cx);
         self.needing = self.needing_user();
         if let Some(p) = self.questions.as_mut()
             && p.other.is_empty()
