@@ -20,6 +20,9 @@ bypass_ok = mode == "bypassPermissions" or any(
 )
 SESSION = "fake-session"
 calls = 0
+if "--resume" in args:
+    with open("resumed.txt", "w") as f:
+        f.write(args[args.index("--resume") + 1])
 
 
 def send(msg):
@@ -109,6 +112,21 @@ def turn(msg):
     send(dict(msg, session_id=SESSION))
     send({"type": "system", "subtype": "init", "session_id": SESSION, "model": "fake"})
     text = json.dumps(msg.get("message"))
+    if "suite-exit" in text:
+        sys.exit(17)
+    if "suite-error" in text or "slow" in text:
+        if "slow" in text:
+            send({"type": "stream_event", "parent_tool_use_id": None,
+                  "event": {"type": "content_block_delta", "index": 0,
+                            "delta": {"type": "text_delta", "text": "started"}}})
+            while True:
+                req = read()
+                if req.get("request", {}).get("subtype") == "interrupt":
+                    control_response(req["request_id"], {"cancelled": []})
+                    break
+        send({"type": "result", "subtype": "error_during_execution", "is_error": True,
+              "session_id": SESSION, "result": "fixture failure", "user_message_uuids": [uuid]})
+        return
     for n in range(2 if "twice" in text else 1):
         (write_call if "edit" in text else bash_call)(f"{calls}_{n}")
     send({"type": "assistant", "parent_tool_use_id": None, "session_id": SESSION,
