@@ -461,8 +461,8 @@ impl AgentexApp {
     }
 
     fn cwd_of(&self, id: &str) -> Option<&Path> {
-        if id == self.session_id {
-            return Some(&self.cwd);
+        if id == self.conv.session_id {
+            return Some(&self.conv.cwd);
         }
         self.sessions
             .iter()
@@ -473,36 +473,17 @@ impl AgentexApp {
 
     /// The card a live conversation waits on, and whether it runs.
     fn live(&self, id: &str) -> (bool, Option<Card>) {
-        let card = |pending: bool, questions: bool, plan: bool| {
-            if pending {
-                Some(Card::Permission)
-            } else if questions {
-                Some(Card::Question)
-            } else {
-                plan.then_some(Card::Plan)
-            }
+        let Some(c) = self.conversation(id) else {
+            return (false, None);
         };
-        if id == self.session_id {
-            return (
-                self.running,
-                card(
-                    !self.pending.is_empty(),
-                    self.questions.is_some(),
-                    self.plan.is_some(),
-                ),
-            );
-        }
-        match self.parked(id) {
-            Some(c) => (
-                c.running,
-                card(
-                    !c.pending.is_empty(),
-                    c.questions.is_some(),
-                    c.plan.is_some(),
-                ),
-            ),
-            None => (false, None),
-        }
+        let card = if !c.pending.is_empty() {
+            Some(Card::Permission)
+        } else if c.questions.is_some() {
+            Some(Card::Question)
+        } else {
+            c.plan.is_some().then_some(Card::Plan)
+        };
+        (c.running, card)
     }
 
     /// A task's state: see [`derive`].
@@ -553,27 +534,24 @@ impl AgentexApp {
 
     /// What a live conversation's card asks, if one waits.
     pub(crate) fn waiting_on(&self, id: &str) -> Option<String> {
-        let (pending, questions, plan) = if id == self.session_id {
-            (&self.pending, self.questions.is_some(), self.plan.is_some())
-        } else {
-            let c = self.parked(id)?;
-            (&c.pending, c.questions.is_some(), c.plan.is_some())
-        };
-        if let Some(p) = pending.front() {
+        let c = self.conversation(id)?;
+        if let Some(p) = c.pending.front() {
             let tool = if p.tool.is_empty() { "a tool" } else { &p.tool };
             return Some(format!("Permission to use {tool}"));
         }
-        if questions {
+        if c.questions.is_some() {
             return Some("Asks you a question".into());
         }
-        plan.then(|| "Plan ready for your approval".into())
+        c.plan
+            .is_some()
+            .then(|| "Plan ready for your approval".into())
     }
 
     /// Every task the app knows, saved or live, once.
     fn task_ids(&self) -> Vec<String> {
         let mut seen = HashSet::new();
-        std::iter::once(self.session_id.as_str())
-            .chain(self.parked.iter().map(|c| c.session_id.as_str()))
+        self.conversations()
+            .map(|c| c.session_id.as_str())
             .chain(self.sessions.iter().map(|m| m.id.as_str()))
             .filter(|id| seen.insert(*id))
             .map(String::from)
@@ -585,12 +563,9 @@ impl AgentexApp {
     pub(crate) fn needing_user(&self) -> Vec<(String, Status)> {
         let mut seen = HashSet::new();
         // Live conversations first: their folder and, unsaved, no date.
-        let tasks = std::iter::once((self.session_id.as_str(), self.cwd.as_path(), u64::MAX))
-            .chain(
-                self.parked
-                    .iter()
-                    .map(|c| (c.session_id.as_str(), c.cwd.as_path(), u64::MAX)),
-            )
+        let tasks = self
+            .conversations()
+            .map(|c| (c.session_id.as_str(), c.cwd.as_path(), u64::MAX))
             .chain(
                 self.sessions
                     .iter()
@@ -637,20 +612,20 @@ impl AgentexApp {
     /// the agent may have pushed or opened one.
     pub(crate) fn note_turn(&mut self, started: bool) {
         if started {
-            self.turn_ends.remove(&self.session_id);
+            self.turn_ends.remove(&self.conv.session_id);
             return;
         }
-        if let Some(t) = self.task_branch(&self.cwd) {
+        if let Some(t) = self.task_branch(&self.conv.cwd) {
             self.prs.mark_stale(&t.repo, &t.branch, Instant::now());
         }
-        let end = if self.turn_failed {
+        let end = if self.conv.turn_failed {
             TurnEnd::Failed
-        } else if turn_asks(&self.items) {
+        } else if turn_asks(&self.conv.items) {
             TurnEnd::Question
         } else {
             TurnEnd::Done
         };
-        self.turn_ends.insert(self.session_id.clone(), end);
+        self.turn_ends.insert(self.conv.session_id.clone(), end);
     }
 
     /// Holds the notice of the turn that just ended unseen in the open (or
@@ -658,13 +633,13 @@ impl AgentexApp {
     /// after the turn may find it ready or failing, and then that is the
     /// only notice. Released by [`Self::release_held`].
     pub(crate) fn hold_finished(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(t) = self.task_branch(&self.cwd) else {
+        let Some(t) = self.task_branch(&self.conv.cwd) else {
             return false;
         };
         if !self.prs.had_pr(&t.repo, &t.branch) {
             return false;
         }
-        let id = self.session_id.clone();
+        let id = self.conv.session_id.clone();
         self.held.insert(id.clone(), Instant::now());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(HOLD_MAX).await;
@@ -692,7 +667,7 @@ impl AgentexApp {
             return;
         }
         self.held.remove(id);
-        let open = id == self.session_id;
+        let open = id == self.conv.session_id;
         let status = self.status(id);
         if self.seen(open) || status.is_some_and(|s| s.needs_user() || s == Status::Working) {
             return;
@@ -720,7 +695,7 @@ impl AgentexApp {
             .sessions
             .iter()
             .map(|m| m.cwd.clone())
-            .chain([self.cwd.clone()]);
+            .chain([self.conv.cwd.clone()]);
         for cwd in cwds {
             let Some(t) = self.task_branch(&cwd) else {
                 continue;
@@ -744,7 +719,7 @@ impl AgentexApp {
                 let _ = this.update(cx, |this, cx| {
                     let quiet = this.prs.finish(&repo, read, started);
                     for id in this.task_ids() {
-                        let open = id == this.session_id;
+                        let open = id == this.conv.session_id;
                         this.note_status(&id, open, quiet);
                     }
                     let held: Vec<String> = this.held.keys().cloned().collect();

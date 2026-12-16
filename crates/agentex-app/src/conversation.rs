@@ -1,0 +1,126 @@
+//! Per-conversation state, shared by the active chat and parked background chats.
+
+use std::collections::{HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use agentex_core::{
+    Mode, ProviderConfig, SessionHandle, breakdown::Breakdown, mcp::Mcp, message::Usage,
+    tools::Todo,
+};
+use gpui_kit::{Task, component::input::InputContent};
+
+use crate::cards::{PendingPermission, PendingPlan, PendingQuestions};
+use crate::composer::Attached;
+use crate::transcript::Item;
+
+/// One conversation's state. Both the active conversation (`AgentexApp::conv`)
+/// and parked background conversations (`AgentexApp::parked`) use this type;
+/// window-owned UI state lives separately on `AgentexApp`.
+pub(crate) struct Conversation {
+    /// Tells this conversation's events from others'.
+    pub(crate) token: u64,
+    pub(crate) session: SessionHandle,
+    /// Keeps the background event-dispatch task alive while the conversation exists.
+    _events: Task<()>,
+    pub(crate) session_id: String,
+    pub(crate) provider: ProviderConfig,
+    pub(crate) cwd: PathBuf,
+    /// MCP servers, running in `cwd`; shared across conversations in the same folder.
+    pub(crate) mcp: Option<Arc<Mcp>>,
+    pub(crate) mode: Mode,
+    pub(crate) items: Vec<Item>,
+    pub(crate) todos: Vec<Todo>,
+    pub(crate) usage: Usage,
+    /// When the running turn started, for "Worked for …".
+    pub(crate) turn_started: Option<Instant>,
+    /// Tool groups opened by a click, by their first item.
+    pub(crate) expanded_groups: HashSet<usize>,
+    /// Tokens the conversation takes in the context window now.
+    pub(crate) context_tokens: u64,
+    /// The context window the engine reported; `None` takes the provider's.
+    pub(crate) context_window: Option<u64>,
+    /// What the context holds, by source (none from the Claude Code engine).
+    pub(crate) context_breakdown: Breakdown,
+    pub(crate) running: bool,
+    /// Permission requests in arrival order; the first is shown. Background
+    /// agents can ask while the main turn does, or after it ended.
+    pub(crate) pending: VecDeque<PendingPermission>,
+    /// The checkpoint whose rewind choices are showing.
+    pub(crate) rewind_menu: Option<u32>,
+    /// What to put in the composer at the next render: a rewound prompt, or
+    /// the draft of the chat just opened. A parked chat keeps its draft here.
+    pub(crate) restore_input: Option<InputContent>,
+    /// Images pasted or dropped into the composer.
+    pub(crate) attachments: Vec<Attached>,
+    /// Attachments of in-flight interrupt-and-send prompts, kept until
+    /// `FollowupSent` or `FollowupsDropped` arrives.
+    pub(crate) pending_attachments: Vec<(u64, Vec<Attached>)>,
+    pub(crate) questions: Option<PendingQuestions>,
+    pub(crate) plan: Option<PendingPlan>,
+    /// The highlighted option of the card on top.
+    pub(crate) card_row: usize,
+    /// Set when a permission card arrives; render moves focus to it.
+    pub(crate) focus_permission: bool,
+    /// Whether the running turn hit an error, for its notice.
+    pub(crate) turn_failed: bool,
+}
+
+impl Conversation {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        token: u64,
+        session: SessionHandle,
+        events: Task<()>,
+        session_id: String,
+        provider: ProviderConfig,
+        cwd: PathBuf,
+        mcp: Option<Arc<Mcp>>,
+        mode: Mode,
+        items: Vec<Item>,
+    ) -> Self {
+        Self {
+            token,
+            session,
+            _events: events,
+            session_id,
+            provider,
+            cwd,
+            mcp,
+            mode,
+            items,
+            todos: Vec::new(),
+            usage: Usage::default(),
+            turn_started: None,
+            expanded_groups: HashSet::new(),
+            context_tokens: 0,
+            context_window: None,
+            context_breakdown: Breakdown::default(),
+            running: false,
+            pending: VecDeque::new(),
+            rewind_menu: None,
+            restore_input: None,
+            attachments: Vec::new(),
+            pending_attachments: Vec::new(),
+            questions: None,
+            plan: None,
+            card_row: 0,
+            focus_permission: false,
+            turn_failed: false,
+        }
+    }
+
+    /// Whether a permission, question or plan card is waiting for the user.
+    pub(crate) fn has_card(&self) -> bool {
+        !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some()
+    }
+
+    /// Whether leaving it would cut work short or leave a card unanswered.
+    pub(crate) fn busy(&self) -> bool {
+        self.running
+            || self.has_card()
+            || !self.pending_attachments.is_empty()
+            || self.session.background_busy()
+    }
+}

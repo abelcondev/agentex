@@ -354,10 +354,10 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if index >= self.attachments.len() {
+        if index >= self.conv.attachments.len() {
             return;
         }
-        self.attachments.remove(index);
+        self.conv.attachments.remove(index);
         let removed_num = index + 1;
         let content = self.input.read(cx).content();
         let old_cursor = self.input.read(cx).selected_range().end;
@@ -378,7 +378,7 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(attached) = self.attachments.get(index) else {
+        let Some(attached) = self.conv.attachments.get(index) else {
             return;
         };
         let num = index + 1;
@@ -390,7 +390,7 @@ impl AgentexApp {
     }
 
     pub(crate) fn render_attachments(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        if self.attachments.is_empty() {
+        if self.conv.attachments.is_empty() {
             return None;
         }
         let p = style::palette(cx);
@@ -402,7 +402,7 @@ impl AgentexApp {
                 .gap_2p5()
                 .px_2()
                 .pt_1()
-                .children(self.attachments.iter().enumerate().map(|(i, a)| {
+                .children(self.conv.attachments.iter().enumerate().map(|(i, a)| {
                     let num = i + 1;
                     let tip: SharedString = format!("{} — Click to preview", a.name).into();
                     div()
@@ -555,14 +555,14 @@ impl AgentexApp {
     }
 
     pub(crate) fn switch_mode(&mut self, mode: Mode) {
-        self.mode = mode;
-        self.session.send(Command::SetMode(mode));
+        self.conv.mode = mode;
+        self.conv.session.send(Command::SetMode(mode));
         // Full access answers the tool calls waiting for the user: that is
         // what switching to it means. (The session answers them too, and
         // those another mode allows; see `drop_answered_cards`.)
         if mode == Mode::Bypass {
             let mut kept = std::collections::VecDeque::new();
-            for p in self.pending.drain(..) {
+            for p in self.conv.pending.drain(..) {
                 match p.reply {
                     PermissionReply::Tool(reply) => {
                         let _ = reply.send(Decision::Allow);
@@ -570,8 +570,8 @@ impl AgentexApp {
                     PermissionReply::HookTrust(_) => kept.push_back(p),
                 }
             }
-            self.pending = kept;
-            self.card_row = 0;
+            self.conv.pending = kept;
+            self.conv.card_row = 0;
         }
         self.drop_answered_cards();
     }
@@ -579,12 +579,13 @@ impl AgentexApp {
     /// Drops the permission cards nobody waits for any more: the session
     /// answered them (a mode switch allowed the call) or stopped waiting.
     pub(crate) fn drop_answered_cards(&mut self) {
-        let before = self.pending.len();
-        self.pending.retain(|p| !p.reply.is_closed());
-        if self.pending.len() != before {
-            self.card_row = 0;
-            self.focus_permission =
-                !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some();
+        let before = self.conv.pending.len();
+        self.conv.pending.retain(|p| !p.reply.is_closed());
+        if self.conv.pending.len() != before {
+            self.conv.card_row = 0;
+            self.conv.focus_permission = !self.conv.pending.is_empty()
+                || self.conv.questions.is_some()
+                || self.conv.plan.is_some();
         }
     }
 
@@ -593,33 +594,33 @@ impl AgentexApp {
         if let Ok(c) = Config::load() {
             self.config = c;
         }
-        let r = slash::model(&self.config, &self.provider, provider);
+        let r = slash::model(&self.config, &self.conv.provider, provider);
         if let Some(p) = r.switch {
             if let Ok(c) = Config::load() {
                 self.config = c;
             }
-            self.provider = p.clone();
-            self.session.send(Command::SetProvider(p));
+            self.conv.provider = p.clone();
+            self.conv.session.send(Command::SetProvider(p));
         }
         // Only warnings are worth a line in the transcript.
         if r.text.contains("Warning") {
-            self.items.push(Item::Notice(r.text));
+            self.conv.items.push(Item::Notice(r.text));
         }
         cx.notify();
     }
 
     /// Sets the reasoning effort, as `/effort <level>` does.
     pub(crate) fn switch_effort(&mut self, level: &str, cx: &mut Context<Self>) {
-        let r = slash::effort(&self.provider, level);
+        let r = slash::effort(&self.conv.provider, level);
         if let Some(p) = r.switch {
             if let Ok(c) = Config::load() {
                 self.config = c;
             }
-            self.provider = p.clone();
-            self.session.send(Command::SetProvider(p));
+            self.conv.provider = p.clone();
+            self.conv.session.send(Command::SetProvider(p));
         }
         if r.text.contains("Warning") {
-            self.items.push(Item::Notice(r.text));
+            self.conv.items.push(Item::Notice(r.text));
         }
         cx.notify();
     }
@@ -634,7 +635,7 @@ impl AgentexApp {
         let conversation = self.conversation_width(window);
         // Below this the mode and model labels no longer fit: icons only.
         let narrow = conversation < LABELS_FROM;
-        let home = self.items.is_empty() && !self.running;
+        let home = self.conv.items.is_empty() && !self.conv.running;
         let placeholder = if home {
             "Ask agentex anything, / for commands"
         } else {
@@ -881,13 +882,13 @@ impl AgentexApp {
         }
         if let Some(w) = self
             .worktrees
-            .linked(&self.cwd)
+            .linked(&self.conv.cwd)
             .filter(|w| !w.branch.is_empty())
         {
             return Some(format!("Edits land on {} in this worktree", w.branch));
         }
         self.worktrees
-            .info(&self.cwd)
+            .info(&self.conv.cwd)
             .and_then(|f| f.branch.clone())
             .filter(|b| !b.is_empty())
             .map(|b| format!("Edits land on {b} in this checkout"))
@@ -913,7 +914,7 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let this = cx.entity().downgrade();
-        let mode = self.mode;
+        let mode = self.conv.mode;
         let (title, _, icon) = mode_info(mode);
         let tooltip = format!("{title} — Permission mode (Shift+Tab)");
         let mode_menu = chip(Button::new("mode"))
@@ -950,9 +951,9 @@ impl AgentexApp {
                 }
             });
         let mode_menu = shrink_button(mode_menu, narrow);
-        let model_label = model_label(&self.provider);
-        let model_name = model_display_name(&self.provider, &self.provider.model);
-        let effort = self.provider.effort.as_deref().map(effort_label);
+        let model_label = model_label(&self.conv.provider);
+        let model_name = model_display_name(&self.conv.provider, &self.conv.provider.model);
+        let effort = self.conv.provider.effort.as_deref().map(effort_label);
         let viewport_width: f32 = window.viewport_size().width.into();
         let model_trigger = chip(Button::new("model"))
             .when(narrow, |b| {
@@ -1006,13 +1007,14 @@ impl AgentexApp {
             narrow,
         );
         let info = ContextInfo {
-            used: self.context_tokens,
+            used: self.conv.context_tokens,
             window: self
+                .conv
                 .context_window
-                .unwrap_or(self.provider.context_window)
+                .unwrap_or(self.conv.provider.context_window)
                 .max(1),
-            breakdown: self.context_breakdown,
-            usage: self.usage,
+            breakdown: self.conv.context_breakdown,
+            usage: self.conv.usage,
         };
         let pct = info.fraction() * 100.;
         let ring = if narrow {
@@ -1058,9 +1060,9 @@ impl AgentexApp {
                 .into_any_element()
         };
         let can_send =
-            !self.input.read(cx).value().trim().is_empty() || !self.attachments.is_empty();
-        let send = if self.running && !can_send {
-            let session = self.session.clone();
+            !self.input.read(cx).value().trim().is_empty() || !self.conv.attachments.is_empty();
+        let send = if self.conv.running && !can_send {
+            let session = self.conv.session.clone();
             // ZCode's stop: a small filled square in the round button.
             div()
                 .id("stop")
@@ -1095,7 +1097,7 @@ impl AgentexApp {
                         .bg(p.disabled_send_bg())
                         .text_color(p.faint)
                 })
-                .tooltip(if self.running {
+                .tooltip(if self.conv.running {
                     "Stop current turn and send (Enter)"
                 } else {
                     "Send (Enter)"
@@ -1135,7 +1137,7 @@ impl AgentexApp {
         viewport_width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let choices = model_choices(&self.config, &self.provider);
+        let choices = model_choices(&self.config, &self.conv.provider);
         let providers = provider_tabs(&choices);
         let query = self
             .model_search
@@ -1147,9 +1149,9 @@ impl AgentexApp {
             .as_deref()
             .filter(|id| providers.iter().any(|tab| tab.id == *id));
         let filtered = filter_model_choices(&choices, active_provider, &query);
-        let efforts = self.provider.efforts();
-        let current_effort = self.provider.effort.clone();
-        let selected_name = model_display_name(&self.provider, &self.provider.model);
+        let efforts = self.conv.provider.efforts();
+        let current_effort = self.conv.provider.effort.clone();
+        let selected_name = model_display_name(&self.conv.provider, &self.conv.provider.model);
         let wide = viewport_width >= MODEL_PICKER_WIDE_FROM;
 
         let rail = v_flex()
@@ -1199,7 +1201,7 @@ impl AgentexApp {
                             .child(v_flex().w_full().items_center().gap_1().children(
                                 providers.iter().enumerate().map(|(ix, tab)| {
                                     let is_selected = active_provider == Some(tab.id.as_str());
-                                    let has_current = tab.id == self.provider.name;
+                                    let has_current = tab.id == self.conv.provider.name;
                                     let provider_id = tab.id.clone();
                                     let tip = format!(
                                         "{} ({} {})",

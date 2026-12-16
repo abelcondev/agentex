@@ -40,9 +40,9 @@ impl AgentexApp {
     /// The open chat's key.
     pub(crate) fn draft_key(&self) -> DraftKey {
         if !self.is_empty_new_task() {
-            return DraftKey::Chat(self.session_id.clone());
+            return DraftKey::Chat(self.conv.session_id.clone());
         }
-        let folder = worktree::path_key(&self.cwd);
+        let folder = worktree::path_key(&self.conv.cwd);
         if self.worktree_draft().is_some() {
             DraftKey::NewWorktree(folder)
         } else {
@@ -53,7 +53,8 @@ impl AgentexApp {
     /// What the composer holds: what render is about to put in it, else
     /// what is typed.
     pub(crate) fn composer_content(&self, cx: &App) -> InputContent {
-        self.restore_input
+        self.conv
+            .restore_input
             .clone()
             .unwrap_or_else(|| self.input.read(cx).content())
     }
@@ -61,18 +62,18 @@ impl AgentexApp {
     /// Takes the composer's draft, leaving it empty.
     pub(crate) fn take_draft(&mut self, cx: &App) -> Draft {
         let content = self.composer_content(cx);
-        self.restore_input = Some("".into());
+        self.conv.restore_input = Some("".into());
         Draft {
             content: Some(content),
-            images: std::mem::take(&mut self.attachments),
+            images: std::mem::take(&mut self.conv.attachments),
             issue: self.worktree_draft().and_then(|d| d.issue.clone()),
         }
     }
 
     /// Puts a draft in the composer, at the next render.
     pub(crate) fn show_draft(&mut self, draft: Draft) {
-        self.restore_input = Some(draft.content.unwrap_or_else(|| "".into()));
-        self.attachments = draft.images;
+        self.conv.restore_input = Some(draft.content.unwrap_or_else(|| "".into()));
+        self.conv.attachments = draft.images;
         if let Some(d) = self.worktree_draft_mut() {
             d.issue = draft.issue;
         }
@@ -117,7 +118,7 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.restore_input = None;
+        self.conv.restore_input = None;
         // The list was for the text that goes.
         self.popup = None;
         let content = content.into();
@@ -240,7 +241,10 @@ mod tests {
         fn go(&self, id: &str, cx: &mut VisualTestContext) {
             self.app.update(cx, |app, cx| app.open_from_list(id, cx));
             self.draw(cx);
-            assert_eq!(self.app.read_with(cx, |app, _| app.session_id.clone()), id);
+            assert_eq!(
+                self.app.read_with(cx, |app, _| app.conv.session_id.clone()),
+                id
+            );
         }
 
         fn draw(&self, cx: &mut VisualTestContext) {
@@ -266,7 +270,11 @@ mod tests {
             self.app.read_with(cx, |app, cx| {
                 (
                     app.input.read(cx).value().to_string(),
-                    app.attachments.iter().map(|a| a.name.to_string()).collect(),
+                    app.conv
+                        .attachments
+                        .iter()
+                        .map(|a| a.name.to_string())
+                        .collect(),
                 )
             })
         }
@@ -289,9 +297,9 @@ mod tests {
         let (t, cx) = Fixture::open_in(cx, cwd, Some("/resume".into()));
         t.draw(cx);
         t.app.read_with(cx, |app, _| {
-            assert_eq!(app.session_id, id);
-            assert!(app.worktrees.info(&app.cwd).is_some());
-            assert!(matches!(app.items.last(), Some(crate::Item::Notice(s)) if s.contains("Pick a task")));
+            assert_eq!(app.conv.session_id, id);
+            assert!(app.worktrees.info(&app.conv.cwd).is_some());
+            assert!(matches!(app.conv.items.last(), Some(crate::Item::Notice(s)) if s.contains("Pick a task")));
         });
     }
 
@@ -304,14 +312,15 @@ mod tests {
         t.app.update(cx, |app, cx| {
             app.open_from_list("missing", cx);
             app.open_from_list(&other, cx);
-            assert_ne!(app.session_id, other);
+            assert_ne!(app.conv.session_id, other);
         });
         t.draw(cx);
         t.app.read_with(cx, |app, _| {
-            assert_eq!(app.session_id, other);
+            assert_eq!(app.conv.session_id, other);
             assert!(app.is_saved(&startup));
             assert!(
-                !app.items
+                !app.conv
+                    .items
                     .iter()
                     .any(|item| matches!(item, crate::Item::Error(_)))
             );
@@ -327,8 +336,8 @@ mod tests {
             .update(cx, |app, cx| app.open_from_list("missing", cx));
         t.draw(cx);
         t.app.read_with(cx, |app, _| {
-            assert_eq!(app.session_id, other);
-            assert!(matches!(app.items.last(), Some(crate::Item::Error(_))));
+            assert_eq!(app.conv.session_id, other);
+            assert!(matches!(app.conv.items.last(), Some(crate::Item::Error(_))));
         });
         assert_eq!(t.composer(cx), held("unsent", &[]));
     }
@@ -341,18 +350,18 @@ mod tests {
         t.app.update(cx, |app, cx| {
             app.refresh_sessions(cx);
             app.titles.begin(&saved, "renamed", &mut app.sessions);
-            app.running = true;
+            app.conv.running = true;
             for _ in 0..10 {
                 app.refresh_sessions(cx);
             }
-            assert!(app.is_saved(&app.session_id));
+            assert!(app.is_saved(&app.conv.session_id));
         });
         t.draw(cx);
         t.app.read_with(cx, |app, _| {
             assert_eq!(
                 app.sessions
                     .iter()
-                    .filter(|m| m.id == app.session_id)
+                    .filter(|m| m.id == app.conv.session_id)
                     .count(),
                 1
             );
@@ -367,7 +376,7 @@ mod tests {
     fn continue_respects_edits_while_the_scan_runs(cx: &mut TestAppContext) {
         let (t, cx) = Fixture::open(cx);
         t.draw(cx);
-        let cwd = t.app.read_with(cx, |app, _| app.cwd.clone());
+        let cwd = t.app.read_with(cx, |app, _| app.conv.cwd.clone());
         let saved = Fixture::save(cwd);
         t.app.update_in(cx, |app, window, cx| {
             app.set_composer("/continue", window, cx);
@@ -382,7 +391,7 @@ mod tests {
         });
         t.draw(cx);
         t.app
-            .read_with(cx, |app, _| assert_eq!(app.session_id, saved));
+            .read_with(cx, |app, _| assert_eq!(app.conv.session_id, saved));
     }
 
     #[gpui_kit::test]
@@ -441,7 +450,7 @@ mod tests {
         let (t, cx) = Fixture::open(cx);
         let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
         t.go(&a, cx);
-        t.app.update(cx, |app, _| app.running = true);
+        t.app.update(cx, |app, _| app.conv.running = true);
         t.go(&b, cx);
 
         let (reply, mut answer) = tokio::sync::oneshot::channel();
@@ -462,7 +471,7 @@ mod tests {
                 ],
                 cx,
             );
-            assert!(app.pending.is_empty());
+            assert!(app.conv.pending.is_empty());
             assert_eq!(
                 app.inbox.unread(&a),
                 Some(crate::attention::Status::Question)
@@ -470,8 +479,8 @@ mod tests {
         });
         t.go(&a, cx);
         t.app.update_in(cx, |app, window, cx| {
-            assert!(matches!(app.items.last(), Some(crate::Item::Assistant { text, .. }) if text == "final text"));
-            assert!(!app.pending.front().unwrap().allow_always);
+            assert!(matches!(app.conv.items.last(), Some(crate::Item::Assistant { text, .. }) if text == "final text"));
+            assert!(!app.conv.pending.front().unwrap().allow_always);
             app.respond(Decision::Allow, window, cx);
         });
         assert_eq!(answer.try_recv().unwrap(), Decision::Allow);
@@ -484,7 +493,7 @@ mod tests {
         t.go(&a, cx);
         t.write("for a", cx);
         t.attach("a.png", cx);
-        t.app.update(cx, |app, _| app.running = true);
+        t.app.update(cx, |app, _| app.conv.running = true);
         t.go(&b, cx);
         t.write("for b", cx);
 
@@ -513,7 +522,7 @@ mod tests {
     fn fresh_chats_keep_theirs_by_folder_and_kind(cx: &mut TestAppContext) {
         let (t, cx) = Fixture::open(cx);
         let saved = t.saved_chat(cx);
-        let project = t.app.read_with(cx, |app, _| app.cwd.clone());
+        let project = t.app.read_with(cx, |app, _| app.conv.cwd.clone());
         t.write("local", cx);
         let new_worktree = |cx: &mut VisualTestContext| {
             t.app.update_in(cx, |app, window, cx| {

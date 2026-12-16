@@ -99,9 +99,7 @@ impl AgentexApp {
 
     fn scan_sessions(&mut self, mut scanner: Scanner, cx: &mut Context<Self>) {
         let revision = self.titles.revision();
-        let folders = std::iter::once(self.cwd.clone())
-            .chain(self.parked.iter().map(|c| c.cwd.clone()))
-            .collect();
+        let folders = self.conversations().map(|c| c.cwd.clone()).collect();
         let hidden = self.hidden_folders.clone();
         let task = cx.background_executor().spawn(async move {
             let snapshot = scanner.scan(folders, hidden);
@@ -128,15 +126,16 @@ impl AgentexApp {
         let command = self.session_io.latest.take();
         let target = command
             .filter(|command| {
-                self.composer_content(cx).text().trim() == command && self.attachments.is_empty()
+                self.composer_content(cx).text().trim() == command
+                    && self.conv.attachments.is_empty()
             })
             .map(|_| {
                 snapshot
                     .saved
                     .iter()
                     .find(|m| {
-                        m.cwd == self.cwd
-                            && m.id != self.session_id
+                        m.cwd == self.conv.cwd
+                            && m.id != self.conv.session_id
                             && !self.deleting.contains(&m.id)
                     })
                     .map(|m| m.id.clone())
@@ -145,7 +144,7 @@ impl AgentexApp {
         self.project_hidden = snapshot.hidden;
         self.merge_sessions(revision, snapshot.saved);
         if std::mem::take(&mut self.session_io.startup) {
-            let cwd = self.cwd.clone();
+            let cwd = self.conv.cwd.clone();
             self.unhide_project(&cwd, cx);
             if let Some(info) = self.worktrees.info(&cwd)
                 && let Some(id) = self.chat_of(&info.key, false)
@@ -154,12 +153,12 @@ impl AgentexApp {
             }
         } else if let Some(target) = target {
             if let Some(id) = target {
-                self.restore_input = Some("".into());
+                self.conv.restore_input = Some("".into());
                 self.open_session(&id, cx);
             } else {
-                self.items.push(Item::Notice(format!(
+                self.conv.items.push(Item::Notice(format!(
                     "No other saved sessions for {}.",
-                    self.cwd.display()
+                    self.conv.cwd.display()
                 )));
                 self.scroll.scroll_to_bottom();
             }
@@ -195,13 +194,13 @@ impl AgentexApp {
                 let target = app.session_io.activity_target.take();
                 app.install_history(result, cx);
                 if let Some(task) = target
-                    && task.session_id == app.session_id
+                    && task.session_id == app.conv.session_id
                 {
                     app.show_activity(Some(task.info), cx);
                 }
                 app.session_io.prompt = prompt;
                 if let Some(text) = notice {
-                    app.items.push(Item::Notice(text));
+                    app.conv.items.push(Item::Notice(text));
                 }
                 cx.notify();
             });

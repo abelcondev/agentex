@@ -22,7 +22,7 @@ fn running_task(id: &str, kind: TaskKind, title: &str) -> TaskInfo {
 fn seed_scrolled_chat(t: &Fixture, cx: &mut gpui_kit::VisualTestContext) {
     t.app.update(cx, |app, cx| {
         app.sidebar_open = false;
-        app.items = (1..48)
+        app.conv.items = (1..48)
             .map(|i| Item::Notice(format!("Transcript line {i} for scroll testing")))
             .collect();
         cx.notify();
@@ -172,7 +172,7 @@ fn subagent_click_opens_detail_across_async_chat_switch_and_isolates_sessions(
     t.draw(cx);
 
     t.app.read_with(cx, |app, _| {
-        assert_eq!(app.session_id, b);
+        assert_eq!(app.conv.session_id, b);
         assert!(app.activity.open);
         assert!(app.activity.selected(&completed.id));
     });
@@ -181,7 +181,7 @@ fn subagent_click_opens_detail_across_async_chat_switch_and_isolates_sessions(
     // Switching back to chat A clears stale popover/task state.
     t.go(&a, cx);
     t.app.read_with(cx, |app, _| {
-        assert_eq!(app.session_id, a);
+        assert_eq!(app.conv.session_id, a);
         assert!(!app.activity.open);
         assert!(!app.activity.selected(&completed.id));
     });
@@ -204,7 +204,7 @@ fn narrow_window_with_permission_card_and_side_pane_keeps_controls_disjoint(
     t.app.update(cx, |app, cx| {
         app.side.open = true;
         app.dispatch(
-            app.token,
+            app.conv.token,
             AgentEvent::PermissionRequest {
                 tool: "bash".into(),
                 summary: "Run cargo test".into(),

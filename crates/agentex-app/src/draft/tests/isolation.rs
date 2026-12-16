@@ -1,6 +1,6 @@
 //! Drive the real window and session routing without submitting a prompt.
 use super::{Fixture, held};
-use crate::{AgentEvent, Command, Decision, Item, Question, session};
+use crate::{AgentEvent, Command, Decision, Item, Mode, PlanReply, Question, Usage, session};
 use gpui_kit::{TestAppContext, VisualTestContext};
 use tokio::sync::oneshot;
 
@@ -8,8 +8,8 @@ impl Fixture {
     fn start(&self, id: &str, cx: &mut VisualTestContext) -> u64 {
         self.go(id, cx);
         self.app.update(cx, |app, cx| {
-            app.dispatch(app.token, AgentEvent::TurnStarted, cx);
-            app.token
+            app.dispatch(app.conv.token, AgentEvent::TurnStarted, cx);
+            app.conv.token
         })
     }
 }
@@ -54,7 +54,7 @@ fn interleaved_streams_and_cards_follow_their_drafts(cx: &mut TestAppContext) {
     t.draw(cx);
     assert_eq!(t.composer(cx), held("beta [Image #1] ", &["b.png"]));
     t.app.update_in(cx, |app, window, cx| {
-        assert_answer(&app.items, "B2");
+        assert_answer(&app.conv.items, "B2");
         let parked = app.parked(&a).unwrap();
         assert_answer(&parked.items, "A1");
         assert_eq!(parked.pending[0].summary, "Read A");
@@ -114,7 +114,7 @@ fn cancellation_and_late_events_after_close_leave_the_other_turn_live(cx: &mut T
         // Simulate the cancelled turn dropping its receiver before ending.
         drop(waiting);
         app.dispatch(tb, AgentEvent::TurnEnded, cx);
-        assert!(!app.running && app.pending.is_empty());
+        assert!(!app.conv.running && app.conv.pending.is_empty());
         assert!(app.parked(&a).unwrap().running);
     });
     t.go(&a, cx);
@@ -126,8 +126,8 @@ fn cancellation_and_late_events_after_close_leave_the_other_turn_live(cx: &mut T
         app.dispatch(tb, AgentEvent::TextDelta("stale".into()), cx);
         app.dispatch(tb, late, cx);
         app.dispatch(tb, AgentEvent::TurnEnded, cx);
-        assert!(app.running && app.pending.is_empty());
-        assert_answer(&app.items, "live");
+        assert!(app.conv.running && app.conv.pending.is_empty());
+        assert_answer(&app.conv.items, "live");
     });
     t.draw(cx);
     assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
@@ -150,17 +150,17 @@ fn fork_keeps_its_token_and_leaves_the_parked_stream_alone(cx: &mut TestAppConte
     t.go(&b, cx);
     let (token, child) = t.app.update(cx, |app, cx| {
         app.fork_session(&b, cx);
-        (app.token, after_commands(&app.session))
+        (app.conv.token, after_commands(&app.conv.session))
     });
     assert_ne!(child, b);
     t.draw(cx);
     t.app.update(cx, |app, cx| {
-        assert_eq!(app.session_id, child);
-        assert_eq!(app.token, token);
-        assert!(matches!(app.items.last(), Some(Item::Notice(s)) if s.contains(&b)));
+        assert_eq!(app.conv.session_id, child);
+        assert_eq!(app.conv.token, token);
+        assert!(matches!(app.conv.items.last(), Some(Item::Notice(s)) if s.contains(&b)));
         app.dispatch(ta, AgentEvent::TextDelta("background".into()), cx);
         app.dispatch(token, AgentEvent::TextDelta("child".into()), cx);
-        assert_answer(&app.items, "child");
+        assert_answer(&app.conv.items, "child");
         assert_answer(&app.parked(&a).unwrap().items, "background");
     });
     assert!(session::Session::load(&b).is_ok());
@@ -188,7 +188,7 @@ fn failed_rename_reports_to_its_owner_even_after_switching(cx: &mut TestAppConte
                 .update(cx, |input, cx| input.set_value("attempt", window, cx));
             app.finish_rename(true, window, cx);
             assert_eq!(app.session_title(), "attempt");
-            assert_eq!(after_commands(&app.session), a);
+            assert_eq!(after_commands(&app.conv.session), a);
             std::fs::remove_dir(&file).unwrap();
             std::fs::rename(&backup, &file).unwrap();
             if park {
@@ -199,11 +199,11 @@ fn failed_rename_reports_to_its_owner_even_after_switching(cx: &mut TestAppConte
         t.app.read_with(cx, |app, _| {
             assert!(!app.titles.pending(&a));
             let owner = if park {
-                assert_eq!(app.session_id, b);
-                assert!(!app.items.iter().any(|i| matches!(i, Item::Error(_))));
+                assert_eq!(app.conv.session_id, b);
+                assert!(!app.conv.items.iter().any(|i| matches!(i, Item::Error(_))));
                 &app.parked(&a).unwrap().items
             } else {
-                &app.items
+                &app.conv.items
             };
             assert!(matches!(owner.last(), Some(Item::Error(s)) if s.contains("could not rename")));
         });
@@ -225,8 +225,8 @@ fn composer_pickers_and_slash_commands_persist_model_and_effort_across_switches(
     t.app.update(cx, |app, cx| {
         app.switch_model("mock/picker-model", cx);
         app.switch_effort("high", cx);
-        assert_eq!(after_commands(&app.session), a);
-        assert!(!app.session.provider_save_pending());
+        assert_eq!(after_commands(&app.conv.session), a);
+        assert!(!app.conv.session.provider_save_pending());
     });
     t.go(&b, cx);
     t.app.read_with(cx, |app, _| {
@@ -234,9 +234,9 @@ fn composer_pickers_and_slash_commands_persist_model_and_effort_across_switches(
     });
     t.go(&a, cx);
     t.app.read_with(cx, |app, _| {
-        assert_eq!(app.provider.name, "mock");
-        assert_eq!(app.provider.model, "picker-model");
-        assert_eq!(app.provider.effort.as_deref(), Some("high"));
+        assert_eq!(app.conv.provider.name, "mock");
+        assert_eq!(app.conv.provider.model, "picker-model");
+        assert_eq!(app.conv.provider.effort.as_deref(), Some("high"));
     });
 
     // `/model` and `/effort` slash commands on an idle saved chat.
@@ -245,8 +245,8 @@ fn composer_pickers_and_slash_commands_persist_model_and_effort_across_switches(
         app.submit(window, cx);
         app.set_composer("/effort low", window, cx);
         app.submit(window, cx);
-        assert_eq!(after_commands(&app.session), a);
-        assert!(!app.session.provider_save_pending());
+        assert_eq!(after_commands(&app.conv.session), a);
+        assert!(!app.conv.session.provider_save_pending());
     });
     t.go(&b, cx);
     t.app.read_with(cx, |app, _| {
@@ -254,9 +254,9 @@ fn composer_pickers_and_slash_commands_persist_model_and_effort_across_switches(
     });
     t.go(&a, cx);
     t.app.read_with(cx, |app, _| {
-        assert_eq!(app.provider.name, "mock");
-        assert_eq!(app.provider.model, "slash-model");
-        assert_eq!(app.provider.effort.as_deref(), Some("low"));
+        assert_eq!(app.conv.provider.name, "mock");
+        assert_eq!(app.conv.provider.model, "slash-model");
+        assert_eq!(app.conv.provider.effort.as_deref(), Some("low"));
     });
 }
 
@@ -272,25 +272,25 @@ fn rapid_switch_after_model_change_and_after_failed_turn_preserves_selection(
     // Simulate a chat that just finished a failed turn and is now idle.
     t.go(&a, cx);
     t.app.update(cx, |app, cx| {
-        app.dispatch(app.token, AgentEvent::TurnStarted, cx);
-        app.dispatch(app.token, AgentEvent::Error("rate limited".into()), cx);
-        app.dispatch(app.token, AgentEvent::TurnEnded, cx);
-        assert!(!app.running && app.turn_failed);
+        app.dispatch(app.conv.token, AgentEvent::TurnStarted, cx);
+        app.dispatch(app.conv.token, AgentEvent::Error("rate limited".into()), cx);
+        app.dispatch(app.conv.token, AgentEvent::TurnEnded, cx);
+        assert!(!app.conv.running && app.conv.turn_failed);
 
         // Switch model/effort and immediately leave for `b` without waiting on the save.
         app.switch_model("mock/rapid-model", cx);
         app.switch_effort("xhigh", cx);
         app.open_session(&b, cx);
-        assert_eq!(app.session_id, b);
+        assert_eq!(app.conv.session_id, b);
     });
 
     // Immediately switch back to `a`: must not revert to the old model/effort.
     t.go(&a, cx);
     t.app.read_with(cx, |app, _| {
-        assert_eq!(app.provider.model, "rapid-model");
-        assert_eq!(app.provider.effort.as_deref(), Some("xhigh"));
-        assert_eq!(after_commands(&app.session), a);
-        assert!(!app.session.provider_save_pending());
+        assert_eq!(app.conv.provider.model, "rapid-model");
+        assert_eq!(app.conv.provider.effort.as_deref(), Some("xhigh"));
+        assert_eq!(after_commands(&app.conv.session), a);
+        assert!(!app.conv.session.provider_save_pending());
     });
 
     // Leave `a` once idle (dropped, not parked) and reopen from disk.
@@ -300,8 +300,8 @@ fn rapid_switch_after_model_change_and_after_failed_turn_preserves_selection(
     });
     t.go(&a, cx);
     t.app.read_with(cx, |app, _| {
-        assert_eq!(app.provider.model, "rapid-model");
-        assert_eq!(app.provider.effort.as_deref(), Some("xhigh"));
+        assert_eq!(app.conv.provider.model, "rapid-model");
+        assert_eq!(app.conv.provider.effort.as_deref(), Some("xhigh"));
     });
     let saved = session::Session::load(&a).unwrap();
     assert_eq!(saved.model, "rapid-model");
@@ -315,11 +315,11 @@ fn unsaved_chat_model_change_does_not_create_session_file_or_park_empty_chat(
     let (t, cx) = Fixture::open(cx);
     let b = t.saved_chat(cx);
     let unsaved_id = t.app.update(cx, |app, cx| {
-        let id = app.session_id.clone();
+        let id = app.conv.session_id.clone();
         assert!(!app.is_saved(&id));
         app.switch_model("mock/unsaved-model", cx);
         app.switch_effort("medium", cx);
-        assert_eq!(after_commands(&app.session), id);
+        assert_eq!(after_commands(&app.conv.session), id);
         id
     });
     t.go(&b, cx);
@@ -327,4 +327,118 @@ fn unsaved_chat_model_change_does_not_create_session_file_or_park_empty_chat(
         assert!(app.parked(&unsaved_id).is_none());
     });
     assert!(session::Session::load(&unsaved_id).is_err());
+}
+
+#[gpui_kit::test]
+fn plan_usage_mode_and_identity_stay_isolated_across_switches(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
+    let ta = t.start(&a, cx);
+    let tb = t.start(&b, cx);
+
+    let (plan_a_tx, mut plan_a_rx) = oneshot::channel();
+    let (plan_b_tx, mut plan_b_rx) = oneshot::channel();
+    let usage_a = Usage {
+        input_tokens: 1_200,
+        output_tokens: 340,
+        ..Default::default()
+    };
+    let usage_b = Usage {
+        input_tokens: 5_600,
+        output_tokens: 780,
+        ..Default::default()
+    };
+
+    t.app.update(cx, |app, cx| {
+        app.dispatch(ta, AgentEvent::Usage(usage_a), cx);
+        app.dispatch(ta, AgentEvent::ContextTokens(1_540), cx);
+        app.dispatch(ta, AgentEvent::ContextWindow(Some(128_000)), cx);
+        app.dispatch(ta, AgentEvent::ModeChanged(Mode::Plan), cx);
+        app.dispatch(
+            ta,
+            AgentEvent::PlanApproval {
+                id: "plan-a".into(),
+                plan: "# Plan A".into(),
+                reply: plan_a_tx,
+            },
+            cx,
+        );
+
+        app.dispatch(tb, AgentEvent::Usage(usage_b), cx);
+        app.dispatch(tb, AgentEvent::ContextTokens(6_380), cx);
+        app.dispatch(tb, AgentEvent::ContextWindow(Some(200_000)), cx);
+        app.dispatch(tb, AgentEvent::ModeChanged(Mode::AcceptEdits), cx);
+        app.dispatch(
+            tb,
+            AgentEvent::PlanApproval {
+                id: "plan-b".into(),
+                plan: "# Plan B".into(),
+                reply: plan_b_tx,
+            },
+            cx,
+        );
+    });
+    t.draw(cx);
+
+    t.app.read_with(cx, |app, _| {
+        assert_eq!(app.conv.session_id, b);
+        assert_eq!(app.conv.token, tb);
+        assert_eq!(app.conv.usage.input_tokens, 5_600);
+        assert_eq!(app.conv.usage.output_tokens, 780);
+        assert_eq!(app.conv.context_tokens, 6_380);
+        assert_eq!(app.conv.context_window, Some(200_000));
+        assert_eq!(app.conv.mode, Mode::AcceptEdits);
+        assert!(app.conv.plan.is_some());
+
+        let parked = app.parked(&a).unwrap();
+        assert_eq!(parked.session_id, a);
+        assert_eq!(parked.token, ta);
+        assert_eq!(parked.usage.input_tokens, 1_200);
+        assert_eq!(parked.usage.output_tokens, 340);
+        assert_eq!(parked.context_tokens, 1_540);
+        assert_eq!(parked.context_window, Some(128_000));
+        assert_eq!(parked.mode, Mode::Plan);
+        assert!(parked.plan.is_some());
+    });
+
+    t.go(&a, cx);
+    t.app.update_in(cx, |app, window, cx| {
+        assert_eq!(app.conv.session_id, a);
+        assert_eq!(app.conv.token, ta);
+        assert_eq!(app.conv.usage.input_tokens, 1_200);
+        assert_eq!(app.conv.context_tokens, 1_540);
+        assert_eq!(app.conv.context_window, Some(128_000));
+        assert_eq!(app.conv.mode, Mode::Plan);
+        assert!(app.render_plan(cx).is_some());
+        assert!(app.permission_focus.is_focused(window));
+
+        let parked = app.parked(&b).unwrap();
+        assert_eq!(parked.usage.input_tokens, 5_600);
+        assert_eq!(parked.context_window, Some(200_000));
+        assert_eq!(parked.mode, Mode::AcceptEdits);
+        assert!(parked.plan.is_some());
+
+        app.answer_plan(true, window, cx);
+    });
+
+    assert!(matches!(plan_a_rx.try_recv(), Ok(PlanReply::Approve)));
+    assert!(matches!(
+        plan_b_rx.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+
+    t.go(&b, cx);
+    t.app.update_in(cx, |app, window, cx| {
+        assert_eq!(app.conv.session_id, b);
+        assert_eq!(app.conv.token, tb);
+        assert_eq!(app.conv.usage.input_tokens, 5_600);
+        assert_eq!(app.conv.mode, Mode::AcceptEdits);
+        assert!(app.render_plan(cx).is_some());
+        assert!(app.parked(&a).unwrap().plan.is_none());
+        app.answer_plan(false, window, cx);
+    });
+    assert!(matches!(
+        plan_b_rx.try_recv(),
+        Ok(PlanReply::KeepPlanning(_))
+    ));
 }
