@@ -323,6 +323,7 @@ struct AgentexApp {
     scroll: ListState,
     status_card_id: u64,
     next_token: u64,
+    idle_seq: u64,
     /// Finds and installs new releases; Settings › About shares it.
     updater: Entity<update::Updater>,
     /// Finished turns the user wasn't looking at, behind the bell.
@@ -474,6 +475,7 @@ impl AgentexApp {
             input,
             scroll: new_transcript_list(0),
             next_token: 1,
+            idle_seq: 0,
             updater,
             inbox: Default::default(),
             sounds: Default::default(),
@@ -672,21 +674,168 @@ impl AgentexApp {
         self.after_switch(cx);
     }
 
-    /// Keeps the conversation just left, with its draft, if it still works;
-    /// else cancels and removes it, and its draft waits under `key`.
+    /// Whether a provider/effort save is pending for a conversation that will
+    /// actually write to disk.
+    fn provider_save_pending(&self, conv: &Conversation) -> bool {
+        conv.session.provider_save_pending()
+            && (conv.session.is_persisted()
+                || self.is_saved(&conv.session_id)
+                || conv.items.iter().any(|i| matches!(i, Item::User { .. })))
+    }
+
+    /// Whether leaving or reclaiming `conv` would cut work short, drop a
+    /// pending request, lose unsaved results, or kill a running background task.
+    fn is_protected_background(&self, conv: &Conversation) -> bool {
+        if conv.token == self.active {
+            return true;
+        }
+        conv.busy()
+            || conv.session.working()
+            || conv.session.has_pending_followups()
+            || conv.session.has_running_tasks()
+            || conv.session.has_unsaved_changes()
+            || conv.unseen_error
+            || self.titles.pending(&conv.session_id)
+            || self.provider_save_pending(conv)
+            || !conv.session.is_persisted()
+    }
+
+    /// Evicts an idle, safely persisted background conversation, preserving its
+    /// draft and image attachments in `self.drafts` before releasing its
+    /// `SessionHandle`, event task, transcript items, and MCP reference.
+    fn evict_conversation(&mut self, token: u64) {
+        let Some(conv) = self.conversations.remove(&token) else {
+            return;
+        };
+        let draft = draft::Draft::background(conv.restore_input, conv.attachments);
+        self.keep_draft(draft::DraftKey::Chat(conv.session_id), draft);
+    }
+
+    /// Enforces [`conversation::MAX_IDLE_BACKGROUND`] over idle, safely
+    /// persisted background conversations (LRU eviction). Background
+    /// conversations waiting only on tokio-side work (turn teardown, provider
+    /// saves, or running background tasks) arm a watcher to re-check once clear.
+    pub(crate) fn reclaim_idle_conversations(&mut self, cx: &mut Context<Self>) {
+        let bg_tokens: Vec<u64> = self
+            .conversations
+            .keys()
+            .copied()
+            .filter(|&t| t != self.active)
+            .collect();
+        for token in bg_tokens {
+            let protected = self
+                .conversations
+                .get(&token)
+                .is_some_and(|c| self.is_protected_background(c));
+            if protected {
+                let needs_watch = self.conversations.get(&token).is_some_and(|c| {
+                    c.reclaim_watch.is_none()
+                        && !c.running
+                        && !c.has_card()
+                        && c.pending_attachments.is_empty()
+                        && !c.unseen_error
+                        && !c.session.has_unsaved_changes()
+                        && c.session.is_persisted()
+                        && !self.titles.pending(&c.session_id)
+                        && (c.session.working()
+                            || self.provider_save_pending(c)
+                            || c.session.background_busy()
+                            || c.session.has_running_tasks())
+                });
+                let watch = if needs_watch {
+                    self.watch_background_idle(token, cx)
+                } else {
+                    None
+                };
+                if let Some(conv) = self.conversations.get_mut(&token) {
+                    conv.idle_seq = None;
+                    if let Some(watch) = watch {
+                        conv.reclaim_watch = Some(watch);
+                    }
+                }
+            } else if let Some(conv) = self.conversations.get_mut(&token) {
+                conv.reclaim_watch = None;
+                if conv.idle_seq.is_none() {
+                    self.idle_seq += 1;
+                    conv.idle_seq = Some(self.idle_seq);
+                }
+            }
+        }
+        let mut idle: Vec<(u64, u64)> = self
+            .conversations
+            .values()
+            .filter(|c| c.token != self.active)
+            .filter_map(|c| c.idle_seq.map(|seq| (c.token, seq)))
+            .collect();
+        if idle.len() <= conversation::MAX_IDLE_BACKGROUND {
+            return;
+        }
+        idle.sort_by_key(|&(_, seq)| seq);
+        let evict_count = idle.len() - conversation::MAX_IDLE_BACKGROUND;
+        for (token, _) in idle.into_iter().take(evict_count) {
+            self.evict_conversation(token);
+        }
+    }
+
+    /// Spawns a lightweight watcher for a background conversation whose only
+    /// remaining eviction blocker is tokio-side work.
+    fn watch_background_idle(&self, token: u64, cx: &mut Context<Self>) -> Option<Task<()>> {
+        let conv = self.conversations.get(&token)?;
+        let session = conv.session.clone();
+        let wait_working = session.working();
+        let wait_provider = self.provider_save_pending(conv);
+        let wait_tasks = session.has_running_tasks() || session.background_busy();
+        if !wait_working && !wait_provider && !wait_tasks {
+            return None;
+        }
+        let mut tasks_rx = wait_tasks.then(|| session.tasks_changes());
+        let mut bg_rx = wait_tasks.then(|| session.background_changes());
+        Some(cx.spawn(async move |this, cx| {
+            if wait_working {
+                session.idle().await;
+            }
+            if wait_provider {
+                session.wait_provider_saves().await;
+            }
+            if let (Some(tasks_rx), Some(bg_rx)) = (tasks_rx.as_mut(), bg_rx.as_mut())
+                && (session.has_running_tasks() || session.background_busy())
+            {
+                futures::future::select(
+                    std::pin::pin!(tasks_rx.changed()),
+                    std::pin::pin!(bg_rx.changed()),
+                )
+                .await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if let Some(conv) = this.conversations.get_mut(&token) {
+                    conv.reclaim_watch = None;
+                }
+                this.reclaim_idle_conversations(cx);
+            });
+        }))
+    }
+
+    /// Keeps the conversation just left, with its draft, if it still works or
+    /// holds unsaved/protected state; else cancels and removes it, and its
+    /// draft waits under `key`.
     fn leave(&mut self, old_token: u64, key: draft::DraftKey, draft: draft::Draft) {
         let keep = self.conversations.get(&old_token).is_some_and(|old| {
             // Reopening from disk before a queued rename or provider save finishes
-            // would start a second agent with stale metadata.
-            let saving_provider = old.session.provider_save_pending()
-                && (self.is_saved(&old.session_id)
-                    || old.items.iter().any(|i| matches!(i, Item::User { .. })));
-            old.busy() || self.titles.pending(&old.session_id) || saving_provider
+            // would start a second agent with stale metadata; unsaved results and
+            // running background tasks must also stay live.
+            old.busy()
+                || old.session.working()
+                || old.session.has_pending_followups()
+                || old.session.has_running_tasks()
+                || old.session.has_unsaved_changes()
+                || self.titles.pending(&old.session_id)
+                || self.provider_save_pending(old)
         });
         if keep {
             if let Some(old) = self.conversations.get_mut(&old_token) {
                 old.restore_input = draft.content;
                 old.attachments = draft.images;
+                old.idle_seq = None;
             }
         } else if let Some(old) = self.conversations.remove(&old_token) {
             old.session.cancel();
@@ -697,6 +846,13 @@ impl AgentexApp {
     /// What follows opening another conversation.
     fn after_switch(&mut self, cx: &mut Context<Self>) {
         self.session_io.cancel_open();
+        {
+            let conv = self.conv_mut();
+            conv.idle_seq = None;
+            conv.unseen_error = false;
+            conv.reclaim_watch = None;
+        }
+        self.reclaim_idle_conversations(cx);
         let id = self.conv().session_id.clone();
         self.inbox.mark_read(&id);
         // Seen now: a held "finished" notice has nothing left to say.
@@ -1187,8 +1343,14 @@ impl AgentexApp {
         let open = self.is_active(token);
         let follow = open && at_bottom(&self.scroll);
         let mut redraw = open;
+        let mut reclaim = false;
         for ev in batch {
-            redraw |= self.on_event(token, ev, cx);
+            let changed = self.on_event(token, ev, cx);
+            redraw |= changed;
+            reclaim |= !open && changed;
+        }
+        if reclaim {
+            self.reclaim_idle_conversations(cx);
         }
         if self.is_active(token) {
             self.sync_active_transcript();
@@ -1281,8 +1443,12 @@ impl AgentexApp {
             | AgentEvent::ToolResult { .. }
             | AgentEvent::Notice(_)
             | AgentEvent::Retrying { .. }
-            | AgentEvent::Error(_)
             | AgentEvent::Compacted { .. } => {}
+            AgentEvent::Error(_) => {
+                if !open && let Some(conv) = self.conversations.get_mut(&token) {
+                    conv.unseen_error = true;
+                }
+            }
             AgentEvent::PermissionRequest {
                 tool,
                 summary,

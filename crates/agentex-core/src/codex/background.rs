@@ -219,6 +219,15 @@ impl Background {
             .any(|t| t.thread == thread && t.info.kind == TaskKind::Shell && t.info.running)
     }
 
+    pub(crate) fn any_running(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .tasks
+            .iter()
+            .any(|t| t.info.running)
+    }
+
     /// Clears all tracked Codex tasks (new conversation or provider switch).
     pub(crate) fn clear(&self) {
         let mut state = self.state.lock().unwrap();
