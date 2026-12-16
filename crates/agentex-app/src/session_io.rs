@@ -10,7 +10,7 @@ pub(super) struct SessionIo {
     dirty: bool,
     startup: bool,
     prompt: Option<String>,
-    latest: bool,
+    latest: Option<String>,
     reading: bool,
     wanted: Option<String>,
     pub(super) notice: Option<String>,
@@ -20,6 +20,7 @@ impl SessionIo {
     pub(super) fn loading(&self) -> bool {
         self.wanted.is_some()
     }
+
     pub(super) fn startup(prompt: Option<String>) -> Self {
         Self {
             startup: true,
@@ -32,7 +33,7 @@ impl SessionIo {
     pub(super) fn cancel_open(&mut self) {
         self.startup = false;
         self.prompt = None;
-        self.latest = false;
+        self.latest = None;
         self.wanted = None;
         self.notice = None;
     }
@@ -43,8 +44,8 @@ impl SessionIo {
         }
     }
 
-    pub(super) fn resume_latest(&mut self) {
-        self.latest = true;
+    pub(super) fn resume_latest(&mut self, command: String) {
+        self.latest = Some(command);
     }
 }
 
@@ -121,14 +122,23 @@ impl AgentexApp {
     }
 
     fn apply_snapshot(&mut self, revision: u64, snapshot: Snapshot, cx: &mut Context<Self>) {
-        let latest = std::mem::take(&mut self.session_io.latest);
-        let target = latest.then(|| {
-            snapshot
-                .saved
-                .iter()
-                .find(|m| m.cwd == self.cwd && m.id != self.session_id)
-                .map(|m| m.id.clone())
-        });
+        // Leave a draft alone if it changed during /continue.
+        let command = self.session_io.latest.take();
+        let target = command
+            .filter(|command| {
+                self.composer_content(cx).text().trim() == command && self.attachments.is_empty()
+            })
+            .map(|_| {
+                snapshot
+                    .saved
+                    .iter()
+                    .find(|m| {
+                        m.cwd == self.cwd
+                            && m.id != self.session_id
+                            && !self.deleting.contains(&m.id)
+                    })
+                    .map(|m| m.id.clone())
+            });
         self.worktrees = snapshot.worktrees;
         self.project_hidden = snapshot.hidden;
         self.merge_sessions(revision, snapshot.saved);
@@ -196,8 +206,10 @@ impl AgentexApp {
             && self.session_io.wanted.is_none()
             && let Some(prompt) = self.session_io.prompt.take()
         {
-            self.set_composer(prompt, window, cx);
-            self.submit(window, cx);
+            cx.defer_in(window, move |app, window, cx| {
+                app.set_composer(prompt, window, cx);
+                app.submit(window, cx);
+            });
         }
     }
 }

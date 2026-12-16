@@ -1007,7 +1007,7 @@ impl AgentexApp {
             if matches!(command, "/resume" | "/continue") {
                 let args = &text[command.len()..];
                 if args.trim() == "latest" || (command == "/continue" && args.trim().is_empty()) {
-                    self.session_io.resume_latest();
+                    self.session_io.resume_latest(text);
                     self.refresh_sessions(cx);
                     return;
                 }

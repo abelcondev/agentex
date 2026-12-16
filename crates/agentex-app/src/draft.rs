@@ -331,6 +331,58 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn refresh_burst_keeps_first_turn_and_pending_title(cx: &mut TestAppContext) {
+        let (t, cx) = Fixture::open(cx);
+        let saved = t.saved_chat(cx);
+        t.draw(cx);
+        t.app.update(cx, |app, cx| {
+            app.refresh_sessions(cx);
+            app.titles.begin(&saved, "renamed", &mut app.sessions);
+            app.running = true;
+            for _ in 0..10 {
+                app.refresh_sessions(cx);
+            }
+            assert!(app.is_saved(&app.session_id));
+        });
+        t.draw(cx);
+        t.app.read_with(cx, |app, _| {
+            assert_eq!(
+                app.sessions
+                    .iter()
+                    .filter(|m| m.id == app.session_id)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                app.sessions.iter().find(|m| m.id == saved).unwrap().title,
+                "renamed"
+            );
+        });
+    }
+
+    #[gpui_kit::test]
+    fn continue_respects_edits_while_the_scan_runs(cx: &mut TestAppContext) {
+        let (t, cx) = Fixture::open(cx);
+        t.draw(cx);
+        let cwd = t.app.read_with(cx, |app, _| app.cwd.clone());
+        let saved = Fixture::save(cwd);
+        t.app.update_in(cx, |app, window, cx| {
+            app.set_composer("/continue", window, cx);
+            app.submit(window, cx);
+            app.set_composer("changed", window, cx);
+        });
+        t.draw(cx);
+        assert_eq!(t.composer(cx), held("changed", &[]));
+        t.app.update_in(cx, |app, window, cx| {
+            app.set_composer("/continue", window, cx);
+            app.submit(window, cx);
+        });
+        t.draw(cx);
+        t.app
+            .read_with(cx, |app, _| assert_eq!(app.session_id, saved));
+    }
+
+    #[gpui_kit::test]
     fn each_chat_gets_its_text_and_images_back(cx: &mut TestAppContext) {
         let (t, cx) = Fixture::open(cx);
         let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));

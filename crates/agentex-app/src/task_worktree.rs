@@ -95,6 +95,7 @@ impl AgentexApp {
     /// Picks "New worktree" (`on`) or "Local" for the open fresh task.
     /// Leaving "New worktree" while the worktree is being made drops it.
     pub(crate) fn set_worktree_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.session_io.cancel_open();
         if !on {
             self.worktree_draft = None;
             cx.notify();

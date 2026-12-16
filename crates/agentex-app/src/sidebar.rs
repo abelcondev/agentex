@@ -951,6 +951,7 @@ impl AgentexApp {
             .any(|d| crate::worktree::path_key(d) == crate::worktree::path_key(cwd))
         {
             self.hidden_folders = launch::hide_folder(cwd);
+            self.project_hidden.insert(crate::worktree::path_key(cwd));
         }
         self.refresh_sessions(cx);
         let key = self.project_key(cwd);
@@ -981,13 +982,18 @@ impl AgentexApp {
             return;
         }
         let mut targets = vec![cwd.to_path_buf()];
-        // A new worktree may have no cached folder yet at startup. This is an
-        // event handler, not rendering, so resolve its mapping directly.
-        if let Some(linked) = self
-            .worktrees
-            .linked(cwd)
-            .or_else(|| crate::worktree::linked_worktree(cwd))
-        {
+        // Startup and saved chats already have both identities from the
+        // worker. Only a newly created folder may be missing from the map.
+        if let Some(info) = self.worktrees.info(cwd) {
+            if !self.project_hidden.contains(&info.key)
+                && !self.project_hidden.contains(&info.project_key)
+            {
+                return;
+            }
+            if let Some(linked) = &info.linked {
+                targets.push(linked.main_cwd.clone());
+            }
+        } else if let Some(linked) = crate::worktree::linked_worktree(cwd) {
             targets.push(linked.main_cwd);
         }
         let mut changed = false;
