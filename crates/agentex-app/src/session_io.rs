@@ -158,7 +158,7 @@ impl AgentexApp {
             } else {
                 let notice = format!("No other saved sessions for {}.", self.conv().cwd.display());
                 self.conv_mut().items.push(Item::Notice(notice));
-                self.scroll.scroll_to_bottom();
+                self.scroll_to_bottom();
             }
         }
     }

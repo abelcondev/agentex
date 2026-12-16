@@ -4,7 +4,7 @@
 use super::Fixture;
 use crate::{AgentEvent, Decision, Item, subagents};
 use agentex_core::tasks::{TaskInfo, TaskKind};
-use gpui_kit::{Modifiers, TestAppContext, point, px, size};
+use gpui_kit::{ListOffset, Modifiers, TestAppContext, point, px, size};
 use tokio::sync::oneshot;
 
 fn running_task(id: &str, kind: TaskKind, title: &str) -> TaskInfo {
@@ -28,9 +28,12 @@ fn seed_scrolled_chat(t: &Fixture, cx: &mut gpui_kit::VisualTestContext) {
         cx.notify();
     });
     t.draw(cx);
-    // Scroll up away from the bottom (offset.y = 0 is top of transcript).
+    // Scroll up away from the bottom (item 0 is top of transcript).
     t.app.update(cx, |app, cx| {
-        app.scroll.set_offset(point(px(0.), px(0.)));
+        app.scroll.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
         cx.notify();
     });
     t.draw(cx);
@@ -54,7 +57,9 @@ fn badge_and_arrow_never_overlap_and_popover_suppresses_arrow_until_dismissed(
     let idle_arrow = cx
         .debug_bounds("arrow")
         .expect("arrow should show while scrolled up");
-    let offset_before = t.app.read_with(cx, |app, _| app.scroll.offset());
+    let offset_before = t
+        .app
+        .read_with(cx, |app, _| app.scroll.scroll_px_offset_for_scrollbar());
 
     // Activity starts while scrolled up: badge appears in flow below transcript,
     // arrow stays strictly above badge without overlapping or forcing scroll.
@@ -83,7 +88,8 @@ fn badge_and_arrow_never_overlap_and_popover_suppresses_arrow_until_dismissed(
         "adding the badge row in normal flow should push the transcript bottom up"
     );
     assert_eq!(
-        t.app.read_with(cx, |app, _| app.scroll.offset()),
+        t.app
+            .read_with(cx, |app, _| app.scroll.scroll_px_offset_for_scrollbar()),
         offset_before,
         "starting activity must not force scrolling"
     );
@@ -122,7 +128,8 @@ fn badge_and_arrow_never_overlap_and_popover_suppresses_arrow_until_dismissed(
         "arrow should restore after Esc dismissal while scrolled up"
     );
     assert_eq!(
-        t.app.read_with(cx, |app, _| app.scroll.offset()),
+        t.app
+            .read_with(cx, |app, _| app.scroll.scroll_px_offset_for_scrollbar()),
         offset_before,
         "dismissing popover must not force scrolling"
     );
@@ -147,7 +154,8 @@ fn badge_and_arrow_never_overlap_and_popover_suppresses_arrow_until_dismissed(
     assert!(!t.app.read_with(cx, |app, _| app.activity.open));
     assert!(cx.debug_bounds("arrow").is_some());
     assert_eq!(
-        t.app.read_with(cx, |app, _| app.scroll.offset()),
+        t.app
+            .read_with(cx, |app, _| app.scroll.scroll_px_offset_for_scrollbar()),
         offset_before
     );
 }

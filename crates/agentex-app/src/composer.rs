@@ -676,17 +676,11 @@ impl AgentexApp {
                 )
                 .into_any_element();
         }
-        let rows = self.render_transcript(cx);
+        self.sync_active_transcript();
         let p = style::palette(cx);
         let at_bottom = self.at_bottom();
         let scroll = self.scroll.clone();
-        // GPUI consumes scroll_to_bottom once, using that layout's bounds.
-        // Keep following through later text measurement, window resizes, and
-        // composer height changes only if the last layout was pinned (also true
-        // for a fresh handle, or while overscrolling past the bottom).
-        if -scroll.offset().y >= scroll.max_offset().y {
-            scroll.scroll_to_bottom();
-        }
+        let app = cx.entity().clone();
         v_flex()
             .flex_1()
             .min_h_0()
@@ -701,22 +695,17 @@ impl AgentexApp {
                     .child(
                         div()
                             .id("transcript")
+                            .relative()
                             .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&scroll)
-                            .vertical_scrollbar(&scroll)
-                            // Shows or hides the scroll-to-bottom button.
-                            .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
                             .child(
-                                v_flex()
-                                    .w_full()
-                                    .max_w(style::CONTENT_WIDTH + px(64.))
-                                    .mx_auto()
-                                    .px_8()
-                                    .py_6()
-                                    .gap_5()
-                                    .children(rows),
-                            ),
+                                list(scroll.clone(), move |row_ix, _window, cx| {
+                                    app.update(cx, |this, cx| {
+                                        this.render_transcript_row(row_ix, cx)
+                                    })
+                                })
+                                .size_full(),
+                            )
+                            .vertical_scrollbar(&scroll),
                     )
                     .when(self.activity.show_arrow(at_bottom), |area| {
                         area.child(
