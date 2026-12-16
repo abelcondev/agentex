@@ -1,0 +1,214 @@
+//! Drive the real window and session routing without submitting a prompt.
+use super::{Fixture, held};
+use crate::{AgentEvent, Command, Decision, Item, Question, session};
+use gpui_kit::{TestAppContext, VisualTestContext};
+use tokio::sync::oneshot;
+
+impl Fixture {
+    fn start(&self, id: &str, cx: &mut VisualTestContext) -> u64 {
+        self.go(id, cx);
+        self.app.update(cx, |app, cx| {
+            app.dispatch(app.token, AgentEvent::TurnStarted, cx);
+            app.token
+        })
+    }
+}
+
+fn permission() -> (AgentEvent, oneshot::Receiver<Decision>) {
+    let (reply, rx) = oneshot::channel();
+    (
+        AgentEvent::PermissionRequest {
+            tool: "read".into(),
+            summary: "Read A".into(),
+            diff: None,
+            allow_always: false,
+            project_rules: vec![],
+            reply,
+        },
+        rx,
+    )
+}
+
+fn assert_answer(items: &[Item], expected: &str) {
+    assert!(matches!(items.last(), Some(Item::Assistant {text, ..}) if text == expected));
+}
+
+#[gpui_kit::test]
+fn interleaved_streams_and_cards_follow_their_drafts(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
+    let ta = t.start(&a, cx);
+    t.write("alpha", cx);
+    t.attach("a.png", cx);
+    let tb = t.start(&b, cx);
+    t.write("beta", cx);
+    t.attach("b.png", cx);
+    let (request, mut approval) = permission();
+    let (reply, mut answers) = oneshot::channel();
+    t.app.update(cx, |app, cx| {
+        for (token, text) in [(ta, "A"), (tb, "B"), (ta, "1"), (tb, "2")] {
+            app.dispatch(token, AgentEvent::TextDelta(text.into()), cx);
+        }
+        app.dispatch(ta, request, cx);
+    });
+    t.draw(cx);
+    assert_eq!(t.composer(cx), held("beta [Image #1] ", &["b.png"]));
+    t.app.update_in(cx, |app, window, cx| {
+        assert_answer(&app.items, "B2");
+        let parked = app.parked(&a).unwrap();
+        assert_answer(&parked.items, "A1");
+        assert_eq!(parked.pending[0].summary, "Read A");
+        assert!(app.render_permission(cx).is_none());
+        assert!(!app.permission_focus.is_focused(window));
+        app.dispatch(
+            tb,
+            AgentEvent::Question {
+                id: "q".into(),
+                questions: vec![Question {
+                    header: "B".into(),
+                    question: "Which option?".into(),
+                    options: vec![agentex_core::ask::Choice {
+                        label: "Blue".into(),
+                        description: String::new(),
+                    }],
+                    multi_select: false,
+                }],
+                reply,
+            },
+            cx,
+        );
+    });
+    t.draw(cx);
+    t.go(&a, cx);
+    assert_eq!(t.composer(cx), held("alpha [Image #1] ", &["a.png"]));
+    t.app.update_in(cx, |app, window, cx| {
+        assert!(app.permission_focus.is_focused(window));
+        assert!(app.render_permission(cx).is_some());
+        assert!(app.render_questions(cx).is_none());
+        assert!(app.parked(&b).unwrap().questions.is_some());
+        app.respond(Decision::Allow, window, cx);
+    });
+    assert_eq!(approval.try_recv().unwrap(), Decision::Allow);
+    assert_eq!(answers.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    t.go(&b, cx);
+    t.app.update_in(cx, |app, window, cx| {
+        assert!(app.permission_focus.is_focused(window));
+        assert!(app.render_questions(cx).is_some());
+        assert!(app.parked(&a).unwrap().pending.is_empty());
+        app.answer_questions(false, window, cx);
+    });
+    assert!(answers.try_recv().unwrap().is_empty());
+    assert_eq!(t.composer(cx), held("beta [Image #1] ", &["b.png"]));
+}
+
+#[gpui_kit::test]
+fn cancellation_and_late_events_after_close_leave_the_other_turn_live(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
+    let ta = t.start(&a, cx);
+    let tb = t.start(&b, cx);
+    let (request, waiting) = permission();
+    t.app.update(cx, |app, cx| {
+        app.dispatch(tb, request, cx);
+        app.stop(cx);
+        // Simulate the cancelled turn dropping its receiver before ending.
+        drop(waiting);
+        app.dispatch(tb, AgentEvent::TurnEnded, cx);
+        assert!(!app.running && app.pending.is_empty());
+        assert!(app.parked(&a).unwrap().running);
+    });
+    t.go(&a, cx);
+    t.write("still here", cx);
+    let (late, mut rx) = permission();
+    t.app.update(cx, |app, cx| {
+        assert!(app.parked(&b).is_none());
+        app.dispatch(ta, AgentEvent::TextDelta("live".into()), cx);
+        app.dispatch(tb, AgentEvent::TextDelta("stale".into()), cx);
+        app.dispatch(tb, late, cx);
+        app.dispatch(tb, AgentEvent::TurnEnded, cx);
+        assert!(app.running && app.pending.is_empty());
+        assert_answer(&app.items, "live");
+    });
+    t.draw(cx);
+    assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+    assert_eq!(t.composer(cx), held("still here", &[]));
+}
+
+// Id is queued behind the command under test. Wait for the session loop
+// before draining GPUI so the test never races a Tokio worker.
+fn after_commands(session: &crate::SessionHandle) -> String {
+    let (reply, rx) = oneshot::channel();
+    session.send(Command::Id(reply));
+    rx.blocking_recv().unwrap()
+}
+
+#[gpui_kit::test]
+fn fork_keeps_its_token_and_leaves_the_parked_stream_alone(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
+    let ta = t.start(&a, cx);
+    t.go(&b, cx);
+    let (token, child) = t.app.update(cx, |app, cx| {
+        app.fork_session(&b, cx);
+        (app.token, after_commands(&app.session))
+    });
+    assert_ne!(child, b);
+    t.draw(cx);
+    t.app.update(cx, |app, cx| {
+        assert_eq!(app.session_id, child);
+        assert_eq!(app.token, token);
+        assert!(matches!(app.items.last(), Some(Item::Notice(s)) if s.contains(&b)));
+        app.dispatch(ta, AgentEvent::TextDelta("background".into()), cx);
+        app.dispatch(token, AgentEvent::TextDelta("child".into()), cx);
+        assert_answer(&app.items, "child");
+        assert_answer(&app.parked(&a).unwrap().items, "background");
+    });
+    assert!(session::Session::load(&b).is_ok());
+}
+
+#[gpui_kit::test]
+fn failed_rename_reports_to_its_owner_even_after_switching(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let b = t.saved_chat(cx);
+    t.start(&b, cx);
+    for park in [false, true] {
+        let a = t.saved_chat(cx);
+        t.go(&a, cx);
+        // Only this synthetic session's atomic replacement will fail.
+        let file = session::sessions_dir().join(format!("{a}.json"));
+        let backup = file.with_extension("backup");
+        std::fs::rename(&file, &backup).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        t.app.update_in(cx, |app, window, cx| {
+            app.start_rename(a.clone(), window, cx);
+            app.renaming
+                .as_ref()
+                .unwrap()
+                .1
+                .update(cx, |input, cx| input.set_value("attempt", window, cx));
+            app.finish_rename(true, window, cx);
+            assert_eq!(app.session_title(), "attempt");
+            assert_eq!(after_commands(&app.session), a);
+            std::fs::remove_dir(&file).unwrap();
+            std::fs::rename(&backup, &file).unwrap();
+            if park {
+                app.open_session(&b, cx);
+            }
+        });
+        t.draw(cx);
+        t.app.read_with(cx, |app, _| {
+            assert!(!app.titles.pending(&a));
+            let owner = if park {
+                assert_eq!(app.session_id, b);
+                assert!(!app.items.iter().any(|i| matches!(i, Item::Error(_))));
+                &app.parked(&a).unwrap().items
+            } else {
+                &app.items
+            };
+            assert!(matches!(owner.last(), Some(Item::Error(s)) if s.contains("could not rename")));
+        });
+        t.go(&a, cx);
+        t.app
+            .read_with(cx, |app, _| assert_eq!(app.session_title(), "A chat"));
+    }
+}

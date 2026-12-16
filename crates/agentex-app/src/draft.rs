@@ -131,6 +131,7 @@ impl AgentexApp {
 
 #[cfg(test)]
 mod tests {
+    mod isolation;
     use std::path::PathBuf;
 
     use agentex_core::{
