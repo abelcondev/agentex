@@ -11,6 +11,8 @@ mod keep_current;
 mod launch;
 mod notifications;
 mod notify;
+#[cfg(test)]
+mod perf;
 mod popup;
 mod providers;
 mod session_io;
