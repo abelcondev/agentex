@@ -674,9 +674,21 @@ struct FileChangeInfo {
     paths: Vec<String>,
 }
 
+const MCP_ELICITATION: &str = "mcpServer/elicitation/request";
+
+// Codex treats JSON-RPC errors as declines and unqualified cancellations
+// as user cancellations. Preserve provenance when no decision was made.
+fn cancel_elicitation(tx: &mpsc::UnboundedSender<AgentEvent>, reason: &str) -> Value {
+    let _ = tx.send(AgentEvent::Notice(format!(
+        "Codex MCP request cancelled: {reason}."
+    )));
+    json!({"action":"cancel","content":null,"_meta":{"codex_approval_cancellation_reason":"interrupted"}})
+}
+
 /// What a single Codex turn tracks while streaming.
 #[derive(Default)]
 struct TurnState {
+    turn_id: Option<String>,
     /// Tool items announced via `AgentEvent::ToolCall`.
     called: HashSet<String>,
     /// Tool items completed via `AgentEvent::ToolResult`.
@@ -769,6 +781,15 @@ impl Agent {
                     } else if method == "thread/tokenUsage/updated" {
                         self.codex_token_usage(&params["tokenUsage"], tx);
                     }
+                }
+                Incoming::Request { id, method, .. } if method == MCP_ELICITATION => {
+                    let answer = cancel_elicitation(tx, "approval unavailable during compaction");
+                    self.codex
+                        .as_mut()
+                        .expect("running")
+                        .client
+                        .respond(&id, answer)
+                        .await?;
                 }
                 Incoming::Request { id, .. } => {
                     let engine = self.codex.as_mut().expect("running");
@@ -964,7 +985,6 @@ impl Agent {
         }
 
         let mut state = TurnState::default();
-        let mut turn_id: Option<String> = None;
         let mut interrupted = false;
         let mut interrupt_sent = false;
         let mut deadline: Option<tokio::time::Instant> = None;
@@ -975,7 +995,7 @@ impl Agent {
                 _ = cancel.cancelled(), if !interrupted => {
                     interrupted = true;
                     deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
-                    if let Some(tid) = &turn_id {
+                    if let Some(tid) = &state.turn_id {
                         interrupt_sent = true;
                         let _ = engine
                             .client
@@ -1003,7 +1023,7 @@ impl Agent {
                 Incoming::Response { id, result } if id == start_req_id => {
                     let r = result.map_err(anyhow::Error::from).map_err(signed_in)?;
                     if let Some(tid) = r["turn"]["id"].as_str() {
-                        turn_id = Some(tid.to_string());
+                        state.turn_id = Some(tid.to_string());
                         if interrupted && !interrupt_sent {
                             interrupt_sent = true;
                             let engine = self.codex.as_mut().expect("running");
@@ -1033,7 +1053,7 @@ impl Agent {
                     match method.as_str() {
                         "turn/started" => {
                             if let Some(tid) = params["turn"]["id"].as_str() {
-                                turn_id = Some(tid.to_string());
+                                state.turn_id = Some(tid.to_string());
                                 if interrupted && !interrupt_sent {
                                     interrupt_sent = true;
                                     let engine = self.codex.as_mut().expect("running");
@@ -1483,6 +1503,16 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Result<()> {
         match method {
+            MCP_ELICITATION => {
+                let answer = self.codex_mcp_approval(params, state, tx, cancel).await;
+                self.codex
+                    .as_mut()
+                    .expect("running")
+                    .client
+                    .respond(id, answer)
+                    .await
+                    .context("could not send MCP approval response to Codex")
+            }
             "item/commandExecution/requestApproval" => {
                 let answer = self.codex_command_approval(params, state, tx, cancel).await;
                 let engine = self.codex.as_mut().expect("running");
@@ -1511,6 +1541,80 @@ impl Agent {
                     .client
                     .respond_error(id, acp::METHOD_NOT_FOUND, "not supported by agentex")
                     .await
+            }
+        }
+    }
+
+    async fn codex_mcp_approval(
+        &mut self,
+        params: &Value,
+        state: &TurnState,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Value {
+        let thread = &self.codex.as_ref().expect("running").thread;
+        // turnId is nullable when app-server cannot correlate an elicitation.
+        if params["threadId"] != *thread
+            || (!params["turnId"].is_null()
+                && params["turnId"].as_str() != state.turn_id.as_deref())
+        {
+            return cancel_elicitation(tx, "request belongs to another thread or turn");
+        }
+        let meta = &params["_meta"];
+        let (Some(server), Some(tool), Some(message)) = (
+            params["serverName"].as_str(),
+            meta["tool_name"].as_str(),
+            params["message"].as_str(),
+        ) else {
+            return cancel_elicitation(tx, "unsupported elicitation or missing tool details");
+        };
+        // Only Codex's privileged, empty tool approval form can be answered
+        // with a yes/no card. Never submit arbitrary forms or open URLs.
+        if params["mode"] != "form"
+            || meta["codex_approval_kind"] != "mcp_tool_call"
+            || !(meta["codex_requires_user_input"].is_null()
+                || meta["codex_requires_user_input"] == false)
+            || params["requestedSchema"] != json!({"type":"object","properties":{}})
+            || server.trim().is_empty()
+            || tool.trim().is_empty()
+            || message.trim().is_empty()
+        {
+            return cancel_elicitation(
+                tx,
+                "unsupported elicitation; only empty tool approval forms are supported",
+            );
+        }
+        let name = crate::mcp::tool_name(server, tool);
+        let input = &meta["tool_params"];
+        self.sync_mode();
+        if let crate::agent::Verdict::Deny(note) = self.verdict(&name, input) {
+            return cancel_elicitation(tx, &note);
+        }
+        if cancel.is_cancelled() {
+            return cancel_elicitation(tx, "turn interrupted");
+        }
+        let mut summary = format!("{server} / {tool} — {message}");
+        if !input.is_null() {
+            summary.push_str(&format!(" {input}"));
+        }
+        // A grant in agentex never answers a separate Codex challenge.
+        let (reply, rx) = oneshot::channel();
+        let _ = tx.send(AgentEvent::PermissionRequest {
+            tool: name,
+            summary,
+            diff: None,
+            allow_always: false,
+            project_rules: Vec::new(),
+            reply,
+        });
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => cancel_elicitation(tx, "turn interrupted"),
+            decision = rx => match decision {
+                Ok(Decision::Allow) => json!({"action":"accept","content":{},"_meta":null}),
+                Ok(Decision::Deny) => json!({"action":"decline","content":null,"_meta":null}),
+                Ok(Decision::AllowAlways | Decision::AllowProject) | Err(_) =>
+                    cancel_elicitation(tx, "no valid one-time permission reply received"),
             }
         }
     }
