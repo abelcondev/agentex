@@ -122,7 +122,7 @@ fn baseline(cx: &mut TestAppContext) {
             start.elapsed()
         });
         cx.run_until_parked();
-        app.read_with(cx, |app, _| assert_eq!(app.conv.session_id, id));
+        app.read_with(cx, |app, _| assert_eq!(app.conv().session_id, id));
         if i > 0 {
             switches.push(elapsed);
         }
@@ -136,9 +136,9 @@ fn baseline(cx: &mut TestAppContext) {
         app.update(cx, |app, cx| app.open_from_list(&id, cx));
         cx.run_until_parked();
         app.update(cx, |app, _| {
-            assert_eq!(app.conv.session_id, id);
-            app.conv.running = true;
-            tokens.push(app.conv.token);
+            assert_eq!(app.conv().session_id, id);
+            app.conv_mut().running = true;
+            tokens.push(app.conv_mut().token);
         });
     }
     cx.run_until_parked();
@@ -156,9 +156,8 @@ fn baseline(cx: &mut TestAppContext) {
                 app.dispatch(token, event, cx);
             }
             bursts.push(start.elapsed());
-            assert_eq!(app.parked.len(), 9);
-            for items in std::iter::once(&app.conv.items).chain(app.parked.iter().map(|c| &c.items))
-            {
+            assert_eq!(app.conversations.len(), 10);
+            for items in app.conversations().map(|c| &c.items) {
                 let Some(Item::Assistant { text, .. }) = items.last() else {
                     panic!("missing delta")
                 };

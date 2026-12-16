@@ -291,7 +291,8 @@ impl AgentexApp {
             SideTab::Files => self.load_tree(false, cx),
             SideTab::Issues => self.load_issues(false, cx),
             SideTab::Terminal => {
-                self.side.terminals.get(&self.conv.cwd, cx);
+                let cwd = self.conv().cwd.clone();
+                self.side.terminals.get(&cwd, cx);
             }
             SideTab::Notifications => {}
         }
@@ -307,7 +308,8 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) {
         if self.settings.take().is_some() {
-            self.inbox.mark_read(&self.conv.session_id);
+            let id = self.conv().session_id.clone();
+            self.inbox.mark_read(&id);
         } else if self.side.open && self.side.tab == tab {
             self.close_side(window, cx);
             return;
@@ -356,9 +358,9 @@ impl AgentexApp {
     /// permission, question or plan card first (its Enter/Esc/y/n answer
     /// it), else the composer.
     pub(crate) fn focus_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.conv.pending.is_empty()
-            || self.conv.questions.is_some()
-            || self.conv.plan.is_some()
+        if !self.conv().pending.is_empty()
+            || self.conv().questions.is_some()
+            || self.conv().plan.is_some()
         {
             window.focus(&self.permission_focus, cx);
         } else {
@@ -398,19 +400,19 @@ impl AgentexApp {
     /// Reads the project's files, unless they were read for this folder
     /// (or `again`).
     pub(crate) fn load_tree(&mut self, again: bool, cx: &mut Context<Self>) {
-        if !again && self.side.tree_root.as_deref() == Some(self.conv.cwd.as_path()) {
+        if !again && self.side.tree_root.as_deref() == Some(self.conv().cwd.as_path()) {
             return;
         }
-        let root = self.conv.cwd.clone();
+        let root = self.conv().cwd.clone();
         let task = cx
             .background_executor()
             .spawn(async move { tools::project_files(&root, MAX_FILES) });
-        let root = self.conv.cwd.clone();
+        let root = self.conv().cwd.clone();
         cx.spawn(async move |this, cx| {
             let (files, more) = task.await;
             let tree = build_tree(&files);
             let _ = this.update(cx, |this, cx| {
-                if this.conv.cwd == root {
+                if this.conv().cwd == root {
                     this.side.tree = tree;
                     this.side.tree_files = files.len();
                     this.side.tree_truncated = more;
@@ -427,10 +429,10 @@ impl AgentexApp {
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
-            self.conv.cwd.join(path)
+            self.conv().cwd.join(path)
         };
         let rel = abs
-            .strip_prefix(&self.conv.cwd)
+            .strip_prefix(&self.conv().cwd)
             .map(Path::to_path_buf)
             .unwrap_or_else(|_| abs.clone());
         let text = match std::fs::read(&abs) {
@@ -469,7 +471,8 @@ impl AgentexApp {
         if self.side.tab != SideTab::Terminal || !self.side.open {
             self.show_side_tab(SideTab::Terminal, cx);
         }
-        let term = self.side.terminals.get(&self.conv.cwd, cx);
+        let cwd = self.conv().cwd.clone();
+        let term = self.side.terminals.get(&cwd, cx);
         let focus = term.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
     }
@@ -484,13 +487,13 @@ impl AgentexApp {
     /// What the header says next to the open tab's title: how many files or issues there are, which folder the shell is in.
     fn side_meta(&self) -> Option<String> {
         match self.side.tab {
-            SideTab::Files => (self.side.tree_root.as_deref() == Some(self.conv.cwd.as_path()))
+            SideTab::Files => (self.side.tree_root.as_deref() == Some(self.conv().cwd.as_path()))
                 .then(|| {
                     let n = self.side.tree_files;
                     let more = if self.side.tree_truncated { "+" } else { "" };
                     format!("{n}{more} {}", if n == 1 { "file" } else { "files" })
                 }),
-            SideTab::Terminal => Some(sidebar::folder_name(&self.conv.cwd)),
+            SideTab::Terminal => Some(sidebar::folder_name(&self.conv().cwd)),
             SideTab::Issues => {
                 let is = &self.side.issues;
                 (!is.loading && is.error.is_none() && is.repo.is_some()).then(|| {
@@ -528,11 +531,10 @@ impl AgentexApp {
         let body = match tab {
             SideTab::Files => self.render_files(&p, cx).into_any_element(),
             SideTab::Issues => self.render_issues(&p, window, cx).into_any_element(),
-            SideTab::Terminal => self
-                .side
-                .terminals
-                .get(&self.conv.cwd, cx)
-                .into_any_element(),
+            SideTab::Terminal => {
+                let cwd = self.conv().cwd.clone();
+                self.side.terminals.get(&cwd, cx).into_any_element()
+            }
             SideTab::Notifications => self.render_notifications(&p, cx),
         };
         let expanded = self.side.expanded;
@@ -590,7 +592,7 @@ impl AgentexApp {
             .key_context(SIDE_CONTEXT)
             .track_focus(&focus)
             .on_action(cx.listener(|this, _: &CloseSidePane, window, cx| {
-                match esc_in_drawer(this.conv.running) {
+                match esc_in_drawer(this.conv().running) {
                     // On to the app's Esc binding, as before the drawer.
                     EscInDrawer::Stop => cx.propagate(),
                     EscInDrawer::Close => this.close_side(window, cx),
@@ -733,7 +735,7 @@ impl AgentexApp {
                 .into_any_element();
         }
         let rows = visible_rows(&self.side.tree, &self.side.open_dirs, MAX_TREE_ROWS);
-        let loading = self.side.tree_root.as_deref() != Some(self.conv.cwd.as_path());
+        let loading = self.side.tree_root.as_deref() != Some(self.conv().cwd.as_path());
         div()
             .id("files")
             .size_full()

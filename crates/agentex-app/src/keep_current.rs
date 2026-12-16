@@ -213,7 +213,7 @@ impl AgentexApp {
 
     /// Why a prompt to the open task can't be sent now.
     pub(crate) fn submit_blocked_by_main(&self) -> Option<&'static str> {
-        let key = &self.worktrees.info(&self.conv.cwd)?.key;
+        let key = &self.worktrees.info(&self.conv().cwd)?.key;
         self.main_sync.blocks_submit(key)
     }
 
@@ -261,7 +261,7 @@ impl AgentexApp {
     /// Restates the tasks in worktree `key` after its blocked flag changed.
     fn restate_worktree(&mut self, key: &Path) {
         for id in self.task_ids_in(key) {
-            let open = id == self.conv.session_id;
+            let open = id == self.conv().session_id;
             self.note_status(&id, open, false);
         }
     }
@@ -431,10 +431,10 @@ impl AgentexApp {
         let line = line?;
         let open = self
             .worktrees
-            .info(&self.conv.cwd)
+            .info(&self.conv().cwd)
             .is_some_and(|f| f.key == key);
         if open {
-            self.conv.items.push(Item::Notice(line));
+            self.conv_mut().items.push(Item::Notice(line));
             return None;
         }
         manual.then(|| {
@@ -541,15 +541,17 @@ impl AgentexApp {
     /// resolved it, read off the UI thread. Until the read lands the task
     /// isn't shown as blocked, so the turn's own restate rings no stale
     /// "Blocked"; it is restated once the read is in.
-    pub(crate) fn recheck_main_trouble_after_turn(&mut self, cx: &mut Context<Self>) {
-        let Some(key) = self.worktrees.info(&self.conv.cwd).map(|f| f.key.clone()) else {
+    pub(crate) fn recheck_main_trouble_after_turn(&mut self, token: u64, cx: &mut Context<Self>) {
+        let Some(cwd) = self.conversations.get(&token).map(|c| c.cwd.clone()) else {
+            return;
+        };
+        let Some(key) = self.worktrees.info(&cwd).map(|f| f.key.clone()) else {
             return;
         };
         if self.main_sync.trouble(&key).is_none() || self.main_sync.updating(&key) {
             return;
         }
         self.main_sync.rechecking.insert(key.clone());
-        let cwd = self.conv.cwd.clone();
         let read = cx
             .background_executor()
             .spawn(async move { keep::trouble(&cwd) });

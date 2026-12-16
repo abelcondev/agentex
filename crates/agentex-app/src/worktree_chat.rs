@@ -49,28 +49,39 @@ fn read_title(json: &[u8]) -> Option<String> {
 }
 
 impl AgentexApp {
-    /// Answers a start_worktree call of the chat whose state is in place
-    /// (the open one, or a parked one swapped in for its event): the
-    /// worktree chat of issue `issue` in that chat's project, found or
-    /// started with `prompt`, on the `model` and `effort` the call names
-    /// (else the model last used). A model or effort that isn't available
-    /// fails the call before anything is made.
+    /// Answers a start_worktree call of conversation `token`: the worktree
+    /// chat of issue `issue` in that conversation's project, found or started
+    /// with `prompt`, on the `model` and `effort` the call names (else the
+    /// model last used). A model or effort that isn't available fails the call
+    /// before anything is made.
     pub(crate) fn start_issue_chat(
         &mut self,
+        token: u64,
         issue: u64,
         prompt: String,
         (model, effort): (Option<String>, Option<String>),
         reply: StartReply,
         cx: &mut Context<Self>,
     ) {
-        let provider = match self.worktree_provider(model.as_deref(), effort.as_deref()) {
+        let Some((cwd, fallback_provider)) = self
+            .conversations
+            .get(&token)
+            .map(|c| (c.cwd.clone(), c.provider.clone()))
+        else {
+            return;
+        };
+        let provider = match self.worktree_provider_for(
+            &fallback_provider,
+            model.as_deref(),
+            effort.as_deref(),
+        ) {
             Ok(p) => p,
             Err(e) => {
                 let _ = reply.send(Err(format!("{e:#}")));
                 return;
             }
         };
-        let (project, key) = self.chat_project();
+        let (project, key) = self.chat_project_for(&cwd);
         // One agent per worktree: the issue's, if it has one.
         if let Some((session_id, path, branch)) = self.issue_worktree_at(&key, issue) {
             let _ = reply.send(Ok(Started {
@@ -163,10 +174,17 @@ impl AgentexApp {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> anyhow::Result<ProviderConfig> {
+        self.worktree_provider_for(&self.conv().provider, model, effort)
+    }
+
+    fn worktree_provider_for(
+        &self,
+        fallback: &ProviderConfig,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> anyhow::Result<ProviderConfig> {
         let config = Config::load().unwrap_or_else(|_| self.config.clone());
-        let last = config
-            .provider(None)
-            .unwrap_or_else(|_| self.conv.provider.clone());
+        let last = config.provider(None).unwrap_or_else(|_| fallback.clone());
         start::choose(&config, &last, model, effort)
     }
 
@@ -215,7 +233,7 @@ impl AgentexApp {
         );
         conv.running = true;
         conv.turn_started = Some(std::time::Instant::now());
-        self.parked.push(conv);
+        self.conversations.insert(token, conv);
         // In the sidebar at once, and found by the next call for the issue.
         self.refresh_sessions(cx);
         session_id

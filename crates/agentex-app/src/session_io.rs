@@ -127,15 +127,15 @@ impl AgentexApp {
         let target = command
             .filter(|command| {
                 self.composer_content(cx).text().trim() == command
-                    && self.conv.attachments.is_empty()
+                    && self.conv().attachments.is_empty()
             })
             .map(|_| {
                 snapshot
                     .saved
                     .iter()
                     .find(|m| {
-                        m.cwd == self.conv.cwd
-                            && m.id != self.conv.session_id
+                        m.cwd == self.conv().cwd
+                            && m.id != self.conv().session_id
                             && !self.deleting.contains(&m.id)
                     })
                     .map(|m| m.id.clone())
@@ -144,7 +144,7 @@ impl AgentexApp {
         self.project_hidden = snapshot.hidden;
         self.merge_sessions(revision, snapshot.saved);
         if std::mem::take(&mut self.session_io.startup) {
-            let cwd = self.conv.cwd.clone();
+            let cwd = self.conv().cwd.clone();
             self.unhide_project(&cwd, cx);
             if let Some(info) = self.worktrees.info(&cwd)
                 && let Some(id) = self.chat_of(&info.key, false)
@@ -153,13 +153,11 @@ impl AgentexApp {
             }
         } else if let Some(target) = target {
             if let Some(id) = target {
-                self.conv.restore_input = Some("".into());
+                self.conv_mut().restore_input = Some("".into());
                 self.open_session(&id, cx);
             } else {
-                self.conv.items.push(Item::Notice(format!(
-                    "No other saved sessions for {}.",
-                    self.conv.cwd.display()
-                )));
+                let notice = format!("No other saved sessions for {}.", self.conv().cwd.display());
+                self.conv_mut().items.push(Item::Notice(notice));
                 self.scroll.scroll_to_bottom();
             }
         }
@@ -194,13 +192,13 @@ impl AgentexApp {
                 let target = app.session_io.activity_target.take();
                 app.install_history(result, cx);
                 if let Some(task) = target
-                    && task.session_id == app.conv.session_id
+                    && task.session_id == app.conv().session_id
                 {
                     app.show_activity(Some(task.info), cx);
                 }
                 app.session_io.prompt = prompt;
                 if let Some(text) = notice {
-                    app.conv.items.push(Item::Notice(text));
+                    app.conv_mut().items.push(Item::Notice(text));
                 }
                 cx.notify();
             });

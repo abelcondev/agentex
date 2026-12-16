@@ -461,14 +461,12 @@ impl AgentexApp {
     }
 
     fn cwd_of(&self, id: &str) -> Option<&Path> {
-        if id == self.conv.session_id {
-            return Some(&self.conv.cwd);
-        }
-        self.sessions
-            .iter()
-            .find(|m| m.id == id)
-            .map(|m| m.cwd.as_path())
-            .or_else(|| self.parked(id).map(|c| c.cwd.as_path()))
+        self.conversation(id).map(|c| c.cwd.as_path()).or_else(|| {
+            self.sessions
+                .iter()
+                .find(|m| m.id == id)
+                .map(|m| m.cwd.as_path())
+        })
     }
 
     /// The card a live conversation waits on, and whether it runs.
@@ -607,39 +605,55 @@ impl AgentexApp {
         }
     }
 
-    /// A turn ended or started in the open (or swapped-in) conversation.
+    /// A turn ended or started in conversation `token`.
     /// After a turn its branch's pull request is unknown until read again:
     /// the agent may have pushed or opened one.
-    pub(crate) fn note_turn(&mut self, started: bool) {
+    pub(crate) fn note_turn(&mut self, token: u64, started: bool) {
+        let Some((id, cwd, turn_failed, asks)) = self.conversations.get(&token).map(|c| {
+            (
+                c.session_id.clone(),
+                c.cwd.clone(),
+                c.turn_failed,
+                !started && turn_asks(&c.items),
+            )
+        }) else {
+            return;
+        };
         if started {
-            self.turn_ends.remove(&self.conv.session_id);
+            self.turn_ends.remove(&id);
             return;
         }
-        if let Some(t) = self.task_branch(&self.conv.cwd) {
+        if let Some(t) = self.task_branch(&cwd) {
             self.prs.mark_stale(&t.repo, &t.branch, Instant::now());
         }
-        let end = if self.conv.turn_failed {
+        let end = if turn_failed {
             TurnEnd::Failed
-        } else if turn_asks(&self.conv.items) {
+        } else if asks {
             TurnEnd::Question
         } else {
             TurnEnd::Done
         };
-        self.turn_ends.insert(self.conv.session_id.clone(), end);
+        self.turn_ends.insert(id, end);
     }
 
-    /// Holds the notice of the turn that just ended unseen in the open (or
-    /// swapped-in) conversation if its branch had a pull request: the read
-    /// after the turn may find it ready or failing, and then that is the
-    /// only notice. Released by [`Self::release_held`].
-    pub(crate) fn hold_finished(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(t) = self.task_branch(&self.conv.cwd) else {
+    /// Holds the notice of the turn that just ended unseen in conversation
+    /// `token` if its branch had a pull request: the read after the turn may
+    /// find it ready or failing, and then that is the only notice. Released
+    /// by [`Self::release_held`].
+    pub(crate) fn hold_finished(&mut self, token: u64, cx: &mut Context<Self>) -> bool {
+        let Some((id, cwd)) = self
+            .conversations
+            .get(&token)
+            .map(|c| (c.session_id.clone(), c.cwd.clone()))
+        else {
+            return false;
+        };
+        let Some(t) = self.task_branch(&cwd) else {
             return false;
         };
         if !self.prs.had_pr(&t.repo, &t.branch) {
             return false;
         }
-        let id = self.conv.session_id.clone();
         self.held.insert(id.clone(), Instant::now());
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(HOLD_MAX).await;
@@ -667,7 +681,7 @@ impl AgentexApp {
             return;
         }
         self.held.remove(id);
-        let open = id == self.conv.session_id;
+        let open = id == self.conv().session_id;
         let status = self.status(id);
         if self.seen(open) || status.is_some_and(|s| s.needs_user() || s == Status::Working) {
             return;
@@ -695,7 +709,7 @@ impl AgentexApp {
             .sessions
             .iter()
             .map(|m| m.cwd.clone())
-            .chain([self.conv.cwd.clone()]);
+            .chain(self.conversations().map(|c| c.cwd.clone()));
         for cwd in cwds {
             let Some(t) = self.task_branch(&cwd) else {
                 continue;
@@ -719,7 +733,7 @@ impl AgentexApp {
                 let _ = this.update(cx, |this, cx| {
                     let quiet = this.prs.finish(&repo, read, started);
                     for id in this.task_ids() {
-                        let open = id == this.conv.session_id;
+                        let open = id == this.conv().session_id;
                         this.note_status(&id, open, quiet);
                     }
                     let held: Vec<String> = this.held.keys().cloned().collect();

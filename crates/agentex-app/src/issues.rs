@@ -664,12 +664,15 @@ impl AgentexApp {
     /// The project the open chat belongs to: its main checkout, and that
     /// checkout's identity.
     pub(crate) fn chat_project(&self) -> (PathBuf, PathBuf) {
-        match self.worktrees.info(&self.conv.cwd) {
+        self.chat_project_for(&self.conv().cwd)
+    }
+
+    /// The project `cwd` belongs to: its main checkout, and that checkout's
+    /// identity.
+    pub(crate) fn chat_project_for(&self, cwd: &Path) -> (PathBuf, PathBuf) {
+        match self.worktrees.info(cwd) {
             Some(f) => (f.project_cwd.clone(), f.project_key.clone()),
-            None => (
-                self.conv.cwd.clone(),
-                crate::worktree::path_key(&self.conv.cwd),
-            ),
+            None => (cwd.to_path_buf(), crate::worktree::path_key(cwd)),
         }
     }
 
@@ -753,8 +756,8 @@ impl AgentexApp {
         // What was being written there waits: this prompt is another's.
         self.stash_draft(cx);
         // The fresh chat runs on it, and so does its worktree's.
-        self.conv.provider = provider.clone();
-        self.conv.session.send(Command::SetProvider(provider));
+        self.conv_mut().provider = provider.clone();
+        self.conv().session.send(Command::SetProvider(provider));
         if let Some(draft) = self.worktree_draft_mut() {
             draft.issue = Some((issue_branch(number, title), prompt.clone()));
         }
@@ -776,8 +779,9 @@ impl AgentexApp {
 
     /// Loads the list unless it was read for this folder (or `again`).
     pub(crate) fn load_issues(&mut self, again: bool, cx: &mut Context<Self>) {
+        let cwd = self.conv().cwd.clone();
         let is = &mut self.side.issues;
-        if is.root.as_deref() != Some(self.conv.cwd.as_path()) {
+        if is.root.as_deref() != Some(cwd.as_path()) {
             // Another project: start over, keeping what was typed.
             *is = Issues {
                 search_input: is.search_input.take(),
@@ -815,7 +819,7 @@ impl AgentexApp {
             search: is.search.clone(),
             after,
         };
-        let root = self.conv.cwd.clone();
+        let root = self.conv().cwd.clone();
         let dir = root.clone();
         let task = cx
             .background_executor()
@@ -823,8 +827,9 @@ impl AgentexApp {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                let cwd_matches = this.conv().cwd == root;
                 let is = &mut this.side.issues;
-                if is.generation != generation || this.conv.cwd != root {
+                if is.generation != generation || !cwd_matches {
                     return;
                 }
                 is.loading = false;
@@ -883,7 +888,7 @@ impl AgentexApp {
     fn issue_worktree_model(&self) -> ProviderConfig {
         self.side.issues.worktree_model.clone().unwrap_or_else(|| {
             self.worktree_provider(None, None)
-                .unwrap_or_else(|_| self.conv.provider.clone())
+                .unwrap_or_else(|_| self.conv().provider.clone())
         })
     }
 
@@ -925,7 +930,7 @@ impl AgentexApp {
         ]
         .map(String::from)
         .to_vec();
-        let dir = self.conv.cwd.clone();
+        let dir = self.conv().cwd.clone();
         let task = cx
             .background_executor()
             .spawn(async move { gh(&dir, &args).and_then(|out| detail_markdown(&out)) });

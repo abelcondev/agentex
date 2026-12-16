@@ -508,12 +508,12 @@ fn file_icon(path: &str) -> Lucide {
 impl AgentexApp {
     /// The transcript's rows, laid out ZCode's way.
     pub(crate) fn render_transcript(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let kinds: Vec<Kind> = self.conv.items.iter().map(Item::kind).collect();
+        let kinds: Vec<Kind> = self.conv().items.iter().map(Item::kind).collect();
         let mut rows: Vec<AnyElement> = Vec::new();
         // The cards of the worktree chats a turn started close the turn:
         // they stay in view when its work is folded.
         let mut cards: Vec<AnyElement> = Vec::new();
-        for row in layout(&kinds, self.conv.running) {
+        for row in layout(&kinds, self.conv().running) {
             let range = match &row {
                 Row::Item(ix) => *ix..*ix + 1,
                 Row::Tools(range) | Row::Work { range, .. } => range.clone(),
@@ -523,13 +523,13 @@ impl AgentexApp {
             }
             rows.push(self.render_row(row, &kinds, cx));
             for ix in range {
-                if let Some(started) = crate::worktree_chat::started_by(&self.conv.items[ix]) {
+                if let Some(started) = crate::worktree_chat::started_by(&self.conv().items[ix]) {
                     cards.push(self.render_worktree_card(ix, started, cx));
                 }
             }
         }
         rows.append(&mut cards);
-        if self.conv.running && !self.tool_in_flight() {
+        if self.conv().running && !self.tool_in_flight() {
             let p = style::palette(cx);
             rows.push(
                 h_flex()
@@ -546,7 +546,7 @@ impl AgentexApp {
 
     /// Whether a tool call is waiting for its result: its row has a spinner.
     fn tool_in_flight(&self) -> bool {
-        self.conv
+        self.conv()
             .items
             .iter()
             .rev()
@@ -556,7 +556,7 @@ impl AgentexApp {
 
     fn render_row(&self, row: Row, kinds: &[Kind], cx: &mut Context<Self>) -> AnyElement {
         match row {
-            Row::Item(ix) => self.render_item(ix, &self.conv.items[ix], cx),
+            Row::Item(ix) => self.render_item(ix, &self.conv().items[ix], cx),
             Row::Tools(range) => self.render_tool_group(range, cx),
             Row::Work { user, range } => self.render_work(user, range, kinds, cx),
         }
@@ -571,7 +571,7 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = style::palette(cx);
-        let (elapsed, open) = match &self.conv.items[user] {
+        let (elapsed, open) = match &self.conv().items[user] {
             Item::User {
                 elapsed, show_work, ..
             } => (*elapsed, *show_work),
@@ -612,7 +612,7 @@ impl AgentexApp {
                 .small(),
             )
             .on_click(cx.listener(move |this, _, _, cx| {
-                if let Some(Item::User { show_work, .. }) = this.conv.items.get_mut(user) {
+                if let Some(Item::User { show_work, .. }) = this.conv_mut().items.get_mut(user) {
                     *show_work = !*show_work;
                     cx.notify();
                 }
@@ -636,9 +636,9 @@ impl AgentexApp {
     fn render_tool_group(&self, range: Range<usize>, cx: &mut Context<Self>) -> AnyElement {
         let p = style::palette(cx);
         let start = range.start;
-        let items = &self.conv.items;
-        let live = self.conv.running && range.end == items.len();
-        let open = live || self.conv.expanded_groups.contains(&start);
+        let items = &self.conv().items;
+        let live = self.conv().running && range.end == items.len();
+        let open = live || self.conv().expanded_groups.contains(&start);
         let summary = summarize_tools(items[range.clone()].iter().filter_map(|i| match i {
             Item::Tool { name, .. } => Some(name.as_str()),
             _ => None,
@@ -673,7 +673,7 @@ impl AgentexApp {
                         )
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let groups = &mut this.conv.expanded_groups;
+                        let groups = &mut this.conv_mut().expanded_groups;
                         if !groups.remove(&start) {
                             groups.insert(start);
                         }
@@ -770,7 +770,8 @@ impl AgentexApp {
                     )
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(Item::Thinking { expanded, .. }) = this.conv.items.get_mut(ix) {
+                    if let Some(Item::Thinking { expanded, .. }) = this.conv_mut().items.get_mut(ix)
+                    {
                         *expanded = !*expanded;
                         cx.notify();
                     }
@@ -797,7 +798,7 @@ impl AgentexApp {
                 let failed = matches!(output, Some((_, true)));
                 let verb_color = if failed { theme.danger } else { p.muted };
                 let file = matches!(name.as_str(), "read" | "write" | "edit");
-                let done = output.is_some() || !self.conv.running;
+                let done = output.is_some() || !self.conv().running;
                 let mut row = h_flex()
                     .id(("tool", ix))
                     .w_full()
@@ -863,7 +864,7 @@ impl AgentexApp {
                     row = row.child(Spinner::new().small().color(p.faint));
                 }
                 let toggle = move |this: &mut Self, cx: &mut Context<Self>| {
-                    if let Some(Item::Tool { expanded, .. }) = this.conv.items.get_mut(ix) {
+                    if let Some(Item::Tool { expanded, .. }) = this.conv_mut().items.get_mut(ix) {
                         *expanded = !*expanded;
                         cx.notify();
                     }
@@ -948,7 +949,7 @@ impl AgentexApp {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     let (expanded, saved, pending) = this
-                                        .conv
+                                        .conv()
                                         .items
                                         .get(ix)
                                         .map(|item| match item {
@@ -970,7 +971,7 @@ impl AgentexApp {
                                             output_expanded,
                                             full_load_pending,
                                             ..
-                                        }) = this.conv.items.get_mut(ix)
+                                        }) = this.conv_mut().items.get_mut(ix)
                                         {
                                             *full_load_pending = true;
                                             *output_expanded = true;
@@ -1018,7 +1019,7 @@ impl AgentexApp {
                                     } else if !pending
                                         && let Some(Item::Tool {
                                             output_expanded, ..
-                                        }) = this.conv.items.get_mut(ix)
+                                        }) = this.conv_mut().items.get_mut(ix)
                                     {
                                         *output_expanded = !*output_expanded;
                                         cx.notify();
@@ -1062,8 +1063,8 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group = SharedString::from(format!("user-{ix}"));
-        let id = checkpoint.filter(|_| !self.conv.running);
-        let menu = id.filter(|id| self.conv.rewind_menu == Some(*id));
+        let id = checkpoint.filter(|_| !self.conv().running);
+        let menu = id.filter(|id| self.conv().rewind_menu == Some(*id));
         let copy = text.to_string();
         v_flex()
             .w_full()
@@ -1128,7 +1129,7 @@ impl AgentexApp {
                                 .rounded(style::RADIUS_SM)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        this.conv.rewind_menu = Some(id);
+                                        this.conv_mut().rewind_menu = Some(id);
                                         cx.notify();
                                     },
                                 )),
@@ -1149,8 +1150,8 @@ impl AgentexApp {
                 .small()
                 .label(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.conv.rewind_menu = None;
-                    this.conv.session.send(Command::Rewind { id, scope });
+                    this.conv_mut().rewind_menu = None;
+                    this.conv().session.send(Command::Rewind { id, scope });
                     cx.notify();
                 }))
         };
@@ -1171,12 +1172,12 @@ impl AgentexApp {
                             .label("Fork from here")
                             .tooltip("Go on in a new session from before this prompt; this one is kept as it is")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.conv.rewind_menu = None;
+                                this.conv_mut().rewind_menu = None;
                                 // A task made in this folder: it comes back
                                 // to the list if it was removed from it.
-                                let cwd = this.conv.cwd.clone();
+                                let cwd = this.conv().cwd.clone();
                                 this.unhide_project(&cwd, cx);
-                                this.conv.session.send(Command::Fork(Some(id)));
+                                this.conv().session.send(Command::Fork(Some(id)));
                                 cx.notify();
                             })),
                     )
@@ -1186,7 +1187,7 @@ impl AgentexApp {
                             .small()
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.conv.rewind_menu = None;
+                                this.conv_mut().rewind_menu = None;
                                 cx.notify();
                             })),
                     ),
