@@ -2,7 +2,10 @@
 use super::{
     AgentEvent, AgentexApp, Block, Item, Look, Message, Mode, Role, Session, session, transcript,
 };
-use gpui_kit::TestAppContext;
+use gpui_kit::{
+    AppContext as _, ScrollDelta, ScrollEvent, TestAppContext, component::text::TextViewState,
+    point, px, size,
+};
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -167,4 +170,133 @@ fn baseline(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     report("burst 10x100", bursts, 1);
+
+    // 5,000-item mixed-height virtualized transcript: incremental sync, initial
+    // frame, streaming delta frames, scroll frames, and peak RSS.
+    cx.simulate_resize(size(px(900.), px(720.)));
+    let token = app.update(cx, |app, cx| {
+        let mut items = Vec::with_capacity(5000);
+        for turn in 0..1000usize {
+            items.push(Item::user(format!("Prompt for turn {turn}"), Vec::new()));
+            items.push(Item::Thinking {
+                text: format!("Thinking through step {turn}"),
+                expanded: false,
+            });
+            for t in 0..2 {
+                let out = format!("line 1\nline 2\nline 3\nok {turn}-{t}");
+                items.push(Item::Tool {
+                    id: format!("t-{turn}-{t}"),
+                    name: if t == 0 { "read" } else { "bash" }.into(),
+                    summary: format!("src/file_{turn}.rs"),
+                    diff: Box::new(None),
+                    output: Some((out.clone(), false)),
+                    output_view: Box::new(Some((out, 4))),
+                    output_expanded: false,
+                    full_output: None,
+                    output_total: None,
+                    full_text: None,
+                    full_shown_lines: None,
+                    full_load_pending: false,
+                    live: String::new(),
+                    expanded: false,
+                });
+            }
+            let md = if turn % 4 == 0 {
+                format!(
+                    "### Answer {turn}\n\n{}\n\n```rust\nfn example_{turn}() -> usize {{ {turn} }}\n```",
+                    "A synthetic **markdown** paragraph with `code`. ".repeat(6)
+                )
+            } else {
+                format!("Concise answer {turn} with `inline` code.")
+            };
+            let view = cx.new(|cx| TextViewState::markdown(&md, cx));
+            items.push(Item::Assistant { view, text: md });
+        }
+        assert_eq!(items.len(), 5000);
+        let token = {
+            let conv = app.conv_mut();
+            conv.items = items;
+            conv.running = true;
+            conv.transcript.invalidate_all();
+            conv.token
+        };
+        app.sync_active_transcript();
+        cx.notify();
+        token
+    });
+    let initial_start = Instant::now();
+    cx.run_until_parked();
+    report(
+        "transcript 5000 initial frame",
+        vec![initial_start.elapsed()],
+        1,
+    );
+
+    // Incremental cache sync cost on 5,000 items during a streaming delta.
+    let inc_samples: Vec<_> = (0..11)
+        .map(|_| {
+            app.update(cx, |app, _| {
+                let last = app.conv().items.len() - 1;
+                let start = Instant::now();
+                for _ in 0..100 {
+                    let conv = app.conv_mut();
+                    conv.transcript
+                        .note_change(transcript::TranscriptChange::ItemChanged(last));
+                    black_box(conv.transcript.sync(&conv.items, true));
+                }
+                start.elapsed()
+            })
+        })
+        .collect();
+    report("layout 5000 incremental delta", inc_samples, 100);
+
+    // Streaming delta frame times on 5,000 items (while pinned at bottom).
+    let mut stream_frames = Vec::with_capacity(11);
+    for i in 0..11 {
+        let start = Instant::now();
+        app.update(cx, |app, cx| {
+            app.dispatch(
+                token,
+                AgentEvent::TextDelta(format!(" streamed chunk {i}")),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        stream_frames.push(start.elapsed());
+    }
+    report("transcript 5000 stream frame", stream_frames, 1);
+
+    // Scroll frame times on 5,000 items.
+    let center = app.read_with(cx, |app, _| app.scroll.viewport_bounds().center());
+    let mut scroll_frames = Vec::with_capacity(11);
+    for _ in 0..11 {
+        let start = Instant::now();
+        cx.simulate_event(ScrollEvent {
+            position: center,
+            delta: ScrollDelta::Pixels(point(px(0.), px(240.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        scroll_frames.push(start.elapsed());
+    }
+    report("transcript 5000 scroll frame", scroll_frames, 1);
+
+    let peak_rss_mib = peak_rss_bytes() as f64 / (1024.0 * 1024.0);
+    println!("PERF transcript 5000 peak rss {peak_rss_mib:.2} MiB");
+}
+
+fn peak_rss_bytes() -> u64 {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    if rc != 0 {
+        return 0;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        usage.ru_maxrss as u64
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (usage.ru_maxrss as u64) * 1024
+    }
 }
