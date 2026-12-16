@@ -24,14 +24,15 @@ struct Entry {
 
 impl AgentexApp {
     fn meta(&self, id: &str) -> Option<&SessionMeta> {
-        self.sessions.iter().find(|m| m.id == id)
+        self.workspace.session(id)
     }
 
     /// The list's rows: tasks that need the user, then the inbox,
     /// without the tasks already listed as needing the user.
     fn bell_entries(&self) -> (Vec<Entry>, Vec<Entry>) {
         let waiting: Vec<Entry> = self
-            .needing
+            .notifications
+            .needing()
             .iter()
             .cloned()
             .filter_map(|(id, status)| {
@@ -48,7 +49,7 @@ impl AgentexApp {
             })
             .collect();
         let recent = self
-            .inbox
+            .notifications
             .notices()
             .iter()
             .filter(|n| !waiting.iter().any(|w| w.session_id == n.session_id))
@@ -123,7 +124,7 @@ impl AgentexApp {
                                 .rounded(style::RADIUS_SM)
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
-                                        this.inbox.mark_all_read();
+                                        this.notifications.mark_all_read();
                                         cx.notify();
                                     },
                                 )),
@@ -135,7 +136,7 @@ impl AgentexApp {
                                     .size(style::ROW_BUTTON)
                                     .rounded(style::RADIUS_SM)
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.inbox.clear();
+                                        this.notifications.clear_inbox();
                                         cx.notify();
                                     })),
                             )
@@ -281,7 +282,7 @@ impl AgentexApp {
             )
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_from_list(&id, cx);
-                this.inbox.mark_read(&id);
+                this.notifications.mark_read(&id);
                 // A drawer over the whole panel would hide the task it opened;
                 // beside it, the keys go to that task's composer.
                 if this.drawer_fit(window) == Some(side::DrawerFit::Over) {

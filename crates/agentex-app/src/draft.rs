@@ -144,6 +144,7 @@ mod tests {
     mod isolation;
     mod retention;
     mod scroll;
+    mod workspace_notifications;
     use std::path::PathBuf;
 
     use agentex_core::{
@@ -308,7 +309,7 @@ mod tests {
         t.draw(cx);
         t.app.read_with(cx, |app, _| {
             assert_eq!(app.conv().session_id, id);
-            assert!(app.worktrees.info(&app.conv().cwd).is_some());
+            assert!(app.workspace.worktrees().info(&app.conv().cwd).is_some());
             assert!(matches!(app.conv().items.last(), Some(crate::Item::Notice(s)) if s.contains("Pick a task")));
         });
     }
@@ -362,7 +363,7 @@ mod tests {
         t.draw(cx);
         t.app.update(cx, |app, cx| {
             app.refresh_sessions(cx);
-            app.titles.begin(&saved, "renamed", &mut app.sessions);
+            app.workspace.begin_rename(&saved, "renamed");
             app.conv_mut().running = true;
             for _ in 0..10 {
                 app.refresh_sessions(cx);
@@ -372,16 +373,14 @@ mod tests {
         t.draw(cx);
         t.app.read_with(cx, |app, _| {
             assert_eq!(
-                app.sessions
+                app.workspace
+                    .sessions()
                     .iter()
                     .filter(|m| m.id == app.conv().session_id)
                     .count(),
                 1
             );
-            assert_eq!(
-                app.sessions.iter().find(|m| m.id == saved).unwrap().title,
-                "renamed"
-            );
+            assert_eq!(app.workspace.session(&saved).unwrap().title, "renamed");
         });
     }
 
@@ -486,7 +485,7 @@ mod tests {
             );
             assert!(app.conv().pending.is_empty());
             assert_eq!(
-                app.inbox.unread(&a),
+                app.notifications.unread(&a),
                 Some(crate::attention::Status::Question)
             );
         });

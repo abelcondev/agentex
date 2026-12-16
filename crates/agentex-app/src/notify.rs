@@ -7,13 +7,14 @@
 //! another task is open, or the window isn't active. Unlike ZCode, the
 //! notices stay in the app (the bell), not in macOS's Notification Center.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use agentex_core::config::Sounds;
 
-use crate::attention::Status;
+use crate::attention::{Card, HOLD_MAX, Pr, PrCache, Signals, Status, TurnEnd, derive};
 
 /// Notices kept in the inbox; older ones drop off.
 const MAX_NOTICES: usize = 50;
@@ -190,6 +191,270 @@ pub(crate) fn play_file(path: &Path) {
     }
 }
 
+/// Outcome of handling a turn that finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FinishNotice {
+    /// Already visible to the user, or already waiting on them.
+    Ignored,
+    /// Held until the branch's pull request is re-read (or [`HOLD_MAX`] elapses).
+    Held,
+    /// Added to the inbox and sounded immediately.
+    Notified,
+}
+
+/// Notification, unread, and attention state kept behind a focused interface.
+/// GPUI timers, window activation hooks, and rendering remain in `AgentexApp`.
+pub(crate) struct Notifications {
+    /// Finished turns and waiting transitions the user wasn't looking at, behind the bell.
+    inbox: Inbox,
+    sounds: Player,
+    /// How each task's last turn ended, until its next one starts.
+    turn_ends: HashMap<String, TurnEnd>,
+    /// The state each task was last seen in, to notice when one starts
+    /// needing the user.
+    attention: HashMap<String, Option<Status>>,
+    /// The pull requests of task branches.
+    prs: PrCache,
+    /// Finished turns whose notice waits for their branch's pull request to
+    /// be read again, and since when.
+    held: HashMap<String, Instant>,
+    /// The tasks that need the user, computed once per frame for the
+    /// sidebar and the bell.
+    needing: Vec<(String, Status)>,
+    /// Whether the window is the active one, so the user can see it.
+    window_active: bool,
+}
+
+impl Default for Notifications {
+    fn default() -> Self {
+        Self {
+            inbox: Inbox::default(),
+            sounds: Player::default(),
+            turn_ends: HashMap::new(),
+            attention: HashMap::new(),
+            prs: PrCache::default(),
+            held: HashMap::new(),
+            needing: Vec::new(),
+            window_active: true,
+        }
+    }
+}
+
+impl Notifications {
+    pub(crate) fn set_window_active(&mut self, active: bool) {
+        self.window_active = active;
+    }
+
+    pub(crate) fn window_active(&self) -> bool {
+        self.window_active
+    }
+
+    /// Whether the user sees the conversation an event is for: it is the open
+    /// one, shown (not Settings), in the active window.
+    pub(crate) fn seen(&self, open: bool, settings_open: bool) -> bool {
+        open && self.window_active && !settings_open
+    }
+
+    pub(crate) fn notices(&self) -> &[Notice] {
+        self.inbox.notices()
+    }
+
+    pub(crate) fn unread(&self, session_id: &str) -> Option<Status> {
+        self.inbox.unread(session_id)
+    }
+
+    pub(crate) fn mark_read(&mut self, session_id: &str) -> bool {
+        self.inbox.mark_read(session_id)
+    }
+
+    pub(crate) fn mark_all_read(&mut self) {
+        self.inbox.mark_all_read();
+    }
+
+    pub(crate) fn clear_inbox(&mut self) {
+        self.inbox.clear();
+    }
+
+    /// The open conversation is in view again: drop any held notice if visible
+    /// and mark its inbox notice read when Settings is not covering it.
+    pub(crate) fn mark_open_read(&mut self, session_id: &str, settings_open: bool) -> bool {
+        if self.seen(true, settings_open) {
+            self.held.remove(session_id);
+        }
+        !settings_open && self.inbox.mark_read(session_id)
+    }
+
+    /// Marks `session_id` read and drops any held notice when switching to it.
+    pub(crate) fn mark_opened(&mut self, session_id: &str) {
+        self.inbox.mark_read(session_id);
+        self.held.remove(session_id);
+    }
+
+    pub(crate) fn turn_end(&self, id: &str) -> Option<TurnEnd> {
+        self.turn_ends.get(id).copied()
+    }
+
+    pub(crate) fn record_turn_started(&mut self, id: &str) {
+        self.turn_ends.remove(id);
+    }
+
+    pub(crate) fn record_turn_ended(
+        &mut self,
+        id: String,
+        end: TurnEnd,
+        branch: Option<(&Path, &str)>,
+        now: Instant,
+    ) {
+        if let Some((repo, branch)) = branch {
+            self.prs.mark_stale(repo, branch, now);
+        }
+        self.turn_ends.insert(id, end);
+    }
+
+    pub(crate) fn pr(&self, repo: &Path, branch: &str) -> Option<&Pr> {
+        self.prs.get(repo, branch)
+    }
+
+    pub(crate) fn prs(&self) -> &PrCache {
+        &self.prs
+    }
+
+    pub(crate) fn prs_mut(&mut self) -> &mut PrCache {
+        &mut self.prs
+    }
+
+    pub(crate) fn needing(&self) -> &[(String, Status)] {
+        &self.needing
+    }
+
+    pub(crate) fn set_needing(&mut self, needing: Vec<(String, Status)>) {
+        self.needing = needing;
+    }
+
+    pub(crate) fn held_ids(&self) -> Vec<String> {
+        self.held.keys().cloned().collect()
+    }
+
+    pub(crate) fn status_from_signals(
+        &self,
+        id: &str,
+        running: bool,
+        card: Option<Card>,
+        branch: Option<(&Path, &str)>,
+        main_conflict: bool,
+    ) -> Option<Status> {
+        derive(Signals {
+            running,
+            card,
+            turn_end: self.turn_ends.get(id).copied(),
+            unread: self.inbox.unread(id) == Some(Status::Done),
+            pr: branch
+                .and_then(|(r, b)| self.prs.get(r, b))
+                .map(|p| p.state),
+            main_conflict,
+        })
+    }
+
+    /// Notes a task's current status. When it transitions into a state that
+    /// needs the user while unseen (and not `quiet`), pushes a notice and plays
+    /// its cue. Returns whether a notice was pushed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn note_status(
+        &mut self,
+        id: &str,
+        now: Option<Status>,
+        open: bool,
+        settings_open: bool,
+        quiet: bool,
+        sounds: &Sounds,
+        now_ms: u64,
+    ) -> bool {
+        let before = self.attention.insert(id.to_string(), now).flatten();
+        if now == before || quiet {
+            return false;
+        }
+        if let Some(s) = now.filter(|s| s.needs_user())
+            && !self.seen(open, settings_open)
+        {
+            self.inbox.push(id, s, now_ms);
+            self.sounds.play(sounds, s.cue());
+            return true;
+        }
+        false
+    }
+
+    /// Handles a turn that just finished. If unseen and not already needing the
+    /// user, either holds the notice while its branch's PR is re-read or pushes
+    /// a `Done` notice immediately.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn notify_turn_finished(
+        &mut self,
+        id: &str,
+        status: Option<Status>,
+        open: bool,
+        settings_open: bool,
+        branch: Option<(&Path, &str)>,
+        sounds: &Sounds,
+        now: Instant,
+        now_ms: u64,
+    ) -> FinishNotice {
+        if self.seen(open, settings_open) || status.is_some_and(Status::needs_user) {
+            return FinishNotice::Ignored;
+        }
+        if let Some((repo, branch)) = branch
+            && self.prs.had_pr(repo, branch)
+        {
+            self.held.insert(id.to_string(), now);
+            return FinishNotice::Held;
+        }
+        self.inbox.push(id, Status::Done, now_ms);
+        self.sounds.play(sounds, Status::Done.cue());
+        FinishNotice::Notified
+    }
+
+    /// Releases a held "finished" notice once its branch's PR was re-read (or
+    /// when `force` is true / [`HOLD_MAX`] elapsed), unless the task is now
+    /// seen, working, or needing the user. Returns whether a notice was pushed.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn release_held(
+        &mut self,
+        id: &str,
+        status: Option<Status>,
+        open: bool,
+        settings_open: bool,
+        branch: Option<(&Path, &str)>,
+        force: bool,
+        sounds: &Sounds,
+        now: Instant,
+        now_ms: u64,
+    ) -> bool {
+        let Some(&since) = self.held.get(id) else {
+            return false;
+        };
+        let stale = branch.is_some_and(|(repo, branch)| self.prs.is_stale(repo, branch));
+        if stale && !force && now.saturating_duration_since(since) < HOLD_MAX {
+            return false;
+        }
+        self.held.remove(id);
+        if self.seen(open, settings_open)
+            || status.is_some_and(|s| s.needs_user() || s == Status::Working)
+        {
+            return false;
+        }
+        self.inbox.push(id, Status::Done, now_ms);
+        self.sounds.play(sounds, Status::Done.cue());
+        true
+    }
+
+    /// Drops everything remembered for a deleted task.
+    pub(crate) fn forget(&mut self, id: &str) {
+        self.inbox.forget(id);
+        self.held.remove(id);
+        self.turn_ends.remove(id);
+        self.attention.remove(id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,5 +516,181 @@ mod tests {
         );
         sounds.enabled = false;
         assert_eq!(sound_path(&sounds, Cue::Done), None);
+    }
+
+    fn silent_sounds() -> Sounds {
+        Sounds {
+            enabled: false,
+            ..Sounds::default()
+        }
+    }
+
+    #[test]
+    fn unread_indicators_follow_window_focus_and_settings_visibility() {
+        let mut n = Notifications::default();
+        let sounds = silent_sounds();
+        let now = Instant::now();
+
+        // Active chat in an active window without Settings is seen: no unread mark.
+        assert_eq!(
+            n.notify_turn_finished("a", None, true, false, None, &sounds, now, 1),
+            FinishNotice::Ignored
+        );
+        assert_eq!(n.unread("a"), None);
+
+        // Background chat completion creates an unread Done indicator.
+        assert_eq!(
+            n.notify_turn_finished("b", None, false, false, None, &sounds, now, 2),
+            FinishNotice::Notified
+        );
+        assert_eq!(n.unread("b"), Some(Status::Done));
+
+        // Active chat finishing while the window is inactive creates an unread mark.
+        n.set_window_active(false);
+        assert_eq!(
+            n.notify_turn_finished("a", None, true, false, None, &sounds, now, 3),
+            FinishNotice::Notified
+        );
+        assert_eq!(n.unread("a"), Some(Status::Done));
+
+        // While Settings covers the conversation, mark_open_read leaves it unread.
+        n.set_window_active(true);
+        assert!(!n.mark_open_read("a", true));
+        assert_eq!(n.unread("a"), Some(Status::Done));
+
+        // Closing Settings and viewing the conversation clears its unread mark.
+        assert!(n.mark_open_read("a", false));
+        assert_eq!(n.unread("a"), None);
+        assert_eq!(n.unread("b"), Some(Status::Done));
+
+        n.mark_all_read();
+        assert_eq!(n.unread("b"), None);
+        assert_eq!(n.notices().len(), 2);
+
+        n.clear_inbox();
+        assert!(n.notices().is_empty());
+    }
+
+    #[test]
+    fn background_completion_holds_for_pr_reread_and_releases_once_settled() {
+        let mut n = Notifications::default();
+        let sounds = silent_sounds();
+        let repo = Path::new("/repo");
+        let branch = "feat/x";
+        let t0 = Instant::now();
+
+        let open_pr = crate::attention::parse_prs(
+            br#"[{"number":12,"state":"OPEN","headRefName":"feat/x","statusCheckRollup":[]}]"#,
+        )
+        .unwrap();
+        n.prs_mut().start(repo);
+        assert!(n.prs_mut().finish(repo, Ok(open_pr.clone()), t0));
+
+        // Turn finishes in background on a branch that already had a PR:
+        // mark PR stale and hold the Done notice until PR is re-read.
+        let t1 = t0 + Duration::from_secs(5);
+        n.record_turn_ended("s1".into(), TurnEnd::Done, Some((repo, branch)), t1);
+        assert_eq!(
+            n.notify_turn_finished(
+                "s1",
+                None,
+                false,
+                false,
+                Some((repo, branch)),
+                &sounds,
+                t1,
+                10
+            ),
+            FinishNotice::Held
+        );
+        assert_eq!(n.unread("s1"), None);
+
+        // Before the PR re-read completes (and before HOLD_MAX), release_held keeps holding.
+        assert!(!n.release_held(
+            "s1",
+            None,
+            false,
+            false,
+            Some((repo, branch)),
+            false,
+            &sounds,
+            t1 + Duration::from_secs(10),
+            20,
+        ));
+        assert_eq!(n.unread("s1"), None);
+
+        // A PR re-read started after t1 lands with the PR still Open (not needing user).
+        let t2 = t1 + Duration::from_secs(15);
+        n.prs_mut().start(repo);
+        assert!(!n.prs_mut().finish(repo, Ok(open_pr), t2));
+        assert!(n.release_held(
+            "s1",
+            None,
+            false,
+            false,
+            Some((repo, branch)),
+            false,
+            &sounds,
+            t2,
+            30,
+        ));
+        assert_eq!(n.unread("s1"), Some(Status::Done));
+
+        // If the task now needs the user when released, do not emit a Done notice.
+        let t3 = t2 + Duration::from_secs(5);
+        n.record_turn_ended("s2".into(), TurnEnd::Done, Some((repo, branch)), t3);
+        assert_eq!(
+            n.notify_turn_finished(
+                "s2",
+                None,
+                false,
+                false,
+                Some((repo, branch)),
+                &sounds,
+                t3,
+                40
+            ),
+            FinishNotice::Held
+        );
+        assert!(!n.release_held(
+            "s2",
+            Some(Status::PrReady),
+            false,
+            false,
+            Some((repo, branch)),
+            true,
+            &sounds,
+            t3 + HOLD_MAX,
+            50,
+        ));
+        assert_eq!(n.unread("s2"), None);
+    }
+
+    #[test]
+    fn attention_transitions_notify_once_when_unseen_and_forget_clears_all() {
+        let mut n = Notifications::default();
+        let sounds = silent_sounds();
+
+        // Quiet reads (initial PR fetch) record state without pushing to inbox.
+        assert!(!n.note_status("a", Some(Status::PrReady), false, false, true, &sounds, 1));
+        assert_eq!(n.unread("a"), None);
+
+        // Transitioning into Question while unseen notifies once.
+        assert!(n.note_status("a", Some(Status::Question), false, false, false, &sounds, 2));
+        assert_eq!(n.unread("a"), Some(Status::Question));
+
+        // Repeating the same status does not notify again.
+        assert!(!n.note_status("a", Some(Status::Question), false, false, false, &sounds, 3));
+
+        // Transitioning while visible does not notify.
+        assert!(!n.note_status("b", Some(Status::Blocked), true, false, false, &sounds, 4));
+        assert_eq!(n.unread("b"), None);
+
+        // Forgetting clears inbox, turn_ends, held, and attention history.
+        n.record_turn_ended("a".into(), TurnEnd::Question, None, Instant::now());
+        n.forget("a");
+        assert_eq!(n.unread("a"), None);
+        assert_eq!(n.turn_end("a"), None);
+        assert!(n.note_status("a", Some(Status::Question), false, false, false, &sounds, 5));
     }
 }

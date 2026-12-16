@@ -88,8 +88,8 @@ impl Scanner {
 impl AgentexApp {
     pub(crate) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
         // First turns must be selectable even before the worker starts.
-        let list = std::mem::take(&mut self.sessions);
-        self.merge_sessions(self.titles.revision(), list);
+        let live = self.live_unsaved_sessions();
+        self.workspace.merge_live(live);
         let Some(scanner) = self.session_io.scanner.take() else {
             self.session_io.dirty = true;
             return;
@@ -98,9 +98,9 @@ impl AgentexApp {
     }
 
     fn scan_sessions(&mut self, mut scanner: Scanner, cx: &mut Context<Self>) {
-        let revision = self.titles.revision();
+        let revision = self.workspace.title_revision();
         let folders = self.conversations().map(|c| c.cwd.clone()).collect();
-        let hidden = self.hidden_folders.clone();
+        let hidden = self.workspace.hidden_folders().to_vec();
         let task = cx.background_executor().spawn(async move {
             let snapshot = scanner.scan(folders, hidden);
             (scanner, snapshot)
@@ -136,17 +136,22 @@ impl AgentexApp {
                     .find(|m| {
                         m.cwd == self.conv().cwd
                             && m.id != self.conv().session_id
-                            && !self.deleting.contains(&m.id)
+                            && !self.workspace.is_deleting(&m.id)
                     })
                     .map(|m| m.id.clone())
             });
-        self.worktrees = snapshot.worktrees;
-        self.project_hidden = snapshot.hidden;
-        self.merge_sessions(revision, snapshot.saved);
+        let live = self.live_unsaved_sessions();
+        self.workspace.apply_snapshot(
+            revision,
+            snapshot.saved,
+            snapshot.worktrees,
+            snapshot.hidden,
+            live,
+        );
         if std::mem::take(&mut self.session_io.startup) {
             let cwd = self.conv().cwd.clone();
             self.unhide_project(&cwd, cx);
-            if let Some(info) = self.worktrees.info(&cwd)
+            if let Some(info) = self.workspace.worktrees().info(&cwd)
                 && let Some(id) = self.chat_of(&info.key, false)
             {
                 self.request_history(&id, cx);
@@ -169,7 +174,7 @@ impl AgentexApp {
             return;
         }
         self.session_io.reading = true;
-        let revision = self.titles.revision();
+        let revision = self.workspace.title_revision();
         let id = id.to_owned();
         let task = cx.background_executor().spawn(async move {
             let result = Session::load(&id);
@@ -183,7 +188,7 @@ impl AgentexApp {
                     return;
                 };
                 // An inactive rename can replace the file during this read.
-                if wanted != id || revision != app.titles.revision() {
+                if wanted != id || revision != app.workspace.title_revision() {
                     app.request_history(&wanted, cx);
                     return;
                 }

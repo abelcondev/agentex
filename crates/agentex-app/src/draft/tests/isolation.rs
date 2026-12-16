@@ -197,7 +197,7 @@ fn failed_rename_reports_to_its_owner_even_after_switching(cx: &mut TestAppConte
         });
         t.draw(cx);
         t.app.read_with(cx, |app, _| {
-            assert!(!app.titles.pending(&a));
+            assert!(!app.workspace.title_pending(&a));
             let owner = if park {
                 assert_eq!(app.conv().session_id, b);
                 assert!(!app.conv().items.iter().any(|i| matches!(i, Item::Error(_))));
@@ -513,7 +513,7 @@ fn deleted_chats_drop_late_events_without_touching_active_or_inbox(cx: &mut Test
         app.dispatch(ta, AgentEvent::TextDelta("ghost".into()), cx);
         app.dispatch(ta, late_bg_perm, cx);
         app.dispatch(ta, AgentEvent::TurnEnded, cx);
-        assert!(app.inbox.unread(&a).is_none());
+        assert!(app.notifications.unread(&a).is_none());
         assert!(app.conv().pending.is_empty());
     });
     assert_eq!(
@@ -535,7 +535,7 @@ fn deleted_chats_drop_late_events_without_touching_active_or_inbox(cx: &mut Test
         assert_eq!(app.conv().token, replacement_token);
         assert!(app.conv().items.is_empty());
         assert!(app.conv().pending.is_empty());
-        assert!(app.inbox.unread(&b).is_none());
+        assert!(app.notifications.unread(&b).is_none());
     });
     assert_eq!(
         late_active_rx.try_recv(),
@@ -560,7 +560,7 @@ fn background_notifications_preserve_inbox_while_restricting_window_effects(
         // changing the active conversation's state.
         app.dispatch(ta, perm, cx);
         assert_eq!(
-            app.inbox.unread(&a),
+            app.notifications.unread(&a),
             Some(crate::attention::Status::Question)
         );
         assert!(!app.conv().focus_permission);
@@ -570,7 +570,7 @@ fn background_notifications_preserve_inbox_while_restricting_window_effects(
         // Active chat finishing while visible does not create an unread notice.
         app.dispatch(tb, AgentEvent::TextDelta("done active".into()), cx);
         app.dispatch(tb, AgentEvent::TurnEnded, cx);
-        assert!(app.inbox.unread(&b).is_none());
+        assert!(app.notifications.unread(&b).is_none());
     });
 
     // Background chat finishing a normal turn creates a Done inbox notice.
@@ -580,7 +580,10 @@ fn background_notifications_preserve_inbox_while_restricting_window_effects(
     t.app.update(cx, |app, cx| {
         app.dispatch(tc, AgentEvent::TextDelta("done bg".into()), cx);
         app.dispatch(tc, AgentEvent::TurnEnded, cx);
-        assert_eq!(app.inbox.unread(&c), Some(crate::attention::Status::Done));
+        assert_eq!(
+            app.notifications.unread(&c),
+            Some(crate::attention::Status::Done)
+        );
     });
     assert_eq!(t.composer(cx), held("active draft", &[]));
 }

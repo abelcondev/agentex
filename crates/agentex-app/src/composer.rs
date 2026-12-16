@@ -863,13 +863,15 @@ impl AgentexApp {
             return Some("Code changes go to a chat with its own worktree".into());
         }
         if let Some(w) = self
-            .worktrees
+            .workspace
+            .worktrees()
             .linked(&self.conv().cwd)
             .filter(|w| !w.branch.is_empty())
         {
             return Some(format!("Edits land on {} in this worktree", w.branch));
         }
-        self.worktrees
+        self.workspace
+            .worktrees()
             .info(&self.conv().cwd)
             .and_then(|f| f.branch.clone())
             .filter(|b| !b.is_empty())

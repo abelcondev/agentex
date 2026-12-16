@@ -249,7 +249,7 @@ impl AgentexApp {
     ) -> AnyElement {
         let p = style::palette(cx);
         // Its chat, unless it was deleted (with its worktree) since.
-        let live = self.sessions.iter().any(|m| m.id == started.session_id);
+        let live = self.workspace.is_saved(&started.session_id);
         let id = started.session_id.clone();
         let name = if started.title.is_empty() {
             started.branch.clone()

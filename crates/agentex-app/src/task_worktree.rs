@@ -47,11 +47,7 @@ impl AgentexApp {
     /// The project a new worktree task branches from: `project`, else the
     /// open conversation's, as its main checkout when it is a worktree.
     fn task_project(&self, project: Option<PathBuf>) -> PathBuf {
-        project.unwrap_or_else(|| {
-            self.worktrees
-                .info(&self.conv().cwd)
-                .map_or_else(|| self.conv().cwd.clone(), |f| f.project_cwd.clone())
-        })
+        project.unwrap_or_else(|| self.workspace.project_cwd(&self.conv().cwd))
     }
 
     /// The open conversation's "New worktree" choice, to name its branch.
@@ -225,7 +221,7 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let draft = self.worktree_draft().filter(|_| pick);
-        let linked = self.worktrees.linked(&self.conv().cwd);
+        let linked = self.workspace.worktrees().linked(&self.conv().cwd);
         let worktree = draft.is_some() || linked.is_some();
         let branch = match (draft, &linked) {
             (Some(_), _) => Some("new branch".to_string()),
@@ -236,7 +232,8 @@ impl AgentexApp {
                 .as_ref()
                 .and_then(|(cwd, h)| (cwd == &self.conv().cwd).then(|| h.branch.clone()))
                 .or_else(|| {
-                    self.worktrees
+                    self.workspace
+                        .worktrees()
                         .info(&self.conv().cwd)
                         .and_then(|f| f.branch.clone())
                 }),
@@ -417,11 +414,8 @@ impl AgentexApp {
     ) {
         // As `new_task_in`, but the worktree is not remembered as the folder
         // to open next time: it goes when the task ends.
-        if self.is_saved(&self.conv().session_id) {
-            let id = self.conv().session_id.clone();
-            self.nav_back.push(id);
-            self.nav_forward.clear();
-        }
+        let cur = self.conv().session_id.clone();
+        self.workspace.record_new_task_visit(&cur);
         // On the model the fresh chat's composer showed: the Issues pane may
         // have picked it for this chat alone.
         let provider = self.conv().provider.clone();
@@ -446,7 +440,10 @@ impl AgentexApp {
     /// Whether `cwd` is a task worktree that can be ended: a linked worktree
     /// still on disk.
     pub(crate) fn can_end_task(&self, cwd: &Path) -> bool {
-        self.worktrees.linked(cwd).is_some_and(|w| w.exists)
+        self.workspace
+            .worktrees()
+            .linked(cwd)
+            .is_some_and(|w| w.exists)
     }
 
     /// Whether ending the task in `cwd` is being checked or done.
@@ -563,7 +560,8 @@ impl AgentexApp {
     fn ending_of(&self, cwd: PathBuf, chat: String) -> Ending {
         let key = self.folder_key(&cwd);
         let older = self
-            .sessions
+            .workspace
+            .sessions()
             .iter()
             .filter(|s| s.id != chat && self.folder_key(&s.cwd) == key)
             .count();
@@ -577,9 +575,7 @@ impl AgentexApp {
 
     /// A folder's identity, as the worktree map knows it.
     fn folder_key(&self, cwd: &Path) -> PathBuf {
-        self.worktrees
-            .info(cwd)
-            .map_or_else(|| worktree::path_key(cwd), |f| f.key.clone())
+        self.workspace.folder_key(cwd)
     }
 
     fn end_task_dialog(
@@ -721,7 +717,8 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) {
         let project = self
-            .worktrees
+            .workspace
+            .worktrees()
             .info(&ending.cwd)
             .map_or_else(|| check.main.clone(), |f| f.project_cwd.clone());
         let open = self.conv().session_id == ending.chat;

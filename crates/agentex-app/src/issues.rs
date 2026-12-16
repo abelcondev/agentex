@@ -670,7 +670,7 @@ impl AgentexApp {
     /// The project `cwd` belongs to: its main checkout, and that checkout's
     /// identity.
     pub(crate) fn chat_project_for(&self, cwd: &Path) -> (PathBuf, PathBuf) {
-        match self.worktrees.info(cwd) {
+        match self.workspace.worktrees().info(cwd) {
             Some(f) => (f.project_cwd.clone(), f.project_key.clone()),
             None => (cwd.to_path_buf(), crate::worktree::path_key(cwd)),
         }
@@ -697,7 +697,12 @@ impl AgentexApp {
                 .flat_map(|g| &g.rows)
                 .filter(|r| !r.placeholder)
                 .filter_map(|r| {
-                    let linked = self.worktrees.info(&r.meta.cwd)?.linked.as_ref()?;
+                    let linked = self
+                        .workspace
+                        .worktrees()
+                        .info(&r.meta.cwd)?
+                        .linked
+                        .as_ref()?;
                     linked.exists.then_some((
                         r.meta.id.as_str(),
                         r.meta.title.as_str(),
@@ -712,7 +717,8 @@ impl AgentexApp {
                 .find(|r| r.meta.id == id)?
                 .meta;
             let branch = self
-                .worktrees
+                .workspace
+                .worktrees()
                 .info(&meta.cwd)?
                 .linked
                 .as_ref()?
