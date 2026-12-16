@@ -662,7 +662,6 @@ impl AgentexApp {
         );
     }
 
-    #[cfg(test)]
     fn dispatch(&mut self, token: u64, ev: AgentEvent, cx: &mut Context<Self>) {
         self.dispatch_batch(token, vec![ev], cx);
     }
