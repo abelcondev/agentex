@@ -434,6 +434,48 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_parked_batch_keeps_its_text_notification_and_approval(cx: &mut TestAppContext) {
+        use agentex_core::{AgentEvent::*, Decision};
+        let (t, cx) = Fixture::open(cx);
+        let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
+        t.go(&a, cx);
+        t.app.update(cx, |app, _| app.running = true);
+        t.go(&b, cx);
+
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        t.app.update(cx, |app, cx| {
+            let token = app.parked(&a).unwrap().token;
+            app.dispatch_batch(
+                token,
+                vec![
+                    TextDelta("final text".into()),
+                    PermissionRequest {
+                        tool: "bash".into(),
+                        summary: "test".into(),
+                        diff: None,
+                        allow_always: false,
+                        project_rules: vec![],
+                        reply,
+                    },
+                ],
+                cx,
+            );
+            assert!(app.pending.is_empty());
+            assert_eq!(
+                app.inbox.unread(&a),
+                Some(crate::attention::Status::Question)
+            );
+        });
+        t.go(&a, cx);
+        t.app.update_in(cx, |app, window, cx| {
+            assert!(matches!(app.items.last(), Some(crate::Item::Assistant { text, .. }) if text == "final text"));
+            assert!(!app.pending.front().unwrap().allow_always);
+            app.respond(Decision::Allow, window, cx);
+        });
+        assert_eq!(answer.try_recv().unwrap(), Decision::Allow);
+    }
+
+    #[gpui_kit::test]
     fn a_parked_chat_keeps_its_draft(cx: &mut TestAppContext) {
         let (t, cx) = Fixture::open(cx);
         let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));

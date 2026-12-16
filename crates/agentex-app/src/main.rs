@@ -21,6 +21,7 @@ mod side;
 mod sidebar;
 mod snapshot;
 mod status_card;
+mod streaming;
 mod style;
 mod subagents;
 mod task_worktree;
@@ -606,13 +607,20 @@ impl AgentexApp {
     ) -> (SessionHandle, Task<()>) {
         let (session, mut rx) = SessionHandle::spawn(rt, agent);
         let task = cx.spawn(async move |this, cx| {
-            while let Some(ev) = rx.recv().await {
+            let executor = cx.background_executor().clone();
+            while let Some(batch) = streaming::receive(&mut rx, || async {
+                executor.timer(streaming::INTERVAL).await
+            })
+            .await
+            {
                 if this
-                    .update(cx, |this, cx| this.dispatch(token, ev, cx))
+                    .update(cx, |this, cx| this.dispatch_batch(token, batch, cx))
                     .is_err()
                 {
                     break;
                 }
+                // Give input and other conversations a turn even under a backlog.
+                tokio::task::yield_now().await;
             }
         });
         (session, task)
@@ -654,18 +662,22 @@ impl AgentexApp {
         );
     }
 
-    /// Hands an event to the conversation it came from: the open one, or a
-    /// parked one, swapped in just for it.
     fn dispatch(&mut self, token: u64, ev: AgentEvent, cx: &mut Context<Self>) {
+        self.dispatch_batch(token, vec![ev], cx);
+    }
+
+    /// Hands an ordered batch to the conversation it came from: the open one, or a
+    /// parked one, swapped in just for it.
+    fn dispatch_batch(&mut self, token: u64, batch: Vec<AgentEvent>, cx: &mut Context<Self>) {
         if token == self.token {
-            return self.on_event(ev, true, cx);
+            return self.on_batch(batch, true, cx);
         }
         let Some(at) = self.parked.iter().position(|c| c.token == token) else {
             return;
         };
         let mut c = self.parked.swap_remove(at);
         self.swap_conv(&mut c);
-        self.on_event(ev, false, cx);
+        self.on_batch(batch, false, cx);
         self.swap_conv(&mut c);
         self.parked.push(c);
     }
@@ -1201,17 +1213,27 @@ impl AgentexApp {
         }
     }
 
-    /// Applies an event to the open conversation's state. `open` is false for
+    /// Applies a batch to the open conversation's state. `open` is false for
     /// a parked one swapped in: the view on screen is another's, so it keeps
     /// its scroll, composer and side pane.
-    fn on_event(&mut self, ev: AgentEvent, open: bool, cx: &mut Context<Self>) {
+    fn on_batch(&mut self, batch: Vec<AgentEvent>, open: bool, cx: &mut Context<Self>) {
         let follow = open && at_bottom(&self.scroll);
+        let mut redraw = open;
+        for ev in batch {
+            redraw |= self.on_event(ev, open, cx);
+        }
+        if follow {
+            self.scroll.scroll_to_bottom();
+        }
+        if redraw {
+            cx.notify();
+        }
+    }
+
+    /// Returns whether anything outside the transcript may need a redraw.
+    fn on_event(&mut self, ev: AgentEvent, open: bool, cx: &mut Context<Self>) -> bool {
+        let mut restate = !streaming::is_delta(&ev);
         let ended = matches!(ev, AgentEvent::TurnEnded);
-        // Streamed text and output change no task's state.
-        let restate = !matches!(
-            ev,
-            AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) | AgentEvent::ToolOutput { .. }
-        );
         let mut live = transcript::Live {
             running: self.running,
             failed: self.turn_failed,
@@ -1222,7 +1244,9 @@ impl AgentexApp {
             (live.running, live.failed, live.started);
         // A mode switch may have answered a card: the call goes on.
         if !self.pending.is_empty() {
+            let before = self.pending.len();
             self.drop_answered_cards();
+            restate |= self.pending.len() != before;
         }
         match ev {
             AgentEvent::TurnStarted => self.note_turn(true),
@@ -1456,10 +1480,7 @@ impl AgentexApp {
             self.turn_ended_unseen(open, cx);
             self.refresh_prs(cx);
         }
-        if follow {
-            self.scroll.scroll_to_bottom();
-        }
-        cx.notify();
+        restate
     }
 
     /// Whether the user sees the conversation an event is for: it's the open
