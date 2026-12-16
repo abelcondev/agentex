@@ -2,10 +2,17 @@
 # Each test process gets an empty store, including when run from a configured shell.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+profile=release
+test=perf::baseline
 case "${1:-}" in
   "") sizes=(50 200 1000) ;;
   --manual) sizes=(200) ;;
-  *) echo "usage: scripts/perf.sh [--manual]" >&2; exit 2 ;;
+  --smoke|--soak)
+    sizes=(1000)
+    test=perf::stress
+    export AGENTEX_PERF_MODE="$1"
+    if [[ $1 == --smoke ]]; then profile=test; fi ;;
+  *) echo "usage: scripts/perf.sh [--manual|--smoke|--soak]" >&2; exit 2 ;;
 esac
 
 root=$(mktemp -d "${TMPDIR:-/tmp}/agentex-perf.XXXXXXXX")
@@ -24,8 +31,9 @@ CONFIG
 
 for size in "${sizes[@]}"; do
   export AGENTEX_PERF_SIZE="$size" AGENTEX_DATA_DIR="$root/data-$size"
-  cargo test --locked --release -p agentex-app --bin agentex-app perf::baseline -- \
-    --exact --ignored --nocapture
+  cargo test --locked --profile "$profile" -p agentex-app --bin agentex-app "$test" -- \
+    --exact --ignored --nocapture --color never | tee "$root/result"
+  grep -q "^test result: ok. 1 passed" "$root/result"
 done
 if [[ ${1:-} == --manual ]]; then
   cargo run --locked --release -p agentex-app -- "$root/project"

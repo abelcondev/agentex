@@ -62,5 +62,7 @@ run build  cargo build -p agentex-app --all-targets --locked
 run clippy cargo clippy -p agentex-app --all-targets --locked -- -D warnings
 run test   cargo test -p agentex-app --locked
 
-post success "fmt, build, clippy -D warnings, test passed for agentex-app"
+run stress scripts/perf.sh --smoke
+
+post success "fmt, build, clippy -D warnings, test and stress passed for agentex-app"
 echo "app-check: passed"
