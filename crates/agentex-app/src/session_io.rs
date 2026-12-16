@@ -5,7 +5,8 @@ use std::collections::HashSet;
 
 #[derive(Default)]
 pub(super) struct SessionIo {
-    scanning: bool,
+    // The scan owns the index until it returns. Only the worker accesses it.
+    scanner: Option<Scanner>,
     dirty: bool,
     startup: bool,
     prompt: Option<String>,
@@ -22,6 +23,7 @@ impl SessionIo {
     pub(super) fn startup(prompt: Option<String>) -> Self {
         Self {
             startup: true,
+            scanner: Some(Scanner::default()),
             prompt,
             ..Default::default()
         }
@@ -47,7 +49,7 @@ impl SessionIo {
 }
 
 #[derive(Default)]
-struct Scanner;
+struct Scanner(session::SessionIndex);
 
 struct Snapshot {
     saved: Vec<SessionMeta>,
@@ -57,7 +59,7 @@ struct Snapshot {
 
 impl Scanner {
     fn scan(&mut self, mut folders: Vec<PathBuf>, hidden: Vec<PathBuf>) -> Snapshot {
-        let saved = session::list(None);
+        let saved = self.0.refresh();
         folders.extend(saved.iter().map(|m| m.cwd.clone()));
         let mut worktrees = worktree::WorktreeMap::default();
         worktrees.refresh(folders.iter().cloned());
@@ -85,12 +87,11 @@ impl AgentexApp {
         // First turns must be selectable even before the worker starts.
         let list = std::mem::take(&mut self.sessions);
         self.merge_sessions(list);
-        if self.session_io.scanning {
+        let Some(scanner) = self.session_io.scanner.take() else {
             self.session_io.dirty = true;
             return;
-        }
-        self.session_io.scanning = true;
-        self.scan_sessions(Scanner, cx);
+        };
+        self.scan_sessions(scanner, cx);
     }
 
     fn scan_sessions(&mut self, mut scanner: Scanner, cx: &mut Context<Self>) {
@@ -110,7 +111,7 @@ impl AgentexApp {
                     app.scan_sessions(scanner, cx);
                     return;
                 }
-                app.session_io.scanning = false;
+                app.session_io.scanner = Some(scanner);
                 app.apply_snapshot(snapshot, cx);
                 cx.notify();
             });
