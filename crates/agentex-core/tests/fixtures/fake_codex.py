@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""A stand-in for `codex app-server` (v2 JSON-RPC 2.0 over stdio), for tests.
+
+Also handles `--version` and `login status` so `codex::status` can be tested.
+Every JSON-RPC message received is appended to `calls.jsonl` in the working
+directory. Threads are `th1`, `th2`...; `thread/resume` of `gone` fails, and
+a `signed-out` file makes `account/read` report no account.
+"""
+import json
+import os
+import sys
+
+if len(sys.argv) >= 2 and sys.argv[1] == "--version":
+    print("codex-cli 0.178.0")
+    sys.exit(0)
+
+if len(sys.argv) >= 3 and sys.argv[1] == "login" and sys.argv[2] == "status":
+    if os.path.exists("signed-out"):
+        print("Not logged in")
+        sys.exit(1)
+    print("Logged in using ChatGPT")
+    sys.exit(0)
+
+threads = 0
+turns = 0
+req_counter = 0
+total_in = 0
+total_out = 0
+total_cached = 0
+
+
+def log(msg):
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calls.jsonl")
+    with open(path, "a") as f:
+        f.write(json.dumps(msg) + "\n")
+
+
+def send(msg):
+    msg["jsonrpc"] = "2.0"
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    msg = json.loads(line)
+    log(msg)
+    return msg
+
+
+def notify(method, params):
+    send({"method": method, "params": params})
+
+
+def server_request(method, params):
+    global req_counter
+    req_counter += 1
+    rid = f"srv-{req_counter}"
+    send({"id": rid, "method": method, "params": params})
+    while True:
+        msg = read()
+        if msg.get("id") == rid and "method" not in msg:
+            return msg.get("result", {})
+
+
+def run_command(tid, turn_id, item_id, cmd):
+    item = {
+        "id": item_id,
+        "type": "commandExecution",
+        "command": cmd,
+        "cwd": os.getcwd(),
+        "status": "inProgress",
+        "commandActions": [],
+    }
+    notify("item/started", {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": item})
+    res = server_request("item/commandExecution/requestApproval", {
+        "threadId": tid,
+        "turnId": turn_id,
+        "itemId": item_id,
+        "command": cmd,
+        "cwd": os.getcwd(),
+        "startedAtMs": 1,
+    })
+    decision = res.get("decision", "decline")
+    approved = decision in ("accept", "acceptForSession")
+    if approved:
+        notify("item/commandExecution/outputDelta", {
+            "threadId": tid, "turnId": turn_id, "itemId": item_id, "delta": f"ran {cmd}\n",
+        })
+        done = dict(item, status="completed", exitCode=0, aggregatedOutput=f"ran {cmd}")
+    else:
+        done = dict(item, status="declined", exitCode=1, aggregatedOutput="")
+    notify("item/completed", {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": done})
+
+
+def run_file_change(tid, turn_id, item_id, path="notes.txt"):
+    changes = [{
+        "path": path,
+        "kind": {"type": "update", "move_path": None},
+        "diff": f"--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-old\n+new\n",
+    }]
+    item = {
+        "id": item_id,
+        "type": "fileChange",
+        "changes": changes,
+        "status": "inProgress",
+    }
+    notify("item/started", {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": item})
+    res = server_request("item/fileChange/requestApproval", {
+        "threadId": tid,
+        "turnId": turn_id,
+        "itemId": item_id,
+        "startedAtMs": 1,
+    })
+    decision = res.get("decision", "decline")
+    approved = decision in ("accept", "acceptForSession")
+    if approved:
+        notify("item/fileChange/outputDelta", {
+            "threadId": tid, "turnId": turn_id, "itemId": item_id, "delta": f"patched {path}\n",
+        })
+        done = dict(item, status="completed")
+    else:
+        done = dict(item, status="declined")
+    notify("item/completed", {"threadId": tid, "turnId": turn_id, "completedAtMs": 2, "item": done})
+
+
+def emit_usage(tid, turn_id):
+    global total_in, total_out, total_cached
+    total_in += 10
+    total_out += 5
+    total_cached += 90
+    notify("thread/tokenUsage/updated", {
+        "threadId": tid,
+        "turnId": turn_id,
+        "tokenUsage": {
+            "modelContextWindow": 400000,
+            "last": {
+                "inputTokens": 1234,
+                "cachedInputTokens": 90,
+                "outputTokens": 5,
+                "reasoningOutputTokens": 0,
+                "totalTokens": 1239,
+            },
+            "total": {
+                "inputTokens": total_in,
+                "cachedInputTokens": total_cached,
+                "outputTokens": total_out,
+                "reasoningOutputTokens": 0,
+                "totalTokens": total_in + total_out,
+            },
+        },
+    })
+
+
+while True:
+    msg = read()
+    method, rid, params = msg.get("method"), msg.get("id"), msg.get("params", {}) or {}
+    if method == "initialize":
+        send({"id": rid, "result": {"userAgent": "fake-codex/0.178.0"}})
+    elif method == "initialized":
+        pass
+    elif method == "account/read":
+        if os.path.exists("signed-out"):
+            send({"id": rid, "result": {"account": None, "requiresOpenaiAuth": True}})
+        else:
+            send({"id": rid, "result": {
+                "account": {"type": "chatgpt", "email": "dev@example.com", "planType": "plus"},
+                "requiresOpenaiAuth": True,
+            }})
+    elif method == "model/list":
+        cursor = params.get("cursor")
+        if not cursor:
+            send({"id": rid, "result": {
+                "data": [
+                    {
+                        "id": "gpt-5.4",
+                        "model": "gpt-5.4",
+                        "displayName": "GPT-5.4",
+                        "description": "Flagship coding model",
+                        "hidden": False,
+                        "isDefault": True,
+                        "defaultReasoningEffort": "medium",
+                        "supportedReasoningEfforts": [
+                            {"reasoningEffort": "low", "description": "Fast"},
+                            {"reasoningEffort": "high", "description": "Deep"},
+                        ],
+                    },
+                    {
+                        "id": "secret",
+                        "model": "secret",
+                        "displayName": "Secret",
+                        "description": "",
+                        "hidden": True,
+                        "isDefault": False,
+                        "defaultReasoningEffort": "medium",
+                        "supportedReasoningEfforts": [],
+                    },
+                ],
+                "nextCursor": "page-2",
+            }})
+        else:
+            send({"id": rid, "result": {
+                "data": [
+                    {
+                        "id": "gpt-5.3-codex",
+                        "model": "gpt-5.3-codex",
+                        "displayName": "GPT-5.3 Codex",
+                        "description": "Codex model",
+                        "hidden": False,
+                        "isDefault": False,
+                        "defaultReasoningEffort": "high",
+                        "supportedReasoningEfforts": [],
+                    }
+                ],
+                "nextCursor": None,
+            }})
+    elif method == "thread/start":
+        threads += 1
+        tid = f"th{threads}"
+        send({"id": rid, "result": {
+            "thread": {"id": tid},
+            "model": params.get("model") or "gpt-5.4",
+            "modelProvider": "openai",
+            "cwd": params.get("cwd") or os.getcwd(),
+            "approvalPolicy": params.get("approvalPolicy") or "untrusted",
+            "approvalsReviewer": "user",
+            "sandbox": {"type": "workspaceWrite"},
+        }})
+    elif method == "thread/resume":
+        tid = params["threadId"]
+        if tid == "gone":
+            send({"id": rid, "error": {"code": -32603, "message": "thread not found"}})
+            continue
+        send({"id": rid, "result": {
+            "thread": {"id": tid},
+            "model": params.get("model") or "gpt-5.4",
+            "modelProvider": "openai",
+            "cwd": params.get("cwd") or os.getcwd(),
+            "approvalPolicy": params.get("approvalPolicy") or "untrusted",
+            "approvalsReviewer": "user",
+            "sandbox": {"type": "workspaceWrite"},
+        }})
+    elif method == "thread/compact/start":
+        tid = params["threadId"]
+        notify("thread/compacted", {"threadId": tid, "turnId": "compact-1"})
+        send({"id": rid, "result": {}})
+    elif method == "turn/start":
+        turns += 1
+        tid = params["threadId"]
+        turn_id = f"turn-{turns}"
+        inputs = params.get("input", [])
+        text = next((i.get("text", "") for i in inputs if i.get("type") == "text"), "")
+        send({"id": rid, "result": {"turn": {"id": turn_id, "items": [], "status": "inProgress"}}})
+        notify("turn/started", {"threadId": tid, "turn": {"id": turn_id, "items": [], "status": "inProgress"}})
+
+        if text.startswith("slow"):
+            notify("item/agentMessage/delta", {
+                "threadId": tid, "turnId": turn_id, "itemId": f"m{turns}", "delta": "started",
+            })
+            while True:
+                m = read()
+                if m.get("method") == "turn/interrupt":
+                    send({"id": m["id"], "result": {}})
+                    break
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "interrupted"},
+            })
+        elif text.startswith("plan"):
+            notify("turn/plan/updated", {
+                "threadId": tid,
+                "turnId": turn_id,
+                "explanation": "Two steps",
+                "plan": [
+                    {"step": "inspect", "status": "completed"},
+                    {"step": "implement", "status": "inProgress"},
+                ],
+            })
+            notify("item/agentMessage/delta", {
+                "threadId": tid, "turnId": turn_id, "itemId": f"m{turns}", "delta": "plan ready",
+            })
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "completed"},
+            })
+        elif text.startswith("ask"):
+            res = server_request("item/tool/requestUserInput", {
+                "threadId": tid,
+                "turnId": turn_id,
+                "itemId": f"q{turns}",
+                "isBlocking": True,
+                "questions": [{
+                    "id": "approach",
+                    "header": "Approach",
+                    "question": "Which approach?",
+                    "options": [
+                        {"label": "Fast", "description": "Quickest path"},
+                        {"label": "Safe", "description": "Extra checks"},
+                    ],
+                }],
+            })
+            picked = res.get("answers", {}).get("approach", {}).get("answers", [])
+            reply_text = f"chose:{','.join(picked)}"
+            notify("item/agentMessage/delta", {
+                "threadId": tid, "turnId": turn_id, "itemId": f"m{turns}", "delta": reply_text,
+            })
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "completed"},
+            })
+        elif text.startswith("perms"):
+            res = server_request("item/permissions/requestApproval", {
+                "threadId": tid,
+                "turnId": turn_id,
+                "itemId": f"perm{turns}",
+                "cwd": os.getcwd(),
+                "reason": "Need network access",
+                "startedAtMs": 1,
+                "permissions": {"network": {"enabled": True}},
+            })
+            granted = bool(res.get("permissions", {}).get("network", {}).get("enabled"))
+            notify("item/agentMessage/delta", {
+                "threadId": tid,
+                "turnId": turn_id,
+                "itemId": f"m{turns}",
+                "delta": "perms:granted" if granted else "perms:denied",
+            })
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "completed"},
+            })
+        elif text.startswith("edit"):
+            run_file_change(tid, turn_id, f"fc{turns}")
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "completed"},
+            })
+        elif text.startswith("push"):
+            run_command(tid, turn_id, f"cmd{turns}", "git push --force origin main")
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "completed"},
+            })
+        elif text.startswith("ls"):
+            run_command(tid, turn_id, f"cmd{turns}", "ls")
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "completed"},
+            })
+        else:
+            notify("item/reasoning/summaryTextDelta", {
+                "threadId": tid, "turnId": turn_id, "itemId": f"r{turns}", "summaryIndex": 0, "delta": "hmm",
+            })
+            notify("item/agentMessage/delta", {
+                "threadId": tid, "turnId": turn_id, "itemId": f"m{turns}", "delta": "on ",
+            })
+            notify("item/agentMessage/delta", {
+                "threadId": tid, "turnId": turn_id, "itemId": f"m{turns}", "delta": "it",
+            })
+            run_command(tid, turn_id, f"cmd{turns}", "rm -rf build")
+            mcp_id = f"mcp{turns}"
+            mcp_item = {
+                "id": mcp_id,
+                "type": "mcpToolCall",
+                "server": "docs",
+                "tool": "search",
+                "arguments": {"q": "codex"},
+                "status": "inProgress",
+            }
+            notify("item/started", {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": mcp_item})
+            notify("item/mcpToolCall/progress", {
+                "threadId": tid, "turnId": turn_id, "itemId": mcp_id, "message": "searching",
+            })
+            notify("item/completed", {
+                "threadId": tid,
+                "turnId": turn_id,
+                "completedAtMs": 2,
+                "item": dict(mcp_item, status="completed", result={"content": [{"type": "text", "text": "found"}]}),
+            })
+            emit_usage(tid, turn_id)
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "completed"},
+            })

@@ -87,7 +87,7 @@ pub async fn complete(
         let result = match cfg.api {
             ApiKind::Anthropic => anthropic::complete(http, cfg, req, on_event, cancel).await,
             ApiKind::Openai => openai::complete(http, cfg, req, on_event, cancel).await,
-            ApiKind::ClaudeCode | ApiKind::Antigravity => Err(anyhow::anyhow!(
+            ApiKind::ClaudeCode | ApiKind::Antigravity | ApiKind::Codex => Err(anyhow::anyhow!(
                 "{} runs its own requests; this needs an API provider",
                 cfg.name
             )),

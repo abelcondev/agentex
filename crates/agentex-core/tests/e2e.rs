@@ -6148,3 +6148,363 @@ async fn antigravity_signed_out_says_how_to_sign_in() {
         "{errors:?}"
     );
 }
+
+/// A Codex session on the fake `codex app-server` of `fixtures/fake_codex.py`.
+fn fake_codex(dir: &TempDir) -> Agent {
+    use std::os::unix::fs::PermissionsExt;
+    isolate_sessions();
+    let path = dir.path().join("fake-codex");
+    std::fs::write(&path, include_str!("fixtures/fake_codex.py")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cfg = ProviderConfig::new("codex", ApiKind::Codex, path.to_str().unwrap(), "default");
+    Agent::new(cfg, dir.path().to_path_buf())
+}
+
+/// What the fake `codex` was sent, as `method` → params, in order.
+fn codex_calls(dir: &TempDir) -> Vec<(String, Value)> {
+    std::fs::read_to_string(dir.path().join("calls.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter_map(|m| Some((m["method"].as_str()?.to_string(), m["params"].clone())))
+        .collect()
+}
+
+/// Runs `prompt` on Codex, answering permission requests with `decision` and
+/// user-input questions with `answer`.
+async fn codex_turn(
+    agent: &mut Agent,
+    prompt: &str,
+    decision: Decision,
+    answer: Option<&str>,
+    cancel: &CancellationToken,
+) -> (bool, Vec<String>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let stop = cancel.clone();
+    let answer = answer.map(String::from);
+    let seen = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let Some(d) = describe(&ev) {
+                seen.push(d);
+            }
+            match ev {
+                AgentEvent::PermissionRequest { reply, .. } => {
+                    let _ = reply.send(decision);
+                }
+                AgentEvent::Question {
+                    questions, reply, ..
+                } => {
+                    seen.push(format!("question:{}", questions[0].question));
+                    let _ = reply.send(vec![answer.clone()]);
+                }
+                AgentEvent::Notice(n) => seen.push(format!("notice:{n}")),
+                AgentEvent::Todos(todos) => {
+                    let list: Vec<String> = todos
+                        .into_iter()
+                        .map(|t| format!("{}={}", t.content, t.status))
+                        .collect();
+                    seen.push(format!("todos:{}", list.join(",")));
+                }
+                AgentEvent::TextDelta(t) if t == "started" => stop.cancel(),
+                _ => {}
+            }
+        }
+        seen
+    });
+    let ok = agent.run_turn(prompt, &tx, cancel).await;
+    drop(tx);
+    (ok, seen.await.unwrap())
+}
+
+#[tokio::test]
+async fn codex_engine_maps_events_approvals_and_usage() {
+    let dir = TempDir::new();
+    let mut agent = fake_codex(&dir);
+    agent.set_mode(Mode::Default);
+    let never = CancellationToken::new();
+
+    let (ok, seen) = codex_turn(&mut agent, "prompt 1", Decision::Allow, None, &never).await;
+    assert!(ok, "{seen:?}");
+    for want in [
+        "thinking:hmm",
+        "text:on ",
+        "text:it",
+        "call:bash:rm -rf build",
+        "ask:bash:rm -rf build",
+        "output:ran rm -rf build\n",
+        "ok:ran rm -rf build",
+        "call:mcp__docs__search:{\"q\":\"codex\"}",
+        "output:searching\n",
+        "ok:found",
+    ] {
+        assert!(seen.contains(&want.to_string()), "{want}: {seen:?}");
+    }
+
+    // Denying a command in Default mode declines it and reports the error.
+    let (ok, seen) = codex_turn(&mut agent, "prompt 2", Decision::Deny, None, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(
+        seen.contains(&"error:User denied permission.".to_string()),
+        "{seen:?}"
+    );
+
+    // One process and one thread served both turns, initialized with experimentalApi.
+    let calls = codex_calls(&dir);
+    assert_eq!(calls.iter().filter(|(m, _)| m == "initialize").count(), 1);
+    assert_eq!(calls.iter().filter(|(m, _)| m == "initialized").count(), 1);
+    assert_eq!(calls.iter().filter(|(m, _)| m == "thread/start").count(), 1);
+    let init = &calls.iter().find(|(m, _)| m == "initialize").unwrap().1;
+    assert_eq!(init["capabilities"]["experimentalApi"], json!(true));
+    assert_eq!(init["clientInfo"]["name"], json!("agentex"));
+
+    // Thread id, cumulative usage, context tokens, and context window are tracked.
+    assert_eq!(agent.to_session().engine_session.as_deref(), Some("th1"));
+    assert_eq!(agent.usage.input_tokens, 20);
+    assert_eq!(agent.usage.output_tokens, 10);
+    assert_eq!(agent.usage.cache_read_tokens, 180);
+    assert_eq!(agent.context_tokens, 1234);
+    assert_eq!(agent.context_window, Some(400_000));
+
+    // Model and effort overrides are passed on subsequent turn/start calls.
+    agent.provider.model = "gpt-5.3-codex".into();
+    agent.provider.effort = Some("high".into());
+    let (ok, _) = codex_turn(&mut agent, "ls", Decision::Allow, None, &never).await;
+    assert!(ok);
+    let last_turn = codex_calls(&dir)
+        .into_iter()
+        .rev()
+        .find(|(m, _)| m == "turn/start")
+        .unwrap()
+        .1;
+    assert_eq!(last_turn["model"], json!("gpt-5.3-codex"));
+    assert_eq!(last_turn["effort"], json!("high"));
+}
+
+#[tokio::test]
+async fn codex_permission_modes_and_file_approvals() {
+    let dir = TempDir::new();
+    let mut agent = fake_codex(&dir);
+    let never = CancellationToken::new();
+
+    // Default mode asks for file changes.
+    agent.set_mode(Mode::Default);
+    let (ok, seen) = codex_turn(&mut agent, "edit", Decision::Allow, None, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(seen.iter().any(|s| s.starts_with("ask:edit:")), "{seen:?}");
+    assert!(
+        seen.contains(&"ok:Updated notes.txt".to_string()),
+        "{seen:?}"
+    );
+
+    // AcceptEdits auto-approves file changes without prompting, but still asks for commands.
+    agent.set_mode(Mode::AcceptEdits);
+    let (ok, seen) = codex_turn(&mut agent, "edit", Decision::Deny, None, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
+    assert!(
+        seen.contains(&"ok:Updated notes.txt".to_string()),
+        "{seen:?}"
+    );
+    let (ok, seen) = codex_turn(&mut agent, "ls", Decision::Deny, None, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(
+        seen.iter().any(|s| s.starts_with("ask:bash:ls")),
+        "{seen:?}"
+    );
+
+    // Full access (Bypass) auto-approves normal commands, but still asks for destructive ones.
+    agent.set_mode(Mode::Bypass);
+    let (ok, seen) = codex_turn(&mut agent, "ls", Decision::Deny, None, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
+    assert!(seen.contains(&"ok:ran ls".to_string()), "{seen:?}");
+
+    let (ok, seen) = codex_turn(&mut agent, "push", Decision::Deny, None, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|s| s.starts_with("ask:bash:git push --force origin main")),
+        "{seen:?}"
+    );
+    assert!(
+        seen.contains(&"error:User denied permission.".to_string()),
+        "{seen:?}"
+    );
+
+    // Plan mode sends readOnly sandbox + plan collaborationMode and refuses edits.
+    agent.set_mode(Mode::Plan);
+    let (ok, seen) = codex_turn(&mut agent, "plan", Decision::Allow, None, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(
+        seen.contains(&"todos:inspect=completed,implement=in_progress".to_string()),
+        "{seen:?}"
+    );
+    let plan_turn = codex_calls(&dir)
+        .into_iter()
+        .rev()
+        .find(|(m, _)| m == "turn/start")
+        .unwrap()
+        .1;
+    assert_eq!(plan_turn["sandboxPolicy"]["type"], json!("readOnly"));
+    assert_eq!(plan_turn["collaborationMode"]["mode"], json!("plan"));
+
+    let (ok, seen) = codex_turn(&mut agent, "edit", Decision::Allow, None, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
+    assert!(seen.iter().any(|s| s.contains("plan mode")), "{seen:?}");
+}
+
+#[tokio::test]
+async fn codex_user_input_and_permissions_requests() {
+    let dir = TempDir::new();
+    let mut agent = fake_codex(&dir);
+    agent.set_mode(Mode::Default);
+    let never = CancellationToken::new();
+
+    // item/tool/requestUserInput maps to AgentEvent::Question and returns the answer.
+    let (ok, seen) = codex_turn(&mut agent, "ask", Decision::Allow, Some("Fast"), &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(
+        seen.contains(&"question:Which approach?".to_string()),
+        "{seen:?}"
+    );
+    assert!(seen.contains(&"text:chose:Fast".to_string()), "{seen:?}");
+
+    // item/permissions/requestApproval prompts in Default mode and respects Allow/Deny.
+    let (ok, seen) = codex_turn(&mut agent, "perms", Decision::Allow, None, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(
+        seen.iter().any(|s| s.starts_with("ask:permissions:")),
+        "{seen:?}"
+    );
+    assert!(seen.contains(&"text:perms:granted".to_string()), "{seen:?}");
+
+    let (ok, seen) = codex_turn(&mut agent, "perms", Decision::Deny, None, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(seen.contains(&"text:perms:denied".to_string()), "{seen:?}");
+}
+
+#[tokio::test]
+async fn codex_cancels_turn_and_compacts_on_same_process() {
+    let dir = TempDir::new();
+    let mut agent = fake_codex(&dir);
+    let cancel = CancellationToken::new();
+
+    let (ok, seen) = codex_turn(&mut agent, "slow", Decision::Allow, None, &cancel).await;
+    assert!(!ok, "{seen:?}");
+    assert!(
+        codex_calls(&dir).iter().any(|(m, _)| m == "turn/interrupt"),
+        "{:?}",
+        codex_calls(&dir)
+    );
+
+    // Same process handles compaction and subsequent turns.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assert!(
+        agent
+            .compact_codex(None, &tx, &CancellationToken::new())
+            .await
+    );
+    drop(tx);
+    let mut compacted = false;
+    while let Some(ev) = rx.recv().await {
+        if matches!(ev, AgentEvent::Notice(ref n) if n.contains("compacted")) {
+            compacted = true;
+        }
+    }
+    assert!(compacted);
+    assert!(
+        codex_calls(&dir)
+            .iter()
+            .any(|(m, _)| m == "thread/compact/start")
+    );
+    assert_eq!(
+        codex_calls(&dir)
+            .iter()
+            .filter(|(m, _)| m == "initialize")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn codex_resumes_saved_thread_or_falls_back_with_history() {
+    let dir = TempDir::new();
+    let mut agent = fake_codex(&dir);
+    let never = CancellationToken::new();
+    assert!(
+        codex_turn(&mut agent, "ls", Decision::Allow, None, &never)
+            .await
+            .0
+    );
+    let provider = agent.provider.clone();
+
+    // Reopening a saved session calls thread/resume with the saved thread id.
+    let mut session = agent.to_session();
+    let mut reopened = Agent::resume(session.clone(), provider.clone());
+    let (ok, _) = codex_turn(&mut reopened, "ls", Decision::Allow, None, &never).await;
+    assert!(ok);
+    assert!(
+        codex_calls(&dir)
+            .iter()
+            .any(|(m, p)| m == "thread/resume" && p["threadId"] == "th1")
+    );
+    assert_eq!(reopened.to_session().engine_session.as_deref(), Some("th1"));
+
+    // A lost thread falls back cleanly to a fresh thread with carried history.
+    session.engine_session = Some("gone".into());
+    let mut lost = Agent::resume(session, provider);
+    let (ok, seen) = codex_turn(&mut lost, "ls again", Decision::Allow, None, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(
+        seen.iter()
+            .any(|s| s.starts_with("notice:Codex could not reopen")),
+        "{seen:?}"
+    );
+    let last_turn = codex_calls(&dir)
+        .into_iter()
+        .rev()
+        .find(|(m, _)| m == "turn/start")
+        .unwrap()
+        .1;
+    let text = last_turn["input"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("ls again"), "{text}");
+    assert!(text.contains("This chat ran on another model"), "{text}");
+    assert_ne!(lost.to_session().engine_session.as_deref(), Some("gone"));
+}
+
+#[tokio::test]
+async fn codex_signed_out_and_model_list() {
+    let dir = TempDir::new();
+    let agent = fake_codex(&dir);
+    let program = agent.provider.base_url.clone();
+
+    // Paginated model/list discovers both pages and skips hidden models.
+    let models = agentex_core::codex::list_models(&program).await.unwrap();
+    let ids: Vec<&str> = models.iter().map(|m| m.value.as_str()).collect();
+    assert_eq!(ids, vec!["gpt-5.4", "gpt-5.3-codex"]);
+
+    // Signed-out account/read surfaces a clear sign-in hint.
+    std::fs::write(dir.path().join("signed-out"), "").unwrap();
+    let mut signed_out = fake_codex(&dir);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    assert!(
+        !signed_out
+            .run_turn("hi", &tx, &CancellationToken::new())
+            .await
+    );
+    drop(tx);
+    let mut errors = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        if let AgentEvent::Error(e) = ev {
+            errors.push(e);
+        }
+    }
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("not signed in") && e.contains("codex login")),
+        "{errors:?}"
+    );
+}

@@ -27,13 +27,20 @@ pub enum ApiKind {
     /// runs the loop and its own tools. `base_url` is the executable (`agy`
     /// when empty); no key.
     Antigravity,
+    /// The user's ChatGPT subscription through the official Codex CLI,
+    /// `codex app-server` (see [`crate::codex`]): Codex runs the loop and its
+    /// own tools. `base_url` is the executable (`codex` when empty); no key.
+    Codex,
 }
 
 impl ApiKind {
     /// Whether it is an engine: a CLI that runs the agent loop and its own
     /// tools on a subscription, rather than an API agentex calls.
     pub fn is_engine(self) -> bool {
-        matches!(self, ApiKind::ClaudeCode | ApiKind::Antigravity)
+        matches!(
+            self,
+            ApiKind::ClaudeCode | ApiKind::Antigravity | ApiKind::Codex
+        )
     }
 }
 
@@ -311,6 +318,7 @@ impl ProviderConfig {
             ApiKind::Openai => &["none", "minimal", "low", "medium", "high", "xhigh"],
             ApiKind::ClaudeCode => &["low", "medium", "high", "xhigh", "max"],
             ApiKind::Antigravity => &crate::antigravity::EFFORTS,
+            ApiKind::Codex => &crate::codex::EFFORTS,
         }
     }
 
@@ -414,6 +422,11 @@ fn presets() -> Vec<ProviderConfig> {
         ProviderConfig {
             context_window: 1_000_000,
             ..ProviderConfig::new("antigravity", ApiKind::Antigravity, "agy", "default")
+        },
+        // The user's ChatGPT subscription, through their own `codex` login.
+        ProviderConfig {
+            context_window: 400_000,
+            ..ProviderConfig::new("codex", ApiKind::Codex, "codex", "default")
         },
     ]
 }
@@ -647,6 +660,12 @@ impl ProviderConfig {
         }
         if self.api == ApiKind::Antigravity {
             return crate::antigravity::MODELS
+                .iter()
+                .map(|id| ModelEntry::new(id))
+                .collect();
+        }
+        if self.api == ApiKind::Codex {
+            return crate::codex::MODELS
                 .iter()
                 .map(|id| ModelEntry::new(id))
                 .collect();

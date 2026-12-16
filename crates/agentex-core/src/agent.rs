@@ -355,6 +355,8 @@ pub struct Agent {
     pub(crate) claude: Option<crate::claude_code::Engine>,
     /// The `agy acp` process of an Antigravity session, while it runs.
     pub(crate) agy: Option<crate::antigravity::Engine>,
+    /// The `codex app-server` process of a Codex session, while it runs.
+    pub(crate) codex: Option<crate::codex::Engine>,
     /// The MCP server that gives an engine's local chat start_worktree
     /// (see [`crate::bridge`]), once started.
     pub(crate) bridge: Option<crate::bridge::Bridge>,
@@ -456,6 +458,7 @@ impl Agent {
             memory: None,
             claude: None,
             agy: None,
+            codex: None,
             bridge: None,
             engine_session: None,
             claude_state: Default::default(),
@@ -552,6 +555,7 @@ impl Agent {
         if self.provider.api.is_engine() && provider.api != self.provider.api {
             self.claude = None;
             self.agy = None;
+            self.codex = None;
             self.engine_session = None;
             self.claude_state.background.clear();
         }
@@ -635,6 +639,7 @@ impl Agent {
         self.compacted_title.clear();
         self.claude = None;
         self.agy = None;
+        self.codex = None;
         self.engine_session = None;
     }
 
@@ -828,6 +833,9 @@ impl Agent {
         }
         if self.provider.api == crate::config::ApiKind::Antigravity {
             return self.run_antigravity(prompt, images, tx, cancel).await;
+        }
+        if self.provider.api == crate::config::ApiKind::Codex {
+            return self.run_codex(prompt, images, tx, cancel).await;
         }
         let _ = tx.send(AgentEvent::TurnStarted);
         if !images.is_empty() && !self.provider.supports_images() {
@@ -2733,6 +2741,7 @@ impl SessionHandle {
                         Command::Fork(_) | Command::Rewind { .. } => {
                             let engine = match agent.provider.api {
                                 crate::config::ApiKind::Antigravity => "Antigravity",
+                                crate::config::ApiKind::Codex => "Codex",
                                 _ => "Claude Code",
                             };
                             let _ = ev_tx.send(AgentEvent::Error(format!(
@@ -2749,14 +2758,30 @@ impl SessionHandle {
                             if stop.load(Ordering::SeqCst) {
                                 break;
                             }
-                            if agent.provider.api == crate::config::ApiKind::Antigravity {
-                                agent
-                                    .compact_antigravity(instructions.as_deref(), &ev_tx, &token)
-                                    .await;
-                            } else {
-                                agent
-                                    .compact_claude_code(instructions.as_deref(), &ev_tx, &token)
-                                    .await;
+                            match agent.provider.api {
+                                crate::config::ApiKind::Antigravity => {
+                                    agent
+                                        .compact_antigravity(
+                                            instructions.as_deref(),
+                                            &ev_tx,
+                                            &token,
+                                        )
+                                        .await;
+                                }
+                                crate::config::ApiKind::Codex => {
+                                    agent
+                                        .compact_codex(instructions.as_deref(), &ev_tx, &token)
+                                        .await;
+                                }
+                                _ => {
+                                    agent
+                                        .compact_claude_code(
+                                            instructions.as_deref(),
+                                            &ev_tx,
+                                            &token,
+                                        )
+                                        .await;
+                                }
                             }
                             continue;
                         }

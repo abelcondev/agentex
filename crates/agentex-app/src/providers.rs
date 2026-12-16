@@ -4,7 +4,7 @@
 //! keys to the Keychain.
 
 use agentex_core::{
-    Config, ProviderConfig, antigravity, claude_code,
+    Config, ProviderConfig, antigravity, claude_code, codex,
     config::{self, ApiKind, ModelEntry, keychain},
     model_name::model_display_name,
     provider,
@@ -81,13 +81,25 @@ impl From<antigravity::Status> for EngineStatus {
     }
 }
 
+impl From<codex::Status> for EngineStatus {
+    fn from(s: codex::Status) -> Self {
+        Self {
+            installed: s.version.is_some(),
+            logged_in: s.logged_in,
+            summary: s.summary(),
+            quotas: Vec::new(),
+        }
+    }
+}
+
 /// The engines Settings checks, in the order of the list.
-const ENGINES: [ApiKind; 2] = [ApiKind::ClaudeCode, ApiKind::Antigravity];
+const ENGINES: [ApiKind; 3] = [ApiKind::ClaudeCode, ApiKind::Antigravity, ApiKind::Codex];
 
 /// An engine's executable when the config names none.
 fn default_program(api: ApiKind) -> &'static str {
     match api {
         ApiKind::Antigravity => "agy",
+        ApiKind::Codex => "codex",
         _ => "claude",
     }
 }
@@ -128,9 +140,9 @@ pub struct ProvidersPage {
     /// Bumped on every fetch so a slow, outdated answer is ignored.
     fetch_gen: u64,
     /// The engines' install and login status (Claude Code, Antigravity,
-    /// as in [`ENGINES`]); `None` while checking.
-    engine_status: [Option<EngineStatus>; 2],
-    status_gen: [u64; 2],
+    /// Codex, as in [`ENGINES`]); `None` while checking.
+    engine_status: [Option<EngineStatus>; 3],
+    status_gen: [u64; 3],
     message: Option<(String, bool)>,
 }
 
@@ -145,6 +157,7 @@ pub(crate) fn display_name(name: &str) -> String {
         "deepseek" => "DeepSeek".into(),
         "claude-code" => "Claude Code".into(),
         "antigravity" => "Antigravity".into(),
+        "codex" => "Codex".into(),
         _ => name.into(),
     }
 }
@@ -196,8 +209,8 @@ impl ProvidersPage {
             model_filter,
             models_state: Models::Idle,
             fetch_gen: 0,
-            engine_status: [None, None],
-            status_gen: [0, 0],
+            engine_status: [None, None, None],
+            status_gen: [0, 0, 0],
             message: None,
         };
         this.load(Some(current), window, cx);
@@ -325,6 +338,7 @@ impl ProvidersPage {
         let job = self.rt.spawn(async move {
             match api {
                 ApiKind::Antigravity => EngineStatus::from(antigravity::status(&base_url).await),
+                ApiKind::Codex => EngineStatus::from(codex::status(&base_url).await),
                 _ => EngineStatus::from(claude_code::status(&base_url).await),
             }
         });
@@ -349,6 +363,9 @@ impl ProvidersPage {
         let command = match self.api {
             ApiKind::Antigravity => {
                 format!("{} {action}", shell_quote(antigravity::program(&base_url)))
+            }
+            ApiKind::Codex => {
+                format!("{} {action}", shell_quote(codex::program(&base_url)))
             }
             _ => format!(
                 "{} auth {action}",
@@ -1265,6 +1282,11 @@ impl ProvidersPage {
                 "Antigravity",
                 "Google subscription",
                 "Signing in runs Antigravity's own `agy login` in Terminal; agentex never sees your credentials.",
+            ),
+            ApiKind::Codex => (
+                "Codex",
+                "ChatGPT subscription",
+                "Signing in runs Codex's own `codex login` in Terminal; agentex never sees your credentials.",
             ),
             _ => (
                 "Claude Code",
