@@ -595,6 +595,9 @@ impl AgentexApp {
         }
         let r = slash::model(&self.config, &self.provider, provider);
         if let Some(p) = r.switch {
+            if let Ok(c) = Config::load() {
+                self.config = c;
+            }
             self.provider = p.clone();
             self.session.send(Command::SetProvider(p));
         }
