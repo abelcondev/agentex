@@ -257,6 +257,14 @@ pub(crate) struct ProjectRow<'a> {
     pub(crate) fresh: bool,
 }
 
+impl Sections<'_> {
+    fn local_selected(&self, project: &Path, session: &str) -> bool {
+        self.projects
+            .iter()
+            .any(|row| row.key == project && row.local.is_some_and(|meta| meta.id == session))
+    }
+}
+
 /// A worktree's agent in WORKTREES.
 pub(crate) struct WorktreeRow<'a> {
     pub(crate) meta: &'a SessionMeta,
@@ -1147,7 +1155,11 @@ impl AgentexApp {
         })
     }
 
-    pub(crate) fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_sidebar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Option<Div>, bool) {
         let p = style::palette(cx);
         let filter = self
             .sidebar_search
@@ -1173,6 +1185,12 @@ impl AgentexApp {
             self.workspace.archived(),
             self.workspace.worktrees(),
         );
+        // Share the row selection with the panel even when the sidebar is collapsed.
+        let local_selected =
+            self.settings.is_none() && all.local_selected(&active, &self.conv().session_id);
+        if !self.sidebar_open {
+            return (None, local_selected);
+        }
         let switcher = self.render_switcher(&all, &active, &p, cx);
         let mut sections = sections(
             self.workspace.sessions(),
@@ -1211,7 +1229,7 @@ impl AgentexApp {
         );
         let searching = !filter.trim().is_empty();
         let history_open = self.history_open || (searching && !sections.history.is_empty());
-        v_flex()
+        let sidebar = v_flex()
             .relative()
             .w(self.sidebar_width)
             .h_full()
@@ -1259,13 +1277,9 @@ impl AgentexApp {
                     .flex()
                     .flex_col()
                     .gap_px()
-                    .children(
-                        sections
-                            .projects
-                            .iter()
-                            .enumerate()
-                            .map(|(ix, project)| self.render_project(ix, project, &p, cx)),
-                    )
+                    .children(sections.projects.iter().enumerate().map(|(ix, project)| {
+                        self.render_project(ix, project, local_selected, &p, cx)
+                    }))
                     .child(
                         section_header("Worktrees", &p).pr_0p5().child(
                             icon_button("search-tasks", IconName::Search, "Search worktrees")
@@ -1349,7 +1363,8 @@ impl AgentexApp {
                     .h_full()
                     .cursor_col_resize()
                     .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| NoDragImage)),
-            )
+            );
+        (Some(sidebar), local_selected)
     }
 
     /// Whether a task in the project `key` needs the user, or ended unseen:
@@ -1707,13 +1722,12 @@ impl AgentexApp {
         &self,
         ix: usize,
         project: &ProjectRow<'_>,
+        selected: bool,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group = SharedString::from(format!("project-{ix}"));
         let local = project.local;
-        let selected =
-            self.settings.is_none() && local.is_some_and(|meta| meta.id == self.conv().session_id);
         let status = local.and_then(|meta| self.status_at(&meta.id, Some(&meta.cwd)));
         let unread = local.is_some_and(|meta| self.notifications.unread(&meta.id).is_some());
         // A git checkout's local chat doesn't edit unless the project lets it.
@@ -2598,6 +2612,11 @@ mod tests {
         assert!(got.worktrees.is_empty());
         let history: Vec<_> = got.history.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(history, ["cleared", "old"]);
+        let one = Path::new("/w/one");
+        assert!(got.local_selected(one, "new"));
+        assert!(!got.local_selected(one, "old"));
+        assert!(!got.local_selected(one, "cleared"));
+        assert!(!got.local_selected(one, "two"));
         // Searching narrows History, never the projects.
         let got = sections(
             &sessions,
@@ -2633,6 +2652,7 @@ mod tests {
             &map,
         );
         assert_eq!(got.projects[0].local.unwrap().id, "fresh");
+        assert!(got.local_selected(&got.projects[0].key, "fresh"));
         assert!(got.projects[0].fresh);
         assert_eq!(got.history[0].id, "saved");
         // "New task in worktree": a placeholder row, the local chat stays.
@@ -2649,6 +2669,7 @@ mod tests {
             &map,
         );
         assert_eq!(got.projects[0].local.unwrap().id, "saved");
+        assert!(!got.local_selected(&got.projects[0].key, "fresh"));
         assert!(!got.projects[0].fresh);
         assert!(got.history.is_empty());
         assert_eq!(got.worktrees[0].rows.len(), 1);
@@ -2696,6 +2717,8 @@ mod tests {
             .map(|r| r.meta.id.as_str())
             .collect();
         assert_eq!(rows, ["login", "docs"]);
+        assert!(!got.local_selected(&got.projects[0].key, "login"));
+        assert!(!got.local_selected(&got.projects[0].key, "login-old"));
         let history: Vec<_> = got.history.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(history, ["login-old"]);
         // The search matches branches as well as titles.
