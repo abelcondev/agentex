@@ -2284,7 +2284,12 @@ impl AgentexApp {
     /// The main panel's top row: the session's folder and title, its menu;
     /// laid out left of the drawer's `covered` width, so nothing of it goes
     /// under the drawer.
-    fn render_header(&self, covered: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(
+        &self,
+        covered: Pixels,
+        local_selected: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = style::palette(cx);
         let renaming = self
             .renaming
@@ -2397,7 +2402,7 @@ impl AgentexApp {
                 .pl_5()
                 .pr(px(12.) + covered)
                 .gap(px(10.))
-                .bg(p.panel)
+                .when(!local_selected, |row| row.bg(p.panel))
                 // `overflow_hidden` clips to a rectangle, not to the panel's
                 // radius: a square header would cover its top corners.
                 .rounded_t(style::RADIUS_LG)
@@ -2500,6 +2505,49 @@ impl AgentexApp {
             )
         })
     }
+}
+
+/// Pre-rendered drawSaturn (dual, height 74, texture 73, softness 55),
+/// composited at 65% over each panel color. Keep the same image identity
+/// for GPUI's decode cache. Both axes use the same radial scale in the
+/// 1980 × 900 textures, with a fade to the panel at the top and sides.
+fn local_background(
+    dark: bool,
+    covered: Pixels,
+    width: Pixels,
+    height: Pixels,
+) -> impl IntoElement {
+    use std::sync::LazyLock;
+    static GRAPHITE: LazyLock<Arc<Image>> = LazyLock::new(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../assets/saturn-graphite.png").to_vec(),
+        ))
+    });
+    static PAPER: LazyLock<Arc<Image>> = LazyLock::new(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../assets/saturn-paper.png").to_vec(),
+        ))
+    });
+    let image = if dark { &GRAPHITE } else { &PAPER };
+    // Keep the ring near full width in a tall chat, and below the top
+    // quarter in a wide one. Only crop horizontally so the base stays put.
+    let arc_height = (width / 1.8).min(height * 0.8);
+    div()
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right(covered)
+        .flex()
+        .justify_center()
+        .child(
+            img(Arc::clone(image))
+                .w(width.min(arc_height * 2.2))
+                .h(arc_height)
+                .object_fit(ObjectFit::Cover)
+                .rounded(style::RADIUS_LG),
+        )
 }
 
 impl Render for AgentexApp {
@@ -2609,7 +2657,7 @@ impl Render for AgentexApp {
             };
             self.render_side(window, cx, width).into_any_element()
         });
-        let sidebar = self.sidebar_open.then(|| self.render_sidebar(window, cx));
+        let (sidebar, local_selected) = self.render_sidebar(window, cx);
 
         h_flex()
             .track_focus(&self.root_focus)
@@ -2705,7 +2753,15 @@ impl Render for AgentexApp {
                                 inset: false,
                             }])
                             .overflow_hidden()
-                            .child(self.render_header(covered, cx))
+                            .when(local_selected, |panel| {
+                                panel.child(local_background(
+                                    cx.theme().is_dark(),
+                                    covered,
+                                    px(self.panel_width(window)) - covered,
+                                    window.viewport_size().height - style::PANEL_INSET * 2.0,
+                                ))
+                            })
+                            .child(self.render_header(covered, local_selected, cx))
                             .child(main)
                             .children(drawer),
                     ),
