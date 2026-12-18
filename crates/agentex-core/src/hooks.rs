@@ -624,6 +624,9 @@ impl Hooks {
         }
         let stdin = format!("{payload}\n");
         for hook in hooks {
+            if cancel.is_cancelled() {
+                return out;
+            }
             match run_one(hook, ctx, &stdin, cancel).await {
                 Ok(Exit::Ok(stdout)) => match parse_output(event, &stdout) {
                     Ok(Some(o)) => out.merge(event, o),
@@ -708,7 +711,6 @@ async fn run_one(
     let mut input = child.stdin.take().expect("piped stdin");
     let mut stdout = child.stdout.take().expect("piped stdout");
     let mut stderr = child.stderr.take().expect("piped stderr");
-    let pid = child.id();
     let data = stdin.as_bytes().to_vec();
     let io = async {
         // A hook that never reads stdin must not block us: ignore the error.
@@ -726,7 +728,7 @@ async fn run_one(
         _ = cancel.cancelled() => None,
     };
     let Some((out, err, status)) = result else {
-        kill_group(pid);
+        crate::shell::kill(&mut child).await;
         if cancel.is_cancelled() {
             bail!("cancelled");
         }
@@ -787,7 +789,6 @@ async fn run_check(hook: &Hook, ctx: &Context<'_>, cancel: &CancellationToken) -
         Err(e) => return Some(failed(format!("could not start sh: {e}"), "")),
     };
     let mut stdout = child.stdout.take().expect("piped stdout");
-    let pid = child.id();
     let io = async {
         let out = read_capped(&mut stdout).await;
         (out, child.wait().await)
@@ -798,7 +799,7 @@ async fn run_check(hook: &Hook, ctx: &Context<'_>, cancel: &CancellationToken) -
         _ = cancel.cancelled() => None,
     };
     let Some((out, status)) = result else {
-        kill_group(pid);
+        crate::shell::kill(&mut child).await;
         if cancel.is_cancelled() {
             return None;
         }
@@ -840,16 +841,6 @@ async fn read_capped(r: &mut (impl AsyncReadExt + Unpin)) -> String {
         }
     }
     String::from_utf8_lossy(&buf).into_owned()
-}
-
-fn kill_group(pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pid) = pid {
-        // SAFETY: plain syscall; pid is our child's, which leads its own group.
-        unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 fn fmt_duration(d: Duration) -> String {

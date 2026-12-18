@@ -424,6 +424,9 @@ pub async fn execute(
     cancel: &CancellationToken,
     on_output: &mut (dyn FnMut(&str) + Send),
 ) -> ToolOutput {
+    if cancel.is_cancelled() {
+        return ToolOutput::error("Cancelled by user.".into());
+    }
     if name == "bash_output" {
         return match str_arg(input, "shell_id").and_then(|id| {
             let (text, full_output, line_offset) = state.shells.read_with_file(id)?;
@@ -454,8 +457,8 @@ pub async fn execute(
             "read" => return read(input, cwd, state),
             "write" => write(input, cwd, state),
             "edit" => edit(input, cwd, state),
-            "glob" => glob(input, cwd),
-            "grep" => grep(input, cwd),
+            "glob" => glob(input, cwd, cancel),
+            "grep" => grep(input, cwd, cancel),
             "todo_write" => todo_write(input, state),
             crate::skills::TOOL => crate::skills::run(input, cwd),
             _ => Err(anyhow!("unknown tool '{name}'")),
@@ -471,13 +474,26 @@ pub async fn execute(
 /// on any thread alongside others. For a successful read, also returns the
 /// path to pass to [`ToolState::mark_read`].
 pub fn execute_parallel(name: &str, input: &Value, cwd: &Path) -> (ToolOutput, Option<PathBuf>) {
+    execute_parallel_cancel(name, input, cwd, &CancellationToken::new())
+}
+
+// Dropping a spawn_blocking handle does not stop a running filesystem walk.
+pub(crate) fn execute_parallel_cancel(
+    name: &str,
+    input: &Value,
+    cwd: &Path,
+    cancel: &CancellationToken,
+) -> (ToolOutput, Option<PathBuf>) {
+    if cancel.is_cancelled() {
+        return (ToolOutput::error("Cancelled by user.".into()), None);
+    }
     let result = if input.get("__invalid_json").is_some() {
         Err(invalid_json())
     } else {
         match name {
             "read" => return read_file(input, cwd),
-            "glob" => glob(input, cwd),
-            "grep" => grep(input, cwd),
+            "glob" => glob(input, cwd, cancel),
+            "grep" => grep(input, cwd, cancel),
             crate::skills::TOOL => crate::skills::run(input, cwd),
             _ => Err(anyhow!("'{name}' cannot run in parallel")),
         }
@@ -758,13 +774,14 @@ fn walker(root: &Path) -> ignore::Walk {
         .build()
 }
 
-fn glob(input: &Value, cwd: &Path) -> Result<String> {
+fn glob(input: &Value, cwd: &Path, cancel: &CancellationToken) -> Result<String> {
     let pattern = str_arg(input, "pattern")?;
     let root = input["path"]
         .as_str()
         .map_or(cwd.to_path_buf(), |p| resolve(cwd, p));
     let matcher = globset::Glob::new(pattern)?.compile_matcher();
     let mut hits: Vec<(SystemTime, PathBuf)> = walker(&root)
+        .take_while(|_| !cancel.is_cancelled())
         .flatten()
         .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
         .filter(|e| {
@@ -776,6 +793,9 @@ fn glob(input: &Value, cwd: &Path) -> Result<String> {
             (mtime.unwrap_or(SystemTime::UNIX_EPOCH), e.into_path())
         })
         .collect();
+    if cancel.is_cancelled() {
+        bail!("Cancelled by user.");
+    }
     if hits.is_empty() {
         return Ok("No files found".into());
     }
@@ -792,7 +812,7 @@ fn glob(input: &Value, cwd: &Path) -> Result<String> {
     Ok(out.join("\n"))
 }
 
-fn grep(input: &Value, cwd: &Path) -> Result<String> {
+fn grep(input: &Value, cwd: &Path, cancel: &CancellationToken) -> Result<String> {
     let pattern = str_arg(input, "pattern")?;
     let root = input["path"]
         .as_str()
@@ -808,6 +828,9 @@ fn grep(input: &Value, cwd: &Path) -> Result<String> {
     let mut out = Vec::new();
     let mut files = 0;
     for entry in walker(&root).flatten() {
+        if cancel.is_cancelled() {
+            bail!("Cancelled by user.");
+        }
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
@@ -827,6 +850,9 @@ fn grep(input: &Value, cwd: &Path) -> Result<String> {
         let text = String::from_utf8_lossy(&bytes);
         let mut matched = false;
         for (i, line) in text.lines().enumerate() {
+            if i % 256 == 0 && cancel.is_cancelled() {
+                bail!("Cancelled by user.");
+            }
             if re.is_match(line) {
                 matched = true;
                 if !content_mode {
