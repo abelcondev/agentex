@@ -3483,13 +3483,18 @@ mod tests {
 
     #[test]
     fn full_access_asks_only_about_destructive_commands() {
-        let (_main, wt) = task_repo("destructive-verdict");
+        let (main_dir, wt) = task_repo("destructive-verdict");
         let bash = |cmd: &str| json!({ "command": cmd });
         let mut task = Agent::new(deepseek(), wt);
         task.set_mode(Mode::Bypass);
         for cmd in [
             "cargo test",
             "rm -rf target",
+            "rm -rf src",
+            "git reset --hard",
+            "git clean -fd",
+            "git checkout -- .",
+            "git restore .",
             "git push -f origin t",
             "curl -X POST x",
         ] {
@@ -3508,18 +3513,29 @@ mod tests {
                 }
             )
         };
-        for cmd in ["rm -rf src", "git push -f origin main", "git reset --hard"] {
+        let reset_main = format!("git -C {} reset --hard", main_dir.display());
+        for cmd in [
+            "rm -rf ~/code",
+            "git push -f origin main",
+            reset_main.as_str(),
+        ] {
             assert!(forced(&task, cmd), "{cmd}");
         }
         // An allow rule or "always" for the session doesn't get past it.
         task.set_mode(Mode::Default);
         task.permissions = Permissions::from_lists(&["bash(rm:*)"], &[], &[]).unwrap();
         task.always_allow.insert("bash".into());
-        assert!(forced(&task, "rm -rf src"));
+        assert!(forced(&task, "rm -rf ~/code"));
         assert!(matches!(
             task.verdict("bash", &bash("rm -rf /tmp/x")),
             Verdict::Allow
         ));
+        // The main checkout keeps full confirmation for local discards and deletes.
+        let mut local = Agent::new(deepseek(), main_dir);
+        local.set_mode(Mode::Bypass);
+        for cmd in ["rm -rf src", "git reset --hard", "git clean -fd"] {
+            assert!(forced(&local, cmd), "main: {cmd}");
+        }
     }
 
     /// A directory of its own, empty, for a test that needs files.
