@@ -1,9 +1,9 @@
 //! The shell commands that are confirmed even in Full access: the ones that
 //! destroy work that can't be recovered. One list for every engine
-//! (agentex's own loop, Claude Code); see [`check`].
+//! (agentex's own loop, Claude Code, Codex, Antigravity); see [`check`].
 //!
-//! - `rm -r`, `rmdir` and `find -delete` on anything but throwaway paths:
-//!   inside the session's folder, under a build or cache dir
+//! - `rm -r`, `rmdir` and `find -delete` / `-exec rm -r` on anything but
+//!   throwaway paths: inside the session's folder, under a build or cache dir
 //!   ([`DISPOSABLE`]); elsewhere, inside a temp dir (`/tmp`, `$TMPDIR`);
 //! - `git push` that forces, deletes or mirrors, unless it only touches the
 //!   session's own branch; `git reset --hard`; `git clean -f`;
@@ -13,6 +13,17 @@
 //! - `DROP`/`TRUNCATE`/`DELETE` without `WHERE` sent to a database client,
 //!   `dropdb`, `docker volume rm|prune`, `docker system prune`;
 //! - `gh repo delete`, `gh release delete`.
+//!
+//! Inside an isolated linked worktree (not the main checkout, not outside git,
+//! and not on a shared branch such as `main`, `master`, `develop`, `trunk`, or
+//! `origin/HEAD`), discards and deletes strictly contained within that same
+//! worktree do not ask: `git checkout -- …`/`-f`, `git restore …`,
+//! `git clean -f …`, `git reset --hard …` targeting that worktree, and `rm -r`,
+//! `rmdir`, `find -delete` / `-exec rm -r` whose paths all resolve strictly
+//! inside that worktree's root (never the root itself, nor escaping via `..`,
+//! symlinks, variables, or ambiguous globs). The main checkout, non-git
+//! folders, commands targeting another repo/worktree (e.g. via `git -C` or
+//! `cd`), and shared/external resources keep full confirmation.
 //!
 //! It errs toward asking: a path it can't resolve (`$VAR`, `*`, read from
 //! stdin) is not a throwaway one.
@@ -59,27 +70,109 @@ const SHARED_BRANCHES: [&str; 4] = ["main", "master", "develop", "trunk"];
 /// when it doesn't.
 pub fn check(cmd: &str, cwd: &Path) -> Option<String> {
     let session = Session::new(cwd);
+    eval_parts(cmd, &session, &session, 0)
+}
+
+/// Evaluates `cmd` part-by-part, tracking `cd`/`pushd`/`popd` so a directory
+/// change that leaves the original linked worktree (or moves somewhere
+/// unresolvable) does not keep the linked-worktree relaxation.
+fn eval_parts(cmd: &str, s: &Session, origin: &Session, depth: u8) -> Option<String> {
     if let Some(reason) = sql(cmd) {
         return Some(reason);
     }
-    parts(cmd)
-        .iter()
-        .find_map(|words| part(&unwrap(words), &session, 0))
+    let mut cwd_override: Option<PathBuf> = None;
+    let mut cwd_unknown = !s.trusted_cwd;
+    for words in parts(cmd) {
+        let unwrapped = unwrap(&words);
+        if let Some(program) = unwrapped.first().map(String::as_str) {
+            match program {
+                "cd" | "pushd" => {
+                    let cur_cwd = cwd_override.as_deref().unwrap_or(s.cwd);
+                    match cd_target(&unwrapped[1..], cur_cwd) {
+                        Some(next) if !cwd_unknown => cwd_override = Some(next),
+                        _ => cwd_unknown = true,
+                    }
+                    continue;
+                }
+                "popd" => {
+                    cwd_unknown = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let shifted;
+        let current = if cwd_unknown {
+            shifted = Session::new_untrusted(s.cwd);
+            &shifted
+        } else if let Some(ref dir) = cwd_override {
+            shifted = Session::new(dir);
+            &shifted
+        } else {
+            s
+        };
+        if let Some(reason) = part(&unwrapped, current, origin, depth) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+/// Resolves the target directory of a `cd`/`pushd` command, or `None` when it
+/// cannot be determined (e.g. `cd -`, variables, globs, dangling symlinks).
+fn cd_target(args: &[String], cwd: &Path) -> Option<PathBuf> {
+    let mut target: Option<&str> = None;
+    let mut after_sep = false;
+    for a in args {
+        if after_sep {
+            target = Some(a.as_str());
+            break;
+        }
+        match a.as_str() {
+            "--" => after_sep = true,
+            "-L" | "-P" | "-e" | "-@" => {}
+            "-" => return None,
+            a if a.starts_with('-') => return None,
+            a => {
+                target = Some(a);
+                break;
+            }
+        }
+    }
+    let raw = target.unwrap_or("~");
+    if raw.contains(['*', '?', '[']) {
+        return None;
+    }
+    resolve_on_disk(raw, cwd)
 }
 
 /// What a check needs to know about the session, looked up only when needed.
 struct Session<'a> {
     cwd: &'a Path,
+    trusted_cwd: bool,
     branch: std::cell::OnceCell<Option<String>>,
     root: std::cell::OnceCell<Option<PathBuf>>,
+    linked_worktree: std::cell::OnceCell<bool>,
 }
 
 impl<'a> Session<'a> {
     fn new(cwd: &'a Path) -> Self {
         Self {
             cwd,
+            trusted_cwd: true,
             branch: Default::default(),
             root: Default::default(),
+            linked_worktree: Default::default(),
+        }
+    }
+
+    fn new_untrusted(cwd: &'a Path) -> Self {
+        Self {
+            cwd,
+            trusted_cwd: false,
+            branch: Default::default(),
+            root: Default::default(),
+            linked_worktree: Default::default(),
         }
     }
 
@@ -113,11 +206,96 @@ impl<'a> Session<'a> {
             .as_deref()
     }
 
+    /// Whether `cwd` is inside a linked git worktree (not the main checkout,
+    /// not a bare repository, not a submodule, and not outside git).
+    fn is_linked_worktree(&self) -> bool {
+        *self.linked_worktree.get_or_init(|| {
+            let Some(out) = git(
+                self.cwd,
+                &[
+                    "rev-parse",
+                    "--path-format=absolute",
+                    "--is-inside-work-tree",
+                    "--git-dir",
+                    "--git-common-dir",
+                ],
+            ) else {
+                return false;
+            };
+            let mut lines = out.lines();
+            let inside = lines.next() == Some("true");
+            let git_dir = lines.next();
+            let common_dir = lines.next();
+            inside && git_dir.is_some() && common_dir.is_some() && git_dir != common_dir
+        })
+    }
+
+    /// Whether this session is in a linked worktree on its own (non-shared)
+    /// branch with a known working directory.
+    fn isolated_worktree(&self) -> bool {
+        self.trusted_cwd && self.is_linked_worktree() && self.own_branch().is_some()
+    }
+
+    /// Whether `raw` resolves strictly inside this session's isolated linked
+    /// worktree root (matching `origin`'s worktree): not the root itself, no
+    /// escapes via `..`, symlinks, variables, or ambiguous globs.
+    fn inside_isolated_worktree(&self, raw: &str, origin: &Session) -> bool {
+        if !self.isolated_worktree() || !same_root(self, origin) {
+            return false;
+        }
+        let Some(root) = self.root().and_then(|r| std::fs::canonicalize(r).ok()) else {
+            return false;
+        };
+        let Some(expanded) = expand_path(raw) else {
+            return false;
+        };
+        let expanded_path = Path::new(&expanded);
+        let has_glob = |s: &str| s.contains(['*', '?', '[']);
+        // Globs in non-final components are ambiguous and could match anything.
+        if expanded_path
+            .parent()
+            .is_some_and(|p| has_glob(&p.to_string_lossy()))
+        {
+            return false;
+        }
+        let last_glob = expanded_path
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .filter(|n| has_glob(n));
+        if let Some(ref name) = last_glob {
+            // Trailing slash on a glob can dereference symlinks; leading `.`,
+            // `?`, or `[` can match `.` or `..`.
+            if expanded.ends_with('/') || name.starts_with(['.', '?', '[']) {
+                return false;
+            }
+        }
+        let Some(resolved) = resolve_on_disk(raw, self.cwd) else {
+            return false;
+        };
+        if resolved == root || !resolved.starts_with(&root) {
+            return false;
+        }
+        // Reject `rm -rf *` / `rm -rf ./*` at the worktree root itself.
+        if last_glob.as_deref() == Some("*") && resolved.parent() == Some(root.as_path()) {
+            return false;
+        }
+        true
+    }
+
     /// Whether the working tree has uncommitted changes (or it can't tell).
     fn dirty(&self) -> bool {
         git(self.cwd, &["status", "--porcelain", "--untracked-files=no"])
             .is_none_or(|s| !s.is_empty())
     }
+}
+
+/// Whether two sessions belong to the same git working tree root.
+fn same_root(a: &Session, b: &Session) -> bool {
+    if std::ptr::eq(a, b) {
+        return true;
+    }
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    matches!((a.root(), b.root()), (Some(ra), Some(rb)) if canon(ra) == canon(rb))
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Option<String> {
@@ -255,7 +433,7 @@ fn unwrap(words: &[String]) -> Vec<String> {
 }
 
 /// Why one simple command destroys work; `depth` bounds `sh -c` nesting.
-fn part(words: &[String], s: &Session, depth: u8) -> Option<String> {
+fn part(words: &[String], s: &Session, origin: &Session, depth: u8) -> Option<String> {
     let program = words.first()?.as_str();
     let args = &words[1..];
     match program {
@@ -267,25 +445,25 @@ fn part(words: &[String], s: &Session, depth: u8) -> Option<String> {
                     args.get(at + 1)?.clone()
                 }
             };
-            if let Some(reason) = sql(&script) {
-                return Some(reason);
-            }
-            parts(&script)
-                .iter()
-                .find_map(|w| part(&unwrap(w), s, depth + 1))
+            eval_parts(&script, s, origin, depth + 1)
         }
         "rm" => {
             let (opts, paths) = split_options(args);
             let recursive = opts
                 .iter()
                 .any(|o| *o == "--recursive" || (short(o) && o.contains(['r', 'R'])));
-            recursive.then(|| kept(&paths, s, "deletes")).flatten()
+            recursive
+                .then(|| kept(&paths, s, origin, true, "deletes"))
+                .flatten()
         }
         "rmdir" => {
             let (_, paths) = split_options(args);
-            kept(&paths, s, "removes")
+            kept(&paths, s, origin, true, "removes")
         }
         "find" if find_deletes(args) => {
+            let follows_symlinks = args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-L" | "-H" | "-follow"));
             let starts: Vec<&str> = args
                 .iter()
                 .map(String::as_str)
@@ -293,9 +471,9 @@ fn part(words: &[String], s: &Session, depth: u8) -> Option<String> {
                 .take_while(|a| !a.starts_with('-') && *a != "(" && *a != "!")
                 .collect();
             let starts = if starts.is_empty() { vec!["."] } else { starts };
-            kept(&starts, s, "deletes files under")
+            kept(&starts, s, origin, !follows_symlinks, "deletes files under")
         }
-        "git" => git_part(args, s),
+        "git" => git_part(args, s, origin),
         "gh" => match (
             args.first().map(String::as_str),
             args.get(1).map(String::as_str),
@@ -362,15 +540,29 @@ fn split_options(args: &[String]) -> (Vec<&str>, Vec<&str>) {
     (opts, rest)
 }
 
-/// Why deleting `paths` loses work: the first that isn't throwaway, or
-/// that none are named (they come from stdin).
-fn kept(paths: &[&str], s: &Session, verb: &str) -> Option<String> {
+/// Why deleting `paths` loses work: the first that isn't throwaway (or
+/// strictly inside the session's isolated linked worktree when
+/// `allow_worktree` is true), or that none are named (they come from stdin).
+fn kept(
+    paths: &[&str],
+    s: &Session,
+    origin: &Session,
+    allow_worktree: bool,
+    verb: &str,
+) -> Option<String> {
     if paths.is_empty() {
         return Some(format!("{verb} paths it doesn't name"));
     }
     paths
         .iter()
-        .find(|p| !disposable(p, s.cwd))
+        .find(|p| {
+            let throwaway = if s.trusted_cwd {
+                disposable(p, s.cwd)
+            } else {
+                expand_path(p).is_some_and(|e| Path::new(&e).is_absolute()) && in_temp(p, s.cwd)
+            };
+            !throwaway && !(allow_worktree && s.inside_isolated_worktree(p, origin))
+        })
         .map(|p| format!("{verb} `{p}`"))
 }
 
@@ -395,10 +587,9 @@ pub fn temp_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// `path` with `~` and `$TMPDIR` expanded, made absolute against `cwd` and
-/// with `.` and `..` resolved; `None` if it holds a variable, a command or
-/// a glob before its last component.
-pub fn resolve(path: &str, cwd: &Path) -> Option<PathBuf> {
+/// Expands leading `~` and `$TMPDIR`; `None` if empty or still holding a
+/// variable, command substitution, or `~`.
+fn expand_path(path: &str) -> Option<String> {
     let tmp = std::env::temp_dir();
     let tmp = tmp.to_string_lossy();
     let tmp = tmp.trim_end_matches('/');
@@ -417,6 +608,14 @@ pub fn resolve(path: &str, cwd: &Path) -> Option<PathBuf> {
     if p.is_empty() || p.contains(['$', '`', '~']) {
         return None;
     }
+    Some(p)
+}
+
+/// `path` with `~` and `$TMPDIR` expanded, made absolute against `cwd` and
+/// with `.` and `..` resolved; `None` if it holds a variable, a command or
+/// a glob before its last component.
+pub fn resolve(path: &str, cwd: &Path) -> Option<PathBuf> {
+    let p = expand_path(path)?;
     let path = normalize(&cwd.join(&p));
     // A glob in the last component stays inside its folder; anywhere else
     // it could match folders that aren't.
@@ -424,6 +623,53 @@ pub fn resolve(path: &str, cwd: &Path) -> Option<PathBuf> {
         .parent()
         .is_some_and(|d| d.to_string_lossy().contains(['*', '?', '[']));
     (!parent_glob).then_some(path)
+}
+
+/// Resolves `raw` against `cwd` following existing symlinks at each component
+/// so `symlink/../other` resolves the same way the OS does. Returns `None` if
+/// `raw` cannot be expanded, `cwd` cannot be canonicalized, or an existing
+/// component is a dangling symlink whose target cannot be verified.
+fn resolve_on_disk(raw: &str, cwd: &Path) -> Option<PathBuf> {
+    let expanded = expand_path(raw)?;
+    let path = Path::new(&expanded);
+    let mut cur = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::fs::canonicalize(cwd).ok()?
+    };
+    let mut missing = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => cur.push(p.as_os_str()),
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+                missing = false;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+                if missing && std::fs::symlink_metadata(&cur).is_ok() {
+                    cur = std::fs::canonicalize(&cur).ok()?;
+                    missing = false;
+                }
+            }
+            Component::Normal(name) => {
+                cur.push(name);
+                if !missing {
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(_) => {
+                            cur = std::fs::canonicalize(&cur).ok()?;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            missing = true;
+                        }
+                        Err(_) => return None,
+                    }
+                }
+            }
+        }
+    }
+    Some(cur)
 }
 
 /// `path` with `.` and `..` resolved without touching the disk.
@@ -468,17 +714,30 @@ fn disposable(path: &str, cwd: &Path) -> bool {
 }
 
 /// Why a `git` command destroys work.
-fn git_part(args: &[String], s: &Session) -> Option<String> {
+fn git_part(args: &[String], s: &Session, origin: &Session) -> Option<String> {
     // Global options before the subcommand.
     let mut i = 0;
     let mut dir = s.cwd.to_path_buf();
+    let mut explicit_tree = false;
     while let Some(a) = args.get(i) {
         match a.as_str() {
             "-C" => {
                 dir = dir.join(args.get(i + 1)?);
                 i += 2;
             }
-            "-c" | "--git-dir" | "--work-tree" | "--namespace" => i += 2,
+            a if a.starts_with("-C") && a.len() > 2 => {
+                dir = dir.join(&a[2..]);
+                i += 1;
+            }
+            "--git-dir" | "--work-tree" => {
+                explicit_tree = true;
+                i += 2;
+            }
+            a if a.starts_with("--git-dir=") || a.starts_with("--work-tree=") => {
+                explicit_tree = true;
+                i += 1;
+            }
+            "-c" | "--namespace" => i += 2,
             a if a.starts_with('-') => i += 1,
             _ => break,
         }
@@ -490,6 +749,7 @@ fn git_part(args: &[String], s: &Session) -> Option<String> {
     } else {
         s
     };
+    let own_worktree = !explicit_tree && s.isolated_worktree() && same_root(s, origin);
     let sub = args.get(i)?.as_str();
     let rest = &args[i + 1..];
     let (opts, words) = split_options(rest);
@@ -502,20 +762,22 @@ fn git_part(args: &[String], s: &Session) -> Option<String> {
     };
     match sub {
         "push" => push(rest, s),
-        "reset" if has(&["--hard"], &[]) => {
+        "reset" if has(&["--hard"], &[]) && !own_worktree => {
             Some("`git reset --hard` discards uncommitted changes and can drop commits".into())
         }
-        "clean" if has(&["--force"], &['f']) && !has(&["--dry-run"], &['n']) => {
+        "clean" if has(&["--force"], &['f']) && !has(&["--dry-run"], &['n']) && !own_worktree => {
             Some("`git clean -f` deletes untracked files".into())
         }
         "checkout"
-            if (rest.iter().any(|a| a == "--" || a == ".") || has(&["--force"], &['f']))
+            if !own_worktree
+                && (rest.iter().any(|a| a == "--" || a == ".") || has(&["--force"], &['f']))
                 && s.dirty() =>
         {
             Some("discards uncommitted changes".into())
         }
         "restore"
-            if !words.is_empty()
+            if !own_worktree
+                && !words.is_empty()
                 && (!has(&["--staged"], &['S']) || has(&["--worktree"], &['W']))
                 && s.dirty() =>
         {
@@ -707,8 +969,45 @@ mod tests {
 
     #[test]
     fn git_that_loses_work_asks() {
-        let (main_dir, wt) = crate::worktree::task_fixture(&scratch("git"));
-        // The fixture's task branch is `t`.
+        let dir = scratch("git");
+        let (main_dir, wt) = crate::worktree::task_fixture(&dir);
+        let run_in = |cwd: &Path, args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(cwd)
+                    .status()
+                    .unwrap()
+                    .success(),
+                "git {:?} in {}",
+                args,
+                cwd.display()
+            )
+        };
+        // A second linked worktree on its own branch, to verify cross-worktree
+        // `git -C` still asks.
+        let wt2 = dir.join("proj-t2");
+        run_in(
+            &main_dir,
+            &["worktree", "add", "-q", "-b", "t2", wt2.to_str().unwrap()],
+        );
+        // A linked worktree checked out on a shared branch (`develop`): must
+        // NOT get the isolated-worktree relaxation.
+        let wt_shared = dir.join("proj-develop");
+        run_in(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "develop",
+                wt_shared.to_str().unwrap(),
+            ],
+        );
+
+        // The fixture's task branch is `t`. Shared/external git operations
+        // still ask in a linked worktree.
         for cmd in [
             "git push --force origin main",
             "git push -f origin other",
@@ -717,10 +1016,6 @@ mod tests {
             "git push origin :other",
             "git push --delete origin other",
             "git push --mirror",
-            "git reset --hard",
-            "git reset --hard origin/main",
-            "git clean -fdx",
-            "git clean -f",
             "git branch -D other",
             "git branch -d -f other",
             "git worktree remove ../elsewhere",
@@ -728,12 +1023,17 @@ mod tests {
         ] {
             assert!(check(cmd, &wt).is_some(), "{cmd}");
         }
+        // Working-tree discards inside the linked worktree itself do not ask.
         for cmd in [
             "git push -u origin t",
             "git push --force origin t",
             "git push -f",
             "git push --force-with-lease origin HEAD:t",
             "git push origin +t",
+            "git reset --hard",
+            "git reset --hard origin/main",
+            "git clean -fdx",
+            "git clean -f",
             "git clean -n -f",
             "git clean -nd",
             "git reset --soft HEAD~1",
@@ -748,35 +1048,206 @@ mod tests {
             assert!(check(cmd, &wt).is_none(), "{cmd}");
         }
         assert!(check(&format!("git worktree remove {}", wt.display()), &wt).is_none());
-        // On a shared branch, no push that forces is the session's own.
-        assert!(check("git push -f", &main_dir).is_some());
-        // Discarding changes asks only when there are some.
-        std::fs::write(wt.join("tracked.txt"), "a").unwrap();
-        let run = |args: &[&str]| {
-            assert!(
-                Command::new("git")
-                    .args(args)
-                    .current_dir(&wt)
-                    .status()
-                    .unwrap()
-                    .success()
-            )
-        };
-        run(&["add", "tracked.txt"]);
-        run(&[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "-qm",
-            "x",
-        ]);
-        std::fs::write(wt.join("tracked.txt"), "b").unwrap();
-        for cmd in ["git checkout -- .", "git restore .", "git checkout -f main"] {
-            assert!(check(cmd, &wt).is_some(), "{cmd}");
+
+        // `git -C` to a subdirectory of the same linked worktree is allowed.
+        let sub = wt.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(check("git -C sub reset --hard", &wt).is_none());
+        assert!(check("git -Csub clean -fd", &wt).is_none());
+
+        // Make both `wt` and `main_dir` dirty with a tracked file.
+        for repo in [&wt, &main_dir, &wt_shared] {
+            std::fs::write(repo.join("tracked.txt"), "a").unwrap();
+            run_in(repo, &["add", "tracked.txt"]);
+            run_in(
+                repo,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-qm",
+                    "x",
+                ],
+            );
+            std::fs::write(repo.join("tracked.txt"), "b").unwrap();
         }
-        assert!(check("git restore --staged .", &wt).is_none());
+
+        // Dirty discards in the linked worktree (`t`) do not ask.
+        for cmd in [
+            "git checkout -- .",
+            "git checkout -- tracked.txt",
+            "git checkout -f main",
+            "git restore .",
+            "git restore tracked.txt",
+            "git restore --staged .",
+        ] {
+            assert!(check(cmd, &wt).is_none(), "{cmd}");
+        }
+
+        // Main checkout keeps full confirmation for every discard and force push.
+        for cmd in [
+            "git push -f",
+            "git reset --hard",
+            "git reset --hard origin/main",
+            "git clean -f",
+            "git clean -fdx",
+            "git checkout -- .",
+            "git checkout -f",
+            "git restore .",
+        ] {
+            assert!(check(cmd, &main_dir).is_some(), "main: {cmd}");
+        }
+        assert!(check("git restore --staged .", &main_dir).is_none());
+
+        // Linked worktree on a shared branch (`develop`) keeps full confirmation.
+        for cmd in [
+            "git reset --hard",
+            "git clean -f",
+            "git checkout -- .",
+            "git restore .",
+        ] {
+            assert!(check(cmd, &wt_shared).is_some(), "shared wt: {cmd}");
+        }
+
+        // `git -C` or `--git-dir` / `cd` pointing to main checkout or another
+        // linked worktree must ask.
+        let main_s = main_dir.display();
+        let wt2_s = wt2.display();
+        for cmd in [
+            format!("git -C {main_s} reset --hard"),
+            format!("git -C{main_s} reset --hard"),
+            format!("git -C {main_s} clean -f"),
+            format!("git -C {main_s} checkout -- ."),
+            format!("git -C {main_s} restore ."),
+            format!("git -C {wt2_s} reset --hard"),
+            format!("git --git-dir={main_s}/.git --work-tree={main_s} reset --hard"),
+            format!("cd {main_s} && git reset --hard"),
+            format!("cd {wt2_s} && git reset --hard"),
+            "cd .. && git reset --hard".into(),
+            "cd $OTHER && git reset --hard".into(),
+            "cd - && git reset --hard".into(),
+        ] {
+            assert!(check(&cmd, &wt).is_some(), "escape: {cmd}");
+        }
+        // Main checkout targeting a linked worktree via `-C` still asks.
+        assert!(check(&format!("git -C {} reset --hard", wt.display()), &main_dir).is_some());
+    }
+
+    #[test]
+    fn deleting_inside_linked_worktree_does_not_ask_but_escapes_and_main_do() {
+        let dir = scratch("wt-rm");
+        let (main_dir, wt) = crate::worktree::task_fixture(&dir);
+        let sub = wt.join("src/nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(main_dir.join("src")).unwrap();
+
+        // A real directory outside `std::env::temp_dir()` so `in_temp` is false.
+        let outside_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(!in_temp(&outside_dir.to_string_lossy(), &wt));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside_dir, wt.join("escape")).unwrap();
+            std::os::unix::fs::symlink(outside_dir.join("nonexistent-target"), wt.join("dangling"))
+                .unwrap();
+            std::os::unix::fs::symlink(&wt, wt.join("root_link")).unwrap();
+            std::os::unix::fs::symlink(wt.join("src"), wt.join("inner_link")).unwrap();
+        }
+
+        // Main checkout still asks for every non-disposable delete.
+        for cmd in [
+            "rm -rf src",
+            "rmdir src",
+            "find src -delete",
+            "find src -exec rm -rf {} +",
+        ] {
+            assert!(check(cmd, &main_dir).is_some(), "main: {cmd}");
+        }
+
+        // Strictly inside the linked worktree: allowed without asking.
+        for cmd in [
+            "rm -rf src",
+            "rm -r src/nested",
+            "rm --recursive ./src/nested",
+            "rm -rf src/../src/nested",
+            "rm -rf src/*",
+            "rm -rf src/*.tmp",
+            "rmdir src/nested",
+            "find src -name '*.rs' -delete",
+            "find src -name x -exec rm -rf {} +",
+            "cd src && rm -rf nested",
+            &format!("rm -rf {}", wt.join("src").display()),
+        ] {
+            assert!(check(cmd, &wt).is_none(), "wt allowed: {cmd}");
+        }
+        // Inside a subdirectory of the linked worktree, `.` is strictly inside
+        // the worktree root.
+        for cmd in ["rm -rf .", "find . -delete", "find -delete"] {
+            assert!(check(cmd, &sub).is_none(), "sub allowed: {cmd}");
+        }
+        #[cfg(unix)]
+        assert!(check("rm -rf inner_link", &wt).is_none());
+
+        // Worktree root itself, escapes, variables, globs, stdin, symlinks
+        // escaping, or external commands must still ask.
+        for cmd in [
+            "rm -rf .",
+            "rm -rf ./",
+            &format!("rm -rf {}", wt.display()),
+            "rm -rf src/..",
+            "rmdir .",
+            "find . -delete",
+            "find -delete",
+            "find . -name '*.rs' -exec rm -rf {} +",
+            "find -L src -delete",
+            "find src | xargs rm -rf",
+            "rm -rf ~/code",
+            "rm -rf /Users/someone/other",
+            "rm -rf src ~/code",
+            "rm -rf $HOME/x",
+            "rm -rf $VAR",
+            "rm -rf *",
+            "rm -rf ./*",
+            "rm -rf .*",
+            "rm -rf */foo",
+            "rm -rf src/*/",
+            "cd && rm -rf code",
+            "cd $OTHER && rm -rf src",
+            "cd - && rm -rf src",
+            "psql -c 'DROP TABLE users'",
+            "dropdb prod",
+            "docker volume prune -f",
+            "docker system prune -a",
+            "gh repo delete me/x --yes",
+            "gh release delete v1",
+        ] {
+            assert!(check(cmd, &wt).is_some(), "wt must ask: {cmd}");
+        }
+
+        #[cfg(unix)]
+        for cmd in [
+            "rm -rf escape",
+            "rm -rf escape/",
+            "rm -rf escape/src",
+            "rm -rf escape/../other",
+            "rm -rf dangling",
+            "rm -rf root_link",
+            "find escape -delete",
+        ] {
+            assert!(check(cmd, &wt).is_some(), "symlink must ask: {cmd}");
+        }
+
+        // Direct check on `inside_isolated_worktree` for sibling `..` paths
+        // (independent of `in_temp` since test fixtures live under temp_dir).
+        let s = Session::new(&wt);
+        assert!(s.inside_isolated_worktree("src", &s));
+        assert!(s.inside_isolated_worktree("src/nested", &s));
+        assert!(!s.inside_isolated_worktree(".", &s));
+        assert!(!s.inside_isolated_worktree("..", &s));
+        assert!(!s.inside_isolated_worktree("../proj", &s));
+        assert!(!s.inside_isolated_worktree("../proj/src", &s));
     }
 
     #[test]
