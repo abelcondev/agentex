@@ -188,7 +188,9 @@ async fn native(
         }],
         "tools": [tool],
     });
-    let rb = provider::anthropic_post(http, provider)?.json(&body);
+    let rb = provider::anthropic_post(http, provider, cancel)
+        .await?
+        .json(&body);
     let resp: Value = provider::send(rb, cancel)
         .await?
         .json()

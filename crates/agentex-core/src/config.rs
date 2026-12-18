@@ -718,26 +718,33 @@ impl ProviderConfig {
                 .any(|v| std::env::var(v).is_ok_and(|k| !k.trim().is_empty()))
     }
 
-    pub fn credential(&self) -> Result<Credential> {
+    pub(crate) fn stored_credential(&self) -> Result<Option<Credential>> {
         if let Some(k) = self.api_key.as_ref().filter(|k| !k.trim().is_empty()) {
-            return Ok(Credential::ApiKey(k.trim().to_string()));
+            return Ok(Some(Credential::ApiKey(k.trim().to_string())));
         }
         for var in &self.api_key_env {
             if let Ok(v) = std::env::var(var)
                 && !v.trim().is_empty()
             {
                 // ANTHROPIC_AUTH_TOKEN is a bearer token, everything else is a key.
-                return Ok(if var.ends_with("AUTH_TOKEN") {
+                return Ok(Some(if var.ends_with("AUTH_TOKEN") {
                     Credential::Bearer(v)
                 } else {
                     Credential::ApiKey(v)
-                });
+                }));
             }
         }
         if self.keychain
             && let Some(k) = keychain::get(&self.name)?
         {
-            return Ok(Credential::ApiKey(k));
+            return Ok(Some(Credential::ApiKey(k)));
+        }
+        Ok(None)
+    }
+
+    pub fn credential(&self) -> Result<Credential> {
+        if let Some(credential) = self.stored_credential()? {
+            return Ok(credential);
         }
         if let Some(cmd) = &self.api_key_cmd
             && let Ok(out) = std::process::Command::new("sh").arg("-c").arg(cmd).output()
@@ -747,6 +754,10 @@ impl ProviderConfig {
                 return Ok(Credential::Bearer(token));
             }
         }
+        self.missing_credential()
+    }
+
+    pub(crate) fn missing_credential(&self) -> Result<Credential> {
         let mut sources: Vec<String> = self.api_key_env.clone();
         if self.keychain {
             sources.push("a key in the Keychain".into());

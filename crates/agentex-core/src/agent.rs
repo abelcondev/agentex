@@ -923,7 +923,15 @@ impl Agent {
             for w in crate::plugins::warnings(&self.cwd) {
                 let _ = tx.send(AgentEvent::Notice(format!("Plugin: {w}")));
             }
-            self.review_hooks(tx).await;
+            if cancel
+                .run_until_cancelled(self.review_hooks(tx))
+                .await
+                .is_none()
+            {
+                self.session_start = Some(source);
+                let _ = tx.send(AgentEvent::TurnEnded);
+                return false;
+            }
             let model = format!("{}/{}", self.provider.name, self.provider.model);
             let out = self
                 .run_hooks(
@@ -1282,8 +1290,10 @@ impl Agent {
         let mut stop_continuations = 0;
         self.begin_turn();
         let mut clock = crate::limits::Clock::default();
-        let mut checks = self.start_checks().await;
-        loop {
+        let Some(mut checks) = cancel.run_until_cancelled(self.start_checks()).await else {
+            return false;
+        };
+        while !cancel.is_cancelled() {
             if crate::compact::needed(&self.provider, self.context_tokens) {
                 let _ = self.compact(tx, cancel, Trigger::Auto).await;
                 if cancel.is_cancelled() {
@@ -1913,7 +1923,9 @@ impl Agent {
         if cancel.is_cancelled() {
             return None;
         }
-        let now = crate::verify::fingerprint_async(&self.cwd).await;
+        let now = cancel
+            .run_until_cancelled(crate::verify::fingerprint_async(&self.cwd))
+            .await?;
         if !crate::verify::changed(checks.before, now, self.turn_edited) {
             return None;
         }
