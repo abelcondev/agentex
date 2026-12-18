@@ -377,11 +377,13 @@ fn unpersisted_background_chat_and_pending_attachments_are_protected(cx: &mut Te
     let unpersisted_tok = t.app.read_with(cx, |app, _| app.conv().token);
     t.go(&active, cx);
 
-    // 2. Saved chat with pending_attachments (in-flight interrupt-and-send).
+    // 2. Saved chat with pending_attachments (in-flight follow-up).
     let pending_att_id = t.saved_chat(cx);
     let pending_att_tok = start_chat(&t, &pending_att_id, cx);
     t.app.update(cx, |app, _| {
-        app.conv_mut().pending_attachments.push((1, Vec::new()));
+        app.conv_mut()
+            .pending_attachments
+            .push((1, Default::default()));
     });
     t.go(&active, cx);
 

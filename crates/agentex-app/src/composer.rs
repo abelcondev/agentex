@@ -631,6 +631,8 @@ impl AgentexApp {
         let home = self.conv().items.is_empty() && !self.conv().running;
         let placeholder = if home {
             "Ask agentex anything, / for commands"
+        } else if self.conv().turn_active() {
+            "Enter to queue a message · Esc to stop"
         } else {
             "Ask for follow-up changes"
         };
@@ -835,6 +837,7 @@ impl AgentexApp {
         v_flex()
             .w_full()
             .gap_2()
+            .children(self.render_queue(cx))
             .child(
                 div()
                     .key_context(context.as_str())
@@ -1043,52 +1046,65 @@ impl AgentexApp {
                 .content(move |_, _, cx| context_card(&info, cx))
                 .into_any_element()
         };
-        let can_send =
-            !self.input.read(cx).value().trim().is_empty() || !self.conv().attachments.is_empty();
-        let send = if self.conv().running && !can_send {
+        let can_send = !self.conv().stopping
+            && (!self.input.read(cx).value().trim().is_empty()
+                || !self.conv().attachments.is_empty());
+        let active = self.conv().turn_active();
+        let stop = if self.conv().stopping {
+            Some(
+                div()
+                    .text_sm()
+                    .text_color(p.muted)
+                    .child("Stopping…")
+                    .into_any_element(),
+            )
+        } else if active {
             let session = self.conv().session.clone();
             // ZCode's stop: a small filled square in the round button.
-            div()
-                .id("stop")
-                .size(style::BUTTON_HEIGHT)
-                .shadow(p.primary_shadow())
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .cursor_pointer()
-                .bg(p.primary)
-                .hover(|d| d.opacity(0.9))
-                .child(div().size(px(10.)).rounded(px(2.)).bg(p.on_primary))
-                // Read on hover: Claude Code's background tasks start and
-                // end without a redraw of the composer.
-                .tooltip(move |window, cx| {
-                    Tooltip::new(stop_tooltip(&session.stop_ends())).build(window, cx)
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
-                .into_any_element()
+            Some(
+                div()
+                    .id("stop")
+                    .size(style::BUTTON_HEIGHT)
+                    .shadow(p.primary_shadow())
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(p.primary)
+                    .hover(|d| d.opacity(0.9))
+                    .child(div().size(px(10.)).rounded(px(2.)).bg(p.on_primary))
+                    // Read on hover: Claude Code's background tasks start and
+                    // end without a redraw of the composer.
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(stop_tooltip(&session.stop_ends())).build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+                    .into_any_element(),
+            )
         } else {
-            Button::new("send")
-                .icon(IconName::ArrowUp)
-                .rounded(ButtonRounded::Size(px(15.)))
-                // Medium: a 16px arrow in the 30px round button.
-                .size(style::BUTTON_HEIGHT)
-                .when(can_send, |b| b.primary().shadow(p.primary_shadow()))
-                .when(!can_send, |b| {
-                    b.ghost()
-                        .disabled(true)
-                        .bg(p.disabled_send_bg())
-                        .text_color(p.faint)
-                })
-                .tooltip(if self.conv().running {
-                    "Stop current turn and send (Enter)"
-                } else {
-                    "Send (Enter)"
-                })
-                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-                .into_any_element()
+            None
         };
+        let send = Button::new("send")
+            .icon(IconName::ArrowUp)
+            .rounded(ButtonRounded::Size(px(15.)))
+            // Medium: a 16px arrow in the 30px round button.
+            .size(style::BUTTON_HEIGHT)
+            .when(can_send, |b| b.primary().shadow(p.primary_shadow()))
+            .when(!can_send, |b| {
+                b.ghost()
+                    .disabled(true)
+                    .bg(p.disabled_send_bg())
+                    .text_color(p.faint)
+            })
+            .tooltip(if active {
+                "Queue after current turn (Enter)"
+            } else {
+                "Send (Enter)"
+            })
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+            .into_any_element();
         h_flex()
             .w_full()
             .min_w_0()
@@ -1108,7 +1124,10 @@ impl AgentexApp {
             .child(div().flex_1().min_w_0())
             .child(ring)
             .child(model_menu)
-            .child(send)
+            .children(stop)
+            .when(can_send || (!active && !self.conv().stopping), |bar| {
+                bar.child(send)
+            })
     }
 
     /// Two-pane model and reasoning effort popover: a compact vertical

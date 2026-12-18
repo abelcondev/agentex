@@ -668,7 +668,6 @@ impl AgentexApp {
                                 .outline()
                                 .small()
                                 .label("Dismiss")
-                                .tooltip("Esc")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.answer_questions(false, window, cx)
                                 })),
@@ -788,7 +787,6 @@ impl AgentexApp {
                                 .outline()
                                 .small()
                                 .label("Keep planning")
-                                .tooltip("Esc")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.answer_plan(false, window, cx)
                                 })),

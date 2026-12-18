@@ -2445,6 +2445,27 @@ async fn project_hooks_run_only_once_trusted() {
     };
     let mock = MockProvider::start(vec![reply(), reply()]).await;
 
+    // Stop closes an unanswered trust card without silently trusting the hooks.
+    let hooks = Hooks::load_from(&user, &project, &trust, dir.path()).unwrap();
+    let pending = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), pending);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..2 {
+            session.send(Command::Prompt("review".into()));
+            while let Some(event) = rx.recv().await {
+                if let AgentEvent::HookReview { reply, .. } = event {
+                    session.cancel();
+                    while !matches!(rx.recv().await.unwrap(), AgentEvent::CancelConfirmed) {}
+                    assert!(reply.is_closed());
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(mock.requests().is_empty());
+
     // Not trusted: off for the session.
     let hooks = Hooks::load_from(&user, &project, &trust, dir.path()).unwrap();
     let first = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
