@@ -115,6 +115,9 @@ fn cancellation_and_late_events_after_close_leave_the_other_turn_live(cx: &mut T
         drop(waiting);
         app.dispatch(tb, AgentEvent::TurnEnded, cx);
         assert!(!app.conv().running && app.conv().pending.is_empty());
+        assert!(app.conv().stopping);
+        app.dispatch(tb, AgentEvent::CancelConfirmed, cx);
+        assert!(!app.conv().stopping);
         assert!(app.parked(&a).unwrap().running);
     });
     t.go(&a, cx);

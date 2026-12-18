@@ -60,9 +60,16 @@ pub(crate) struct Conversation {
     pub(crate) restore_input: Option<InputContent>,
     /// Images pasted or dropped into the composer.
     pub(crate) attachments: Vec<Attached>,
-    /// Attachments of in-flight interrupt-and-send prompts, kept until
+    pub(crate) stopping: bool,
+    pub(crate) editing: Option<(
+        u64,
+        gpui_kit::Entity<gpui_kit::component::input::TextareaState>,
+    )>,
+    /// Unsent messages kept separate from the active draft after a stop or failure.
+    pub(crate) recovered: Vec<crate::draft::Draft>,
+    /// Keep an entry even for text alone until
     /// `FollowupSent` or `FollowupsDropped` arrives.
-    pub(crate) pending_attachments: Vec<(u64, Vec<Attached>)>,
+    pub(crate) pending_attachments: Vec<(u64, crate::draft::Draft)>,
     pub(crate) questions: Option<PendingQuestions>,
     pub(crate) plan: Option<PendingPlan>,
     /// The highlighted option of the card on top.
@@ -119,6 +126,9 @@ impl Conversation {
             restore_input: None,
             attachments: Vec::new(),
             pending_attachments: Vec::new(),
+            stopping: false,
+            editing: None,
+            recovered: Vec::new(),
             questions: None,
             plan: None,
             card_row: 0,
@@ -130,6 +140,21 @@ impl Conversation {
         }
     }
 
+    pub(crate) fn take_pending(&mut self, id: u64) -> Option<crate::draft::Draft> {
+        if self.editing.as_ref().is_some_and(|(key, _)| *key == id) {
+            self.editing = None;
+        }
+        let at = self
+            .pending_attachments
+            .iter()
+            .position(|(key, _)| *key == id)?;
+        Some(self.pending_attachments.remove(at).1)
+    }
+
+    pub(crate) fn turn_active(&self) -> bool {
+        self.running || !self.pending_attachments.is_empty()
+    }
+
     /// Whether a permission, question or plan card is waiting for the user.
     pub(crate) fn has_card(&self) -> bool {
         !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some()
@@ -138,6 +163,7 @@ impl Conversation {
     /// Whether leaving it would cut work short or leave a card unanswered.
     pub(crate) fn busy(&self) -> bool {
         self.running
+            || self.stopping
             || self.has_card()
             || !self.pending_attachments.is_empty()
             || self.session.background_busy()

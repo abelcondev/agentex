@@ -87,6 +87,20 @@ impl Inbox {
         self.1.notified().await
     }
 
+    /// Edits a queue entry atomically with respect to pop and remove.
+    pub(crate) fn edit(&self, id: u64, text: String) -> bool {
+        let mut s = self.0.lock().unwrap();
+        let Some(p) = s
+            .items
+            .iter_mut()
+            .find(|p| p.id == id && p.mode == Followup::Queue)
+        else {
+            return false;
+        };
+        p.prompt.text = text;
+        true
+    }
+
     /// Takes a message back before it is sent.
     pub fn remove(&self, id: u64) -> Option<Pending> {
         let mut s = self.0.lock().unwrap();

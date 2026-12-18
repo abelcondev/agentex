@@ -499,6 +499,100 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn queue_edits_and_stop_preserve_each_draft(cx: &mut TestAppContext) {
+        use agentex_core::{AgentEvent, SessionHandle};
+        let (t, cx) = Fixture::open(cx);
+        let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
+        t.go(&a, cx);
+        // Hold the session loop until all actions have been submitted.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (token, mut events) = t.app.update(cx, |app, _| {
+            let conv = app.conv_mut();
+            let agent = Agent::new(conv.provider.clone(), conv.cwd.clone());
+            let (session, events) = SessionHandle::spawn(rt.handle(), agent);
+            conv.session = session;
+            conv.running = true;
+            (conv.token, events)
+        });
+        for text in ["first", "second", "third"] {
+            t.write(text, cx);
+            if text == "first" {
+                t.attach("first.png", cx);
+            }
+            t.app
+                .update_in(cx, |app, window, cx| app.submit(window, cx));
+        }
+        t.draw(cx);
+        t.app.update_in(cx, |app, window, cx| {
+            let pending = app.conv().session.pending();
+            assert_eq!(pending.len(), 3);
+            app.remove_queued(pending[1].id, cx);
+            app.edit_queued(pending[0].id, window, cx);
+            app.conv()
+                .editing
+                .as_ref()
+                .unwrap()
+                .1
+                .update(cx, |s, cx| s.set_value("edited [Image #1]", window, cx));
+            app.save_queued(cx);
+            let pending = app.conv().session.pending();
+            assert_eq!(pending[0].prompt.images.len(), 1);
+            assert_eq!(pending[0].prompt.text, "edited [Image #1]");
+            assert_eq!(pending[1].prompt.text, "third");
+        });
+        t.write("draft", cx);
+        t.attach("draft.png", cx);
+        t.app.update_in(cx, |app, window, cx| {
+            crate::bind_keys(cx);
+            app.input.update(cx, |input, cx| input.focus(window, cx));
+        });
+        t.draw(cx);
+        cx.simulate_keystrokes("escape");
+        t.app.update(cx, |app, cx| {
+            assert!(app.conv().stopping && app.conv().running);
+            app.dispatch(token, AgentEvent::TurnEnded, cx);
+            assert!(app.conv().stopping);
+        });
+        t.go(&b, cx);
+        t.write("other", cx);
+        let batch = rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let mut batch = Vec::new();
+                loop {
+                    let ev = events.recv().await.unwrap();
+                    let done = matches!(ev, AgentEvent::CancelConfirmed);
+                    batch.push(ev);
+                    if done {
+                        return batch;
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        });
+        t.app
+            .update(cx, |app, cx| app.dispatch_batch(token, batch, cx));
+        t.draw(cx);
+        assert_eq!(t.composer(cx), held("other", &[]));
+        t.go(&a, cx);
+        assert_eq!(t.composer(cx), held("draft [Image #1] ", &["draft.png"]));
+        t.app.update(cx, |app, cx| {
+            assert!(!app.conv().stopping);
+            assert_eq!(app.conv().recovered.len(), 2);
+            assert!(app.conv().session.pending().is_empty());
+            app.recover_prompt(0, cx);
+        });
+        t.draw(cx);
+        assert_eq!(t.composer(cx), held("edited [Image #1]", &["first.png"]));
+        t.app.update(cx, |app, cx| app.recover_prompt(0, cx));
+        t.draw(cx);
+        assert_eq!(t.composer(cx), held("draft [Image #1] ", &["draft.png"]));
+    }
+
+    #[gpui_kit::test]
     fn a_parked_chat_keeps_its_draft(cx: &mut TestAppContext) {
         let (t, cx) = Fixture::open(cx);
         let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
@@ -522,10 +616,7 @@ mod tests {
         t.draw(cx);
         assert_eq!(t.composer(cx), held("for b", &[]));
         t.go(&a, cx);
-        assert_eq!(
-            t.composer(cx),
-            held("waiting\n\nfor a [Image #1]", &["a.png"])
-        );
+        assert_eq!(t.composer(cx), held("for a [Image #1] ", &["a.png"]));
         t.go(&b, cx);
         assert_eq!(t.composer(cx), held("for b", &[]));
     }

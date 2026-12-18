@@ -122,6 +122,12 @@ def turn(msg):
             while True:
                 req = read()
                 if req.get("request", {}).get("subtype") == "interrupt":
+                    if "unresponsive" in text:
+                        import socket, subprocess
+                        channel = socket.socket(socket.AF_UNIX)
+                        channel.connect("tool.sock")
+                        # A tool holding its own copy of this descriptor.
+                        subprocess.run(["sleep", "15"], pass_fds=[channel.fileno()])
                     control_response(req["request_id"], {"cancelled": []})
                     break
         send({"type": "result", "subtype": "error_during_execution", "is_error": True,

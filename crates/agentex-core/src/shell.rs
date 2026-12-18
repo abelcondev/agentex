@@ -63,7 +63,7 @@ fn spawn(command: &str, cwd: &std::path::Path) -> Result<(Child, ChildStdout)> {
 }
 
 /// Kills the child and its process group.
-async fn kill(child: &mut Child) {
+pub(crate) async fn kill(child: &mut Child) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         // SAFETY: plain syscall; pid is our child's, which leads its own group.
@@ -236,6 +236,9 @@ async fn run_inner(
     on_output: &mut (dyn FnMut(&str) + Send),
     full_output: Option<&Path>,
 ) -> Result<(String, crate::tools::output::Capture, Option<PathBuf>)> {
+    if cancel.is_cancelled() {
+        bail!("cancelled by user");
+    }
     let (mut child, mut stdout) = spawn(command, cwd)?;
     let mut transcript = full_output.and_then(|path| {
         let file = crate::tools::output::OutputFile::create(path.to_path_buf());
@@ -253,6 +256,7 @@ async fn run_inner(
     let mut open = true;
     let ending = loop {
         tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
                 kill(&mut child).await;
                 bail!("cancelled by user");
@@ -810,6 +814,36 @@ mod tests {
         .await
         .unwrap();
         assert!(out.contains("exit") && out.contains('3'), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_streaming_shell_stops_its_children_only() {
+        let dir = std::env::temp_dir();
+        let marker = dir.join(format!("agentex-cancel-child-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let cmd = format!("(echo ready; sleep 1; touch '{}') & wait", marker.display());
+        let cancel = CancellationToken::new();
+        let other = CancellationToken::new();
+        let timeout = Duration::from_secs(10);
+        let mut stop = |_: &str| cancel.cancel();
+        let mut ignore = |_: &str| {};
+        let (stopped, independent) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                run(&cmd, &dir, timeout, &cancel, &mut stop)
+            ),
+            run("sleep 1.5; echo done", &dir, timeout, &other, &mut ignore),
+        );
+        assert!(
+            stopped
+                .unwrap()
+                .unwrap_err()
+                .to_string()
+                .contains("cancelled")
+        );
+        assert!(independent.unwrap().contains("done"));
+        assert!(!marker.exists(), "a child continued after cancellation");
     }
 
     #[tokio::test]

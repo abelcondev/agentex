@@ -17,6 +17,7 @@ mod notify;
 mod perf;
 mod popup;
 mod providers;
+mod queue;
 mod session_io;
 mod settings;
 mod side;
@@ -189,6 +190,7 @@ fn apply_appearance(look: Appearance, window: &mut Window, cx: &mut App) {
 fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Stop, Some(APP_CONTEXT)),
+        KeyBinding::new("escape", Stop, Some("Composer > Input")),
         KeyBinding::new("shift-tab", CycleMode, Some(APP_CONTEXT)),
         // The composer's textarea outdents on shift-tab; this, bound later, wins.
         KeyBinding::new("shift-tab", CycleMode, Some("Composer > Input")),
@@ -651,6 +653,7 @@ impl AgentexApp {
             return true;
         }
         conv.busy()
+            || !conv.recovered.is_empty()
             || conv.session.working()
             || conv.session.has_pending_followups()
             || conv.session.has_running_tasks()
@@ -785,6 +788,7 @@ impl AgentexApp {
             // would start a second agent with stale metadata; unsaved results and
             // running background tasks must also stay live.
             old.busy()
+                || !old.recovered.is_empty()
                 || old.session.working()
                 || old.session.has_pending_followups()
                 || old.session.has_running_tasks()
@@ -887,6 +891,9 @@ impl AgentexApp {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.conv().stopping {
+            return;
+        }
         let text = self.input.read(cx).value().trim().to_string();
         if text.is_empty() && self.conv().attachments.is_empty() {
             return;
@@ -987,7 +994,7 @@ impl AgentexApp {
             cx.notify();
             return;
         }
-        if self.conv().running {
+        if self.conv().turn_active() {
             if self.conv().attachments.is_empty()
                 && [
                     "/new",
@@ -1006,12 +1013,11 @@ impl AgentexApp {
                 cx.notify();
                 return;
             }
-            self.input.update(cx, |s, cx| s.set_value("", window, cx));
-            let attachments = std::mem::take(&mut self.conv_mut().attachments);
-            // More work in this folder: it comes back to the list if it was
-            // removed from it.
+            let content = self.input.read(cx).content();
+            self.set_composer("", window, cx);
             let cwd = self.conv().cwd.clone();
             self.unhide_project(&cwd, cx);
+            let attachments = std::mem::take(&mut self.conv_mut().attachments);
             let pending = self.conv().session.follow_up(
                 Prompt {
                     text,
@@ -1019,12 +1025,10 @@ impl AgentexApp {
                 },
                 Followup::Queue,
             );
-            if !attachments.is_empty() {
-                self.conv_mut()
-                    .pending_attachments
-                    .push((pending.id, attachments));
-            }
-            self.conv().session.interrupt_and_send(pending.id);
+            self.conv_mut().pending_attachments.push((
+                pending.id,
+                draft::Draft::background(Some(content), attachments),
+            ));
             cx.notify();
             return;
         }
@@ -1349,50 +1353,31 @@ impl AgentexApp {
             AgentEvent::TurnStarted => self.note_turn(token, true),
             AgentEvent::FollowupSent { id, text, .. } => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
-                    let images = match conv.pending_attachments.iter().position(|(k, _)| *k == id) {
-                        Some(at) => conv
-                            .pending_attachments
-                            .remove(at)
-                            .1
-                            .into_iter()
-                            .map(|a| a.preview)
-                            .collect(),
-                        None => Vec::new(),
-                    };
+                    let images = conv
+                        .take_pending(id)
+                        .unwrap_or_default()
+                        .images
+                        .into_iter()
+                        .map(|a| a.preview)
+                        .collect();
+                    conv.running = true;
                     conv.items.push(Item::user(text, images));
                     conv.rewind_menu = None;
                 }
             }
             AgentEvent::FollowupsDropped(dropped) => {
-                // Back into the composer (or the background chat's draft),
-                // before whatever is typed there.
-                let mut texts = Vec::new();
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     for p in dropped {
-                        if let Some(at) = conv
-                            .pending_attachments
-                            .iter()
-                            .position(|(k, _)| *k == p.id)
-                        {
-                            let (_, attachments) = conv.pending_attachments.remove(at);
-                            conv.attachments.extend(attachments);
-                        }
-                        if !p.prompt.text.is_empty() {
-                            texts.push(p.prompt.text);
-                        }
+                        let draft = conv.take_pending(p.id).unwrap_or_else(|| {
+                            draft::Draft::background(Some(p.prompt.text.into()), Vec::new())
+                        });
+                        conv.recovered.push(draft);
                     }
                 }
-                let typed = if open {
-                    Some(self.composer_content(cx))
-                } else {
-                    self.conversations
-                        .get_mut(&token)
-                        .and_then(|c| c.restore_input.take())
-                };
-                let typed = typed.map(|c| c.text().trim().to_string());
-                texts.extend(typed.filter(|t| !t.is_empty()));
+            }
+            AgentEvent::CancelConfirmed => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
-                    conv.restore_input = Some(texts.join("\n\n").into());
+                    conv.stopping = false;
                 }
             }
             AgentEvent::TextDelta(_)
@@ -1797,7 +1782,8 @@ impl AgentexApp {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
-        if self.conv().running {
+        if self.conv().turn_active() && !self.conv().stopping {
+            self.conv_mut().stopping = true;
             self.conv().session.cancel();
             cx.notify();
         }
@@ -2689,26 +2675,37 @@ impl Render for AgentexApp {
                     this.pick_popup(row, window, cx)
                 }
             }))
-            .on_action(cx.listener(|this, _: &PopupClose, _, cx| this.close_popup(cx)))
+            .on_action(cx.listener(|this, _: &PopupClose, _, cx| {
+                this.close_popup(cx);
+                this.stop(cx);
+            }))
             .on_action(
                 cx.listener(|this, _: &CardNext, window, cx| this.move_card_row(1, window, cx)),
             )
             .on_action(
                 cx.listener(|this, _: &CardPrev, window, cx| this.move_card_row(-1, window, cx)),
             )
-            .on_action(
-                cx.listener(|this, _: &Deny, window, cx| this.respond(Decision::Deny, window, cx)),
-            )
-            // Esc in a card's text field gives focus back to the card.
+            .on_action(cx.listener(|this, _: &Deny, window, cx| {
+                if this.conv().turn_active() {
+                    this.stop(cx)
+                } else {
+                    this.respond(Decision::Deny, window, cx)
+                }
+            }))
+            // During a turn Esc always stops, even when a card owns focus.
             .on_action(cx.listener(|this, _: &SkipQuestions, window, cx| {
-                if this.permission_focus.is_focused(window) {
+                if this.conv().turn_active() {
+                    this.stop(cx)
+                } else if this.permission_focus.is_focused(window) {
                     this.answer_questions(false, window, cx)
                 } else {
                     window.focus(&this.permission_focus, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &KeepPlanning, window, cx| {
-                if this.permission_focus.is_focused(window) {
+                if this.conv().turn_active() {
+                    this.stop(cx)
+                } else if this.permission_focus.is_focused(window) {
                     this.answer_plan(false, window, cx)
                 } else {
                     window.focus(&this.permission_focus, cx);

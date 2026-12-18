@@ -40,9 +40,6 @@ pub const MODELS: [&str; 4] = ["default", "gpt-5.4", "gpt-5.3-codex", "gpt-5.4-m
 /// The reasoning efforts Codex accepts, lowest first.
 pub const EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
 
-/// How long a cancelled turn may take to stop before the process is killed.
-const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
-
 /// How long starting or resuming a thread (or compacting) may take.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -962,7 +959,11 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> bool {
         let _ = tx.send(AgentEvent::TurnStarted);
-        let result = self.codex_compact_inner(tx, cancel).await;
+        let result =
+            match crate::acp::interruptible(cancel, self.codex_compact_inner(tx, cancel)).await {
+                None => self.force_stop_codex().await,
+                Some(result) => result,
+            };
         let ok = match result {
             Ok(ok) => ok,
             Err(e) => {
@@ -983,8 +984,14 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
         self.ensure_bridge(tx).await;
         self.codex_engine(tx).await?;
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
         let engine = self.codex.as_mut().expect("started above");
         let thread = engine.thread.clone();
         let req_id = engine
@@ -995,7 +1002,7 @@ impl Agent {
         loop {
             let engine = self.codex.as_mut().expect("started above");
             let msg = tokio::select! {
-                _ = cancel.cancelled() => return Ok(false),
+                _ = cancel.cancelled() => return self.force_stop_codex().await,
                 _ = tokio::time::sleep_until(deadline) => {
                     return Err(anyhow!("Codex did not answer `thread/compact/start`"));
                 }
@@ -1054,20 +1061,33 @@ impl Agent {
     ) -> bool {
         let _ = tx.send(AgentEvent::TurnStarted);
         self.begin_turn();
-        if record {
-            self.review_checks(tx).await;
-        }
-        let mut checks = match record {
-            true => self.start_checks().await,
-            false => None,
-        };
-        let mut result = self.codex_turn(text, images, record, tx, cancel).await;
-        while let (Ok(true), Some(c)) = (&result, &mut checks) {
-            let Some(feedback) = self.run_checks(c, tx, cancel).await else {
-                break;
+        let result = match crate::acp::interruptible(cancel, async {
+            if record
+                && cancel
+                    .run_until_cancelled(self.review_checks(tx))
+                    .await
+                    .is_none()
+            {
+                return Ok(false);
+            }
+            let mut checks = match record {
+                true => self.start_checks().await,
+                false => None,
             };
-            result = self.codex_turn(&feedback, &[], true, tx, cancel).await;
-        }
+            let mut result = self.codex_turn(text, images, record, tx, cancel).await;
+            while let (Ok(true), Some(c)) = (&result, &mut checks) {
+                let Some(feedback) = self.run_checks(c, tx, cancel).await else {
+                    break;
+                };
+                result = self.codex_turn(&feedback, &[], true, tx, cancel).await;
+            }
+            result
+        })
+        .await
+        {
+            Some(result) => result,
+            None => self.force_stop_codex().await,
+        };
         let ok = match result {
             Ok(ok) => ok,
             Err(e) => {
@@ -1081,6 +1101,14 @@ impl Agent {
         }
         let _ = tx.send(AgentEvent::TurnEnded);
         ok && !cancel.is_cancelled()
+    }
+
+    async fn force_stop_codex(&mut self) -> Result<bool> {
+        self.codex_state.background.forget_running();
+        if let Some(mut engine) = self.codex.take() {
+            engine.client.terminate().await?;
+        }
+        Ok(false)
     }
 
     /// agentex's MCP servers, the ones Codex gets.
@@ -1148,8 +1176,14 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
         self.ensure_bridge(tx).await;
         self.codex_engine(tx).await?;
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
         self.sync_mode();
 
         let reminders: Vec<String> = if record {
@@ -1234,14 +1268,12 @@ impl Agent {
         let background = background::Turn(self.codex_state.background.clone());
         let mut saw_terminal_candidate = false;
         let mut interrupt_sent = false;
-        let mut deadline: Option<tokio::time::Instant> = None;
 
         loop {
             let engine = self.codex.as_mut().expect("started above");
             let msg = tokio::select! {
                 _ = cancel.cancelled(), if !interrupted => {
                     interrupted = true;
-                    deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
                     if let Some(tid) = &state.turn_id {
                         interrupt_sent = true;
                         let _ = engine
@@ -1257,11 +1289,6 @@ impl Agent {
                 Some(req) = self.codex_state.stops.0.recv() => {
                     engine.request_terminate_terminal(req).await;
                     continue;
-                }
-                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
-                    if deadline.is_some() => {
-                    self.drop_codex();
-                    return Ok(false);
                 }
                 msg = engine.client.next() => msg,
             };

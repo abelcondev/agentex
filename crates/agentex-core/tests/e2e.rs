@@ -453,6 +453,7 @@ fn describe(ev: &AgentEvent) -> Option<String> {
                 .join("|")
         ),
         AgentEvent::Error(e) => format!("failed:{e}"),
+        AgentEvent::CancelConfirmed => return None,
         AgentEvent::TurnEnded => "turn_ended".into(),
     })
 }
@@ -2444,6 +2445,27 @@ async fn project_hooks_run_only_once_trusted() {
     };
     let mock = MockProvider::start(vec![reply(), reply()]).await;
 
+    // Stop closes an unanswered trust card without silently trusting the hooks.
+    let hooks = Hooks::load_from(&user, &project, &trust, dir.path()).unwrap();
+    let pending = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), pending);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for _ in 0..2 {
+            session.send(Command::Prompt("review".into()));
+            while let Some(event) = rx.recv().await {
+                if let AgentEvent::HookReview { reply, .. } = event {
+                    session.cancel();
+                    while !matches!(rx.recv().await.unwrap(), AgentEvent::CancelConfirmed) {}
+                    assert!(reply.is_closed());
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(mock.requests().is_empty());
+
     // Not trusted: off for the session.
     let hooks = Hooks::load_from(&user, &project, &trust, dir.path()).unwrap();
     let first = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
@@ -3464,6 +3486,97 @@ async fn queued_message_starts_the_next_turn() {
         msgs.last().unwrap(),
         &json!({ "role": "user", "content": [{ "type": "text", "text": "then this" }] })
     );
+}
+
+#[tokio::test]
+async fn queued_edits_keep_fifo_and_removal_does_not_duplicate_turns() {
+    let dir = TempDir::new();
+    let mut replies = bash_call_then("Done.");
+    for text in ["second", "third"] {
+        replies.push(Reply::Sse(anthropic(
+            [a_start(10), a_text(0, &[text]), a_stop("end_turn", 5)].concat(),
+        )));
+    }
+    let mock = MockProvider::start(replies).await;
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let events = run_session(agent, "first", 3, |s| {
+        let pending = s.follow_up("old".into(), Followup::Queue);
+        let removed = s.follow_up("discard".into(), Followup::Queue);
+        s.follow_up("last".into(), Followup::Queue);
+        assert!(s.edit_pending(pending.id, "edited".into()));
+        assert!(s.remove_pending(removed.id).is_some());
+        assert!(!s.edit_pending(removed.id, "late".into()));
+    })
+    .await;
+    let sent: Vec<_> = events
+        .iter()
+        .filter_map(|e| e.strip_prefix("dequeued:"))
+        .collect();
+    assert_eq!(sent, ["edited", "last"]);
+    assert_eq!(mock.requests().len(), 4);
+}
+
+#[tokio::test]
+async fn stop_during_stream_confirms_after_drain_and_accepts_a_new_prompt() {
+    let dir = TempDir::new();
+    let partial = [a_start(10), a_text(0, &["partial"])].concat();
+    let reply = [a_start(10), a_text(0, &["ok"]), a_stop("end_turn", 5)].concat();
+    let mock = MockProvider::start(vec![
+        Reply::Hang(anthropic(partial)),
+        Reply::Sse(anthropic(reply)),
+    ])
+    .await;
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("first".into()));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(rx.recv().await.unwrap(), AgentEvent::TextDelta(t) if t == "partial") {}
+        let p = session.follow_up("waiting".into(), Followup::Queue);
+        session.cancel();
+        let mut ended = false;
+        let mut dropped = Vec::new();
+        loop {
+            match rx.recv().await.unwrap() {
+                AgentEvent::TurnEnded => ended = true,
+                AgentEvent::FollowupsDropped(items) => {
+                    dropped.extend(items.into_iter().map(|p| p.id))
+                }
+                AgentEvent::CancelConfirmed => break,
+                AgentEvent::FollowupSent { .. } => panic!("queue sent after stop"),
+                _ => {}
+            }
+        }
+        assert!(ended);
+        assert_eq!(dropped, [p.id]);
+        session.send(Command::Prompt("retry".into()));
+        let events = raw_events(&mut rx, 1).await;
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, AgentEvent::TextDelta(t) if t == "ok"))
+        );
+        assert_eq!(mock.requests().len(), 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stop_at_the_end_of_a_turn_prevents_a_buffered_wakeup_from_sending() {
+    let dir = TempDir::new();
+    let reply = [a_start(10), a_text(0, &["ok"]), a_stop("end_turn", 5)].concat();
+    let mock = MockProvider::start(vec![Reply::Sse(anthropic(reply))]).await;
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("first".into()));
+    raw_events(&mut rx, 1).await;
+    let p = session.follow_up("waiting".into(), Followup::Queue);
+    session.cancel();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert!(matches!(rx.recv().await, Some(AgentEvent::FollowupsDropped(d)) if d.len()==1 && d[0].id==p.id));
+        assert!(matches!(rx.recv().await, Some(AgentEvent::CancelConfirmed)));
+        assert_eq!(mock.requests().len(), 1);
+    }).await.unwrap();
 }
 
 #[tokio::test]

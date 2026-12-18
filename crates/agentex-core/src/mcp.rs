@@ -574,6 +574,11 @@ impl Client {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<Value> {
+        let mut writer = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => bail!("cancelled by user"),
+            writer = self.stdin.clone().lock_owned() => writer,
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
@@ -584,22 +589,44 @@ impl Client {
             p.waiting.insert(id, tx);
         }
         let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(e) = write_line(&self.stdin, &msg).await {
-            self.pending.lock().unwrap().waiting.remove(&id);
-            return Err(e).context(format!("writing to the server{}", self.stderr_note()));
-        }
+        // A shared server can stop reading stdin. Keep each JSON line atomic
+        // even if its caller leaves halfway through a write. Only one writer
+        // can be blocked per server, and queued callers cancel before sending.
+        let stop = cancel.clone();
+        let write = tokio::spawn(async move {
+            let mut line = msg.to_string();
+            line.push('\n');
+            let n = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(()),
+                n = writer.write(line.as_bytes()) => n?,
+            };
+            writer.write_all(&line.as_bytes()[n..]).await
+        });
+        let response = async {
+            if let Err(e) = write.await? {
+                self.pending.lock().unwrap().waiting.remove(&id);
+                return Err(e).context(format!("writing to the server{}", self.stderr_note()));
+            }
+            Ok(rx.await)
+        };
         tokio::select! {
             _ = cancel.cancelled() => {
                 self.pending.lock().unwrap().waiting.remove(&id);
-                let _ = self
-                    .notify(
-                        "notifications/cancelled",
-                        json!({ "requestId": id, "reason": "cancelled by the user" }),
-                    )
-                    .await;
+                // Cancellation is request-scoped. Never kill the MCP server
+                // or wait for pipe capacity on behalf of the cancelled turn.
+                let stdin = self.stdin.clone();
+                tokio::spawn(async move {
+                    let msg = json!({
+                        "jsonrpc": "2.0",
+                        "method": "notifications/cancelled",
+                        "params": { "requestId": id, "reason": "cancelled by the user" }
+                    });
+                    let _ = write_line(&stdin, &msg).await;
+                });
                 bail!("cancelled by user")
             }
-            reply = rx => match reply {
+            reply = response => match reply? {
                 Ok(Ok(v)) => Ok(v),
                 Ok(Err(e)) if e == "the server exited" => {
                     Err(anyhow!("{e}{}", self.stderr_note()))
@@ -631,6 +658,32 @@ async fn write_line(stdin: &tokio::sync::Mutex<ChildStdin>, msg: &Value) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_when_server_stops_reading_stdin() {
+        let cfg = ServerConfig {
+            command: "sleep".into(),
+            args: vec!["30".into()],
+            ..Default::default()
+        };
+        let client = Client::spawn(&cfg, &std::env::temp_dir()).unwrap();
+        let cancel = CancellationToken::new();
+        let params = json!({"payload": "x".repeat(1_000_000)});
+        let request = client.request("tools/call", params, &cancel);
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            r = &mut request => panic!("request ended early: {r:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => cancel.cancel(),
+        }
+        let err = tokio::time::timeout(Duration::from_secs(2), request)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"));
+        assert!(client.pending.lock().unwrap().waiting.is_empty());
+    }
 
     #[test]
     fn tool_names_are_sanitized_and_capped() {

@@ -248,6 +248,9 @@ pub fn help(client: Client, args: &str, cwd: &Path) -> String {
         );
     }
     lines.push(String::new());
+    if client == Client::App {
+        lines.push("During a turn, Enter queues a message. Edit or remove it above the composer. Stop (Esc) cancels the turn and keeps unsent messages there for recovery.".into());
+    }
     lines.push("Use /help <command> for details.".into());
     lines.join("\n")
 }

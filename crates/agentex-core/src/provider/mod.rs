@@ -10,7 +10,7 @@ use futures::StreamExt;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{ApiKind, ProviderConfig};
+use crate::config::{ApiKind, Credential, ProviderConfig};
 use crate::message::{Block, Message, StopReason, Usage};
 
 pub(crate) use anthropic::post as anthropic_post;
@@ -166,6 +166,52 @@ fn without_images(messages: &[Message]) -> Vec<Message> {
         .collect()
 }
 
+/// A credential command can itself be waiting for user input. Give it a
+/// private process group, just like shell tools, even for nested web searches.
+async fn credential(cfg: &ProviderConfig, cancel: &CancellationToken) -> Result<Credential> {
+    let stored = if cfg.keychain {
+        let cfg = cfg.clone();
+        tokio::select! {
+            _ = cancel.cancelled() => bail!("cancelled"),
+            r = tokio::task::spawn_blocking(move || cfg.stored_credential()) => r??,
+        }
+    } else {
+        cfg.stored_credential()?
+    };
+    if let Some(value) = stored {
+        return Ok(value);
+    }
+    let Some(command) = &cfg.api_key_cmd else {
+        return cfg.missing_credential();
+    };
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    let mut cmd = tokio::process::Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = crate::acp::ProviderChild::spawn(&mut cmd)?;
+    let mut output = Vec::new();
+    let status = tokio::select! {
+        _ = cancel.cancelled() => {
+            child.terminate().await?;
+            bail!("cancelled");
+        },
+        r = async {
+            child.0.stdout.take().unwrap().read_to_end(&mut output).await?;
+            child.0.wait().await
+        } => r?,
+    };
+    let token = String::from_utf8_lossy(&output).trim().to_owned();
+    if status.success() && !token.is_empty() {
+        Ok(Credential::Bearer(token))
+    } else {
+        cfg.missing_credential()
+    }
+}
+
 /// Sends the request and checks the status. Errors worth retrying come back
 /// as [`retry::Transient`].
 pub(crate) async fn send(
@@ -181,7 +227,10 @@ pub(crate) async fn send(
         return Ok(resp);
     }
     let retry_after = retry::retry_after(resp.headers());
-    let body = resp.text().await.unwrap_or_default();
+    let body = tokio::select! {
+        _ = cancel.cancelled() => bail!("cancelled"),
+        body = resp.text() => body.unwrap_or_default(),
+    };
     let message = format!("HTTP {status}: {}", truncate(&body, 2000));
     if retry::retryable_status(status.as_u16(), &body) {
         return Err(retry::Transient {
@@ -294,6 +343,49 @@ mod tests {
         let mut d = SseDecoder::default();
         let got: Vec<String> = bytes.iter().flat_map(|b| d.push(&[*b])).collect();
         assert_eq!(got, expected);
+    }
+
+    #[tokio::test]
+    async fn cancel_stalled_credential_command() {
+        let mut cfg = config("http://127.0.0.1:1");
+        cfg.api_key_cmd = Some("sleep 30".into());
+        let cancel = CancellationToken::new();
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(credential(&cfg, &cancel), stop)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.err().unwrap().to_string(), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn cancel_while_error_body_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let cancel = CancellationToken::new();
+        let request = send(reqwest::Client::new().get(url), &cancel);
+        let server = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            socket.read_exact(&mut buf[..4]).await.unwrap();
+            socket
+                .write_all(b"HTTP/1.1 500 Error\r\nContent-Length: 200\r\n\r\nx")
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+            socket
+        };
+        let (result, _socket) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(request, server)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap_err().to_string(), "cancelled");
     }
 
     /// Serves `responses` in order, one per connection.

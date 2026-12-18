@@ -133,7 +133,7 @@ pub async fn complete(
     cancel: &CancellationToken,
 ) -> Result<TurnOutput> {
     let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
-    let token = match cfg.credential()? {
+    let token = match super::credential(cfg, cancel).await? {
         Credential::ApiKey(k) | Credential::Bearer(k) => k,
     };
     let rb = http
