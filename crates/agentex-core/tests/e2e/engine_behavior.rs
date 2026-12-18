@@ -133,3 +133,41 @@ async fn suite(mut agent: Agent, check_resume: impl FnOnce(&str)) {
         turn(&mut agent, "ls", Decision::Allow, true, allowed).await;
     }
 }
+
+#[tokio::test]
+async fn unresponsive_cli_and_tool_are_stopped_then_the_session_can_resume() {
+    use tokio::io::AsyncReadExt;
+    let allowed = &[
+        "turn_started",
+        "call:bash:",
+        "ask:bash:",
+        "ok:",
+        "turn_ended",
+    ];
+    let other_dir = TempDir::new();
+    let mut other = mode_claude(&other_dir, Mode::Default);
+    turn(&mut other, "ls", Decision::Allow, true, allowed).await;
+    let dir = TempDir::new();
+    let listener = tokio::net::UnixListener::bind(dir.path().join("tool.sock")).unwrap();
+    let mut agent = mode_claude(&dir, Mode::Default);
+    let cancel = CancellationToken::new();
+    let (ok, seen) = tokio::time::timeout(
+        Duration::from_secs(5),
+        engine_turn(&mut agent, "slow unresponsive", Decision::Allow, &cancel),
+    )
+    .await
+    .unwrap();
+    assert!(!ok && cancel.is_cancelled(), "{seen:?}");
+    assert_eq!(seen.last().unwrap(), "turn_ended");
+    // Only killing the CLI leaves the socket open in its child.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+    })
+    .await
+    .unwrap();
+    turn(&mut agent, "again", Decision::Allow, true, allowed).await;
+    turn(&mut other, "ls", Decision::Allow, true, allowed).await;
+    assert!(dir.path().join("resumed.txt").exists());
+    assert!(!other_dir.path().join("resumed.txt").exists());
+}

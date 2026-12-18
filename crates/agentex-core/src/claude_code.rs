@@ -21,7 +21,7 @@ use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, ChildStdin};
+use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -43,9 +43,6 @@ pub const MODELS: [&str; 4] = ["default", "opus", "sonnet", "haiku"];
 /// before the prompt is taken as answered although it was never echoed. Long,
 /// as it may compact its context before it starts the prompt's turn.
 const SILENT_AFTER_RESULT: Duration = Duration::from_secs(30);
-
-/// How long a cancelled turn may take to stop before the process is killed.
-const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
 
 const SIGN_IN_HINT: &str =
     "Sign in to Claude Code in Settings › Providers, or run `claude auth login`.";
@@ -395,7 +392,7 @@ pub async fn status(base_url: &str) -> Status {
 
 /// A running `claude` process.
 pub struct Engine {
-    child: Child,
+    child: crate::acp::ProviderChild,
     stdin: ChildStdin,
     /// What the process writes to stdout, line by line, collected by a task
     /// so it is also read between turns: Claude Code starts turns on its
@@ -605,19 +602,19 @@ impl Engine {
         resume: Option<&str>,
     ) -> Result<Self> {
         let program = self::program(program);
-        let mut child = tokio::process::Command::new(program)
-            .args(args(&options, mode, resume))
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("could not start `{program}`. {INSTALL_HINT}"))?;
-        let stdin = child.stdin.take().context("no stdin")?;
-        let stdout = child.stdout.take().context("no stdout")?;
+        let mut child = crate::acp::ProviderChild::spawn(
+            tokio::process::Command::new(program)
+                .args(args(&options, mode, resume))
+                .current_dir(cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .with_context(|| format!("could not start `{program}`. {INSTALL_HINT}"))?;
+        let stdin = child.0.stdin.take().context("no stdin")?;
+        let stdout = child.0.stdout.take().context("no stdout")?;
         let stderr = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
-        if let Some(mut err) = child.stderr.take() {
+        if let Some(mut err) = child.0.stderr.take() {
             let tail = stderr.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
@@ -1714,25 +1711,46 @@ impl Agent {
         // Claude Code runs without agentex's hooks, but agentex runs the
         // project's checks itself when a turn changed files (only in a git
         // repository: Claude Code's own edits aren't seen one by one).
-        if record {
-            self.review_checks(tx).await;
-        }
-        let mut checks = match record {
-            true => self.start_checks().await,
-            false => None,
-        };
-        let mut result = self
-            .claude_code_turn(text, images, record, tx, cancel)
-            .await;
-        while let (Ok(true), Some(c)) = (&result, &mut checks) {
-            let Some(feedback) = self.run_checks(c, tx, cancel).await else {
-                break;
+        let result = match crate::acp::interruptible(cancel, async {
+            if record
+                && cancel
+                    .run_until_cancelled(self.review_checks(tx))
+                    .await
+                    .is_none()
+            {
+                return Ok(false);
+            }
+            let mut checks = match record {
+                true => self.start_checks().await,
+                false => None,
             };
-            result = self
-                .claude_code_turn(&feedback, &[], true, tx, cancel)
+            let mut result = self
+                .claude_code_turn(text, images, record, tx, cancel)
                 .await;
-        }
+            while let (Ok(true), Some(c)) = (&result, &mut checks) {
+                let Some(feedback) = self.run_checks(c, tx, cancel).await else {
+                    break;
+                };
+                result = self
+                    .claude_code_turn(&feedback, &[], true, tx, cancel)
+                    .await;
+            }
+            result
+        })
+        .await
+        {
+            Some(result) => result,
+            None => self.force_stop_claude().await,
+        };
         self.claude_turn_end(result, tx, cancel)
+    }
+
+    async fn force_stop_claude(&mut self) -> Result<bool> {
+        self.claude_state.background.clear();
+        if let Some(mut engine) = self.claude.take() {
+            engine.child.terminate().await?;
+        }
+        Ok(false)
     }
 
     /// Ends a turn: reports its error, saves the session, tells the UIs.
@@ -1892,8 +1910,14 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
         self.ensure_bridge(tx).await;
         self.claude_engine().await?;
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
         if !self.claude_state.deferred {
             self.claude_state.restart_told = false;
         } else if !self.claude_state.restart_told {
@@ -2037,7 +2061,15 @@ impl Agent {
         // The turn tells the model what ended.
         self.claude_state.background.told();
         let _ = tx.send(AgentEvent::TurnStarted);
-        let result = self.claude_read_turn(Some(msg), &turn, cancel).await;
+        let result = match crate::acp::interruptible(
+            cancel,
+            self.claude_read_turn(Some(msg), &turn, cancel),
+        )
+        .await
+        {
+            Some(result) => result,
+            None => self.force_stop_claude().await,
+        };
         self.claude_turn_end(result, tx, cancel)
     }
 
@@ -2050,7 +2082,6 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Result<bool> {
         let mut interrupted = false;
-        let mut deadline: Option<tokio::time::Instant> = None;
         // The user may switch the mode while the turn runs: Claude Code is
         // told at once, so its own checks (acceptEdits, plan, bypass) follow.
         // Subscribed before the first sync, so no switch falls in between.
@@ -2113,7 +2144,6 @@ impl Agent {
                     }
                     interrupted = true;
                     engine.interrupted = true;
-                    deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
                     // One step: the running turn stops and a prompt still
                     // queued behind it is taken back, so it cannot run
                     // after the interrupt.
@@ -2122,13 +2152,6 @@ impl Agent {
                         .await?;
                     engine.interrupt_id = Some(id);
                     continue;
-                }
-                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
-                    if deadline.is_some() => {
-                    // It did not stop: kill it; the next turn resumes it.
-                    self.claude = None;
-                    self.claude_state.background.clear();
-                    return Ok(false);
                 }
                 Ok(()) = modes.changed() => {
                     mode_changed = true;
@@ -2142,7 +2165,7 @@ impl Agent {
                     let engine = self.claude.take().expect("started above");
                     let mut engine = engine;
                     self.claude_state.background.clear();
-                    let status = engine.child.wait().await.ok();
+                    let status = engine.child.0.wait().await.ok();
                     let tail = engine.stderr_tail();
                     let mut msg = "Claude Code stopped".to_string();
                     if let Some(s) = status {

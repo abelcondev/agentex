@@ -115,9 +115,57 @@ pub fn text_of(content: &Value) -> String {
     }
 }
 
+/// Bound the *whole* operation after Stop. An interrupt sent by the
+/// read loop cannot help during startup, a blocked write or a stalled RPC.
+pub(crate) async fn interruptible<T>(
+    cancel: &tokio_util::sync::CancellationToken,
+    operation: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = async {
+            cancel.cancelled().await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        } => None,
+        result = operation => Some(result),
+    }
+}
+
+/// Each CLI owns a fresh process group. Also clean it up if cancellation
+/// drops an in-progress handshake before the engine is installed.
+pub(crate) struct ProviderChild(pub(crate) Child);
+
+impl ProviderChild {
+    pub(crate) fn spawn(command: &mut tokio::process::Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        command.process_group(0);
+        command.kill_on_drop(true).spawn().map(Self)
+    }
+
+    fn kill_group(&self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.0.id() {
+            // The unreaped child's PID is the group ID we assigned at spawn.
+            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+        }
+    }
+
+    pub(crate) async fn terminate(&mut self) -> Result<()> {
+        self.kill_group();
+        tokio::time::timeout(Duration::from_secs(1), self.0.kill()).await??;
+        Ok(())
+    }
+}
+
+impl Drop for ProviderChild {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
+}
+
 /// A running ACP agent.
 pub struct Client {
-    child: Child,
+    child: ProviderChild,
     stdin: ChildStdin,
     /// Its stdout, line by line, read by a task so nothing blocks it.
     /// Closed when the process ends.
@@ -129,21 +177,25 @@ pub struct Client {
 }
 
 impl Client {
+    pub(crate) async fn terminate(&mut self) -> Result<()> {
+        self.child.terminate().await
+    }
+
     /// Starts `program args` in `cwd`.
     pub fn spawn(program: &str, args: &[&str], cwd: &Path, name: &str) -> Result<Self> {
-        let mut child = tokio::process::Command::new(program)
-            .args(args)
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .with_context(|| format!("could not start `{program}`"))?;
-        let stdin = child.stdin.take().context("no stdin")?;
-        let stdout = child.stdout.take().context("no stdout")?;
+        let mut child = crate::acp::ProviderChild::spawn(
+            tokio::process::Command::new(program)
+                .args(args)
+                .current_dir(cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )
+        .with_context(|| format!("could not start `{program}`"))?;
+        let stdin = child.0.stdin.take().context("no stdin")?;
+        let stdout = child.0.stdout.take().context("no stdout")?;
         let stderr = Arc::new(Mutex::new(String::new()));
-        if let Some(mut err) = child.stderr.take() {
+        if let Some(mut err) = child.0.stderr.take() {
             let tail = stderr.clone();
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
@@ -283,7 +335,7 @@ impl Client {
 
     /// Whether the process has ended.
     pub fn exited(&mut self) -> bool {
-        !matches!(self.child.try_wait(), Ok(None))
+        !matches!(self.child.0.try_wait(), Ok(None))
     }
 
     /// What the process last wrote to stderr, trimmed.
@@ -298,7 +350,7 @@ impl Client {
     /// The error for a process that ended: its exit status and the end of
     /// its stderr.
     pub async fn stopped(&mut self) -> anyhow::Error {
-        let status = tokio::time::timeout(Duration::from_secs(2), self.child.wait())
+        let status = tokio::time::timeout(Duration::from_secs(2), self.child.0.wait())
             .await
             .ok()
             .and_then(|s| s.ok());

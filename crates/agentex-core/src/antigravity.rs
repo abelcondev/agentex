@@ -43,9 +43,6 @@ pub const MODELS: [&str; 4] = [
 /// The thinking levels `agy` takes (its `thought_level`), lowest first.
 pub const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
 
-/// How long a cancelled turn may take to stop before the process is killed.
-const INTERRUPT_GRACE: Duration = Duration::from_secs(10);
-
 /// How long starting a session may take: a `session/load` replays the
 /// whole conversation first.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
@@ -736,20 +733,33 @@ impl Agent {
     ) -> bool {
         let _ = tx.send(AgentEvent::TurnStarted);
         self.begin_turn();
-        if record {
-            self.review_checks(tx).await;
-        }
-        let mut checks = match record {
-            true => self.start_checks().await,
-            false => None,
-        };
-        let mut result = self.agy_turn(text, images, record, tx, cancel).await;
-        while let (Ok(true), Some(c)) = (&result, &mut checks) {
-            let Some(feedback) = self.run_checks(c, tx, cancel).await else {
-                break;
+        let result = match crate::acp::interruptible(cancel, async {
+            if record
+                && cancel
+                    .run_until_cancelled(self.review_checks(tx))
+                    .await
+                    .is_none()
+            {
+                return Ok(false);
+            }
+            let mut checks = match record {
+                true => self.start_checks().await,
+                false => None,
             };
-            result = self.agy_turn(&feedback, &[], true, tx, cancel).await;
-        }
+            let mut result = self.agy_turn(text, images, record, tx, cancel).await;
+            while let (Ok(true), Some(c)) = (&result, &mut checks) {
+                let Some(feedback) = self.run_checks(c, tx, cancel).await else {
+                    break;
+                };
+                result = self.agy_turn(&feedback, &[], true, tx, cancel).await;
+            }
+            result
+        })
+        .await
+        {
+            Some(result) => result,
+            None => self.force_stop_agy().await,
+        };
         let ok = match result {
             Ok(ok) => ok,
             Err(e) => {
@@ -764,6 +774,13 @@ impl Agent {
         }
         let _ = tx.send(AgentEvent::TurnEnded);
         ok && !cancel.is_cancelled()
+    }
+
+    async fn force_stop_agy(&mut self) -> Result<bool> {
+        if let Some(mut engine) = self.agy.take() {
+            engine.client.terminate().await?;
+        }
+        Ok(false)
     }
 
     /// The mode Antigravity runs in for the session's: the same, except
@@ -896,8 +913,14 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
         self.ensure_bridge(tx).await;
         self.agy_engine(tx).await?;
+        if cancel.is_cancelled() {
+            return Ok(false);
+        }
         // As for Claude Code: what the model must hear once goes with the
         // prompt, so the system prompt stays the same for every session.
         let reminders: Vec<String> = if record {
@@ -939,7 +962,6 @@ impl Agent {
         // agentex refused during it.
         let mut explained = 0;
         let mut interrupted = false;
-        let mut deadline: Option<tokio::time::Instant> = None;
         // The user may switch the mode while the turn runs: Antigravity is
         // told at once.
         let mut modes = self.mode_cell.subscribe();
@@ -952,18 +974,11 @@ impl Agent {
             let msg = tokio::select! {
                 _ = cancel.cancelled(), if !interrupted => {
                     interrupted = true;
-                    deadline = Some(tokio::time::Instant::now() + INTERRUPT_GRACE);
                     engine
                         .client
                         .notify("session/cancel", json!({ "sessionId": engine.session }))
                         .await?;
                     continue;
-                }
-                _ = tokio::time::sleep_until(deadline.unwrap_or_else(tokio::time::Instant::now)),
-                    if deadline.is_some() => {
-                    // It did not stop: kill it; the next turn resumes it.
-                    self.agy = None;
-                    return Ok(false);
                 }
                 Ok(()) = modes.changed() => {
                     modes.mark_unchanged();
