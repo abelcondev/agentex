@@ -341,6 +341,8 @@ mod tests {
                         path: "/w/fix-5".into(),
                         session_id: "s1".into(),
                         existing: false,
+                        model: None,
+                        effort: None,
                     }));
                 }
             }

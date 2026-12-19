@@ -524,6 +524,8 @@ async fn run_turn(
                             path: format!("/w/issue-{issue}").into(),
                             session_id: "s1".into(),
                             existing: false,
+                            model: None,
+                            effort: None,
                         }))
                         .unwrap(),
                 },

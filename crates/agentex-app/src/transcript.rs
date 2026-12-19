@@ -2083,6 +2083,8 @@ mod tests {
             path: std::path::PathBuf::from("/tmp/wt"),
             session_id: "sess-wt".into(),
             existing: false,
+            model: None,
+            effort: None,
         })
         .unwrap();
         let wt_ix = items.len();
