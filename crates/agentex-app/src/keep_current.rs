@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agentex_core::keep_current::{
-    self as keep, MainOutcome, NotPushed, Options, Outcome, Skip, Trouble,
+    self as keep, MainOutcome, MainSkip, NotPushed, Options, Outcome, Skip, Trouble,
 };
 
 use super::*;
@@ -47,6 +47,49 @@ pub(crate) struct MainSync {
     /// shown as blocked meanwhile, so a conflict the agent just resolved
     /// doesn't ring as "Blocked".
     rechecking: HashSet<PathBuf>,
+    /// Per repository: why its main checkout was last left as it was, by
+    /// the automatic pass or the Sync button. Gone once it is current.
+    held: HashMap<PathBuf, MainHeld>,
+    /// Repositories whose automatic sync waited for the local chat's turn:
+    /// tried again when it ends, not at the next tick.
+    waiting: HashSet<PathBuf>,
+}
+
+/// Why a project's main checkout wasn't brought up to `origin/<default>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MainHeld {
+    /// [`keep::sync_main`] left it alone.
+    Skipped(MainSkip),
+    /// The local chat was working there.
+    Busy,
+    /// Git failed (offline, or an untracked file in the way).
+    Failed(String),
+}
+
+impl MainHeld {
+    /// One short line for the local chat's header.
+    pub(crate) fn describe(&self, branch: &str) -> String {
+        match self {
+            MainHeld::Skipped(MainSkip::Diverged) => {
+                format!("{branch} has diverged from origin; can't fast-forward")
+            }
+            MainHeld::Skipped(MainSkip::NotDefaultBranch) => {
+                format!("{branch} isn't the default branch")
+            }
+            MainHeld::Skipped(skip) => {
+                let line = skip.describe();
+                let mut c = line.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().chain(c).collect())
+                    .unwrap_or_default()
+            }
+            MainHeld::Busy => "Waiting for the local chat's turn to end".into(),
+            MainHeld::Failed(e) => {
+                let first = e.lines().find(|l| !l.trim().is_empty()).unwrap_or(e);
+                format!("Couldn't sync: {}", first.trim())
+            }
+        }
+    }
 }
 
 impl MainSync {
@@ -88,6 +131,32 @@ impl MainSync {
 
     pub(crate) fn updating(&self, key: &Path) -> bool {
         self.updating.contains(key)
+    }
+
+    /// Why `repo`'s main checkout was last left behind, if it was.
+    pub(crate) fn held(&self, repo: &Path) -> Option<&MainHeld> {
+        self.held.get(repo)
+    }
+
+    /// Notes what a sync of `repo`'s main checkout found.
+    fn note_main(&mut self, repo: &Path, out: &Result<MainOutcome, String>) {
+        let held = match out {
+            Ok(MainOutcome::Updated { .. } | MainOutcome::Current) => None,
+            Ok(MainOutcome::Skipped(skip)) => Some(MainHeld::Skipped(*skip)),
+            Err(e) => Some(MainHeld::Failed(e.clone())),
+        };
+        self.waiting.remove(repo);
+        match held {
+            Some(h) => self.held.insert(repo.to_path_buf(), h),
+            None => self.held.remove(repo),
+        };
+    }
+
+    /// The automatic sync found the local chat working: say so, and try
+    /// again when its turn ends.
+    fn note_busy(&mut self, repo: &Path) {
+        self.held.insert(repo.to_path_buf(), MainHeld::Busy);
+        self.waiting.insert(repo.to_path_buf());
     }
 
     /// Why a prompt to the task in worktree `key` can't be sent now.
@@ -340,7 +409,16 @@ impl AgentexApp {
     /// Fast-forwards `repo`'s main checkout (`dir`) when idle, then drains
     /// its idle task worktrees.
     fn sync_main_then_tasks(&mut self, repo: PathBuf, dir: PathBuf, cx: &mut Context<Self>) {
+        // An update started outside this pass (the Sync button) is its own.
+        let refresh = self.local_chat_open(&repo);
         if !self.idle_task(&repo, &dir) {
+            if self.folder_busy(&dir) || self.ending.contains(&dir) {
+                self.main_sync.note_busy(&repo);
+            }
+            if refresh {
+                // The fetch may have moved origin: the behind count with it.
+                self.refresh_git_header(cx);
+            }
             let queue = self.task_queue(&repo);
             self.next_update(repo, queue, Options::default(), None, cx);
             return;
@@ -355,19 +433,13 @@ impl AgentexApp {
             let out = synced.await;
             let _ = this.update(cx, |this, cx| {
                 this.main_sync.updating.remove(&repo);
-                match &out {
-                    Ok(MainOutcome::Updated { .. }) => {
-                        if this
-                            .workspace
-                            .worktrees()
-                            .info(&this.conv().cwd)
-                            .is_some_and(|f| f.key == repo)
-                        {
-                            this.refresh_git_header(cx);
-                        }
-                    }
-                    Err(e) => eprintln!("syncing main checkout {}: {e}", dir.display()),
-                    Ok(_) => {}
+                if let Err(e) = &out {
+                    eprintln!("syncing main checkout {}: {e}", dir.display());
+                }
+                this.main_sync.note_main(&repo, &out);
+                if this.local_chat_open(&repo) {
+                    // Updated or not, the fetch may have moved origin.
+                    this.refresh_git_header(cx);
                 }
                 let queue = this.task_queue(&repo);
                 this.next_update(repo, queue, Options::default(), None, cx);
@@ -404,6 +476,8 @@ impl AgentexApp {
         };
         let Some((key, cwd)) = job else {
             self.main_sync.set_done(&repo);
+            // The local chat's turn may have ended while tasks were updated.
+            self.retry_main_sync(&repo, cx);
             cx.notify();
             return;
         };
@@ -586,6 +660,101 @@ impl AgentexApp {
         self.next_update(repo, queue, opts, Some(window.window_handle()), cx);
     }
 
+    /// Whether the open conversation is the local chat of `repo`.
+    fn local_chat_open(&self, repo: &Path) -> bool {
+        self.workspace
+            .worktrees()
+            .info(&self.conv().cwd)
+            .is_some_and(|f| f.key == repo)
+    }
+
+    /// Why the open local chat's main checkout was left behind, if it was.
+    pub(crate) fn main_held(&self) -> Option<&MainHeld> {
+        let info = self.workspace.worktrees().info(&self.conv().cwd)?;
+        self.main_sync.held(&info.key)
+    }
+
+    /// Whether the open local chat's main checkout is being synced.
+    pub(crate) fn syncing_main(&self) -> bool {
+        self.workspace
+            .worktrees()
+            .info(&self.conv().cwd)
+            .is_some_and(|f| f.linked.is_none() && self.main_sync.updating(&f.key))
+    }
+
+    /// The Sync button in the local chat's header: fetches and fast-forwards
+    /// the main checkout now (`--ff-only`; never forced, stashed or rebased),
+    /// setting or no setting. A skip shows in the header.
+    pub(crate) fn sync_main_now(&mut self, cx: &mut Context<Self>) {
+        let Some(info) = self.workspace.worktrees().info(&self.conv().cwd) else {
+            return;
+        };
+        if info.linked.is_some() || self.main_sync.updating(&info.key) {
+            return;
+        }
+        let (repo, dir) = (info.key.clone(), info.project_cwd.clone());
+        self.main_sync.updating.insert(repo.clone());
+        cx.notify();
+        let sync_dir = dir.clone();
+        let synced = cx
+            .background_executor()
+            .spawn(async move { keep::sync_main(&sync_dir, true) });
+        cx.spawn(async move |this, cx| {
+            let out = synced.await;
+            let _ = this.update(cx, |this, cx| {
+                this.main_sync.updating.remove(&repo);
+                this.main_sync.note_main(&repo, &out);
+                if this.local_chat_open(&repo) {
+                    if let Ok(MainOutcome::Updated { branch, base, .. }) = &out {
+                        this.conv_mut()
+                            .items
+                            .push(Item::Notice(format!("Fast-forwarded {branch} to {base}.")));
+                    }
+                    this.refresh_git_header(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// After a turn ends in `token`'s conversation: if the automatic sync of
+    /// its project's main checkout waited for it, try again now.
+    pub(crate) fn retry_main_sync_after_turn(&mut self, token: u64, cx: &mut Context<Self>) {
+        let Some(cwd) = self.conversations.get(&token).map(|c| c.cwd.clone()) else {
+            return;
+        };
+        let Some(repo) = self
+            .workspace
+            .worktrees()
+            .info(&cwd)
+            .map(|f| f.project_key.clone())
+        else {
+            return;
+        };
+        self.retry_main_sync(&repo, cx);
+    }
+
+    /// Runs the automatic pass for `repo` again when its sync waited for the
+    /// local chat and nothing works there any more.
+    fn retry_main_sync(&mut self, repo: &Path, cx: &mut Context<Self>) {
+        if !self.main_sync.waiting.contains(repo)
+            || !self.config.keep_tasks_current
+            || self.main_sync.repo_busy(repo)
+        {
+            return;
+        }
+        let Some(dir) = self.project_repos().remove(repo) else {
+            return;
+        };
+        if self.folder_busy(&dir) || self.ending.contains(&dir) {
+            return;
+        }
+        self.main_sync.waiting.remove(repo);
+        self.main_sync.mark_due(repo);
+        self.refresh_main(cx);
+    }
+
     /// Reads, off the UI thread, whether each task flagged as blocked by
     /// main still is: its agent (or the user) may have resolved it, in a
     /// parked conversation or outside the app.
@@ -674,9 +843,9 @@ mod tests {
     use std::path::Path;
     use std::time::Instant;
 
-    use agentex_core::keep_current::{NotPushed, Outcome, Skip, Trouble};
+    use agentex_core::keep_current::{MainOutcome, MainSkip, NotPushed, Outcome, Skip, Trouble};
 
-    use super::{MAIN_EVERY, MainSync, describe, describe_push};
+    use super::{MAIN_EVERY, MainHeld, MainSync, describe, describe_push};
 
     fn conflict() -> Outcome {
         Outcome::Conflict {
@@ -817,6 +986,70 @@ mod tests {
             describe_push("b", &Ok(Err(NotPushed::Elsewhere)), false)
                 .unwrap()
                 .contains("not pushed yet")
+        );
+    }
+
+    #[test]
+    fn why_main_was_left_behind_is_kept_until_it_is_current() {
+        let repo = Path::new("/r");
+        let mut s = MainSync::default();
+        assert_eq!(s.held(repo), None);
+        s.note_main(repo, &Ok(MainOutcome::Skipped(MainSkip::Dirty)));
+        assert_eq!(s.held(repo), Some(&MainHeld::Skipped(MainSkip::Dirty)));
+        s.note_main(repo, &Err("offline".into()));
+        assert_eq!(s.held(repo), Some(&MainHeld::Failed("offline".into())));
+        s.note_main(repo, &Ok(MainOutcome::Current));
+        assert_eq!(s.held(repo), None);
+        s.note_main(repo, &Ok(MainOutcome::Skipped(MainSkip::Diverged)));
+        s.note_main(
+            repo,
+            &Ok(MainOutcome::Updated {
+                branch: "main".into(),
+                base: "origin/main".into(),
+                from: None,
+                to: "abc".into(),
+            }),
+        );
+        assert_eq!(s.held(repo), None);
+        assert_eq!(s.held(Path::new("/other")), None);
+    }
+
+    #[test]
+    fn a_sync_skipped_for_a_busy_local_chat_waits_for_its_turn() {
+        let repo = Path::new("/r");
+        let mut s = MainSync::default();
+        s.note_busy(repo);
+        assert_eq!(s.held(repo), Some(&MainHeld::Busy));
+        assert!(s.waiting.contains(repo));
+        // Any sync that runs answers it, the retry or the Sync button.
+        s.note_main(repo, &Ok(MainOutcome::Skipped(MainSkip::InProgress)));
+        assert!(!s.waiting.contains(repo));
+        assert_eq!(s.held(repo), Some(&MainHeld::Skipped(MainSkip::InProgress)));
+    }
+
+    #[test]
+    fn the_header_says_why_in_one_short_line() {
+        let line = |h: MainHeld| h.describe("main");
+        assert_eq!(
+            line(MainHeld::Skipped(MainSkip::Dirty)),
+            "Uncommitted changes in tracked files"
+        );
+        assert_eq!(
+            line(MainHeld::Skipped(MainSkip::Diverged)),
+            "main has diverged from origin; can't fast-forward"
+        );
+        assert_eq!(
+            MainHeld::Skipped(MainSkip::NotDefaultBranch).describe("feature"),
+            "feature isn't the default branch"
+        );
+        assert_eq!(
+            line(MainHeld::Skipped(MainSkip::InProgress)),
+            "A merge or rebase is under way"
+        );
+        assert!(line(MainHeld::Busy).contains("turn"));
+        assert_eq!(
+            line(MainHeld::Failed("\nfatal: unable to access\nmore".into())),
+            "Couldn't sync: fatal: unable to access"
         );
     }
 }

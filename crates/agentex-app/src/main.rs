@@ -118,6 +118,9 @@ const TRANSCRIPT_OVERDRAW: Pixels = px(600.);
 /// Estimated row height for unmeasured off-screen rows so the scrollbar thumb
 /// starts proportional without measuring all items upfront.
 const ESTIMATED_ROW_HEIGHT: Pixels = px(48.);
+/// Window height the Branches & worktrees popover can't use: the panel inset
+/// and session header above it, plus a margin below it.
+const GIT_MENU_TOP_OFFSET: f32 = 96.;
 
 fn new_transcript_list(row_count: usize) -> ListState {
     let state = ListState::new(row_count, ListAlignment::Top, TRANSCRIPT_OVERDRAW)
@@ -1608,6 +1611,8 @@ impl AgentexApp {
                         conv.plan = None;
                     }
                 }
+                // The main checkout's sync may have waited for this turn.
+                self.retry_main_sync_after_turn(token, cx);
             }
         }
         if restate && let Some(id) = self.conversations.get(&token).map(|c| c.session_id.clone()) {
@@ -2053,7 +2058,10 @@ impl AgentexApp {
         self.refresh_git_snapshot(true, cx);
     }
 
-    fn render_git_menu(&self, p: &Palette, cx: &Context<Self>) -> AnyElement {
+    /// The Branches & worktrees popover: header, filter and the read-only
+    /// line stay put; the sections scroll inside a height capped to both
+    /// 420px and the window, so a long list never draws past the popover.
+    fn render_git_menu(&self, p: &Palette, viewport: Pixels, cx: &Context<Self>) -> AnyElement {
         let filter = self
             .git_menu
             .as_ref()
@@ -2064,10 +2072,8 @@ impl AgentexApp {
         let worktrees = snapshot.map_or(&[][..], |s| s.worktrees.as_slice());
         let branches = snapshot.map_or(&[][..], |s| s.branches.as_slice());
         let show_search = worktrees.len().saturating_add(branches.len()) > 8;
-        let body = v_flex()
-            .w(px(420.))
-            .max_h(px(420.))
-            .p_2()
+        let top = v_flex()
+            .flex_none()
             .gap_1()
             .child(
                 h_flex()
@@ -2109,47 +2115,54 @@ impl AgentexApp {
         let current = snapshot
             .map_or("unknown", |s| s.current.as_str())
             .to_string();
-        let mut body = body.child(section("Current branch")).child(
-            h_flex()
-                .px_2()
-                .py_1()
-                .gap_2()
-                .rounded_md()
-                .bg(p.selected)
-                .when(matches(&current), |d| {
-                    d.child(
-                        Icon::new(icons::Lucide::GitBranch)
-                            .medium()
-                            .text_color(p.muted)
-                            .flex_none(),
-                    )
-                    .child(div().flex_1().text_sm().truncate().child(current.clone()))
-                    .when(
-                        snapshot.is_some_and(|s| s.dirty == Some(true)),
-                        |d| {
-                            d.child(
-                                div()
-                                    .id("dirty-dot")
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(p.muted)
-                                    .tooltip(|window, cx| {
-                                        Tooltip::new("Uncommitted changes").build(window, cx)
-                                    }),
-                            )
-                        },
-                    )
-                })
-                .when(!matches(&current), |d| {
-                    d.child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .text_color(p.faint)
-                            .child("No matches"),
-                    )
-                }),
-        );
+        let mut body = v_flex()
+            .id("git-menu-list")
+            .flex_1()
+            .min_h_0()
+            .gap_1()
+            .overflow_y_scroll()
+            .child(section("Current branch"))
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .rounded_md()
+                    .bg(p.selected)
+                    .when(matches(&current), |d| {
+                        d.child(
+                            Icon::new(icons::Lucide::GitBranch)
+                                .medium()
+                                .text_color(p.muted)
+                                .flex_none(),
+                        )
+                        .child(div().flex_1().text_sm().truncate().child(current.clone()))
+                        .when(
+                            snapshot.is_some_and(|s| s.dirty == Some(true)),
+                            |d| {
+                                d.child(
+                                    div()
+                                        .id("dirty-dot")
+                                        .size(px(6.))
+                                        .rounded_full()
+                                        .bg(p.muted)
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Uncommitted changes").build(window, cx)
+                                        }),
+                                )
+                            },
+                        )
+                    })
+                    .when(!matches(&current), |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .text_color(p.faint)
+                                .child("No matches"),
+                        )
+                    }),
+            );
         body = body.child(section("Worktrees"));
         let worktrees = worktrees.iter().filter(|w| {
             matches(&w.path.display().to_string()) || w.branch.as_deref().is_some_and(matches)
@@ -2264,7 +2277,17 @@ impl AgentexApp {
                     .child(error.to_string()),
             );
         }
-        div().child(body).into_any_element()
+        // The popover opens under the header button, roughly this far from
+        // the window's top; keep its bottom edge inside the window too.
+        let max_h = (viewport - px(GIT_MENU_TOP_OFFSET)).clamp(px(160.), px(420.));
+        v_flex()
+            .w(px(420.))
+            .max_h(max_h)
+            .p_2()
+            .gap_1()
+            .child(top)
+            .child(body)
+            .into_any_element()
     }
 
     /// The main panel's top row: the session's folder and title, its menu;
@@ -2274,6 +2297,7 @@ impl AgentexApp {
         &self,
         covered: Pixels,
         local_selected: bool,
+        viewport: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = style::palette(cx);
@@ -2334,6 +2358,46 @@ impl AgentexApp {
             .as_ref()
             .filter(|(cwd, _)| cwd == &self.conv().cwd)
             .map(|(_, h)| h);
+        // The local chat's main checkout behind origin, as last fetched.
+        let local_main = self
+            .workspace
+            .worktrees()
+            .info(&self.conv().cwd)
+            .is_some_and(|f| f.linked.is_none());
+        let syncing = self.syncing_main();
+        let behind = header
+            .and_then(|h| h.behind)
+            .filter(|n| *n > 0 && local_main);
+        let sync_row = (behind.is_some() || syncing).then(|| {
+            let branch = header.map(|h| h.branch.as_str()).unwrap_or("main");
+            let held = (!syncing)
+                .then(|| self.main_held().map(|h| h.describe(branch)))
+                .flatten();
+            h_flex()
+                .flex_none()
+                .gap(px(6.))
+                .children(held.map(|line| {
+                    div()
+                        .id("header-sync-held")
+                        .max_w(px(320.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(p.faint)
+                        .child(line)
+                }))
+                .child(
+                    Button::new("header-sync")
+                        .ghost()
+                        .small()
+                        .rounded(style::RADIUS_SM)
+                        .h(style::BUTTON_SM_HEIGHT)
+                        .icon(icons::Lucide::RefreshCw)
+                        .label(if syncing { "Syncing…" } else { "Sync" })
+                        .disabled(syncing)
+                        .tooltip("Fetch and fast-forward the main checkout (never forced)")
+                        .on_click(cx.listener(|this, _, _, cx| this.sync_main_now(cx))),
+                )
+        });
         let git_button = header.map(|header| {
             Button::new("header-git")
                 .ghost()
@@ -2355,6 +2419,15 @@ impl AgentexApp {
                         )
                         .when(header.dirty == Some(true), |d| {
                             d.child(div().size(px(6.)).rounded_full().bg(p.muted))
+                        })
+                        .when_some(behind, |d, n| {
+                            d.child(
+                                div()
+                                    .font_family(fonts::mono())
+                                    .type_style(style::CODE_INLINE)
+                                    .text_color(p.ink)
+                                    .child(format!("↓{n}")),
+                            )
                         }),
                 )
                 .tooltip("Branches and worktrees (read only)")
@@ -2377,7 +2450,7 @@ impl AgentexApp {
                         }
                     }))
                     .trigger(button)
-                    .child(self.render_git_menu(&p, cx)),
+                    .child(self.render_git_menu(&p, viewport, cx)),
             )
         });
         self.drag_area(
@@ -2464,7 +2537,9 @@ impl AgentexApp {
         })
         .when(self.settings.is_none(), |row| {
             let home = self.conv().items.is_empty() && !self.conv().running;
-            row.child(menu).when(!home, |row| row.children(git_popover))
+            row.child(menu)
+                .when(!home || behind.is_some(), |row| row.children(git_popover))
+                .children(sync_row)
         })
     }
 }
@@ -2758,7 +2833,12 @@ impl Render for AgentexApp {
                                     window.viewport_size().height - style::PANEL_INSET * 2.0,
                                 ))
                             })
-                            .child(self.render_header(covered, local_selected, cx))
+                            .child(self.render_header(
+                                covered,
+                                local_selected,
+                                window.viewport_size().height,
+                                cx,
+                            ))
                             .child(main)
                             .children(drawer),
                     ),
