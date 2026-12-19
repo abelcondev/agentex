@@ -2569,9 +2569,11 @@ impl AgentexApp {
 }
 
 /// Pre-rendered drawSaturn (dual, height 74, texture 73, softness 55),
-/// composited at 65% over each panel color. Keep the same image identity
-/// for GPUI's decode cache. Both axes use the same radial scale in the
-/// 1980 × 900 textures, with a fade to the panel at the top and sides.
+/// composited at 28% over each panel color (#111112 Graphite, #ffffff
+/// Paper) and then gaussian-blurred (radius 40px), so it reads as a faint
+/// color wash rather than rings. Keep the same image identity for GPUI's
+/// decode cache. Both axes use the same radial scale in the 1980 × 900
+/// textures, with a fade to the panel at the top and sides.
 fn local_background(
     dark: bool,
     covered: Pixels,
