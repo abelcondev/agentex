@@ -67,7 +67,8 @@ icon_assets!(
         GitMerge,
         Archive,
         X,
-        CircleGauge
+        CircleGauge,
+        RefreshCw
     ]
 );
 
