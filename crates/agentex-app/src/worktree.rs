@@ -432,6 +432,9 @@ pub(crate) struct GitSnapshot {
 pub(crate) struct GitHeader {
     pub(crate) branch: String,
     pub(crate) dirty: Option<bool>,
+    /// Commits `origin/<default>` has that `HEAD` doesn't, as last fetched;
+    /// only for a project's main checkout.
+    pub(crate) behind: Option<u32>,
 }
 
 pub(crate) struct Worktree {
@@ -458,6 +461,7 @@ pub(crate) fn git_state(cwd: &Path, full: bool) -> (Option<GitHeader>, Option<Gi
     let mut header = GitHeader {
         branch: repo.branch.clone(),
         dirty: None,
+        behind: agentex_core::keep_current::main_behind(cwd),
     };
     // Any porcelain line means there is a tracked change. Readers keep
     // draining after retaining enough output to answer that question.

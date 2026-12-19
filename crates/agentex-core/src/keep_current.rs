@@ -694,6 +694,36 @@ pub enum MainSkip {
     Diverged,
 }
 
+impl MainSkip {
+    /// Why, in a few words, for the local chat's header.
+    pub fn describe(self) -> &'static str {
+        match self {
+            MainSkip::NotMain => "not the project's main checkout",
+            MainSkip::NotDefaultBranch => "not on the default branch",
+            MainSkip::Dirty => "uncommitted changes in tracked files",
+            MainSkip::InProgress => "a merge or rebase is under way",
+            MainSkip::NoBase => "origin has no default branch to follow",
+            MainSkip::Diverged => "diverged from origin; can't fast-forward",
+        }
+    }
+}
+
+/// How many commits `origin/<default>` has that the main checkout's `HEAD`
+/// doesn't, as last fetched (no network). `None` outside a main checkout or
+/// without an origin default branch.
+pub fn main_behind(path: &Path) -> Option<u32> {
+    if !is_main_checkout(path) {
+        return None;
+    }
+    let base = base_ref(path)?;
+    let range = format!("HEAD..{base}");
+    git(path, &["rev-list", "--count", &range])
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 /// What [`sync_main`] did on a project's main checkout.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MainOutcome {
@@ -1354,6 +1384,26 @@ mod tests {
         );
         assert_eq!(parse_state("nonsense"), None);
         assert_eq!(parse_state("merged"), None);
+    }
+
+    #[test]
+    fn main_behind_counts_what_the_last_fetch_brought() {
+        let f = Fixture::new("main-behind");
+        assert_eq!(main_behind(&f.proj), Some(0));
+        f.land("a.txt", "a\n");
+        f.land("b.txt", "b\n");
+        assert_eq!(main_behind(&f.proj), Some(2));
+        // Only the main checkout: a task worktree has no count.
+        let t = f.task("Some task");
+        assert_eq!(main_behind(&t.path), None);
+        assert!(matches!(
+            sync_main(&f.proj, false).unwrap(),
+            MainOutcome::Updated { .. }
+        ));
+        assert_eq!(main_behind(&f.proj), Some(0));
+        // Ahead only: nothing to bring in.
+        commit(&f.proj, "local.txt", "local\n");
+        assert_eq!(main_behind(&f.proj), Some(0));
     }
 
     #[test]
