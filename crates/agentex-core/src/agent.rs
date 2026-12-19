@@ -2476,9 +2476,7 @@ pub(crate) async fn start_worktree(
     let _ = tx.send(AgentEvent::StartWorktree {
         id: id.into(),
         issue: req.issue,
-        // Closed by the app, not left to the model: corrections come as
-        // the issue's comments.
-        prompt: crate::start_worktree::with_corrections(req.issue, &req.prompt),
+        prompt: req.prompt,
         model: req.model,
         effort: req.effort,
         reply,
