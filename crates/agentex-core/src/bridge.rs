@@ -326,13 +326,8 @@ mod tests {
                     reply,
                 } = ev
                 {
-                    // Closed with the re-read-comments line, as in agentex's loop.
-                    let sent = crate::start_worktree::with_corrections(5, "Go");
-                    assert!(sent.starts_with("Go\n\n"), "{sent}");
-                    assert_eq!(
-                        (id.as_str(), issue, prompt.as_str()),
-                        ("toolu_1", 5, sent.as_str())
-                    );
+                    // Sent as written.
+                    assert_eq!((id.as_str(), issue, prompt.as_str()), ("toolu_1", 5, "Go"));
                     assert_eq!((model.as_deref(), effort), (Some("opus"), None));
                     let _ = reply.send(Ok(crate::start_worktree::Started {
                         issue,

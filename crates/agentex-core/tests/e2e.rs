@@ -5739,12 +5739,11 @@ async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
         events.contains(&"call:start_worktree:#12".to_string()),
         "{events:#?}"
     );
-    // The app closes the prompt with the re-read-comments line.
-    let sent = format!(
-        "start_worktree:#12:Fix the login bug (#12)\n\n{}",
-        agentex_core::start_worktree::corrections_line(12)
+    // The prompt is sent as written.
+    assert!(
+        events.contains(&"start_worktree:#12:Fix the login bug (#12)".to_string()),
+        "{events:#?}"
     );
-    assert!(events.contains(&sent), "{events:#?}");
     let result = events.iter().find(|e| e.starts_with("ok:{")).unwrap();
     let started =
         agentex_core::start_worktree::parse_result(result.strip_prefix("ok:").unwrap()).unwrap();

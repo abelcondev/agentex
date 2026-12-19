@@ -574,9 +574,7 @@ pub(crate) fn label_color(hex: &str) -> Option<Hsla> {
 }
 
 /// What "Work on this" puts in the composer, and the first prompt of an
-/// issue's worktree. It ends with the line telling the agent to re-read the
-/// issue's comments, where corrections come
-/// ([`agentex_core::start_worktree::corrections_line`]).
+/// issue's worktree.
 pub(crate) fn work_prompt(number: u64, title: &str, body: Option<&str>, comments: usize) -> String {
     let mut text = format!("Work on GitHub issue #{number}: {title}");
     match body.filter(|b| !b.is_empty()) {
@@ -589,7 +587,7 @@ pub(crate) fn work_prompt(number: u64, title: &str, body: Option<&str>, comments
             if comments == 1 { "" } else { "s" },
         ));
     }
-    agentex_core::start_worktree::with_corrections(number, &text)
+    text
 }
 
 /// The branch an issue's worktree gets: its title's slug, then its number
@@ -1779,18 +1777,13 @@ mod tests {
     #[test]
     fn work_prompt_carries_the_issue() {
         let i = issue(7);
-        let line = agentex_core::start_worktree::corrections_line(7);
         assert_eq!(
             work_prompt(i.number, &i.title, Some("Fix it"), 2),
-            format!(
-                "Work on GitHub issue #7: Issue 7\n\nFix it\n\nIt has 2 comments: `gh issue view 7 --comments`.\n\n{line}"
-            )
+            "Work on GitHub issue #7: Issue 7\n\nFix it\n\nIt has 2 comments: `gh issue view 7 --comments`."
         );
         assert_eq!(
             work_prompt(i.number, &i.title, None, 0),
-            format!(
-                "Work on GitHub issue #7: Issue 7\n\nRead it with `gh issue view 7`.\n\n{line}"
-            )
+            "Work on GitHub issue #7: Issue 7\n\nRead it with `gh issue view 7`."
         );
     }
 
