@@ -10,10 +10,12 @@
 
 use std::path::PathBuf;
 
+use agentex_core::model_name::{format_model_id, model_display_name};
 use agentex_core::start_worktree::{self as start, Started};
 use agentex_core::worktree as task_wt;
 
 use super::*;
+use crate::cards;
 use crate::icons::Lucide;
 use crate::transcript::Item;
 
@@ -84,6 +86,7 @@ impl AgentexApp {
         let (project, key) = self.chat_project_for(&cwd);
         // One agent per worktree: the issue's, if it has one.
         if let Some((session_id, path, branch)) = self.issue_worktree_at(&key, issue) {
+            let (model, effort) = self.session_model(&session_id);
             let _ = reply.send(Ok(Started {
                 issue,
                 title: String::new(),
@@ -91,6 +94,8 @@ impl AgentexApp {
                 path,
                 session_id,
                 existing: true,
+                model,
+                effort,
             }));
             return;
         }
@@ -134,6 +139,8 @@ impl AgentexApp {
                         if let Some(note) = &made.note {
                             notice = format!("{notice} {note}");
                         }
+                        let model = Some(model_display_name(&provider, &provider.model));
+                        let effort = provider.effort.clone();
                         let session_id =
                             this.start_parked(made.path.clone(), provider, prompt, notice, cx);
                         let started = Started {
@@ -143,6 +150,8 @@ impl AgentexApp {
                             path: made.path,
                             session_id,
                             existing: false,
+                            model,
+                            effort,
                         };
                         if let Some(first) = waiting.next() {
                             let _ = first.send(Ok(started.clone()));
@@ -164,6 +173,27 @@ impl AgentexApp {
             });
         })
         .detach();
+    }
+
+    /// The model (display name) and effort chat `session_id` is on: an open
+    /// chat's own, else the saved session's model, without its effort.
+    fn session_model(&self, session_id: &str) -> (Option<String>, Option<String>) {
+        if let Some(c) = self
+            .conversations
+            .values()
+            .find(|c| c.session_id == session_id)
+        {
+            let p = &c.provider;
+            return (Some(model_display_name(p, &p.model)), p.effort.clone());
+        }
+        let Some(meta) = self.workspace.session(session_id) else {
+            return (None, None);
+        };
+        let name = match self.config.providers.get(&meta.provider) {
+            Some(p) => model_display_name(p, &meta.model),
+            None => format_model_id(&meta.model),
+        };
+        (Some(name).filter(|n| !n.is_empty()), None)
     }
 
     /// The provider a worktree chat started from an issue runs on: the
@@ -312,7 +342,16 @@ impl AgentexApp {
                         .child(started.branch.clone()),
                 )
             })
-            .child(h_flex().child(button))
+            // The model its chat started on, and its effort.
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(button)
+                    .when_some(started.model_label(), |d, label| {
+                        d.child(cards::badge(&label, &p))
+                    }),
+            )
             .into_any_element()
     }
 }
@@ -330,6 +369,8 @@ mod tests {
             path: "/w/fix-it-4".into(),
             session_id: "s".into(),
             existing: false,
+            model: Some("GPT-6.3 Astra".into()),
+            effort: Some("high".into()),
         };
         let tool = |name: &str, output: Option<(String, bool)>| Item::Tool {
             id: "c".into(),

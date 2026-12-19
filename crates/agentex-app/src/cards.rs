@@ -258,7 +258,8 @@ fn card_title(title: &str, p: &Palette) -> Div {
         .child(title.to_string())
 }
 
-fn badge(text: &str, p: &Palette) -> Div {
+/// A small monochrome label in a hairline ring.
+pub(crate) fn badge(text: &str, p: &Palette) -> Div {
     div()
         .max_w(px(320.))
         .truncate()

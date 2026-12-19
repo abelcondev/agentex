@@ -293,6 +293,8 @@ fn mixed_heights_virtualize_and_preserve_folding_images_cards_and_scroll_anchor(
         path: std::path::PathBuf::from("/tmp/wt-356"),
         session_id: "sess-wt-356".into(),
         existing: false,
+        model: None,
+        effort: None,
     })
     .unwrap();
 
