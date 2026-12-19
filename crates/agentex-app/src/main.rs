@@ -1611,6 +1611,8 @@ impl AgentexApp {
                         conv.plan = None;
                     }
                 }
+                // The main checkout's sync may have waited for this turn.
+                self.retry_main_sync_after_turn(token, cx);
             }
         }
         if restate && let Some(id) = self.conversations.get(&token).map(|c| c.session_id.clone()) {
@@ -2356,6 +2358,46 @@ impl AgentexApp {
             .as_ref()
             .filter(|(cwd, _)| cwd == &self.conv().cwd)
             .map(|(_, h)| h);
+        // The local chat's main checkout behind origin, as last fetched.
+        let local_main = self
+            .workspace
+            .worktrees()
+            .info(&self.conv().cwd)
+            .is_some_and(|f| f.linked.is_none());
+        let syncing = self.syncing_main();
+        let behind = header
+            .and_then(|h| h.behind)
+            .filter(|n| *n > 0 && local_main);
+        let sync_row = (behind.is_some() || syncing).then(|| {
+            let branch = header.map(|h| h.branch.as_str()).unwrap_or("main");
+            let held = (!syncing)
+                .then(|| self.main_held().map(|h| h.describe(branch)))
+                .flatten();
+            h_flex()
+                .flex_none()
+                .gap(px(6.))
+                .children(held.map(|line| {
+                    div()
+                        .id("header-sync-held")
+                        .max_w(px(320.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(p.faint)
+                        .child(line)
+                }))
+                .child(
+                    Button::new("header-sync")
+                        .ghost()
+                        .small()
+                        .rounded(style::RADIUS_SM)
+                        .h(style::BUTTON_SM_HEIGHT)
+                        .icon(icons::Lucide::RefreshCw)
+                        .label(if syncing { "Syncing…" } else { "Sync" })
+                        .disabled(syncing)
+                        .tooltip("Fetch and fast-forward the main checkout (never forced)")
+                        .on_click(cx.listener(|this, _, _, cx| this.sync_main_now(cx))),
+                )
+        });
         let git_button = header.map(|header| {
             Button::new("header-git")
                 .ghost()
@@ -2377,6 +2419,15 @@ impl AgentexApp {
                         )
                         .when(header.dirty == Some(true), |d| {
                             d.child(div().size(px(6.)).rounded_full().bg(p.muted))
+                        })
+                        .when_some(behind, |d, n| {
+                            d.child(
+                                div()
+                                    .font_family(fonts::mono())
+                                    .type_style(style::CODE_INLINE)
+                                    .text_color(p.ink)
+                                    .child(format!("↓{n}")),
+                            )
                         }),
                 )
                 .tooltip("Branches and worktrees (read only)")
@@ -2486,7 +2537,9 @@ impl AgentexApp {
         })
         .when(self.settings.is_none(), |row| {
             let home = self.conv().items.is_empty() && !self.conv().running;
-            row.child(menu).when(!home, |row| row.children(git_popover))
+            row.child(menu)
+                .when(!home || behind.is_some(), |row| row.children(git_popover))
+                .children(sync_row)
         })
     }
 }
