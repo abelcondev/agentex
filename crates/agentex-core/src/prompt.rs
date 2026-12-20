@@ -93,8 +93,9 @@ Don't use the shell to change the checkout instead (`sed -i`, redirections, `git
 `git fetch` and `git pull --ff-only` are allowed when the main checkout is clean (no uncommitted changes to tracked files).
 
 To change code:
-- When the change has a GitHub issue, hand it to its own worktree chat with start_worktree.
-- When it has none, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
+- When the change has a GitHub issue, call start_worktree right away without asking for confirmation. The agentex worktree chat can use models unavailable to your subagents.
+- Pass the `model` and `effort` the user named, if given. If a name doesn't match, retry with the matching name from the list without asking.
+- When the change has no issue, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
 - To change a task already handed off, the user does it in that worktree's chat (the card opens it). Never try to reach the other chat.
 - Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): start_worktree makes them.";
 
