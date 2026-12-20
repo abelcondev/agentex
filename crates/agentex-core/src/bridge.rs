@@ -312,6 +312,17 @@ mod tests {
         .await;
         let t = &r.unwrap()["result"]["tools"][0];
         assert_eq!(t["name"], "start_worktree");
+        let spec = crate::start_worktree::spec();
+        assert_eq!(t["description"], spec.description);
+        assert_eq!(t["inputSchema"], spec.schema);
+        assert!(spec.description.contains("don't ask for confirmation"));
+        for param in ["model", "effort"] {
+            assert!(
+                t["inputSchema"]["properties"][param]["description"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("user names"))
+            );
+        }
         assert_eq!(t["_meta"]["anthropic/alwaysLoad"], true);
 
         // The UI answers the call.

@@ -6110,7 +6110,14 @@ async fn antigravity_tells_the_model_why_agentex_refused() {
     assert_eq!(prompts.len(), 2, "{prompts:?}");
     // The local chat's rules go with the first prompt.
     assert!(prompts[0].starts_with("edit it"), "{prompts:?}");
-    assert!(prompts[0].contains("start_worktree"), "{prompts:?}");
+    for rule in [
+        "call start_worktree right away without asking for confirmation",
+        "models unavailable to your subagents",
+        "Pass the `model` and `effort` the user named, if given",
+        "retry with the matching name",
+    ] {
+        assert!(prompts[0].contains(rule), "missing {rule:?} in {prompts:?}");
+    }
     let note = &prompts[1];
     assert!(note.starts_with("<system-reminder>"), "{note}");
     assert!(note.contains("not the user"), "{note}");
