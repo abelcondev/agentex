@@ -1,6 +1,6 @@
 # agentex
 
-A minimalist coding agent written in Rust, inspired by ZCode: just the coding
+A minimalist coding agent written in Rust
 agent, without the browser, emulator, document or presentation plugins.
 
 ## Structure
