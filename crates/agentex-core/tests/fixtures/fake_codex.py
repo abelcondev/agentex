@@ -9,6 +9,7 @@ a `signed-out` file makes `account/read` report no account.
 import json
 import os
 import sys
+import time
 
 if len(sys.argv) >= 2 and sys.argv[1] == "--version":
     print("codex-cli 0.178.0")
@@ -402,6 +403,63 @@ while True:
             notify("turn/completed", {
                 "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "interrupted"},
             })
+            continue
+
+        # Works until it is steered; what follows "steer-" is how that goes.
+        if text.startswith("steer-"):
+            how = text.splitlines()[0]
+            command = {"id": f"cmd{turns}", "type": "commandExecution", "command": "sleep 5",
+                       "status": "inProgress"}
+            notify("item/started", {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": command})
+
+            def end(status="completed"):
+                notify("turn/completed", {
+                    "threadId": tid, "turn": {"id": turn_id, "items": [], "status": status},
+                })
+
+            while True:
+                m = read()
+                mm, mrid, mparams = m.get("method"), m.get("id"), m.get("params", {}) or {}
+                if handle_bg_rpc(mm, mrid, mparams):
+                    continue
+                if mm == "turn/interrupt":
+                    send({"id": mrid, "result": {}})
+                    end("interrupted")
+                    break
+                if mm != "turn/steer":
+                    continue
+                refused = {"id": mrid, "error": {"code": -32600, "message": "no active turn to steer"}}
+                if how == "steer-late":
+                    # The turn ended just before.
+                    end()
+                    send(refused)
+                    break
+                if how == "steer-refused":
+                    send(refused)
+                    time.sleep(0.2)
+                    end()
+                    break
+                assert mparams["expectedTurnId"] == turn_id
+                send({"id": mrid, "result": {"turnId": turn_id}})
+                if how == "steer-hang":
+                    continue
+                if how == "steer-unnamed":
+                    end()
+                    break
+                item = {"id": "u1", "type": "userMessage", "clientId": mparams["clientUserMessageId"],
+                        "content": mparams["input"]}
+                for step in ("started", "completed"):
+                    notify(f"item/{step}", {"threadId": tid, "turnId": turn_id, "item": item})
+                notify("item/completed", {
+                    "threadId": tid, "turnId": turn_id, "completedAtMs": 2,
+                    "item": dict(command, status="completed", exitCode=0, aggregatedOutput="slept"),
+                })
+                notify("item/agentMessage/delta", {
+                    "threadId": tid, "turnId": turn_id, "itemId": f"m{turns}",
+                    "delta": "steered:" + mparams["input"][-1]["text"],
+                })
+                end()
+                break
             continue
 
         if text.startswith("suite-exit"):

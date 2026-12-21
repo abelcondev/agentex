@@ -632,7 +632,11 @@ impl AgentexApp {
         let placeholder = if home {
             "Ask agentex anything, / for commands"
         } else if self.conv().turn_active() {
-            "Enter to queue a message · Esc to stop"
+            if self.conv().provider.api.joins_turns() {
+                "Enter to send to the working agent · Esc to stop"
+            } else {
+                "Enter to send when the turn ends · Esc to stop"
+            }
         } else {
             "Ask for follow-up changes"
         };
@@ -1099,7 +1103,11 @@ impl AgentexApp {
                     .text_color(p.faint)
             })
             .tooltip(if active {
-                "Queue after current turn (Enter)"
+                if self.conv().provider.api.joins_turns() {
+                    "Send at the agent's next step (Enter)"
+                } else {
+                    "Send when the turn ends (Enter)"
+                }
             } else {
                 "Send (Enter)"
             })

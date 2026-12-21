@@ -427,9 +427,22 @@ pub struct Engine {
     /// Whether it echoed any prompt yet: one that never does (an older
     /// CLI) has every `result` taken as the prompt's.
     echo_seen: bool,
-    /// The guides written during a turn, by `uuid`, until Claude Code takes
-    /// them up: recorded then, after the tool results they come with.
-    guides: HashMap<String, String>,
+    /// The guides written during a turn, oldest first, until Claude Code
+    /// takes them up: recorded then, after the tool results they come with.
+    guides: Vec<Guide>,
+    /// The requests to give a guide back (its `uuid`), by request id.
+    recalls: HashMap<String, String>,
+    /// The turn's `result` came with guides still in Claude Code's queue,
+    /// and how it went: they run next, so the turn goes on until they did.
+    ended: Option<bool>,
+}
+
+/// A message written to Claude Code while a turn runs.
+struct Guide {
+    uuid: String,
+    pending: crate::followup::Pending,
+    /// It left Claude Code's queue, so it can't be given back.
+    started: bool,
 }
 
 /// What a stop says when it ends background tasks too.
@@ -658,7 +671,9 @@ impl Engine {
             taken_back: false,
             interrupt_id: None,
             echo_seen: false,
-            guides: HashMap::new(),
+            guides: Vec::new(),
+            recalls: HashMap::new(),
+            ended: None,
         };
         engine.request(json!({ "subtype": "initialize" })).await?;
         Ok(engine)
@@ -682,6 +697,25 @@ impl Engine {
         self.write(&json!({ "type": "control_request", "request_id": id, "request": request }))
             .await?;
         Ok(id)
+    }
+
+    /// Asks for guides back; the answers are read with the other messages.
+    /// The ones asked for already, or out of the queue, are left alone.
+    async fn recall(&mut self, which: impl Fn(&Guide) -> bool) -> Result<()> {
+        let uuids: Vec<String> = self
+            .guides
+            .iter()
+            .filter(|g| which(g) && !g.started)
+            .map(|g| g.uuid.clone())
+            .filter(|uuid| !self.recalls.values().any(|u| u == uuid))
+            .collect();
+        for uuid in uuids {
+            let id = self
+                .request(json!({ "subtype": "cancel_async_message", "message_uuid": uuid }))
+                .await?;
+            self.recalls.insert(id, uuid);
+        }
+        Ok(())
     }
 
     async fn respond(&mut self, request_id: &str, response: Value) -> Result<()> {
@@ -1770,6 +1804,14 @@ impl Agent {
                 false
             }
         };
+        // A turn waits for the guides Claude Code has: any left were in a
+        // process that is gone, and never ran.
+        if let Some(e) = self.claude.as_mut() {
+            e.guides.clear();
+            e.recalls.clear();
+            e.ended = None;
+        }
+        self.reclaim_guides(tx);
         if let Err(e) = self.save() {
             let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
         }
@@ -1949,6 +1991,7 @@ impl Agent {
         engine.interrupted = false;
         engine.taken_back = false;
         engine.interrupt_id = None;
+        engine.ended = None;
         let sent = std::iter::once(text.to_string())
             .chain(reminders)
             .collect::<Vec<_>>()
@@ -2060,6 +2103,11 @@ impl Agent {
         }
         // The turn tells the model what ended.
         self.claude_state.background.told();
+        if let Some(e) = self.claude.as_mut() {
+            e.interrupted = false;
+            e.taken_back = false;
+            e.interrupt_id = None;
+        }
         let _ = tx.send(AgentEvent::TurnStarted);
         let result = match crate::acp::interruptible(
             cancel,
@@ -2092,7 +2140,7 @@ impl Agent {
             // A message the user sends meanwhile joins the turn: an
             // interrupt would end Claude Code's background tasks too.
             if !interrupted {
-                self.claude_send_guides(turn.tx).await?;
+                self.claude_send_guides().await?;
             }
             // Also after a message is handled: a card the switch answered
             // is followed by the new mode before anything else is read.
@@ -2114,6 +2162,15 @@ impl Agent {
                     e.awaiting = None;
                     return Ok(false);
                 }
+                // The guides its queue still had were all given back, so
+                // nothing runs after the turn's `result`.
+                if let Some(e) = self.claude.as_mut()
+                    && !e.open
+                    && e.guides.is_empty()
+                    && let Some(ok) = e.ended.take()
+                {
+                    return Ok(ok && !interrupted);
+                }
                 continue;
             }
             let engine = self.claude.as_mut().expect("started above");
@@ -2129,6 +2186,12 @@ impl Agent {
                     // after the result: it was answered, or it never will be.
                     engine.skipped_at = None;
                     engine.awaiting = None;
+                    if !engine.guides.is_empty() {
+                        // Whatever is still in the queue is sent as a prompt.
+                        engine.ended.get_or_insert(true);
+                        engine.recall(|_| true).await?;
+                        continue;
+                    }
                     return Ok(!interrupted);
                 }
                 _ = async {
@@ -2180,7 +2243,9 @@ impl Agent {
                     return Err(anyhow!(msg));
                 }
             };
-            if let Some(e) = self.claude.as_mut() {
+            if let Some(e) = self.claude.as_mut()
+                && e.ended.is_none()
+            {
                 e.skipped_at = None;
             }
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
@@ -2192,29 +2257,108 @@ impl Agent {
 
     /// Writes the guides waiting to Claude Code, as user messages: it takes
     /// them up at the next step of the running turn, as when one types
-    /// while it works (or runs them next, when the turn is ending).
-    async fn claude_send_guides(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) -> Result<()> {
-        let Some(inbox) = self.inbox.clone() else {
+    /// while it works (or runs them next, when the turn is ending). Until
+    /// then they are in its queue, and those the user edits or removes are
+    /// asked back.
+    async fn claude_send_guides(&mut self) -> Result<()> {
+        let (Some(inbox), Some(engine)) = (self.inbox.clone(), self.claude.as_mut()) else {
             return Ok(());
         };
-        let mut guides = inbox.take_guides().into_iter();
-        while let Some(g) = guides.next() {
-            let engine = self.claude.as_mut().expect("started");
+        let back = inbox.recalls();
+        engine.recall(|g| back.contains(&g.pending.id)).await?;
+        // The turn is over but for the guides sent before.
+        if engine.ended.is_some() {
+            return Ok(());
+        }
+        for pending in inbox.lend() {
             let uuid = engine.new_uuid();
-            if let Err(e) = engine
-                .write(&user_message(&g.prompt.text, &[], &uuid))
-                .await
-            {
-                let lost = std::iter::once(g).chain(guides).collect();
-                let _ = tx.send(AgentEvent::FollowupsDropped(lost));
-                return Err(e);
-            }
-            engine.guides.insert(uuid, g.prompt.text.clone());
-            let _ = tx.send(AgentEvent::FollowupSent {
-                id: g.id,
-                text: g.prompt.text,
-                guided: true,
+            let prompt = &pending.prompt;
+            let msg = user_message(&prompt.text, &prompt.images, &uuid);
+            engine.guides.push(Guide {
+                uuid,
+                pending,
+                started: false,
             });
+            engine.write(&msg).await?;
+        }
+        Ok(())
+    }
+
+    /// Claude Code took up guide `uuid`, if it is one: it goes after the tool
+    /// results it came with, worded as agentex words its own.
+    fn claude_guide_taken(&mut self, uuid: &str, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        let Some(e) = self.claude.as_mut() else {
+            return;
+        };
+        let Some(at) = e.guides.iter().position(|g| g.uuid == uuid) else {
+            return;
+        };
+        let guide = e.guides.remove(at);
+        if e.ended.take().is_some() {
+            // It came too late for the turn: this is one of its own, and its
+            // `result` is the one to wait for.
+            e.skipped_at = None;
+            e.awaiting = Some(guide.uuid);
+            e.echoed = true;
+        }
+        crate::followup::record_guide(&mut self.history, &guide.pending.prompt);
+        self.guide_taken(&guide.pending, tx);
+    }
+
+    /// Claude Code took guide `uuid` out of its queue at agentex's request.
+    fn claude_guide_back(&mut self, uuid: &str, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        if let Some(e) = self.claude.as_mut()
+            && let Some(at) = e.guides.iter().position(|g| g.uuid == uuid)
+        {
+            let guide = e.guides.remove(at);
+            self.guide_given_back(guide.pending.id, tx);
+        }
+    }
+
+    /// Reads the answer to a request about queued messages: an interrupt's,
+    /// or a recall's.
+    async fn claude_queue_answer(
+        &mut self,
+        r: &Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<()> {
+        let (Some(e), Some(id)) = (self.claude.as_mut(), r["request_id"].as_str()) else {
+            return Ok(());
+        };
+        let cancelled = &r["response"]["cancelled"];
+        if let Some(uuid) = e.recalls.remove(id) {
+            if cancelled == true {
+                self.claude_guide_back(&uuid, tx);
+            } else if let Some(g) = e.guides.iter_mut().find(|g| g.uuid == uuid) {
+                g.started = true;
+            }
+        } else if e.interrupt_id.as_deref() == Some(id) {
+            if let Some(list) = cancelled.as_array() {
+                let listed = |uuid: &str| list.iter().any(|u| u.as_str() == Some(uuid));
+                if let Some(uuid) = &e.awaiting {
+                    e.taken_back = listed(uuid);
+                }
+                for g in e.guides.iter_mut() {
+                    g.started = !listed(&g.uuid);
+                }
+                for uuid in list.iter().filter_map(|u| u.as_str()) {
+                    self.claude_guide_back(uuid, tx);
+                }
+            } else {
+                // An older CLI: the interrupt leaves queued prompts.
+                if let Some(uuid) = e.awaiting.clone()
+                    && !e.echoed
+                {
+                    e.request(json!({
+                        "subtype": "cancel_async_message",
+                        "message_uuid": uuid,
+                    }))
+                    .await?;
+                }
+                e.recall(|_| true).await?;
+            }
+        } else if cancelled == true && e.interrupted {
+            e.taken_back = true;
         }
         Ok(())
     }
@@ -2243,28 +2387,7 @@ impl Agent {
                 // The `initialize` answer lists the models, with the names
                 // Claude Code shows for them.
                 remember_models(&parse_models(&r["response"]["models"]));
-                if let Some(e) = self.claude.as_mut()
-                    && e.interrupt_id.as_deref() == r["request_id"].as_str()
-                    && r["request_id"].is_string()
-                    && let Some(uuid) = e.awaiting.clone()
-                {
-                    let cancelled = &r["response"]["cancelled"];
-                    if let Some(list) = cancelled.as_array() {
-                        e.taken_back = list.iter().any(|u| u.as_str() == Some(&uuid));
-                    } else if !e.echoed {
-                        // An older CLI: the interrupt leaves queued prompts.
-                        e.request(json!({
-                            "subtype": "cancel_async_message",
-                            "message_uuid": uuid,
-                        }))
-                        .await?;
-                    }
-                } else if let Some(e) = self.claude.as_mut()
-                    && r["response"]["cancelled"] == true
-                    && e.interrupted
-                {
-                    e.taken_back = true;
-                }
+                self.claude_queue_answer(r, tx).await?;
             }
             "system" if msg["subtype"] == "init" => {
                 if let Some(id) = msg["session_id"].as_str()
@@ -2451,20 +2574,8 @@ impl Agent {
                     e.echoed = true;
                     e.echo_seen = true;
                 }
-                // A guide it took up: after the tool results it came with,
-                // worded as agentex words its own.
-                if let Some(text) = self
-                    .claude
-                    .as_mut()
-                    .and_then(|e| e.guides.remove(msg["uuid"].as_str()?))
-                {
-                    append(
-                        &mut self.history,
-                        Role::User,
-                        Block::Text {
-                            text: crate::followup::wrap_guide(&text),
-                        },
-                    );
+                if let Some(uuid) = msg["uuid"].as_str() {
+                    self.claude_guide_taken(uuid, tx);
                 }
                 for b in msg["message"]["content"].as_array().into_iter().flatten() {
                     if b["type"] != "tool_result" {
@@ -2566,6 +2677,22 @@ impl Agent {
                 if !self.claude_state.background.running() {
                     self.claude_state.background.told();
                 }
+                // The guides it answers, echoed or not. One a stop found out
+                // of the queue is in the conversation too.
+                let uuids: Vec<String> = self
+                    .claude
+                    .iter()
+                    .flat_map(|e| e.guides.iter().map(|g| (g, e.interrupted)))
+                    .filter(|(g, stopped)| {
+                        let listed = msg["user_message_uuids"].as_array();
+                        listed.is_some_and(|l| l.iter().any(|u| u.as_str() == Some(&g.uuid)))
+                            || (*stopped && g.started)
+                    })
+                    .map(|(g, _)| g.uuid.clone())
+                    .collect();
+                for uuid in uuids {
+                    self.claude_guide_taken(&uuid, tx);
+                }
                 // Whose `result` it is: the one that lists the prompt's
                 // `uuid`, else (a CLI that lists none) the first after the
                 // echo, or after the interrupt.
@@ -2588,6 +2715,19 @@ impl Agent {
                     }
                     e.awaiting = None;
                     e.skipped_at = None;
+                }
+                // Guides it didn't get to: Claude Code runs them next, as a
+                // turn of its own. After a failure or a stop they are asked
+                // back instead, as nothing more is to be sent.
+                if let Some(e) = self.claude.as_mut()
+                    && !e.guides.is_empty()
+                {
+                    e.ended = Some(!failed);
+                    e.skipped_at = Some(tokio::time::Instant::now());
+                    if failed || e.interrupted {
+                        e.recall(|_| true).await?;
+                    }
+                    return Ok(None);
                 }
                 return Ok(Some(!failed));
             }
