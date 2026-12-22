@@ -1067,6 +1067,9 @@ async fn show_events(
                     return Ok(finish_status_tasks(&mut status_tasks).await?);
                 }
             }
+            AgentEvent::FollowupRemoved { id } => {
+                waiting.remove(&id);
+            }
             AgentEvent::Checkpoint { .. }
             | AgentEvent::Rewound { .. }
             | AgentEvent::Forked { .. } => {}

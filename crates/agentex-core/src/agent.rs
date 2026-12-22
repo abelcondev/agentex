@@ -253,6 +253,11 @@ pub enum AgentEvent {
     /// The turn was cancelled or failed, so these messages were not sent;
     /// UIs give them back to the user.
     FollowupsDropped(Vec<Pending>),
+    /// A message the engine had was given back after
+    /// [`SessionHandle::remove_pending`]: it was not sent.
+    FollowupRemoved {
+        id: u64,
+    },
     /// Cumulative usage for the session.
     Usage(Usage),
     /// Tokens the conversation takes in the context window now (the last
@@ -1450,8 +1455,36 @@ impl Agent {
         true
     }
 
-    /// The guides sent during the turn, as text for the model, after their
-    /// UserPromptSubmit hooks.
+    /// The turn is over: messages its engine had and didn't take up wait
+    /// again, except those the user removed.
+    pub(crate) fn reclaim_guides(&self, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        for id in self.inbox.iter().flat_map(|i| i.reclaim()) {
+            let _ = tx.send(AgentEvent::FollowupRemoved { id });
+        }
+    }
+
+    /// The engine gave back message `id` before taking it up.
+    pub(crate) fn guide_given_back(&self, id: u64, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        if self.inbox.as_ref().is_some_and(|i| i.given_back(id)) {
+            let _ = tx.send(AgentEvent::FollowupRemoved { id });
+        }
+    }
+
+    /// The engine took up guide `g`: it is part of the conversation now.
+    pub(crate) fn guide_taken(&self, g: &Pending, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        if let Some(inbox) = &self.inbox {
+            inbox.taken(g.id);
+        }
+        let _ = tx.send(AgentEvent::FollowupSent {
+            id: g.id,
+            text: g.prompt.text.clone(),
+            guided: true,
+        });
+    }
+
+    /// The guides sent during the turn, as content for the model, after their
+    /// UserPromptSubmit hooks. Those with images wait for a turn of their own
+    /// if the model takes none.
     async fn take_guides(
         &mut self,
         tx: &mpsc::UnboundedSender<AgentEvent>,
@@ -1461,7 +1494,7 @@ impl Agent {
             return Vec::new();
         };
         let mut blocks = Vec::new();
-        for g in inbox.take_guides() {
+        for g in inbox.take_guides(self.provider.supports_images()) {
             let text = g.prompt.text.clone();
             let out = self
                 .run_hooks(
@@ -1480,9 +1513,14 @@ impl Agent {
                 let _ = tx.send(AgentEvent::FollowupsDropped(vec![g]));
                 continue;
             }
-            blocks.push(Block::Text {
-                text: crate::followup::wrap_guide(&text),
-            });
+            blocks.extend(crate::followup::guide_blocks(&g.prompt));
+            // As with a prompt, what it mentions with @ goes along.
+            if let Some((text, read)) = crate::mention::context(&text, &self.cwd) {
+                for path in read {
+                    self.state.mark_read(path);
+                }
+                blocks.push(Block::Text { text });
+            }
             blocks.extend(
                 hooks::context_text(HookEvent::UserPromptSubmit, &out.contexts)
                     .map(|text| Block::Text { text }),
@@ -3130,15 +3168,43 @@ impl SessionHandle {
         pending
     }
 
-    /// Replaces queued text in place, retaining images and FIFO position.
-    /// False if the message was already claimed or removed.
-    pub fn edit_pending(&self, id: u64, text: String) -> bool {
-        self.inbox.edit(id, text)
+    /// Keeps a waiting message from being sent while the user edits it, until
+    /// [`Self::edit_pending`] or [`Self::release_pending`]. False if it was
+    /// sent or removed. One the engine has already is asked back: it may
+    /// still answer that it was taken ([`AgentEvent::FollowupSent`]).
+    pub fn hold_pending(&self, id: u64) -> bool {
+        self.inbox.hold(id)
     }
 
-    /// Takes back a message [`Self::follow_up`] has not sent yet.
+    /// Lets a message kept with [`Self::hold_pending`] go, unchanged.
+    pub fn release_pending(&self, id: u64) {
+        if self.inbox.release(id) {
+            // The turn may have ended meanwhile.
+            let _ = self.cmd.send(Command::RunPending);
+        }
+    }
+
+    /// Replaces the text of a waiting message in place, retaining images and
+    /// FIFO position, and lets it go. False if it was sent or removed.
+    pub fn edit_pending(&self, id: u64, text: String) -> bool {
+        let edited = self.inbox.edit(id, text);
+        if edited {
+            let _ = self.cmd.send(Command::RunPending);
+        }
+        edited
+    }
+
+    /// Takes back a message [`Self::follow_up`] has not sent yet. `None` if
+    /// it was sent, or if the engine has it and is asked to give it back:
+    /// [`AgentEvent::FollowupRemoved`] says it did, and
+    /// [`AgentEvent::FollowupSent`] that it had been taken already.
     pub fn remove_pending(&self, id: u64) -> Option<Pending> {
         self.inbox.remove(id)
+    }
+
+    /// Whether [`Self::remove_pending`] still waits for the engine's answer.
+    pub fn removing_pending(&self, id: u64) -> bool {
+        self.inbox.removing(id)
     }
 
     /// The messages waiting to be sent, oldest first.

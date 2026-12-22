@@ -1026,7 +1026,7 @@ impl AgentexApp {
                     text,
                     images: attachments.iter().map(|a| a.source.clone()).collect(),
                 },
-                Followup::Queue,
+                Followup::Guide,
             );
             self.conv_mut().pending_attachments.push((
                 pending.id,
@@ -1354,8 +1354,14 @@ impl AgentexApp {
         }
         match ev {
             AgentEvent::TurnStarted => self.note_turn(token, true),
-            AgentEvent::FollowupSent { id, text, .. } => {
+            AgentEvent::FollowupSent { id, text, guided } => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    // The work so far was for the message before; what
+                    // follows counts for this one.
+                    if guided && let Some(started) = conv.turn_started {
+                        transcript::set_elapsed(&mut conv.items, started);
+                        conv.turn_started = Some(std::time::Instant::now());
+                    }
                     let images = conv
                         .take_pending(id)
                         .unwrap_or_default()
@@ -1376,6 +1382,11 @@ impl AgentexApp {
                         });
                         conv.recovered.push(draft);
                     }
+                }
+            }
+            AgentEvent::FollowupRemoved { id } => {
+                if let Some(conv) = self.conversations.get_mut(&token) {
+                    conv.take_pending(id);
                 }
             }
             AgentEvent::CancelConfirmed => {

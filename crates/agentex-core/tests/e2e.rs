@@ -452,6 +452,7 @@ fn describe(ev: &AgentEvent) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join("|")
         ),
+        AgentEvent::FollowupRemoved { .. } => "removed".into(),
         AgentEvent::Error(e) => format!("failed:{e}"),
         AgentEvent::CancelConfirmed => return None,
         AgentEvent::TurnEnded => "turn_ended".into(),
@@ -4257,6 +4258,13 @@ async fn claude_code_engine_questions_plans_subagents_and_compact() {
 ///    prompts written meanwhile join it. The agent ends a second after the
 ///    turn, and Claude Code starts a turn about it; an interrupt kills it,
 ///    as the real CLI's does.
+///  - "steps" works until the test writes the file `step`: prompts written
+///    meanwhile are queued (their texts in `queued.txt`) and join the turn
+///    then, as at the end of a tool call.
+///  - "ends" is "steps", except its turn ends without taking them: they run
+///    in turns of their own right after. "fails" ends in an error.
+///  - "deaf" is "steps", except the queue is taken as soon as one is asked
+///    back: too late to give it.
 ///
 /// An interrupt ends the turn it runs, and with `cancel_queued` (or
 /// `cancel_async_message`) takes a queued prompt back. A `result` lists the
@@ -4370,6 +4378,36 @@ def answer(m):
             out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
             own_turn("spike done", 0)
         threading.Thread(target=work).start()
+    elif p in ("steps", "ends", "fails", "deaf"):
+        def steps():
+            state["running"] = True
+            text(p + " started")
+            while not os.path.exists("step") and not state["interrupt"]:
+                time.sleep(0.01)
+            state["running"] = False
+            if state["interrupt"]:
+                state["interrupt"] = False; state["busy"] = False; state["uuids"] = []
+                out({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "", "usage": {}})
+                return
+            if p in ("steps", "deaf"):
+                while state["queue"]:
+                    q = state["queue"].pop(0)
+                    echo(q); text("folded:" + prompt_of(q))
+                state["busy"] = False
+                text(p + " done"); result()
+                return
+            if p == "fails":
+                state["uuids"] = []
+                out({"type": "result", "subtype": "error_during_execution", "is_error": True, "result": "it broke", "user_message_uuids": [m["uuid"]], "usage": {}})
+                # Time to ask for what is queued.
+                time.sleep(0.5)
+            else:
+                text(p + " done"); result()
+            state["busy"] = False
+            while state["queue"]:
+                answer(state["queue"].pop(0))
+        state["busy"] = True; state["deaf"] = p == "deaf"
+        threading.Thread(target=steps).start()
     elif p == "ask":
         text("ask started"); result()
         def ask():
@@ -4416,6 +4454,10 @@ for line in sys.stdin:
                 reply = {"still_queued": [], "cancelled": gone}
         if m["request"]["subtype"] == "cancel_async_message":
             uuid = m["request"]["message_uuid"]
+            if state.get("deaf"):
+                open("step", "w").close()
+                while state["queue"]:
+                    time.sleep(0.01)
             queued = [q for q in state["queue"] if q["uuid"] == uuid]
             state["queue"] = [q for q in state["queue"] if q["uuid"] != uuid]
             open("cancelled.txt", "w").write(uuid)
@@ -4428,6 +4470,8 @@ for line in sys.stdin:
         echo(m); text("folded:" + prompt_of(m))
     elif state["busy"]:
         state["queue"].append(m)
+        open("queued.txt", "a").write(prompt_of(m) + "\n")
+        open("prompts.jsonl", "a").write(line)
     else:
         answer(m)
 "#;
@@ -6779,6 +6823,8 @@ async fn codex_signed_out_and_model_list() {
 
 #[path = "e2e/engine_behavior.rs"]
 mod engine_behavior;
+#[path = "e2e/guides.rs"]
+mod guides;
 
 #[tokio::test]
 async fn codex_background_agents_are_read_only_and_scoped() {

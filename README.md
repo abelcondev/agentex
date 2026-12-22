@@ -235,21 +235,30 @@ conversation (after a model switch) are left out of the request with a note.
 
 ### Messages while the agent works
 
-Like ZCode, you can keep typing while a turn runs. `followup` in the config
-file says what happens to a message sent then:
+Like ZCode, you can keep typing while a turn runs. In the app, a message sent
+then joins the running turn: the model reads it at its next step, with the
+next tool results, and the work isn't interrupted. A single long tool call has
+to end first; Stop cuts it short. If the turn ends before taking the message,
+it starts the next one.
 
-- `followup = "queue"` (default): it waits and starts the next turn when the
-  running one ends.
-- `followup = "guide"`: it joins the running turn, sent to the model with the
-  next tool results. If the turn ends first, it is queued instead. Messages
-  with images and slash commands are always queued.
+- API providers and Claude Code take it with the next tool results, Codex
+  through its `turn/steer`. Antigravity takes prompts between turns only, so
+  there it waits for the turn to end.
+- Images go along, unless an API model takes none: then the message waits for
+  a turn of its own. Slash commands always do.
 
-In the app, waiting messages show above the message box (**Edit** takes one
-back into it), and **While working: queue/guide** under the box switches the
-setting. In the CLI, a line typed during a turn is sent the same way;
-`/new`, `/compact` and the like wait for the turn to end. Stopping a turn (Esc,
-Ctrl+C), or a failed request, sends nothing more: the app puts the waiting
-messages back into the message box, the CLI prints them.
+Until the agent takes a message it shows above the message box, where **Edit**
+and **Remove** still change it; one being edited is not sent. Codex takes
+messages at once, so there is rarely time for that there.
+
+In the CLI, `followup` in the config file says what happens to a line typed
+during a turn: `"queue"` (default) starts the next turn with it, `"guide"`
+sends it into the running one. `/new`, `/compact` and the like wait for the
+turn to end.
+
+Stopping a turn (Esc, Ctrl+C), or a failed request, sends nothing more: the app
+keeps the waiting messages above the message box to restore or discard, the CLI
+prints them.
 
 ### Rewind
 

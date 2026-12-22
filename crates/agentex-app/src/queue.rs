@@ -31,8 +31,20 @@ impl AgentexApp {
             s.set_value(content, window, cx);
             s.focus(window, cx);
         });
-        self.conv_mut().editing = Some((id, editor));
+        // Not sent while it is edited. Too late if the agent just took it.
+        let conv = self.conv_mut();
+        if conv.session.hold_pending(id) {
+            conv.editing = Some((id, editor));
+        }
         cx.notify();
+    }
+
+    pub(crate) fn cancel_edit(&mut self, cx: &mut Context<Self>) {
+        let conv = self.conv_mut();
+        if let Some((id, _)) = conv.editing.take() {
+            conv.session.release_pending(id);
+            cx.notify();
+        }
     }
 
     pub(crate) fn save_queued(&mut self, cx: &mut Context<Self>) {
@@ -63,10 +75,12 @@ impl AgentexApp {
 
     pub(crate) fn remove_queued(&mut self, id: u64, cx: &mut Context<Self>) {
         let conv = self.conv_mut();
+        // If the agent's engine has it, the row stays until the engine says
+        // whether it gave it back or the agent had taken it.
         if conv.session.remove_pending(id).is_some() {
             conv.take_pending(id);
-            cx.notify();
         }
+        cx.notify();
     }
 
     pub(crate) fn render_queue(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -126,11 +140,15 @@ impl AgentexApp {
         }
         for (index, (id, draft)) in conv.pending_attachments.iter().enumerate() {
             let id = *id;
-            let mut row = h_flex().flex_none().gap_2().child(
-                div()
-                    .text_color(p.muted)
-                    .child(format!("Queued {}", index + 1)),
-            );
+            let removing = conv.session.removing_pending(id);
+            let label = match removing {
+                true => "Removing…".to_string(),
+                false => format!("Pending {}", index + 1),
+            };
+            let mut row = h_flex()
+                .flex_none()
+                .gap_2()
+                .child(div().text_color(p.muted).child(label));
             if let Some((_, editor)) = conv.editing.as_ref().filter(|(key, _)| *key == id) {
                 row = row
                     .child(div().flex_1().min_w_0().child(Textarea::new(editor)))
@@ -145,10 +163,7 @@ impl AgentexApp {
                             .small()
                             .ghost()
                             .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.conv_mut().editing = None;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_edit(cx))),
                     );
             } else {
                 row = row
@@ -157,7 +172,7 @@ impl AgentexApp {
                         Button::new(("edit", id))
                             .small()
                             .label("Edit")
-                            .disabled(conv.editing.is_some() || conv.stopping)
+                            .disabled(conv.editing.is_some() || conv.stopping || removing)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.edit_queued(id, window, cx)
                             })),
@@ -167,7 +182,7 @@ impl AgentexApp {
                             .small()
                             .ghost()
                             .label("Remove")
-                            .disabled(conv.stopping)
+                            .disabled(conv.stopping || removing)
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.remove_queued(id, cx)),
                             ),

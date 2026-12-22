@@ -99,6 +99,18 @@ pub(crate) enum TranscriptChange {
     TailChanged,
 }
 
+/// The last message shows how long the agent worked on it, since `started`.
+pub(crate) fn set_elapsed(items: &mut [Item], started: std::time::Instant) {
+    if let Some(Item::User { elapsed, .. }) = items
+        .iter_mut()
+        .rev()
+        .find(|i| matches!(i, Item::User { .. }))
+        && elapsed.is_none()
+    {
+        *elapsed = Some(started.elapsed());
+    }
+}
+
 /// Applies the events that make a transcript to its `items` and `live`
 /// state. Other events (cards, usage, rewinds…) are the caller's.
 pub(crate) fn apply(
@@ -116,15 +128,8 @@ pub(crate) fn apply(
         }
         AgentEvent::TurnEnded => {
             live.running = false;
-            // The turn's prompt shows how long it worked.
-            if let Some(started) = live.started.take()
-                && let Some(Item::User { elapsed, .. }) = items
-                    .iter_mut()
-                    .rev()
-                    .find(|i| matches!(i, Item::User { .. }))
-                && elapsed.is_none()
-            {
-                *elapsed = Some(started.elapsed());
+            if let Some(started) = live.started.take() {
+                set_elapsed(items, started);
             }
             TranscriptChange::TailChanged
         }

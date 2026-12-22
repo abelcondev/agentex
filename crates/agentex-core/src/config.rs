@@ -42,6 +42,13 @@ impl ApiKind {
             ApiKind::ClaudeCode | ApiKind::Antigravity | ApiKind::Codex
         )
     }
+
+    /// Whether a message sent while a turn runs can join it
+    /// ([`Followup::Guide`]). Antigravity (ACP) takes prompts between turns
+    /// only, so there it starts the next one.
+    pub fn joins_turns(self) -> bool {
+        self != ApiKind::Antigravity
+    }
 }
 
 /// One model of a provider: `id` as its API knows it (what requests send),

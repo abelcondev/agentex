@@ -10,6 +10,7 @@
 //! One `codex app-server` process serves a session and is kept between turns.
 //! The model, effort, approval policy, sandbox policy and plan mode are passed
 //! on each `turn/start`; a saved session is reopened with `thread/resume`.
+//! A message the user sends meanwhile joins the running turn with `turn/steer`.
 
 pub(crate) mod background;
 
@@ -42,6 +43,9 @@ pub const EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhi
 
 /// How long starting or resuming a thread (or compacting) may take.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long Codex may take to answer a `turn/steer` once its turn ended.
+const STEER_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a quick metadata request (`account/read`, `model/list`) may take.
 const META_TIMEOUT: Duration = Duration::from_secs(30);
@@ -870,6 +874,29 @@ struct TurnState {
     /// Refusal notes for items agentex declined on its own (local read-only /
     /// plan mode), keyed by `itemId`.
     refused_items: HashMap<String, String>,
+    /// The guides sent with `turn/steer` that Codex hasn't taken up yet.
+    steers: Vec<Steer>,
+    /// Codex refused a `turn/steer`: guides wait for the next turn.
+    unsteerable: bool,
+    /// Guides taken up while a tool runs: its result goes first in the
+    /// history, right after its call.
+    late: Vec<crate::agent::Prompt>,
+    /// The turn's `turn/completed`, kept until every steer is answered, and
+    /// when to stop waiting for that.
+    completed: Option<(Value, tokio::time::Instant)>,
+}
+
+/// A message sent to Codex while a turn runs.
+struct Steer {
+    request: u64,
+    pending: crate::followup::Pending,
+    /// Codex answered that it joined the turn.
+    accepted: bool,
+}
+
+/// How a guide is named to Codex, which repeats it in the item it makes.
+fn steer_id(pending: &crate::followup::Pending) -> String {
+    format!("agentex-guide-{}", pending.id)
 }
 
 impl Agent {
@@ -1096,6 +1123,7 @@ impl Agent {
                 false
             }
         };
+        self.reclaim_guides(tx);
         if let Err(e) = self.save() {
             let _ = tx.send(AgentEvent::Error(format!("could not save session: {e:#}")));
         }
@@ -1268,10 +1296,45 @@ impl Agent {
         let background = background::Turn(self.codex_state.background.clone());
         let mut saw_terminal_candidate = false;
         let mut interrupt_sent = false;
+        let inbox = self.inbox.clone();
 
         loop {
+            if let Some((turn, _)) = &state.completed
+                && state.steers.iter().all(|s| s.accepted)
+            {
+                let turn = turn.clone();
+                self.codex_settle_steers(&turn, &mut state, tx);
+                if saw_terminal_candidate
+                    || self.codex_state.background.has_running_terminals(&thread)
+                {
+                    let engine = self.codex.as_mut().expect("running");
+                    engine
+                        .flush_background_terminals(&self.codex_state.background)
+                        .await;
+                }
+                return self.codex_finish_turn(&turn, interrupted, tx);
+            }
+            let steerable = !interrupted
+                && !state.unsteerable
+                && state.completed.is_none()
+                && state.turn_id.is_some();
+            if steerable {
+                self.codex_steer(&thread, &mut state).await?;
+            }
             let engine = self.codex.as_mut().expect("started above");
             let msg = tokio::select! {
+                _ = async {
+                    match &inbox {
+                        Some(i) => i.guided().await,
+                        None => std::future::pending().await,
+                    }
+                }, if steerable => continue,
+                _ = async {
+                    match &state.completed {
+                        Some((_, deadline)) => tokio::time::sleep_until(*deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => return Err(anyhow!("Codex did not answer `turn/steer`")),
                 _ = cancel.cancelled(), if !interrupted => {
                     interrupted = true;
                     if let Some(tid) = &state.turn_id {
@@ -1319,6 +1382,21 @@ impl Agent {
                         && status != "inProgress"
                     {
                         return self.codex_finish_turn(&r["turn"], interrupted, tx);
+                    }
+                }
+                Incoming::Response { id, result }
+                    if state.steers.iter().any(|s| s.request == id) =>
+                {
+                    let at = state.steers.iter().position(|s| s.request == id);
+                    let at = at.expect("checked above");
+                    if result.is_ok() {
+                        state.steers[at].accepted = true;
+                    } else {
+                        // The turn just ended, or takes no messages (a
+                        // review): it waits for the next one.
+                        let steer = state.steers.remove(at);
+                        state.unsteerable = true;
+                        self.guide_given_back(steer.pending.id, tx);
                     }
                 }
                 Incoming::Response { id, result } => {
@@ -1401,18 +1479,16 @@ impl Agent {
                                 }
                             }
                         }
+                        // A steer sent as the turn ended may still have no
+                        // answer: the loop finishes once it does.
                         "turn/completed" => {
-                            if saw_terminal_candidate
-                                || self.codex_state.background.has_running_terminals(&thread)
-                            {
-                                let engine = self.codex.as_mut().expect("running");
-                                engine
-                                    .flush_background_terminals(&self.codex_state.background)
-                                    .await;
-                            }
-                            return self.codex_finish_turn(&params["turn"], interrupted, tx);
+                            let deadline = tokio::time::Instant::now() + STEER_TIMEOUT;
+                            state.completed = Some((params["turn"].clone(), deadline));
                         }
-                        _ => self.codex_notification(&method, &params, &mut state, tx),
+                        _ => {
+                            self.codex_notification(&method, &params, &mut state, tx);
+                            self.codex_record_late(&mut state, false);
+                        }
                     }
                 }
                 Incoming::Request { id, method, params } => {
@@ -1421,6 +1497,70 @@ impl Agent {
                 }
             }
         }
+    }
+
+    /// Sends the guides waiting to Codex, which adds them to the running
+    /// turn before its next request to the model.
+    async fn codex_steer(&mut self, thread: &str, state: &mut TurnState) -> Result<()> {
+        let (Some(inbox), Some(engine)) = (&self.inbox, self.codex.as_mut()) else {
+            return Ok(());
+        };
+        for pending in inbox.lend() {
+            let params = json!({
+                "threadId": thread,
+                "expectedTurnId": state.turn_id,
+                "clientUserMessageId": steer_id(&pending),
+                "input": turn_input(&pending.prompt.text, &pending.prompt.images),
+            });
+            let request = engine.client.send_request("turn/steer", params).await?;
+            state.steers.push(Steer {
+                request,
+                pending,
+                accepted: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// The guide at `at` is part of the turn.
+    fn codex_steered(
+        &mut self,
+        at: usize,
+        state: &mut TurnState,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        let steer = state.steers.remove(at);
+        self.guide_taken(&steer.pending, tx);
+        state.late.push(steer.pending.prompt);
+    }
+
+    /// Adds the guides taken up to the history, unless a tool still runs
+    /// (`all`: even then).
+    fn codex_record_late(&mut self, state: &mut TurnState, all: bool) {
+        if all || state.called.len() == state.finished.len() {
+            for prompt in state.late.drain(..) {
+                crate::followup::record_guide(&mut self.history, &prompt);
+            }
+        }
+    }
+
+    /// The turn is over: the guides Codex accepted without showing them as
+    /// items (an older one names none) went with it, unless it was cut short.
+    fn codex_settle_steers(
+        &mut self,
+        turn: &Value,
+        state: &mut TurnState,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        while !state.steers.is_empty() {
+            if turn["status"] == "completed" {
+                self.codex_steered(0, state, tx);
+            } else {
+                let steer = state.steers.remove(0);
+                self.guide_given_back(steer.pending.id, tx);
+            }
+        }
+        self.codex_record_late(state, true);
     }
 
     fn codex_finish_turn(
@@ -1556,6 +1696,18 @@ impl Agent {
             return;
         };
         match item["type"].as_str().unwrap_or("") {
+            // A message of the user's joined the conversation: the prompt,
+            // or a guide.
+            "userMessage" => {
+                if let Some(client) = item["clientId"].as_str()
+                    && let Some(at) = state
+                        .steers
+                        .iter()
+                        .position(|s| steer_id(&s.pending) == client)
+                {
+                    self.codex_steered(at, state, tx);
+                }
+            }
             "commandExecution" => {
                 if !state.called.insert(id.clone()) {
                     return;
@@ -1673,6 +1825,7 @@ impl Agent {
             return;
         };
         match item["type"].as_str().unwrap_or("") {
+            "userMessage" => self.codex_item_started(item, state, tx),
             "agentMessage" | "plan" => {
                 if !state.streamed_items.contains(&id)
                     && let Some(text) = item["text"].as_str()

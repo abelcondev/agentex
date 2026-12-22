@@ -529,7 +529,12 @@ mod tests {
         t.app.update_in(cx, |app, window, cx| {
             let pending = app.conv().session.pending();
             assert_eq!(pending.len(), 3);
+            // Enter sends into the running turn, images included.
+            assert!(pending.iter().all(|p| p.mode == Followup::Guide));
             app.remove_queued(pending[1].id, cx);
+            app.edit_queued(pending[0].id, window, cx);
+            app.cancel_edit(cx);
+            assert!(app.conv().editing.is_none());
             app.edit_queued(pending[0].id, window, cx);
             app.conv()
                 .editing
@@ -590,6 +595,58 @@ mod tests {
         t.app.update(cx, |app, cx| app.recover_prompt(0, cx));
         t.draw(cx);
         assert_eq!(t.composer(cx), held("draft [Image #1] ", &["draft.png"]));
+    }
+
+    /// A message the agent takes mid-turn moves from the pending rows to the
+    /// transcript, with its images; one it gives back just goes.
+    #[gpui_kit::test]
+    fn a_message_joins_the_transcript_when_the_agent_takes_it(cx: &mut TestAppContext) {
+        use agentex_core::AgentEvent;
+        let (t, cx) = Fixture::open(cx);
+        let a = t.saved_chat(cx);
+        t.go(&a, cx);
+        let draft = |text: &str, images| super::Draft::background(Some(text.into()), images);
+        t.write("look", cx);
+        t.attach("look.png", cx);
+        t.app.update_in(cx, |app, window, cx| {
+            let images = std::mem::take(&mut app.conv_mut().attachments);
+            let conv = app.conv_mut();
+            conv.running = true;
+            conv.items
+                .push(crate::Item::user("start".into(), Vec::new()));
+            conv.turn_started = Some(std::time::Instant::now());
+            conv.pending_attachments = vec![(1, draft("look", images)), (2, draft("no", vec![]))];
+            let token = conv.token;
+            // The session has neither: the agent took them already.
+            app.edit_queued(1, window, cx);
+            assert!(app.conv().editing.is_none(), "too late to edit");
+            app.remove_queued(2, cx);
+            assert_eq!(app.conv().pending_attachments.len(), 2);
+
+            app.dispatch(token, AgentEvent::FollowupRemoved { id: 2 }, cx);
+            let sent = AgentEvent::FollowupSent {
+                id: 1,
+                text: "look".into(),
+                guided: true,
+            };
+            app.dispatch(token, sent, cx);
+            let conv = app.conv();
+            assert!(conv.pending_attachments.is_empty() && conv.running);
+            let [.., before, last] = &conv.items[..] else {
+                panic!("two messages");
+            };
+            assert!(matches!(
+                before,
+                crate::Item::User {
+                    elapsed: Some(_),
+                    ..
+                }
+            ));
+            assert!(
+                matches!(last, crate::Item::User { text, images, elapsed: None, .. }
+                    if text == "look" && images.len() == 1)
+            );
+        });
     }
 
     #[gpui_kit::test]

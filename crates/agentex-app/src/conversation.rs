@@ -68,7 +68,7 @@ pub(crate) struct Conversation {
     /// Unsent messages kept separate from the active draft after a stop or failure.
     pub(crate) recovered: Vec<crate::draft::Draft>,
     /// Keep an entry even for text alone until
-    /// `FollowupSent` or `FollowupsDropped` arrives.
+    /// `FollowupSent`, `FollowupRemoved` or `FollowupsDropped` arrives.
     pub(crate) pending_attachments: Vec<(u64, crate::draft::Draft)>,
     pub(crate) questions: Option<PendingQuestions>,
     pub(crate) plan: Option<PendingPlan>,
