@@ -1563,9 +1563,10 @@ impl AgentexApp {
                 prompt,
                 model,
                 effort,
+                reason,
                 reply,
                 ..
-            } => self.start_issue_chat(token, issue, prompt, (model, effort), reply, cx),
+            } => self.start_issue_chat(token, issue, prompt, (model, effort, reason), reply, cx),
             AgentEvent::Todos(t) => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     conv.todos = t;

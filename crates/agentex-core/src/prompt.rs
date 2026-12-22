@@ -94,16 +94,27 @@ Don't use the shell to change the checkout instead (`sed -i`, redirections, `git
 
 To change code:
 - When the change has a GitHub issue, call start_worktree right away without asking for confirmation. The agentex worktree chat can use models unavailable to your subagents.
-- Pass the `model` and `effort` the user named, if given. If a name doesn't match, retry with the matching name from the list without asking.
+- {choice} If a name doesn't match, retry with the matching name from the list without asking.
 - When the change has no issue, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
 - To change a task already handed off, the user does it in that worktree's chat (the card opens it). Never try to reach the other chat.
 - Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): start_worktree makes them.";
 
+/// `{choice}` in [`LOCAL`]: who picks the worktree chat's model and effort.
+/// It says in short what start_worktree's description does
+/// ([`crate::start_worktree::spec`]), as some models follow this one more.
+const NAMED: &str = "Pass the `model` and `effort` the user named, if given.";
+const CHOSEN: &str = "Pass the `model` and `effort` the user named, if given, unchanged. \
+Choose what they left open yourself, without asking, from the models start_worktree's description lists: \
+judge by the task's uncertainty and risk, not by how small it looks, and say why in `reason`. \
+If none stands out, leave out what the user didn't name.";
+
 /// [`LOCAL`] as a context section (starting with a blank line), for the
 /// main agent of the project's local chat: in its session context or first
-/// prompt, never in the system prompt.
-pub fn local_section() -> String {
-    format!("\n\n{LOCAL}")
+/// prompt, never in the system prompt. `chooses`: start_worktree lists
+/// models it may choose from ([`crate::start_worktree::candidates`]).
+pub fn local_section(chooses: bool) -> String {
+    let choice = if chooses { CHOSEN } else { NAMED };
+    format!("\n\n{}", LOCAL.replace("{choice}", choice))
 }
 
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
@@ -304,7 +315,9 @@ mod tests {
 
     #[test]
     fn the_prompts_explain_instead_of_shouting() {
-        for text in [BASE, PARTNER, DELEGATING, PLAN_ON, PLAN_OFF, TASK, LOCAL] {
+        for text in [
+            BASE, PARTNER, DELEGATING, PLAN_ON, PLAN_OFF, TASK, LOCAL, CHOSEN,
+        ] {
             assert_eq!(emphasis(text), None, "{text}");
         }
         assert_eq!(emphasis("You MUST do it"), Some("MUST"));
@@ -312,7 +325,7 @@ mod tests {
 
     #[test]
     fn local_section_documents_clean_ff_only_pull() {
-        let local = local_section();
+        let local = local_section(true);
         assert!(local.contains("git fetch"), "{local}");
         assert!(local.contains("git pull --ff-only"), "{local}");
     }

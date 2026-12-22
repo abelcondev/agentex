@@ -12,8 +12,8 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::{Config, ProviderConfig};
-use crate::model_name::model_display_name;
+use crate::config::{ApiKind, Config, ProviderConfig};
+use crate::model_name::{format_model_id, model_display_name};
 use crate::provider::ToolSpec;
 
 pub const TOOL: &str = "start_worktree";
@@ -25,11 +25,13 @@ pub struct Request {
     pub issue: u64,
     /// The worktree chat's first prompt.
     pub prompt: String,
-    /// The model to start it on, as the user named it; `None`, the model
-    /// last used. See [`choose`].
+    /// The model to start it on, as the user named it or the local chat
+    /// chose it ([`Candidate`]); `None`, the model last used. See [`choose`].
     pub model: Option<String>,
     /// The reasoning effort to start it with; `None`, the model's own.
     pub effort: Option<String>,
+    /// Why the local chat chose that model and effort, in one line.
+    pub reason: Option<String>,
 }
 
 /// The worktree chat the call started, or found.
@@ -56,6 +58,10 @@ pub struct Started {
     /// The reasoning effort it started with, when one was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Why the local chat chose them, when it said; `None` when `existing`,
+    /// as the choice wasn't applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl Started {
@@ -68,12 +74,217 @@ impl Started {
             None => model.to_string(),
         })
     }
+
+    /// Why the model and effort were chosen, for the card; `None` when they
+    /// weren't applied (`existing`).
+    pub fn shown_reason(&self) -> Option<&str> {
+        self.reason
+            .as_deref()
+            .filter(|r| !self.existing && !r.trim().is_empty())
+    }
 }
 
-pub fn spec() -> ToolSpec {
+/// A family of models the local chat may choose for a task without the user
+/// naming it.
+struct Family {
+    /// The word of a model's id that names it.
+    word: &'static str,
+    /// The other words its ids may have. An id with any more is another
+    /// model (`gpt-6.3-astra-mini`, `gemini-pro-orchestrator-neon`).
+    vendor: &'static [&'static str],
+    /// The tasks it suits.
+    suits: &'static str,
+}
+
+/// The families offered, strong models only. The rest stay available by
+/// name.
+const FAMILIES: [Family; 3] = [
+    Family {
+        word: "opus",
+        vendor: &["claude"],
+        suits: "unclear cause, concurrency, changes that cross many parts",
+    },
+    Family {
+        word: "astra",
+        vendor: &["gpt"],
+        suits: "well-defined implementation with clear tests",
+    },
+    Family {
+        word: "neon",
+        vendor: &["gemini"],
+        suits: "bounded, independent tasks",
+    },
+];
+
+/// A model the local chat may choose by itself: the newest of its family
+/// that the user has enabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Candidate {
+    /// `provider/model`, as [`choose`] takes it.
+    pub name: String,
+    /// Its display name (`Opus 5.6`).
+    pub display: String,
+    /// The reasoning efforts it takes, lowest first.
+    pub efforts: &'static [&'static str],
+    /// The tasks it suits.
+    suits: &'static str,
+    /// It runs on Antigravity, where a message can't join a running turn.
+    waits: bool,
+}
+
+/// The candidates `config` has, in the order of [`FAMILIES`].
+pub fn candidates(config: &Config) -> Vec<Candidate> {
+    candidates_with(config, |id| {
+        crate::claude_code::models()
+            .iter()
+            .find(|m| m.value == id)
+            .and_then(|m| m.resolved.clone())
+    })
+}
+
+/// [`candidates`], where `resolve` gives the model a Claude Code alias
+/// stands for, if known.
+fn candidates_with(config: &Config, resolve: impl Fn(&str) -> Option<String>) -> Vec<Candidate> {
+    // The built-in providers list models before the user ever sets them up:
+    // only one they saved, or the default, counts as enabled. One without a
+    // key can't run.
+    let providers = config
+        .providers
+        .values()
+        .filter(|p| config.in_file.contains(&p.name) || p.name == config.default)
+        .filter(|p| p.has_key_source());
+    let offered: Vec<(&ProviderConfig, String, String)> = providers
+        .flat_map(|p| p.offered_models().into_iter().map(move |m| (p, m)))
+        .map(|(p, id)| {
+            let alias = if p.api == ApiKind::ClaudeCode {
+                resolve(&id).or_else(|| resolve(without_window(&id)))
+            } else {
+                None
+            };
+            let model = alias.unwrap_or_else(|| id.clone());
+            (p, id, model)
+        })
+        .collect();
+    FAMILIES
+        .iter()
+        .filter_map(|f| {
+            let (_, p, id) = offered
+                .iter()
+                // Of equals, `max_by` keeps the last: the first listed.
+                .rev()
+                .filter_map(|(p, id, model)| {
+                    let named = family_version(f, id);
+                    let mut version = family_version(f, model).or(named.clone())?;
+                    // Claude Code's bare alias is the family's latest.
+                    if version.is_empty() && p.api == ApiKind::ClaudeCode {
+                        version = vec![u32::MAX];
+                    }
+                    // Of the same version, the id that names the family (not
+                    // `default`, which may become another), and one on a
+                    // subscription rather than paid by use.
+                    Some(((version, named.is_some(), p.is_subscription()), p, id))
+                })
+                .max_by(|a, b| a.0.cmp(&b.0))?;
+            Some(Candidate {
+                name: format!("{}/{id}", p.name),
+                display: model_display_name(p, id),
+                efforts: p.efforts(),
+                suits: f.suits,
+                waits: p.api == ApiKind::Antigravity,
+            })
+        })
+        .collect()
+}
+
+/// Model `id` without Claude Code's suffix for its context window
+/// (`opus[1m]` → `opus`).
+fn without_window(id: &str) -> &str {
+    id.split('[').next().unwrap_or(id)
+}
+
+/// The version of model `id` when it is one of family `f`, as numbers to
+/// compare (`claude-opus-5-6` → 5, 6); empty when its id has none.
+fn family_version(f: &Family, id: &str) -> Option<Vec<u32>> {
+    // Without the vendor's prefix an API may give it (`anthropic/…`).
+    let id = id.rsplit('/').next().unwrap_or(id);
+    let id = without_window(id).to_lowercase();
+    let (mut found, mut version) = (false, Vec::new());
+    // The formatted name joins a version's parts and drops date stamps.
+    for word in tokens(&format_model_id(&id)) {
+        if word == f.word {
+            found = true;
+        } else if word.starts_with(|c: char| c.is_ascii_digit()) && version.is_empty() {
+            version = word
+                .split('.')
+                .map(|n| n.parse().ok())
+                .collect::<Option<_>>()?;
+        } else if !f.vendor.contains(&word.as_str()) {
+            return None;
+        }
+    }
+    found.then_some(version)
+}
+
+/// How the local chat picks a model and effort among `candidates`, for the
+/// tool's description.
+fn guide(candidates: &[Candidate]) -> String {
+    let mut s = String::from(
+        "\
+- `model` and `effort`: a model or effort the user names is passed as they named it, never replaced. Choose what they left open yourself, without asking, from what you know of the task, and say why in `reason`. The models to choose from (use any other only when the user names it):
+",
+    );
+    for c in candidates {
+        s.push_str(&format!("  - `{}` ({}): {}.", c.name, c.display, c.suits));
+        if c.waits {
+            s.push_str(
+                " Messages the user sends while it works wait for its turn to end, so not for a task they will want to steer.",
+            );
+        }
+        s.push_str(&format!(" Efforts: {}.\n", c.efforts.join(", ")));
+    }
+    s.push_str(
+        "\
+- Judge by uncertainty and risk, not by how small the change looks. Effort: `medium` by default, `high` when there is doubt or risk. If no model stands out, leave out whatever the user didn't name: the chat starts on the model last used.
+- A model or effort that isn't available fails with the valid ones, and nothing is started; when retrying, copy a name from that list exactly.",
+    );
+    s
+}
+
+/// The tool, for a local chat that may choose among `candidates` (see
+/// [`candidates`]). Without any, only the user picks the model.
+pub fn spec(candidates: &[Candidate]) -> ToolSpec {
+    let choice = if candidates.is_empty() {
+        "- `model` and `effort`: set them only when the user names a model or a reasoning effort for that chat (\"hand it to a worktree on Opus, high effort\"); left out, it starts on the model last used. A model or effort that isn't available fails with the valid ones, and nothing is started; when retrying, copy a name from that list exactly.".to_string()
+    } else {
+        guide(candidates)
+    };
+    let (model, effort) = if candidates.is_empty() {
+        (
+            "Only when the user names one: the model to start the worktree chat on, like \"opus\" or \"deepseek/deepseek-chat\"",
+            "Only when the user names one: the reasoning effort, like \"high\"",
+        )
+    } else {
+        (
+            "The model to start the worktree chat on: the one the user names, else the one you choose from the listed ones, by its exact name",
+            "The reasoning effort: the one the user names, else the one you choose, like \"medium\"",
+        )
+    };
+    let mut properties = json!({
+        "issue": { "type": "integer", "minimum": 1, "description": "The GitHub issue's number" },
+        "prompt": { "type": "string", "description": "The first message of the worktree chat's agent" },
+        "model": { "type": "string", "description": model },
+        "effort": { "type": "string", "description": effort }
+    });
+    if !candidates.is_empty() {
+        properties["reason"] = json!({
+            "type": "string",
+            "description": "When you chose the model or the effort: why they suit this task, in one short sentence, in the user's language. The card shows it to the user"
+        });
+    }
     ToolSpec {
         name: TOOL.into(),
-        description: "\
+        description: format!(
+            "\
 Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for the issue on a new branch and starts a chat there whose agent works on it, with `prompt` as its first message. Use it when the user asks to work on, implement or fix an issue (\"work on #12\"): code isn't changed in this chat, so the work is done there. When a change has no issue, propose filing one; once the user agrees, file it with `gh issue create` and hand it off here. Never make the worktree or branch yourself.
 
 - `prompt` is all that agent gets; it doesn't see this conversation. Start with what to do and the issue's number, then add what was settled here that the issue doesn't say (decisions, constraints, findings). It can read the issue itself with `gh issue view`.
@@ -81,16 +292,11 @@ Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for t
 - Fire and forget: you can't message or watch that chat afterwards; the user talks to it from now on. Don't wait for it or report on its work. To change the task later, the user does it in that worktree's chat (the card here opens it); never try to reach the other chat.
 - The user stays in this chat. Once the call succeeds, tell them in one short sentence that you handed the issue off (its number and the worktree's branch), and that the card here opens that chat; then end your turn.
 - The user asking for the work is the go-ahead; don't ask for confirmation first.
-- `model` and `effort`: set them only when the user names a model or a reasoning effort for that chat (\"hand it to a worktree on Opus, high effort\"); left out, it starts on the model last used. A model or effort that isn't available fails with the valid ones, and nothing is started; when retrying, copy a name from that list exactly."
-            .into(),
+{choice}"
+        ),
         schema: json!({
             "type": "object",
-            "properties": {
-                "issue": { "type": "integer", "minimum": 1, "description": "The GitHub issue's number" },
-                "prompt": { "type": "string", "description": "The first message of the worktree chat's agent" },
-                "model": { "type": "string", "description": "Only when the user names one: the model to start the worktree chat on, like \"opus\" or \"deepseek/deepseek-chat\"" },
-                "effort": { "type": "string", "description": "Only when the user names one: the reasoning effort, like \"high\"" }
-            },
+            "properties": properties,
             "required": ["issue", "prompt"],
             "additionalProperties": false
         }),
@@ -124,6 +330,8 @@ pub fn parse(input: &Value) -> Result<Request> {
         prompt,
         model: text("model"),
         effort: text("effort"),
+        // One line, whatever it was written as.
+        reason: text("reason").map(|r| r.split_whitespace().collect::<Vec<_>>().join(" ")),
     })
 }
 
@@ -282,7 +490,7 @@ pub const NOT_LOCAL: &str =
     "start_worktree only runs in the project's local chat; this chat can do the work itself.";
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -295,6 +503,7 @@ mod tests {
                 prompt: "Fix it".into(),
                 model: None,
                 effort: None,
+                reason: None,
             }
         );
         assert_eq!(
@@ -318,13 +527,227 @@ mod tests {
         let blank =
             parse(&json!({ "issue": 1, "prompt": "x", "model": " ", "effort": "" })).unwrap();
         assert_eq!((blank.model, blank.effort), (None, None));
-        let props = &spec().schema["properties"];
-        assert!(props["model"].is_object() && props["effort"].is_object());
-        assert_eq!(spec().schema["required"], json!(["issue", "prompt"]));
+        for spec in [spec(&[]), spec(&found())] {
+            let props = &spec.schema["properties"];
+            assert!(props["model"].is_object() && props["effort"].is_object());
+            assert_eq!(spec.schema["required"], json!(["issue", "prompt"]));
+        }
+    }
+
+    #[test]
+    fn parses_the_reason_as_one_line() {
+        let reason = |v: Value| {
+            parse(&json!({ "issue": 1, "prompt": "x", "reason": v }))
+                .unwrap()
+                .reason
+        };
+        assert_eq!(
+            reason(json!(" Clear scope,\n  with tests. ")).as_deref(),
+            Some("Clear scope, with tests.")
+        );
+        assert_eq!(reason(json!(" ")), None);
+        assert_eq!(reason(json!(3)), None);
+    }
+
+    /// Claude Code's aliases, as its catalog resolves them.
+    fn latest(id: &str) -> Option<String> {
+        ["default", "opus"]
+            .contains(&id)
+            .then(|| "claude-opus-5-6".to_string())
+    }
+
+    /// A config where the user enabled `models` of each provider.
+    fn enabled(providers: &[(&str, ApiKind, &[&str])]) -> Config {
+        let mut c = config();
+        c.default = "none".into();
+        c.providers.clear();
+        for (name, api, models) in providers {
+            let mut p = ProviderConfig::new(name, *api, "http://h", models[0]);
+            p.models = models
+                .iter()
+                .map(|m| crate::config::ModelEntry::new(m))
+                .collect();
+            p.api_key = Some("k".into());
+            c.providers.insert(name.to_string(), p);
+            c.in_file.insert(name.to_string());
+        }
+        c
+    }
+
+    fn strong() -> Config {
+        enabled(&[
+            (
+                "claude-code",
+                ApiKind::ClaudeCode,
+                &["default", "opus", "sonnet", "haiku"],
+            ),
+            (
+                "codex",
+                ApiKind::Codex,
+                &["gpt-6.3-astra", "gpt-6.1-terra", "gpt-6.2-astra"],
+            ),
+            (
+                "antigravity",
+                ApiKind::Antigravity,
+                &[
+                    "default",
+                    "gemini-pro-orchestrator-neon",
+                    "gemini-4-neon",
+                    "gemini-4-carbon",
+                    "claude-opus-5-5",
+                ],
+            ),
+            ("deepseek", ApiKind::Openai, &["deepseek-flash"]),
+        ])
+    }
+
+    /// A candidate of each family.
+    pub(crate) fn found() -> Vec<Candidate> {
+        candidates_with(&strong(), latest)
+    }
+
+    fn names(c: &Config) -> Vec<String> {
+        candidates_with(c, latest)
+            .into_iter()
+            .map(|c| c.name)
+            .collect()
+    }
+
+    #[test]
+    fn the_candidates_are_the_enabled_strong_models_once_each() {
+        let c = strong();
+        assert_eq!(
+            names(&c),
+            [
+                "claude-code/opus",
+                "codex/gpt-6.3-astra",
+                "antigravity/gemini-4-neon"
+            ]
+        );
+        // Each name and effort is one `choose` takes.
+        let last = c.providers["deepseek"].clone();
+        for k in candidates_with(&c, latest) {
+            for e in k.efforts {
+                let p = choose(&c, &last, Some(&k.name), Some(e)).unwrap();
+                assert_eq!(format!("{}/{}", p.name, p.model), k.name);
+            }
+            assert!(k.efforts.contains(&"medium") && k.efforts.contains(&"high"));
+        }
+        // One turned off goes.
+        let c = enabled(&[("codex", ApiKind::Codex, &["gpt-6.1-terra"])]);
+        assert_eq!(names(&c), [""; 0]);
+    }
+
+    #[test]
+    fn the_newest_of_a_family_is_the_candidate() {
+        let only = |api, models: &[&str]| names(&enabled(&[("p", api, models)]));
+        // Compared as numbers, whatever their order in the list.
+        assert_eq!(
+            only(
+                ApiKind::Codex,
+                &["gpt-6.9-astra", "gpt-6.10-astra", "gpt-6-astra"]
+            ),
+            ["p/gpt-6.10-astra"]
+        );
+        assert_eq!(
+            only(ApiKind::Codex, &["gpt-7-astra", "gpt-6.3-astra"]),
+            ["p/gpt-7-astra"]
+        );
+        // Another model with the family's name in it isn't one.
+        assert_eq!(
+            only(ApiKind::Codex, &["gpt-7-astra-mini", "gpt-6.3-astra"]),
+            ["p/gpt-6.3-astra"]
+        );
+        // The alias, over an older version and over `default`.
+        assert_eq!(
+            only(
+                ApiKind::ClaudeCode,
+                &["claude-opus-5-5", "default", "opus", "opus[1m]"]
+            ),
+            ["p/opus"]
+        );
+        // `default` alone, while it is Opus.
+        assert_eq!(only(ApiKind::ClaudeCode, &["default"]), ["p/default"]);
+        // A version newer than the alias resolves to.
+        assert_eq!(
+            only(ApiKind::ClaudeCode, &["opus", "claude-opus-6"]),
+            ["p/claude-opus-6"]
+        );
+        // Before Claude Code said what its aliases are, `opus` is the latest
+        // and `default` unknown.
+        let c = enabled(&[(
+            "p",
+            ApiKind::ClaudeCode,
+            &["default", "claude-opus-5-6", "opus"],
+        )]);
+        let found = candidates_with(&c, |_| None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "p/opus");
+        // The same model on an API and on a subscription: the latter.
+        let c = enabled(&[
+            ("a", ApiKind::ClaudeCode, &["claude-opus-5-6"]),
+            ("b", ApiKind::Anthropic, &["anthropic/claude-opus-5.6"]),
+        ]);
+        assert_eq!(names(&c), ["a/claude-opus-5-6"]);
+    }
+
+    #[test]
+    fn a_provider_the_user_never_set_up_has_no_candidates() {
+        let mut c = strong();
+        c.in_file.clear();
+        assert_eq!(names(&c), [""; 0]);
+        // The default is in use without being saved.
+        c.default = "claude-code".into();
+        assert_eq!(names(&c), ["claude-code/opus"]);
+        // An API without a key can't run.
+        let mut c = enabled(&[("b", ApiKind::Anthropic, &["claude-opus-5-6"])]);
+        assert_eq!(names(&c).len(), 1);
+        c.providers.get_mut("b").unwrap().api_key = None;
+        assert_eq!(names(&c), [""; 0]);
+    }
+
+    #[test]
+    fn the_tool_and_the_prompt_agree_on_who_chooses() {
+        let found = found();
+        let tool = spec(&found);
+        let prompt = crate::prompt::local_section(true);
+        for text in [&tool.description, &prompt] {
+            for rule in [
+                "Choose what they left open yourself, without asking",
+                "uncertainty and risk",
+                "say why in `reason`",
+                "stands out, leave out wh",
+            ] {
+                assert!(text.contains(rule), "missing {rule:?} in {text}");
+            }
+            assert!(!text.contains("only when the user names a model or"));
+            assert_eq!(crate::prompt::emphasis(text), None, "{text}");
+        }
+        assert!(tool.description.contains("never replaced"));
+        assert!(prompt.contains("the user named, if given, unchanged"));
+        for c in &found {
+            let line = format!("`{}` ({}): {}.", c.name, c.display, c.suits);
+            assert!(tool.description.contains(&line), "{}", tool.description);
+            assert!(tool.description.contains(&c.efforts.join(", ")));
+        }
+        assert_eq!(tool.description.matches("wait for its turn").count(), 1);
+        assert!(tool.schema["properties"]["reason"].is_object());
+
+        // With none, only the user picks, as before there were any.
+        let tool = spec(&[]);
+        let prompt = crate::prompt::local_section(false);
+        assert!(
+            tool.description
+                .contains("set them only when the user names")
+        );
+        assert!(prompt.contains("Pass the `model` and `effort` the user named, if given. If a"));
+        for text in [&tool.description, &prompt] {
+            assert!(!text.contains("reason`") && !text.contains("yourself, without asking"));
+        }
+        assert!(tool.schema["properties"]["reason"].is_null());
     }
 
     fn config() -> Config {
-        use crate::config::ApiKind;
         let mut providers = std::collections::BTreeMap::new();
         for (name, api, model) in [
             ("claude", ApiKind::ClaudeCode, "default"),
@@ -431,12 +854,37 @@ mod tests {
             existing: true,
             model: Some("GPT-6.3 Astra".into()),
             effort: Some("high".into()),
+            reason: None,
         };
         let text = result_text(&s);
+        assert!(!text.contains("\"reason\""));
         assert!(text.contains("already had"));
         assert_eq!(s.model_label().as_deref(), Some("GPT-6.3 Astra · high"));
         assert_eq!(parse_result(&text), Some(s));
         assert_eq!(parse_result("Refused: no"), None);
+    }
+
+    #[test]
+    fn the_reason_is_saved_and_shown_only_when_the_choice_was_applied() {
+        let s = Started {
+            issue: 9,
+            title: String::new(),
+            branch: "b".into(),
+            path: "/w/b".into(),
+            session_id: "abc".into(),
+            existing: false,
+            model: None,
+            effort: None,
+            reason: Some("Well-defined, with tests.".into()),
+        };
+        let read = parse_result(&result_text(&s)).unwrap();
+        assert_eq!(read, s);
+        assert_eq!(read.shown_reason(), Some("Well-defined, with tests."));
+        let found = Started {
+            existing: true,
+            ..s
+        };
+        assert_eq!(found.shown_reason(), None);
     }
 
     #[test]
@@ -445,6 +893,7 @@ mod tests {
         let s = parse_result(old).unwrap();
         assert_eq!((s.model.as_deref(), s.effort.as_deref()), (None, None));
         assert_eq!(s.model_label(), None);
+        assert_eq!(s.shown_reason(), None);
         let no_effort = Started {
             model: Some("Opus".into()),
             ..s
@@ -453,7 +902,7 @@ mod tests {
     }
 
     fn with_codex() -> Config {
-        use crate::config::{ApiKind, ModelEntry};
+        use crate::config::ModelEntry;
         let mut c = config();
         let mut codex = ProviderConfig::new("codex", ApiKind::Codex, "http://h", "gpt-6.3-astra");
         codex.models = vec![

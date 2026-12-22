@@ -363,9 +363,16 @@ fn isolate_sessions() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         let dir = std::env::temp_dir().join(format!("agentex-e2e-data-{}", std::process::id()));
-        // The user's config (plugins, providers) stays out.
+        // The user's config (plugins, providers) stays out; this one has a
+        // model the local chat may choose for a worktree chat.
         let config =
             std::env::temp_dir().join(format!("agentex-e2e-config-{}", std::process::id()));
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("config.toml"),
+            "[providers.claude-code]\napi = \"claude-code\"\nbase_url = \"claude\"\nmodel = \"opus\"\n",
+        )
+        .unwrap();
         // SAFETY: runs once, first thing in every test, before any test reads
         // the environment.
         unsafe {
@@ -527,6 +534,7 @@ async fn run_turn(
                             existing: false,
                             model: None,
                             effort: None,
+                            reason: None,
                         }))
                         .unwrap(),
                 },
@@ -5777,6 +5785,15 @@ async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
             .any(|t| t["function"]["name"] == "start_worktree" || t["name"] == "start_worktree")
     };
     assert!(offered(&mock.requests()[0].body));
+    // The tool lists the models it may choose from, and the chat's rules
+    // send it there.
+    let sent = mock.requests()[0].text();
+    assert!(sent.contains("`claude-code/opus`"), "{sent}");
+    assert_eq!(
+        sent.matches("Choose what they left open yourself").count(),
+        2,
+        "{sent}"
+    );
     // Run without asking; the UI's answer is the result.
     assert!(!asked(&events), "{events:#?}");
     assert!(
@@ -6157,7 +6174,8 @@ async fn antigravity_tells_the_model_why_agentex_refused() {
     for rule in [
         "call start_worktree right away without asking for confirmation",
         "models unavailable to your subagents",
-        "Pass the `model` and `effort` the user named, if given",
+        "Pass the `model` and `effort` the user named, if given, unchanged",
+        "Choose what they left open yourself, without asking",
         "retry with the matching name",
     ] {
         assert!(prompts[0].contains(rule), "missing {rule:?} in {prompts:?}");

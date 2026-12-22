@@ -58,8 +58,9 @@ impl Drop for Bridge {
 
 impl Bridge {
     /// Starts the server; its calls send their events on `tx` (see
-    /// [`Self::send_to`]).
-    pub async fn start(tx: &mpsc::UnboundedSender<AgentEvent>) -> Result<Self> {
+    /// [`Self::send_to`]). `spec` is start_worktree as the chat offers it.
+    pub async fn start(tx: &mpsc::UnboundedSender<AgentEvent>, spec: ToolSpec) -> Result<Self> {
+        let tools = Arc::new([spec]);
         let events: Events = Arc::new(Mutex::new(tx.downgrade()));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -79,10 +80,11 @@ impl Bridge {
                 };
                 let Ok((stream, _)) = conn else { continue };
                 let (events, path, token) = (events.clone(), path.clone(), token.clone());
+                let tools = tools.clone();
                 tokio::spawn(async move {
                     tokio::select! {
                         _ = token.cancelled() => {}
-                        _ = serve(stream, &path, &events, &token) => {}
+                        _ = serve(stream, &path, &tools[..], &events, &token) => {}
                     }
                 });
             }
@@ -123,6 +125,7 @@ fn secret() -> String {
 async fn serve(
     stream: tokio::net::TcpStream,
     path: &str,
+    tools: &[ToolSpec],
     events: &Events,
     cancel: &CancellationToken,
 ) -> Result<()> {
@@ -168,7 +171,7 @@ async fn serve(
             "error": { "code": -32700, "message": "parse error" } });
         return reply(stream, 400, Some(error)).await;
     };
-    match handle(&message, events, cancel).await {
+    match handle(&message, tools, events, cancel).await {
         Some(answer) => reply(stream, 200, Some(answer)).await,
         // A notification or a response: accepted, nothing to say.
         None => reply(stream, 202, None).await,
@@ -200,13 +203,13 @@ async fn reply(stream: &mut tokio::net::TcpStream, status: u16, body: Option<Val
     Ok(())
 }
 
-/// The server's tools.
-fn tools() -> Vec<ToolSpec> {
-    vec![crate::start_worktree::spec()]
-}
-
 /// The answer to a JSON-RPC `message`; `None` for a notification.
-async fn handle(message: &Value, events: &Events, cancel: &CancellationToken) -> Option<Value> {
+async fn handle(
+    message: &Value,
+    tools: &[ToolSpec],
+    events: &Events,
+    cancel: &CancellationToken,
+) -> Option<Value> {
     let id = message.get("id").cloned().filter(|i| !i.is_null())?;
     let params = &message["params"];
     let ok = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
@@ -217,7 +220,7 @@ async fn handle(message: &Value, events: &Events, cancel: &CancellationToken) ->
             "serverInfo": { "name": SERVER, "version": env!("CARGO_PKG_VERSION") },
         })),
         "ping" => ok(json!({})),
-        "tools/list" => ok(json!({ "tools": list(&tools()) })),
+        "tools/list" => ok(json!({ "tools": list(tools) })),
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let tx = events.lock().unwrap().upgrade();
@@ -284,7 +287,9 @@ mod tests {
     #[tokio::test]
     async fn serves_start_worktree_over_http() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let bridge = Bridge::start(&tx).await.unwrap();
+        let candidates = crate::start_worktree::tests::found();
+        let spec = crate::start_worktree::spec(&candidates);
+        let bridge = Bridge::start(&tx, spec.clone()).await.unwrap();
         let url = bridge.url().to_string();
 
         let (s, r) = post(
@@ -312,7 +317,6 @@ mod tests {
         .await;
         let t = &r.unwrap()["result"]["tools"][0];
         assert_eq!(t["name"], "start_worktree");
-        let spec = crate::start_worktree::spec();
         assert_eq!(t["description"], spec.description);
         assert_eq!(t["inputSchema"], spec.schema);
         assert!(spec.description.contains("don't ask for confirmation"));
@@ -320,7 +324,7 @@ mod tests {
             assert!(
                 t["inputSchema"]["properties"][param]["description"]
                     .as_str()
-                    .is_some_and(|s| s.contains("user names"))
+                    .is_some_and(|s| s.contains("the user names, else the one you choose"))
             );
         }
         assert_eq!(t["_meta"]["anthropic/alwaysLoad"], true);
@@ -334,12 +338,14 @@ mod tests {
                     prompt,
                     model,
                     effort,
+                    reason,
                     reply,
                 } = ev
                 {
                     // Sent as written.
                     assert_eq!((id.as_str(), issue, prompt.as_str()), ("toolu_1", 5, "Go"));
                     assert_eq!((model.as_deref(), effort), (Some("opus"), None));
+                    assert_eq!(reason.as_deref(), Some("Unclear cause"));
                     let _ = reply.send(Ok(crate::start_worktree::Started {
                         issue,
                         title: String::new(),
@@ -349,6 +355,7 @@ mod tests {
                         existing: false,
                         model: None,
                         effort: None,
+                        reason,
                     }));
                 }
             }
@@ -356,7 +363,8 @@ mod tests {
         let (_, r) = post(
             &url,
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                "name": "start_worktree", "arguments": { "issue": 5, "prompt": "Go", "model": "opus" },
+                "name": "start_worktree", "arguments": { "issue": 5, "prompt": "Go", "model": "opus",
+                    "reason": "Unclear cause" },
                 "_meta": { "claudecode/toolUseId": "toolu_1" } } }),
         )
         .await;
@@ -364,10 +372,9 @@ mod tests {
         assert_eq!(r["id"], 2);
         assert_eq!(r["result"]["isError"], false);
         let text = r["result"]["content"][0]["text"].as_str().unwrap();
-        assert_eq!(
-            crate::start_worktree::parse_result(text).unwrap().branch,
-            "fix-5"
-        );
+        let started = crate::start_worktree::parse_result(text).unwrap();
+        assert_eq!(started.branch, "fix-5");
+        assert_eq!(started.shown_reason(), Some("Unclear cause"));
 
         let (_, r) = post(
             &url,
@@ -387,7 +394,8 @@ mod tests {
     #[tokio::test]
     async fn only_its_secret_path_answers() {
         let (tx, _rx) = mpsc::unbounded_channel();
-        let bridge = Bridge::start(&tx).await.unwrap();
+        let spec = crate::start_worktree::spec(&[]);
+        let bridge = Bridge::start(&tx, spec).await.unwrap();
         let (base, secret) = bridge.url().rsplit_once('/').unwrap();
         assert_eq!(secret.len(), 32);
         let (s, _) = post(

@@ -122,7 +122,10 @@ branch and starts a chat there with the prompt the agent wrote, as the
 Issues pane's "Work on it in a worktree" does, or finds the issue's
 worktree if it has one (never two agents in one worktree). Asked for a change
 with no issue, it proposes one, files it once the user agrees, and hands it
-off the same way. The worktree chat runs in the
+off the same way. Of the strong models you have enabled (the newest Claude
+Opus, GPT Astra and Gemini Neon), the agent picks the one that suits the task,
+and an effort, and the card says why; a model or effort you name is used as
+is, and other models only when you name them. The worktree chat runs in the
 background; a card in the local chat opens it. Fire and forget: the local
 chat doesn't message or watch it afterwards. The tool is offered only in
 the local chat, on every engine: Claude Code and Antigravity reach it

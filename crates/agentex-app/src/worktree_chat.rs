@@ -55,13 +55,14 @@ impl AgentexApp {
     /// chat of issue `issue` in that conversation's project, found or started
     /// with `prompt`, on the `model` and `effort` the call names (else the
     /// model last used). A model or effort that isn't available fails the call
-    /// before anything is made.
+    /// before anything is made. `reason` is why the chat chose them, kept
+    /// for the card only when they are applied.
     pub(crate) fn start_issue_chat(
         &mut self,
         token: u64,
         issue: u64,
         prompt: String,
-        (model, effort): (Option<String>, Option<String>),
+        (model, effort, reason): (Option<String>, Option<String>, Option<String>),
         reply: StartReply,
         cx: &mut Context<Self>,
     ) {
@@ -96,6 +97,7 @@ impl AgentexApp {
                 existing: true,
                 model,
                 effort,
+                reason: None,
             }));
             return;
         }
@@ -152,6 +154,7 @@ impl AgentexApp {
                             existing: false,
                             model,
                             effort,
+                            reason,
                         };
                         if let Some(first) = waiting.next() {
                             let _ = first.send(Ok(started.clone()));
@@ -159,6 +162,7 @@ impl AgentexApp {
                         for w in waiting {
                             let _ = w.send(Ok(Started {
                                 existing: true,
+                                reason: None,
                                 ..started.clone()
                             }));
                         }
@@ -352,6 +356,17 @@ impl AgentexApp {
                         d.child(cards::badge(&label, &p))
                     }),
             )
+            // Why the chat chose them, whole: it wraps.
+            .when_some(started.shown_reason().map(String::from), |d, reason| {
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(p.muted)
+                        .child(reason),
+                )
+            })
             .into_any_element()
     }
 }
@@ -371,6 +386,7 @@ mod tests {
             existing: false,
             model: Some("GPT-6.3 Astra".into()),
             effort: Some("high".into()),
+            reason: Some("Well-defined, with tests.".into()),
         };
         let tool = |name: &str, output: Option<(String, bool)>| Item::Tool {
             id: "c".into(),

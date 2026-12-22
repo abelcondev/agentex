@@ -295,6 +295,7 @@ fn mixed_heights_virtualize_and_preserve_folding_images_cards_and_scroll_anchor(
         existing: false,
         model: None,
         effort: None,
+        reason: None,
     })
     .unwrap();
 
