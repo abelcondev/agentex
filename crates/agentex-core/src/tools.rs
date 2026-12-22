@@ -299,7 +299,9 @@ pub fn specs() -> Vec<ToolSpec> {
         crate::search::spec(),
         crate::ask::spec(),
         crate::skills::spec(),
-        crate::start_worktree::spec(),
+        // As it is with no models to choose from; the local chat, the only
+        // one offered it, sets its own.
+        crate::start_worktree::spec(&[]),
     ]
     .into_iter()
     .chain(crate::plan::specs())

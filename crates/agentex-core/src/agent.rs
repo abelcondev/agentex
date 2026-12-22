@@ -173,11 +173,13 @@ pub enum AgentEvent {
         id: String,
         issue: u64,
         prompt: String,
-        /// The model and effort the call names for that chat, unchecked:
+        /// The model and effort the call asks for, unchecked:
         /// the UI checks them ([`crate::start_worktree::choose`]) before it
         /// makes anything.
         model: Option<String>,
         effort: Option<String>,
+        /// Why the model chose them, for the card.
+        reason: Option<String>,
         reply: oneshot::Sender<Result<crate::start_worktree::Started, String>>,
     },
     /// The agent changed its own mode (enter_plan_mode, or an approved plan).
@@ -368,6 +370,9 @@ pub struct Agent {
     /// The MCP server that gives an engine's local chat start_worktree
     /// (see [`crate::bridge`]), once started.
     pub(crate) bridge: Option<crate::bridge::Bridge>,
+    /// The models the local chat may choose for a worktree chat (see
+    /// [`Agent::worktree_candidates`]).
+    worktree_candidates: std::sync::OnceLock<Vec<crate::start_worktree::Candidate>>,
     /// The engine's own id for the conversation (Claude Code's session id),
     /// to resume it.
     pub(crate) engine_session: Option<String>,
@@ -473,6 +478,7 @@ impl Agent {
             codex: None,
             codex_state: Default::default(),
             bridge: None,
+            worktree_candidates: std::sync::OnceLock::new(),
             engine_session: None,
             claude_state: Default::default(),
             closing: Arc::new(AtomicBool::new(false)),
@@ -658,6 +664,9 @@ impl Agent {
         self.agy = None;
         self.codex = None;
         self.codex_state.background.clear();
+        // A new conversation sees the models enabled now, on either side.
+        self.bridge = None;
+        self.worktree_candidates = std::sync::OnceLock::new();
         self.engine_session = None;
         self.persisted.store(false, Ordering::SeqCst);
         self.unsaved.store(false, Ordering::SeqCst);
@@ -1140,8 +1149,30 @@ impl Agent {
     pub(crate) fn role_section(&self) -> Option<String> {
         match self.task() {
             Some((branch, _)) => Some(crate::prompt::task_section(branch)),
-            None => self.local_read_only().then(crate::prompt::local_section),
+            None => self
+                .local_read_only()
+                .then(|| crate::prompt::local_section(!self.worktree_candidates().is_empty())),
         }
+    }
+
+    /// The models the local chat may choose for a worktree chat
+    /// ([`crate::start_worktree::candidates`]). Read from the config once,
+    /// when the conversation first needs them, and kept: they are in
+    /// start_worktree's description, and a tool that changed mid-chat would
+    /// have the provider re-read the whole prompt. A model turned off since
+    /// fails the call with the valid ones; one enabled since can be named.
+    fn worktree_candidates(&self) -> &[crate::start_worktree::Candidate] {
+        self.worktree_candidates.get_or_init(|| {
+            crate::Config::load()
+                .map(|c| crate::start_worktree::candidates(&c))
+                .unwrap_or_default()
+        })
+    }
+
+    /// start_worktree as this chat offers it, to agentex's own loop and to
+    /// an engine alike.
+    fn worktree_spec(&self) -> ToolSpec {
+        crate::start_worktree::spec(self.worktree_candidates())
     }
 
     /// Whether this session is the project's local chat, which doesn't
@@ -1166,7 +1197,7 @@ impl Agent {
         if !self.local_read_only() {
             return;
         }
-        match crate::bridge::Bridge::start(tx).await {
+        match crate::bridge::Bridge::start(tx, self.worktree_spec()).await {
             Ok(b) => self.bridge = Some(b),
             Err(e) => {
                 let _ = tx.send(AgentEvent::Notice(format!(
@@ -1294,6 +1325,12 @@ impl Agent {
     ) -> bool {
         let mut stop_continuations = 0;
         self.begin_turn();
+        if self.local_read_only() {
+            let spec = self.worktree_spec();
+            if let Some(s) = self.specs.iter_mut().find(|s| s.name == spec.name) {
+                *s = spec;
+            }
+        }
         let mut clock = crate::limits::Clock::default();
         let Some(mut checks) = cancel.run_until_cancelled(self.start_checks()).await else {
             return false;
@@ -2517,6 +2554,7 @@ pub(crate) async fn start_worktree(
         prompt: req.prompt,
         model: req.model,
         effort: req.effort,
+        reason: req.reason,
         reply,
     });
     let started = tokio::select! {
@@ -3543,6 +3581,42 @@ mod tests {
         let mut plain = Agent::new(deepseek(), plain);
         plain.set_mode(Mode::AcceptEdits);
         assert!(matches!(plain.verdict("write", &write), Verdict::Allow));
+    }
+
+    #[tokio::test]
+    async fn the_local_chat_keeps_the_models_it_may_choose_from() {
+        let (main_dir, wt) = task_repo("worktree-candidates");
+        let found = crate::start_worktree::tests::found();
+        let mut local = Agent::new(deepseek(), main_dir);
+        local.worktree_candidates = found.clone().into();
+        // The tool and the prompt speak of the same models.
+        assert_eq!(
+            local.worktree_spec().description,
+            crate::start_worktree::spec(&found).description
+        );
+        assert_eq!(
+            local.role_section(),
+            Some(crate::prompt::local_section(true))
+        );
+        // Not read again while the conversation lasts; a new one does, and
+        // its engine gets a server with them.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        local.ensure_bridge(&tx).await;
+        assert!(local.bridge_url().is_some());
+        assert_eq!(local.worktree_candidates(), found);
+        local.clear();
+        assert!(local.worktree_candidates.get().is_none());
+        assert!(local.bridge_url().is_none());
+        // None to choose: the user's word alone, in both.
+        local.worktree_candidates = Vec::new().into();
+        assert_eq!(
+            local.role_section(),
+            Some(crate::prompt::local_section(false))
+        );
+        // A task's chat never reads them.
+        let task = Agent::new(deepseek(), wt);
+        task.role_section();
+        assert!(task.worktree_candidates.get().is_none());
     }
 
     #[test]

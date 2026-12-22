@@ -2090,6 +2090,7 @@ mod tests {
             existing: false,
             model: None,
             effort: None,
+            reason: None,
         })
         .unwrap();
         let wt_ix = items.len();
