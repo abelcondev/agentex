@@ -46,6 +46,27 @@ pub struct Pending {
     pub mode: Followup,
 }
 
+/// The [`Pending::id`] of agentex's own reminders ([`Pending::reminder`]);
+/// the user's messages count from 1.
+pub(crate) const REMINDER_ID: u64 = 0;
+
+impl Pending {
+    /// A reminder of agentex's for an engine's running turn: it joins it as
+    /// a guide does, but never waits in the [`Inbox`], and the UIs don't
+    /// show it.
+    pub(crate) fn reminder(text: String) -> Pending {
+        Pending {
+            id: REMINDER_ID,
+            prompt: text.into(),
+            mode: Followup::Guide,
+        }
+    }
+
+    pub(crate) fn is_reminder(&self) -> bool {
+        self.id == REMINDER_ID
+    }
+}
+
 /// The messages waiting for the session, shared by its
 /// [`crate::SessionHandle`] and the agent's loop. A message stays here until
 /// the model takes it: an engine that was given one ([`Inbox::lend`]) says
@@ -346,9 +367,14 @@ pub(crate) fn guide_blocks(prompt: &Prompt) -> Vec<Block> {
 }
 
 /// Adds a guide an engine took up to the conversation, as part of the tool
-/// results it came with, if any.
-pub(crate) fn record_guide(history: &mut Vec<Message>, prompt: &Prompt) {
-    let content = guide_blocks(prompt);
+/// results it came with, if any. A reminder keeps its own words.
+pub(crate) fn record_guide(history: &mut Vec<Message>, guide: &Pending) {
+    let content = match guide.is_reminder() {
+        true => vec![Block::Text {
+            text: guide.prompt.text.clone(),
+        }],
+        false => guide_blocks(&guide.prompt),
+    };
     match history.last_mut() {
         Some(m)
             if m.role == Role::User

@@ -499,7 +499,7 @@ pub(crate) fn mode_info(mode: Mode) -> (&'static str, &'static str, Lucide) {
         ),
         Mode::Bypass => (
             "Full access",
-            "Ask only before destructive commands.",
+            "Run everything without asking.",
             Lucide::Shield,
         ),
     }

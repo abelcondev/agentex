@@ -355,6 +355,10 @@ pub struct Agent {
     /// (see [`crate::keep_current`]). Kept across `/clear`: it is about the
     /// branch, not the conversation.
     pub(crate) update_reminder: Option<String>,
+    /// The engine may have lost what it was told about Full access (it
+    /// compacted its conversation, or a message never reached the model), so
+    /// it is told again; see [`Agent::full_access_news`].
+    pub(crate) retell_full_access: bool,
     /// Messages the user sent during the turn; they join it as guides.
     pub(crate) inbox: Option<Inbox>,
     /// The project's memory directory. Markdown writes there need no
@@ -471,6 +475,7 @@ impl Agent {
             turn_edited: false,
             checks_reminder: None,
             update_reminder: None,
+            retell_full_access: false,
             inbox: None,
             memory: None,
             claude: None,
@@ -645,6 +650,7 @@ impl Agent {
         self.session_context = None;
         // The checks' state belongs to the conversation being cleared.
         self.checks_reminder = None;
+        self.retell_full_access = false;
         self.session_id = session::new_id();
         // The shells handle is shared with the SessionHandle: keep it.
         let shells = std::mem::take(&mut self.state.shells);
@@ -1216,8 +1222,8 @@ impl Agent {
     /// call, before the mode and the rules; `None` when it isn't. Whatever
     /// the mode, tools that change files are refused, with a note for the
     /// model, and so are MCP tools their server marks as writing; the rest
-    /// runs as in Full access, so only a destructive shell command
-    /// ([`Self::destructive`]) asks. Shell commands aren't checked for
+    /// runs, but for a destructive shell command ([`Self::destructive`]),
+    /// which asks outside Full access. Shell commands aren't checked for
     /// writes: that code changes go to a worktree is what the model is told
     /// ([`crate::prompt::local_section`]), not enforced on them. A deny rule
     /// still refuses. Markdown writes to the memory directory, outside the
@@ -1246,7 +1252,8 @@ impl Agent {
         if self.mcp.as_ref().is_some_and(|m| m.writes(name)) {
             return Some(Verdict::Deny(LOCAL_MCP_REFUSAL.into()));
         }
-        Some(if self.destructive(name, input).is_some() {
+        let asks = self.mode != Mode::Bypass && self.destructive(name, input).is_some();
+        Some(if asks {
             Verdict::Ask {
                 forced: true,
                 allow_always: false,
@@ -1258,8 +1265,8 @@ impl Agent {
     }
 
     /// Why a call destroys work that can't be recovered
-    /// ([`crate::destructive`]): asked about even in Full access. Only shell
-    /// commands are checked.
+    /// ([`crate::destructive`]): asked about in every mode but Full access,
+    /// which never asks. Only shell commands are checked.
     pub(crate) fn destructive(&self, name: &str, input: &Value) -> Option<String> {
         if name != "bash" {
             return None;
@@ -1277,23 +1284,59 @@ impl Agent {
         }
     }
 
-    /// Tells the model when plan mode turned on or off since it last heard,
-    /// with a reminder in the conversation rather than a different system
-    /// prompt, which would make the provider re-read the whole prompt.
-    fn sync_plan_reminder(&mut self) {
+    /// What the user's messages say, reminders included, oldest first.
+    fn user_texts(&self) -> impl DoubleEndedIterator<Item = &str> {
+        self.history
+            .iter()
+            .filter(|m| m.role == Role::User)
+            .flat_map(|m| &m.content)
+            .filter_map(|b| match b {
+                Block::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+    }
+
+    /// Tells the model when plan mode or Full access turned on or off since
+    /// it last heard, with a reminder in the conversation rather than a
+    /// different system prompt, which would make the provider re-read the
+    /// whole prompt.
+    fn sync_mode_reminders(&mut self) {
         let plan = self.mode == Mode::Plan;
-        let announced = crate::prompt::plan_announced(
-            self.history
-                .iter()
-                .filter(|m| m.role == Role::User)
-                .flat_map(|m| &m.content)
-                .filter_map(|b| match b {
-                    Block::Text { text } => Some(text.as_str()),
-                    _ => None,
-                }),
-        );
-        if plan != announced {
+        if plan != crate::prompt::plan_announced(self.user_texts()) {
             self.add_reminder(crate::prompt::plan_reminder(plan));
+        }
+        if let Some(text) = self.full_access_news(false, None) {
+            self.add_reminder(text);
+        }
+    }
+
+    /// The reminder the model needs about Full access, if it turned on or
+    /// off since it last heard. An engine gets it with a message, and its
+    /// history keeps it too, which is how a later turn, or a resumed chat,
+    /// knows. `fresh`: the engine's conversation is a new one, which heard
+    /// nothing yet. `sent`: a reminder on its way, not in the history yet.
+    pub(crate) fn full_access_news(&self, fresh: bool, sent: Option<&str>) -> Option<String> {
+        let on = self.mode == Mode::Bypass;
+        let told = match sent {
+            Some(text) => crate::prompt::full_access_announced(std::iter::once(text)),
+            None => crate::prompt::full_access_announced(self.user_texts()),
+        };
+        let again = on && (fresh || self.retell_full_access);
+        (on != told || again).then(|| crate::prompt::full_access_reminder(on))
+    }
+
+    /// [`Self::full_access_news`] for an engine's next prompt, whose text
+    /// goes in the history once sent ([`Self::record_reminder`]).
+    pub(crate) fn take_full_access_news(&mut self) -> Option<String> {
+        let news = self.full_access_news(self.claude_lacks_history(), None);
+        self.retell_full_access = false;
+        news
+    }
+
+    /// Notes in the history a reminder an engine was sent.
+    pub(crate) fn record_reminder(&mut self, text: Option<String>) {
+        if let Some(text) = text {
+            self.add_reminder(text);
         }
     }
 
@@ -1344,7 +1387,7 @@ impl Agent {
             }
             self.main_context();
             self.sync_mode();
-            self.sync_plan_reminder();
+            self.sync_mode_reminders();
             self.resource_reminders(&mut clock);
             // web_search is offered only with a way to search, which
             // depends on the provider (it can change between turns).
@@ -1501,7 +1544,12 @@ impl Agent {
     }
 
     /// The engine gave back message `id` before taking it up.
-    pub(crate) fn guide_given_back(&self, id: u64, tx: &mpsc::UnboundedSender<AgentEvent>) {
+    pub(crate) fn guide_given_back(&mut self, id: u64, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        if id == crate::followup::REMINDER_ID {
+            // The model never read it: it goes with the next message.
+            self.retell_full_access = true;
+            return;
+        }
         if self.inbox.as_ref().is_some_and(|i| i.given_back(id)) {
             let _ = tx.send(AgentEvent::FollowupRemoved { id });
         }
@@ -1509,6 +1557,9 @@ impl Agent {
 
     /// The engine took up guide `g`: it is part of the conversation now.
     pub(crate) fn guide_taken(&self, g: &Pending, tx: &mpsc::UnboundedSender<AgentEvent>) {
+        if g.is_reminder() {
+            return;
+        }
         if let Some(inbox) = &self.inbox {
             inbox.taken(g.id);
         }
@@ -2327,10 +2378,13 @@ impl Agent {
     /// allowed for the session), then the mode's defaults. So deny always
     /// wins, ask beats allow, and allow rules don't loosen plan mode. A
     /// destructive command ([`Self::destructive`]) is asked about, every
-    /// time, in every mode that would otherwise run it, Full access too.
+    /// time, in every other mode that would run it; Full access never asks.
     pub(crate) fn verdict(&self, name: &str, input: &Value) -> Verdict {
         if let Some(v) = self.local_verdict(name, input) {
             return v;
+        }
+        if self.mode == Mode::Bypass {
+            return Verdict::Allow;
         }
         // Neither "always" choice: the ask rule (or the destructive call)
         // would still win.
@@ -2339,10 +2393,6 @@ impl Agent {
             allow_always: false,
             rules: Vec::new(),
         };
-        let destructive = self.destructive(name, input).is_some();
-        if self.mode == Mode::Bypass {
-            return if destructive { forced } else { Verdict::Allow };
-        }
         let rules = &self.permissions;
         if rules.matches(Behavior::Deny, name, input, &self.cwd) {
             return Verdict::Deny("Refused: the user's permission rules deny this call.".into());
@@ -2388,7 +2438,7 @@ impl Agent {
                 ),
             };
         }
-        if destructive {
+        if self.destructive(name, input).is_some() {
             return forced;
         }
         if kind == ToolKind::Network && mcp_destructive.is_none() {
@@ -3515,7 +3565,8 @@ mod tests {
             }
         }
         // In every mode its commands run without asking, known to only read
-        // or not (#325); only destructive ones ask.
+        // or not (#325); only destructive ones ask, and not in Full access
+        // (#424).
         for mode in Mode::ALL {
             local.set_mode(mode);
             for cmd in [
@@ -3532,13 +3583,17 @@ mod tests {
                 );
             }
             for cmd in ["rm -rf ~", "git reset --hard"] {
-                assert!(
-                    matches!(
-                        local.verdict("bash", &bash(cmd)),
-                        Verdict::Ask { forced: true, allow_always: false, rules } if rules.is_empty()
-                    ),
-                    "{cmd} in {mode:?}"
-                );
+                let verdict = local.verdict("bash", &bash(cmd));
+                let as_expected = match verdict {
+                    Verdict::Allow => mode == Mode::Bypass,
+                    Verdict::Ask {
+                        forced: true,
+                        allow_always: false,
+                        rules,
+                    } => mode != Mode::Bypass && rules.is_empty(),
+                    _ => false,
+                };
+                assert!(as_expected, "{cmd} in {mode:?}");
             }
             for tool in [
                 "read",
@@ -3620,12 +3675,20 @@ mod tests {
     }
 
     #[test]
-    fn full_access_asks_only_about_destructive_commands() {
+    fn full_access_never_asks_and_the_other_modes_ask_about_destructive_commands() {
         let (main_dir, wt) = task_repo("destructive-verdict");
         let bash = |cmd: &str| json!({ "command": cmd });
         let mut task = Agent::new(deepseek(), wt);
+        let reset_main = format!("git -C {} reset --hard", main_dir.display());
+        let destructive = [
+            "rm -rf ~/code",
+            r#"rm -rf "$PGT""#,
+            "git push -f origin main",
+            "psql -c 'DROP TABLE users'",
+            reset_main.as_str(),
+        ];
         task.set_mode(Mode::Bypass);
-        for cmd in [
+        for cmd in destructive.into_iter().chain([
             "cargo test",
             "rm -rf target",
             "rm -rf src",
@@ -3635,7 +3698,7 @@ mod tests {
             "git restore .",
             "git push -f origin t",
             "curl -X POST x",
-        ] {
+        ]) {
             assert!(
                 matches!(task.verdict("bash", &bash(cmd)), Verdict::Allow),
                 "{cmd}"
@@ -3651,13 +3714,11 @@ mod tests {
                 }
             )
         };
-        let reset_main = format!("git -C {} reset --hard", main_dir.display());
-        for cmd in [
-            "rm -rf ~/code",
-            "git push -f origin main",
-            reset_main.as_str(),
-        ] {
-            assert!(forced(&task, cmd), "{cmd}");
+        for mode in [Mode::Default, Mode::AcceptEdits] {
+            task.set_mode(mode);
+            for cmd in destructive {
+                assert!(forced(&task, cmd), "{cmd} in {mode:?}");
+            }
         }
         // An allow rule or "always" for the session doesn't get past it.
         task.set_mode(Mode::Default);
@@ -3668,11 +3729,20 @@ mod tests {
             task.verdict("bash", &bash("rm -rf /tmp/x")),
             Verdict::Allow
         ));
-        // The main checkout keeps full confirmation for local discards and deletes.
-        let mut local = Agent::new(deepseek(), main_dir);
-        local.set_mode(Mode::Bypass);
-        for cmd in ["rm -rf src", "git reset --hard", "git clean -fd"] {
-            assert!(forced(&local, cmd), "main: {cmd}");
+        // The main checkout confirms local discards and deletes too, in the
+        // local chat and where edits are allowed.
+        let mut main = Agent::new(deepseek(), main_dir);
+        for local_edits in [false, true] {
+            main.permissions.local_edits = local_edits;
+            for cmd in ["rm -rf src", "git reset --hard", "git clean -fd"] {
+                main.set_mode(Mode::Default);
+                assert!(forced(&main, cmd), "main: {cmd}");
+                main.set_mode(Mode::Bypass);
+                assert!(
+                    matches!(main.verdict("bash", &bash(cmd)), Verdict::Allow),
+                    "main in Full access: {cmd}"
+                );
+            }
         }
     }
 

@@ -85,10 +85,21 @@ and runs in plan mode, but deny and ask rules match its query, as in
 | Ask (the CLI's default) | asks | asks |
 | Accept edits | automatic | asks |
 | Plan | refused (read-only) | refused |
-| Bypass / Full access (the app's default) | automatic | automatic, but destructive commands ask |
+| Bypass / Full access (the app's default) | automatic | automatic, destructive commands too |
 
-The app's new sessions start in Full access (`default_mode` in the config
-file, or Settings, picks another). In every mode, Full access included, a
+**Full access runs everything without asking**, and the app's new sessions
+start in it: an agent can delete files outside its worktree, force-push or
+`DROP` a table, and you won't see a card first. To be asked, pick **Ask before
+changes** (edits and commands) or **Accept edits** (commands only) in the
+composer, or make one the default for new sessions (`default_mode` in the
+config file, or Settings). In Full access the model is told that the care is
+its own: to check what a command will hit before destroying something, to
+prefer a way that can be undone, and to say in its final message if it deleted
+or changed something that can't be recovered, or touched production or shared
+data. Switching to Full access also allows the call a card is open for. A
+[hook](#hooks) of yours that asks still does.
+
+In the other modes that run commands, a
 **destructive command** asks every time, without "always allow": `rm -r`,
 `rmdir` or `find -delete` outside build and cache dirs (`target/`,
 `node_modules/`, `dist/`, `build/`, `.cache/`…) and temp dirs (`/tmp`,
@@ -98,16 +109,16 @@ session's own; `git reset --hard`; `git clean -f`; `git checkout -- .` or
 `git worktree remove` of another branch or worktree; `DROP`, `TRUNCATE` or
 `DELETE` without `WHERE` sent to a database client, `dropdb`,
 `docker volume rm|prune`, `docker system prune`; `gh repo delete` and
-`gh release delete`. The same list applies to the Claude Code engine, which
-runs as `default` in Full access so those calls still reach agentex; it
-allows the rest.
+`gh release delete`. The same list applies on every engine. In Full access
+Claude Code and Antigravity run as `default`, so every call still reaches
+agentex, which allows it, and leaving Full access takes effect at once.
 
 The project's **local chat** (its main checkout, whatever the branch) doesn't
 edit files: whatever the mode, the file-editing tools are refused (but in a
 temp dir or the memory directory), and so are MCP tools their server marks as
 writing (`readOnlyHint: false` or `destructiveHint: true`), and the model is
-told to propose a worktree instead. Everything else runs as in Full access:
-shell commands run without asking, only the destructive ones above ask, and
+told to propose a worktree instead. Everything else runs: shell commands run
+without asking, only the destructive ones above ask (not in Full access), and
 deny rules still refuse. agentex doesn't check whether a command writes: the
 model is told not to change the checkout from the shell, but nothing stops it.
 The model hears these rules with its first prompt. Antigravity ends its
@@ -511,8 +522,8 @@ restart. More models (Orchestrator, Claude on the Google quota) can be
 listed and enabled in Settings. `base_url` is the executable (`agy`).
 Sessions resume Antigravity's conversation (`session/load`); one it no
 longer has starts afresh with the chat's history. Full access runs `agy` in
-its `default` mode so agentex answers every request (and still asks about
-destructive commands); agentex's MCP servers are passed to it, `/compact`
+its `default` mode so agentex answers every request, allowing them all;
+agentex's MCP servers are passed to it, `/compact`
 runs its own compaction, and the project's checks run as for Claude Code.
 Fork and rewind are not available. Settings › Models shows whether `agy` is
 installed and signed in, and what is left of the account's 5-hour and

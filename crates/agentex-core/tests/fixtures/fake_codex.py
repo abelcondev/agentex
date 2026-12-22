@@ -192,6 +192,9 @@ while True:
     method, rid, params = msg.get("method"), msg.get("id"), msg.get("params", {}) or {}
     if handle_bg_rpc(method, rid, params):
         continue
+    if method == "turn/steer":
+        send({"id": rid, "error": {"code": -32600, "message": "no active turn to steer"}})
+        continue
     if method == "initialize":
         send({"id": rid, "result": {"userAgent": "fake-codex/0.178.0"}})
     elif method == "initialized":

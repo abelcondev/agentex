@@ -8,11 +8,11 @@ How to work:
 - Prefer edit to write for existing files: it leaves the rest of the file alone and keeps the diff small.
 - Track multi-step work in todo_write, so progress is visible and no step gets dropped.
 - Do what was asked, at the scope intended: unrequested features, refactors or files make the change harder to review. Mention anything worth doing beyond it instead.
-- Run destructive or hard-to-undo commands (rm -rf, git reset --hard, force pushes) only when the user asked for them: they can destroy work that can't be recovered.
+- Run destructive or hard-to-undo commands (rm -rf, git reset --hard, force pushes) only when the task needs them, after checking what they will hit: they can destroy work that can't be recovered.
 - Keep messages short. When you finish, lead with the outcome: what changed, and what you ran to check it or what is still unchecked.";
 
 /// Opens the session context and the reminders the agent adds to the
-/// conversation (plan mode, a new date); the UIs hide history text that
+/// conversation (plan mode, Full access, a new date); the UIs hide history text that
 /// starts with it.
 pub const REMINDER_TAG: &str = "<system-reminder>";
 
@@ -87,7 +87,7 @@ pub fn task_section(branch: &str) -> String {
 /// refusal teaches it.
 const LOCAL: &str = "\
 This session is the project's local chat: it runs on the user's main checkout, where code isn't changed. \
-Shell commands run without asking, except destructive ones, which the user confirms. \
+Shell commands run without asking; outside Full access, the user confirms the destructive ones. \
 The file-editing tools are refused outside /tmp and $TMPDIR, whatever the mode; a refusal comes from agentex, not the user. \
 Don't use the shell to change the checkout instead (`sed -i`, redirections, `git commit`): the user may be working in it. \
 `git fetch` and `git pull --ff-only` are allowed when the main checkout is clean (no uncommitted changes to tracked files).
@@ -125,7 +125,8 @@ const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 /// cache keeps it and the tool definitions (OpenAI-compatible APIs such as
 /// DeepSeek put the tools after the system prompt) from one session to the
 /// next. Everything that varies goes in the session context ([`context`])
-/// or in reminders ([`plan_reminder`]), as in ZCode.
+/// or in reminders ([`plan_reminder`], [`full_access_reminder`]), as in
+/// ZCode.
 pub fn system_prompt() -> &'static str {
     BASE
 }
@@ -177,13 +178,41 @@ const PLAN_OFF: &str = "Plan mode is off: you can now make edits, run tools, and
 /// Whether the latest plan-mode reminder in `texts` (oldest first) turned
 /// plan mode on.
 pub fn plan_announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> bool {
+    announced(texts, PLAN_ON, PLAN_OFF)
+}
+
+/// The reminder added to the conversation when Full access turns on
+/// (`true`) or off: in it no one confirms a command, so the care is the
+/// model's.
+pub fn full_access_reminder(on: bool) -> String {
+    let text = if on { FULL_ACCESS_ON } else { FULL_ACCESS_OFF };
+    format!("{REMINDER_TAG}\n{text}\n</system-reminder>")
+}
+
+const FULL_ACCESS_ON: &str = "\
+Full access is on: your commands run without anyone confirming them, destructive ones included, so the care is yours. \
+The user chose this so you can work alone, and accepts the risk: do what the task needs, deletes and `DROP`s included, without stopping to ask for permission.
+- Before destroying or overwriting something, check what the command will hit: what a variable or glob expands to, which path, branch or database it is.
+- Prefer the way that can be undone when there is one, such as moving a file aside or taking a dump first.
+- This is about permission only. What the user, the project or this session's instructions rule out (what to push, who merges) still holds, and a decision that is the user's is still theirs.
+- If you deleted or changed something that can't be recovered, or touched production or shared data, say what and why in your final message: the user wasn't asked, so that is where they learn of it.";
+const FULL_ACCESS_OFF: &str = "Full access is off: the user confirms destructive commands again, and whatever else the current mode asks about.";
+
+/// Whether the latest Full access reminder in `texts` (oldest first) turned
+/// it on.
+pub fn full_access_announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> bool {
+    announced(texts, FULL_ACCESS_ON, FULL_ACCESS_OFF)
+}
+
+/// Whether the latest reminder in `texts` that says `on` or `off` says `on`.
+fn announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>, on: &str, off: &str) -> bool {
     texts
         .rev()
         .find_map(|t| {
             let body = t.strip_prefix(REMINDER_TAG)?.trim_start();
-            if body.starts_with(PLAN_ON) {
+            if body.starts_with(on) {
                 Some(true)
-            } else if body.starts_with(PLAN_OFF) {
+            } else if body.starts_with(off) {
                 Some(false)
             } else {
                 None
@@ -316,7 +345,16 @@ mod tests {
     #[test]
     fn the_prompts_explain_instead_of_shouting() {
         for text in [
-            BASE, PARTNER, DELEGATING, PLAN_ON, PLAN_OFF, TASK, LOCAL, CHOSEN,
+            BASE,
+            PARTNER,
+            DELEGATING,
+            PLAN_ON,
+            PLAN_OFF,
+            FULL_ACCESS_ON,
+            FULL_ACCESS_OFF,
+            TASK,
+            LOCAL,
+            CHOSEN,
         ] {
             assert_eq!(emphasis(text), None, "{text}");
         }
@@ -341,6 +379,21 @@ mod tests {
         let date = date_reminder("2030-01-01");
         assert!(plan_announced([on.as_str(), date.as_str()].into_iter()));
         assert!(crate::session::is_hidden(&on) && crate::session::is_hidden(&date));
+    }
+
+    #[test]
+    fn full_access_reminders_are_tracked_apart_from_plan_mode() {
+        let (on, off) = (full_access_reminder(true), full_access_reminder(false));
+        let plan = plan_reminder(true);
+        assert!(!full_access_announced([plan.as_str()].into_iter()));
+        assert!(full_access_announced(
+            [on.as_str(), plan.as_str(), "x"].into_iter()
+        ));
+        assert!(!plan_announced([on.as_str()].into_iter()));
+        assert!(!full_access_announced(
+            [on.as_str(), off.as_str()].into_iter()
+        ));
+        assert!(crate::session::is_hidden(&on) && crate::session::is_hidden(&off));
     }
 
     #[test]

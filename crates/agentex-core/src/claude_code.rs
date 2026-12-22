@@ -1807,6 +1807,9 @@ impl Agent {
         // A turn waits for the guides Claude Code has: any left were in a
         // process that is gone, and never ran.
         if let Some(e) = self.claude.as_mut() {
+            if e.guides.iter().any(|g| g.pending.is_reminder()) {
+                self.retell_full_access = true;
+            }
             e.guides.clear();
             e.recalls.clear();
             e.ended = None;
@@ -1869,11 +1872,11 @@ impl Agent {
     /// project's local chat ([`Agent::local_read_only`]). In
     /// bypassPermissions Claude Code would run everything, and in
     /// acceptEdits every edit, without a `can_use_tool` request, so agentex
-    /// could not ask about a destructive command ([`Agent::destructive`])
-    /// or refuse the local chat's edits; in `default` every edit
+    /// could not refuse the local chat's edits, nor ask again as soon as
+    /// the user leaves Full access; in `default` every edit
     /// and every command it doesn't know to be read-only comes to
     /// [`Agent::claude_permission`], which answers as the session's own
-    /// mode would: in Full access, it allows all but destructive commands.
+    /// mode would: in Full access, it allows them all.
     pub(crate) fn claude_mode(&self) -> Mode {
         match self.mode {
             Mode::Bypass => Mode::Default,
@@ -1981,6 +1984,11 @@ impl Agent {
         } else {
             Vec::new()
         };
+        let news = if record {
+            self.take_full_access_news()
+        } else {
+            None
+        };
         let engine = self.claude.as_mut().expect("started above");
         // What Claude Code wrote since the last turn was read (a turn of its
         // own that is running, say) is read as part of this one: its
@@ -1994,14 +2002,16 @@ impl Agent {
         engine.ended = None;
         let sent = std::iter::once(text.to_string())
             .chain(reminders)
+            .chain(news.clone())
             .collect::<Vec<_>>()
             .join("\n\n");
         engine.write(&user_message(&sent, images, &uuid)).await?;
         if record {
             self.record_prompt(text, images);
+            self.record_reminder(news);
         }
         let turn = Turn { tx };
-        self.claude_read_turn(None, &turn, cancel).await
+        self.claude_read_turn(None, record, &turn, cancel).await
     }
 
     /// A task's definition of done, as a reminder for the first prompt of
@@ -2111,7 +2121,7 @@ impl Agent {
         let _ = tx.send(AgentEvent::TurnStarted);
         let result = match crate::acp::interruptible(
             cancel,
-            self.claude_read_turn(Some(msg), &turn, cancel),
+            self.claude_read_turn(Some(msg), true, &turn, cancel),
         )
         .await
         {
@@ -2122,10 +2132,12 @@ impl Agent {
     }
 
     /// Reads the process's messages until the turn's `result`, starting with
-    /// `first` if it was read already.
+    /// `first` if it was read already. `converses`: the turn is the model's,
+    /// not a slash command's, so a reminder may join it.
     async fn claude_read_turn(
         &mut self,
         mut first: Option<Value>,
+        converses: bool,
         turn: &Turn<'_>,
         cancel: &CancellationToken,
     ) -> Result<bool> {
@@ -2144,10 +2156,15 @@ impl Agent {
             }
             // Also after a message is handled: a card the switch answered
             // is followed by the new mode before anything else is read.
-            if std::mem::take(&mut mode_changed) || modes.has_changed().unwrap_or(false) {
+            let switched =
+                std::mem::take(&mut mode_changed) || modes.has_changed().unwrap_or(false);
+            if switched {
                 modes.mark_unchanged();
                 self.sync_mode();
                 self.claude_push_mode().await?;
+            }
+            if converses && !interrupted && (switched || self.retell_full_access) {
+                self.claude_tell_full_access().await?;
             }
             if let Some(msg) = first.take() {
                 if let Some(done) = self.claude_message(&msg, turn, cancel).await? {
@@ -2160,6 +2177,8 @@ impl Agent {
                     && !e.open
                 {
                     e.awaiting = None;
+                    // Nor did the model read what went with it.
+                    self.retell_full_access = true;
                     return Ok(false);
                 }
                 // The guides its queue still had were all given back, so
@@ -2284,6 +2303,32 @@ impl Agent {
         Ok(())
     }
 
+    /// Tells the model when Full access turned on or off during the turn, or
+    /// its conversation was compacted, as a guide would be: the user may
+    /// switch and leave, so the rest of the turn is what needs it.
+    async fn claude_tell_full_access(&mut self) -> Result<()> {
+        let Some(engine) = self.claude.as_ref().filter(|e| e.ended.is_none()) else {
+            return Ok(());
+        };
+        let mut sent = engine.guides.iter().rev();
+        let sent = sent.find(|g| g.pending.is_reminder());
+        let sent = sent.map(|g| g.pending.prompt.text.as_str());
+        let Some(text) = self.full_access_news(false, sent) else {
+            self.retell_full_access = false;
+            return Ok(());
+        };
+        self.retell_full_access = false;
+        let engine = self.claude.as_mut().expect("checked above");
+        let uuid = engine.new_uuid();
+        let msg = user_message(&text, &[], &uuid);
+        engine.guides.push(Guide {
+            uuid,
+            pending: crate::followup::Pending::reminder(text),
+            started: false,
+        });
+        engine.write(&msg).await
+    }
+
     /// Claude Code took up guide `uuid`, if it is one: it goes after the tool
     /// results it came with, worded as agentex words its own.
     fn claude_guide_taken(&mut self, uuid: &str, tx: &mpsc::UnboundedSender<AgentEvent>) {
@@ -2301,7 +2346,7 @@ impl Agent {
             e.awaiting = Some(guide.uuid);
             e.echoed = true;
         }
-        crate::followup::record_guide(&mut self.history, &guide.pending.prompt);
+        crate::followup::record_guide(&mut self.history, &guide.pending);
         self.guide_taken(&guide.pending, tx);
     }
 
@@ -2426,6 +2471,7 @@ impl Agent {
                 }
                 notice.push('.');
                 let _ = tx.send(AgentEvent::Notice(notice));
+                self.retell_full_access = true;
                 if let Some(post) = post {
                     self.context_tokens = post;
                 }
@@ -2724,7 +2770,9 @@ impl Agent {
                 {
                     e.ended = Some(!failed);
                     e.skipped_at = Some(tokio::time::Instant::now());
-                    if failed || e.interrupted {
+                    // So are reminders alone: they aren't worth a turn, and
+                    // go with the next prompt.
+                    if failed || e.interrupted || e.guides.iter().all(|g| g.pending.is_reminder()) {
                         e.recall(|_| true).await?;
                     }
                     return Ok(None);
@@ -2757,8 +2805,8 @@ impl Agent {
         let mut modes = self.mode_cell.subscribe();
         self.sync_mode();
         // The project's local chat first, whatever the mode: it refuses
-        // edits and runs the rest, but a destructive command, asked about
-        // below.
+        // edits and runs the rest, but a destructive command outside Full
+        // access, asked about below.
         match self.local_verdict(&name, &shown) {
             Some(crate::agent::Verdict::Deny(reason)) => {
                 return json!({ "behavior": "deny", "message": reason });
@@ -2768,12 +2816,13 @@ impl Agent {
             }
             Some(crate::agent::Verdict::Ask { .. }) | None => {}
         }
-        // A destructive command is asked about in every mode, every time.
-        let destructive = self.destructive(&name, &shown).is_some();
-        // Bypass never asks otherwise, as in agentex's own loop, even where
-        // Claude Code would (its own safety checks, a mode change it has
-        // not applied).
-        if !destructive && (self.mode == Mode::Bypass || self.task_allows(&name, &shown)) {
+        // Bypass never asks, as in agentex's own loop, even where Claude Code
+        // would (its own safety checks, a mode change it has not applied).
+        // In the other modes a destructive command is asked about, every
+        // time.
+        let bypass = self.mode == Mode::Bypass;
+        let destructive = !bypass && self.destructive(&name, &shown).is_some();
+        if bypass || (!destructive && self.task_allows(&name, &shown)) {
             return json!({ "behavior": "allow", "updatedInput": input });
         }
         let suggestions = &req["permission_suggestions"];
@@ -2798,13 +2847,14 @@ impl Agent {
                 d = &mut rx => break d.unwrap_or(Decision::Deny),
                 // The user switched the mode while the card is open: one
                 // that allows the call answers it. The turn's read loop
-                // tells Claude Code the new mode.
-                Ok(()) = modes.changed(), if !destructive => {
+                // tells Claude Code the new mode. Only Full access allows a
+                // destructive command.
+                Ok(()) = modes.changed() => {
                     self.sync_mode();
                     let edit = crate::tools::kind(&name) == crate::tools::ToolKind::Edit;
                     if self.mode == Mode::Bypass
                         || (self.mode == Mode::AcceptEdits && edit)
-                        || self.task_allows(&name, &shown)
+                        || (!destructive && self.task_allows(&name, &shown))
                     {
                         break Decision::Allow;
                     }
@@ -2922,8 +2972,8 @@ impl Agent {
                     m => m,
                 };
                 // The session goes back to its mode, and Claude Code to the
-                // one it runs for it (`claude_mode`): bypassPermissions
-                // would skip asking about destructive commands.
+                // one it runs for it (`claude_mode`), never
+                // bypassPermissions.
                 self.set_mode(back);
                 let _ = tx.send(AgentEvent::ModeChanged(back));
                 let there = self.claude_mode();
@@ -3286,8 +3336,8 @@ mod tests {
             (Mode::Default, Mode::Default, Mode::Default),
             (Mode::AcceptEdits, Mode::Default, Mode::AcceptEdits),
             (Mode::Plan, Mode::Plan, Mode::Plan),
-            // Full access never runs as bypassPermissions, so destructive
-            // commands still come to agentex.
+            // Full access never runs as bypassPermissions, so every call
+            // still comes to agentex, which can ask once the user leaves it.
             (Mode::Bypass, Mode::Default, Mode::Default),
         ] {
             local.set_mode(mode);
@@ -3302,7 +3352,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_access_still_surfaces_destructive_calls_and_the_local_chat_never_asks() {
+    async fn only_full_access_allows_destructive_calls_and_the_local_chat_asks_nothing_else() {
         let dir = std::env::temp_dir().join(format!("agentex-cc-destr-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (main_dir, wt) = crate::worktree::task_fixture(&dir);
@@ -3320,13 +3370,14 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut task = Agent::new(claude.clone(), wt);
         task.set_mode(Mode::Bypass);
-        // Anything else runs without a card.
-        let r = task
-            .claude_permission(&bash("cargo test"), &tx, &cancel)
-            .await;
-        assert_eq!(r["behavior"], "allow");
+        // Everything runs without a card.
+        for cmd in ["cargo test", "git push --force origin main"] {
+            let r = task.claude_permission(&bash(cmd), &tx, &cancel).await;
+            assert_eq!(r["behavior"], "allow", "{cmd}");
+        }
         assert!(rx.try_recv().is_err());
-        // A destructive command shows one, with no "always".
+        // In another mode a destructive command shows one, with no "always".
+        task.set_mode(Mode::Default);
         let ask = tokio::spawn(async move {
             let r = task
                 .claude_permission(&bash("git push --force origin main"), &tx, &cancel)
@@ -3366,7 +3417,14 @@ mod tests {
             assert_eq!(r["behavior"], "deny", "{mode:?}");
         }
         assert!(rx.try_recv().is_err());
-        // A destructive command asks there too.
+        // A destructive command asks there too, but in Full access.
+        local.set_mode(Mode::Bypass);
+        let r = local
+            .claude_permission(&bash("rm -rf src"), &tx, &cancel)
+            .await;
+        assert_eq!(r["behavior"], "allow");
+        assert!(rx.try_recv().is_err());
+        local.set_mode(Mode::Default);
         let ask = tokio::spawn(async move {
             local
                 .claude_permission(&bash("rm -rf src"), &tx, &cancel)
