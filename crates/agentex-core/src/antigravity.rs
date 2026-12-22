@@ -717,7 +717,9 @@ impl Agent {
             Some(i) if !i.is_empty() => format!("/compact {i}"),
             _ => "/compact".to_string(),
         };
-        self.antigravity(&text, &[], false, tx, cancel).await
+        let ok = self.antigravity(&text, &[], false, tx, cancel).await;
+        self.retell_full_access = true;
+        ok
     }
 
     /// Sends `text` as a turn; `record` puts it in the history (not for
@@ -787,7 +789,7 @@ impl Agent {
     /// that Full access runs as `default`, and so does Accept edits in the
     /// project's local chat, so every edit and command comes to
     /// [`Self::agy_permission`], which answers as the session's own mode
-    /// would (and asks about destructive commands in every mode).
+    /// would.
     pub(crate) fn agy_mode(&self) -> Mode {
         match self.mode {
             Mode::Bypass => Mode::Default,
@@ -934,8 +936,14 @@ impl Agent {
         } else {
             Vec::new()
         };
+        let news = if record {
+            self.take_full_access_news()
+        } else {
+            None
+        };
         let sent = std::iter::once(text.to_string())
             .chain(reminders)
+            .chain(news.clone())
             .collect::<Vec<_>>()
             .join("\n\n");
         let engine = self.agy.as_mut().expect("started above");
@@ -949,6 +957,7 @@ impl Agent {
             .await?;
         if record {
             self.record_prompt(text, images);
+            self.record_reminder(news);
         }
         // Saved once the prompt is on its way: the conversation is
         // Antigravity's from here, and a reopened chat resumes it.
@@ -1005,9 +1014,15 @@ impl Agent {
                     if reason == "end_turn"
                         && !interrupted
                         && explained < MAX_REFUSAL_ROUNDS
-                        && let Some(note) = self.agy_take_refusals()
+                        && let Some(mut note) = self.agy_take_refusals()
                     {
                         explained += 1;
+                        // The only message a running turn can take, so a
+                        // mode switched meanwhile is told here.
+                        if let Some(news) = self.take_full_access_news() {
+                            note = format!("{note}\n\n{news}");
+                            self.record_reminder(Some(news));
+                        }
                         let engine = self.agy.as_mut().expect("running");
                         prompt = engine
                             .client
@@ -1233,8 +1248,8 @@ impl Agent {
         let mut modes = self.mode_cell.subscribe();
         self.sync_mode();
         // The project's local chat first, whatever the mode: it refuses
-        // edits and runs the rest, but a destructive command, asked about
-        // below.
+        // edits and runs the rest, but a destructive command outside Full
+        // access, asked about below.
         match self.local_verdict(&name, &input) {
             Some(crate::agent::Verdict::Deny(note)) => {
                 self.agy_refuse(call, &name, &input, note);
@@ -1250,9 +1265,11 @@ impl Agent {
             self.agy_refuse(call, &name, &input, PLAN_REFUSAL.into());
             return deny(options);
         }
-        // A destructive command is asked about in every mode, every time.
-        let destructive = self.destructive(&name, &input).is_some();
-        if !destructive && (self.mode == Mode::Bypass || self.task_allows(&name, &input)) {
+        // Full access never asks; in the other modes a destructive command
+        // is asked about, every time.
+        let bypass = self.mode == Mode::Bypass;
+        let destructive = !bypass && self.destructive(&name, &input).is_some();
+        if bypass || (!destructive && self.task_allows(&name, &input)) {
             return allow(options);
         }
         let (reply, rx) = oneshot::channel();
@@ -1270,12 +1287,13 @@ impl Agent {
                 _ = cancel.cancelled() => return choose(options, &[]),
                 d = &mut rx => break d.unwrap_or(Decision::Deny),
                 // The user switched the mode while the card is open: one
-                // that allows the call answers it.
-                Ok(()) = modes.changed(), if !destructive => {
+                // that allows the call answers it. Only Full access allows a
+                // destructive command.
+                Ok(()) = modes.changed() => {
                     self.sync_mode();
                     if self.mode == Mode::Bypass
                         || (self.mode == Mode::AcceptEdits && edit)
-                        || self.task_allows(&name, &input)
+                        || (!destructive && self.task_allows(&name, &input))
                     {
                         break Decision::Allow;
                     }

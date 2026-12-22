@@ -1,6 +1,7 @@
-//! The shell commands that are confirmed even in Full access: the ones that
-//! destroy work that can't be recovered. One list for every engine
-//! (agentex's own loop, Claude Code, Codex, Antigravity); see [`check`].
+//! The shell commands the user confirms every time in every mode but Full
+//! access, which never asks: the ones that destroy work that can't be
+//! recovered. One list for every engine (agentex's own loop, Claude Code,
+//! Codex, Antigravity); see [`check`].
 //!
 //! - `rm -r`, `rmdir` and `find -delete` / `-exec rm -r` on anything but
 //!   throwaway paths: inside the session's folder, under a build or cache dir

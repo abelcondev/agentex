@@ -8,9 +8,8 @@
 //!
 //! MCP approvals deliberately stay outside the shell permission contract.
 //! Claude Code and Antigravity route MCP tools through their usual tool permission
-//! requests. Codex can issue a separate challenge even in Full access. An empty tool
-//! approval form prompts once unless Full access permits the built-in Local Chat
-//! start_worktree handoff without an explicit ask rule. Policy refusals,
+//! requests. Codex can issue a separate challenge, even in Full access. An empty tool
+//! approval form prompts once, but in Full access, which accepts it. Policy refusals,
 //! stale requests, URLs and forms needing input are cancelled (see codex_mcp_approvals).
 use super::*;
 

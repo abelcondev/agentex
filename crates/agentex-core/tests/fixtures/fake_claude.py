@@ -8,7 +8,9 @@ unless started with `--allow-dangerously-skip-permissions` (or
 the prompt says "twice"): outside bypassPermissions it asks with a
 `can_use_tool` request first. A prompt that says "edit" runs a Write call
 instead, asking first outside bypassPermissions and acceptEdits, as the
-real CLI does, and writes the file if allowed.
+real CLI does, and writes the file if allowed. One that says "force-push" asks
+to run a destructive command (nothing runs). A message that comes during a call
+joins the turn after its result. The messages it gets go to `prompts.log`.
 """
 import json
 import sys
@@ -20,6 +22,7 @@ bypass_ok = mode == "bypassPermissions" or any(
 )
 SESSION = "fake-session"
 calls = 0
+queued = []
 if "--resume" in args:
     with open("resumed.txt", "w") as f:
         f.write(args[args.index("--resume") + 1])
@@ -86,6 +89,8 @@ def tool_call(key, name, tool_input, skips):
                 break
             if reply.get("type") == "control_request":
                 on_control(reply)
+            elif reply.get("type") == "user":
+                queued.append(reply)
     if allowed and name == "Write":
         with open(tool_input["file_path"], "w") as f:
             f.write(tool_input["content"])
@@ -93,11 +98,25 @@ def tool_call(key, name, tool_input, skips):
           "message": {"role": "user", "content": [
               {"type": "tool_result", "tool_use_id": tool_id,
                "content": f"mode={mode}" if allowed else message, "is_error": not allowed}]}})
+    while queued:
+        joined = queued.pop(0)
+        log_prompt(joined)
+        send(dict(joined, session_id=SESSION))
 
 
-def bash_call(key):
-    tool_call(key, "Bash", {"command": "python3 - <<'EOF'\nprint(1)\nEOF"},
-              ("bypassPermissions",))
+def text_of(msg):
+    content = msg["message"]["content"]
+    return content if isinstance(content, str) else " ".join(b.get("text", "") for b in content)
+
+
+def log_prompt(msg):
+    text = text_of(msg)
+    with open("prompts.log", "a") as f:
+        f.write(json.dumps(text) + "\n")
+
+
+def bash_call(key, command="python3 - <<'EOF'\nprint(1)\nEOF"):
+    tool_call(key, "Bash", {"command": command}, ("bypassPermissions",))
 
 
 def write_call(key):
@@ -108,6 +127,7 @@ def write_call(key):
 def turn(msg):
     global calls
     calls += 1
+    log_prompt(msg)
     uuid = msg.get("uuid")
     send(dict(msg, session_id=SESSION))
     send({"type": "system", "subtype": "init", "session_id": SESSION, "model": "fake"})
@@ -134,7 +154,10 @@ def turn(msg):
               "session_id": SESSION, "result": "fixture failure", "user_message_uuids": [uuid]})
         return
     for n in range(2 if "twice" in text else 1):
-        (write_call if "edit" in text else bash_call)(f"{calls}_{n}")
+        if "force-push" in text:
+            bash_call(f"{calls}_{n}", "git push --force origin main")
+        else:
+            (write_call if "edit" in text else bash_call)(f"{calls}_{n}")
     send({"type": "assistant", "parent_tool_use_id": None, "session_id": SESSION,
           "message": {"id": f"msg_{calls}b", "role": "assistant", "model": "fake",
                       "content": [{"type": "text", "text": "done"}]}})
@@ -148,4 +171,13 @@ while True:
     if msg.get("type") == "control_request":
         on_control(msg)
     elif msg.get("type") == "user":
-        turn(msg)
+        if not text_of(msg).startswith("<system-reminder>"):
+            turn(msg)
+            continue
+        # A reminder the turn ended without: agentex asks for it back.
+        while True:
+            req = read()
+            if req.get("request", {}).get("subtype") == "cancel_async_message":
+                control_response(req["request_id"], {"cancelled": True})
+                break
+            on_control(req)

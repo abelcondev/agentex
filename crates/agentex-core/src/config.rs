@@ -253,9 +253,9 @@ pub struct Config {
     /// [`crate::keep_current`]. The CLI ignores it.
     pub keep_tasks_current: bool,
     /// The mode the app's new sessions start in (`default_mode = "bypass"`,
-    /// any name `/mode` takes); Full access when unset or unknown: only
-    /// destructive commands ask (see [`crate::destructive`]). The CLI ignores
-    /// it: it takes `--mode`.
+    /// any name `/mode` takes); Full access when unset or unknown:
+    /// everything runs without asking, destructive commands too. The CLI
+    /// ignores it: it takes `--mode`.
     pub default_mode: Mode,
     /// The app's notification sounds; the CLI ignores them.
     pub sounds: Sounds,

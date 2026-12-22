@@ -5292,8 +5292,8 @@ async fn claude_code_hears_of_an_update_from_main_too() {
     assert!(!prompts[1].contains("agentex merged"), "{}", prompts[1]);
 }
 
-// Claude Code engine: Full access never asks (#276), but for destructive
-// commands (#297): Claude Code runs in `default` and agentex allows the rest.
+// Claude Code engine: Full access never asks (#276, #424): Claude Code runs in
+// `default` and agentex allows everything. See `e2e/full_access.rs` too.
 
 /// A fake `claude` that runs one Bash call per prompt, asking first outside
 /// bypassPermissions; the call's output says the mode it ran in.
@@ -5725,12 +5725,15 @@ async fn the_local_chat_runs_commands_and_refuses_edits() {
         "{events:#?}"
     );
 
-    // A destructive one asks, in Full access too.
-    let clean = mock_calls(&[("bash", r#"{"command": "git clean -fd"}"#)]).await;
-    let a = agent(ApiKind::Openai, &clean.url, dir.path(), Mode::Bypass);
-    let (_, events) = run_turn(a, "go", allow_all).await;
-    assert!(asked(&events), "{events:#?}");
-    assert!(!dir.path().join("made.txt").exists(), "{events:#?}");
+    // A destructive one asks, but in Full access (#424).
+    for mode in [Mode::Default, Mode::Bypass] {
+        std::fs::write(dir.path().join("made.txt"), "x").unwrap();
+        let clean = mock_calls(&[("bash", r#"{"command": "git clean -fd"}"#)]).await;
+        let a = agent(ApiKind::Openai, &clean.url, dir.path(), mode);
+        let (_, events) = run_turn(a, "go", allow_all).await;
+        assert_eq!(asked(&events), mode != Mode::Bypass, "{events:#?}");
+        assert!(!dir.path().join("made.txt").exists(), "{events:#?}");
+    }
 
     // The project's own config file can't turn it off: a repository could
     // commit it.
@@ -5908,8 +5911,8 @@ async fn a_local_claude_code_session_never_runs_in_full_access() {
     );
     assert!(!dir.path().join("edited.txt").exists());
 
-    // With edits allowed in the project, Full access runs everything but
-    // destructive commands, Claude Code still in `default`.
+    // With edits allowed in the project, Full access runs everything,
+    // Claude Code still in `default`.
     let mut agent = agent.with_permissions(Permissions {
         local_edits: true,
         ..Permissions::default()
@@ -6067,7 +6070,7 @@ async fn antigravity_engine_maps_events_and_permissions() {
 }
 
 #[tokio::test]
-async fn antigravity_full_access_asks_only_about_destructive_commands() {
+async fn antigravity_full_access_never_asks() {
     let dir = TempDir::new();
     let mut agent = fake_agy(&dir);
     agent.set_mode(Mode::Bypass);
@@ -6079,13 +6082,9 @@ async fn antigravity_full_access_asks_only_about_destructive_commands() {
     let (_, seen) = engine_turn(&mut agent, "go", Decision::Deny, &never).await;
     assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
     let (_, seen) = engine_turn(&mut agent, "push", Decision::Deny, &never).await;
+    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
     assert!(
-        seen.iter()
-            .any(|s| s.starts_with("ask:bash:git push --force origin main")),
-        "{seen:?}"
-    );
-    assert!(
-        seen.contains(&"error:user denied permission".to_string()),
+        seen.contains(&"ok:ran git push --force origin main".to_string()),
         "{seen:?}"
     );
     // Full access runs Antigravity in its `default` mode, so every call
@@ -6410,16 +6409,17 @@ async fn codex_mcp_approvals() {
     for (scenario, action) in [
         ("local", "accept"),
         ("no_bridge", "accept"),
-        ("lookalike", "decline"),
-        ("invalid", "decline"),
-        ("uncorrelated", "decline"),
-        ("ask", "decline"),
-        ("local_ask", "decline"),
+        ("lookalike", "accept"),
+        ("invalid", "accept"),
+        ("uncorrelated", "accept"),
+        ("ask", "accept"),
+        ("local_ask", "accept"),
         ("local_deny", "cancel"),
         ("default", "decline"),
         ("edits", "decline"),
         ("plan", "decline"),
         ("external", "accept"),
+        ("allow", "accept"),
         ("deny", "decline"),
         ("stop", "cancel"),
         ("dropped", "cancel"),
@@ -6432,7 +6432,10 @@ async fn codex_mcp_approvals() {
         ("input", "cancel"),
     ] {
         let dir = TempDir::new();
-        if !matches!(scenario, "no_bridge" | "deny" | "stop" | "dropped") {
+        if !matches!(
+            scenario,
+            "no_bridge" | "allow" | "deny" | "stop" | "dropped"
+        ) {
             main_checkout(dir.path());
         }
         let mut agent = fake_codex(&dir);
@@ -6445,7 +6448,7 @@ async fn codex_mcp_approvals() {
             _ => Permissions::default(),
         });
         agent.set_mode(match scenario {
-            "default" => Mode::Default,
+            "default" | "allow" | "deny" | "stop" | "dropped" => Mode::Default,
             "edits" => Mode::AcceptEdits,
             "plan" => Mode::Plan,
             _ => Mode::Bypass,
@@ -6522,21 +6525,13 @@ async fn codex_mcp_approvals() {
                 .count(),
             usize::from(action == "accept")
         );
-        if action == "decline" || matches!(scenario, "external" | "no_bridge" | "stop" | "dropped")
-        {
-            assert_eq!(cards.len(), 1);
-            let details = if scenario == "external" {
-                ["docs", "search", "codex"]
-            } else if scenario == "invalid" {
-                ["agentex", "start_worktree", "0"]
-            } else if scenario == "lookalike" {
-                ["agentex", "start.worktree", "346"]
-            } else {
-                ["agentex", "start_worktree", "346"]
-            };
+        // Full access shows no card, whatever the tool (#424).
+        if action == "decline" || matches!(scenario, "allow" | "stop" | "dropped") {
+            assert_eq!(cards.len(), 1, "{scenario}");
+            let details = ["agentex", "start_worktree", "346"];
             assert!(details.iter().all(|s| cards[0].contains(s)), "{cards:?}");
         } else {
-            assert!(cards.is_empty());
+            assert!(cards.is_empty(), "{scenario}: {cards:?}");
         }
         if action == "cancel" && scenario != "stop" {
             assert!(
@@ -6643,7 +6638,7 @@ async fn codex_permission_modes_and_file_approvals() {
         "{seen:?}"
     );
 
-    // Full access (Bypass) auto-approves normal commands, but still asks for destructive ones.
+    // Full access (Bypass) approves every command, destructive ones too.
     agent.set_mode(Mode::Bypass);
     let (ok, seen) = codex_turn(&mut agent, "ls", Decision::Deny, None, &never).await;
     assert!(ok, "{seen:?}");
@@ -6652,13 +6647,9 @@ async fn codex_permission_modes_and_file_approvals() {
 
     let (ok, seen) = codex_turn(&mut agent, "push", Decision::Deny, None, &never).await;
     assert!(ok, "{seen:?}");
+    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
     assert!(
-        seen.iter()
-            .any(|s| s.starts_with("ask:bash:git push --force origin main")),
-        "{seen:?}"
-    );
-    assert!(
-        seen.contains(&"error:User denied permission.".to_string()),
+        seen.contains(&"ok:ran git push --force origin main".to_string()),
         "{seen:?}"
     );
 
@@ -6841,6 +6832,8 @@ async fn codex_signed_out_and_model_list() {
 
 #[path = "e2e/engine_behavior.rs"]
 mod engine_behavior;
+#[path = "e2e/full_access.rs"]
+mod full_access;
 #[path = "e2e/guides.rs"]
 mod guides;
 

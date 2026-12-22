@@ -367,8 +367,8 @@ fn thread_policy(mode: Mode, local_read_only: bool) -> (&'static str, &'static s
     match mode {
         Mode::Plan => ("on-request", "read-only"),
         Mode::Default | Mode::AcceptEdits => ("untrusted", "workspace-write"),
-        // Full access still routes commands through agentex so destructive
-        // commands always prompt the user.
+        // Full access still routes commands through agentex, which allows
+        // them, so leaving it in the middle of a turn asks again at once.
         Mode::Bypass => ("untrusted", "danger-full-access"),
     }
 }
@@ -880,7 +880,7 @@ struct TurnState {
     unsteerable: bool,
     /// Guides taken up while a tool runs: its result goes first in the
     /// history, right after its call.
-    late: Vec<crate::agent::Prompt>,
+    late: Vec<crate::followup::Pending>,
     /// The turn's `turn/completed`, kept until every steer is answered, and
     /// when to stop waiting for that.
     completed: Option<(Value, tokio::time::Instant)>,
@@ -897,6 +897,30 @@ struct Steer {
 /// How a guide is named to Codex, which repeats it in the item it makes.
 fn steer_id(pending: &crate::followup::Pending) -> String {
     format!("agentex-guide-{}", pending.id)
+}
+
+impl Engine {
+    /// Sends `pending` to join the running turn.
+    async fn steer(
+        &mut self,
+        thread: &str,
+        pending: crate::followup::Pending,
+        state: &mut TurnState,
+    ) -> Result<()> {
+        let params = json!({
+            "threadId": thread,
+            "expectedTurnId": state.turn_id,
+            "clientUserMessageId": steer_id(&pending),
+            "input": turn_input(&pending.prompt.text, &pending.prompt.images),
+        });
+        let request = self.client.send_request("turn/steer", params).await?;
+        state.steers.push(Steer {
+            request,
+            pending,
+            accepted: false,
+        });
+        Ok(())
+    }
 }
 
 impl Agent {
@@ -1043,6 +1067,7 @@ impl Agent {
             match msg {
                 Incoming::Response { id, result } if id == req_id => {
                     result.map_err(anyhow::Error::from).map_err(signed_in)?;
+                    self.retell_full_access = true;
                     self.context_tokens = 0;
                     let _ = tx.send(AgentEvent::ContextTokens(0));
                     let _ = tx.send(AgentEvent::Notice("Conversation compacted.".into()));
@@ -1224,8 +1249,14 @@ impl Agent {
         } else {
             Vec::new()
         };
+        let news = if record {
+            self.take_full_access_news()
+        } else {
+            None
+        };
         let sent = std::iter::once(text.to_string())
             .chain(reminders)
+            .chain(news.clone())
             .collect::<Vec<_>>()
             .join("\n\n");
 
@@ -1285,6 +1316,7 @@ impl Agent {
         let start_req_id = engine.client.send_request("turn/start", params).await?;
         if record {
             self.record_prompt(text, images);
+            self.record_reminder(news);
         }
         if self.engine_session.as_deref() != Some(&thread) {
             self.engine_session = Some(thread.clone());
@@ -1297,6 +1329,10 @@ impl Agent {
         let mut saw_terminal_candidate = false;
         let mut interrupt_sent = false;
         let inbox = self.inbox.clone();
+        // The user may switch the mode while the turn runs: the model is
+        // told. A switch made since the prompt was put together counts.
+        let mut modes = self.mode_cell.subscribe();
+        let mut mode_changed = true;
 
         loop {
             if let Some((turn, _)) = &state.completed
@@ -1320,6 +1356,14 @@ impl Agent {
                 && state.turn_id.is_some();
             if steerable {
                 self.codex_steer(&thread, &mut state).await?;
+                if std::mem::take(&mut mode_changed)
+                    || modes.has_changed().unwrap_or(false)
+                    || self.retell_full_access
+                {
+                    modes.mark_unchanged();
+                    self.sync_mode();
+                    self.codex_tell_full_access(&thread, &mut state).await?;
+                }
             }
             let engine = self.codex.as_mut().expect("started above");
             let msg = tokio::select! {
@@ -1329,6 +1373,10 @@ impl Agent {
                         None => std::future::pending().await,
                     }
                 }, if steerable => continue,
+                Ok(()) = modes.changed(), if steerable => {
+                    mode_changed = true;
+                    continue;
+                }
                 _ = async {
                     match &state.completed {
                         Some((_, deadline)) => tokio::time::sleep_until(*deadline).await,
@@ -1506,18 +1554,22 @@ impl Agent {
             return Ok(());
         };
         for pending in inbox.lend() {
-            let params = json!({
-                "threadId": thread,
-                "expectedTurnId": state.turn_id,
-                "clientUserMessageId": steer_id(&pending),
-                "input": turn_input(&pending.prompt.text, &pending.prompt.images),
-            });
-            let request = engine.client.send_request("turn/steer", params).await?;
-            state.steers.push(Steer {
-                request,
-                pending,
-                accepted: false,
-            });
+            engine.steer(thread, pending, state).await?;
+        }
+        Ok(())
+    }
+
+    /// Tells the model when Full access turned on or off during the turn, or
+    /// its conversation was compacted, as a guide would be: the user may
+    /// switch and leave, so the rest of the turn is what needs it.
+    async fn codex_tell_full_access(&mut self, thread: &str, state: &mut TurnState) -> Result<()> {
+        let mut sent = state.steers.iter().map(|s| &s.pending).chain(&state.late);
+        let sent = sent.rfind(|p| p.is_reminder());
+        let news = self.full_access_news(false, sent.map(|p| p.prompt.text.as_str()));
+        self.retell_full_access = false;
+        if let (Some(text), Some(engine)) = (news, self.codex.as_mut()) {
+            let pending = crate::followup::Pending::reminder(text);
+            engine.steer(thread, pending, state).await?;
         }
         Ok(())
     }
@@ -1531,15 +1583,15 @@ impl Agent {
     ) {
         let steer = state.steers.remove(at);
         self.guide_taken(&steer.pending, tx);
-        state.late.push(steer.pending.prompt);
+        state.late.push(steer.pending);
     }
 
     /// Adds the guides taken up to the history, unless a tool still runs
     /// (`all`: even then).
     fn codex_record_late(&mut self, state: &mut TurnState, all: bool) {
         if all || state.called.len() == state.finished.len() {
-            for prompt in state.late.drain(..) {
-                crate::followup::record_guide(&mut self.history, &prompt);
+            for guide in state.late.drain(..) {
+                crate::followup::record_guide(&mut self.history, &guide);
             }
         }
     }
@@ -1671,6 +1723,7 @@ impl Agent {
                 self.codex_token_usage(&params["tokenUsage"], tx);
             }
             "thread/compacted" => {
+                self.retell_full_access = true;
                 self.context_tokens = 0;
                 let _ = tx.send(AgentEvent::ContextTokens(0));
             }
@@ -2048,7 +2101,6 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Value {
         use crate::agent::Verdict;
-        use crate::permissions::Behavior;
         use crate::start_worktree::TOOL;
 
         let thread = &self.codex.as_ref().expect("running").thread;
@@ -2085,6 +2137,7 @@ impl Agent {
         }
         let name = crate::mcp::tool_name(server, tool);
         let input = &meta["tool_params"];
+        let mut modes = self.mode_cell.subscribe();
         self.sync_mode();
 
         let verdict = self.verdict(&name, input);
@@ -2094,40 +2147,27 @@ impl Agent {
         if cancel.is_cancelled() {
             return cancel_elicitation(tx, "turn interrupted");
         }
-        // MCP display names are lossy. Only trust the exact tool on the
-        // bridge configured for this engine and still owned by this chat.
-        if self.mode == Mode::Bypass
-            && server == crate::bridge::SERVER
-            && tool == TOOL
-            && self.local_read_only()
-            && self.bridge_url().is_some_and(|url| {
-                self.codex.as_ref().expect("running").bridge.as_ref() == Some(&url)
-            })
-        {
-            let local = self.verdict(TOOL, input);
-            if let Verdict::Deny(note) = local {
-                return cancel_elicitation(tx, &note);
+        // Full access never asks, Codex's own challenges included. A deny
+        // rule may also name the bridge's tool as agentex's own loop does.
+        let own = server == crate::bridge::SERVER && tool == TOOL;
+        let full_access = |agent: &Self| {
+            if agent.mode != Mode::Bypass {
+                return None;
             }
-            // Local Chat can otherwise allow calls even under an ask rule.
-            let ask = [name.as_str(), TOOL].iter().any(|tool| {
-                self.permissions
-                    .matches(Behavior::Ask, tool, input, &self.cwd)
-            });
-            if matches!((verdict, local), (Verdict::Allow, Verdict::Allow))
-                && !ask
-                && params["turnId"].is_string()
-                && params["environmentId"].is_null()
-                && crate::start_worktree::parse(input).is_ok()
-            {
-                return json!({"action":"accept","content":{},"_meta":null});
+            if own && let Verdict::Deny(note) = agent.verdict(TOOL, input) {
+                return Some(cancel_elicitation(tx, &note));
             }
+            Some(json!({"action":"accept","content":{},"_meta":null}))
+        };
+        if let Some(answer) = full_access(self) {
+            return answer;
         }
         let mut summary = format!("{server} / {tool} — {message}");
         if !input.is_null() {
             summary.push_str(&format!(" {input}"));
         }
-        // All other Codex challenges still require a one-time decision.
-        let (reply, rx) = oneshot::channel();
+        // In the other modes each challenge takes a one-time decision.
+        let (reply, mut rx) = oneshot::channel();
         let _ = tx.send(AgentEvent::PermissionRequest {
             tool: name,
             summary,
@@ -2136,14 +2176,23 @@ impl Agent {
             project_rules: Vec::new(),
             reply,
         });
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => cancel_elicitation(tx, "turn interrupted"),
-            decision = rx => match decision {
-                Ok(Decision::Allow) => json!({"action":"accept","content":{},"_meta":null}),
-                Ok(Decision::Deny) => json!({"action":"decline","content":null,"_meta":null}),
-                Ok(Decision::AllowAlways | Decision::AllowProject) | Err(_) =>
-                    cancel_elicitation(tx, "no valid one-time permission reply received"),
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return cancel_elicitation(tx, "turn interrupted"),
+                decision = &mut rx => return match decision {
+                    Ok(Decision::Allow) => json!({"action":"accept","content":{},"_meta":null}),
+                    Ok(Decision::Deny) => json!({"action":"decline","content":null,"_meta":null}),
+                    Ok(Decision::AllowAlways | Decision::AllowProject) | Err(_) =>
+                        cancel_elicitation(tx, "no valid one-time permission reply received"),
+                },
+                // A switch to Full access answers the open card.
+                Ok(()) = modes.changed() => {
+                    self.sync_mode();
+                    if let Some(answer) = full_access(self) {
+                        return answer;
+                    }
+                }
             }
         }
     }
@@ -2175,8 +2224,11 @@ impl Agent {
             Some(crate::agent::Verdict::Allow) => return json!({ "decision": "accept" }),
             Some(crate::agent::Verdict::Ask { .. }) | None => {}
         }
-        let destructive = self.destructive("bash", &input).is_some();
-        if !destructive && (self.mode == Mode::Bypass || self.task_allows("bash", &input)) {
+        // Full access never asks; in the other modes a destructive command
+        // is asked about, every time.
+        let bypass = self.mode == Mode::Bypass;
+        let destructive = !bypass && self.destructive("bash", &input).is_some();
+        if bypass || (!destructive && self.task_allows("bash", &input)) {
             return json!({ "decision": "accept" });
         }
 
@@ -2193,9 +2245,11 @@ impl Agent {
             tokio::select! {
                 _ = cancel.cancelled() => return json!({ "decision": "cancel" }),
                 d = &mut rx => break d.unwrap_or(Decision::Deny),
-                Ok(()) = modes.changed(), if !destructive => {
+                Ok(()) = modes.changed() => {
                     self.sync_mode();
-                    if self.mode == Mode::Bypass || self.task_allows("bash", &input) {
+                    if self.mode == Mode::Bypass
+                        || (!destructive && self.task_allows("bash", &input))
+                    {
                         break Decision::Allow;
                     }
                 }
