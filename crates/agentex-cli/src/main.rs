@@ -1212,6 +1212,9 @@ async fn show_events(
                 }
                 let _ = reply.send(answers);
             }
+            // Unanswered, the call says it needs the app: only it knows the
+            // project's tasks.
+            AgentEvent::ProjectStatus { reply } => drop(reply),
             AgentEvent::StartWorktree { issue, reply, .. } => {
                 // The CLI has no chats to start: the app does that.
                 println!(

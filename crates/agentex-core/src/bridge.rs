@@ -1,12 +1,14 @@
 //! The MCP server that gives a CLI engine's local chat agentex's own
-//! start_worktree tool ([`crate::start_worktree`]).
+//! start_worktree ([`crate::start_worktree`]) and project_status
+//! ([`crate::project_status`]) tools.
 //!
 //! On Claude Code and Antigravity the agent loop runs in the CLI, which
-//! only reaches tools through MCP. agentex serves one tool to it over MCP's
-//! streamable HTTP transport, on `127.0.0.1` at a random path the URL
+//! only reaches tools through MCP. agentex serves both tools to it over
+//! MCP's streamable HTTP transport, on `127.0.0.1` at a random path the URL
 //! carries as its secret: both CLIs take an `http` server. A call runs as
-//! agentex's own start_worktree does: an [`AgentEvent::StartWorktree`] to
-//! the UI, whose answer is the call's result. The server lives as long as
+//! agentex's own tool does: an [`AgentEvent::StartWorktree`] or
+//! [`AgentEvent::ProjectStatus`] to the UI, whose answer is the call's
+//! result. The server lives as long as
 //! its session's agent, and holds the session's events only weakly: they
 //! end when the session does.
 
@@ -26,6 +28,10 @@ use crate::provider::ToolSpec;
 pub const SERVER: &str = "agentex";
 /// start_worktree as Claude Code (and [`crate::mcp::tool_name`]) names it.
 pub const START_WORKTREE: &str = "mcp__agentex__start_worktree";
+/// The same for project_status.
+pub const PROJECT_STATUS: &str = "mcp__agentex__project_status";
+/// The tools only the project's local chat has, by agentex's names.
+pub(crate) const TOOLS: [&str; 2] = [crate::start_worktree::TOOL, crate::project_status::TOOL];
 
 /// The longest a request's headers or body may be.
 const MAX_HEADERS: usize = 64 * 1024;
@@ -36,7 +42,11 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// agentex's name for a tool of the server, as the CLI calls it
 /// (`mcp__agentex__start_worktree` → `start_worktree`).
 pub fn local_name(name: &str) -> Option<&'static str> {
-    (name == START_WORKTREE).then_some(crate::start_worktree::TOOL)
+    match name {
+        START_WORKTREE => Some(crate::start_worktree::TOOL),
+        PROJECT_STATUS => Some(crate::project_status::TOOL),
+        _ => None,
+    }
 }
 
 /// The running server. Dropping it stops it.
@@ -58,9 +68,12 @@ impl Drop for Bridge {
 
 impl Bridge {
     /// Starts the server; its calls send their events on `tx` (see
-    /// [`Self::send_to`]). `spec` is start_worktree as the chat offers it.
-    pub async fn start(tx: &mpsc::UnboundedSender<AgentEvent>, spec: ToolSpec) -> Result<Self> {
-        let tools = Arc::new([spec]);
+    /// [`Self::send_to`]). `tools` are [`TOOLS`] as the chat offers them.
+    pub async fn start(
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        tools: Vec<ToolSpec>,
+    ) -> Result<Self> {
+        let tools = Arc::new(tools);
         let events: Events = Arc::new(Mutex::new(tx.downgrade()));
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -224,14 +237,20 @@ async fn handle(
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let tx = events.lock().unwrap().upgrade();
-            let (text, is_error) = if name != crate::start_worktree::TOOL {
+            let (text, is_error) = if !tools.iter().any(|t| t.name == name) {
                 (format!("unknown tool '{name}'"), true)
             } else if let Some(tx) = tx {
                 let call = params["_meta"]["claudecode/toolUseId"]
                     .as_str()
                     .unwrap_or_default();
-                let run =
-                    crate::agent::start_worktree(true, call, &params["arguments"], &tx, cancel);
+                let run = async {
+                    if name == crate::project_status::TOOL {
+                        crate::project_status::run(true, &tx, cancel).await
+                    } else {
+                        crate::agent::start_worktree(true, call, &params["arguments"], &tx, cancel)
+                            .await
+                    }
+                };
                 match tokio::time::timeout(CALL_TIMEOUT, run).await {
                     Ok(Ok(text)) => (text, false),
                     Ok(Err(e)) => (format!("{e:#}"), true),
@@ -251,17 +270,22 @@ async fn handle(
 }
 
 /// `tools` as MCP tools, always loaded: Claude Code would otherwise defer
-/// them behind its tool search.
+/// them behind its tool search. project_status is marked read-only, so an
+/// engine needn't ask before running it.
 fn list(tools: &[ToolSpec]) -> Vec<Value> {
     tools
         .iter()
         .map(|t| {
-            json!({
+            let mut tool = json!({
                 "name": t.name,
                 "description": t.description,
                 "inputSchema": t.schema,
                 "_meta": { "anthropic/alwaysLoad": true },
-            })
+            });
+            if t.name == crate::project_status::TOOL {
+                tool["annotations"] = json!({ "readOnlyHint": true });
+            }
+            tool
         })
         .collect()
 }
@@ -289,7 +313,8 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let candidates = crate::start_worktree::tests::found();
         let spec = crate::start_worktree::spec(&candidates);
-        let bridge = Bridge::start(&tx, spec.clone()).await.unwrap();
+        let tools = vec![spec.clone(), crate::project_status::spec()];
+        let bridge = Bridge::start(&tx, tools).await.unwrap();
         let url = bridge.url().to_string();
 
         let (s, r) = post(
@@ -315,7 +340,12 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
         )
         .await;
-        let t = &r.unwrap()["result"]["tools"][0];
+        let r = r.unwrap();
+        let status = &r["result"]["tools"][1];
+        assert_eq!(status["name"], "project_status");
+        assert_eq!(status["annotations"]["readOnlyHint"], true);
+        let t = &r["result"]["tools"][0];
+        assert!(t["annotations"].is_null());
         assert_eq!(t["name"], "start_worktree");
         assert_eq!(t["description"], spec.description);
         assert_eq!(t["inputSchema"], spec.schema);
@@ -332,7 +362,9 @@ mod tests {
         // The UI answers the call.
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
-                if let AgentEvent::StartWorktree {
+                if let AgentEvent::ProjectStatus { reply } = ev {
+                    let _ = reply.send("Project: demo".into());
+                } else if let AgentEvent::StartWorktree {
                     id,
                     issue,
                     prompt,
@@ -378,6 +410,16 @@ mod tests {
 
         let (_, r) = post(
             &url,
+            json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": { "name": "project_status", "arguments": {} } }),
+        )
+        .await;
+        let r = r.unwrap();
+        assert_eq!(r["result"]["isError"], false);
+        assert_eq!(r["result"]["content"][0]["text"], "Project: demo");
+
+        let (_, r) = post(
+            &url,
             json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
                 "params": { "name": "rm", "arguments": {} } }),
         )
@@ -395,7 +437,7 @@ mod tests {
     async fn only_its_secret_path_answers() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let spec = crate::start_worktree::spec(&[]);
-        let bridge = Bridge::start(&tx, spec).await.unwrap();
+        let bridge = Bridge::start(&tx, vec![spec]).await.unwrap();
         let (base, secret) = bridge.url().rsplit_once('/').unwrap();
         assert_eq!(secret.len(), 32);
         let (s, _) = post(
@@ -428,9 +470,8 @@ mod tests {
     fn names_its_tools_as_agentex_does() {
         assert_eq!(local_name(START_WORKTREE), Some("start_worktree"));
         assert_eq!(local_name("mcp__other__x"), None);
-        assert_eq!(
-            crate::mcp::tool_name(SERVER, crate::start_worktree::TOOL),
-            START_WORKTREE
-        );
+        for tool in TOOLS {
+            assert_eq!(local_name(&crate::mcp::tool_name(SERVER, tool)), Some(tool));
+        }
     }
 }

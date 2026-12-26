@@ -46,6 +46,9 @@ pub(crate) struct Workspace {
     /// Sessions to go back and forward to, most recent last.
     nav_back: Vec<String>,
     nav_forward: Vec<String>,
+    /// Grows when the sessions, their titles or their folders may have
+    /// changed.
+    revision: u64,
 }
 
 impl Workspace {
@@ -58,6 +61,10 @@ impl Workspace {
     }
 
     // ---- session catalog & titles ------------------------------------------
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
 
     pub(crate) fn sessions(&self) -> &[SessionMeta] {
         &self.sessions
@@ -80,6 +87,7 @@ impl Workspace {
     }
 
     pub(crate) fn begin_rename(&mut self, id: &str, title: &str) -> u64 {
+        self.revision += 1;
         self.titles.begin(id, title, &mut self.sessions)
     }
 
@@ -100,6 +108,7 @@ impl Workspace {
         mut list: Vec<SessionMeta>,
         live_unsaved: Vec<SessionMeta>,
     ) {
+        self.revision += 1;
         list.retain(|m| !self.deleting.contains(&m.id));
         let mut merged = Vec::new();
         for meta in live_unsaved {
@@ -191,6 +200,7 @@ impl Workspace {
     }
 
     pub(crate) fn set_archived(&mut self, archived: HashSet<String>) {
+        self.revision += 1;
         self.archived = archived;
     }
 
@@ -404,6 +414,7 @@ impl Workspace {
 
     /// Drops a deleted session from the catalog and navigation stacks.
     pub(crate) fn forget_task(&mut self, id: &str) {
+        self.revision += 1;
         self.sessions.retain(|s| s.id != id);
         self.nav_back.retain(|s| s != id);
         self.nav_forward.retain(|s| s != id);

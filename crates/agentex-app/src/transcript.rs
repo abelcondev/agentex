@@ -874,6 +874,7 @@ fn tool_verb(name: &str, done: bool) -> &str {
         "web_fetch" => ("Fetched", "Fetching"),
         "web_search" => ("Searched the web", "Searching the web"),
         "todo_write" => ("Updated todos", "Updating todos"),
+        "project_status" => ("Read project status", "Reading project status"),
         tools::AGENT_TOOL => ("Agent", "Agent"),
         "skill" => ("Used skill", "Using skill"),
         "ask_user_question" => ("Asked", "Asking"),

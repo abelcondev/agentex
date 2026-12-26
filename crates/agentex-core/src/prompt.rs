@@ -99,7 +99,9 @@ To change code:
 - When the change has no issue, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
 - To change a task already handed off, the user does it in that worktree's chat (the card opens it). Never try to reach the other chat.
 - Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): start_worktree makes them.
-- Issues and start_worktree need the project on GitHub. If it has no GitHub remote, or `gh` can't reach it, say so and that the change waits for it, or for the user to allow edits here in Settings > Permissions. Create or publish a repository only when the user asks for it.";
+- Issues and start_worktree need the project on GitHub. If it has no GitHub remote, or `gh` can't reach it, say so and that the change waits for it, or for the user to allow edits here in Settings > Permissions. Create or publish a repository only when the user asks for it.
+
+Asked how the project's tasks are going, call project_status: it says what waits on the user, what is being worked on and what finished, without touching those chats.";
 
 /// What a reminder with [`LOCAL`]'s rules starts with, and one that lifts
 /// them; see [`local_announced`].
@@ -112,9 +114,9 @@ These rules hold from now on, whatever was done here earlier in the conversation
 A new worktree starts from the remote's main branch (or the last commit, without one): \
 before handing off a change that builds on uncommitted or unpushed work here, tell the user it would be missing there.";
 
-/// Ends the rules when the engine can't be given start_worktree yet.
+/// Ends the rules when the engine can't be given their tools yet.
 const LOCAL_TOOL_WAITS: &str = "\
-start_worktree isn't loaded yet: it will be once the background tasks running now end. \
+start_worktree isn't loaded yet, nor is project_status: they will be once the background tasks running now end. \
 If a change has to be handed off before that, ask the user to stop them in Tasks and send the message again; don't stop them yourself.";
 
 /// `{choice}` in [`LOCAL`]: who picks the worktree chat's model and effort.

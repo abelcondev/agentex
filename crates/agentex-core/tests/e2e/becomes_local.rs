@@ -1,7 +1,7 @@
 //! A folder that becomes a repository during the chat (#430): empty folder,
 //! `git init`, first commit, then a GitHub remote, in the same session and
 //! without an AGENTS.md. Once it has history the chat is the project's local
-//! chat, on every engine: told once, and with start_worktree at hand. GitHub
+//! chat, on every engine: told once, and with its tools at hand. GitHub
 //! is a bare repository of the test's, and the UI's answer to the call.
 use super::full_access::{Engine, cli, git, received};
 use super::*;
@@ -44,8 +44,15 @@ fn last_start(calls: Vec<(String, Value)>, prefix: &str) -> Value {
         .1
 }
 
-/// Whether the server at `url` answers, and offers start_worktree.
-async fn offers_tool(url: &str) -> bool {
+/// Whether `list` has both of the local chat's tools.
+fn has_tools(list: &str) -> bool {
+    [r#""name":"start_worktree""#, r#""name":"project_status""#]
+        .iter()
+        .all(|tool| list.contains(tool))
+}
+
+/// Whether the server at `url` answers, and offers the local chat's tools.
+async fn offers_tools(url: &str) -> bool {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (host, path) = url
         .strip_prefix("http://")
@@ -61,7 +68,7 @@ async fn offers_tool(url: &str) -> bool {
     sock.write_all(request.as_bytes()).await.unwrap();
     let mut answer = String::new();
     sock.read_to_string(&mut answer).await.unwrap();
-    answer.contains(r#""name":"start_worktree""#)
+    has_tools(&answer)
 }
 
 #[tokio::test]
@@ -112,7 +119,7 @@ async fn a_cli_chat_becomes_the_local_chat_once_its_folder_has_history() {
         // The engine, already running, got the tool, and its conversation
         // goes on.
         let url = bridge(engine, &dir).unwrap_or_else(|| panic!("{}", at("no bridge")));
-        assert!(offers_tool(&url).await, "{}", at("tools/list"));
+        assert!(offers_tools(&url).await, "{}", at("tools/list"));
         let resumed = match engine {
             Engine::Claude => dir.path().join("resumed.txt").exists(),
             Engine::Codex => codex_calls(&dir).iter().any(|(m, _)| m == "thread/resume"),
@@ -145,7 +152,7 @@ async fn a_cli_chat_becomes_the_local_chat_once_its_folder_has_history() {
             "{}",
             at("reopened")
         );
-        assert!(offers_tool(&bridge(engine, &dir).unwrap()).await);
+        assert!(offers_tools(&bridge(engine, &dir).unwrap()).await);
 
         // The user's setting lifts the rules, and the model hears it, once.
         agent = agent.with_permissions(Permissions {
@@ -218,8 +225,9 @@ async fn a_native_chat_becomes_the_local_chat_once_its_folder_has_history() {
     // provider has cached, which stays as it was.
     let sent = |n: usize| mock.requests()[n].body["messages"].to_string();
     let offered = |n: usize| {
-        let body = mock.requests()[n].body["tools"].to_string();
-        body.contains(r#""name":"start_worktree""#)
+        let tools = mock.requests()[n].body["tools"].to_string();
+        assert_eq!(tools.contains("project_status"), has_tools(&tools));
+        has_tools(&tools)
     };
     assert!(!sent(3).contains(RULES) && !offered(3));
     assert_eq!(sent(4).matches(RULES).count(), 1);
