@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 /// A repository discovered by walking up from a task's folder.
 pub(crate) struct Repository {
     pub(crate) root: PathBuf,
+    pub(crate) git_dir: PathBuf,
     pub(crate) common_dir: PathBuf,
     pub(crate) branch: String,
 }
@@ -305,6 +306,7 @@ pub(crate) fn repository(cwd: &Path) -> Option<Repository> {
         let branch = head_branch(&git_dir)?;
         return Some(Repository {
             root: d.to_path_buf(),
+            git_dir,
             common_dir,
             branch,
         });

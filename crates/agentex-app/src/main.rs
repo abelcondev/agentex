@@ -1352,6 +1352,12 @@ impl AgentexApp {
             if !conv.pending.is_empty() {
                 restate |= conv.drop_answered_cards();
             }
+            if let transcript::TranscriptChange::ToolResult(ix) = change
+                && issues::changed_issues(&conv.items[ix])
+            {
+                let cwd = conv.cwd.clone();
+                self.invalidate_issues(&cwd, cx);
+            }
         }
         match ev {
             AgentEvent::TurnStarted => self.note_turn(token, true),
