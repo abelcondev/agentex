@@ -1067,7 +1067,7 @@ impl Agent {
             match msg {
                 Incoming::Response { id, result } if id == req_id => {
                     result.map_err(anyhow::Error::from).map_err(signed_in)?;
-                    self.retell_full_access = true;
+                    self.retell_reminders();
                     self.context_tokens = 0;
                     let _ = tx.send(AgentEvent::ContextTokens(0));
                     let _ = tx.send(AgentEvent::Notice("Conversation compacted.".into()));
@@ -1178,8 +1178,13 @@ impl Agent {
         self.sync_mode();
         let mcp = self.codex_mcp();
         let bridge = self.bridge_url();
+        let background = &self.codex_state.background;
         if let Some(e) = self.codex.as_mut()
-            && (e.client.exited() || e.mcp != mcp || e.bridge != bridge)
+            && (e.client.exited()
+                || e.mcp != mcp
+                // A restart ends its background terminals: start_worktree
+                // waits for them.
+                || (e.bridge != bridge && !background.has_running_terminals(&e.thread)))
         {
             self.drop_codex();
         }
@@ -1249,13 +1254,17 @@ impl Agent {
         } else {
             Vec::new()
         };
-        let news = if record {
-            self.take_full_access_news()
-        } else {
-            None
+        let has_tool = self.codex.as_ref().is_some_and(|e| e.bridge.is_some());
+        let (local, news) = match record {
+            true => (
+                self.take_local_news(has_tool, tx),
+                self.take_full_access_news(),
+            ),
+            false => (None, None),
         };
         let sent = std::iter::once(text.to_string())
             .chain(reminders)
+            .chain(local.clone())
             .chain(news.clone())
             .collect::<Vec<_>>()
             .join("\n\n");
@@ -1316,6 +1325,7 @@ impl Agent {
         let start_req_id = engine.client.send_request("turn/start", params).await?;
         if record {
             self.record_prompt(text, images);
+            self.record_reminder(local);
             self.record_reminder(news);
         }
         if self.engine_session.as_deref() != Some(&thread) {
@@ -1723,7 +1733,7 @@ impl Agent {
                 self.codex_token_usage(&params["tokenUsage"], tx);
             }
             "thread/compacted" => {
-                self.retell_full_access = true;
+                self.retell_reminders();
                 self.context_tokens = 0;
                 let _ = tx.send(AgentEvent::ContextTokens(0));
             }

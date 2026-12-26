@@ -339,9 +339,10 @@ pub struct Agent {
     /// main agent works in a task worktree (see [`Agent::task`]); looked up
     /// once, at first use.
     task: std::sync::OnceLock<Option<(String, Permissions)>>,
-    /// Whether the session runs on a project's main checkout (see
-    /// [`crate::worktree::is_main_checkout`]); looked up once, at first use.
-    main_checkout: std::sync::OnceLock<bool>,
+    /// Whether the session runs on a project's main checkout with history
+    /// (see [`crate::worktree::is_local_checkout`]); looked up at first use,
+    /// and again at each prompt until it does ([`Self::sync_checkout`]).
+    local_checkout: std::sync::OnceLock<bool>,
     /// Characters of the skills listing in the session context.
     context_skills: usize,
     /// Whether write or edit changed a file in this turn; tells the project
@@ -359,6 +360,8 @@ pub struct Agent {
     /// compacted its conversation, or a message never reached the model), so
     /// it is told again; see [`Agent::full_access_news`].
     pub(crate) retell_full_access: bool,
+    /// The same for the local chat's rules; see [`Agent::local_news`].
+    retell_local: bool,
     /// Messages the user sent during the turn; they join it as guides.
     pub(crate) inbox: Option<Inbox>,
     /// The project's memory directory. Markdown writes there need no
@@ -470,12 +473,13 @@ impl Agent {
             session_id,
             session_context: None,
             task: std::sync::OnceLock::new(),
-            main_checkout: std::sync::OnceLock::new(),
+            local_checkout: std::sync::OnceLock::new(),
             context_skills: 0,
             turn_edited: false,
             checks_reminder: None,
             update_reminder: None,
             retell_full_access: false,
+            retell_local: false,
             inbox: None,
             memory: None,
             claude: None,
@@ -651,6 +655,7 @@ impl Agent {
         // The checks' state belongs to the conversation being cleared.
         self.checks_reminder = None;
         self.retell_full_access = false;
+        self.retell_local = false;
         self.session_id = session::new_id();
         // The shells handle is shared with the SessionHandle: keep it.
         let shells = std::mem::take(&mut self.state.shells);
@@ -916,6 +921,7 @@ impl Agent {
         if let Some(r) = crate::keep_current::take_reminder_async(&self.cwd).await {
             self.update_reminder = Some(r);
         }
+        self.sync_checkout().await;
         if self.provider.api == crate::config::ApiKind::ClaudeCode {
             return self.run_claude_code(prompt, images, tx, cancel).await;
         }
@@ -1099,8 +1105,9 @@ impl Agent {
     }
 
     /// Makes the main agent's session context if the session has none yet;
-    /// if the date changed since it was made, tells the model in a reminder
-    /// instead of changing it. Its memory index counts as read, so the model
+    /// if the date changed since it was made, or the folder became the
+    /// project's local checkout, tells the model in a reminder instead of
+    /// changing it. Its memory index counts as read, so the model
     /// can edit it without reading it again, unless only part of it was
     /// loaded.
     fn main_context(&mut self) {
@@ -1123,7 +1130,12 @@ impl Agent {
                 }
                 let (text, skills) =
                     crate::prompt::context_parts(&self.cwd, self.memory.as_deref());
-                let task = self.role_section().unwrap_or_default();
+                // A conversation that heard the local chat's rules in a
+                // reminder keeps them there, and its prefix as it was.
+                let task = match self.local_told() {
+                    None => self.role_section().unwrap_or_default(),
+                    Some(_) => String::new(),
+                };
                 let text = format!(
                     "\n\n{}{text}{task}{}",
                     crate::prompt::PARTNER,
@@ -1132,6 +1144,11 @@ impl Agent {
                 self.session_context = Some((crate::prompt::wrap_context(&text), today));
                 self.context_skills = skills;
             }
+        }
+        // This loop's conversation is the history itself: nothing was lost.
+        self.retell_local = false;
+        if let Some(text) = self.local_news(false, false) {
+            self.add_reminder(text);
         }
     }
 
@@ -1183,13 +1200,89 @@ impl Agent {
 
     /// Whether this session is the project's local chat, which doesn't
     /// change files: it runs on the project's main checkout (not a linked
-    /// worktree, not outside git), and the user doesn't allow edits there
+    /// worktree, not outside git, not before the first commit), and the user doesn't allow edits there
     /// for the project (see [`Permissions::local_edits`]).
     pub fn local_read_only(&self) -> bool {
         !self.permissions.local_edits
             && *self
-                .main_checkout
-                .get_or_init(|| crate::worktree::is_main_checkout(&self.cwd))
+                .local_checkout
+                .get_or_init(|| crate::worktree::is_local_checkout(&self.cwd))
+    }
+
+    /// Sees, as a prompt starts, whether the folder became a project's main
+    /// checkout with history since the last one: from then on this is the
+    /// local chat. Not in the middle of a turn, so the one that makes the
+    /// repository finishes what it was asked. Never the other way: a git
+    /// that fails must not open the checkout to edits.
+    async fn sync_checkout(&mut self) {
+        if self.local_checkout.get() == Some(&true) || self.task().is_some() {
+            return;
+        }
+        let cwd = self.cwd.clone();
+        let look = move || crate::worktree::is_local_checkout(&cwd);
+        if let Ok(local) = tokio::task::spawn_blocking(look).await {
+            self.local_checkout = local.into();
+        }
+    }
+
+    /// Whether the conversation has the local chat's rules (`false`: it was
+    /// told they were lifted); `None` when it never heard of them.
+    fn local_told(&self) -> Option<bool> {
+        crate::prompt::local_announced(self.user_texts()).or_else(|| {
+            let (context, _) = self.session_context.as_ref()?;
+            crate::prompt::context_is_local(context).then_some(true)
+        })
+    }
+
+    /// The reminder the model needs about the local chat's rules, if they
+    /// started or stopped applying since it last heard. Like
+    /// [`Self::full_access_news`], it goes in the history once sent, so it
+    /// is told once, and a resumed chat knows. `fresh`: the engine's
+    /// conversation is a new one. `tool_waits`: the engine doesn't have
+    /// start_worktree yet.
+    pub(crate) fn local_news(&self, fresh: bool, tool_waits: bool) -> Option<String> {
+        let told = if fresh { None } else { self.local_told() };
+        match (self.local_read_only(), told) {
+            (true, Some(true)) if !self.retell_local => None,
+            (true, _) => {
+                let under_way = !fresh && self.history.iter().any(|m| m.role == Role::Assistant);
+                Some(crate::prompt::local_reminder(
+                    !self.worktree_candidates().is_empty(),
+                    under_way,
+                    tool_waits,
+                ))
+            }
+            (false, Some(true)) => Some(crate::prompt::local_off_reminder()),
+            (false, _) => None,
+        }
+    }
+
+    /// [`Self::local_news`] for an engine's next prompt, whose text goes in
+    /// the history once sent. `has_tool`: the engine runs with
+    /// start_worktree; when it waits for its background tasks to get it,
+    /// the user is told too.
+    pub(crate) fn take_local_news(
+        &mut self,
+        has_tool: bool,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Option<String> {
+        let waits = !has_tool && self.bridge.is_some();
+        let news = self.local_news(self.claude_lacks_history(), waits);
+        self.retell_local = false;
+        if waits && news.is_some() && self.local_read_only() {
+            let _ = tx.send(AgentEvent::Notice(
+                "This chat can hand work to worktree chats once its background tasks end; stop them in Tasks to have it now."
+                    .into(),
+            ));
+        }
+        news
+    }
+
+    /// The engine may have lost what it was told in reminders: it hears the
+    /// ones that still hold again.
+    pub(crate) fn retell_reminders(&mut self) {
+        self.retell_full_access = true;
+        self.retell_local = true;
     }
 
     /// Starts the MCP server that gives a CLI engine start_worktree, in the

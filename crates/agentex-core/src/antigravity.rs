@@ -718,7 +718,7 @@ impl Agent {
             _ => "/compact".to_string(),
         };
         let ok = self.antigravity(&text, &[], false, tx, cancel).await;
-        self.retell_full_access = true;
+        self.retell_reminders();
         ok
     }
 
@@ -936,13 +936,13 @@ impl Agent {
         } else {
             Vec::new()
         };
-        let news = if record {
-            self.take_full_access_news()
-        } else {
-            None
+        let (local, news) = match record {
+            true => (self.take_local_news(true, tx), self.take_full_access_news()),
+            false => (None, None),
         };
         let sent = std::iter::once(text.to_string())
             .chain(reminders)
+            .chain(local.clone())
             .chain(news.clone())
             .collect::<Vec<_>>()
             .join("\n\n");
@@ -957,6 +957,7 @@ impl Agent {
             .await?;
         if record {
             self.record_prompt(text, images);
+            self.record_reminder(local);
             self.record_reminder(news);
         }
         // Saved once the prompt is on its way: the conversation is

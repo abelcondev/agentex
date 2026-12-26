@@ -1837,6 +1837,16 @@ impl Agent {
         }
     }
 
+    /// Whether the running process differs from what one started now would
+    /// have only in the server that gives it start_worktree.
+    fn claude_only_lacks_bridge(&self) -> bool {
+        self.claude.as_ref().is_some_and(|e| {
+            let mut now = self.claude_options();
+            now.bridge.clone_from(&e.options.bridge);
+            e.options == now
+        })
+    }
+
     /// Starts the process if needed, or again if the model or effort changed.
     async fn claude_engine(&mut self) -> Result<&mut Engine> {
         self.sync_mode();
@@ -1965,6 +1975,8 @@ impl Agent {
         }
         if !self.claude_state.deferred {
             self.claude_state.restart_told = false;
+        } else if self.claude_only_lacks_bridge() {
+            // Said with the local chat's rules ([`Agent::take_local_news`]).
         } else if !self.claude_state.restart_told {
             self.claude_state.restart_told = true;
             let _ = tx.send(AgentEvent::Notice(
@@ -1984,10 +1996,16 @@ impl Agent {
         } else {
             Vec::new()
         };
-        let news = if record {
-            self.take_full_access_news()
-        } else {
-            None
+        let has_tool = self
+            .claude
+            .as_ref()
+            .is_some_and(|e| e.options.bridge.is_some());
+        let (local, news) = match record {
+            true => (
+                self.take_local_news(has_tool, tx),
+                self.take_full_access_news(),
+            ),
+            false => (None, None),
         };
         let engine = self.claude.as_mut().expect("started above");
         // What Claude Code wrote since the last turn was read (a turn of its
@@ -2002,12 +2020,14 @@ impl Agent {
         engine.ended = None;
         let sent = std::iter::once(text.to_string())
             .chain(reminders)
+            .chain(local.clone())
             .chain(news.clone())
             .collect::<Vec<_>>()
             .join("\n\n");
         engine.write(&user_message(&sent, images, &uuid)).await?;
         if record {
             self.record_prompt(text, images);
+            self.record_reminder(local);
             self.record_reminder(news);
         }
         let turn = Turn { tx };
@@ -2018,15 +2038,17 @@ impl Agent {
     /// the conversation: Claude Code's system prompt gets only what is the
     /// same for every session, so its cache is shared. Later prompts don't
     /// repeat it; Claude Code keeps it in its conversation (a resumed one
-    /// already has it).
+    /// already has it). The local chat's rules, which may start to apply
+    /// later, are [`Agent::local_news`].
     pub(crate) fn claude_task_reminder(&self) -> Option<String> {
         if self.history.iter().any(|m| m.role == Role::User) && !self.claude_lacks_history() {
             return None;
         }
+        let (branch, _) = self.task()?;
         Some(format!(
             "{}{}\n</system-reminder>",
             crate::prompt::REMINDER_TAG,
-            self.role_section()?.replacen("\n\n", "\n", 1)
+            crate::prompt::task_section(branch).replacen("\n\n", "\n", 1)
         ))
     }
 
@@ -2178,7 +2200,7 @@ impl Agent {
                 {
                     e.awaiting = None;
                     // Nor did the model read what went with it.
-                    self.retell_full_access = true;
+                    self.retell_reminders();
                     return Ok(false);
                 }
                 // The guides its queue still had were all given back, so
@@ -2471,7 +2493,7 @@ impl Agent {
                 }
                 notice.push('.');
                 let _ = tx.send(AgentEvent::Notice(notice));
-                self.retell_full_access = true;
+                self.retell_reminders();
                 if let Some(post) = post {
                     self.context_tokens = post;
                 }
@@ -3133,16 +3155,33 @@ mod tests {
         assert_eq!(task.claude_task_reminder(), None);
         assert_eq!(task.claude_carried_conversation(), None);
         // The local chat hears its rules instead.
-        let local = Agent::new(claude, main_dir);
-        let rules = local.claude_task_reminder().unwrap();
+        let mut local = Agent::new(claude, main_dir);
+        assert_eq!(local.claude_task_reminder(), None);
+        let rules = local.local_news(false, false).unwrap();
         assert!(rules.contains("local chat") && rules.contains("start_worktree"));
         // A handed-off task is changed in its own chat, not through here.
         assert!(rules.contains("the user does it in that worktree's chat"));
         assert!(!rules.contains("gh issue comment"));
         assert!(!rules.contains("This session is a task"));
+        // Told once: the history keeps it, for a resumed chat too.
+        local.record_prompt("go", &[]);
+        local.record_reminder(Some(rules));
+        local.engine_session = Some("cc-1".into());
+        assert_eq!(local.local_news(false, false), None);
+        // Unless the engine may have lost it.
+        local.retell_reminders();
+        assert!(local.local_news(false, false).is_some());
+        let (tx, _rx) = mpsc::unbounded_channel();
+        assert!(local.take_local_news(true, &tx).is_some());
+        assert_eq!(local.take_local_news(true, &tx), None);
+        // The user's setting lifts them, which is told once too.
         let mut normal = local;
         normal.permissions.local_edits = true;
-        assert_eq!(normal.claude_task_reminder(), None);
+        let off = normal.local_news(false, false).unwrap();
+        assert!(off.contains("no longer apply"), "{off}");
+        normal.record_reminder(Some(off));
+        assert_eq!(normal.local_news(false, false), None);
+        assert_eq!(normal.local_news(true, false), None);
         assert!(!normal.task_allows("bash", &bash("git push -u origin t")));
     }
 

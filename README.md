@@ -113,15 +113,20 @@ session's own; `git reset --hard`; `git clean -f`; `git checkout -- .` or
 Claude Code and Antigravity run as `default`, so every call still reaches
 agentex, which allows it, and leaving Full access takes effect at once.
 
-The project's **local chat** (its main checkout, whatever the branch) doesn't
-edit files: whatever the mode, the file-editing tools are refused (but in a
-temp dir or the memory directory), and so are MCP tools their server marks as
+The project's **local chat** (its main checkout, whatever the branch, once it
+has a commit) doesn't edit files: whatever the mode, the file-editing tools are
+refused (but in a temp dir or the memory directory), and so are MCP tools their server marks as
 writing (`readOnlyHint: false` or `destructiveHint: true`), and the model is
 told to propose a worktree instead. Everything else runs: shell commands run
 without asking, only the destructive ones above ask (not in Full access), and
 deny rules still refuse. agentex doesn't check whether a command writes: the
 model is told not to change the checkout from the shell, but nothing stops it.
-The model hears these rules with its first prompt. Antigravity ends its
+The model hears these rules once, with its first prompt. A folder can also become
+a repository during the chat (`git init` and a first commit): the turn that does
+it finishes as it began, and the next prompt makes it the local chat, with the
+rules and the `start_worktree` tool, in the same conversation. Handing work off
+needs the project on GitHub: without it the agent says so, and creates or
+publishes a repository only if you ask. Antigravity ends its
 prompt at every refused call, and its permission replies carry no text, so
 agentex sends the note for the refused call in a prompt of its own, in the
 same turn, and the model carries on. Allowing edits in the local checkout (Settings) makes it
