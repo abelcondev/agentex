@@ -6,6 +6,10 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Instant;
+
+mod cache;
+use cache::{Cache, RepoKey, Request};
 
 use gpui_kit::component::{Side, WindowExt as _, dialog::Dialog, progress::ProgressCircle};
 use serde::Deserialize;
@@ -20,7 +24,7 @@ pub(crate) const PAGE: usize = 20;
 const NO_GH: &str = "The GitHub CLI (gh) isn't installed. Install it with `brew install gh`, \
      then sign in with `gh auth login` in the Terminal tab.";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub(crate) enum IssueState {
     #[default]
     Open,
@@ -158,63 +162,78 @@ pub(crate) struct Page {
     pub(crate) next: Option<String>,
 }
 
+#[cfg(test)]
+type MockGh = Arc<dyn Fn(&Path, &[String]) -> Result<Vec<u8>, String> + Send + Sync>;
+
 #[derive(Default)]
 pub(crate) struct Issues {
-    /// The folder the list was read for, and its GitHub repository.
-    pub(crate) root: Option<PathBuf>,
-    pub(crate) repo: Option<String>,
-    /// The repository's statuses: None until read, empty when it has none.
-    pub(crate) statuses: Option<Vec<Status>>,
-    pub(crate) state: IssueState,
-    /// A status name to filter by.
-    pub(crate) status: Option<String>,
-    pub(crate) label: Option<String>,
-    pub(crate) search: String,
-    /// Zero-based.
-    pub(crate) page: usize,
-    /// Where each page starts: `cursors[p]` for page `p` (page 0 has none).
-    pub(crate) cursors: Vec<Option<String>>,
-    pub(crate) total: usize,
-    pub(crate) list: Vec<Issue>,
-    pub(crate) loading: bool,
-    pub(crate) error: Option<String>,
+    cache: Cache,
+    #[cfg(test)]
+    mock_gh: Option<MockGh>,
     pub(crate) opened: Option<Opened>,
     /// The model and effort picked next to "Work on it in a worktree" for
     /// the opened issue; `None`, the model last used.
     pub(crate) worktree_model: Option<ProviderConfig>,
-    pub(crate) search_input: Option<Entity<InputState>>,
-    /// Answers for an older request are dropped.
-    generation: u64,
 }
 
 impl Issues {
-    pub(crate) fn has_next(&self) -> bool {
-        self.cursors.get(self.page + 1).is_some_and(Option::is_some)
+    pub(crate) fn meta(&self) -> Option<String> {
+        let project = self.cache.current();
+        let total = project.entry()?.page.as_ref()?.total;
+        let state = match project.query.state {
+            IssueState::Open => "open",
+            IssueState::Closed => "closed",
+        };
+        Some(format!("{total} {state}"))
     }
-
-    fn statuses(&self) -> &[Status] {
-        self.statuses.as_deref().unwrap_or_default()
-    }
-}
-
-/// The search for one page of issues.
-#[derive(Clone)]
-struct Request {
-    repo: Option<String>,
-    /// Read the statuses too.
-    statuses: bool,
-    with_status: bool,
-    state: IssueState,
-    status: Option<String>,
-    label: Option<String>,
-    search: String,
-    after: Option<String>,
 }
 
 struct Fetched {
     repo: String,
     statuses: Option<Vec<Status>>,
     page: Page,
+}
+
+/// Only successful writes we can recognize in the agent's tool results.
+/// External changes are picked up by refresh or the next stale read.
+pub(crate) fn changed_issues(item: &Item) -> bool {
+    let Item::Tool {
+        name,
+        summary,
+        output: Some((_, false)),
+        ..
+    } = item
+    else {
+        return false;
+    };
+    name == "bash"
+        && summary.split([';', '&', '|', '\n']).any(|command| {
+            let mut words = command.split_whitespace();
+            if words.next() != Some("gh") {
+                return false;
+            }
+            match (words.next(), words.next()) {
+                (Some("issue"), Some(action)) => matches!(
+                    action,
+                    "create"
+                        | "close"
+                        | "reopen"
+                        | "edit"
+                        | "delete"
+                        | "transfer"
+                        | "comment"
+                        | "lock"
+                        | "unlock"
+                        | "pin"
+                        | "unpin"
+                ),
+                (Some("pr"), Some("merge")) => true,
+                (Some("api"), Some("graphql")) => {
+                    command.contains("mutation") && command.contains("Issue")
+                }
+                _ => false,
+            }
+        })
 }
 
 /// GitHub search terms for the tab's filters.
@@ -307,62 +326,67 @@ fn unreadable(e: serde_json::Error) -> String {
 }
 
 /// Reads the repository (once), its statuses (once) and a page.
-fn fetch(dir: &Path, req: Request) -> Result<Fetched, String> {
-    let repo = match req.repo {
-        Some(repo) => repo,
+fn fetch(
+    req: &Request,
+    mut gh: impl FnMut(&[String]) -> Result<Vec<u8>, String>,
+) -> Result<Fetched, String> {
+    let repo = match &req.repo {
+        Some(repo) => repo.clone(),
         None => {
-            let out = gh(
-                dir,
-                &args(&[
-                    "repo",
-                    "view",
-                    "--json",
-                    "nameWithOwner",
-                    "-q",
-                    ".nameWithOwner",
-                ]),
-            )?;
+            let out = gh(&args(&[
+                "repo",
+                "view",
+                "--json",
+                "nameWithOwner",
+                "-q",
+                ".nameWithOwner",
+            ]))?;
             String::from_utf8_lossy(&out).trim().to_string()
         }
     };
     let (owner, name) = repo.split_once('/').unwrap_or((&repo, ""));
-    let statuses = req.statuses.then(|| {
+    let statuses = if req.statuses {
         // Repositories (or GitHub servers) without statuses fail this.
-        gh(
-            dir,
-            &args(&[
-                "api",
-                "graphql",
-                "-f",
-                "query=query($o: String!, $n: String!) { repository(owner: $o, name: $n) { \
+        let result = gh(&args(&[
+            "api",
+            "graphql",
+            "-f",
+            "query=query($o: String!, $n: String!) { repository(owner: $o, name: $n) { \
                  planningStatuses(first: 50) { nodes { id name category { key state } } } } }",
-                "-f",
-                &format!("o={owner}"),
-                "-f",
-                &format!("n={name}"),
-            ]),
-        )
-        .and_then(|out| parse_statuses(&out))
-        .unwrap_or_default()
-    });
+            "-f",
+            &format!("o={owner}"),
+            "-f",
+            &format!("n={name}"),
+        ]))
+        .and_then(|out| parse_statuses(&out));
+        // A failed refresh must not turn a filtered query into an
+        // unfiltered one for a repository known to support statuses.
+        Some(if req.with_status {
+            result?
+        } else {
+            result.unwrap_or_default()
+        })
+    } else {
+        None
+    };
     let with_status = match &statuses {
         Some(s) => !s.is_empty(),
         None => req.with_status,
     };
     let q = search_query(
         &repo,
-        req.state,
-        req.status.as_deref().filter(|_| with_status),
-        req.label.as_deref(),
-        &req.search,
+        req.query.state,
+        req.query.status.as_deref().filter(|_| with_status),
+        req.query.label.as_deref(),
+        &req.query.search,
     );
     let mut a = args(&["api", "graphql", "-F", &format!("first={PAGE}")]);
     a.extend(["-f".into(), format!("query={}", page_query(with_status))]);
     a.extend(["-f".into(), format!("q={q}")]);
-    if let Some(after) = &req.after {
+    if let Some(after) = &req.query.after {
         a.extend(["-f".into(), format!("after={after}")]);
     }
-    let page = parse_page(&gh(dir, &a)?)?;
+    let page = parse_page(&gh(&a)?)?;
     Ok(Fetched {
         repo,
         statuses,
@@ -781,110 +805,74 @@ impl AgentexApp {
         work_on(local, existing)
     }
 
-    /// Loads the list unless it was read for this folder (or `again`).
-    pub(crate) fn load_issues(&mut self, again: bool, cx: &mut Context<Self>) {
-        let cwd = self.conv().cwd.clone();
-        let is = &mut self.side.issues;
-        if is.root.as_deref() != Some(cwd.as_path()) {
-            // Another project: start over, keeping what was typed.
-            *is = Issues {
-                search_input: is.search_input.take(),
-                search: std::mem::take(&mut is.search),
-                generation: is.generation,
-                ..Default::default()
-            };
-        } else if !again {
-            return;
+    pub(crate) fn invalidate_issues(&mut self, cwd: &Path, cx: &mut Context<Self>) {
+        if self.side.issues.cache.invalidate(&RepoKey::new(cwd)) {
+            self.load_issues(false, cx);
         }
-        self.fetch_issues(0, cx);
     }
 
-    /// Reads page `page` (one whose start is known).
-    fn fetch_issues(&mut self, page: usize, cx: &mut Context<Self>) {
+    fn issues_visible(&self) -> bool {
+        self.side.open && self.side.tab == side::SideTab::Issues && self.settings.is_none()
+    }
+
+    /// On a tab or chat switch reuse even an in-flight read. Only the
+    /// refresh button bypasses the age check and re-reads statuses.
+    pub(crate) fn load_issues(&mut self, refresh: bool, cx: &mut Context<Self>) {
+        if !self.issues_visible() {
+            return;
+        }
+        let dir = self.conv().cwd.clone();
         let is = &mut self.side.issues;
-        let after = match page {
-            0 => None,
-            p => match is.cursors.get(p).cloned().flatten() {
-                Some(c) => Some(c),
-                None => return,
-            },
+        if is.cache.select(RepoKey::new(&dir)) {
+            is.opened = None;
+            is.worktree_model = None;
+            cx.notify();
+        }
+        let Some(req) = is.cache.start(refresh, Instant::now()) else {
+            return;
         };
-        is.generation += 1;
-        is.loading = true;
-        is.error = None;
-        let generation = is.generation;
-        let req = Request {
-            repo: is.repo.clone(),
-            statuses: is.statuses.is_none(),
-            with_status: !is.statuses().is_empty(),
-            state: is.state,
-            status: is.status.clone(),
-            label: is.label.clone(),
-            search: is.search.clone(),
-            after,
-        };
-        let root = self.conv().cwd.clone();
-        let dir = root.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { fetch(&dir, req) });
+        #[cfg(test)]
+        let gh = is
+            .mock_gh
+            .clone()
+            .expect("Issues tests must supply a fake gh");
+        let task = cx.background_executor().spawn(async move {
+            let result = fetch(&req, |args| gh(&dir, args));
+            (req, result)
+        });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (req, result) = task.await;
             let _ = this.update(cx, |this, cx| {
-                let cwd_matches = this.conv().cwd == root;
                 let is = &mut this.side.issues;
-                if is.generation != generation || !cwd_matches {
+                if !is.cache.finish(req, result, Instant::now()) {
                     return;
                 }
-                is.loading = false;
-                is.root = Some(root);
-                match result {
-                    Ok(f) => {
-                        is.repo = Some(f.repo);
-                        if f.statuses.is_some() {
-                            is.statuses = f.statuses;
-                        }
-                        is.page = page;
-                        is.total = f.page.total;
-                        is.list = f.page.issues;
-                        if let Some(o) = &mut is.opened
-                            && let Some(i) = is.list.iter().find(|i| i.number == o.number)
-                        {
-                            o.issue = i.clone();
-                        }
-                        is.cursors.resize(page + 1, None);
-                        is.cursors.push(f.page.next);
-                    }
-                    Err(e) => {
-                        is.list.clear();
-                        is.total = 0;
-                        is.error = Some(e);
-                    }
+                if let Some(o) = &mut is.opened
+                    && let Some(page) = is.cache.current().entry().and_then(|e| e.page.as_ref())
+                    && let Some(i) = page.issues.iter().find(|i| i.number == o.number)
+                {
+                    o.issue = i.clone();
                 }
-                cx.notify();
+                if this.issues_visible() {
+                    cx.notify();
+                }
             });
         })
         .detach();
+    }
+
+    fn refilter_issues(&mut self, cx: &mut Context<Self>) {
+        self.side.issues.opened = None;
+        self.side.issues.cache.current_mut().first();
+        self.load_issues(false, cx);
         cx.notify();
     }
 
-    /// Back to the first page with new filters.
-    fn refilter_issues(&mut self, cx: &mut Context<Self>) {
+    fn go_to_issue_page(&mut self, next: bool, cx: &mut Context<Self>) {
         self.side.issues.opened = None;
-        self.side.issues.cursors.clear();
-        self.fetch_issues(0, cx);
-    }
-
-    /// Reads the current page again, and the statuses with it.
-    fn refresh_issues(&mut self, cx: &mut Context<Self>) {
-        self.side.issues.statuses = None;
-        let page = self.side.issues.page;
-        self.fetch_issues(page, cx);
-    }
-
-    fn go_to_issue_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        self.side.issues.opened = None;
-        self.fetch_issues(page, cx);
+        self.side.issues.cache.current_mut().turn(next);
+        self.load_issues(false, cx);
+        cx.notify();
     }
 
     /// The model and effort a worktree made from the opened issue starts
@@ -935,12 +923,23 @@ impl AgentexApp {
         .map(String::from)
         .to_vec();
         let dir = self.conv().cwd.clone();
+        let key = self.side.issues.cache.active.clone();
+        #[cfg(test)]
+        let gh = self
+            .side
+            .issues
+            .mock_gh
+            .clone()
+            .expect("Issues tests must supply a fake gh");
         let task = cx
             .background_executor()
             .spawn(async move { gh(&dir, &args).and_then(|out| detail_markdown(&out)) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.side.issues.cache.active != key {
+                    return;
+                }
                 let Some(o) = this
                     .side
                     .issues
@@ -978,7 +977,9 @@ impl AgentexApp {
     /// works on it in a worktree instead ([`work_on`]).
     fn work_on_issue(&mut self, issue: &Issue, window: &mut Window, cx: &mut Context<Self>) {
         // The open chat's worktree is being made: its prompt is set.
-        if self.creating_worktree() {
+        if self.creating_worktree()
+            || self.side.issues.cache.active.as_ref() != Some(&RepoKey::new(&self.conv().cwd))
+        {
             return;
         }
         let opened = self
@@ -1035,32 +1036,39 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
-        if let Some(input) = &self.side.issues.search_input {
+        if let Some((input, _)) = &self.side.issues.cache.current().search_input {
             return input.clone();
         }
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search issues"));
         let sub = cx.subscribe_in(&input, window, |this, input, ev: &InputEvent, _, cx| {
+            let project = this.side.issues.cache.current_mut();
+            if project
+                .search_input
+                .as_ref()
+                .is_none_or(|(active, _)| active != input)
+            {
+                return;
+            }
             let value = input.read(cx).value().trim().to_string();
             let apply = match ev {
                 InputEvent::PressEnter { .. } => true,
                 // Cleared: show everything again.
-                InputEvent::Change => value.is_empty() && !this.side.issues.search.is_empty(),
+                InputEvent::Change => value.is_empty() && !project.query.search.is_empty(),
                 _ => false,
             };
-            if apply && value != this.side.issues.search {
-                this.side.issues.search = value;
+            if apply && value != project.query.search {
+                project.query.search = value;
                 this.refilter_issues(cx);
             }
         });
-        self._subscriptions.push(sub);
-        self.side.issues.search_input = Some(input.clone());
+        self.side.issues.cache.current_mut().search_input = Some((input.clone(), sub));
         input
     }
 
     /// The filter for statuses of the open (or closed) issues.
     fn render_status_filter(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
-        let is = &self.side.issues;
-        let state = is.state;
+        let is = self.side.issues.cache.current();
+        let state = is.query.state;
         let statuses: Vec<Status> = is
             .statuses()
             .iter()
@@ -1070,7 +1078,7 @@ impl AgentexApp {
         if statuses.is_empty() {
             return None;
         }
-        let current = is.status.clone();
+        let current = is.query.status.clone();
         let all = statuses.clone();
         let label = current.clone().unwrap_or_else(|| "All statuses".into());
         let this = cx.entity().downgrade();
@@ -1086,8 +1094,9 @@ impl AgentexApp {
                         let this = this.clone();
                         move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                             let _ = this.update(cx, |this, cx| {
-                                if this.side.issues.status != name {
-                                    this.side.issues.status = name.clone();
+                                let query = &mut this.side.issues.cache.current_mut().query;
+                                if query.status != name {
+                                    query.status = name.clone();
                                     this.refilter_issues(cx);
                                 }
                             });
@@ -1120,13 +1129,19 @@ impl AgentexApp {
     ) -> impl IntoElement {
         let search = self.issue_search_input(window, cx);
         let status_filter = self.render_status_filter(cx);
-        let is = &self.side.issues;
+        let is = self.side.issues.cache.current();
         let now = chrono::Utc::now();
-        let state = is.state;
+        let state = is.query.state;
         let statuses = is.statuses().to_vec();
-        let (page, has_next, loading) = (is.page, is.has_next(), is.loading);
+        let entry = is.entry();
+        let data = entry.and_then(|e| e.page.as_ref());
+        let error = entry.and_then(|e| e.error.as_ref());
+        let loading = data.is_none() && error.is_none();
+        let page = is.page();
+        let has_next = data.is_some_and(|p| p.next.is_some());
         let first = page * PAGE + 1;
-        let shown = is.list.len();
+        let list = data.map_or(&[][..], |p| p.issues.as_slice());
+        let shown = list.len();
 
         let state_button = |s: IssueState, label: &'static str, cx: &mut Context<Self>| {
             Button::new(("issue-state", s as usize))
@@ -1135,10 +1150,10 @@ impl AgentexApp {
                 .label(label)
                 .when(s == state, |b| b.bg(p.selected))
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let is = &mut this.side.issues;
-                    if is.state != s {
-                        is.state = s;
-                        is.status = None;
+                    let is = this.side.issues.cache.current_mut();
+                    if is.query.state != s {
+                        is.query.state = s;
+                        is.query.status = None;
                         this.refilter_issues(cx);
                     }
                 }))
@@ -1158,7 +1173,7 @@ impl AgentexApp {
                     })
                     .child(
                         sidebar::icon_button("issues-refresh", IconName::RefreshCw, "Refresh")
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_issues(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.load_issues(true, cx))),
                     ),
             )
             .child(
@@ -1167,7 +1182,7 @@ impl AgentexApp {
                     .cleanable(true)
                     .prefix(Icon::new(IconName::Search).small().text_color(p.faint)),
             )
-            .when_some(is.label.clone(), |col, label| {
+            .when_some(is.query.label.clone(), |col, label| {
                 col.child(
                     h_flex()
                         .gap_1()
@@ -1184,15 +1199,14 @@ impl AgentexApp {
                                 ))
                                 .tooltip("Show every label")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.side.issues.label = None;
+                                    this.side.issues.cache.current_mut().query.label = None;
                                     this.refilter_issues(cx);
                                 })),
                         ),
                 )
             });
 
-        let rows: Vec<AnyElement> = is
-            .list
+        let rows: Vec<AnyElement> = list
             .iter()
             .enumerate()
             .map(|(i, issue)| {
@@ -1209,8 +1223,9 @@ impl AgentexApp {
                         .hover(|c| c.bg(p.hover))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
-                            if this.side.issues.label.as_deref() != Some(&name) {
-                                this.side.issues.label = Some(name.clone());
+                            let query = &mut this.side.issues.cache.current_mut().query;
+                            if query.label.as_deref() != Some(&name) {
+                                query.label = Some(name.clone());
                                 this.refilter_issues(cx);
                             }
                         }))
@@ -1260,7 +1275,14 @@ impl AgentexApp {
             })
             .collect();
 
-        let empty_note = if let Some(e) = &is.error {
+        let empty_note = if let Some(e) = error {
+            let message = match entry.and_then(|e| e.fetched) {
+                Some(at) => format!(
+                    "Showing cached issues ({}m old). {e}",
+                    at.elapsed().as_secs() / 60
+                ),
+                None => e.clone(),
+            };
             Some(
                 h_flex()
                     .items_start()
@@ -1273,11 +1295,14 @@ impl AgentexApp {
                             .small()
                             .text_color(p.danger),
                     )
-                    .child(div().flex_1().child(e.clone())),
+                    .child(div().flex_1().child(message)),
             )
-        } else if is.list.is_empty() && !loading && is.root.is_some() {
+        } else if list.is_empty() && !loading {
             Some(h_flex().p_2().text_xs().text_color(p.muted).child(
-                if is.search.is_empty() && is.label.is_none() && is.status.is_none() {
+                if is.query.search.is_empty()
+                    && is.query.label.is_none()
+                    && is.query.status.is_none()
+                {
                     match state {
                         IssueState::Open => "No open issues",
                         IssueState::Closed => "No closed issues",
@@ -1290,13 +1315,15 @@ impl AgentexApp {
             None
         };
 
-        let pager = (shown > 0).then(|| {
+        let pager = (shown > 0 || page > 0).then(|| {
             h_flex()
                 .pt_2()
                 .gap_1()
                 .text_xs()
                 .text_color(p.faint)
-                .child(format!("{first}–{} of {}", first + shown - 1, is.total))
+                .when_some(data.filter(|_| shown > 0), |row, data| {
+                    row.child(format!("{first}–{} of {}", first + shown - 1, data.total))
+                })
                 .child(div().flex_1())
                 .when(page > 0 || has_next, |row| {
                     row.child(
@@ -1306,9 +1333,9 @@ impl AgentexApp {
                             .icon(IconName::ChevronLeft)
                             .label("Previous")
                             .disabled(page == 0 || loading)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.go_to_issue_page(page - 1, cx)
-                            })),
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.go_to_issue_page(false, cx)),
+                            ),
                     )
                     .child(
                         Button::new("issues-next")
@@ -1317,9 +1344,9 @@ impl AgentexApp {
                             .label("Next")
                             .child(Icon::new(IconName::ChevronRight).small())
                             .disabled(!has_next || loading)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.go_to_issue_page(page + 1, cx)
-                            })),
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.go_to_issue_page(true, cx)),
+                            ),
                     )
                 })
         });
@@ -1346,7 +1373,7 @@ impl AgentexApp {
         };
         let p = style::palette(cx);
         let issue = o.issue.clone();
-        let statuses = self.side.issues.statuses().to_vec();
+        let statuses = self.side.issues.cache.current().statuses().to_vec();
         let body = match &o.view {
             Some(view) => TextView::new(view).selectable(true).into_any_element(),
             None => div()
