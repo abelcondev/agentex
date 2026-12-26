@@ -843,7 +843,7 @@ impl AgentexApp {
         if self.side.open {
             self.show_side_tab(self.side.tab, cx);
         }
-        self.refresh_sessions(cx);
+        self.refresh_after_switch(cx);
         // Start pinned, independent of the previous transcript's offset and
         // any pending scroll requests on its handle.
         self.reset_transcript_scroll();

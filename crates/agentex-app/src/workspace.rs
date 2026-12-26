@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use agentex_core::session::SessionMeta;
 
@@ -35,7 +36,7 @@ pub(crate) struct Workspace {
     /// it is opened or a task is made in it.
     hidden_folders: Vec<PathBuf>,
     /// Filesystem-derived linked-worktree grouping; no git per render.
-    worktrees: WorktreeMap,
+    worktrees: Arc<WorktreeMap>,
     /// Canonical hidden-folder keys, computed with the worktree refresh.
     project_hidden: HashSet<PathBuf>,
     /// Tasks deleted while their agent still worked: a cancelled turn saves
@@ -122,11 +123,11 @@ impl Workspace {
         &mut self,
         revision: u64,
         saved: Vec<SessionMeta>,
-        worktrees: WorktreeMap,
+        worktrees: impl Into<Arc<WorktreeMap>>,
         hidden: HashSet<PathBuf>,
         live_unsaved: Vec<SessionMeta>,
     ) {
-        self.worktrees = worktrees;
+        self.worktrees = worktrees.into();
         self.project_hidden = hidden;
         self.merge_sessions(revision, saved, live_unsaved);
     }

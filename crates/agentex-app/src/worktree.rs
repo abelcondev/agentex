@@ -1,6 +1,7 @@
 //! Read-only git metadata used by the header and sidebar. No command here
 //! changes the repository.
 
+use agentex_core::session::FileStamp;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -60,6 +61,26 @@ pub(crate) struct WorktreeMap {
     /// the file.
     dropped: std::collections::HashSet<PathBuf>,
     folders: HashMap<PathBuf, FolderInfo>,
+    /// Everything on disk `folders` was read from.
+    seen: HashMap<PathBuf, Seen>,
+}
+
+/// A path a [`WorktreeMap`] was read from, as it was right before.
+struct Seen {
+    stamp: Option<FileStamp>,
+    /// Whether what is in it counts, or only that it is there: a project's
+    /// folder and its `.git` change all the time.
+    contents: bool,
+}
+
+impl Seen {
+    fn unchanged(&self, path: &Path) -> bool {
+        match (&self.stamp, FileStamp::for_path(path)) {
+            (Some(old), Some(new)) if self.contents => *old == new,
+            (Some(old), Some(new)) => old.same_file(&new),
+            (old, new) => old.is_none() && new.is_none(),
+        }
+    }
 }
 
 impl FolderInfo {
@@ -91,6 +112,51 @@ impl WorktreeMap {
         self.refresh_at(folders, Self::file());
     }
 
+    /// Whether a refresh for `folders` would find what this map has, at the
+    /// cost of a few `stat`s per folder: nothing is listed, read or resolved.
+    /// A folder it doesn't know needs a refresh.
+    pub(crate) fn is_current<'a>(&self, folders: impl IntoIterator<Item = &'a PathBuf>) -> bool {
+        folders
+            .into_iter()
+            .all(|cwd| self.folders.contains_key(cwd))
+            && self.seen.iter().all(|(path, seen)| seen.unchanged(path))
+    }
+
+    /// Notes the state of `path` before it is read, so a change made while
+    /// the map is built shows as one.
+    fn see(&mut self, path: PathBuf, contents: bool) {
+        self.seen.entry(path).or_insert_with_key(|path| Seen {
+            stamp: FileStamp::for_path(path),
+            contents,
+        });
+    }
+
+    /// Notes what [`repository`], [`linked_worktree`], [`main_checkout_of`]
+    /// and [`recover_removed_worktree`] read for `cwd`.
+    fn see_folder(&mut self, cwd: &Path) {
+        self.see(cwd.to_path_buf(), false);
+        if !cwd.is_dir() {
+            return;
+        }
+        for dir in cwd.ancestors() {
+            let git = dir.join(".git");
+            let file = git.is_file();
+            self.see(git.clone(), file);
+            if !file && !git.is_dir() {
+                continue;
+            }
+            // Read after its stamp, like all the rest.
+            if let Some((git_dir, common_dir)) = git_dirs(&git) {
+                self.see(git_dir.join("HEAD"), true);
+                if file {
+                    self.see(git_dir.join("commondir"), true);
+                }
+                self.see(common_dir.join("worktrees"), true);
+            }
+            return;
+        }
+    }
+
     fn refresh_at(&mut self, folders: impl IntoIterator<Item = PathBuf>, file: PathBuf) {
         let mut distinct = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -98,6 +164,10 @@ impl WorktreeMap {
             if seen.insert(cwd.clone()) {
                 distinct.push(cwd);
             }
+        }
+        self.see(file.clone(), true);
+        for cwd in &distinct {
+            self.see_folder(cwd);
         }
         if self.saved.is_empty() {
             self.load(&file);
@@ -244,7 +314,16 @@ impl WorktreeMap {
             let _ = std::fs::create_dir_all(parent);
             let tmp = path.with_extension("json.tmp");
             if std::fs::write(&tmp, text).is_ok() {
+                let ours = FileStamp::for_path(&tmp);
                 let _ = std::fs::rename(tmp, path);
+                // What this wrote is no news to it, unless another process
+                // already replaced it.
+                let now = FileStamp::for_path(path);
+                if let (Some(ours), Some(now), Some(seen)) = (ours, now, self.seen.get_mut(path))
+                    && ours.same_file(&now)
+                {
+                    seen.stamp = Some(now);
+                }
             }
         }
     }
@@ -280,28 +359,33 @@ fn normalize(path: PathBuf) -> PathBuf {
     out
 }
 
+/// The git folder and the one every worktree shares, for an existing `.git`
+/// folder or file.
+fn git_dirs(git: &Path) -> Option<(PathBuf, PathBuf)> {
+    if git.is_dir() {
+        return Some((git.to_path_buf(), git.to_path_buf()));
+    }
+    let text = std::fs::read_to_string(git).ok()?;
+    let path = text.strip_prefix("gitdir:")?.trim();
+    let git_dir = normalize(git.parent()?.join(path));
+    let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
+        Ok(path) => normalize(git_dir.join(path.trim())),
+        Err(_) => git_dir.clone(),
+    };
+    Some((git_dir, common_dir))
+}
+
 /// Finds the repository holding `cwd`, including linked worktrees and
 /// subfolders. Reading a few small files is safe on the UI thread.
 pub(crate) fn repository(cwd: &Path) -> Option<Repository> {
     let mut dir = Some(cwd);
     while let Some(d) = dir {
         let git = d.join(".git");
-        let (git_dir, common_dir) = if git.is_dir() {
-            (git.clone(), git)
-        } else if git.is_file() {
-            let text = std::fs::read_to_string(&git).ok()?;
-            let path = text.strip_prefix("gitdir:")?.trim();
-            let git_dir = normalize(d.join(path));
-            let common = std::fs::read_to_string(git_dir.join("commondir")).ok();
-            let common_dir = match common {
-                Some(path) => normalize(git_dir.join(path.trim())),
-                None => git_dir.clone(),
-            };
-            (git_dir, common_dir)
-        } else {
+        if !git.is_dir() && !git.is_file() {
             dir = d.parent();
             continue;
-        };
+        }
+        let (git_dir, common_dir) = git_dirs(&git)?;
         let branch = head_branch(&git_dir)?;
         return Some(Repository {
             root: d.to_path_buf(),
@@ -777,6 +861,62 @@ mod tests {
         assert_eq!(info.project_key, path_key(&main));
         assert_eq!(info.branch.as_deref(), Some("qa-b"));
         assert!(!info.linked.as_ref().unwrap().exists);
+        cleanup(&main);
+    }
+
+    #[test]
+    fn is_current_until_git_or_a_folder_changes() {
+        let (main, a, b) = nested_worktrees("current");
+        let root = main.parent().unwrap().to_path_buf();
+        let plain = root.join("plain");
+        fs::create_dir(&plain).unwrap();
+        let file = root.join("worktrees.json");
+        let folders = [main.clone(), a.clone(), b.clone(), plain.clone()];
+        let mut map = WorktreeMap::default();
+        assert!(!map.is_current(&folders));
+        let refresh = |map: &mut WorktreeMap| {
+            *map = WorktreeMap::default();
+            map.refresh_at_for_test(folders.clone(), file.clone());
+            assert!(map.is_current(&folders));
+        };
+        refresh(&mut map);
+        // Fewer folders need nothing new; another one does.
+        assert!(map.is_current(&folders[..1]));
+        assert!(!map.is_current([&root]));
+
+        // Work in a checkout is not a change to its grouping or branch.
+        fs::write(a.join("new.txt"), "x").unwrap();
+        git(&a, &["add", "new.txt"]);
+        git(&a, &["commit", "-qm", "work"]);
+        assert!(map.is_current(&folders));
+
+        let branch = |map: &WorktreeMap, cwd: &Path| map.info(cwd).unwrap().branch.clone();
+        for change in [
+            &(|| git(&a, &["checkout", "-qb", "other"])) as &dyn Fn(),
+            &|| git(&main, &["checkout", "-qb", "topic"]),
+            // A folder that wasn't in any repository.
+            &|| git(&plain, &["init", "-q", "-b", "fresh", "."]),
+            &|| {
+                git(
+                    &main,
+                    &["worktree", "remove", "--force", b.to_str().unwrap()],
+                )
+            },
+            &|| {
+                let b = b.to_str().unwrap();
+                git(&main, &["worktree", "add", "-q", "-b", "again", b])
+            },
+            // Another process records a mapping.
+            &|| fs::write(&file, "{}").unwrap(),
+        ] {
+            change();
+            assert!(!map.is_current(&folders));
+            refresh(&mut map);
+        }
+        assert_eq!(branch(&map, &a).as_deref(), Some("other"));
+        assert_eq!(branch(&map, &main).as_deref(), Some("topic"));
+        assert_eq!(branch(&map, &plain).as_deref(), Some("fresh"));
+        assert_eq!(branch(&map, &b).as_deref(), Some("again"));
         cleanup(&main);
     }
 
