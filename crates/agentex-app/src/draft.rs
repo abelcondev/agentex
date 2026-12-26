@@ -139,7 +139,7 @@ impl AgentexApp {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod activity;
     mod isolation;
     mod retention;
@@ -160,7 +160,7 @@ mod tests {
 
     /// Keeps the app off the user's config and sessions. One directory for
     /// the whole test binary: tests run in parallel.
-    fn test_home() -> PathBuf {
+    pub(crate) fn test_home() -> PathBuf {
         static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         DIR.get_or_init(|| {
             let dir = std::env::temp_dir().join(format!("agentex-app-test-{}", session::new_id()));
@@ -183,14 +183,14 @@ mod tests {
     }
 
     /// The app in a test window, and what its runtime needs to stay alive.
-    struct Fixture {
-        app: Entity<AgentexApp>,
+    pub(crate) struct Fixture {
+        pub(crate) app: Entity<AgentexApp>,
         home: PathBuf,
         _rt: tokio::runtime::Runtime,
     }
 
     impl Fixture {
-        fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+        pub(crate) fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
             Self::open_in(cx, folder(&test_home()), None)
         }
 
@@ -216,7 +216,7 @@ mod tests {
         }
 
         /// A saved chat in a folder of its own.
-        fn saved_chat(&self, cx: &mut VisualTestContext) -> String {
+        pub(crate) fn saved_chat(&self, cx: &mut VisualTestContext) -> String {
             let id = Self::save(folder(&self.home));
             self.app.update(cx, |app, cx| app.refresh_sessions(cx));
             id
@@ -248,7 +248,7 @@ mod tests {
             saved.id
         }
 
-        fn go(&self, id: &str, cx: &mut VisualTestContext) {
+        pub(crate) fn go(&self, id: &str, cx: &mut VisualTestContext) {
             self.app.update(cx, |app, cx| app.open_from_list(id, cx));
             self.draw(cx);
             assert_eq!(
@@ -258,7 +258,7 @@ mod tests {
             );
         }
 
-        fn draw(&self, cx: &mut VisualTestContext) {
+        pub(crate) fn draw(&self, cx: &mut VisualTestContext) {
             self.app.update(cx, |_, cx| cx.notify());
             cx.run_until_parked();
         }
