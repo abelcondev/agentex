@@ -5791,6 +5791,10 @@ async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
     // The tool lists the models it may choose from, and the chat's rules
     // send it there.
     let sent = mock.requests()[0].text();
+    // Check what reaches the provider. The mock supplies the call itself,
+    // so this cannot measure how well a model selects relevant context.
+    assert!(sent.contains("Give the goal in one line"), "{sent}");
+    assert!(sent.contains("current decisions and why"), "{sent}");
     assert!(sent.contains("`claude-code/opus`"), "{sent}");
     assert_eq!(
         sent.matches("Choose what they left open yourself").count(),

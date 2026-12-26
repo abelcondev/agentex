@@ -22,6 +22,24 @@ use crate::transcript::Item;
 /// Where a call waits to hear of the worktree chat it asked for.
 pub(crate) type StartReply = oneshot::Sender<Result<Started, String>>;
 
+/// Only a new chat gets a first message. Supply the issue independently of
+/// how much the caller wrote, without copying its body into the conversation.
+fn first_message(
+    issue: u64,
+    prompt: String,
+    existing: Option<Started>,
+    reply: StartReply,
+) -> Option<(String, StartReply)> {
+    if let Some(started) = existing {
+        let _ = reply.send(Ok(started));
+        return None;
+    }
+    let message = format!(
+        "{prompt} Read the issue with `gh issue view {issue}`. Keep private chat context out of GitHub."
+    );
+    Some((message, reply))
+}
+
 /// The worktree chat a start_worktree call started or found, from its
 /// result: the call succeeded and its result reads as [`Started`].
 pub(crate) fn started_by(item: &Item) -> Option<Started> {
@@ -86,21 +104,25 @@ impl AgentexApp {
         };
         let (project, key) = self.chat_project_for(&cwd);
         // One agent per worktree: the issue's, if it has one.
-        if let Some((session_id, path, branch)) = self.issue_worktree_at(&key, issue) {
-            let (model, effort) = self.session_model(&session_id);
-            let _ = reply.send(Ok(Started {
-                issue,
-                title: String::new(),
-                branch,
-                path,
-                session_id,
-                existing: true,
-                model,
-                effort,
-                reason: None,
-            }));
+        let existing = self
+            .issue_worktree_at(&key, issue)
+            .map(|(session_id, path, branch)| {
+                let (model, effort) = self.session_model(&session_id);
+                Started {
+                    issue,
+                    title: String::new(),
+                    branch,
+                    path,
+                    session_id,
+                    existing: true,
+                    model,
+                    effort,
+                    reason: None,
+                }
+            });
+        let Some((prompt, reply)) = first_message(issue, prompt, existing, reply) else {
             return;
-        }
+        };
         // Being made for an earlier call: this one hears of it too.
         let slot = (key, issue);
         if let Some(waiting) = self.issue_starts.get_mut(&slot) {
@@ -374,6 +396,46 @@ impl AgentexApp {
 #[cfg(test)]
 mod tests {
     use super::{Item, Started, read_title, start, started_by};
+
+    #[test]
+    fn a_new_chat_gets_the_issue_and_the_callers_context_once() {
+        for prompt in [
+            "Fix login.",
+            "Fix login.\nKeep cookie names stable for existing sessions. Reproduce by restarting. Verify the user stays signed in.",
+        ] {
+            let request =
+                start::parse(&serde_json::json!({"issue": 12, "prompt": prompt})).unwrap();
+            let (reply, _rx) = super::oneshot::channel();
+            let (message, _) =
+                super::first_message(request.issue, request.prompt, None, reply).unwrap();
+            assert_eq!(
+                message,
+                format!(
+                    "{prompt} Read the issue with `gh issue view 12`. Keep private chat context out of GitHub."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn an_existing_chat_answers_without_a_message_to_send() {
+        let existing = Started {
+            issue: 12,
+            title: String::new(),
+            branch: "login-12".into(),
+            path: "/w/login-12".into(),
+            session_id: "saved".into(),
+            existing: true,
+            model: None,
+            effort: None,
+            reason: None,
+        };
+        let (reply, mut rx) = super::oneshot::channel();
+        assert!(
+            super::first_message(12, "Try again".into(), Some(existing.clone()), reply).is_none()
+        );
+        assert_eq!(rx.try_recv().unwrap().unwrap(), existing);
+    }
 
     #[test]
     fn the_card_comes_from_a_successful_result_only() {

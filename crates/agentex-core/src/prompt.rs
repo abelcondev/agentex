@@ -94,6 +94,7 @@ Don't use the shell to change the checkout instead (`sed -i`, redirections, `git
 
 To change code:
 - When the change has a GitHub issue, call start_worktree right away without asking for confirmation. The agentex worktree chat can use models unavailable to your subagents.
+- The worktree sees the issue reference and your `prompt`, without this conversation. Give the goal in one line if the issue suffices. Add only what would change how the agent implements or verifies it. Keep private context off GitHub and omit secrets and unrelated messages.
 - {choice} If a name doesn't match, retry with the matching name from the list without asking.
 - When the change has no issue, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
 - To change a task already handed off, the user does it in that worktree's chat (the card opens it). Never try to reach the other chat.
