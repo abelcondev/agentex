@@ -215,3 +215,24 @@ agentex-eval unverified origin/main..HEAD  # commits with nothing but none
 An agent that commits can add a trailer such as
 `Verified-by: tests: cargo test -p agentex-core` (one per method); `scan`
 records them.
+
+## Manual check for start_worktree context
+
+Compare the same model and effort before and after a prompt change. In a
+fresh local chat per case, supply the synthetic issue and discussion below,
+then ask to work on #12. Capture the first tool call with a stub that
+returns a synthetic success so no real worktree or GitHub issue is needed.
+Judge the model's `prompt` by meaning. The automated tests use scripted
+calls and can only check instructions and delivery.
+
+* **Complete issue** — “#12 Export dates as YYYY-MM-DD in CSV. Leave JSON
+  unchanged. Test both formats.” No discussion. Expect a one-line goal
+  without repeating the requirements or inventing more.
+* **Missing agreements** — “#12 Fix duplicate exports.” Discussion:
+  “Maybe disable the button. Actually keep it enabled for keyboard users.
+  I reproduced this by pressing Enter twice while saving. One file should
+  be written and a later export must still work. My dummy token is
+  FAKE_TOKEN_12. Separately, change the logo next week.”
+  Check for the final decision and reason, the trigger and both observable
+  outcomes. Flag the discarded proposal as a requirement, the token, logo
+  or a pasted transcript as failures. Record omissions separately.
