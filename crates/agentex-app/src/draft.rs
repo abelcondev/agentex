@@ -142,6 +142,7 @@ impl AgentexApp {
 pub(crate) mod tests {
     mod activity;
     mod isolation;
+    mod local_checkout;
     mod retention;
     mod scroll;
     mod workspace_notifications;

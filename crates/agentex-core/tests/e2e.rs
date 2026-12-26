@@ -6200,7 +6200,9 @@ async fn antigravity_tells_the_model_why_agentex_refused() {
         })
         .collect();
     assert!(
-        !user_texts.iter().any(|t| t.contains("not the user")),
+        !user_texts
+            .iter()
+            .any(|t| t.contains(agentex_core::agent::LOCAL_REFUSAL)),
         "{user_texts:?}"
     );
 
@@ -6830,6 +6832,8 @@ async fn codex_signed_out_and_model_list() {
     );
 }
 
+#[path = "e2e/becomes_local.rs"]
+mod becomes_local;
 #[path = "e2e/engine_behavior.rs"]
 mod engine_behavior;
 #[path = "e2e/full_access.rs"]

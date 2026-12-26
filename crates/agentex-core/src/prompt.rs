@@ -84,7 +84,7 @@ pub fn task_section(branch: &str) -> String {
 
 /// How the project's local chat works (see
 /// [`crate::agent::Agent::local_read_only`]), so the model knows before a
-/// refusal teaches it.
+/// refusal teaches it. Starts with [`LOCAL_ON`].
 const LOCAL: &str = "\
 This session is the project's local chat: it runs on the user's main checkout, where code isn't changed. \
 Shell commands run without asking; outside Full access, the user confirms the destructive ones. \
@@ -97,7 +97,24 @@ To change code:
 - {choice} If a name doesn't match, retry with the matching name from the list without asking.
 - When the change has no issue, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
 - To change a task already handed off, the user does it in that worktree's chat (the card opens it). Never try to reach the other chat.
-- Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): start_worktree makes them.";
+- Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): start_worktree makes them.
+- Issues and start_worktree need the project on GitHub. If it has no GitHub remote, or `gh` can't reach it, say so and that the change waits for it, or for the user to allow edits here in Settings > Permissions. Create or publish a repository only when the user asks for it.";
+
+/// What a reminder with [`LOCAL`]'s rules starts with, and one that lifts
+/// them; see [`local_announced`].
+const LOCAL_ON: &str = "This session is the project's local chat:";
+const LOCAL_OFF: &str = "The local chat's rules no longer apply: the user now allows changing files in this checkout, so make the changes they ask for here.";
+
+/// Ends the rules when they reach a conversation already under way.
+const LOCAL_FROM_NOW: &str = "\
+These rules hold from now on, whatever was done here earlier in the conversation. \
+A new worktree starts from the remote's main branch (or the last commit, without one): \
+before handing off a change that builds on uncommitted or unpushed work here, tell the user it would be missing there.";
+
+/// Ends the rules when the engine can't be given start_worktree yet.
+const LOCAL_TOOL_WAITS: &str = "\
+start_worktree isn't loaded yet: it will be once the background tasks running now end. \
+If a change has to be handed off before that, ask the user to stop them in Tasks and send the message again; don't stop them yourself.";
 
 /// `{choice}` in [`LOCAL`]: who picks the worktree chat's model and effort.
 /// It says in short what start_worktree's description does
@@ -115,6 +132,36 @@ If none stands out, leave out what the user didn't name.";
 pub fn local_section(chooses: bool) -> String {
     let choice = if chooses { CHOSEN } else { NAMED };
     format!("\n\n{}", LOCAL.replace("{choice}", choice))
+}
+
+/// [`local_section`] as a reminder in the conversation. `under_way`: the
+/// conversation went on without the rules until now; `tool_waits`: the
+/// engine doesn't have start_worktree yet.
+pub fn local_reminder(chooses: bool, under_way: bool, tool_waits: bool) -> String {
+    let mut text = local_section(chooses).trim_start().to_string();
+    for (on, more) in [(under_way, LOCAL_FROM_NOW), (tool_waits, LOCAL_TOOL_WAITS)] {
+        if on {
+            text.push_str("\n\n");
+            text.push_str(more);
+        }
+    }
+    format!("{REMINDER_TAG}\n{text}\n</system-reminder>")
+}
+
+/// The reminder that the user now allows edits in the local chat.
+pub fn local_off_reminder() -> String {
+    format!("{REMINDER_TAG}\n{LOCAL_OFF}\n</system-reminder>")
+}
+
+/// Whether the latest reminder in `texts` (oldest first) about the local
+/// chat's rules set them; `None` when there is none.
+pub fn local_announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> Option<bool> {
+    last_announced(texts, LOCAL_ON, LOCAL_OFF)
+}
+
+/// Whether a session context ([`wrap_context`]) has the local chat's rules.
+pub(crate) fn context_is_local(context: &str) -> bool {
+    context.contains(&format!("\n\n{LOCAL_ON}"))
 }
 
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
@@ -206,19 +253,25 @@ pub fn full_access_announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>
 
 /// Whether the latest reminder in `texts` that says `on` or `off` says `on`.
 fn announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>, on: &str, off: &str) -> bool {
-    texts
-        .rev()
-        .find_map(|t| {
-            let body = t.strip_prefix(REMINDER_TAG)?.trim_start();
-            if body.starts_with(on) {
-                Some(true)
-            } else if body.starts_with(off) {
-                Some(false)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(false)
+    last_announced(texts, on, off).unwrap_or(false)
+}
+
+/// [`announced`], or `None` when no reminder says either.
+fn last_announced<'a>(
+    texts: impl DoubleEndedIterator<Item = &'a str>,
+    on: &str,
+    off: &str,
+) -> Option<bool> {
+    texts.rev().find_map(|t| {
+        let body = t.strip_prefix(REMINDER_TAG)?.trim_start();
+        if body.starts_with(on) {
+            Some(true)
+        } else if body.starts_with(off) {
+            Some(false)
+        } else {
+            None
+        }
+    })
 }
 
 /// The reminder added when the date changed since the session context was

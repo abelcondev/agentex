@@ -241,9 +241,9 @@ impl AgentexApp {
         .filter(|b| !b.is_empty());
         let icon = checkout_icon(worktree);
         let path = self.conv().cwd.display().to_string();
-        // The project's local chat: a git checkout that is not a worktree,
-        // where sessions don't change files unless the project allows it.
-        let no_edits = !worktree && branch.is_some() && !self.local_edits_allowed();
+        // The project's local chat, where sessions don't change files unless
+        // the project allows it.
+        let no_edits = !worktree && self.local_read_only();
         let tooltip = match (draft, &branch) {
             (Some(d), _) => format!(
                 "A new branch from {}, in its own folder",
@@ -352,13 +352,14 @@ impl AgentexApp {
     }
 
     /// Whether the open folder is its project's main checkout (not a linked
-    /// worktree, not outside git); read once per folder.
+    /// worktree, not outside git, not before the first commit); read once
+    /// per folder, and again by [`Self::refresh_git_header`] until it is.
     fn main_checkout(&self) -> bool {
         *self
             .main_checkout
             .borrow_mut()
             .entry(self.conv().cwd.clone())
-            .or_insert_with(|| agentex_core::worktree::is_main_checkout(&self.conv().cwd))
+            .or_insert_with(|| agentex_core::worktree::is_local_checkout(&self.conv().cwd))
     }
 
     /// Whether the user lets a session on the open folder's project's main
