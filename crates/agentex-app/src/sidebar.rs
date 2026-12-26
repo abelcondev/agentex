@@ -1735,7 +1735,9 @@ impl AgentexApp {
             .workspace
             .worktrees()
             .info(&project.cwd)
-            .is_some_and(|f| f.branch.as_deref().is_some_and(|b| !b.is_empty()));
+            .is_some_and(|f| f.branch.as_deref().is_some_and(|b| !b.is_empty()))
+            // Known not to be one yet: a repository without commits.
+            && self.main_checkout.borrow().get(&project.cwd) != Some(&false);
         let no_edits = git && !self.local_edits_allowed_in(&project.cwd);
         let time = local
             .filter(|_| !project.fresh)

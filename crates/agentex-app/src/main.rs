@@ -260,8 +260,9 @@ struct AgentexApp {
     /// checkout change files (`local_edits`), for the composer's chip; read
     /// once per folder, again after a settings change.
     local_edits: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
-    /// Per folder, whether it is its project's main checkout (see
-    /// `local_read_only`); read once per folder.
+    /// Per folder, whether it is its project's main checkout with history
+    /// (see `local_read_only`); read once per folder, then with the git
+    /// header until it is: a chat's folder can become a repository.
     main_checkout: std::cell::RefCell<std::collections::HashMap<PathBuf, bool>>,
     git_header_pending: bool,
     git_menu_pending: bool,
@@ -1354,7 +1355,14 @@ impl AgentexApp {
             }
         }
         match ev {
-            AgentEvent::TurnStarted => self.note_turn(token, true),
+            AgentEvent::TurnStarted => {
+                self.note_turn(token, true);
+                // The agent looks again at what its folder is as a prompt
+                // starts; so does what the chat shows.
+                if open && !self.local_read_only() {
+                    self.refresh_git_header(cx);
+                }
+            }
             AgentEvent::FollowupSent { id, text, guided } => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     // The work so far was for the message before; what
@@ -2036,13 +2044,21 @@ impl AgentexApp {
         let _ = std::mem::take(&mut self.git_header_pending);
         let cwd = self.conv().cwd.clone();
         self.git_cwd = Some(cwd.clone());
-        let task = cx
-            .background_executor()
-            .spawn(async move { (cwd.clone(), crate::worktree::git_state(&cwd, menu)) });
+        let known = self.main_checkout.borrow().get(&cwd) == Some(&true);
+        let task = cx.background_executor().spawn(async move {
+            let local = known || agentex_core::worktree::is_local_checkout(&cwd);
+            (cwd.clone(), local, crate::worktree::git_state(&cwd, menu))
+        });
         cx.spawn(async move |this, cx| {
-            let (cwd, (header, snapshot)) = task.await;
+            let (cwd, local, (header, snapshot)) = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.git_loading = false;
+                // Never back to false: a git that failed says nothing.
+                *this
+                    .main_checkout
+                    .borrow_mut()
+                    .entry(cwd.clone())
+                    .or_default() |= local;
                 if this.conv().cwd == cwd {
                     if let Some(snapshot) = snapshot {
                         this.git_snapshot = Some(snapshot);
