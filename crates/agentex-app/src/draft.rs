@@ -222,7 +222,7 @@ pub(crate) mod tests {
             id
         }
 
-        fn save(cwd: PathBuf) -> String {
+        pub(crate) fn save(cwd: PathBuf) -> String {
             let provider = Config::load().unwrap().provider(None).unwrap();
             let agent = Agent::new(provider.clone(), cwd);
             let saved = session::Session {
@@ -291,7 +291,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn folder(home: &std::path::Path) -> PathBuf {
+    pub(crate) fn folder(home: &std::path::Path) -> PathBuf {
         let dir = home.join(format!("project-{}", session::new_id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
