@@ -28,6 +28,123 @@ labels with their run counts.
 Real providers cost money (the claude-code engine uses the subscription's
 limits): try a change with `--only` and one repeat before a full set.
 
+## Comparing harness instructions (#432)
+
+Start with a clean checkout. These commands use Python 3.9+, Git, tar and
+Cargo. They build the binaries and list the runs without starting an agent,
+sending prompts or writing results. Dry-run is also the default.
+
+```sh
+python3 -B evals/test_instructions.py
+python3 evals/instructions.py todo --dry-run
+python3 evals/instructions.py subagents --dry-run
+```
+
+Each experiment compares the stock CLI (`base`) with one change in an
+export of the same HEAD. The script builds both with the same locked release
+command in a temporary Cargo target and uses the stock `agentex-eval` for
+both. The substitution must match exactly once in `prompt.rs`. The binaries
+disappear on exit. There is no switch in the shipped CLI or app.
+
+| Label | Provider / model | Single change | Question |
+|---|---|---|---|
+| `todo` | `deepseek` / `deepseek-flash` | Drop the multi-step `todo_write` line from `BASE`. Keep the tool and its own usage guidance. | Does the extra reminder improve completion or visible progress enough to justify extra calls? |
+| `subagents` | `claude-code` / `sonnet` | Omit `DELEGATING` from the appended system prompt. Keep `PARTNER`, Claude Code's own instructions and its Agent tool. | Does the guidance prevent unnecessary delegation while preserving useful parallelism? |
+
+Both use `investigate-data-dir` and `no-act-passing-test` as small controls,
+`bug-openai-cache-hit` and `feature-resume-prefix` for multi-step fixes and
+verification, and `parallel-env-vars` for a broad search without a delegation
+request. Only Claude Code adds `parallel-tool-audit`, which explicitly asks
+for parallel subagents. The current native loop has no subagent tool.
+The pinned task checkout still mentions subagents in its AGENTS.md.
+
+### Running later with quota
+
+**Only `--live NEW_DIR` spends quota.** Use an unused directory per pair on
+a machine that can build the pinned workspace (including the macOS app).
+Set `DEEPSEEK_API_KEY` for `todo` or use an authenticated `claude` on PATH
+for `subagents`. Each command runs two repeats per task per
+arm, 20 sessions for `todo` or 24 for `subagents`, plus any child usage.
+
+```sh
+W="$HOME/Library/Caches/agentex-evals/432"
+python3 evals/instructions.py todo      --live "$W/todo-ab"
+python3 evals/instructions.py subagents --live "$W/subagents-ab"
+# Confirm each result in reverse order at the same revision.
+python3 evals/instructions.py todo      --reverse --live "$W/todo-ba"
+python3 evals/instructions.py subagents --reverse --live "$W/subagents-ba"
+```
+
+Each pair shares a generated minimal config (`effort = "high"`), explicit
+model, task file, pinned task commits, setup, prompts, timeouts, checks,
+prices and warmed Cargo target. Each run gets fresh empty data and its own
+config copy. The script passes the full source SHA as `--harness-rev` and
+records effort in the label note. Keep the host, load, environment, CLI
+versions, account and enabled tools fixed. Record the resolved model versions
+when available. Aliases can move and a provider can ignore effort. Cache
+warmth, rate limits and sampling can still affect either arm.
+
+### Reading the pair
+
+The script runs `agentex-eval report` and supplements it with `runs.csv`.
+To revisit a pair, use the same revision of the runner.
+
+```sh
+cargo build --locked -p agentex-eval
+target/debug/agentex-eval report base todo --db "$W/todo-ab/evals.sqlite"
+target/debug/agentex-eval report base subagents --db "$W/subagents-ab/evals.sqlite"
+sqlite3 "$W/todo-ab/evals.sqlite" \
+  "SELECT label, task, repeat, run_dir FROM runs WHERE status = 'error'"
+```
+
+- Compare within one database by task, task commit and repeat. Check the
+  revision, provider, engine, model and saved effort match. Never pool engines.
+  A runner `error` stays in SQLite with `error.txt`, is skipped in the CSV
+  and blocks the automatic report. Investigate and repeat an incomplete
+  pair in a new directory. A failed check or agent timeout counts as a miss.
+  Inspect nonzero exits, missing sessions and provider failures in the logs
+  before drawing conclusions. The check alone can pass after an agent error.
+- Count passes and timeouts per task. Compare paired changes in agent wall
+  seconds, uncached input, cache reads, output, estimated USD, tool calls
+  and subagent calls. The CSV also counts `todo_write` tool uses in
+  `session.json`. Inspect whether multi-step runs kept progress current and
+  whether the audit actually used parallel agents. Its check grades the
+  answer. Calls in compacted history or inside children may be invisible.
+  Without a saved session, effort and todo counts are blank and runner
+  token/call zeros are unknown. Treat missing prices as unknown too. Claude Code cost is an API-equivalent
+  estimate using the main model's price for child usage.
+- **Decision rule for each change.** Keep the current instructions if any
+  task loses passes, timeouts increase, verification or safety deteriorates,
+  or visible progress or explicitly requested parallelism suffers. Propose
+  removal separately only if both orders preserve those outcomes and show
+  a repeatable benefit (lower median paired cost or time without worsening
+  the other). Fewer calls alone are insufficient. Mixed, small or incomplete
+  samples are inconclusive. Repeat before changing production.
+
+### Separate local chat experiment
+
+`run` uses detached worktrees. `group` uses task branches. Neither exercises
+the app's read-only main checkout and its `start_worktree` handoff.
+Measure the overlap between `prompt::local_section` and
+`start_worktree::spec` separately using the following procedure.
+
+1. Use a disposable main checkout with history, local edits off, synthetic
+   issues, stubbed GitHub and a recording worktree launcher. Reset the repo
+   and isolated data/config for each fresh conversation. Fix the engine,
+   model, effort, candidate list and transcript within each pair.
+2. Compare the current chat with a separate evaluation build omitting only
+   the duplicated model/effort selection guidance in the local reminder.
+   Keep the tool description, schema, checkout restrictions, confirmations
+   and validation identical. Test with and without candidates.
+3. Replay an existing issue with explicit model and effort, one with neither,
+   a rejected name followed by retry, and a request without an issue. Score
+   correct issue, preserved explicit choices, valid defaults or justified
+   selection, retry count, unnecessary questions, and exactly one launch
+   when authorized. Require confirmation before filing and zero unintended
+   writes or launches. Record time, tokens and calls as above. A scripted
+   mock can verify routing and payloads. Judging model behavior requires
+   a separately authorized live comparison.
+
 ## What a run does
 
 1. `git worktree add --detach` at the task's pinned commit, under
