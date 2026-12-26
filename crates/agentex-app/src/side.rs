@@ -494,16 +494,7 @@ impl AgentexApp {
                     format!("{n}{more} {}", if n == 1 { "file" } else { "files" })
                 }),
             SideTab::Terminal => Some(sidebar::folder_name(&self.conv().cwd)),
-            SideTab::Issues => {
-                let is = &self.side.issues;
-                (!is.loading && is.error.is_none() && is.repo.is_some()).then(|| {
-                    let state = match is.state {
-                        issues::IssueState::Open => "open",
-                        issues::IssueState::Closed => "closed",
-                    };
-                    format!("{} {state}", is.total)
-                })
-            }
+            SideTab::Issues => self.side.issues.meta(),
             SideTab::Notifications => {
                 let (waiting, unread) = self.notification_counts();
                 if waiting > 0 {
