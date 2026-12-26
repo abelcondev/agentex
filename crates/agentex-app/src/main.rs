@@ -11,6 +11,7 @@ mod icons;
 mod issues;
 mod keep_current;
 mod launch;
+mod mermaid;
 mod notifications;
 mod notify;
 #[cfg(test)]

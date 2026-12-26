@@ -1133,7 +1133,7 @@ impl AgentexApp {
                             .text_size(style::PROSE.size)
                             .line_height(style::PROSE.line)
                             .child(
-                                TextView::new(view)
+                                mermaid::text_view(view)
                                     .style(style::text_view_style(&p))
                                     .selectable(true),
                             ),

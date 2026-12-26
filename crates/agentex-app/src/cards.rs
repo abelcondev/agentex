@@ -729,7 +729,7 @@ impl AgentexApp {
                                 .bg(p.panel)
                                 .border_1()
                                 .border_color(p.hairline)
-                                .child(TextView::new(&pending.plan).selectable(true)),
+                                .child(mermaid::text_view(&pending.plan).selectable(true)),
                         ),
                 )
                 .child(

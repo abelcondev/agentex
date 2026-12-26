@@ -247,6 +247,17 @@ a `v` (like `glm-4.6v`). A prompt with images to a text-only model is refused
 with an error, `read` of an image fails, and images already in the
 conversation (after a model switch) are left out of the request with a note.
 
+### Mermaid diagrams (app)
+
+A closed ```` ```mermaid ```` block in an answer or a plan shows as the diagram
+it describes, in the app's light or dark colors, with **Diagram** / **Code** to
+switch and a button to copy its code. Click it to enlarge: ⌘ and the wheel, a
+pinch or `+` / `-` zoom, dragging or scrolling moves it, `0` fits it to the
+view. A block still being written, or one that can't be drawn, shows its code.
+
+Diagrams are drawn on your machine by [merman](https://github.com/Latias94/merman),
+with no browser and no network.
+
 ### Messages while the agent works
 
 Like ZCode, you can keep typing while a turn runs. In the app, a message sent

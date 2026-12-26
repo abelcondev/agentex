@@ -68,7 +68,11 @@ icon_assets!(
         Archive,
         X,
         CircleGauge,
-        RefreshCw
+        RefreshCw,
+        Maximize2,
+        Minus,
+        Plus,
+        Scan
     ]
 );
 
@@ -114,8 +118,25 @@ fn thin(svg: Cow<'static, [u8]>, stroke: &[u8]) -> Cow<'static, [u8]> {
 /// [`Assets`] with [`ExtraIcons`] added, every icon at its [`stroke`].
 pub struct AppAssets;
 
+/// GPUI's SVG renderer knows the system's fonts plus these two files, which it
+/// asks the app for by name. Handing it Geist lets the text of an SVG, a
+/// diagram's labels, use the app's font.
+const SVG_FONTS: [(&str, &[u8]); 2] = [
+    (
+        "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf",
+        include_bytes!("../assets/fonts/Geist-Regular.ttf"),
+    ),
+    (
+        "fonts/lilex/Lilex-Regular.ttf",
+        include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
+    ),
+];
+
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some((_, font)) = SVG_FONTS.iter().find(|(name, _)| *name == path) {
+            return Ok(Some(Cow::Borrowed(font)));
+        }
         let bytes = match ExtraIcons.load(path)? {
             Some(bytes) => Some(bytes),
             None => Assets.load(path)?,
