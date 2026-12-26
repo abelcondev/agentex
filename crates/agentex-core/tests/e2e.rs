@@ -434,6 +434,7 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         AgentEvent::StartWorktree { issue, prompt, .. } => {
             format!("start_worktree:#{issue}:{prompt}")
         }
+        AgentEvent::ProjectStatus { .. } => "project_status".into(),
         AgentEvent::ModeChanged(m) => format!("mode:{}", m.label()),
         AgentEvent::HookReview { hooks, .. } => format!("hook_review:{}", hooks.join(" ; ")),
         AgentEvent::Notice(n) => format!("notice:{n}"),
@@ -522,6 +523,7 @@ async fn run_turn(
                 AgentEvent::HookReview { reply, .. } => {
                     let _ = reply.send(decision == Some(Decision::Allow));
                 }
+                AgentEvent::ProjectStatus { reply } => reply.send("Project: demo".into()).unwrap(),
                 AgentEvent::StartWorktree { issue, reply, .. } => match decision {
                     Some(Decision::Deny) => reply.send(Err("no repository".into())).unwrap(),
                     _ => reply
@@ -5832,6 +5834,49 @@ async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
 }
 
 #[tokio::test]
+async fn only_the_local_chat_reads_the_projects_status() {
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    let call = [("project_status", "{}")];
+    let offered = |body: &Value| {
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "project_status")
+    };
+    // Whatever the mode it runs without asking; the UI's answer is the result.
+    for mode in [Mode::Default, Mode::Plan, Mode::Bypass] {
+        let mock = mock_calls(&call).await;
+        let a = agent(ApiKind::Openai, &mock.url, dir.path(), mode);
+        let (_, events) = run_turn(a, "how is it going?", no_permissions).await;
+        assert!(offered(&mock.requests()[0].body));
+        assert!(!asked(&events), "{events:#?}");
+        for want in ["project_status", "ok:Project: demo"] {
+            assert!(events.contains(&want.to_string()), "{events:#?}");
+        }
+    }
+
+    // A task's chat isn't offered it, and a call is refused before it
+    // reaches the UI.
+    let other = TempDir::new();
+    let mock = mock_calls(&call).await;
+    let a = agent(ApiKind::Openai, &mock.url, other.path(), Mode::Bypass);
+    let (_, events) = run_turn(a, "how is it going?", no_permissions).await;
+    assert!(!offered(&mock.requests()[0].body));
+    assert!(
+        !events.contains(&"project_status".to_string()),
+        "{events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("error:") && e.contains("project_status only runs")),
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
 async fn the_local_chat_writes_in_a_temp_dir_but_not_in_the_checkout() {
     let dir = TempDir::new();
     main_checkout(dir.path());
@@ -6415,6 +6460,9 @@ async fn codex_mcp_approvals() {
         ("ask", "accept"),
         ("local_ask", "accept"),
         ("local_deny", "cancel"),
+        ("status", "accept"),
+        ("status_plan", "accept"),
+        ("status_deny", "cancel"),
         ("default", "decline"),
         ("edits", "decline"),
         ("plan", "decline"),
@@ -6443,14 +6491,17 @@ async fn codex_mcp_approvals() {
         agent = agent.with_permissions(match scenario {
             "policy" => rules(&[], &[mcp], &[]),
             "local_deny" => rules(&[], &["start_worktree"], &[]),
+            "status_deny" => rules(&[], &["project_status"], &[]),
             "ask" => rules(&[mcp], &[], &[mcp]),
             "local_ask" => rules(&[], &[], &["start_worktree"]),
             _ => Permissions::default(),
         });
         agent.set_mode(match scenario {
-            "default" | "allow" | "deny" | "stop" | "dropped" => Mode::Default,
+            "default" | "allow" | "deny" | "stop" | "dropped" | "status" | "status_deny" => {
+                Mode::Default
+            }
             "edits" => Mode::AcceptEdits,
-            "plan" => Mode::Plan,
+            "plan" | "status_plan" => Mode::Plan,
             _ => Mode::Bypass,
         });
         let mut handoffs = Vec::new();

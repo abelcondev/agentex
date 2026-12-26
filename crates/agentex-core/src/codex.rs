@@ -326,7 +326,7 @@ async fn check_account(client: &mut acp::Client) -> Result<()> {
 }
 
 /// Codex `config` overrides for agentex's MCP servers (including the local
-/// chat's `start_worktree` bridge).
+/// chat's [`crate::bridge`]).
 pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>, bridge: Option<&str>) -> Option<Value> {
     if servers.is_empty() && bridge.is_none() {
         return None;
@@ -2101,8 +2101,6 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Value {
         use crate::agent::Verdict;
-        use crate::start_worktree::TOOL;
-
         let thread = &self.codex.as_ref().expect("running").thread;
         // turnId is nullable when app-server cannot correlate an elicitation.
         if params["threadId"] != *thread
@@ -2149,16 +2147,29 @@ impl Agent {
         }
         // Full access never asks, Codex's own challenges included. A deny
         // rule may also name the bridge's tool as agentex's own loop does.
-        let own = server == crate::bridge::SERVER && tool == TOOL;
+        let own = (server == crate::bridge::SERVER)
+            .then(|| crate::bridge::local_name(&name))
+            .flatten()
+            .filter(|own| *own == tool);
         let full_access = |agent: &Self| {
             if agent.mode != Mode::Bypass {
                 return None;
             }
-            if own && let Verdict::Deny(note) = agent.verdict(TOOL, input) {
+            if let Some(own) = own
+                && let Verdict::Deny(note) = agent.verdict(own, input)
+            {
                 return Some(cancel_elicitation(tx, &note));
             }
             Some(json!({"action":"accept","content":{},"_meta":null}))
         };
+        // Reading the project's status changes nothing: it runs unasked in
+        // every mode, as in agentex's own loop, unless a rule denies it.
+        if own == Some(crate::project_status::TOOL) {
+            return match self.verdict(crate::project_status::TOOL, input) {
+                Verdict::Deny(note) => cancel_elicitation(tx, &note),
+                _ => json!({"action":"accept","content":{},"_meta":null}),
+            };
+        }
         if let Some(answer) = full_access(self) {
             return answer;
         }

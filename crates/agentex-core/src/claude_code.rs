@@ -582,6 +582,7 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
         args.extend([
             "--allowedTools".into(),
             crate::bridge::START_WORKTREE.into(),
+            crate::bridge::PROJECT_STATUS.into(),
         ]);
     }
     let model = options.model.trim();
@@ -3216,10 +3217,12 @@ mod tests {
             config["mcpServers"]["agentex"],
             json!({ "type": "http", "url": "http://127.0.0.1:1/mcp/s" })
         );
-        assert!(
-            a.windows(2)
-                .any(|w| w == ["--allowedTools", crate::bridge::START_WORKTREE])
-        );
+        assert!(a.windows(3).any(|w| w
+            == [
+                "--allowedTools",
+                crate::bridge::START_WORKTREE,
+                crate::bridge::PROJECT_STATUS
+            ]));
     }
 
     #[test]
@@ -3238,6 +3241,10 @@ mod tests {
         assert_eq!(
             translate(crate::bridge::START_WORKTREE, &json!({ "issue": 1 })),
             ("start_worktree".into(), json!({ "issue": 1 }))
+        );
+        assert_eq!(
+            translate(crate::bridge::PROJECT_STATUS, &json!({})).0,
+            "project_status"
         );
     }
 

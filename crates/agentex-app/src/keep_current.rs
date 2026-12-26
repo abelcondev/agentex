@@ -53,6 +53,8 @@ pub(crate) struct MainSync {
     /// Repositories whose automatic sync waited for the local chat's turn:
     /// tried again when it ends, not at the next tick.
     waiting: HashSet<PathBuf>,
+    /// Grows when what [`Self::trouble`] says may have changed.
+    revision: u64,
 }
 
 /// Why a project's main checkout wasn't brought up to `origin/<default>`.
@@ -129,6 +131,20 @@ impl MainSync {
         self.trouble.get(key)
     }
 
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Hides `key`'s trouble while it is read again.
+    fn set_rechecking(&mut self, key: &Path, on: bool) {
+        self.revision += 1;
+        if on {
+            self.rechecking.insert(key.to_path_buf());
+        } else {
+            self.rechecking.remove(key);
+        }
+    }
+
     pub(crate) fn updating(&self, key: &Path) -> bool {
         self.updating.contains(key)
     }
@@ -168,6 +184,7 @@ impl MainSync {
 
     /// Notes what an update found; returns whether the blocked flag changed.
     fn note(&mut self, key: &Path, outcome: &Outcome) -> bool {
+        self.revision += 1;
         let had = self.trouble.get(key).cloned();
         match outcome {
             Outcome::Conflict { files, .. } => {
@@ -191,6 +208,7 @@ impl MainSync {
     /// Sets what a read of the worktree's state found; returns whether the
     /// blocked flag changed.
     fn set_trouble(&mut self, key: &Path, found: Option<Trouble>) -> bool {
+        self.revision += 1;
         match found {
             Some(t) => self.trouble.insert(key.to_path_buf(), t.clone()) != Some(t),
             None => self.trouble.remove(key).is_some(),
@@ -810,14 +828,14 @@ impl AgentexApp {
         if self.main_sync.trouble(&key).is_none() || self.main_sync.updating(&key) {
             return;
         }
-        self.main_sync.rechecking.insert(key.clone());
+        self.main_sync.set_rechecking(&key, true);
         let read = cx
             .background_executor()
             .spawn(async move { keep::trouble(&cwd) });
         cx.spawn(async move |this, cx| {
             let found = read.await;
             let _ = this.update(cx, |this, cx| {
-                this.main_sync.rechecking.remove(&key);
+                this.main_sync.set_rechecking(&key, false);
                 this.main_sync.set_trouble(&key, found);
                 // Shown or not, it was hidden meanwhile: restate.
                 this.restate_worktree(&key);

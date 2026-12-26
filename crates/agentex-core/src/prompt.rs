@@ -97,7 +97,9 @@ To change code:
 - {choice} If a name doesn't match, retry with the matching name from the list without asking.
 - When the change has no issue, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
 - To change a task already handed off, the user does it in that worktree's chat (the card opens it). Never try to reach the other chat.
-- Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): start_worktree makes them.";
+- Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): start_worktree makes them.
+
+Asked how the project's tasks are going, call project_status: it says what waits on the user, what is being worked on and what finished, without touching those chats.";
 
 /// `{choice}` in [`LOCAL`]: who picks the worktree chat's model and effort.
 /// It says in short what start_worktree's description does

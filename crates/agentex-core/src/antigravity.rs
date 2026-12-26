@@ -405,10 +405,10 @@ pub fn translate(name: &str, input: &Value) -> (String, Value) {
             let name = crate::bridge::local_name(&name).map_or(name, String::from);
             (name, input["Arguments"].clone())
         }
-        other if crate::bridge::local_name(other).is_some() => {
-            (crate::start_worktree::TOOL.into(), input.clone())
+        other => {
+            let name = crate::bridge::local_name(other).unwrap_or(other);
+            (name.to_string(), input.clone())
         }
-        other => (other.to_string(), input.clone()),
     }
 }
 
@@ -1352,6 +1352,10 @@ mod tests {
                 &json!({"ServerName": "agentex", "ToolName": "start_worktree", "Arguments": {"issue": 2}})
             ),
             ("start_worktree".into(), json!({"issue": 2}))
+        );
+        assert_eq!(
+            translate(crate::bridge::PROJECT_STATUS, &json!({})).0,
+            "project_status"
         );
         assert_eq!(
             translate("browser", &json!({"url": "u"})),

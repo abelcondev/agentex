@@ -17,6 +17,7 @@ mod notify;
 #[cfg(test)]
 mod perf;
 mod popup;
+mod project_activity;
 mod providers;
 mod queue;
 mod session_io;
@@ -287,6 +288,8 @@ struct AgentexApp {
     window_drag: bool,
     activity: activity::Activity,
     side: side::SidePane,
+    /// The side pane's Activity tab.
+    activity_tab: project_activity::ActivityTab,
     /// The `/` or `@` popup over the composer.
     popup: Option<popup::Popup>,
     popup_data: popup::PopupData,
@@ -428,6 +431,7 @@ impl AgentexApp {
             window_drag: false,
             activity: Default::default(),
             side: Default::default(),
+            activity_tab: project_activity::ActivityTab::new(cx),
             settings: None,
             status_card_id: 0,
             placeholder: "",
@@ -446,7 +450,12 @@ impl AgentexApp {
             updater,
             notifications: Default::default(),
             main_sync: Default::default(),
-            _subscriptions: vec![subscription, updater_sub, activation],
+            _subscriptions: vec![
+                subscription,
+                updater_sub,
+                activation,
+                cx.observe_self(Self::sync_activity_tab),
+            ],
         };
         let git_menu =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter branches and paths"));
@@ -1568,6 +1577,12 @@ impl AgentexApp {
                 reply,
                 ..
             } => self.start_issue_chat(token, issue, prompt, (model, effort, reason), reply, cx),
+            AgentEvent::ProjectStatus { reply } => {
+                // The asking chat's project, whichever chat is open.
+                if let Some(conv) = self.conversations.get(&token) {
+                    let _ = reply.send(self.project_activity(&conv.cwd).summary());
+                }
+            }
             AgentEvent::Todos(t) => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     conv.todos = t;

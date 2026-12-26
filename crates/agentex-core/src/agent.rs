@@ -182,6 +182,12 @@ pub enum AgentEvent {
         reason: Option<String>,
         reply: oneshot::Sender<Result<crate::start_worktree::Started, String>>,
     },
+    /// The local chat asks how its project's tasks are going
+    /// (project_status): the UI answers with a summary of what it already
+    /// knows. Dropping `reply` fails the call.
+    ProjectStatus {
+        reply: oneshot::Sender<String>,
+    },
     /// The agent changed its own mode (enter_plan_mode, or an approved plan).
     ModeChanged(Mode),
     /// The project declares hooks the user has not trusted yet. Reply
@@ -371,8 +377,8 @@ pub struct Agent {
     /// The `codex app-server` process of a Codex session, while it runs.
     pub(crate) codex: Option<crate::codex::Engine>,
     pub(crate) codex_state: crate::codex::background::CodexState,
-    /// The MCP server that gives an engine's local chat start_worktree
-    /// (see [`crate::bridge`]), once started.
+    /// The MCP server that gives an engine's local chat start_worktree and
+    /// project_status (see [`crate::bridge`]), once started.
     pub(crate) bridge: Option<crate::bridge::Bridge>,
     /// The models the local chat may choose for a worktree chat (see
     /// [`Agent::worktree_candidates`]).
@@ -1192,9 +1198,10 @@ impl Agent {
                 .get_or_init(|| crate::worktree::is_main_checkout(&self.cwd))
     }
 
-    /// Starts the MCP server that gives a CLI engine start_worktree, in the
-    /// project's local chat only (see [`crate::bridge`]); none elsewhere, or
-    /// if it can't start (said in a notice).
+    /// Starts the MCP server that gives a CLI engine start_worktree and
+    /// project_status, in the project's local chat only (see
+    /// [`crate::bridge`]); none elsewhere, or if it can't start (said in a
+    /// notice).
     pub(crate) async fn ensure_bridge(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
         if let Some(b) = &self.bridge {
             b.send_to(tx);
@@ -1203,11 +1210,12 @@ impl Agent {
         if !self.local_read_only() {
             return;
         }
-        match crate::bridge::Bridge::start(tx, self.worktree_spec()).await {
+        let tools = vec![self.worktree_spec(), crate::project_status::spec()];
+        match crate::bridge::Bridge::start(tx, tools).await {
             Ok(b) => self.bridge = Some(b),
             Err(e) => {
                 let _ = tx.send(AgentEvent::Notice(format!(
-                    "start_worktree is not available to the engine: {e:#}"
+                    "start_worktree and project_status are not available to the engine: {e:#}"
                 )));
             }
         }
@@ -1391,7 +1399,8 @@ impl Agent {
             self.resource_reminders(&mut clock);
             // web_search is offered only with a way to search, which
             // depends on the provider (it can change between turns).
-            // start_worktree only in the project's local chat.
+            // start_worktree and project_status only in the project's local
+            // chat.
             let search = crate::search::available(&self.provider, self.search_api.as_ref());
             let local = self.local_read_only();
             let specs: Vec<ToolSpec>;
@@ -1402,7 +1411,7 @@ impl Agent {
                     .specs
                     .iter()
                     .filter(|s| search || s.name != crate::search::TOOL)
-                    .filter(|s| local || s.name != crate::start_worktree::TOOL)
+                    .filter(|s| local || !crate::bridge::TOOLS.contains(&s.name.as_str()))
                     .cloned()
                     .collect();
                 &specs
@@ -1777,6 +1786,9 @@ impl Agent {
             }
             None if name == crate::start_worktree::TOOL => {
                 tools::finish(start_worktree(self.local_read_only(), id, input, tx, cancel).await)
+            }
+            None if name == crate::project_status::TOOL => {
+                tools::finish(crate::project_status::run(self.local_read_only(), tx, cancel).await)
             }
             None if name == crate::plan::ENTER_TOOL => {
                 if self.mode != Mode::Plan {

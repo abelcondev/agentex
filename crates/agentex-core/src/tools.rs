@@ -302,6 +302,7 @@ pub fn specs() -> Vec<ToolSpec> {
         // As it is with no models to choose from; the local chat, the only
         // one offered it, sets its own.
         crate::start_worktree::spec(&[]),
+        crate::project_status::spec(),
     ]
     .into_iter()
     .chain(crate::plan::specs())
@@ -365,7 +366,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         crate::ask::TOOL => crate::ask::summarize(input),
         crate::skills::TOOL => s("skill"),
         crate::start_worktree::TOOL => crate::start_worktree::summarize(input),
-        crate::plan::ENTER_TOOL => String::new(),
+        crate::project_status::TOOL | crate::plan::ENTER_TOOL => String::new(),
         crate::plan::EXIT_TOOL => input["plan"]
             .as_str()
             .and_then(|p| p.lines().find(|l| !l.trim().is_empty()))

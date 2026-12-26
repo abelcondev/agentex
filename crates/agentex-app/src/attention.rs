@@ -202,6 +202,8 @@ pub(crate) struct Pr {
     pub(crate) state: PrState,
     /// Why an open one isn't ready, for the hover card.
     pub(crate) waiting: Option<&'static str>,
+    /// Its page on GitHub; empty when `gh` didn't say.
+    pub(crate) url: String,
 }
 
 impl Pr {
@@ -232,6 +234,8 @@ struct RawPr {
     number: u64,
     state: String,
     head_ref_name: String,
+    #[serde(default)]
+    url: String,
     #[serde(default)]
     is_draft: bool,
     #[serde(default)]
@@ -312,6 +316,7 @@ pub(crate) fn parse_prs(json: &[u8]) -> Result<HashMap<String, Pr>, String> {
                 number: r.number,
                 state,
                 waiting,
+                url: r.url,
             },
         );
     }
@@ -327,7 +332,7 @@ fn fetch_prs(dir: &Path) -> Result<HashMap<String, Pr>, String> {
         "--limit",
         PR_LIMIT,
         "--json",
-        "number,state,headRefName,isDraft,mergeable,statusCheckRollup",
+        "number,state,headRefName,isDraft,mergeable,statusCheckRollup,url",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -340,6 +345,9 @@ fn fetch_prs(dir: &Path) -> Result<HashMap<String, Pr>, String> {
 #[derive(Default)]
 pub(crate) struct PrCache {
     repos: HashMap<PathBuf, Repo>,
+    /// Reads started, for the tests.
+    #[cfg(test)]
+    reads: usize,
 }
 
 #[derive(Default)]
@@ -350,6 +358,10 @@ struct Repo {
     loading: bool,
     /// Whether a read ever succeeded.
     read_ok: bool,
+    /// When the last good read started, in milliseconds since the epoch.
+    ok_at: Option<u64>,
+    /// Why the last read failed, if it did.
+    error: Option<String>,
     prs: HashMap<String, Pr>,
     /// Branches a turn ran on, and when it last ended: their
     /// pull request is unknown until a good read that started later lands.
@@ -369,9 +381,31 @@ impl PrCache {
     /// Whether a pull request of the branch was read, even if a turn ran
     /// there since.
     pub(crate) fn had_pr(&self, repo: &Path, branch: &str) -> bool {
+        self.last_known(repo, branch).is_some()
+    }
+
+    /// The branch's pull request as last read, even if a turn ran there
+    /// since ([`Self::is_stale`]).
+    pub(crate) fn last_known(&self, repo: &Path, branch: &str) -> Option<&Pr> {
+        self.repos.get(repo)?.prs.get(branch)
+    }
+
+    /// When `repo` was last read well, in milliseconds since the epoch, and
+    /// why its last read failed, if it did.
+    pub(crate) fn last_read(&self, repo: &Path) -> (Option<u64>, Option<&str>) {
         self.repos
             .get(repo)
-            .is_some_and(|r| r.prs.contains_key(branch))
+            .map_or((None, None), |r| (r.ok_at, r.error.as_deref()))
+    }
+
+    /// Notes how a read that started at `at` (milliseconds since the epoch)
+    /// ended, for [`Self::last_read`].
+    pub(crate) fn note_read(&mut self, repo: &Path, error: Option<&String>, at: u64) {
+        let r = self.repos.entry(repo.to_path_buf()).or_default();
+        r.error = error.cloned();
+        if error.is_none() {
+            r.ok_at = Some(at);
+        }
     }
 
     /// Whether a turn ran on the branch since its pull request was read.
@@ -408,7 +442,16 @@ impl PrCache {
         r.stale.values().any(|t| *t > at) || now.duration_since(at) >= max_age
     }
 
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> usize {
+        self.reads
+    }
+
     pub(crate) fn start(&mut self, repo: &Path) {
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
         self.repos.entry(repo.to_path_buf()).or_default().loading = true;
     }
 
@@ -703,7 +746,7 @@ impl AgentexApp {
                 continue;
             }
             self.notifications.prs_mut().start(&repo);
-            let started = Instant::now();
+            let (started, started_ms) = (Instant::now(), session::now_ms());
             let task = cx
                 .background_executor()
                 .spawn(async move { fetch_prs(&dir) });
@@ -721,7 +764,9 @@ impl AgentexApp {
                                     != Some(PrState::Merged)
                         })
                     });
-                    let quiet = this.notifications.prs_mut().finish(&repo, read, started);
+                    let prs = this.notifications.prs_mut();
+                    prs.note_read(&repo, read.as_ref().err(), started_ms);
+                    let quiet = prs.finish(&repo, read, started);
                     for id in this.task_ids() {
                         let open = id == this.conv().session_id;
                         this.note_status(&id, open, quiet);
@@ -894,7 +939,7 @@ mod tests {
     #[test]
     fn prs_read_their_checks() {
         let json = br#"[
-          {"number":5,"state":"OPEN","headRefName":"ready","isDraft":false,"mergeable":"MERGEABLE",
+          {"number":5,"state":"OPEN","headRefName":"ready","url":"https://github.com/o/r/pull/5","isDraft":false,"mergeable":"MERGEABLE",
            "statusCheckRollup":[
              {"__typename":"CheckRun","name":"core","status":"COMPLETED","conclusion":"SUCCESS"},
              {"__typename":"CheckRun","name":"app","status":"COMPLETED","conclusion":"SKIPPED"},
@@ -918,6 +963,7 @@ mod tests {
         let prs = parse_prs(json).unwrap();
         let state = |b: &str| prs[b].state;
         assert_eq!(state("ready"), PrState::Ready);
+        assert_eq!(prs["ready"].url, "https://github.com/o/r/pull/5");
         assert_eq!(state("running"), PrState::Open);
         assert_eq!(state("red"), PrState::Failing);
         // The newest pull request of a branch wins.
@@ -1019,6 +1065,21 @@ mod tests {
         cache.start(repo);
         cache.finish(repo, Ok(prs), end + Duration::from_secs(1));
         assert!(!cache.is_stale(repo, "b"));
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_time_of_the_last_good_one() {
+        let repo = Path::new("/r");
+        let mut cache = PrCache::default();
+        assert_eq!(cache.last_read(repo), (None, None));
+        let offline = "offline".to_string();
+        cache.note_read(repo, Some(&offline), 5);
+        assert_eq!(cache.last_read(repo), (None, Some("offline")));
+        cache.note_read(repo, None, 10);
+        assert_eq!(cache.last_read(repo), (Some(10), None));
+        cache.note_read(repo, Some(&offline), 20);
+        assert_eq!(cache.last_read(repo), (Some(10), Some("offline")));
+        assert_eq!(cache.last_read(Path::new("/other")), (None, None));
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub mod model_name;
 pub mod permissions;
 pub mod plan;
 pub mod plugins;
+pub mod project_status;
 pub mod prompt;
 pub mod provider;
 pub mod search;
