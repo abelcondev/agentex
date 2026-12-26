@@ -10,7 +10,8 @@ the prompt says "twice"): outside bypassPermissions it asks with a
 instead, asking first outside bypassPermissions and acceptEdits, as the
 real CLI does, and writes the file if allowed. One that says "force-push" asks
 to run a destructive command (nothing runs). A message that comes during a call
-joins the turn after its result. The messages it gets go to `prompts.log`.
+joins the turn after its result. The messages it gets go to `prompts.log`,
+and the arguments of each start to `starts.log`.
 """
 import json
 import sys
@@ -23,6 +24,8 @@ bypass_ok = mode == "bypassPermissions" or any(
 SESSION = "fake-session"
 calls = 0
 queued = []
+with open("starts.log", "a") as f:
+    f.write(json.dumps(args) + "\n")
 if "--resume" in args:
     with open("resumed.txt", "w") as f:
         f.write(args[args.index("--resume") + 1])

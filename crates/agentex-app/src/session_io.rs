@@ -78,9 +78,6 @@ struct Scanner {
     worktrees: Arc<worktree::WorktreeMap>,
     /// When everything was last read.
     full: Option<std::time::Instant>,
-    /// Times the sessions folder was listed and the map built.
-    #[cfg(test)]
-    work: (usize, usize),
 }
 
 struct Snapshot {
@@ -120,17 +117,11 @@ impl Scanner {
 
     fn scan(&mut self) -> Vec<SessionMeta> {
         #[cfg(test)]
-        {
-            self.work.0 += 1;
-        }
+        perf::INDEX_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.index.refresh()
     }
 
     fn map_worktrees(&mut self, folders: Vec<PathBuf>) {
-        #[cfg(test)]
-        {
-            self.work.1 += 1;
-        }
         let mut worktrees = worktree::WorktreeMap::default();
         worktrees.refresh(folders.iter().cloned());
         // Project rows also show the branch for mains with only worktree tasks.
@@ -251,6 +242,8 @@ impl AgentexApp {
         let revision = self.workspace.title_revision();
         let id = id.to_owned();
         let task = cx.background_executor().spawn(async move {
+            #[cfg(test)]
+            perf::HISTORY_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let result = Session::load(&id);
             (id, result)
         });

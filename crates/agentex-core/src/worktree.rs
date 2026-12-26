@@ -254,10 +254,8 @@ pub(crate) fn task_key(branch: &str) -> String {
 }
 
 /// Whether `cwd` is in a project's main checkout: the working tree of a
-/// git repository that is not a linked worktree. A session there is the
-/// project's local chat, which doesn't change files (see
-/// [`crate::agent::Agent::local_read_only`]). `false` outside git, where
-/// there is no worktree to code in instead, and for a bare repository.
+/// git repository that is not a linked worktree. `false` outside git and
+/// for a bare repository.
 pub fn is_main_checkout(cwd: &Path) -> bool {
     let Ok(out) = git(
         cwd,
@@ -273,6 +271,17 @@ pub fn is_main_checkout(cwd: &Path) -> bool {
     };
     let mut lines = out.lines();
     lines.next() == Some("true") && lines.next() == lines.next()
+}
+
+/// Whether a session in `cwd` is its project's local chat: `cwd` is in a
+/// main checkout ([`is_main_checkout`]) that has history. Until the first
+/// commit there is nothing to make a worktree from, so the project is
+/// still set up in place.
+pub fn is_local_checkout(cwd: &Path) -> bool {
+    is_main_checkout(cwd)
+        && (git_ok(cwd, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            // An orphan branch of a repository that has others.
+            || git(cwd, &["for-each-ref", "--count=1"]).is_ok_and(|out| !out.trim().is_empty()))
 }
 
 /// The branch of the task worktree holding `cwd`: a linked worktree whose
@@ -892,6 +901,14 @@ mod tests {
         std::fs::create_dir_all(&plain).unwrap();
         assert!(!is_main_checkout(&plain));
         assert!(!is_main_checkout(&main.join(".git")));
+        // A local chat's checkout has history too.
+        assert!(is_local_checkout(&main) && is_local_checkout(&sub));
+        assert!(!is_local_checkout(&wt) && !is_local_checkout(&plain));
+        git(&plain, &["init", "-q", "-b", "main"]).unwrap();
+        assert!(is_main_checkout(&plain) && !is_local_checkout(&plain));
+        // An orphan branch has no commit, but its repository does.
+        git(&main, &["checkout", "-q", "--orphan", "empty"]).unwrap();
+        assert!(is_local_checkout(&main));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -2,6 +2,7 @@
 //! The tests of this binary share one data folder, where any of them saving
 //! a session is a change, so each of these runs alone in its own process.
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use agentex_core::{AgentEvent, session};
@@ -9,6 +10,7 @@ use gpui_kit::{TestAppContext, VisualTestContext};
 
 use super::{RECONCILE_AFTER, Session};
 use crate::draft::tests::{Fixture, folder, test_home};
+use crate::perf::{INDEX_SCANS, MAP_REBUILDS};
 use crate::worktree::fixtures::{cleanup, git, nested_worktrees};
 
 fn alone(test: &str) {
@@ -90,14 +92,10 @@ impl Projects {
         cx: &mut VisualTestContext,
         run: impl FnOnce(&mut VisualTestContext),
     ) -> (usize, usize) {
-        let read = |cx: &mut VisualTestContext| {
-            self.t.app.read_with(cx, |app, _| {
-                app.session_io.scanner.as_ref().expect("no scan runs").work
-            })
-        };
-        let before = read(cx);
+        let read = || (INDEX_SCANS.load(Relaxed), MAP_REBUILDS.load(Relaxed));
+        let before = read();
         run(cx);
-        let after = read(cx);
+        let after = read();
         (after.0 - before.0, after.1 - before.1)
     }
 
