@@ -5793,6 +5793,10 @@ async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
     // The tool lists the models it may choose from, and the chat's rules
     // send it there.
     let sent = mock.requests()[0].text();
+    // Check what reaches the provider. The mock supplies the call itself,
+    // so this cannot measure how well a model selects relevant context.
+    assert!(sent.contains("Give the goal in one line"), "{sent}");
+    assert!(sent.contains("current decisions and why"), "{sent}");
     assert!(sent.contains("`claude-code/opus`"), "{sent}");
     assert_eq!(
         sent.matches("Choose what they left open yourself").count(),
@@ -6245,7 +6249,9 @@ async fn antigravity_tells_the_model_why_agentex_refused() {
         })
         .collect();
     assert!(
-        !user_texts.iter().any(|t| t.contains("not the user")),
+        !user_texts
+            .iter()
+            .any(|t| t.contains(agentex_core::agent::LOCAL_REFUSAL)),
         "{user_texts:?}"
     );
 
@@ -6881,6 +6887,8 @@ async fn codex_signed_out_and_model_list() {
     );
 }
 
+#[path = "e2e/becomes_local.rs"]
+mod becomes_local;
 #[path = "e2e/engine_behavior.rs"]
 mod engine_behavior;
 #[path = "e2e/full_access.rs"]

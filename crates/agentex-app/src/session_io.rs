@@ -62,6 +62,8 @@ struct Snapshot {
 
 impl Scanner {
     fn scan(&mut self, mut folders: Vec<PathBuf>, hidden: Vec<PathBuf>) -> Snapshot {
+        #[cfg(test)]
+        perf::INDEX_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let saved = self.0.refresh();
         folders.extend(saved.iter().map(|m| m.cwd.clone()));
         let mut worktrees = worktree::WorktreeMap::default();
@@ -177,6 +179,8 @@ impl AgentexApp {
         let revision = self.workspace.title_revision();
         let id = id.to_owned();
         let task = cx.background_executor().spawn(async move {
+            #[cfg(test)]
+            perf::HISTORY_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let result = Session::load(&id);
             (id, result)
         });

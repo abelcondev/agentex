@@ -7,7 +7,7 @@ const ON: &str = "Full access is on";
 const OFF: &str = "Full access is off";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Engine {
+pub(super) enum Engine {
     Native,
     Claude,
     Codex,
@@ -23,7 +23,7 @@ enum Place {
     LocalChat,
 }
 
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(super) fn git(dir: &Path, args: &[&str]) -> String {
     let out = std::process::Command::new("git")
         .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
         .arg(dir)
@@ -63,7 +63,7 @@ fn push(engine: Engine) -> &'static str {
     }
 }
 
-fn cli(engine: Engine, dir: &TempDir) -> Agent {
+pub(super) fn cli(engine: Engine, dir: &TempDir) -> Agent {
     match engine {
         Engine::Claude => fake_claude(dir, include_str!("../fixtures/fake_claude.py")),
         Engine::Codex => fake_codex(dir),
@@ -73,7 +73,7 @@ fn cli(engine: Engine, dir: &TempDir) -> Agent {
 }
 
 /// The messages the CLI got, those that joined a running turn too.
-fn received(engine: Engine, dir: &TempDir) -> Vec<String> {
+pub(super) fn received(engine: Engine, dir: &TempDir) -> Vec<String> {
     match engine {
         Engine::Claude => log_lines(dir, "prompts.log")
             .iter()

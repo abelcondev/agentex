@@ -271,7 +271,7 @@ pub fn spec(candidates: &[Candidate]) -> ToolSpec {
     };
     let mut properties = json!({
         "issue": { "type": "integer", "minimum": 1, "description": "The GitHub issue's number" },
-        "prompt": { "type": "string", "description": "The first message of the worktree chat's agent" },
+        "prompt": { "type": "string", "description": "Goal and any relevant agreements missing from the issue" },
         "model": { "type": "string", "description": model },
         "effort": { "type": "string", "description": effort }
     });
@@ -287,7 +287,8 @@ pub fn spec(candidates: &[Candidate]) -> ToolSpec {
             "\
 Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for the issue on a new branch and starts a chat there whose agent works on it, with `prompt` as its first message. Use it when the user asks to work on, implement or fix an issue (\"work on #12\"): code isn't changed in this chat, so the work is done there. When a change has no issue, propose filing one; once the user agrees, file it with `gh issue create` and hand it off here. Never make the worktree or branch yourself.
 
-- `prompt` is all that agent gets; it doesn't see this conversation. Start with what to do and the issue's number, then add what was settled here that the issue doesn't say (decisions, constraints, findings). It can read the issue itself with `gh issue view`.
+- Write `prompt` for an agent who can read the issue but cannot see this conversation. The app supplies the issue number. If the issue suffices, one line like \"Fix the login bug.\" is enough.
+- Ask what the agent might do differently given this conversation. Add only those details missing from the issue: current decisions and why, constraints, observed reproduction steps or acceptance checks. For example, \"Keep the old cookie name so existing sessions survive. Reproduced only after restart. Verify that a signed-in user stays signed in.\" Omit superseded ideas, secrets, chat logs and unrelated messages. Keep private details out of GitHub.
 - One agent per worktree: if the issue already has one, it is returned instead and the prompt isn't sent.
 - Fire and forget: you can't message or watch that chat afterwards; the user talks to it from now on. Don't wait for it or report on its work. To change the task later, the user does it in that worktree's chat (the card here opens it); never try to reach the other chat.
 - The user stays in this chat. Once the call succeeds, tell them in one short sentence that you handed the issue off (its number and the worktree's branch), and that the card here opens that chat; then end your turn.
