@@ -26,7 +26,8 @@ class Instructions(unittest.TestCase):
             with self.assertRaises(ValueError):
                 experiment.variant(source, name)
 
-    def test_dry_by_default_with_identical_inputs(self):
+    @patch("sys.stdout", new_callable=io.StringIO)
+    def test_dry_by_default_with_identical_inputs(self, output):
         for name in experiment.TASKS:
             with patch("sys.argv", ["instructions.py", name]), \
                     patch("instructions.build", return_value="runner"), \
@@ -41,9 +42,11 @@ class Instructions(unittest.TestCase):
             self.assertEqual(base[6:], variant[6:])
             self.assertIn('effort = "high"', experiment.config(name))
             self.assertIn(experiment.MODELS[name][1], base)
+            self.assertIn("effort=high revision=rev", output.getvalue())
             self.assertNotIn("--data-source", base)
 
-    def test_metrics_distinguish_missing_history_timeout_and_runner_error(self):
+    @patch("sys.stdout", new_callable=io.StringIO)
+    def test_metrics_distinguish_missing_history_timeout_and_runner_error(self, log):
         with tempfile.TemporaryDirectory() as tmp, sqlite3.connect(":memory:") as db:
             db.execute("""CREATE TABLE runs (task, repeat, label, provider, engine, model,
                        harness_rev, task_commit, status, success, agent_exit, wall_secs,
@@ -59,6 +62,7 @@ class Instructions(unittest.TestCase):
                 "effort": "high", "history": [{"content": blocks}]}))
             output = io.StringIO()
             self.assertEqual(experiment.write_metrics(db, output), 1)
+            self.assertIn("missing/error.txt", log.getvalue())
             rows = list(csv.DictReader(io.StringIO(output.getvalue())))
             self.assertEqual([r["status"] for r in rows], ["ok", "failed", "timeout"])
             self.assertEqual([r["todo_write"] for r in rows], ["1", "1", ""])
