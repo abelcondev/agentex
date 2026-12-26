@@ -88,6 +88,8 @@ impl WorktreeMap {
     /// Loads the persistent fallback and computes every distinct folder once.
     /// Rendering only consumes the resulting raw-path lookup table.
     pub(crate) fn refresh(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
+        #[cfg(test)]
+        crate::perf::MAP_REBUILDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.refresh_at(folders, Self::file());
     }
 
@@ -558,6 +560,10 @@ pub(crate) mod fixtures {
                 .unwrap()
                 .as_nanos()
         ));
+        nested_worktrees_at(&dir)
+    }
+
+    pub(crate) fn nested_worktrees_at(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
         let main = dir.join("agentex");
         let a = dir.join("agentex-worktrees-view");
         let b = dir.join("agentex-worktrees-nested");

@@ -10,9 +10,9 @@ and concurrent work. Repeat any apparent regression with alternating builds.
 
 The script sets both `AGENTEX_CONFIG_DIR` and `AGENTEX_DATA_DIR` under a new
 temporary directory and removes it on exit. The mock provider points to loopback,
-updates are off and no prompt is submitted. Each session has 20 user/assistant
-pairs in one project with a repeated markdown answer. IDs, timestamps and
-message content are deterministic.
+updates are off and no prompt is submitted. In the default run each session
+has 20 user/assistant pairs in one project with a repeated markdown answer.
+IDs, timestamps and message content are deterministic.
 
 ## What the timers cover
 
@@ -83,6 +83,82 @@ All run ranges overlapped. For example, cold listing at 50 ranged from
 0.874–1.180 ms on v0.7.0 and 0.878–1.093 ms on v0.7.1. The release changed
 Codex MCP permission handling outside these paths. With three runs under
 shared load, the differences do not establish a regression.
+
+## Local → worktree A → worktree B → local (#437)
+
+Run from the repo root with Git and the release build prerequisites above.
+Save the `NAV` lines and take the median of each field across runs.
+
+```bash
+(
+  set -e
+  git rev-parse HEAD
+  for run in 1 2 3; do scripts/perf.sh --navigation; done
+)
+```
+
+Each run starts two separate release test processes with fresh temporary
+config and data directories. Each builds eight local Git repositories
+without remotes, with two linked worktrees per project. Of 1,000 saved
+sessions, 997 have 20 pairs distributed across 23 folders. One project
+has sessions only in its worktrees. The newest three chats belong to the
+first project's main checkout, A and B, each with 500 user/assistant pairs
+(1,000 transcript items). The app resolves them through the sidebar model.
+
+- **disk** leaves the saved chats idle. Each switch loads the destination
+  from its session file and reconstructs the transcript. OS caches can be warm.
+- **memory** dispatches a synthetic `TurnStarted` on each chat before
+  leaving it during warm-up. All three stay active without streaming or
+  calling a provider.
+
+In both cases the test checks residency before each switch, then verifies
+the selected ID, folder, item count and running state.
+
+After startup and one untimed lap, repeat the route 21 times. Report
+nearest-rank p50 and p95 wall time per leg from calling `open_from_list`
+through GPUI's `run_until_parked` in a 900 × 720 test window. This includes
+runnable background work such as the Git header and sidebar scan. It excludes
+input handling, future timers and physical display presentation. The test
+executor's schedule can differ from the native app.
+
+Across the 63 measured switches, test-only counters record history loads
+in `request_history`, calls to `SessionIndex::refresh` in `Scanner::scan`
+and calls to `WorktreeMap::refresh`. A scan can reuse cached metadata while
+still enumerating files. The counters do not measure bytes read. Keep them
+at the actual operations when changing the scanner in #438. Compare the
+same fixture and timing boundaries on both revisions. No timing or scan
+count thresholds gate CI.
+
+`handles` counts retained conversations at the end. RSS before and after
+the measured laps comes from `ps`. Peak RSS covers the whole test process,
+including initialization and warm-up. All three values are in KiB and
+include GPUI and allocator overhead.
+
+### Reference before #438
+
+Measured 2026-12-26 at `648413e` (test harness on production revision
+`5d108f6`), Apple M4, 16 GiB, macOS 27.3 (26C62), arm64 rustc 1.100.1,
+Git 2.56.1. Builds were on an external SSD and fixtures in macOS TMPDIR.
+The table uses the median of three consecutive release runs. Other builds
+were winding down on the same Mac. For example, the disk B → local p95
+ranged from 182.2 to 243.3 ms. Repeat on the same host under comparable load
+before attributing timing changes to an optimization.
+
+| Leg | Disk p50 (ms) | Disk p95 (ms) | Memory p50 (ms) | Memory p95 (ms) |
+|---|---:|---:|---:|---:|
+| Local → A | 133.2 | 192.4 | 40.8 | 41.4 |
+| A → B | 136.8 | 149.9 | 40.9 | 41.3 |
+| B → local | 173.8 | 235.6 | 79.8 | 80.5 |
+
+| Per process | History reads | Index scans | Map rebuilds | Handles | RSS before (KiB) | RSS after (KiB) | Peak (KiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Disk | 63 | 63 | 126 | 1 | 180,624 | 188,112 | 188,144 |
+| Memory | 0 | 63 | 126 | 3 | 299,440 | 305,392 | 305,392 |
+
+All runs showed one full index scan and two map rebuilds per switch, even
+when the destination was already in memory. The second pass adds the main
+checkout of the project with only worktree sessions. These counts identify
+repeated work. The end-to-end timings do not isolate its cost.
 
 ## Manual macOS measurements
 

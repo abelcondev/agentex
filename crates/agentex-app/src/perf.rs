@@ -8,18 +8,28 @@ use gpui_kit::{
 };
 use std::hint::black_box;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-fn seed(count: usize) -> PathBuf {
+fn fresh_store(count: usize) -> PathBuf {
     let root = agentex_core::config::config_dir();
     assert_eq!(session::data_dir(), root.join(format!("data-{count}")));
     // Refuse to write into an existing store, even on a direct test invocation.
     std::fs::create_dir(session::data_dir()).unwrap();
-    let cwd = root.join("project");
+    root
+}
+
+fn seed(count: usize) -> PathBuf {
+    let cwd = fresh_store(count).join("project");
     std::fs::create_dir_all(&cwd).unwrap();
+    save_sessions(0..count, std::slice::from_ref(&cwd), 20);
+    cwd
+}
+
+fn save_sessions(ids: std::ops::Range<usize>, folders: &[PathBuf], pairs: usize) {
     let mut saved = Session {
         id: String::new(),
-        cwd: cwd.clone(),
+        cwd: PathBuf::new(),
         title: String::new(),
         custom_title: None,
         provider: "mock".into(),
@@ -30,7 +40,7 @@ fn seed(count: usize) -> PathBuf {
         created_at: 1_750_000_000_000,
         updated_at: 0,
         usage: Default::default(),
-        history: (0..20)
+        history: (0..pairs)
             .flat_map(|i| {
                 [
                     Message::user_text(format!("Explain example {i}")),
@@ -48,13 +58,13 @@ fn seed(count: usize) -> PathBuf {
         todos: vec![],
         engine_session: None,
     };
-    for i in 0..count {
+    for (i, cwd) in ids.zip(folders.iter().cycle()) {
+        saved.cwd.clone_from(cwd);
         saved.id = format!("bench-{i:04}");
         saved.title = format!("Example {i}");
         saved.updated_at = saved.created_at + i as u64;
         saved.save().unwrap();
     }
-    cwd
 }
 
 fn current_rss_kib() -> Option<u64> {
@@ -476,6 +486,119 @@ fn stress(cx: &mut TestAppContext) {
         println!(
             "STRESS idle_cpu_pct={:.3}",
             (cpu_seconds() - cpu) * 100. / start.elapsed().as_secs_f64()
+        );
+    }
+}
+
+// The script runs exactly one test per process. Count worker operations, not
+// refresh requests (which can coalesce or cause a second pass).
+pub(super) static INDEX_SCANS: AtomicUsize = AtomicUsize::new(0);
+pub(super) static MAP_REBUILDS: AtomicUsize = AtomicUsize::new(0);
+pub(super) static HISTORY_READS: AtomicUsize = AtomicUsize::new(0);
+
+#[gpui_kit::test]
+#[ignore = "isolated by scripts/perf.sh --navigation"]
+fn navigation(cx: &mut TestAppContext) {
+    const COUNT: usize = 1000;
+    const PAIRS: usize = 500;
+    const LAPS: usize = 21;
+
+    let mode = std::env::var("AGENTEX_PERF_MODE").expect("run scripts/perf.sh --navigation");
+    assert!(matches!(mode.as_str(), "disk" | "memory"));
+    let memory = mode == "memory";
+    fresh_store(COUNT);
+    let mut folders = vec![];
+    for i in 0..8 {
+        let dir = session::data_dir().join(format!("project-{i}"));
+        let (local, a, b) = super::worktree::fixtures::nested_worktrees_at(&dir);
+        // Also exercise discovery of a project with only worktree sessions.
+        if i != 7 {
+            folders.push(local);
+        }
+        folders.extend([a, b]);
+    }
+    save_sessions(0..COUNT - 3, &folders, 20);
+    save_sessions(COUNT - 3..COUNT, &folders[..3], PAIRS);
+
+    cx.executor().allow_parking();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Look(Default::default()));
+    });
+    let (app, cx) = cx.add_window_view(|window, cx| {
+        AgentexApp::new(rt.handle().clone(), folders[0].clone(), None, window, cx)
+    });
+    cx.simulate_resize(size(px(900.), px(720.)));
+    cx.run_until_parked();
+    let ids = app.read_with(cx, |app, _| {
+        assert_eq!(app.workspace.sessions().len(), COUNT);
+        let ids = [0, 1, 2].map(|i| {
+            let folder = app.workspace.worktrees().info(&folders[i]).unwrap();
+            assert_eq!(folder.project_cwd, folders[0]);
+            assert_eq!(folder.linked.is_some(), i != 0);
+            app.chat_of(&folder.key, false).unwrap()
+        });
+        assert_eq!(app.conv().session_id, ids[0]);
+        ids
+    });
+
+    // Warm one lap. Synthetic turns keep these chats parked in memory
+    // without submitting a prompt or forcing any retention policy.
+    let route = [("local-A", 1), ("A-B", 2), ("B-local", 0)];
+    for (_, i) in route {
+        app.update(cx, |app, cx| {
+            if memory {
+                app.dispatch(app.active, AgentEvent::TurnStarted, cx);
+            }
+            app.open_from_list(&ids[i], cx);
+        });
+        cx.run_until_parked();
+        app.read_with(cx, |app, _| assert_eq!(app.conv().session_id, ids[i]));
+    }
+
+    let rss_before = current_rss_kib().unwrap();
+    INDEX_SCANS.store(0, Relaxed);
+    MAP_REBUILDS.store(0, Relaxed);
+    HISTORY_READS.store(0, Relaxed);
+    let mut times = route.map(|_| Vec::with_capacity(LAPS));
+    for _ in 0..LAPS {
+        for ((_, i), samples) in route.into_iter().zip(&mut times) {
+            let id = &ids[i];
+            app.read_with(cx, |app, _| {
+                assert_ne!(app.conv().session_id, *id);
+                assert_eq!(app.parked(id).is_some(), memory);
+            });
+            let start = Instant::now();
+            app.update(cx, |app, cx| app.open_from_list(id, cx));
+            cx.run_until_parked();
+            samples.push(start.elapsed());
+            app.read_with(cx, |app, _| {
+                assert_eq!(app.conv().session_id, *id);
+                assert_eq!(app.conv().cwd, folders[i]);
+                assert_eq!(app.conv().items.len(), PAIRS * 2);
+                assert_eq!(app.conv().running, memory);
+            });
+        }
+    }
+    let reads = HISTORY_READS.load(Relaxed);
+    assert_eq!(reads, if memory { 0 } else { LAPS * 3 });
+    let handles = app.read_with(cx, |app, _| app.conversations.len());
+    println!(
+        "NAV mode={mode} switches={} history_reads={reads} index_scans={} map_rebuilds={} handles={handles} rss_before_kib={rss_before} rss_after_kib={} peak_rss_kib={}",
+        LAPS * 3,
+        INDEX_SCANS.load(Relaxed),
+        MAP_REBUILDS.load(Relaxed),
+        current_rss_kib().unwrap(),
+        peak_rss_bytes() / 1024
+    );
+    for ((leg, _), mut samples) in route.into_iter().zip(times) {
+        samples.sort_unstable();
+        let ms = |rank: usize| samples[(LAPS * rank).div_ceil(100) - 1].as_secs_f64() * 1000.;
+        println!(
+            "NAV mode={mode} leg={leg} p50_ms={:.3} p95_ms={:.3}",
+            ms(50),
+            ms(95)
         );
     }
 }
