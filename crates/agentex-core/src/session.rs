@@ -8,7 +8,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -342,12 +342,19 @@ fn scan(
         .filter_map(read)
         .filter(|m| cwd.is_none_or(|c| m.cwd == c))
         .collect();
-    out.sort_by_key(|m| std::cmp::Reverse(m.updated_at));
+    newest_first(&mut out);
     out
 }
 
-#[derive(PartialEq, Eq)]
-struct FileStamp {
+/// Ties go by id, so a list from disk and one from memory agree.
+fn newest_first(list: &mut [SessionMeta]) {
+    list.sort_by(|a, b| (b.updated_at, &b.id).cmp(&(a.updated_at, &a.id)));
+}
+
+/// What one `stat` says of a file or folder: equal stamps mean it was not
+/// written, replaced or (for a folder) given or relieved of an entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStamp {
     len: u64,
     modified: SystemTime,
     // Rename can preserve size and mtime. ctime also catches in-place
@@ -358,8 +365,12 @@ struct FileStamp {
     created: SystemTime,
 }
 
+/// Two changes closer than this may share a timestamp.
+const TIMESTAMP_GRAIN: Duration = Duration::from_millis(50);
+
 impl FileStamp {
-    fn for_path(path: &Path) -> Option<Self> {
+    /// None when `path` can't be read, or isn't there.
+    pub fn for_path(path: &Path) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
 
@@ -373,12 +384,33 @@ impl FileStamp {
             created: m.created().ok()?,
         })
     }
+
+    /// Whether both are the same file or folder, whatever was written in it.
+    pub fn same_file(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        return (self.identity.0, self.identity.1) == (other.identity.0, other.identity.1);
+        #[cfg(not(unix))]
+        return self.created == other.created;
+    }
+
+    /// Whether a later change is sure to give another stamp, for one taken
+    /// now.
+    fn settled(&self) -> bool {
+        self.modified
+            .elapsed()
+            .is_ok_and(|age| age > TIMESTAMP_GRAIN)
+    }
 }
 
 /// Reusable metadata for all saved sessions. Keep one per listing worker.
 #[derive(Default)]
 pub struct SessionIndex {
     entries: HashMap<PathBuf, (FileStamp, SessionMeta)>,
+    /// Files the last scan could not parse, maybe half written.
+    unreadable: Vec<(PathBuf, Option<FileStamp>)>,
+    /// The folder as the last scan found it; None when that scan can't be
+    /// told from a later change.
+    scanned: Option<(PathBuf, Option<FileStamp>)>,
     #[cfg(test)]
     reads: usize,
 }
@@ -393,7 +425,40 @@ impl SessionIndex {
         self.refresh_in(&sessions_dir())
     }
 
+    /// The sessions of the last [`Self::refresh`], from memory.
+    pub fn sessions(&self) -> Vec<SessionMeta> {
+        let mut out: Vec<_> = self.entries.values().map(|(_, m)| m.clone()).collect();
+        newest_first(&mut out);
+        out
+    }
+
+    /// Whether [`Self::sessions`] is still what is on disk, without listing
+    /// the folder. Sessions are saved by renaming a temporary file (see
+    /// [`Session::save`]), so any process adding, saving or deleting one
+    /// changes the folder's own stamp. The exception is a file that something
+    /// else overwrites in place, which only a refresh finds.
+    pub fn is_current(&self) -> bool {
+        self.is_current_in(&sessions_dir())
+    }
+
+    fn is_current_in(&self, dir: &Path) -> bool {
+        self.scanned
+            .as_ref()
+            .is_some_and(|(path, stamp)| path == dir && *stamp == FileStamp::for_path(dir))
+            && self
+                .unreadable
+                .iter()
+                .all(|(path, stamp)| *stamp == FileStamp::for_path(path))
+    }
+
     fn refresh_in(&mut self, dir: &Path) -> Vec<SessionMeta> {
+        // Taken before listing: what changes meanwhile shows as a change.
+        let stamp = FileStamp::for_path(dir);
+        self.scanned = stamp
+            .as_ref()
+            .is_none_or(FileStamp::settled)
+            .then(|| (dir.to_path_buf(), stamp));
+        self.unreadable.clear();
         // Rebuild from current paths so deletions and directory switches
         // evict old entries even when the directory disappears.
         let mut previous = std::mem::take(&mut self.entries);
@@ -409,7 +474,11 @@ impl SessionIndex {
                     {
                         self.reads += 1;
                     }
-                    read_meta(&path)?
+                    let Some(meta) = read_meta(&path) else {
+                        self.unreadable.push((path, stamp));
+                        return None;
+                    };
+                    meta
                 }
             };
             if let Some(stamp) = stamp {
@@ -492,9 +561,15 @@ mod tests {
 
     fn check_scan(index: &mut SessionIndex, dir: &Path, reads: usize) -> Vec<SessionMeta> {
         index.reads = 0;
-        let rows = index.refresh_in(dir);
+        let rows = check_scan_rows(index, dir);
         assert_eq!(index.reads, reads);
+        rows
+    }
+
+    fn check_scan_rows(index: &mut SessionIndex, dir: &Path) -> Vec<SessionMeta> {
+        let rows = index.refresh_in(dir);
         assert_eq!(rows, scan(dir, None, |path| read_meta(&path)));
+        assert_eq!(rows, index.sessions());
         rows
     }
 
@@ -563,6 +638,84 @@ mod tests {
         assert_eq!(check_scan(&mut index, &second, 1)[0].updated_at, 3);
         check_scan(&mut index, &first, 1);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn is_current_until_a_session_is_added_saved_or_deleted() {
+        use std::fs;
+
+        let dir = test_data_dir().join(new_id());
+        let mut index = SessionIndex::new();
+        assert!(!index.is_current_in(&dir), "never scanned");
+        // As if the last change were old: stamps settle with time.
+        let refresh = |index: &mut SessionIndex| {
+            fs::File::open(&dir)
+                .unwrap()
+                .set_modified(UNIX_EPOCH)
+                .unwrap();
+            let rows = check_scan_rows(index, &dir);
+            assert!(index.is_current_in(&dir));
+            rows
+        };
+        let save = |id: &str, updated: u64| {
+            let tmp = dir.join(format!("{id}.json.tmp"));
+            fs::write(&tmp, fixture(id, updated)).unwrap();
+            fs::rename(&tmp, dir.join(format!("{id}.json"))).unwrap();
+        };
+
+        // The folder itself: missing, then made.
+        index.refresh_in(&dir);
+        assert!(index.is_current_in(&dir));
+        fs::create_dir_all(&dir).unwrap();
+        assert!(!index.is_current_in(&dir));
+
+        // Added, saved again, renamed, deleted; also by another process.
+        for change in [
+            &(|| save("a", 1)) as &dyn Fn(),
+            &|| save("b", 1),
+            &|| save("a", 2),
+            &|| fs::rename(dir.join("b.json"), dir.join("c.json")).unwrap(),
+            &|| fs::remove_file(dir.join("c.json")).unwrap(),
+        ] {
+            change();
+            assert!(!index.is_current_in(&dir));
+            refresh(&mut index);
+        }
+        assert!(!index.is_current_in(&dir.join("elsewhere")));
+
+        // A file still being copied in is looked at until it can be read.
+        fs::write(dir.join("d.json"), "{").unwrap();
+        assert_eq!(refresh(&mut index).len(), 1);
+        fs::write(dir.join("d.json"), fixture("d", 3)).unwrap();
+        assert!(!index.is_current_in(&dir));
+        assert_eq!(refresh(&mut index).len(), 2);
+
+        // Overwritten in place by something else: the refresh finds it.
+        fs::write(dir.join("d.json"), fixture("d", 40)).unwrap();
+        assert!(index.is_current_in(&dir));
+        assert_eq!(refresh(&mut index)[0].updated_at, 40);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session saved in the same tick as the scan could leave the folder
+    /// with the stamp the scan saw.
+    #[test]
+    fn a_folder_changed_just_now_is_scanned_again() {
+        let dir = test_data_dir().join(new_id());
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut index = SessionIndex::new();
+        let future = SystemTime::now() + Duration::from_secs(60);
+        let set = |time| {
+            let folder = std::fs::File::open(&dir).unwrap();
+            folder.set_modified(time).unwrap();
+        };
+        set(future);
+        index.refresh_in(&dir);
+        assert!(!index.is_current_in(&dir));
+        set(UNIX_EPOCH);
+        index.refresh_in(&dir);
+        assert!(index.is_current_in(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -160,6 +160,33 @@ when the destination was already in memory. The second pass adds the main
 checkout of the project with only worktree sessions. These counts identify
 repeated work. The end-to-end timings do not isolate its cost.
 
+### After #438
+
+Switching now compares file stamps and lists the sessions or rebuilds the map
+only when one changed. Measured 2026-12-26 at `575fa24` against its base
+`bfe53c9` on the host above: three release runs of each, in the order base,
+new, new, base, base, new. Load averages fell from 6 to 3 meanwhile. Values
+are medians, before → after. The ranges of the two revisions don't overlap
+in any timing.
+
+| Leg | Disk p50 (ms) | Disk p95 (ms) | Memory p50 (ms) | Memory p95 (ms) |
+|---|---:|---:|---:|---:|
+| Local → A | 139.9 → 133.7 | 141.3 → 134.4 | 53.7 → 48.2 | 54.4 → 48.8 |
+| A → B | 139.6 → 133.6 | 141.1 → 134.7 | 53.6 → 47.9 | 54.4 → 48.5 |
+| B → local | 165.8 → 159.5 | 168.2 → 160.6 | 79.6 → 74.0 | 80.3 → 74.7 |
+
+| Per process | History reads | Index scans | Map rebuilds | Handles | Peak (KiB) |
+|---|---:|---:|---:|---:|---:|
+| Disk | 63 → 63 | 63 → 0 | 126 → 0 | 1 → 1 | 186,608 → 187,312 |
+| Memory | 0 → 0 | 63 → 0 | 126 → 0 | 3 → 3 | 305,488 → 305,024 |
+
+Each switch takes about 6 ms less. Where the remaining time goes was not
+measured.
+
+Give each revision its own `CARGO_TARGET_DIR` when both have the same version:
+sharing one gives both test binaries the same name, and Cargo can run the
+last one built for either.
+
 ## Manual macOS measurements
 
 1. Run `scripts/perf.sh --manual` once to build and launch the release app
