@@ -5,14 +5,21 @@ cd "$(dirname "$0")/.."
 profile=release
 test=perf::baseline
 case "${1:-}" in
-  "") sizes=(50 200 1000) ;;
-  --manual) sizes=(200) ;;
+  "") cases=(50 200 1000) ;;
+  --manual) cases=(200) ;;
+  --navigation)
+    cases=(disk memory)
+    test=perf::navigation
+    # Git must work only in the fixtures, even when invoked from a hook.
+    for name in "${!GIT_@}"; do unset "$name"; done
+    export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    unset GH_REPO GH_TOKEN GITHUB_TOKEN ;;
   --smoke|--soak)
-    sizes=(1000)
+    cases=(1000)
     test=perf::stress
     export AGENTEX_PERF_MODE="$1"
     if [[ $1 == --smoke ]]; then profile=test; fi ;;
-  *) echo "usage: scripts/perf.sh [--manual|--smoke|--soak]" >&2; exit 2 ;;
+  *) echo "usage: scripts/perf.sh [--manual|--navigation|--smoke|--soak]" >&2; exit 2 ;;
 esac
 
 root=$(mktemp -d "${TMPDIR:-/tmp}/agentex-perf.XXXXXXXX")
@@ -29,8 +36,17 @@ model = "m"
 api_key_cmd = "echo mock"
 CONFIG
 
-for size in "${sizes[@]}"; do
-  export AGENTEX_PERF_SIZE="$size" AGENTEX_DATA_DIR="$root/data-$size"
+for scenario in "${cases[@]}"; do
+  if [[ $test == perf::navigation ]]; then
+    export AGENTEX_PERF_MODE="$scenario" AGENTEX_CONFIG_DIR="$root/$scenario"
+    export GH_CONFIG_DIR="$AGENTEX_CONFIG_DIR/gh"
+    mkdir "$AGENTEX_CONFIG_DIR"
+    cp "$root/config.toml" "$AGENTEX_CONFIG_DIR/"
+    size=1000
+  else
+    size=$scenario
+  fi
+  export AGENTEX_PERF_SIZE="$size" AGENTEX_DATA_DIR="$AGENTEX_CONFIG_DIR/data-$size"
   cargo test --locked --profile "$profile" -p agentex-app --bin agentex-app "$test" -- \
     --exact --ignored --nocapture --color never | tee "$root/result"
   grep -q "^test result: ok. 1 passed" "$root/result"
