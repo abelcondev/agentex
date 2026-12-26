@@ -181,7 +181,7 @@ impl AgentexApp {
 
     /// The model (display name) and effort chat `session_id` is on: an open
     /// chat's own, else the saved session's model, without its effort.
-    fn session_model(&self, session_id: &str) -> (Option<String>, Option<String>) {
+    pub(crate) fn session_model(&self, session_id: &str) -> (Option<String>, Option<String>) {
         if let Some(c) = self
             .conversations
             .values()

@@ -280,18 +280,7 @@ impl AgentexApp {
                     // Waiting rows need no "new" mark: they wait until answered.
                     .when(fresh && e.at.is_some(), |d| d.bg(p.ember)),
             )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.open_from_list(&id, cx);
-                this.notifications.mark_read(&id);
-                // A drawer over the whole panel would hide the task it opened;
-                // beside it, the keys go to that task's composer.
-                if this.drawer_fit(window) == Some(side::DrawerFit::Over) {
-                    this.close_side(window, cx);
-                } else {
-                    this.focus_home(window, cx);
-                }
-                cx.notify();
-            }))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_from_side(&id, window, cx)))
             .into_any_element()
     }
 }

@@ -142,6 +142,13 @@ chat doesn't message or watch it afterwards. The tool is offered only in
 the local chat, on every engine: Claude Code and Antigravity reach it
 through a small MCP server agentex serves on `127.0.0.1` at a secret path.
 
+Asked how the tasks are going, the local chat's agent calls `project_status`,
+offered the same way. It returns what the [Activity tab](#tasks-in-their-own-worktree) shows for
+that project, as a short text. It only reads: it asks the app, not the
+tasks' chats or GitHub, and never sees another project. It runs in every
+mode without asking; a deny rule still refuses it. The CLI has no app to
+answer it, so it fails there.
+
 A prompt can also allow the tool for the rest of the session, or always
 allow matching calls in this project (which saves a rule, see
 [Permission rules](#permission-rules)).
@@ -364,6 +371,21 @@ the tasks waiting on you, and the bell gets a notice when a task you aren't
 looking at starts waiting on you. The bell counts every task waiting on you,
 so it stays on while a PR is ready to merge, until you merge it.
 
+**Activity**, a tab of the side pane next to Issues, shows how the tasks of
+the open chat's project are going: first what needs you (questions,
+permissions, plans, blocked tasks, PRs ready to merge), then what is being
+worked on, then results. Each row says why in a few words, with the task's
+model, branch, issue and PR when known; a click opens its chat, or the PR in
+the browser. "Checks green" is only that: merging still needs your approval.
+The project's local chat is listed only when it waits on you.
+
+The tab uses what the app already knows, so it is as fresh as the PR reads
+above: opening it reads nothing from GitHub. Its first line gives the time of
+the last good read, and says so when the last one failed or none was made
+yet. After a turn, a task's PR shows as not read until the next read lands.
+Only the branches of the repository's 60 latest PRs are known. Working tasks
+have a still mark and no running time: nothing in the tab moves on its own.
+
 **Delete…** in a worktree's menu (or `agentex --end-task [PATH]`) removes
 the worktree after confirming, files git ignores there (such as
 `.env.local`) included, and in the app its chat with it: the two are one
@@ -393,7 +415,7 @@ same at once either way.
 | ⌘N | New session |
 | ⇧⌘N | New task in its own worktree |
 | ⌘O | Open a folder |
-| ⌘J | Show or hide the side pane (Review, Files, Tasks) |
+| ⌘J | Show or hide the side pane (Files, Terminal, Issues, Activity, Notifications) |
 | 1–9 | On a permission, question or plan card: pick that option |
 | ↑ ↓ / Tab / Shift+Tab | On a card: move between options |
 | Enter | On a card: confirm the highlighted option (on a multiple-choice question: go on) |

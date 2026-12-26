@@ -223,6 +223,9 @@ pub(crate) struct Notifications {
     needing: Vec<(String, Status)>,
     /// Whether the window is the active one, so the user can see it.
     window_active: bool,
+    /// Grows when what a task's state is derived from here may have changed:
+    /// unread notices, turn ends, pull requests.
+    revision: u64,
 }
 
 impl Default for Notifications {
@@ -236,6 +239,7 @@ impl Default for Notifications {
             held: HashMap::new(),
             needing: Vec::new(),
             window_active: true,
+            revision: 0,
         }
     }
 }
@@ -243,6 +247,10 @@ impl Default for Notifications {
 impl Notifications {
     pub(crate) fn set_window_active(&mut self, active: bool) {
         self.window_active = active;
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub(crate) fn window_active(&self) -> bool {
@@ -264,14 +272,18 @@ impl Notifications {
     }
 
     pub(crate) fn mark_read(&mut self, session_id: &str) -> bool {
-        self.inbox.mark_read(session_id)
+        let changed = self.inbox.mark_read(session_id);
+        self.revision += u64::from(changed);
+        changed
     }
 
     pub(crate) fn mark_all_read(&mut self) {
+        self.revision += 1;
         self.inbox.mark_all_read();
     }
 
     pub(crate) fn clear_inbox(&mut self) {
+        self.revision += 1;
         self.inbox.clear();
     }
 
@@ -281,12 +293,12 @@ impl Notifications {
         if self.seen(true, settings_open) {
             self.held.remove(session_id);
         }
-        !settings_open && self.inbox.mark_read(session_id)
+        !settings_open && self.mark_read(session_id)
     }
 
     /// Marks `session_id` read and drops any held notice when switching to it.
     pub(crate) fn mark_opened(&mut self, session_id: &str) {
-        self.inbox.mark_read(session_id);
+        self.mark_read(session_id);
         self.held.remove(session_id);
     }
 
@@ -295,6 +307,7 @@ impl Notifications {
     }
 
     pub(crate) fn record_turn_started(&mut self, id: &str) {
+        self.revision += 1;
         self.turn_ends.remove(id);
     }
 
@@ -305,6 +318,7 @@ impl Notifications {
         branch: Option<(&Path, &str)>,
         now: Instant,
     ) {
+        self.revision += 1;
         if let Some((repo, branch)) = branch {
             self.prs.mark_stale(repo, branch, now);
         }
@@ -320,6 +334,7 @@ impl Notifications {
     }
 
     pub(crate) fn prs_mut(&mut self) -> &mut PrCache {
+        self.revision += 1;
         &mut self.prs
     }
 
@@ -376,6 +391,7 @@ impl Notifications {
         if let Some(s) = now.filter(|s| s.needs_user())
             && !self.seen(open, settings_open)
         {
+            self.revision += 1;
             self.inbox.push(id, s, now_ms);
             self.sounds.play(sounds, s.cue());
             return true;
@@ -407,6 +423,7 @@ impl Notifications {
             self.held.insert(id.to_string(), now);
             return FinishNotice::Held;
         }
+        self.revision += 1;
         self.inbox.push(id, Status::Done, now_ms);
         self.sounds.play(sounds, Status::Done.cue());
         FinishNotice::Notified
@@ -441,6 +458,7 @@ impl Notifications {
         {
             return false;
         }
+        self.revision += 1;
         self.inbox.push(id, Status::Done, now_ms);
         self.sounds.play(sounds, Status::Done.cue());
         true
@@ -448,6 +466,7 @@ impl Notifications {
 
     /// Drops everything remembered for a deleted task.
     pub(crate) fn forget(&mut self, id: &str) {
+        self.revision += 1;
         self.inbox.forget(id);
         self.held.remove(id);
         self.turn_ends.remove(id);
