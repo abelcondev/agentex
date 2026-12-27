@@ -456,7 +456,19 @@ impl AgentexApp {
                 subscription,
                 updater_sub,
                 activation,
-                cx.observe_self(Self::sync_activity_tab),
+                cx.observe_self(|this, cx| {
+                    // Reply channels can close without another event in that chat.
+                    let mut resolved = Vec::new();
+                    for c in this.conversations_mut() {
+                        if c.has_card() && c.drop_answered_cards() {
+                            resolved.push(c.session_id.clone());
+                        }
+                    }
+                    for id in resolved {
+                        this.note_status(&id, id == this.conv().session_id, false);
+                    }
+                    this.sync_activity_tab(cx);
+                }),
             ],
         };
         let git_menu =
@@ -834,7 +846,7 @@ impl AgentexApp {
         }
         self.reclaim_idle_conversations(cx);
         let id = self.conv().session_id.clone();
-        self.notifications.mark_opened(&id);
+        self.notifications.mark_open_read(&id, false);
         self.forget_popup_files();
         let has_card = self.conv().has_card();
         self.conv_mut().focus_permission = has_card;
@@ -1360,7 +1372,7 @@ impl AgentexApp {
             (conv.running, conv.turn_failed, conv.turn_started) =
                 (live.running, live.failed, live.started);
             // A mode switch may have answered a card: the call goes on.
-            if !conv.pending.is_empty() {
+            if conv.has_card() {
                 restate |= conv.drop_answered_cards();
             }
             if let transcript::TranscriptChange::ToolResult(ix) = change
@@ -1442,6 +1454,7 @@ impl AgentexApp {
             } => {
                 let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    self.notifications.new_request(&conv.session_id);
                     conv.pending.push_back(PendingPermission {
                         tool,
                         summary,
@@ -1465,6 +1478,7 @@ impl AgentexApp {
             }
             AgentEvent::HookReview { hooks, reply } => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    self.notifications.new_request(&conv.session_id);
                     conv.pending.push_back(PendingPermission {
                         tool: String::new(),
                         summary: hooks.join("\n"),
@@ -1541,6 +1555,7 @@ impl AgentexApp {
                 questions, reply, ..
             } => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    self.notifications.new_request(&conv.session_id);
                     conv.questions = Some(PendingQuestions {
                         picked: vec![Vec::new(); questions.len()],
                         page: 0,
@@ -1558,6 +1573,7 @@ impl AgentexApp {
             AgentEvent::PlanApproval { plan, reply, .. } => {
                 let plan_view = cx.new(|cx| TextViewState::markdown(&plan, cx));
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    self.notifications.new_request(&conv.session_id);
                     conv.plan = Some(PendingPlan {
                         plan: plan_view,
                         feedback: None,
@@ -1641,18 +1657,6 @@ impl AgentexApp {
                 self.refresh_sessions(cx);
                 if open {
                     self.refresh_git_header(cx);
-                }
-                // Drop only the prompts nobody waits for any more (a cancelled
-                // turn's): a background agent may still be waiting on one, and
-                // dropping its reply would deny it unanswered.
-                if let Some(conv) = self.conversations.get_mut(&token) {
-                    conv.pending.retain(|p| !p.reply.is_closed());
-                    if conv.questions.as_ref().is_some_and(|q| q.reply.is_closed()) {
-                        conv.questions = None;
-                    }
-                    if conv.plan.as_ref().is_some_and(|p| p.reply.is_closed()) {
-                        conv.plan = None;
-                    }
                 }
                 // The main checkout's sync may have waited for this turn.
                 self.retry_main_sync_after_turn(token, cx);
@@ -1881,7 +1885,7 @@ impl AgentexApp {
             self.settings = Some(view);
         } else {
             let id = self.conv().session_id.clone();
-            self.notifications.mark_read(&id);
+            self.notifications.mark_open_read(&id, false);
             self.focus_home(window, cx);
         }
         cx.notify();
