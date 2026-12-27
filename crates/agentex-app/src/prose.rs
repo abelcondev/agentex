@@ -77,13 +77,17 @@ pub(crate) fn append(
 mod tests {
     use super::*;
 
-    #[test]
-    fn amounts_are_separate_strong_runs_even_with_math_enabled() {
+    fn view_options() -> ParseOptions {
         let mut options = ParseOptions::gfm();
         options.constructs.math_text = true;
         options.constructs.math_flow = true;
+        options
+    }
+
+    #[test]
+    fn amounts_are_separate_strong_runs_even_with_math_enabled() {
         let source = display("muestra **$043**, y debería mostrar **$7**.");
-        let root = markdown::to_mdast(&source, &options).unwrap();
+        let root = markdown::to_mdast(&source, &view_options()).unwrap();
         let paragraph = &root.children().unwrap()[0];
         let bold: Vec<_> = paragraph
             .children()
@@ -101,7 +105,7 @@ mod tests {
         for source in [url.to_string(), format!("<{url}>")] {
             let input = display(&source);
             assert_eq!(input, source);
-            let root = markdown::to_mdast(&input, &ParseOptions::gfm()).unwrap();
+            let root = markdown::to_mdast(&input, &view_options()).unwrap();
             let paragraph = &root.children().unwrap()[0];
             let Node::Link(link) = &paragraph.children().unwrap()[0] else {
                 panic!("expected an autolink");
