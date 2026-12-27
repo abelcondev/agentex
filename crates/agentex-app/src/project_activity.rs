@@ -417,7 +417,7 @@ impl AgentexApp {
     /// Opens a task picked in the side pane.
     pub(crate) fn open_from_side(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.open_from_list(id, cx);
-        self.notifications.mark_read(id);
+        self.notifications.mark_open_read(id, false);
         // A drawer over the whole panel would hide the task it opened;
         // beside it, the keys go to that task's composer.
         if self.drawer_fit(window) == Some(side::DrawerFit::Over) {
