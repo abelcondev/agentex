@@ -205,6 +205,7 @@ fn a_finished_task_resumes_project_chat_once(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn what_comes_next_and_the_worktrees_card_tell_one_story(cx: &mut TestAppContext) {
     use crate::worktree::{IssueKey, TaskSource, path_key};
+    use crate::worktrees_card::State as Row;
 
     let (t, cx) = Fixture::open(cx);
     let p = Project::new(&t.home, &["renamed-99"]);
@@ -233,8 +234,9 @@ fn what_comes_next_and_the_worktrees_card_tell_one_story(cx: &mut TestAppContext
 
     t.app.read_with(cx, |app, _| {
         let card = &app.worktrees_card.model;
-        assert_eq!((card.waiting.len(), card.working.len()), (0, 1));
-        assert_eq!(card.working[0].issue, Some(12));
+        assert_eq!(card.rows.len(), 1);
+        assert_eq!(card.rows[0].state, Row::Working);
+        assert_eq!(app.current_activity().unwrap().tasks[0].issue, Some(12));
     });
     let answer = t.ask(local, cx);
     assert!(answer.contains("issue #12;"), "{answer}");
@@ -246,7 +248,7 @@ fn what_comes_next_and_the_worktrees_card_tell_one_story(cx: &mut TestAppContext
         cx.simulate_resize(size(px(width), px(height)));
         for open in [false, true] {
             t.app.update(cx, |app, cx| match open {
-                true => app.open_worktrees_card(false, cx),
+                true => app.open_worktrees_card(cx),
                 false => app.fold_worktrees_card(cx),
             });
             t.draw(cx);
@@ -285,18 +287,18 @@ fn what_comes_next_and_the_worktrees_card_tell_one_story(cx: &mut TestAppContext
     assert_eq!(t.messages(&p.local, cx).len(), 1);
     notify(&t, cx);
     assert!(cx.debug_bounds("continuations").is_none());
-    let results = |t: &Fixture, cx: &mut VisualTestContext| {
+    let news = |t: &Fixture, cx: &mut VisualTestContext| {
         t.app.read_with(cx, |app, _| {
-            let card = &app.worktrees_card.model;
-            (card.results.len(), card.older.len())
+            let rows = &app.worktrees_card.model.rows;
+            rows.iter().map(|r| (r.state, r.new)).collect::<Vec<_>>()
         })
     };
-    assert_eq!(results(&t, cx), (1, 0));
+    assert_eq!(news(&t, cx), [(Row::Finished, true)]);
     t.go(&p.tasks[0], cx);
     notify(&t, cx);
     t.go(&p.local, cx);
     notify(&t, cx);
-    assert_eq!(results(&t, cx), (0, 1));
+    assert_eq!(news(&t, cx), []);
 }
 
 #[gpui_kit::test]

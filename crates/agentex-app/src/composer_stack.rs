@@ -20,6 +20,8 @@ use crate::style::{IconSize as _, Palette, TypeExt as _};
 pub(crate) const HEADER: f32 = 36.;
 /// The cards' corners. The field's are the same less [`INSET`].
 const RADIUS: f32 = 18.;
+/// Where the text of the cards and of the base's strip starts and ends.
+const EDGE: f32 = 14.;
 /// The panel seen around the field.
 const INSET: f32 = 4.;
 /// How far a card goes on under the one before it, so that one's round
@@ -69,7 +71,6 @@ pub(crate) fn header(
     open: bool,
     p: &Palette,
 ) -> Stateful<Div> {
-    let ink = p.ink;
     h_flex()
         .id(id)
         .debug_selector(move || id.into())
@@ -80,23 +81,29 @@ pub(crate) fn header(
         .flex_none()
         .h(px(HEADER))
         .w_full()
-        .px_3()
+        .px(px(EDGE))
         .gap_2()
         .rounded_t(px(RADIUS))
         .cursor_pointer()
         .type_style(style::LABEL)
-        .text_color(p.ink_2)
-        .hover(|d| d.text_color(ink))
         .child(icon)
         .when(!title.is_empty(), |d| {
-            d.child(div().flex_none().child(title))
+            d.child(
+                div()
+                    .flex_none()
+                    .type_style(style::UI)
+                    .font_weight(style::EMPHASIS)
+                    .text_color(p.ink)
+                    .child(title),
+            )
         })
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .pl_1()
+                .pl(px(6.))
                 .overflow_hidden()
+                .font_weight(FontWeight::NORMAL)
                 .text_color(p.muted)
                 .child(detail),
         )
@@ -106,7 +113,7 @@ pub(crate) fn header(
             } else {
                 IconName::ChevronUp
             })
-            .small()
+            .medium()
             .flex_none()
             .text_color(p.faint),
         )
@@ -130,7 +137,6 @@ impl AgentexApp {
     /// Runs after every notification of the app, before it draws: brings
     /// the stack up to date with what the app knows.
     pub(crate) fn sync_composer_stack(&mut self, cx: &mut Context<Self>) {
-        self.note_seen_result();
         let changed = self.sync_project_activity();
         self.sync_worktrees_card(changed, cx);
     }
@@ -249,7 +255,7 @@ impl AgentexApp {
             .h(px(HEADER))
             .w_full()
             .min_w_0()
-            .pl_3()
+            .pl(px(EDGE))
             .pr_2()
             .gap_1()
             .type_style(style::LABEL)
@@ -274,7 +280,6 @@ impl AgentexApp {
                 false,
             ))
             .child(div().flex_1())
-            .children(self.render_worktree_history_button(cx))
             .child(
                 h_flex()
                     .id("context-checkout")

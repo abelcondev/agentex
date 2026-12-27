@@ -8,8 +8,7 @@
 //!
 //! The open Project chat's is kept ([`ActivityCache`]) and built again only
 //! when what it is built from changed ([`AgentexApp::activity_key`]), so a
-//! streamed token costs a comparison. Nothing in it moves with the clock:
-//! times are fixed.
+//! streamed token costs a comparison. Nothing in it moves with the clock.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
@@ -19,7 +18,7 @@ use super::*;
 use crate::attention::{Pr, PrState, Status, TurnEnd};
 use crate::sidebar::{folder_name, title_of};
 
-/// Tasks the tool lists at most; the card lists them all.
+/// Tasks the tool lists at most.
 const MAX_LISTED: usize = 30;
 /// Characters of a title or an error the tool gives at most.
 const MAX_TITLE: usize = 80;
@@ -208,7 +207,7 @@ impl ProjectActivity {
         }
         let more = self.tasks.len().saturating_sub(MAX_LISTED);
         if more > 0 {
-            out.push_str(&format!("\n{more} more in the app's Worktrees card.\n"));
+            out.push_str(&format!("\n{more} more in the app's sidebar.\n"));
         }
         out.truncate(out.trim_end().len());
         out
@@ -322,7 +321,7 @@ impl AgentexApp {
         self.follow_ups.revision().hash(&mut h);
         for c in self.conversations() {
             c.session_id.hash(&mut h);
-            c.running.hash(&mut h);
+            (c.running, c.turn_started).hash(&mut h);
             c.pending.front().map(|p| &p.tool).hash(&mut h);
             (c.questions.is_some(), c.plan.is_some()).hash(&mut h);
             let p = &c.provider;
@@ -453,7 +452,7 @@ mod tests {
         .summary();
         assert_eq!(text.matches("\n- ").count(), MAX_LISTED);
         assert!(text.contains("Needs the user (1)") && text.contains("Results (40)"));
-        assert!(text.ends_with("11 more in the app's Worktrees card."));
+        assert!(text.ends_with("11 more in the app's sidebar."));
         assert!(text.len() < 4000, "{}", text.len());
     }
 }
