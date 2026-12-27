@@ -383,7 +383,7 @@ pub fn plan(cwd: &Path) -> Result<Plan, String> {
             let names: Vec<String> = uncommitted.iter().chain(&untracked).cloned().collect();
             if !names.is_empty() {
                 return Err(format!(
-                    "origin is empty and nothing is committed in this project yet. Commit the files to publish first (it has {}), which its local chat can do, then try again.",
+                    "origin is empty and nothing is committed in this project yet. Commit the files to publish first (it has {}), which Project chat can do, then try again.",
                     named(&names, "file or folder", "files or folders")
                 ));
             }

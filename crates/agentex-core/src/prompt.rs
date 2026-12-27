@@ -86,7 +86,7 @@ pub fn task_section(branch: &str) -> String {
 /// [`crate::agent::Agent::local_read_only`]), so the model knows before a
 /// refusal teaches it. Starts with [`LOCAL_ON`].
 const LOCAL: &str = "\
-This session is the project's local chat: it runs on the user's main checkout, where code isn't changed. \
+This session is Project chat: it runs on the user's main checkout, where code isn't changed. \
 Local edits are disabled for this project in Settings > Permissions > Local checkout. This applies in every session mode. \
 Full access automates approvals and cannot enable local edits. Don't suggest switching modes or relaxing protection to code here. \
 Codex gets a read-only sandbox. Other engines may run shell commands that write. Outside Full access, destructive commands need confirmation. \
@@ -107,8 +107,12 @@ Asked how the project's tasks are going, call project_status: it says what waits
 
 /// What a reminder with [`LOCAL`]'s rules starts with, and one that lifts
 /// them; see [`local_announced`].
-const LOCAL_ON: &str = "This session is the project's local chat:";
-const LOCAL_OFF: &str = "The local chat's rules no longer apply: the user now allows changing files in this checkout, so make the changes they ask for here.";
+const LOCAL_ON: &str = "This session is Project chat:";
+const LOCAL_OFF: &str = "Project chat's rules no longer apply: the user now allows changing files in this checkout, so make the changes they ask for here.";
+
+// Saved contexts and reminders keep their original wording.
+const LEGACY_LOCAL_ON: &str = "This session is the project's local chat:";
+const LEGACY_LOCAL_OFF: &str = "The local chat's rules no longer apply: the user now allows changing files in this checkout, so make the changes they ask for here.";
 
 /// Ends the rules when they reach a conversation already under way.
 const LOCAL_FROM_NOW: &str = "\
@@ -161,12 +165,18 @@ pub fn local_off_reminder() -> String {
 /// Whether the latest reminder in `texts` (oldest first) about the local
 /// chat's rules set them; `None` when there is none.
 pub fn local_announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> Option<bool> {
-    last_announced(texts, LOCAL_ON, LOCAL_OFF)
+    last_announced(
+        texts,
+        &[LOCAL_ON, LEGACY_LOCAL_ON],
+        &[LOCAL_OFF, LEGACY_LOCAL_OFF],
+    )
 }
 
 /// Whether a session context ([`wrap_context`]) has the local chat's rules.
 pub(crate) fn context_is_local(context: &str) -> bool {
-    context.contains(&format!("\n\n{LOCAL_ON}"))
+    [LOCAL_ON, LEGACY_LOCAL_ON]
+        .iter()
+        .any(|prefix| context.contains(&format!("\n\n{prefix}")))
 }
 
 const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
@@ -260,20 +270,20 @@ pub fn full_access_announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>
 
 /// Whether the latest reminder in `texts` that says `on` or `off` says `on`.
 fn announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>, on: &str, off: &str) -> bool {
-    last_announced(texts, on, off).unwrap_or(false)
+    last_announced(texts, &[on], &[off]).unwrap_or(false)
 }
 
 /// [`announced`], or `None` when no reminder says either.
 fn last_announced<'a>(
     texts: impl DoubleEndedIterator<Item = &'a str>,
-    on: &str,
-    off: &str,
+    on: &[&str],
+    off: &[&str],
 ) -> Option<bool> {
     texts.rev().find_map(|t| {
         let body = t.strip_prefix(REMINDER_TAG)?.trim_start();
-        if body.starts_with(on) {
+        if on.iter().any(|prefix| body.starts_with(prefix)) {
             Some(true)
-        } else if body.starts_with(off) {
+        } else if off.iter().any(|prefix| body.starts_with(prefix)) {
             Some(false)
         } else {
             None
@@ -419,6 +429,27 @@ mod tests {
             assert_eq!(emphasis(text), None, "{text}");
         }
         assert_eq!(emphasis("You MUST do it"), Some("MUST"));
+    }
+
+    #[test]
+    fn project_chat_recognizes_saved_contexts_and_the_latest_reminder() {
+        let old_on = format!("{REMINDER_TAG}\n{LEGACY_LOCAL_ON} ...");
+        let old_off = format!("{REMINDER_TAG}\n{LEGACY_LOCAL_OFF}");
+        let on = local_reminder(false, true, false);
+        let off = local_off_reminder();
+        assert!(context_is_local(&format!("\n\n{LEGACY_LOCAL_ON} ...")));
+        assert!(context_is_local(&local_section(false)));
+        for (first, last, expected) in [
+            (&old_on, &off, false),
+            (&old_off, &on, true),
+            (&on, &old_off, false),
+            (&off, &old_on, true),
+        ] {
+            assert_eq!(
+                local_announced([first.as_str(), last.as_str()].into_iter()),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

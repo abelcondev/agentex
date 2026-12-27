@@ -418,7 +418,7 @@ pub const LOCAL_REFUSAL: &str = "Refused: this is the project's local checkout, 
 
 /// What a local session's model is told when it calls an MCP tool its
 /// server marks as writing.
-pub const LOCAL_MCP_REFUSAL: &str = "Refused: this is the project's local chat, where changes are \
+pub const LOCAL_MCP_REFUSAL: &str = "Refused: this is Project chat, where changes are \
      not made, and this MCP tool's server marks it as writing. Propose doing it in a worktree chat \
      instead: start_worktree hands it an issue (file one first, once the user agrees, if there \
      is none).";

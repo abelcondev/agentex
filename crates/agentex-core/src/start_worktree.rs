@@ -488,7 +488,7 @@ pub fn parse_result(content: &str) -> Option<Started> {
 
 /// What the model is told when it calls the tool outside the local chat.
 pub const NOT_LOCAL: &str =
-    "start_worktree only runs in the project's local chat; this chat can do the work itself.";
+    "start_worktree only runs in Project chat; this chat can do the work itself.";
 
 #[cfg(test)]
 pub(crate) mod tests {

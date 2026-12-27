@@ -1606,14 +1606,14 @@ impl AgentexApp {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child("From History: read only. Continue in the project's local chat."),
+                        .child("From History: read only. Continue in Project chat."),
                 )
                 .child(
                     Button::new("history-open-local")
                         .ghost()
                         .small()
                         .icon(crate::task_worktree::checkout_icon(false))
-                        .label("Local chat")
+                        .label("Project chat")
                         .on_click(
                             cx.listener(|this, _, window, cx| this.open_local_chat(window, cx)),
                         ),
@@ -1810,7 +1810,7 @@ impl AgentexApp {
                     .min_w_0()
                     .truncate()
                     .when(unread, |d| d.text_color(p.ink).font_weight(style::EMPHASIS))
-                    .child("Local chat"),
+                    .child("Project chat"),
             )
             .children(status.map(|s| status_mark(s, p)))
             .child(
@@ -1839,9 +1839,9 @@ impl AgentexApp {
                 let path = format!(
                     "{}\n{}",
                     if no_edits {
-                        "Local chat: code changes go to worktrees"
+                        "Project chat: code changes go to worktrees"
                     } else {
-                        "Local chat: edits this checkout"
+                        "Project chat: edits this checkout"
                     },
                     project.cwd.display()
                 );

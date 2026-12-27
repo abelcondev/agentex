@@ -2549,7 +2549,7 @@ impl AgentexApp {
                             .child(Icon::new(IconName::ArrowLeft).small())
                             .child(sidebar::folder_name(&f.project_cwd))
                             .tooltip(|window, cx| {
-                                Tooltip::new("The project's local chat").build(window, cx)
+                                Tooltip::new("Back to Project chat").build(window, cx)
                             })
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_local_chat(window, cx)),

@@ -3159,7 +3159,7 @@ mod tests {
         let mut local = Agent::new(claude, main_dir);
         assert_eq!(local.claude_task_reminder(), None);
         let rules = local.local_news(false, false).unwrap();
-        assert!(rules.contains("local chat") && rules.contains("start_worktree"));
+        assert!(rules.contains("Project chat") && rules.contains("start_worktree"));
         // A handed-off task is changed in its own chat, not through here.
         assert!(rules.contains("the user does it in that worktree's chat"));
         assert!(!rules.contains("gh issue comment"));

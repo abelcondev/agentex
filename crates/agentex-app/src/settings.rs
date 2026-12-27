@@ -757,7 +757,7 @@ impl SettingsView {
                                 .flex_1()
                                 .child(div().text_sm().child("Allow edits in this project's local checkout"))
                                 .child(div().text_xs().text_color(p.muted).child(
-                                    "This project setting applies to Local chat in every mode, including Full access. \
+                                    "This project setting applies to Project chat in every mode, including Full access. \
                                      When off, Codex uses a read-only sandbox. agentex blocks checkout edits through file tools, \
                                      but other engines can still run shell commands that write. Use a worktree for code changes. \
                                      Worktrees and folders outside Git are unaffected.",
@@ -778,7 +778,7 @@ impl SettingsView {
     fn set_local_edits(&mut self, on: bool, cx: &mut Context<Self>) {
         let result = permissions::set_local_edits(&user_file(), &self.cwd, on);
         let ok = if on {
-            "Local chats in this project can change files."
+            "Project chat can change files in the local checkout."
         } else {
             "Local checkout protected. Use a worktree for code changes."
         };
