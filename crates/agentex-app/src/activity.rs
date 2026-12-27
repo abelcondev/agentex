@@ -1,5 +1,6 @@
 //! Background activity belongs to the visible conversation. Only metadata
-//! is watched while the popover is closed.
+//! is watched while its card in the composer's stack is closed (see
+//! [`crate::composer_stack`]).
 use super::*;
 use crate::icons::Lucide;
 use agentex_core::model_name::{format_model_id, model_display_name};
@@ -207,10 +208,8 @@ impl Activity {
     pub(super) fn selected(&self, id: &str) -> bool {
         self.open && self.open_tasks.contains(id)
     }
-    pub(super) fn show_arrow(&self, at_bottom: bool) -> bool {
-        !self.open && !at_bottom
-    }
-    fn label(&self) -> Option<String> {
+    /// What runs, by kind; `None` when nothing does.
+    pub(super) fn label(&self) -> Option<String> {
         let mut counts = [0usize; 3];
         for t in self.tasks.iter().filter(|t| t.running) {
             counts[match t.kind {
@@ -230,74 +229,6 @@ impl Activity {
 }
 
 impl AgentexApp {
-    pub(super) fn render_activity(
-        &self,
-        width: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let label = self.activity.label();
-        if label.is_none() && !self.activity.open {
-            return None;
-        }
-        let p = style::palette(cx);
-        let height = (window.viewport_size().height * 0.48).clamp(px(120.), px(400.));
-        let pop_w = (width - 64.).clamp(180., 480.).min((width - 16.).max(160.));
-        let active = label.is_some();
-        let trigger = Button::new("activity-badge")
-            .ghost()
-            .small()
-            .max_w_full()
-            .tab_stop(active)
-            .when(active, |b| b.child(sidebar::working_mark(&p)))
-            .when_some(label, |b, text| {
-                b.child(
-                    div()
-                        .debug_selector(|| "badge".into())
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(p.muted)
-                        .truncate()
-                        .child(text),
-                )
-            })
-            .when(!active, |b| {
-                b.p_0()
-                    .min_w_0()
-                    .min_h_0()
-                    .size(px(0.))
-                    .overflow_hidden()
-                    .invisible()
-            });
-        let popover = Popover::new("background-activity")
-            .anchor(Anchor::BottomLeft)
-            .open(self.activity.open)
-            .p_0()
-            .bg(p.overlay)
-            .overflow_hidden()
-            .w(px(pop_w))
-            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
-                if *open {
-                    this.show_activity(None, cx);
-                } else {
-                    this.close_activity(cx);
-                }
-            }))
-            .trigger(trigger)
-            .when(self.activity.open, |pop| {
-                pop.child(self.render_tasks(height, &p, cx))
-            });
-        // Keep an anchor for completed detail without reserving a badge row.
-        Some(
-            h_flex()
-                .flex_none()
-                .w_full()
-                .when(!active, |row| row.absolute().top_0().left_0().h_0())
-                .child(popover)
-                .into_any_element(),
-        )
-    }
-
     pub(super) fn watch_activity(&mut self, cx: &mut Context<Self>) {
         self.activity = Activity::default();
         let mut changes = self.conv().session.tasks_changes();
@@ -316,6 +247,8 @@ impl AgentexApp {
         }));
     }
     pub(super) fn show_activity(&mut self, target: Option<TaskInfo>, cx: &mut Context<Self>) {
+        // One card at a time.
+        self.fold_worktrees_card(cx);
         self.activity.open = true;
         self.activity.open_tasks.clear();
         if let Some(t) = &target {
@@ -404,7 +337,7 @@ impl AgentexApp {
         changed
     }
 
-    /// While a task runs and the popover shows, repaints each second so its
+    /// While a task runs and the card is open, repaints each second so its
     /// time moves; stops when none does.
     fn tick_tasks(&mut self, cx: &mut Context<Self>) {
         let shows = self.activity.open;
@@ -446,7 +379,7 @@ impl AgentexApp {
         self.activity._tick = None;
         cx.notify();
     }
-    fn render_tasks(
+    pub(super) fn render_tasks(
         &self,
         height: Pixels,
         p: &Palette,
@@ -461,7 +394,8 @@ impl AgentexApp {
                 .debug_selector(|| "activity-detail".into())
                 .max_h(height)
                 .overflow_y_scroll()
-                .p_2()
+                .px_1()
+                .pb_2()
                 .text_sm()
                 .child(self.task_row(t, 0, 0, None, p, cx))
                 .into_any_element();
@@ -483,7 +417,7 @@ impl AgentexApp {
                 .child(label.to_string())
                 .child(n.to_string())
         };
-        let mut list = v_flex().p_2().gap_0p5().text_sm();
+        let mut list = v_flex().px_1().pb_2().gap_0p5().text_sm();
         if tasks.is_empty() {
             list = list.child(
                 div()
@@ -761,7 +695,7 @@ mod tests {
     use agentex_core::tasks::{TaskInfo, TaskKind, TaskParent};
 
     #[test]
-    fn badge_label_counts_running_tasks_by_kind() {
+    fn the_cards_label_counts_running_tasks_by_kind() {
         let mut activity = Activity::default();
         assert_eq!(activity.label(), None);
 
@@ -800,19 +734,6 @@ mod tests {
         assert!(!can_stop(&task("shell-done", TaskKind::Shell, false, None)));
     }
 
-    #[test]
-    fn show_arrow_suppresses_when_popover_open_and_restores_on_close() {
-        let mut activity = Activity::default();
-        assert!(activity.show_arrow(false));
-        assert!(!activity.show_arrow(true));
-
-        activity.open = true;
-        assert!(!activity.show_arrow(false));
-        assert!(!activity.show_arrow(true));
-
-        activity.open = false;
-        assert!(activity.show_arrow(false));
-    }
     fn task(id: &str, kind: TaskKind, running: bool, parent: Option<&str>) -> TaskInfo {
         TaskInfo {
             id: id.into(),

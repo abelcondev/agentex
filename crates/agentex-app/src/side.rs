@@ -1,8 +1,8 @@
 //! The side pane on the right of the conversation: Files (the project tree
-//! and a preview), Terminal (the user's shell), Issues (the project's GitHub issues),
-//! Activity (how the project's tasks are going) and Notifications. An icon rail on the window's right edge, shown whether
-//! the pane is open or not, picks the tab; the open tab's key, the pane's
-//! close button and ⌘J close it.
+//! and a preview), Terminal (the user's shell), Issues (the project's GitHub
+//! issues) and Notifications. An icon rail on the window's right edge, shown
+//! whether the pane is open or not, picks the tab; the open tab's key, the
+//! pane's close button and ⌘J close it.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -30,7 +30,6 @@ pub(crate) enum SideTab {
     Files,
     Terminal,
     Issues,
-    Activity,
     Notifications,
 }
 
@@ -38,16 +37,12 @@ impl SideTab {
     /// The rail's groups, top to bottom, a hairline between them: the
     /// project's own files and shell, then the work around it.
     /// Notifications is pinned to the rail's foot.
-    const RAIL: [&[SideTab]; 2] = [
-        &[SideTab::Files, SideTab::Terminal],
-        &[SideTab::Issues, SideTab::Activity],
-    ];
+    const RAIL: [&[SideTab]; 2] = [&[SideTab::Files, SideTab::Terminal], &[SideTab::Issues]];
 
     fn icon(self) -> Lucide {
         match self {
             Self::Files => Lucide::FolderClosed,
             Self::Issues => Lucide::CircleDot,
-            Self::Activity => Lucide::Activity,
             Self::Terminal => Lucide::Terminal,
             Self::Notifications => Lucide::Bell,
         }
@@ -57,7 +52,6 @@ impl SideTab {
         match self {
             Self::Files => "Files",
             Self::Issues => "Issues",
-            Self::Activity => "Activity",
             Self::Terminal => "Terminal",
             Self::Notifications => "Notifications",
         }
@@ -300,8 +294,7 @@ impl AgentexApp {
                 let cwd = self.conv().cwd.clone();
                 self.side.terminals.get(&cwd, cx);
             }
-            // Its data follows the app's: see `sync_activity_tab`.
-            SideTab::Activity | SideTab::Notifications => {}
+            SideTab::Notifications => {}
         }
         cx.notify();
     }
@@ -510,7 +503,6 @@ impl AgentexApp {
                     (unread > 0).then(|| format!("{unread} unread"))
                 }
             }
-            SideTab::Activity => self.activity_tab.data.meta(),
         }
     }
 
@@ -534,7 +526,6 @@ impl AgentexApp {
                 let cwd = self.conv().cwd.clone();
                 self.side.terminals.get(&cwd, cx).into_any_element()
             }
-            SideTab::Activity => self.render_activity_tab(),
             SideTab::Notifications => self.render_notifications(&p, cx),
         };
         let expanded = self.side.expanded;
@@ -841,10 +832,21 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DrawerFit, EscInDrawer, build_tree, covered_width, drawer_fit, drawer_under_traffic_lights,
-        esc_in_drawer, fenced, visible_rows,
+        DrawerFit, EscInDrawer, SideTab, build_tree, covered_width, drawer_fit,
+        drawer_under_traffic_lights, esc_in_drawer, fenced, visible_rows,
     };
     use crate::composer::ICONS_ONLY_MIN;
+
+    #[test]
+    fn the_rail_has_the_panes_tabs_and_no_activity() {
+        let labels: Vec<&str> = SideTab::RAIL
+            .iter()
+            .flat_map(|group| group.iter())
+            .chain([&SideTab::Notifications])
+            .map(|tab| tab.label())
+            .collect();
+        assert_eq!(labels, ["Files", "Terminal", "Issues", "Notifications"]);
+    }
 
     #[test]
     fn esc_in_the_drawer_stops_a_running_turn_before_closing() {

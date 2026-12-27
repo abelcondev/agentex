@@ -104,7 +104,7 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
         assert_eq!(scroll.viewport_bounds().size.height, height);
         bottom(&t, cx);
 
-        // Activity badge and todo panel visibility preserve follow-at-bottom when pinned.
+        // Background card and todo panel visibility preserve follow-at-bottom when pinned.
         t.app.update(cx, |app, cx| {
             app.activity.tasks = vec![running_activity_task()];
             app.dispatch(
@@ -118,7 +118,7 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
             cx.notify();
         });
         t.draw(cx);
-        assert!(cx.debug_bounds("badge").is_some());
+        assert!(cx.debug_bounds("background-header").is_some());
         assert!(scroll.viewport_bounds().size.height < height);
         bottom(&t, cx);
         t.app.update(cx, |app, cx| {
@@ -127,7 +127,7 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
             cx.notify();
         });
         t.draw(cx);
-        assert!(cx.debug_bounds("badge").is_none());
+        assert!(cx.debug_bounds("background-header").is_none());
         assert_eq!(scroll.viewport_bounds().size.height, height);
         bottom(&t, cx);
 
@@ -164,7 +164,7 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
             cx.notify();
         });
         t.draw(cx);
-        assert!(cx.debug_bounds("badge").is_some());
+        assert!(cx.debug_bounds("background-header").is_some());
         assert!(scroll.viewport_bounds().size.height < height);
         assert_eq!(scroll.logical_scroll_top(), reading);
         t.app.update(cx, |app, cx| {
@@ -173,7 +173,7 @@ fn local_chat_follows_after_disk_and_parked_switches(cx: &mut TestAppContext) {
             cx.notify();
         });
         t.draw(cx);
-        assert!(cx.debug_bounds("badge").is_none());
+        assert!(cx.debug_bounds("background-header").is_none());
         assert_eq!(scroll.viewport_bounds().size.height, height);
         assert_eq!(scroll.logical_scroll_top(), reading);
 

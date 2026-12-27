@@ -1,7 +1,7 @@
 //! The project_status tool, offered only in a project's local chat (see
 //! [`crate::agent::Agent::local_read_only`]): a short summary of the
 //! project's tasks, for "how is it going?". The UI answers it from what its
-//! Activity tab shows ([`crate::agent::AgentEvent::ProjectStatus`]): nothing
+//! Worktrees card shows ([`crate::agent::AgentEvent::ProjectStatus`]): nothing
 //! is fetched, no other chat is read or written, and only the project the
 //! asking chat belongs to is in it.
 
@@ -19,7 +19,7 @@ pub fn spec() -> ToolSpec {
     ToolSpec {
         name: TOOL.into(),
         description: "\
-Read how this project's tasks are going, as the app's Activity tab shows it: what waits on the user (questions, permissions, plans, blocked tasks, pull requests with green checks), what is being worked on, and results, each with its model, branch, issue, pull request and last follow-up when known, and the task id follow_up_worktree takes. Use it when the user asks about the state of their tasks. Read-only and instant: it covers this project only, reads no other chat and asks GitHub nothing.
+Read how this project's tasks are going, as the Worktrees card over this chat's composer shows it: what waits on the user (questions, permissions, plans, blocked tasks, pull requests with green checks), what is being worked on, and results, each with its model, branch, issue, pull request and last follow-up when known, and the task id follow_up_worktree takes. Use it when the user asks about the state of their tasks. Read-only and instant: it covers this project only, reads no other chat and asks GitHub nothing.
 
 - Pull requests are as of the GitHub read time it gives. If it says that read failed or never happened, tell the user instead of presenting them as current.
 - Green checks are not permission to merge: only the user decides that.

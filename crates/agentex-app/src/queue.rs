@@ -116,6 +116,7 @@ impl AgentexApp {
         };
         let mut list = v_flex()
             .id(("follow-ups", conv.token))
+            .min_h(crate::composer_stack::LEAST_ROW)
             .max_h(px(160.))
             .overflow_y_scroll()
             .gap_1()

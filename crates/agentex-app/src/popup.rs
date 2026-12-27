@@ -209,6 +209,16 @@ pub(crate) struct PopupData {
     dismissed: Option<String>,
 }
 
+/// Which side of the composer the popup opens on, and its list's most
+/// height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Place {
+    /// Over it.
+    Over(Pixels),
+    /// Under it: on the home screen, where it sits mid-window.
+    Under(Pixels),
+}
+
 impl AgentexApp {
     /// Opens, filters or closes the popup for the composer's text.
     pub(crate) fn update_popup(&mut self, cx: &mut Context<Self>) {
@@ -375,16 +385,15 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// The popup over the composer, or nothing.
-    /// Above the composer, or under it on the home screen, where the
-    /// composer sits mid-window.
-    pub(crate) fn render_popup(&self, home: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The popup beside the composer, or nothing.
+    pub(crate) fn render_popup(&self, place: Place, cx: &mut Context<Self>) -> Option<AnyElement> {
         let popup = self.popup.as_ref().filter(|p| !p.entries.is_empty())?;
         let p = style::palette(cx);
         let slash = matches!(popup.trigger, Trigger::Slash(_));
+        let (Place::Over(tallest) | Place::Under(tallest)) = place;
         let mut list = v_flex()
             .id("composer-popup")
-            .max_h(px(if home { 240. } else { 320. }))
+            .max_h(tallest)
             .overflow_y_scroll()
             .track_scroll(&self.popup_data.scroll)
             .p_1();
@@ -462,14 +471,13 @@ impl AgentexApp {
         Some(
             v_flex()
                 .absolute()
+                // The stack's cards may be under it.
+                .occlude()
                 .left_0()
                 .right_0()
-                .map(|e| {
-                    if home {
-                        e.top_full().mt_2()
-                    } else {
-                        e.bottom_full().mb_2()
-                    }
+                .map(|e| match place {
+                    Place::Under(_) => e.top_full().mt_2(),
+                    Place::Over(_) => e.bottom_full().mb_2(),
                 })
                 // A menu: `overlay`, `radius-lg`, `shadow-overlay`.
                 .rounded(style::RADIUS_LG)

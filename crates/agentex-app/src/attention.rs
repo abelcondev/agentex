@@ -158,7 +158,7 @@ pub(crate) fn derive(s: Signals) -> Option<Status> {
     s.unread.filter(|s| *s == Status::Done)
 }
 
-/// Once seen, a decision stays in Activity but yields its sidebar slot
+/// Once seen, a decision stays in the Worktrees card but yields its sidebar slot
 /// to the underlying branch state. A turn paused on a card isn't working.
 fn sidebar_mark(mut s: Signals) -> Option<Status> {
     if s.unread.is_none() {

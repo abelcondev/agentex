@@ -4,6 +4,7 @@ mod activity;
 mod attention;
 mod cards;
 mod composer;
+mod composer_stack;
 mod continuation;
 mod conversation;
 mod draft;
@@ -23,6 +24,7 @@ mod project_activity;
 mod providers;
 mod publish;
 mod queue;
+mod reviewed;
 mod session_io;
 mod settings;
 mod side;
@@ -40,6 +42,7 @@ mod update;
 mod workspace;
 mod worktree;
 mod worktree_chat;
+mod worktrees_card;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -305,8 +308,9 @@ struct AgentexApp {
     window_drag: bool,
     activity: activity::Activity,
     side: side::SidePane,
-    /// The side pane's Activity tab.
-    activity_tab: project_activity::ActivityTab,
+    /// How the open Project chat's tasks are going, and the card that says it.
+    activity_cache: project_activity::ActivityCache,
+    worktrees_card: worktrees_card::WorktreesCard,
     /// The `/` or `@` popup over the composer.
     popup: Option<popup::Popup>,
     popup_data: popup::PopupData,
@@ -450,7 +454,8 @@ impl AgentexApp {
             window_drag: false,
             activity: Default::default(),
             side: Default::default(),
-            activity_tab: project_activity::ActivityTab::new(cx),
+            activity_cache: Default::default(),
+            worktrees_card: worktrees_card::WorktreesCard::new(cx),
             settings: None,
             status_card_id: 0,
             placeholder: "",
@@ -484,7 +489,7 @@ impl AgentexApp {
                     for id in resolved {
                         this.note_status(&id, id == this.conv().session_id, false);
                     }
-                    this.sync_activity_tab(cx);
+                    this.sync_composer_stack(cx);
                 }),
             ],
         };
@@ -1700,7 +1705,7 @@ impl AgentexApp {
             AgentEvent::ProjectStatus { reply } => {
                 // The asking chat's project, whichever chat is open.
                 if let Some(conv) = self.conversations.get(&token) {
-                    let _ = reply.send(self.project_activity(&conv.cwd).summary());
+                    let _ = reply.send(self.activity_for(&conv.cwd).summary());
                 }
             }
             AgentEvent::FollowUpWorktree { request, reply, .. } => {
@@ -2875,7 +2880,7 @@ impl Render for AgentexApp {
         h_flex()
             .track_focus(&self.root_focus)
             .key_context(APP_CONTEXT)
-            .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
+            .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop_or_fold(cx)))
             .on_action(cx.listener(|this, _: &CycleMode, _, cx| this.cycle_mode(cx)))
             .on_action(
                 cx.listener(|this, _: &NewSession, window, cx| this.open_local_chat(window, cx)),
