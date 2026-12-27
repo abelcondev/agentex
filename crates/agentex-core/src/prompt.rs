@@ -133,8 +133,7 @@ const NAMED: &str = "Pass the `model` and `effort` the user named, if given.";
 const CHOSEN: &str = "Pass the `model` and `effort` the user named, if given, unchanged. \
 Choose what they left open yourself, without asking, from the models start_worktree's description lists: \
 judge by the task's uncertainty and risk, not by how small it looks, and say why in `reason`. \
-If none stands out, leave out what the user didn't name. \
-Don't choose a model whose subscription is at 90% of a limit or more, as the reminders say.";
+If none stands out, leave out what the user didn't name.";
 
 /// [`LOCAL`] as a context section (starting with a blank line), for the
 /// main agent of the project's local chat: in its session context or first

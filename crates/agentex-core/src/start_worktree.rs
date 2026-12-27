@@ -243,7 +243,7 @@ fn family_version(f: &Family, id: &str) -> Option<Vec<u32>> {
 fn guide(candidates: &[Candidate]) -> String {
     let mut s = String::from(
         "\
-- `model` and `effort`: a model or effort the user names is passed as they named it, never replaced. Choose what they left open yourself, without asking, from what you know of the task, and say why in `reason`. The models to choose from (use any other only when the user names it):
+- `model` and `effort`: a model or effort the user names is passed as they named it, never replaced. Choose what they left open yourself, without asking, from what you know of the task, and say why in `reason`. Don't choose one whose subscription is at 90% of a limit or more, as the reminders with the user's messages say: take another and say so in `reason`. The models to choose from (use any other only when the user names it):
 ",
     );
     for c in candidates {
@@ -258,7 +258,6 @@ fn guide(candidates: &[Candidate]) -> String {
     s.push_str(
         "\
 - Judge by uncertainty and risk, not by how small the change looks. Effort: `medium` by default, `high` when there is doubt or risk. If no model stands out, leave out whatever the user didn't name: the chat starts on the model last used.
-- A model whose subscription is at 90% of a limit or more, as the reminders with the user's messages say, isn't one to choose by yourself: take another and say so in `reason`. One the user names is started as asked.
 - A model or effort that isn't available fails with the valid ones, and nothing is started; when retrying, copy a name from that list exactly.",
     );
     s
