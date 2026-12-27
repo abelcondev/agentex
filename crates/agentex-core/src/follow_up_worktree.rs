@@ -47,8 +47,8 @@ pub struct Request {
 }
 
 /// Where a delivery is. All but [`State::Queued`] are final, except that one
-/// just [`State::Delivered`] is corrected if its turn ends before the model
-/// has it ([`AgentEvent::PromptUntaken`]).
+/// just [`State::Delivered`] is corrected if its turn ends with no answer
+/// ([`AgentEvent::PromptUntaken`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -62,8 +62,8 @@ pub enum State {
     Removed,
     /// The user stopped the chat first.
     Stopped,
-    /// Its turn couldn't start, or the one before it failed and gave the
-    /// queue back.
+    /// Its turn failed before any answer, or the one before it did and gave
+    /// the queue back.
     Failed,
     /// The chat was deleted first.
     Deleted,

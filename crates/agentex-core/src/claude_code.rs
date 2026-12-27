@@ -1806,9 +1806,6 @@ impl Agent {
                 false
             }
         };
-        if self.claude.as_ref().is_some_and(|e| e.taken_back) {
-            self.prompt_refused();
-        }
         // A turn waits for the guides Claude Code has: any left were in a
         // process that is gone, and never ran.
         if let Some(e) = self.claude.as_mut() {
@@ -1960,16 +1957,6 @@ impl Agent {
             role: Role::User,
             content,
         });
-        self.untaken = None;
-        self.turn_prompts += 1;
-    }
-
-    /// The engine gave back or refused the prompt it was sent last: if that
-    /// was the user's, the model never got it.
-    pub(crate) fn prompt_refused(&mut self) {
-        if self.turn_prompts == 1 {
-            self.untaken = Some(crate::agent::Untaken::Failed);
-        }
     }
 
     async fn claude_code_turn(

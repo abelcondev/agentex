@@ -4560,6 +4560,9 @@ async fn a_queued_message_the_model_never_gets_is_said_to_be_untaken() {
     let cfg = ProviderConfig::new("cc", ApiKind::ClaudeCode, missing.to_str().unwrap(), "opus");
     let broken = Agent::new(cfg, dir.path().to_path_buf());
     assert_eq!(untaken(broken).await, Some(Untaken::Failed));
+    // It starts, and ends before it answers.
+    let dies = fake_claude(&dir, "#!/bin/sh\nread -r line\nexit 1\n");
+    assert_eq!(untaken(dies).await, Some(Untaken::Failed));
     // It refuses the prompt.
     let codex = TempDir::new();
     assert_eq!(untaken(fake_codex(&codex)).await, Some(Untaken::Failed));

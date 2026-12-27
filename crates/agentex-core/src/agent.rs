@@ -111,14 +111,15 @@ impl From<&str> for Prompt {
     }
 }
 
-/// Why a model didn't get a prompt ([`AgentEvent::PromptUntaken`]).
+/// Why no agent took up a prompt ([`AgentEvent::PromptUntaken`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Untaken {
     /// A UserPromptSubmit hook blocked it.
     Blocked,
     /// The user stopped the turn first.
     Stopped,
-    /// The turn couldn't start: its engine didn't, say.
+    /// The turn failed first: its engine didn't start, say, or the API
+    /// refused the request.
     Failed,
 }
 
@@ -278,7 +279,8 @@ pub enum AgentEvent {
         guided: bool,
     },
     /// The turn of `text`, sent with [`AgentEvent::FollowupSent`], ended
-    /// before its model got it: it isn't in the conversation.
+    /// with no answer at all. The conversation may have the message, but
+    /// no agent took it up.
     PromptUntaken {
         text: String,
         why: Untaken,
@@ -393,11 +395,8 @@ pub struct Agent {
     pub(crate) retell_full_access: bool,
     /// The same for the local chat's rules; see [`Agent::local_news`].
     retell_local: bool,
-    /// Why the last prompt isn't in the conversation; `None` once it is.
-    pub(crate) untaken: Option<Untaken>,
-    /// Prompts recorded in this turn: agentex adds its own after the
-    /// user's, such as what the project's checks said.
-    pub(crate) turn_prompts: u32,
+    /// Whether a UserPromptSubmit hook blocked the last prompt.
+    prompt_blocked: bool,
     /// Messages the user sent during the turn; they join it as guides.
     pub(crate) inbox: Option<Inbox>,
     /// The project's memory directory. Markdown writes there need no
@@ -516,8 +515,7 @@ impl Agent {
             update_reminder: None,
             retell_full_access: false,
             retell_local: false,
-            untaken: None,
-            turn_prompts: 0,
+            prompt_blocked: false,
             inbox: None,
             memory: None,
             claude: None,
@@ -956,8 +954,7 @@ impl Agent {
             text: prompt,
             images,
         } = prompt.into();
-        self.untaken = Some(Untaken::Failed);
-        self.turn_prompts = 0;
+        self.prompt_blocked = false;
         if let Some(r) = crate::keep_current::take_reminder_async(&self.cwd).await {
             self.update_reminder = Some(r);
         }
@@ -1025,7 +1022,7 @@ impl Agent {
             let _ = tx.send(AgentEvent::Notice(format!(
                 "Prompt blocked by a UserPromptSubmit hook: {reason}"
             )));
-            self.untaken = Some(Untaken::Blocked);
+            self.prompt_blocked = true;
             let _ = tx.send(AgentEvent::TurnEnded);
             return !cancel.is_cancelled();
         }
@@ -1087,7 +1084,6 @@ impl Agent {
             role: Role::User,
             content,
         });
-        self.untaken = None;
         let id = self.checkpoints.last().map_or(1, |c| c.id + 1);
         self.checkpoints
             .push(Checkpoint::new(id, &prompt, self.history.len() - 1));
@@ -1192,6 +1188,24 @@ impl Agent {
         if let Some(text) = self.local_news(false, false) {
             self.add_reminder(text);
         }
+    }
+
+    /// Why nothing came of the prompt of the turn that just ended, if so:
+    /// it failed or was stopped (not `ok`) with no answer after the first
+    /// `before` messages, whatever kept the engine or the API from it.
+    fn untaken(&self, before: usize, ok: bool, token: &CancellationToken) -> Option<Untaken> {
+        if self.prompt_blocked {
+            return Some(Untaken::Blocked);
+        }
+        // Compacted meanwhile, it is shorter: a model was at work.
+        let new = self.history.get(before..)?;
+        if ok || new.iter().any(|m| m.role == Role::Assistant) {
+            return None;
+        }
+        Some(match token.is_cancelled() {
+            true => Untaken::Stopped,
+            false => Untaken::Failed,
+        })
     }
 
     /// The task this session carries to a PR: its branch, and the commands
@@ -3077,12 +3091,11 @@ impl SessionHandle {
                     }
                     let ok = match prompt {
                         Some(p) => {
+                            let before = agent.history.len();
                             let ok = agent.run_turn(p, ev_tx, &token).await;
-                            if let (Some(why), Some(text)) = (agent.untaken.take(), queued) {
-                                let why = match token.is_cancelled() {
-                                    true => Untaken::Stopped,
-                                    false => why,
-                                };
+                            if let Some(text) = queued
+                                && let Some(why) = agent.untaken(before, ok, &token)
+                            {
                                 let _ = ev_tx.send(AgentEvent::PromptUntaken { text, why });
                             }
                             ok

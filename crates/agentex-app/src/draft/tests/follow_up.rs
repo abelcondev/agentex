@@ -696,6 +696,8 @@ fn a_pull_request_conflict_is_resolved_by_the_tasks_own_chat(cx: &mut TestAppCon
     let a = Project::new(&t.home, &["login-12"]);
     let mut task = session::Session::load(&a.tasks[0]).unwrap();
     task.mode = Mode::Bypass;
+    // Not the provider of the config file the tests share, which has no URL.
+    task.provider = "scripted".into();
     task.model = "task-model".into();
     task.effort = Some("high".into());
     task.save().unwrap();
@@ -730,7 +732,11 @@ fn a_pull_request_conflict_is_resolved_by_the_tasks_own_chat(cx: &mut TestAppCon
         }
     });
     t.app.update(cx, |app, _| {
-        app.config.providers.get_mut("mock").unwrap().base_url = url;
+        let providers = &mut app.config.providers;
+        providers.get_mut("mock").unwrap().base_url = url;
+        let mut scripted = providers["mock"].clone();
+        scripted.name = "scripted".into();
+        providers.insert("scripted".into(), scripted);
     });
     t.list(&[&a], cx);
     let key = crate::worktree::path_key(&a.main);

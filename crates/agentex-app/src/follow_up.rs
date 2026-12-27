@@ -189,10 +189,35 @@ impl FollowUps {
         self.holds.insert(task.to_string(), Instant::now());
     }
 
-    /// Chat `from` goes on as session `to`, and so does the user's stop.
+    /// Chat `from` goes on as session `to`, with its deliveries and the
+    /// user's stop.
     pub(crate) fn forked(&mut self, from: &str, to: &str) {
+        self.carry_hold(from, to);
+        let mut moved = Vec::new();
+        for r in self.records.iter_mut().filter(|r| r.task == from) {
+            r.task = to.to_string();
+            moved.push(r.clone());
+        }
+        for r in moved {
+            self.save(&r);
+        }
+    }
+
+    /// The user's stop of chat `from` holds for `to`, which takes its place.
+    pub(crate) fn carry_hold(&mut self, from: &str, to: &str) {
         if let Some(at) = self.holds.get(from).copied() {
             self.holds.insert(to.to_string(), at);
+        }
+    }
+
+    /// Delivery `id` ended because the user stopped its chat, which holds
+    /// it. A stop already noted keeps its time: they may have asked for this
+    /// again since.
+    fn stopped(&mut self, id: &str) {
+        let Some(r) = self.get(id) else { return };
+        if !self.held(&r.task, r.asked) {
+            let task = r.task.clone();
+            self.hold(&task);
         }
     }
 
@@ -551,8 +576,12 @@ impl AgentexApp {
     /// Opens a saved chat without showing it, as it was left: its model,
     /// mode, conversation and unsent draft.
     fn park_saved(&mut self, saved: Session, cx: &mut Context<Self>) -> Result<(), String> {
-        let provider = self
-            .config
+        // As for a new worktree chat: the file may have changed.
+        let config = Config::load()
+            .ok()
+            .filter(|c| c.provider(Some(&saved.provider)).is_ok())
+            .unwrap_or_else(|| self.config.clone());
+        let provider = config
             .provider(Some(&saved.provider))
             .map_err(|_| {
                 format!(
@@ -560,7 +589,7 @@ impl AgentexApp {
                     saved.provider
                 )
             })?;
-        let provider = slash::resumed_provider(&self.config, &saved, &provider);
+        let provider = slash::resumed_provider(&config, &saved, &provider);
         let agent = Agent::resume(saved, provider.clone());
         let items = items_from_history(&agent.history, &agent.checkpoint_marks(), &agent.cwd, cx);
         let (todos, usage, context_tokens) =
@@ -661,8 +690,8 @@ impl AgentexApp {
         }
     }
 
-    /// A message's turn ended before its model had it: a follow-up wasn't
-    /// delivered after all.
+    /// A message's turn ended with no answer: a follow-up wasn't delivered
+    /// after all.
     pub(crate) fn follow_up_untaken(&mut self, text: &str, why: Untaken) {
         let state = match why {
             Untaken::Blocked => State::Blocked,
@@ -670,6 +699,9 @@ impl AgentexApp {
             Untaken::Failed => State::Failed,
         };
         if let Some((id, _)) = follow::parse_message(text) {
+            if state == State::Stopped {
+                self.follow_ups.stopped(id);
+            }
             self.follow_ups.change(id, State::Delivered, state);
         }
     }
@@ -685,8 +717,6 @@ impl AgentexApp {
             return true;
         };
         let deleting = self.ending.contains(&conv.cwd);
-        // The stop held the chat from when the user asked for it: they may
-        // have asked for this again since.
         let state = if conv.stopping || deleting {
             State::Stopped
         } else {
@@ -696,6 +726,9 @@ impl AgentexApp {
             "Follow-up from Project chat. {}.\n{instruction}",
             state.label()
         )));
+        if state == State::Stopped {
+            self.follow_ups.stopped(id);
+        }
         self.follow_ups.settle(id, state);
         true
     }
@@ -818,7 +851,8 @@ impl AgentexApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        FollowUps, MAX_RECORDS, Miss, PathBuf, Record, State, Target, Task, pick, read, session,
+        FollowUps, Instant, MAX_RECORDS, Miss, PathBuf, Record, State, Target, Task, pick, read,
+        session,
     };
 
     fn task(id: &str, title: &str, branch: &str) -> Task {
@@ -896,11 +930,6 @@ mod tests {
         // The first end stands.
         all.settle("a", State::Stopped);
         all.settle("b", State::Removed);
-        // A stop goes with a chat that is forked.
-        all.hold("t");
-        all.forked("t", "t2");
-        all.forked("other", "t3");
-        assert!(all.held("t2", None) && !all.held("t3", None));
         assert!(!std::fs::read_to_string(&file).unwrap().contains("private"));
 
         let mut again = FollowUps::load_from(file.clone());
@@ -909,6 +938,16 @@ mod tests {
         assert_eq!(state(&again, "b"), State::Removed);
         assert_eq!(state(&again, "c"), State::Closed);
         assert_eq!(again.last_to("t").unwrap().id, "c");
+
+        // A chat that is forked takes them along, and the user's stop.
+        again.hold("t");
+        again.forked("t", "t2");
+        assert!(again.held("t2", None) && again.last_to("t").is_none());
+        assert_eq!(read(&file).last().unwrap().task, "t2");
+        // A stop noted already keeps its time.
+        let asked = Some(Instant::now());
+        again.stopped("c");
+        assert!(!again.held("t2", asked));
 
         for n in 0..MAX_RECORDS {
             again.add(record(&n.to_string()));
