@@ -649,7 +649,7 @@ impl AgentexApp {
                 self.session_io.cancel_open();
                 if self.settings.take().is_some() {
                     let cur = self.conv().session_id.clone();
-                    self.notifications.mark_read(&cur);
+                    self.notifications.mark_open_read(&cur, false);
                 }
                 self.unhide_project(&cwd, cx);
                 self.input.update(cx, |s, cx| s.focus(window, cx));
@@ -674,7 +674,10 @@ impl AgentexApp {
             let archived = write_archived(&archived_file(), &self.conv().session_id, true);
             self.workspace.set_archived(archived);
         }
+        let old = self.conv().session_id.clone();
         self.reset(None, cx);
+        let new = self.conv().session_id.clone();
+        self.follow_ups.carry_hold(&old, &new);
     }
 
     /// Opens a session from the sidebar, remembering the current one for Back.
@@ -692,7 +695,7 @@ impl AgentexApp {
     pub(crate) fn open_from_list(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.settings.take().is_some() {
             let cur = self.conv().session_id.clone();
-            self.notifications.mark_read(&cur);
+            self.notifications.mark_open_read(&cur, false);
             cx.notify();
         }
         self.go_to_session(id, cx)
@@ -714,7 +717,7 @@ impl AgentexApp {
             self.unhide_project(&target, cx);
             if self.settings.take().is_some() {
                 let cur = self.conv().session_id.clone();
-                self.notifications.mark_read(&cur);
+                self.notifications.mark_open_read(&cur, false);
             }
             self.input.update(cx, |s, cx| s.focus(window, cx));
             cx.notify();
@@ -885,6 +888,7 @@ impl AgentexApp {
         self.session_io.forget(id);
         self.workspace.forget_task(id);
         self.notifications.forget(id);
+        self.follow_ups.forget_task(id);
         self.drafts.remove(&DraftKey::Chat(id.to_string()));
         if self.workspace.archived().contains(id) {
             let archived = write_archived(&archived_file(), id, false);
@@ -1051,6 +1055,7 @@ impl AgentexApp {
         self.session_io.forget(id);
         self.workspace.forget_task(id);
         self.notifications.forget(id);
+        self.follow_ups.forget_task(id);
         self.drafts.remove(&DraftKey::Chat(id.to_string()));
         if self
             .renaming
@@ -1352,13 +1357,8 @@ impl AgentexApp {
         (Some(sidebar), local_selected)
     }
 
-    /// Whether a task in the project `key` needs the user, or ended unseen:
-    /// its local chat or one of its worktrees' agents.
-    fn project_needs_you(&self, all: &Sections<'_>, key: &Path) -> bool {
-        let needs = |meta: &SessionMeta| {
-            self.status_at(&meta.id, Some(&meta.cwd))
-                .is_some_and(|s| s.needs_user() || s == Status::Done)
-        };
+    /// Unread notices across the local chat and its worktrees.
+    pub(crate) fn project_has_unread(&self, all: &Sections<'_>, key: &Path) -> bool {
         all.projects
             .iter()
             .filter(|p| p.key == key)
@@ -1369,7 +1369,7 @@ impl AgentexApp {
                     .filter(|g| g.key == key)
                     .flat_map(|g| g.rows.iter().map(|r| r.meta)),
             )
-            .any(needs)
+            .any(|meta| self.notifications.unread(&meta.id).is_some())
     }
 
     /// The project switcher on top of the sidebar: a `raised` key with the
@@ -1409,18 +1409,18 @@ impl AgentexApp {
             (None, 0) => None,
             (None, n) => Some(plural(n)),
         };
-        let others_need_you = all
+        let others_unread = all
             .projects
             .iter()
             .filter(|row| row.key != active)
-            .any(|row| self.project_needs_you(all, &row.key));
-        // The menu's projects: monogram, name, whether one needs the user.
+            .any(|row| self.project_has_unread(all, &row.key));
+        // The menu's projects: monogram, name, whether one has unread notices.
         let projects: Vec<(PathBuf, String, bool, bool)> = all
             .projects
             .iter()
             .map(|row| {
                 let current = row.key == active;
-                let needs = !current && self.project_needs_you(all, &row.key);
+                let needs = !current && self.project_has_unread(all, &row.key);
                 (row.cwd.clone(), folder_name(&row.cwd), current, needs)
             })
             .collect();
@@ -1455,7 +1455,7 @@ impl AgentexApp {
                             .child(div().min_w_0().truncate().child(caption))
                     })),
             )
-            .when(others_need_you, |d| d.child(needs_mark(p)))
+            .when(others_unread, |d| d.child(needs_mark(p)))
             .child(
                 Icon::new(IconName::ChevronsUpDown)
                     .small()
@@ -1553,7 +1553,7 @@ impl AgentexApp {
             // The draft already works on it: just back to its composer.
             if self.settings.take().is_some() {
                 let cur = self.conv().session_id.clone();
-                self.notifications.mark_read(&cur);
+                self.notifications.mark_open_read(&cur, false);
             }
             // As after any switch: a drawer over the whole panel would hide it.
             self.reveal_conversation = true;
@@ -1713,7 +1713,7 @@ impl AgentexApp {
     ) -> AnyElement {
         let group = SharedString::from(format!("project-{ix}"));
         let local = project.local;
-        let status = local.and_then(|meta| self.status_at(&meta.id, Some(&meta.cwd)));
+        let status = local.and_then(|meta| self.sidebar_status(&meta.id, &meta.cwd));
         let unread = local.is_some_and(|meta| self.notifications.unread(&meta.id).is_some());
         // A git checkout's local chat doesn't edit unless the project lets it.
         let git = self
@@ -1868,7 +1868,7 @@ impl AgentexApp {
         }
         let id = meta.id.clone();
         let selected = meta.id == self.conv().session_id && self.settings.is_none();
-        let status = self.status_at(&meta.id, Some(&meta.cwd));
+        let status = self.sidebar_status(&meta.id, &meta.cwd);
         let pr = self.pr_for(&meta.cwd);
         let unread = self.notifications.unread(&meta.id).is_some();
         let linked = self.workspace.worktrees().linked(&meta.cwd);
@@ -1903,7 +1903,6 @@ impl AgentexApp {
         } else {
             worktree_mark(status, pr.map(|pr| pr.state), p)
         };
-        let needs = !ending && status.is_some_and(|s| s.needs_user());
         let state = if ending {
             "Deleting…".to_string()
         } else {
@@ -1937,9 +1936,7 @@ impl AgentexApp {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .when(unread || needs, |d| {
-                        d.text_color(p.ink).font_weight(style::EMPHASIS)
-                    })
+                    .when(unread, |d| d.text_color(p.ink).font_weight(style::EMPHASIS))
                     .child(label),
             )
             .child(

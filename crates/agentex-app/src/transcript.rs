@@ -401,8 +401,9 @@ pub(crate) enum Row {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DisplayRow {
     Row(Row),
-    /// Worktree card emitted at the end of the turn that started it,
-    /// storing the `Item::Tool` index that produced it.
+    /// Card of a worktree chat emitted at the end of the turn that started
+    /// it or sent it a follow-up, storing the `Item::Tool` index that
+    /// produced it.
     WorktreeCard(usize),
     /// The "Working…" spinner row while the turn is running with no tool in flight.
     Working,
@@ -737,7 +738,9 @@ fn build_turns(
 
 fn append_worktree_cards(items: &[Item], range: Range<usize>, out: &mut Vec<DisplayRow>) {
     for ix in range {
-        if crate::worktree_chat::started_by(&items[ix]).is_some() {
+        if crate::worktree_chat::started_by(&items[ix]).is_some()
+            || crate::follow_up::sent_by(&items[ix]).is_some()
+        {
             out.push(DisplayRow::WorktreeCard(ix));
         }
     }
@@ -875,6 +878,7 @@ fn tool_verb(name: &str, done: bool) -> &str {
         "web_search" => ("Searched the web", "Searching the web"),
         "todo_write" => ("Updated todos", "Updating todos"),
         "project_status" => ("Read project status", "Reading project status"),
+        "follow_up_worktree" => ("Sent a follow-up", "Sending a follow-up"),
         tools::AGENT_TOOL => ("Agent", "Agent"),
         "skill" => ("Used skill", "Using skill"),
         "ask_user_question" => ("Asked", "Asking"),
@@ -921,6 +925,8 @@ impl AgentexApp {
                     .and_then(crate::worktree_chat::started_by)
                 {
                     self.render_worktree_card(ix, started, cx)
+                } else if let Some(sent) = conv.items.get(ix).and_then(crate::follow_up::sent_by) {
+                    self.render_follow_up_card(ix, sent, cx)
                 } else {
                     div().into_any_element()
                 }
@@ -1491,12 +1497,20 @@ impl AgentexApp {
         let group = SharedString::from(format!("user-{ix}"));
         let id = checkpoint.filter(|_| !self.conv().running);
         let menu = id.filter(|id| self.conv().rewind_menu == Some(*id));
+        // One the local chat sent shows who sent it, and its instruction
+        // alone.
+        let follow_up = agentex_core::follow_up_worktree::parse_message(text)
+            .map(|(id, instruction)| (id.to_string(), SharedString::from(instruction.to_string())));
+        let text = follow_up.as_ref().map_or(text, |(_, text)| text);
         let copy = text.to_string();
         v_flex()
             .w_full()
             .items_end()
             .gap_1()
             .group(group.clone())
+            .when_some(follow_up.as_ref(), |col, (id, _)| {
+                col.child(self.follow_up_caption(id, p))
+            })
             .when(!images.is_empty(), |col| {
                 col.child(
                     h_flex()

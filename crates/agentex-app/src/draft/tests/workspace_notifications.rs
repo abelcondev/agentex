@@ -156,3 +156,56 @@ fn unread_indicators_and_background_completion_update_bell_and_clear_on_open(
         assert_eq!(app.notifications.unread(&active), None);
     });
 }
+
+#[gpui_kit::test]
+fn reading_a_request_only_clears_the_sidebar(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let task = t.saved_chat(cx);
+    let other = t.saved_chat(cx);
+    t.go(&task, cx);
+    let token = t.app.update(cx, |app, cx| {
+        let token = app.conv().token;
+        app.dispatch(token, AgentEvent::TurnStarted, cx);
+        token
+    });
+    t.go(&other, cx);
+    let (request, mut reply) = permission();
+    t.app.update(cx, |app, cx| {
+        app.dispatch(token, request, cx);
+        let cwd = &app.parked(&task).unwrap().cwd;
+        assert_eq!(app.sidebar_status(&task, cwd), Some(Status::Question));
+    });
+    t.go(&task, cx);
+    t.go(&other, cx);
+    t.app.update(cx, |app, cx| {
+        for _ in 0..3 {
+            app.note_status(&task, false, false);
+            assert_eq!(app.notifications.unread(&task), None);
+            let c = app.parked(&task).unwrap();
+            assert!(c.has_card());
+            assert_eq!(app.sidebar_status(&task, &c.cwd), None);
+            assert_eq!(app.status(&task), Some(Status::Question));
+        }
+        assert_eq!(app.notification_counts(), (1, 0));
+        assert!(matches!(
+            reply.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        // Another permission arrives before the next refresh sees an idle state.
+        drop(reply);
+        let (next, receiver) = permission();
+        app.dispatch(token, next, cx);
+        assert_eq!(app.notifications.unread(&task), Some(Status::Question));
+        drop(receiver);
+    });
+    t.draw(cx);
+    t.app.read_with(cx, |app, _| {
+        assert_eq!(app.notifications.unread(&task), None);
+        assert_eq!(app.status(&task), Some(Status::Working));
+        assert!(!app.parked(&task).unwrap().has_card());
+    });
+    t.draw(cx);
+    t.app
+        .read_with(cx, |app, _| assert_eq!(app.notification_counts(), (0, 0)));
+}

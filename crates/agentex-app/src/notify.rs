@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use agentex_core::config::Sounds;
 
-use crate::attention::{Card, HOLD_MAX, Pr, PrCache, Signals, Status, TurnEnd, derive};
+use crate::attention::{HOLD_MAX, Pr, PrCache, Status, TurnEnd};
 
 /// Notices kept in the inbox; older ones drop off.
 const MAX_NOTICES: usize = 50;
@@ -287,19 +287,13 @@ impl Notifications {
         self.inbox.clear();
     }
 
-    /// The open conversation is in view again: drop any held notice if visible
-    /// and mark its inbox notice read when Settings is not covering it.
+    /// Only a visible conversation consumes a held or unread notice.
     pub(crate) fn mark_open_read(&mut self, session_id: &str, settings_open: bool) -> bool {
-        if self.seen(true, settings_open) {
-            self.held.remove(session_id);
+        if !self.seen(true, settings_open) {
+            return false;
         }
-        !settings_open && self.mark_read(session_id)
-    }
-
-    /// Marks `session_id` read and drops any held notice when switching to it.
-    pub(crate) fn mark_opened(&mut self, session_id: &str) {
-        self.mark_read(session_id);
         self.held.remove(session_id);
+        self.mark_read(session_id)
     }
 
     pub(crate) fn turn_end(&self, id: &str) -> Option<TurnEnd> {
@@ -350,24 +344,10 @@ impl Notifications {
         self.held.keys().cloned().collect()
     }
 
-    pub(crate) fn status_from_signals(
-        &self,
-        id: &str,
-        running: bool,
-        card: Option<Card>,
-        branch: Option<(&Path, &str)>,
-        main_conflict: bool,
-    ) -> Option<Status> {
-        derive(Signals {
-            running,
-            card,
-            turn_end: self.turn_ends.get(id).copied(),
-            unread: self.inbox.unread(id) == Some(Status::Done),
-            pr: branch
-                .and_then(|(r, b)| self.prs.get(r, b))
-                .map(|p| p.state),
-            main_conflict,
-        })
+    /// A new request can have the same status as its predecessor.
+    /// Only actual arrivals reset deduplication, never a PR refresh.
+    pub(crate) fn new_request(&mut self, id: &str) {
+        self.attention.remove(id);
     }
 
     /// Notes a task's current status. When it transitions into a state that
@@ -385,6 +365,10 @@ impl Notifications {
         now_ms: u64,
     ) -> bool {
         let before = self.attention.insert(id.to_string(), now).flatten();
+        if now != before && matches!(before, Some(Status::Question | Status::Plan)) {
+            // A request can be resolved without opening this conversation.
+            self.mark_read(id);
+        }
         if now == before || quiet {
             return false;
         }
@@ -572,6 +556,7 @@ mod tests {
         );
         assert_eq!(n.unread("a"), Some(Status::Done));
 
+        assert!(!n.mark_open_read("a", false));
         // While Settings covers the conversation, mark_open_read leaves it unread.
         n.set_window_active(true);
         assert!(!n.mark_open_read("a", true));

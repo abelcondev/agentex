@@ -68,6 +68,10 @@ impl AgentexApp {
         // A concurrent pop wins. Never enqueue another copy.
         if conv.session.edit_pending(id, text) {
             draft.content = Some(content);
+            // What it says now is the user's word as of now.
+            if let Some(at) = conv.asked_queued.get_mut(&id) {
+                *at = std::time::Instant::now();
+            }
         }
         conv.editing = None;
         cx.notify();
@@ -77,8 +81,11 @@ impl AgentexApp {
         let conv = self.conv_mut();
         // If the agent's engine has it, the row stays until the engine says
         // whether it gave it back or the agent had taken it.
-        if conv.session.remove_pending(id).is_some() {
-            conv.take_pending(id);
+        if conv.session.remove_pending(id).is_some()
+            && let Some(draft) = conv.take_pending(id)
+        {
+            let task = conv.session_id.clone();
+            self.follow_up_removed(&task, &draft);
         }
         cx.notify();
     }
@@ -141,14 +148,17 @@ impl AgentexApp {
         for (index, (id, draft)) in conv.pending_attachments.iter().enumerate() {
             let id = *id;
             let removing = conv.session.removing_pending(id);
-            let label = match removing {
-                true => "Removing…".to_string(),
-                false => format!("Pending {}", index + 1),
+            // From the local chat: its words can be taken out, not changed.
+            let follow_up = follow_up::queued_instruction(draft);
+            let label = match (removing, &follow_up) {
+                (true, _) => "Removing…".to_string(),
+                (false, Some(_)) => "From Project chat · Queued".to_string(),
+                (false, None) => format!("Pending {}", index + 1),
             };
             let mut row = h_flex()
                 .flex_none()
                 .gap_2()
-                .child(div().text_color(p.muted).child(label));
+                .child(div().flex_none().text_color(p.muted).child(label));
             if let Some((_, editor)) = conv.editing.as_ref().filter(|(key, _)| *key == id) {
                 row = row
                     .child(div().flex_1().min_w_0().child(Textarea::new(editor)))
@@ -167,16 +177,25 @@ impl AgentexApp {
                     );
             } else {
                 row = row
-                    .child(summary(draft))
-                    .child(
-                        Button::new(("edit", id))
-                            .small()
-                            .label("Edit")
-                            .disabled(conv.editing.is_some() || conv.stopping || removing)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.edit_queued(id, window, cx)
-                            })),
-                    )
+                    .child(match &follow_up {
+                        Some(instruction) => div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(instruction.clone()),
+                        None => summary(draft),
+                    })
+                    .when(follow_up.is_none(), |row| {
+                        row.child(
+                            Button::new(("edit", id))
+                                .small()
+                                .label("Edit")
+                                .disabled(conv.editing.is_some() || conv.stopping || removing)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.edit_queued(id, window, cx)
+                                })),
+                        )
+                    })
                     .child(
                         Button::new(("remove", id))
                             .small()

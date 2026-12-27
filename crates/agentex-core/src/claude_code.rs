@@ -584,6 +584,8 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
             crate::bridge::START_WORKTREE.into(),
             crate::bridge::PROJECT_STATUS.into(),
         ]);
+        // follow_up_worktree isn't there: Claude Code asks for each call,
+        // and agentex answers by the user's rules, without a card.
     }
     let model = options.model.trim();
     if !model.is_empty() && model != "default" {
@@ -3156,7 +3158,7 @@ mod tests {
         assert_eq!(task.claude_task_reminder(), None);
         assert_eq!(task.claude_carried_conversation(), None);
         // The local chat hears its rules instead.
-        let mut local = Agent::new(claude, main_dir);
+        let mut local = Agent::new(claude, main_dir.clone());
         assert_eq!(local.claude_task_reminder(), None);
         let rules = local.local_news(false, false).unwrap();
         assert!(rules.contains("Project chat") && rules.contains("start_worktree"));
@@ -3169,6 +3171,16 @@ mod tests {
         local.record_reminder(Some(rules));
         local.engine_session = Some("cc-1".into());
         assert_eq!(local.local_news(false, false), None);
+        // A chat told the rules before follow_up_worktree, which ruled it
+        // out, hears today's once.
+        let mut old = Agent::new(local.provider.clone(), main_dir);
+        let rules = old.local_news(false, false).unwrap();
+        assert!(rules.contains("follow_up_worktree"), "{rules}");
+        old.record_prompt("go", &[]);
+        old.record_reminder(Some(rules.replace("follow_up_worktree", "another chat")));
+        let again = old.local_news(false, false).unwrap();
+        old.record_reminder(Some(again));
+        assert_eq!(old.local_news(false, false), None);
         // Unless the engine may have lost it.
         local.retell_reminders();
         assert!(local.local_news(false, false).is_some());
@@ -3260,8 +3272,43 @@ mod tests {
             == [
                 "--allowedTools",
                 crate::bridge::START_WORKTREE,
-                crate::bridge::PROJECT_STATUS
+                crate::bridge::PROJECT_STATUS,
             ]));
+        assert!(!a.iter().any(|x| x == crate::bridge::FOLLOW_UP_WORKTREE));
+    }
+
+    #[tokio::test]
+    async fn a_rule_can_keep_the_project_chat_from_following_up() {
+        let dir = std::env::temp_dir().join(format!("agentex-deny-claude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (main_dir, _) = crate::worktree::task_fixture(&dir);
+        let claude = crate::config::ProviderConfig::new(
+            "claude-code",
+            crate::config::ApiKind::ClaudeCode,
+            "claude",
+            "opus",
+        );
+        let mut local = Agent::new(claude, main_dir);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let req = json!({
+            "tool_name": crate::bridge::FOLLOW_UP_WORKTREE,
+            "tool_use_id": "t1",
+            "input": { "issue": 1, "instruction": "Merge main" },
+        });
+        for mode in [Mode::Default, Mode::Plan, Mode::Bypass] {
+            for (deny, answer) in [(&[][..], "allow"), (&["follow_up_worktree"][..], "deny")] {
+                local.set_mode(mode);
+                local.permissions =
+                    crate::permissions::Permissions::from_lists(&[], deny, &[]).unwrap();
+                let said = local
+                    .claude_permission(&req, &tx, &CancellationToken::new())
+                    .await;
+                assert_eq!(said["behavior"], answer, "{mode:?}: {said}");
+            }
+        }
+        // No card in any of them.
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3284,6 +3331,10 @@ mod tests {
         assert_eq!(
             translate(crate::bridge::PROJECT_STATUS, &json!({})).0,
             "project_status"
+        );
+        assert_eq!(
+            translate(crate::bridge::FOLLOW_UP_WORKTREE, &json!({ "issue": 1 })),
+            ("follow_up_worktree".into(), json!({ "issue": 1 }))
         );
     }
 
@@ -3446,7 +3497,7 @@ mod tests {
         assert_eq!(r["behavior"], "deny");
         // The local chat runs commands and refuses edits, with no card, in
         // every mode.
-        let mut local = Agent::new(claude, main_dir);
+        let mut local = Agent::new(claude, main_dir.clone());
         for mode in Mode::ALL {
             local.set_mode(mode);
             for cmd in [

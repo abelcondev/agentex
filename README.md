@@ -125,8 +125,8 @@ about destructive commands outside Full access.
 The model hears these rules once, with its first prompt. A folder can also become
 a repository during the chat (`git init` and a first commit): the turn that does
 it finishes as it began, and the next prompt makes it Project chat, with the
-rules and the `start_worktree` and `project_status` tools, in the same
-conversation. Handing work off
+rules and the `start_worktree`, `project_status` and `follow_up_worktree` tools,
+in the same conversation. Handing work off
 needs the project on GitHub: without it the agent says so, and creates or
 publishes a repository only if you ask. Antigravity ends its
 prompt at every refused call, and its permission replies carry no text, so
@@ -148,8 +148,8 @@ off the same way. Of the strong models you have enabled (the newest Claude
 Opus, GPT Astra and Gemini Neon), the agent picks the one that suits the task,
 and an effort, and the card says why; a model or effort you name is used as
 is, and other models only when you name them. The worktree chat runs in the
-background; a card in Project chat opens it. Project chat doesn't
-message or watch it afterwards. The tool is offered only in
+background; a card in Project chat opens it. Project chat doesn't watch it
+afterwards. The tool is offered only in
 Project chat, on every engine: Claude Code and Antigravity reach it
 through a small MCP server agentex serves on `127.0.0.1` at a secret path.
 
@@ -159,6 +159,23 @@ that project, as a short text. It only reads: it asks the app, not the
 tasks' chats or GitHub, and never sees another project. It runs in every
 mode without asking; a deny rule still refuses it. The CLI has no app to
 answer it, so it fails there.
+
+Asked to change a task already handed off ("tell #12 to resolve its conflicts
+with main"), Project chat's agent sends that one instruction to the task's
+chat with `follow_up_worktree`, offered the same way. The task is named by its
+id, issue or branch; if that fits none or several of the project's tasks,
+or one archived in History, nothing is sent. The chat gets the
+instruction, not Project chat's conversation, as a message marked "From
+Project chat". It keeps its own worktree, model, conversation and
+permissions. If it is working, the message waits in its queue; if it is idle,
+it starts on it. A follow-up approves nothing: a permission, question or
+plan the task waits on is still yours to answer there, and so are merges,
+releases and destructive actions. Both chats show whether it is queued, was
+delivered, or why it wasn't. "Delivered" means the task's agent took it, not that
+it finished: Project chat isn't told when it does. The same request isn't
+sent twice, and once you stop the task or remove the message from its queue, it
+isn't sent again unless you ask again. The queue doesn't outlive the app:
+what was still waiting when agentex closed is shown as not delivered.
 
 A prompt can also allow the tool for the rest of the session, or always
 allow matching calls in this project (which saves a rule, see

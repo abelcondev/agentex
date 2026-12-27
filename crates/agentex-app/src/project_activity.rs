@@ -94,6 +94,9 @@ pub(crate) struct ActivityTask {
     pub(crate) branch: Option<String>,
     pub(crate) issue: Option<u64>,
     pub(crate) pr: Option<ActivityPr>,
+    /// The last follow-up the local chat sent it, for the tool only: its id
+    /// and where it is.
+    pub(crate) follow_up: Option<String>,
 }
 
 impl ActivityTask {
@@ -121,7 +124,7 @@ pub(crate) struct ProjectActivity {
 }
 
 /// `text` on one line, `max` characters at most.
-fn short(text: &str, max: usize) -> String {
+pub(crate) fn short(text: &str, max: usize) -> String {
     let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if line.chars().count() <= max {
         return line;
@@ -203,6 +206,8 @@ impl ProjectActivity {
                 facts.extend(t.issue.map(|n| format!("issue #{n}")));
                 facts.extend(t.branch.as_ref().map(|b| format!("branch {b}")));
                 facts.extend(t.model.clone());
+                facts.extend(t.follow_up.clone());
+                facts.push(format!("task {}", t.session_id));
                 out.push_str(&format!(
                     "- {}: {}\n",
                     short(&t.title, MAX_TITLE),
@@ -334,6 +339,10 @@ impl AgentexApp {
             issue: self.task_issue(meta),
             branch,
             pr: known.map(|pr| ActivityPr::new(pr, stale)),
+            follow_up: self
+                .follow_ups
+                .last_to(id)
+                .map(|r| format!("last follow-up {}: {}", r.id, r.state.label())),
         }
     }
 
@@ -351,6 +360,7 @@ impl AgentexApp {
         self.workspace.revision().hash(&mut h);
         self.notifications.revision().hash(&mut h);
         self.main_sync.revision().hash(&mut h);
+        self.follow_ups.revision().hash(&mut h);
         for c in self.conversations() {
             c.session_id.hash(&mut h);
             c.running.hash(&mut h);
@@ -407,7 +417,7 @@ impl AgentexApp {
     /// Opens a task picked in the side pane.
     pub(crate) fn open_from_side(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.open_from_list(id, cx);
-        self.notifications.mark_read(id);
+        self.notifications.mark_open_read(id, false);
         // A drawer over the whole panel would hide the task it opened;
         // beside it, the keys go to that task's composer.
         if self.drawer_fit(window) == Some(side::DrawerFit::Over) {
@@ -618,6 +628,7 @@ mod tests {
             branch: Some(format!("task-{n}")),
             issue: Some(n as u64),
             pr: None,
+            follow_up: None,
         }
     }
 
@@ -625,6 +636,7 @@ mod tests {
     fn the_summary_is_grouped_and_says_what_is_known() {
         let mut waiting = task(1, Some(Status::Question));
         waiting.title = "Fix\nlogin".into();
+        waiting.follow_up = Some("last follow-up fu-1: Queued".into());
         let mut merged = task(3, Some(Status::Merged));
         merged.what = None;
         merged.pr = Some(ActivityPr {
@@ -643,11 +655,11 @@ mod tests {
             "Project: demo\n\
              Couldn't read GitHub: gh isn't signed in. Pull requests are unknown.\n\n\
              Needs the user (1):\n\
-             - Fix login: Has a question; issue #1; branch task-1; Opus 5.6 · high\n\n\
+             - Fix login: Has a question; issue #1; branch task-1; Opus 5.6 · high; last follow-up fu-1: Queued; task s1\n\n\
              Working (1):\n\
-             - Task 2: Working; issue #2; branch task-2; Opus 5.6 · high\n\n\
+             - Task 2: Working; issue #2; branch task-2; Opus 5.6 · high; task s2\n\n\
              Results (1):\n\
-             - Task 3: PR #9 merged; issue #3; branch task-3; Opus 5.6 · high"
+             - Task 3: PR #9 merged; issue #3; branch task-3; Opus 5.6 · high; task s3"
         );
     }
 

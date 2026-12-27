@@ -127,6 +127,15 @@ impl Inbox {
     /// Adds a message and returns its id. Slash commands can't join a
     /// running turn, so those are queued whatever `mode` says.
     pub fn push(&self, prompt: Prompt, mode: Followup) -> Pending {
+        self.add(prompt, mode, false)
+    }
+
+    /// Queues a message that isn't sent until [`Self::release`].
+    pub(crate) fn push_held(&self, prompt: Prompt) -> Pending {
+        self.add(prompt, Followup::Queue, true)
+    }
+
+    fn add(&self, prompt: Prompt, mode: Followup, held: bool) -> Pending {
         let mut s = self.0.lock().unwrap();
         s.next_id += 1;
         let pending = Pending {
@@ -137,7 +146,7 @@ impl Inbox {
         s.items.push(Item {
             pending: pending.clone(),
             wanted: mode,
-            held: false,
+            held,
             lent: false,
             stale: false,
             recalled: false,
@@ -480,6 +489,16 @@ mod tests {
         assert!(inbox.edit(a.id, "a2".into()));
         assert_eq!(inbox.take_guides(true)[0].prompt.text, "a2");
         assert!(!inbox.edit(a.id, "late".into()) && !inbox.hold(a.id));
+    }
+
+    #[test]
+    fn a_message_pushed_held_waits_for_its_release() {
+        let inbox = Inbox::default();
+        let a = inbox.push_held("a".into());
+        assert_eq!(a.mode, Followup::Queue);
+        assert!(inbox.pop().is_none() && !inbox.is_empty());
+        assert!(inbox.release(a.id));
+        assert_eq!(inbox.pop().unwrap().id, a.id);
     }
 
     #[test]

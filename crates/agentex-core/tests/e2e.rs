@@ -19,7 +19,7 @@ use agentex_core::permissions::{self, Permissions};
 use agentex_core::plan::PlanReply;
 use agentex_core::{
     Agent, AgentEvent, Command, Decision, Followup, Mode, Prompt, ProviderConfig, Session,
-    SessionHandle, session,
+    SessionHandle, Unfinished, session,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -435,12 +435,18 @@ fn describe(ev: &AgentEvent) -> Option<String> {
             format!("start_worktree:#{issue}:{prompt}")
         }
         AgentEvent::ProjectStatus { .. } => "project_status".into(),
+        AgentEvent::FollowUpWorktree { request, .. } => format!(
+            "follow_up_worktree:#{}:{}",
+            request.target.issue.unwrap_or_default(),
+            request.instruction
+        ),
         AgentEvent::ModeChanged(m) => format!("mode:{}", m.label()),
         AgentEvent::HookReview { hooks, .. } => format!("hook_review:{}", hooks.join(" ; ")),
         AgentEvent::Notice(n) => format!("notice:{n}"),
         AgentEvent::Todos(t) => format!("todos:{}", t.len()),
         AgentEvent::Compacted { .. } => "compacted".into(),
         AgentEvent::Checkpoint { .. } => return None,
+        AgentEvent::FollowupUnfinished { text, why } => format!("unfinished:{why:?}:{text}"),
         AgentEvent::Rewound { report, .. } => format!("rewound:{report}"),
         AgentEvent::Forked { report, .. } => format!("forked:{report}"),
         AgentEvent::Retrying { .. } => "retrying".into(),
@@ -524,6 +530,23 @@ async fn run_turn(
                     let _ = reply.send(decision == Some(Decision::Allow));
                 }
                 AgentEvent::ProjectStatus { reply } => reply.send("Project: demo".into()).unwrap(),
+                AgentEvent::FollowUpWorktree { request, reply, .. } => reply
+                    .send(match request.target.issue {
+                        Some(12) => Ok(agentex_core::follow_up_worktree::Delivery {
+                            delivery_id: "fu-1".into(),
+                            task: "s1".into(),
+                            issue: Some(12),
+                            branch: "issue-12".into(),
+                            title: String::new(),
+                            instruction: request.instruction,
+                            state: agentex_core::follow_up_worktree::State::Queued,
+                            busy: true,
+                            duplicate: false,
+                            waiting_on: None,
+                        }),
+                        _ => Err("No task fits.".into()),
+                    })
+                    .unwrap(),
                 AgentEvent::StartWorktree { issue, reply, .. } => match decision {
                     Some(Decision::Deny) => reply.send(Err("no repository".into())).unwrap(),
                     _ => reply
@@ -4501,6 +4524,66 @@ fn fake_claude(dir: &TempDir, script: &str) -> Agent {
     Agent::new(cfg, dir.path().to_path_buf())
 }
 
+/// A queued message is said to be sent when its turn starts, and why, if
+/// that turn doesn't finish.
+#[tokio::test]
+async fn a_queued_message_whose_turn_does_not_finish_says_why() {
+    let ended = async |agent: Agent| {
+        let prompt = match agent.provider.api {
+            ApiKind::Codex => "refuse-start",
+            _ => "Merge main",
+        };
+        let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+        session.follow_up(prompt.into(), Followup::Queue);
+        let mut sent = false;
+        let wait = async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    AgentEvent::FollowupSent { .. } => sent = true,
+                    AgentEvent::FollowupUnfinished { text, why } => {
+                        assert!(sent && text == prompt);
+                        return Some(why);
+                    }
+                    // Taken: its answer comes.
+                    AgentEvent::TextDelta(_) => return None,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), wait)
+            .await
+            .unwrap()
+    };
+    let dir = TempDir::new();
+    // The engine doesn't start.
+    let missing = dir.path().join("no-claude");
+    let cfg = ProviderConfig::new("cc", ApiKind::ClaudeCode, missing.to_str().unwrap(), "opus");
+    let broken = Agent::new(cfg, dir.path().to_path_buf());
+    assert_eq!(ended(broken).await, Some(Unfinished::Failed));
+    // It starts, and ends before it answers.
+    let dies = fake_claude(&dir, "#!/bin/sh\nread -r line\nexit 1\n");
+    assert_eq!(ended(dies).await, Some(Unfinished::Failed));
+    // It refuses the prompt.
+    let codex = TempDir::new();
+    assert_eq!(ended(fake_codex(&codex)).await, Some(Unfinished::Failed));
+    // A hook blocks it.
+    let reply = || {
+        Reply::Sse(openai(
+            [vec![o_text("hi")], o_finish("stop", 10, 1)].concat(),
+        ))
+    };
+    let mock = MockProvider::start(vec![reply()]).await;
+    let native = || agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let block = hook(
+        HookEvent::UserPromptSubmit,
+        None,
+        r#"echo '{"decision":"block","reason":"no"}'"#,
+    );
+    let hooked = native().with_hooks(Hooks::from_hooks(vec![block]));
+    assert_eq!(ended(hooked).await, Some(Unfinished::Blocked));
+    assert_eq!(ended(native()).await, None);
+}
+
 #[tokio::test]
 async fn claude_code_turns_it_starts_by_itself_run_live() {
     let dir = TempDir::new();
@@ -4789,6 +4872,33 @@ async fn cancelling_a_prompt_taken_back_with_no_turn_running_ends_at_once() {
     );
     let starts = std::fs::read_to_string(dir.path().join("starts.txt")).unwrap();
     assert_eq!(starts.lines().count(), 1, "claude was killed");
+}
+
+#[tokio::test]
+async fn a_queued_message_taken_back_by_a_stop_says_so() {
+    let dir = TempDir::new();
+    let agent = fake_claude(&dir, FAKE_CLAUDE_BACKGROUND);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("stall".into()));
+    allowed_events(&mut rx, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    session.follow_up("victim".into(), Followup::Queue);
+    let why = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                AgentEvent::FollowupSent { .. } => {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    // Claude Code has it: it isn't one that wasn't sent.
+                    let sent = std::fs::read_to_string(dir.path().join("queued.txt"));
+                    assert!(sent.unwrap().contains("victim"));
+                    session.cancel();
+                }
+                AgentEvent::FollowupUnfinished { why, .. } => return why,
+                _ => {}
+            }
+        }
+    });
+    assert_eq!(why.await.unwrap(), Unfinished::Stopped);
 }
 
 async fn cancelling_a_queued_prompt_takes_it_back_on(script: &str) {
@@ -5881,6 +5991,71 @@ async fn only_the_local_chat_reads_the_projects_status() {
 }
 
 #[tokio::test]
+async fn only_the_local_chat_follows_up_on_a_worktree_chat() {
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    let call = |issue: u32| {
+        [(
+            "follow_up_worktree",
+            match issue {
+                12 => r#"{"issue": 12, "instruction": "Resolve the conflicts with main"}"#,
+                _ => r#"{"issue": 99, "instruction": "Resolve the conflicts with main"}"#,
+            },
+        )]
+    };
+    let offered = |body: &Value| {
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "follow_up_worktree")
+    };
+    // Whatever the mode, the app decides: it runs without a card.
+    for mode in [Mode::Default, Mode::Bypass] {
+        let mock = mock_calls(&call(12)).await;
+        let a = agent(ApiKind::Openai, &mock.url, dir.path(), mode);
+        let (_, events) = run_turn(a, "tell #12 to resolve its conflicts", no_permissions).await;
+        assert!(offered(&mock.requests()[0].body));
+        assert!(!asked(&events), "{events:#?}");
+        let sent = "follow_up_worktree:#12:Resolve the conflicts with main".to_string();
+        assert!(events.contains(&sent), "{events:#?}");
+        let result = events.iter().find_map(|e| e.strip_prefix("ok:{")).unwrap();
+        let delivery =
+            agentex_core::follow_up_worktree::parse_result(&format!("{{{result}")).unwrap();
+        assert_eq!(delivery.delivery_id, "fu-1");
+    }
+
+    // What the app refuses is the call's error.
+    let mock = mock_calls(&call(99)).await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(a, "tell #99 to resolve its conflicts", no_permissions).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("error:") && e.contains("No task fits.")),
+        "{events:#?}"
+    );
+
+    // A task's chat isn't offered it, and a call is refused before it
+    // reaches the app: one task can't reach another.
+    let other = TempDir::new();
+    let mock = mock_calls(&call(12)).await;
+    let a = agent(ApiKind::Openai, &mock.url, other.path(), Mode::Bypass);
+    let (_, events) = run_turn(a, "tell #12 to resolve its conflicts", no_permissions).await;
+    assert!(!offered(&mock.requests()[0].body));
+    assert!(
+        !events.iter().any(|e| e.starts_with("follow_up_worktree:")),
+        "{events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("error:") && e.contains("follow_up_worktree only runs")),
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
 async fn the_local_chat_writes_in_a_temp_dir_but_not_in_the_checkout() {
     let dir = TempDir::new();
     main_checkout(dir.path());
@@ -6469,6 +6644,7 @@ async fn codex_mcp_approvals() {
         ("status", "accept"),
         ("status_plan", "accept"),
         ("status_deny", "cancel"),
+        ("follow_up_deny", "cancel"),
         ("default", "decline"),
         ("edits", "decline"),
         ("plan", "decline"),
@@ -6498,14 +6674,14 @@ async fn codex_mcp_approvals() {
             "policy" => rules(&[], &[mcp], &[]),
             "local_deny" => rules(&[], &["start_worktree"], &[]),
             "status_deny" => rules(&[], &["project_status"], &[]),
+            "follow_up_deny" => rules(&[], &["follow_up_worktree"], &[]),
             "ask" => rules(&[mcp], &[], &[mcp]),
             "local_ask" => rules(&[], &[], &["start_worktree"]),
             _ => Permissions::default(),
         });
         agent.set_mode(match scenario {
-            "default" | "allow" | "deny" | "stop" | "dropped" | "status" | "status_deny" => {
-                Mode::Default
-            }
+            "default" | "allow" | "deny" | "stop" | "dropped" | "status" | "status_deny"
+            | "follow_up_deny" => Mode::Default,
             "edits" => Mode::AcceptEdits,
             "plan" | "status_plan" => Mode::Plan,
             _ => Mode::Bypass,
