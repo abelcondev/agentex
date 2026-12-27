@@ -1,10 +1,10 @@
-//! Visual and integration regression tests for the per-chat background activity
-//! badge, upward popover, scroll-to-bottom arrow collision handling, and
-//! subagent redirection.
+//! Visual and integration regression tests for the Background tasks card of
+//! the composer's stack: where it opens, the scroll-to-bottom arrow over it,
+//! and subagent redirection.
 use super::Fixture;
 use crate::{AgentEvent, Decision, Item, subagents};
 use agentex_core::tasks::{TaskInfo, TaskKind};
-use gpui_kit::{ListOffset, Modifiers, TestAppContext, point, px, size};
+use gpui_kit::{ListOffset, Modifiers, TestAppContext, px, size};
 use tokio::sync::oneshot;
 
 fn running_task(id: &str, kind: TaskKind, title: &str) -> TaskInfo {
@@ -40,29 +40,29 @@ fn seed_scrolled_chat(t: &Fixture, cx: &mut gpui_kit::VisualTestContext) {
 }
 
 #[gpui_kit::test]
-fn badge_and_arrow_never_overlap_and_popover_suppresses_arrow_until_dismissed(
-    cx: &mut TestAppContext,
-) {
+fn the_card_opens_in_the_stack_and_never_covers_the_arrow_or_scrolls(cx: &mut TestAppContext) {
     let (t, cx) = Fixture::open(cx);
     let chat = t.saved_chat(cx);
     t.go(&chat, cx);
+    cx.update(|_, cx| crate::bind_keys(cx));
     cx.simulate_resize(size(px(520.), px(500.)));
     seed_scrolled_chat(&t, cx);
     t.write("Line one\nLine two\nLine three", cx);
     t.attach("shot.png", cx);
     t.draw(cx);
 
-    // Idle: no badge row rendered, scroll-to-bottom arrow is visible.
-    assert!(cx.debug_bounds("badge").is_none());
+    // Idle: only the base.
+    assert!(cx.debug_bounds("background-header").is_none());
     let idle_arrow = cx
         .debug_bounds("arrow")
         .expect("arrow should show while scrolled up");
-    let offset_before = t
-        .app
-        .read_with(cx, |app, _| app.scroll.scroll_px_offset_for_scrollbar());
+    let base = cx.debug_bounds("composer-base").unwrap();
+    let offset = |cx: &mut gpui_kit::VisualTestContext| {
+        t.app
+            .read_with(cx, |app, _| app.scroll.scroll_px_offset_for_scrollbar())
+    };
+    let before = offset(cx);
 
-    // Activity starts while scrolled up: badge appears in flow below transcript,
-    // arrow stays strictly above badge without overlapping or forcing scroll.
     t.app.update(cx, |app, cx| {
         app.activity.tasks = vec![
             running_task("sh-1", TaskKind::Shell, "Build app"),
@@ -72,39 +72,31 @@ fn badge_and_arrow_never_overlap_and_popover_suppresses_arrow_until_dismissed(
         cx.notify();
     });
     t.draw(cx);
-
-    let badge = cx
-        .debug_bounds("badge")
-        .expect("badge should render when tasks run");
-    let arrow = cx
-        .debug_bounds("arrow")
-        .expect("arrow should remain visible while popover is closed");
-    assert!(
-        arrow.bottom() <= badge.top(),
-        "arrow ({arrow:?}) must stay strictly above badge ({badge:?})"
-    );
+    let disjoint = |cx: &mut gpui_kit::VisualTestContext| {
+        let header = cx.debug_bounds("background-header").expect("header");
+        let arrow = cx.debug_bounds("arrow").expect("arrow");
+        assert!(
+            arrow.bottom() <= header.top(),
+            "arrow ({arrow:?}) must stay above the card ({header:?})"
+        );
+        assert_eq!(cx.debug_bounds("composer-base").unwrap(), base);
+        header
+    };
+    let header = disjoint(cx);
+    let arrow = cx.debug_bounds("arrow").unwrap();
     assert!(
         idle_arrow.bottom() >= arrow.bottom(),
-        "adding the badge row in normal flow should push the transcript bottom up"
+        "the card pushes the transcript's bottom up"
     );
-    assert_eq!(
-        t.app
-            .read_with(cx, |app, _| app.scroll.scroll_px_offset_for_scrollbar()),
-        offset_before,
-        "starting activity must not force scrolling"
-    );
+    assert_eq!(offset(cx), before, "starting activity must not scroll");
 
-    // Clicking the badge opens the popover and suppresses the arrow and its hit target.
-    cx.simulate_click(badge.center(), Modifiers::none());
+    cx.simulate_click(header.center(), Modifiers::none());
     cx.run_until_parked();
     assert!(t.app.read_with(cx, |app, _| app.activity.open));
     assert!(cx.debug_bounds("activity-list").is_some());
-    assert!(
-        cx.debug_bounds("arrow").is_none(),
-        "arrow must be suppressed while popover is open"
-    );
+    disjoint(cx);
 
-    // Last task finishes while popover is open: detail stays open without empty badge row.
+    // The last task ends while it is open: it stays open to be read.
     t.app.update(cx, |app, cx| {
         for task in &mut app.activity.tasks {
             task.running = false;
@@ -113,51 +105,29 @@ fn badge_and_arrow_never_overlap_and_popover_suppresses_arrow_until_dismissed(
         cx.notify();
     });
     t.draw(cx);
-    assert!(t.app.read_with(cx, |app, _| app.activity.open));
     assert!(cx.debug_bounds("activity-list").is_some());
-    assert!(cx.debug_bounds("badge").is_none());
-    assert!(cx.debug_bounds("arrow").is_none());
+    disjoint(cx);
 
-    // Escape dismisses the popover and restores the arrow because we are still scrolled up.
+    // Esc closes it, and with nothing running it goes.
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     assert!(!t.app.read_with(cx, |app, _| app.activity.open));
     assert!(cx.debug_bounds("activity-list").is_none());
-    assert!(
-        cx.debug_bounds("arrow").is_some(),
-        "arrow should restore after Esc dismissal while scrolled up"
-    );
-    assert_eq!(
-        t.app
-            .read_with(cx, |app, _| app.scroll.scroll_px_offset_for_scrollbar()),
-        offset_before,
-        "dismissing popover must not force scrolling"
-    );
+    assert!(cx.debug_bounds("background-header").is_none());
+    assert!(cx.debug_bounds("arrow").is_some());
+    assert_eq!(offset(cx), before, "closing it must not scroll");
 
-    // Outside click dismissal while scrolled up also restores the arrow without scrolling.
+    // While a turn runs Esc is for the turn, and the card stays.
     t.app.update(cx, |app, cx| {
         app.activity.tasks[0].running = true;
+        app.conv_mut().running = true;
         app.show_activity(None, cx);
+        app.stop_or_fold(cx);
+        assert!(app.conv().stopping && app.activity.open);
+        app.conv_mut().running = false;
+        app.stop_or_fold(cx);
+        assert!(!app.activity.open);
     });
-    t.draw(cx);
-    assert!(cx.debug_bounds("arrow").is_none());
-    let pop = cx
-        .debug_bounds("activity-list")
-        .expect("popover should reopen");
-    let outside = point(px(505.), (pop.top() - px(10.)).max(px(50.)));
-    assert!(
-        !pop.contains(&outside),
-        "outside click point ({outside:?}) must be outside popover ({pop:?})"
-    );
-    cx.simulate_click(outside, Modifiers::none());
-    cx.run_until_parked();
-    assert!(!t.app.read_with(cx, |app, _| app.activity.open));
-    assert!(cx.debug_bounds("arrow").is_some());
-    assert_eq!(
-        t.app
-            .read_with(cx, |app, _| app.scroll.scroll_px_offset_for_scrollbar()),
-        offset_before
-    );
 }
 
 #[gpui_kit::test]
@@ -186,7 +156,7 @@ fn subagent_click_opens_detail_across_async_chat_switch_and_isolates_sessions(
     });
     assert!(cx.debug_bounds("activity-detail").is_some());
 
-    // Switching back to chat A clears stale popover/task state.
+    // Switching back to chat A clears stale card/task state.
     t.go(&a, cx);
     t.app.read_with(cx, |app, _| {
         assert_eq!(app.conv().session_id, a);
@@ -228,25 +198,25 @@ fn narrow_window_with_permission_card_and_side_pane_keeps_controls_disjoint(
     });
     t.draw(cx);
 
-    let badge = cx
-        .debug_bounds("badge")
-        .expect("badge should show on narrow window with permission card");
-    let arrow = cx
-        .debug_bounds("arrow")
-        .expect("arrow should show while scrolled up and popover closed");
-    assert!(
-        arrow.bottom() <= badge.top(),
-        "arrow ({arrow:?}) must stay strictly above badge ({badge:?}) even on narrow windows with cards"
-    );
-
-    t.app.update(cx, |app, cx| app.show_activity(None, cx));
-    t.draw(cx);
-    assert!(cx.debug_bounds("arrow").is_none());
-    let popover = cx
-        .debug_bounds("activity-list")
-        .expect("popover should render");
-    assert!(
-        popover.right() <= px(480.),
-        "popover ({popover:?}) must fit inside narrow window"
-    );
+    for open in [false, true] {
+        if open {
+            t.app.update(cx, |app, cx| app.show_activity(None, cx));
+            t.draw(cx);
+            assert!(cx.debug_bounds("activity-list").is_some());
+        }
+        // Closed, it makes way for the question in a window this low.
+        assert_eq!(cx.debug_bounds("background-header").is_some(), open);
+        let base = cx.debug_bounds("composer-base").unwrap();
+        assert!(base.bottom() <= px(460.), "{base:?} must fit the window");
+        let card = cx.debug_bounds("ask").expect("the question");
+        let arrow = cx.debug_bounds("arrow").expect("arrow while scrolled up");
+        assert!(
+            arrow.bottom() <= card.top(),
+            "arrow ({arrow:?}) must stay above the card ({card:?}) in a narrow window"
+        );
+        assert!(card.right() <= px(480.), "{card:?} must fit the window");
+        let strip = cx.debug_bounds("context-strip").unwrap();
+        let checkout = cx.debug_bounds("context-checkout").unwrap();
+        assert!(checkout.right() <= strip.right() && checkout.left() >= strip.left());
+    }
 }

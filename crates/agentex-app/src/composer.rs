@@ -530,15 +530,44 @@ pub(crate) fn mode_info(mode: Mode) -> (&'static str, &'static str, Lucide) {
 /// their labels; below it they are icons only.
 pub(crate) const LABELS_FROM: f32 = 480.;
 /// The width from which the context's tokens and share show beside its ring:
-/// below it they would squeeze the mode's and the model's labels.
+/// below it they would squeeze the project's and the branch's names.
 const CONTEXT_LABEL_FROM: f32 = LABELS_FROM + 80.;
-/// What the icons-only composer needs across: attach, mode, checkout,
-/// follow-up, context, model and send, with the card's and the column's
-/// padding.
+/// What the icons-only composer needs across: attach, mode, model and send,
+/// under a strip with the project, its branch and two icons, with the card's
+/// and the column's padding.
 pub(crate) const ICONS_ONLY_MIN: f32 = 280.;
 
 pub(crate) const MODE_MENU: [Mode; 4] =
     [Mode::Plan, Mode::Default, Mode::AcceptEdits, Mode::Bypass];
+
+/// Height of the home screen under its greeting, in the lowest window: the
+/// stack with both cards, one of them open on a row or so, and the header.
+const HOME_STACK: f32 = 346.;
+/// The window's height from which the home screen's greeting fits over the
+/// stack's cards.
+const HOME_GREETING_FROM: f32 = 640.;
+
+/// The room left under the home screen's composer in a window `viewport`
+/// tall. It depends on nothing else, so the composer never moves.
+fn home_foot(viewport: Pixels) -> Pixels {
+    (viewport * 0.4).min(viewport - px(HOME_STACK)).max(px(16.))
+}
+
+/// Where the slash and `@` popup goes, and how tall its list gets: over the
+/// composer, or under it on the home screen while there is room.
+fn popup_place(home: bool, viewport: Pixels) -> popup::Place {
+    if !home {
+        return popup::Place::Over(px(320.));
+    }
+    let foot = home_foot(viewport);
+    // Under the list, its hint line and the gap to the composer.
+    let most = px(240.);
+    if foot >= px(200.) {
+        popup::Place::Under((foot - px(44.)).min(most))
+    } else {
+        popup::Place::Over((viewport - foot - px(190.)).clamp(px(96.), most))
+    }
+}
 
 /// The home screen's greeting for the hour of day.
 pub(crate) fn greeting(hour: u32) -> &'static str {
@@ -666,39 +695,38 @@ impl AgentexApp {
                 .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
         }
         if home {
+            let viewport = window.viewport_size().height;
             return v_flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .items_center()
-                .justify_center()
+                // From the bottom up, so what opens over the composer, or
+                // grows in it, never moves its foot.
+                .justify_end()
                 .px_6()
-                .pb(px(120.))
-                .child(
-                    div()
-                        .pb_8()
-                        .type_style(style::DISPLAY)
-                        .child(greeting(chrono::Timelike::hour(&chrono::Local::now()))),
+                .pb(home_foot(viewport))
+                .when(
+                    !self.has_cards() || viewport >= px(HOME_GREETING_FROM),
+                    |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .pb_8()
+                                .type_style(style::DISPLAY)
+                                .child(greeting(chrono::Timelike::hour(&chrono::Local::now()))),
+                        )
+                    },
                 )
                 .child(
                     v_flex()
                         .w_full()
                         .max_w(px(720.))
+                        .min_h_0()
                         .gap_2()
-                        .children(self.render_card(cx))
+                        .children(self.render_ask(window, cx))
                         .children(self.render_worktree_status(&style::palette(cx)))
-                        .child(
-                            v_flex()
-                                .relative()
-                                .w_full()
-                                .gap_2()
-                                .children(self.render_activity(
-                                    conversation.min(720. + 64.),
-                                    window,
-                                    cx,
-                                ))
-                                .child(self.render_composer(true, narrow, window, cx)),
-                        ),
+                        .child(self.render_composer(true, narrow, window, cx)),
                 )
                 .into_any_element();
         }
@@ -716,7 +744,12 @@ impl AgentexApp {
                     .relative()
                     .overflow_hidden()
                     .flex_1()
-                    .min_h_0()
+                    // In a low window an open card's list gives way first.
+                    .min_h(px(if self.card_open() && !self.tight(window) {
+                        64.
+                    } else {
+                        0.
+                    }))
                     .w_full()
                     .child(
                         div()
@@ -733,7 +766,7 @@ impl AgentexApp {
                             )
                             .vertical_scrollbar(&scroll),
                     )
-                    .when(self.activity.show_arrow(at_bottom), |area| {
+                    .when(!at_bottom, |area| {
                         area.child(
                             h_flex()
                                 .absolute()
@@ -762,36 +795,30 @@ impl AgentexApp {
             .child(
                 v_flex()
                     .w_full()
+                    .min_h_0()
                     .max_w(style::CONTENT_WIDTH + px(64.))
                     .mx_auto()
                     .px_8()
                     .pb_4()
                     .gap_2()
                     .children(self.render_todos(cx))
-                    .children(self.render_card(cx))
+                    .children(self.render_ask(window, cx))
                     // A conversation from History is only read: a note
                     // takes the composer's place.
                     .map(|col| match self.render_history_note(&p, cx) {
                         Some(note) => col.child(note),
-                        None => col.child(
-                            v_flex()
-                                .relative()
-                                .w_full()
-                                .gap_2()
-                                .children(self.render_activity(conversation, window, cx))
-                                .child(self.render_composer(false, narrow, window, cx)),
-                        ),
+                        None => col.child(self.render_composer(false, narrow, window, cx)),
                     }),
             )
             .into_any_element()
     }
 
-    /// The composer: a `raised` card (`radius-xl`, `shadow-raised`, no
-    /// border; the ring lifts to `hairline-strong` while it has the keys)
-    /// with the prompt and, under it, the attach button, access, branch,
-    /// context use, model and send; under the card, a line saying where
-    /// edits land. On the home screen it works on the project picked in the
-    /// sidebar's switcher.
+    /// The composer: the messages that wait, then its stack of cards (see
+    /// [`crate::composer_stack`]) around the prompt's field: a `raised` card
+    /// (`radius-xl`, `shadow-raised`, no border; the ring lifts to
+    /// `hairline-strong` while it has the keys) with the prompt and, under
+    /// it, the attach button, access, model and send. On the home screen it
+    /// works on the project picked in the sidebar's switcher.
     fn render_composer(
         &self,
         home: bool,
@@ -855,66 +882,28 @@ impl AgentexApp {
                                 }),
                         ),
                     )
-                    .child(self.render_composer_bar(&p, home, narrow, context_label, window, cx)),
+                    .child(self.render_composer_bar(&p, narrow, window, cx)),
             );
-        let hint = self.edits_hint();
+        let field = div()
+            .key_context(context.as_str())
+            .relative()
+            .w_full()
+            .child(card)
+            .children(self.render_popup(popup_place(home, window.viewport_size().height), cx));
         v_flex()
             .w_full()
+            .map(|d| match self.tight(window) {
+                true => d.flex_none(),
+                false => d.min_h_0(),
+            })
             .gap_2()
             .children(self.render_queue(cx))
-            .child(
-                div()
-                    .key_context(context.as_str())
-                    .relative()
-                    .w_full()
-                    .child(card)
-                    .children(self.render_popup(home, cx)),
-            )
-            .children(hint.map(|hint| {
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_center()
-                    .type_style(style::CAPTION)
-                    .text_color(p.faint)
-                    .child(hint)
-            }))
-    }
-
-    /// Under the composer: where this chat's edits land, when that is known.
-    fn edits_hint(&self) -> Option<String> {
-        if self.worktree_draft().is_some() {
-            return Some("Edits land on a new branch in its own worktree".into());
-        }
-        if self.local_read_only() {
-            return Some(
-                if self.conv().provider.api == agentex_core::config::ApiKind::Codex {
-                    "Local checkout protected · Codex read-only · Code in a worktree"
-                } else {
-                    "Local checkout protected · Code in a worktree"
-                }
-                .into(),
-            );
-        }
-        if let Some(w) = self
-            .workspace
-            .worktrees()
-            .linked(&self.conv().cwd)
-            .filter(|w| !w.branch.is_empty())
-        {
-            return Some(format!("Edits land on {} in this worktree", w.branch));
-        }
-        self.workspace
-            .worktrees()
-            .info(&self.conv().cwd)
-            .and_then(|f| f.branch.clone())
-            .filter(|b| !b.is_empty())
-            .map(|b| format!("Edits land on {b} in this checkout"))
+            .child(self.render_stack(field, home, narrow, context_label, window, cx))
     }
 
     /// The conversation's own width: the main panel, less the drawer when it
     /// sits beside it.
-    fn conversation_width(&self, window: &Window) -> f32 {
+    pub(crate) fn conversation_width(&self, window: &Window) -> f32 {
         match self.drawer_fit(window) {
             Some(side::DrawerFit::Beside { conversation, .. }) => conversation,
             _ => self.panel_width(window),
@@ -925,9 +914,7 @@ impl AgentexApp {
     fn render_composer_bar(
         &self,
         p: &Palette,
-        home: bool,
         narrow: bool,
-        context_label: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1032,59 +1019,6 @@ impl AgentexApp {
                 }),
             narrow,
         );
-        let info = ContextInfo {
-            used: self.conv().context_tokens,
-            window: self
-                .conv()
-                .context_window
-                .unwrap_or(self.conv().provider.context_window)
-                .max(1),
-            breakdown: self.conv().context_breakdown,
-            usage: self.conv().usage,
-        };
-        let pct = info.fraction() * 100.;
-        let ring = if narrow {
-            div()
-                .id("context-ring-trigger")
-                .flex_none()
-                .child(
-                    Icon::new(Lucide::CircleGauge)
-                        .small()
-                        .text_color(if pct >= 80. { p.ember } else { p.faint }),
-                )
-                .tooltip(move |window, cx| {
-                    Tooltip::new(format!("Context: {:.0}% used", pct)).build(window, cx)
-                })
-                .into_any_element()
-        } else {
-            HoverCard::new("context-usage")
-                .anchor(Anchor::BottomRight)
-                .open_delay(std::time::Duration::from_millis(100))
-                .close_delay(std::time::Duration::from_millis(150))
-                .trigger(
-                    h_flex()
-                        .id("context-ring-trigger")
-                        .flex_none()
-                        .px_1()
-                        .gap(px(6.))
-                        .child(
-                            ProgressCircle::new("context-ring")
-                                .value(pct)
-                                .size(px(14.))
-                                .color(if pct >= 80. { p.ember } else { p.faint }),
-                        )
-                        .children(info.label().filter(|_| context_label).map(|label| {
-                            div()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .text_color(p.muted)
-                                .whitespace_nowrap()
-                                .child(label)
-                        })),
-                )
-                .content(move |_, _, cx| context_card(&info, cx))
-                .into_any_element()
-        };
         let can_send = !self.conv().stopping
             && (!self.input.read(cx).value().trim().is_empty()
                 || !self.conv().attachments.is_empty());
@@ -1160,17 +1094,76 @@ impl AgentexApp {
                     .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
             )
             .child(mode_menu)
-            .child(shrink_button(
-                self.render_checkout_chip(home, narrow, cx),
-                narrow,
-            ))
             .child(div().flex_1().min_w_0())
-            .child(ring)
             .child(model_menu)
             .children(stop)
             .when(can_send || (!active && !self.conv().stopping), |bar| {
                 bar.child(send)
             })
+    }
+
+    /// How full the context is: a ring, its tokens and share beside it where
+    /// they fit, and the breakdown on hover.
+    pub(crate) fn render_context_usage(
+        &self,
+        narrow: bool,
+        context_label: bool,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let info = ContextInfo {
+            used: self.conv().context_tokens,
+            window: self
+                .conv()
+                .context_window
+                .unwrap_or(self.conv().provider.context_window)
+                .max(1),
+            breakdown: self.conv().context_breakdown,
+            usage: self.conv().usage,
+        };
+        let pct = info.fraction() * 100.;
+        if narrow {
+            div()
+                .id("context-ring-trigger")
+                .flex_none()
+                .child(
+                    Icon::new(Lucide::CircleGauge)
+                        .small()
+                        .text_color(if pct >= 80. { p.ember } else { p.faint }),
+                )
+                .tooltip(move |window, cx| {
+                    Tooltip::new(format!("Context: {:.0}% used", pct)).build(window, cx)
+                })
+                .into_any_element()
+        } else {
+            HoverCard::new("context-usage")
+                .anchor(Anchor::BottomRight)
+                .open_delay(std::time::Duration::from_millis(100))
+                .close_delay(std::time::Duration::from_millis(150))
+                .trigger(
+                    h_flex()
+                        .id("context-ring-trigger")
+                        .flex_none()
+                        .px_1()
+                        .gap(px(6.))
+                        .child(
+                            ProgressCircle::new("context-ring")
+                                .value(pct)
+                                .size(px(14.))
+                                .color(if pct >= 80. { p.ember } else { p.faint }),
+                        )
+                        .children(info.label().filter(|_| context_label).map(|label| {
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_xs()
+                                .text_color(p.muted)
+                                .whitespace_nowrap()
+                                .child(label)
+                        })),
+                )
+                .content(move |_, _, cx| context_card(&info, cx))
+                .into_any_element()
+        }
     }
 
     /// Two-pane model and reasoning effort popover: a compact vertical
@@ -1927,7 +1920,7 @@ pub(crate) fn icon_chip(button: Button) -> Button {
     button.w(style::BUTTON_SM_HEIGHT).px_0()
 }
 
-fn shrink_button(button: impl IntoElement, narrow: bool) -> Div {
+pub(crate) fn shrink_button(button: impl IntoElement, narrow: bool) -> Div {
     if narrow {
         return div().flex_none().child(button);
     }
@@ -2171,11 +2164,14 @@ fn stop_tooltip(ending: &[agentex_core::tasks::TaskInfo]) -> String {
 mod tests {
     use super::{
         ContextInfo, ModelChoice, capitalize, compact, effort_label, filter_model_choices,
-        greeting, image_token, image_token_index, percent, provider_display_name,
-        provider_monogram, provider_tabs, remove_image_reference, stop_tooltip,
+        greeting, home_foot, image_token, image_token_index, percent, popup_place,
+        provider_display_name, provider_monogram, provider_tabs, remove_image_reference,
+        stop_tooltip,
     };
+    use crate::popup::Place;
     use agentex_core::tasks::TaskInfo;
     use gpui_kit::component::input::{InlineToken, InputContent};
+    use gpui_kit::px;
 
     #[test]
     fn checkout_protection_is_independent_of_mode() {
@@ -2297,6 +2293,17 @@ mod tests {
         assert_eq!(label(800, 200_000).unwrap(), "800 · <1%");
         assert_eq!(label(999_600, 1_000_000).unwrap(), "1M · 100%");
         assert_eq!(label(250_000, 200_000).unwrap(), "250k · 100%");
+    }
+
+    #[test]
+    fn the_home_composer_leaves_room_for_its_cards_and_its_popup() {
+        // The lowest window: everything over the composer still fits.
+        assert_eq!(home_foot(px(480.)), px(134.));
+        assert_eq!(home_foot(px(1000.)), px(400.));
+        assert_eq!(home_foot(px(300.)), px(16.));
+        assert_eq!(popup_place(true, px(780.)), Place::Under(px(240.)));
+        assert_eq!(popup_place(true, px(480.)), Place::Over(px(156.)));
+        assert_eq!(popup_place(false, px(480.)), Place::Over(px(320.)));
     }
 
     #[test]

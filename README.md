@@ -150,8 +150,9 @@ Project chat, on every engine: Claude Code and Antigravity reach it
 through a small MCP server agentex serves on `127.0.0.1` at a secret path.
 
 Asked how the tasks are going, Project chat's agent calls `project_status`,
-offered the same way. It returns what the [Activity tab](#tasks-in-their-own-worktree) shows for
-that project, as a short text. It only reads: it asks the app, not the
+offered the same way. It returns what the
+[Worktrees card](#tasks-in-their-own-worktree) over its composer shows, older
+results included, as a short text. It only reads: it asks the app, not the
 tasks' chats or GitHub, and never sees another project. It runs in every
 mode without asking; a deny rule still refuses it. The CLI has no app to
 answer it, so it fails there.
@@ -399,20 +400,29 @@ the tasks waiting on you, and the bell gets a notice when a task you aren't
 looking at starts waiting on you. The bell counts every task waiting on you,
 so it stays on while a PR is ready to merge, until you merge it.
 
-**Activity**, a tab of the side pane next to Issues, shows how the tasks of
-the open chat's project are going: first what needs you (questions,
-permissions, plans, blocked tasks, PRs ready to merge), then what is being
-worked on, then results. Each row says why in a few words, with the task's
-model, branch, issue and PR when known; a click opens its chat, or the PR in
-the browser. "Checks green" is only that: merging still needs your approval.
-Project chat is listed only when it waits on you.
+**Worktrees**, a card tucked behind Project chat's composer, shows how the
+project's tasks are going without opening their chats. Its header counts what
+waits on you, what is being worked on and the results you haven't gone over;
+a click opens the list upward. What needs you comes first (questions,
+permissions, plans, blocked tasks, PRs ready to merge), then what works, then
+results: a finished turn, an open PR and a merged one each say which they
+are. Each row says why in a few words, with the task's issue, branch, model
+and PR when known; a click opens its chat, or the PR in the browser. "Checks
+green" is only that: merging still needs your approval.
 
-The tab uses what the app already knows, so it is as fresh as the PR reads
+A result stays in the card until you see it in its chat or dismiss it, and
+comes back if the task works again or its PR is merged. The others are under
+**Older results**, or behind the worktree button in the composer's strip when
+the card has nothing to say. That is about results only: seeing or
+dismissing one never answers what a task waits on you for. What you have gone
+over is kept in `reviewed-results.json`, in the data directory.
+
+The card uses what the app already knows, so it is as fresh as the PR reads
 above: opening it reads nothing from GitHub. Its first line gives the time of
 the last good read, and says so when the last one failed or none was made
 yet. After a turn, a task's PR shows as not read until the next read lands.
 Only the branches of the repository's 60 latest PRs are known. Working tasks
-have a still mark and no running time: nothing in the tab moves on its own.
+have a still mark and no running time: nothing in the card moves on its own.
 
 **Delete…** in a worktree's menu (or `agentex --end-task [PATH]`) removes
 the worktree after confirming, files git ignores there (such as
@@ -438,17 +448,33 @@ same at once either way.
 
 | Keys | Action |
 |---|---|
-| Esc | Stop the running turn |
+| Esc | Stop the running turn; with none, close the composer's open card |
 | Shift+Tab | Cycle the permission mode |
 | ⌘N | New session |
 | ⇧⌘N | New task in its own worktree |
 | ⌘O | Open a folder |
-| ⌘J | Show or hide the side pane (Files, Terminal, Issues, Activity, Notifications) |
+| ⌘J | Show or hide the side pane (Files, Terminal, Issues, Notifications) |
 | 1–9 | On a permission, question or plan card: pick that option |
 | ↑ ↓ / Tab / Shift+Tab | On a card: move between options |
 | Enter | On a card: confirm the highlighted option (on a multiple-choice question: go on) |
 | Space | On a multiple-choice question: toggle the highlighted option |
 | Esc | On a card: deny / dismiss the questions / keep planning; in a card's text field, leave the field |
+
+### Composer (app)
+
+The prompt's field is set into a panel whose top strip says where the chat
+works: the project and its branch on the left (the branch's menu opens or
+copies the folder; in a new chat it picks Project chat or a new worktree), and
+on the right where edits land (a worktree, the local checkout, or a protected
+checkout, where code goes in a worktree) and how full the context is.
+
+Two cards tuck in behind it while they have something to say: **Worktrees**,
+in Project chat (see [Tasks in their own worktree](#tasks-in-their-own-worktree)),
+and **Background tasks**, in any chat: the background shells of this
+conversation and its subagents and workflows, with their status, latest
+output, and Stop. A click, or Tab and Enter, opens one at a time, upward; the
+prompt keeps its place and the keyboard. In a low window, the closed cards make way
+for a permission, question or plan until it is answered.
 
 Permission, question and plan cards sit on top of the composer, numbered as
 in ZCode: a permission card offers Allow, Allow for session, Always allow in
@@ -457,18 +483,17 @@ so its keys answer it; focus goes back to the message box afterwards.
 
 ### Side pane (app)
 
-⌘J, or the button at the right of the session header, opens a pane beside
-the conversation (drag its edge to resize, or expand it over the
-conversation):
+⌘J, or an icon of the rail on the window's right edge, opens a pane beside
+the conversation (drag its edge to resize, or double-click its title to
+expand it over the conversation):
 
-- **Review**: the files write/edit changed in this session, with +/− counts;
-  click one for its diff against how it was before the session changed it.
 - **Files**: the project tree (respecting .gitignore); click a file to
   preview it with syntax highlighting. Clicking a path in a read/write/edit
   row of the transcript opens it here.
-- **Tasks**: background shells and Claude Code's own background tasks (its
-  subagents and workflows), with
-  their status, a shell's latest output, and Stop.
+- **Terminal**: your shell, in the chat's folder.
+- **Issues**: the project's GitHub issues.
+- **Notifications**: what finished or started waiting on you while you
+  weren't looking.
 
 ### / commands and @ mentions
 

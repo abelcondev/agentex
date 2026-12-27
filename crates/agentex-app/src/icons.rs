@@ -15,7 +15,6 @@ pub use gpui_kit::assets::IconName as Lucide;
 icon_assets!(
     ExtraIcons,
     [
-        Activity,
         CirclePlus,
         SquarePen,
         Terminal,
