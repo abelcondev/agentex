@@ -66,7 +66,10 @@ in the config turns it off). agentex finds `ego-browser` in `PATH` or
 `~/.local/bin`; `AGENTEX_EGO_BROWSER` names another one, or none when empty.
 
 When it is on and ready, the agent is told so with the chat's next message, and
-learns the rest from `ego-browser skill`.
+learns the rest from `ego-browser skill`. When you turn it off, agentex tells
+every engine to ignore any skill recommending ego unless you explicitly ask
+for ego by name for that task. This instruction leaves other browsers
+available and does not change sandbox permissions.
 
 - Agents work in a browser profile named "agentex", without your accounts. They
   use another one only when you ask for it in that chat.

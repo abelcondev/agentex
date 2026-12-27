@@ -1410,15 +1410,12 @@ impl Agent {
 
     /// Looks up, as a prompt starts, whether this chat can use the browser
     /// and in which space. Project chat can't while its checkout is
-    /// protected ([`Self::local_verdict`]), so it isn't told.
+    /// protected ([`Self::local_verdict`]), so it never gets the guide.
     async fn sync_browser(&mut self, cancel: &CancellationToken) {
-        if self.local_read_only() {
-            self.browser = None;
-            return;
-        }
+        let protected = self.local_read_only();
         let (cwd, id) = (self.cwd.clone(), self.session_id.clone());
         let setup = self.browser_setup.clone();
-        let look = move || crate::browser::section_for(setup, &cwd, &id);
+        let look = move || crate::browser::section_for(setup, &cwd, &id, protected);
         tokio::select! {
             found = tokio::task::spawn_blocking(look) => self.browser = found.unwrap_or(None),
             _ = cancel.cancelled() => {}
