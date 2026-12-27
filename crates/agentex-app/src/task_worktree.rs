@@ -255,10 +255,10 @@ impl AgentexApp {
             (None, Some(b)) => format!("{b}\n{path}"),
             (None, None) => path.clone(),
         };
-        // Picking Local or New worktree shows which; otherwise it is the
-        // branch, read-only information (the access chip says whether the
-        // chat may edit).
-        let chip_icon = if pick || branch.is_none() {
+        // Keep protection visible even when only icons fit.
+        let chip_icon = if no_edits {
+            Lucide::PencilOff
+        } else if pick || branch.is_none() {
             icon
         } else {
             Lucide::GitBranch

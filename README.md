@@ -87,7 +87,7 @@ and runs in plan mode, but deny and ask rules match its query, as in
 | Plan | refused (read-only) | refused |
 | Bypass / Full access (the app's default) | automatic | automatic, destructive commands too |
 
-**Full access runs everything without asking**, and the app's new sessions
+**Full access automatically approves permitted tool calls**, and the app's new sessions
 start in it: an agent can delete files outside its worktree, force-push or
 `DROP` a table, and you won't see a card first. To be asked, pick **Ask before
 changes** (edits and commands) or **Accept edits** (commands only) in the
@@ -117,10 +117,11 @@ The project's **local chat** (its main checkout, whatever the branch, once it
 has a commit) doesn't edit files: whatever the mode, the file-editing tools are
 refused (but in a temp dir or the memory directory), and so are MCP tools their server marks as
 writing (`readOnlyHint: false` or `destructiveHint: true`), and the model is
-told to propose a worktree instead. Everything else runs: shell commands run
-without asking, only the destructive ones above ask (not in Full access), and
-deny rules still refuse. agentex doesn't check whether a command writes: the
-model is told not to change the checkout from the shell, but nothing stops it.
+told to propose a worktree instead. Full access cannot override this project setting
+(Settings → Permissions → Local checkout). Codex receives a read-only sandbox
+in every mode. Other engines can still run shell commands that write. agentex
+instructs the model to leave the checkout alone, checks deny rules and asks
+about destructive commands outside Full access.
 The model hears these rules once, with its first prompt. A folder can also become
 a repository during the chat (`git init` and a first commit): the turn that does
 it finishes as it began, and the next prompt makes it the local chat, with the
