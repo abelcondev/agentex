@@ -1126,7 +1126,10 @@ impl AgentexApp {
                 images,
                 checkpoint,
                 ..
-            } => self.render_user(ix, text, images, *checkpoint, &p, cx),
+            } => match agentex_core::continuation::parse_message(text) {
+                Some((task, then)) => crate::continuation::render_message(task, then, &p),
+                None => self.render_user(ix, text, images, *checkpoint, &p, cx),
+            },
             Item::Assistant { view, text } => {
                 let group = SharedString::from(format!("assistant-{ix}"));
                 let copy = text.clone();
@@ -2106,6 +2109,7 @@ mod tests {
             model: None,
             effort: None,
             reason: None,
+            continuation: None,
         })
         .unwrap();
         let wt_ix = items.len();

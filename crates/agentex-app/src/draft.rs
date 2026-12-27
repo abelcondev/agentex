@@ -15,7 +15,7 @@ pub(crate) struct Draft {
     pub(crate) content: Option<InputContent>,
     pub(crate) images: Vec<Attached>,
     /// The issue a "New worktree" prompt is for (see `WorktreeDraft::issue`).
-    issue: Option<(String, String)>,
+    issue: Option<task_worktree::IssueDraft>,
 }
 
 impl Draft {
@@ -141,6 +141,7 @@ impl AgentexApp {
 #[cfg(test)]
 pub(crate) mod tests {
     mod activity;
+    mod continuation;
     mod follow_up;
     mod isolation;
     mod local_checkout;

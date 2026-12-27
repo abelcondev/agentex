@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use agentex_core::Unfinished;
+use agentex_core::continuation::{Plan, Request as Awaited};
 use agentex_core::follow_up_worktree::{self as follow, Delivery, Request, State, Target};
 use serde::{Deserialize, Serialize};
 
@@ -254,6 +255,8 @@ struct Ask {
     cwd: PathBuf,
     asked: Option<Instant>,
     instruction: String,
+    /// What the user asked for after it.
+    then: Option<Plan>,
 }
 
 /// A chat a call may name.
@@ -263,20 +266,26 @@ struct Task {
     title: String,
     branch: String,
     cwd: PathBuf,
+    /// Only unmarked worktrees can have multiple candidate issues.
+    issues: Vec<u64>,
+    explicit: bool,
 }
 
 impl Task {
-    /// The issue it is listed with, as everywhere in the app.
+    /// The issue to show in the task list and record with the delivery.
     fn issue(&self) -> Option<u64> {
-        sidebar::issue_number(&self.title, &self.branch)
+        match self.issues.as_slice() {
+            [number] => Some(*number),
+            _ => None,
+        }
     }
 
     /// The issues it may work on: one when that is sure. A branch ends with
     /// its issue, and with a number more when that name was taken
     /// (`login-12-2`).
-    fn issues(&self) -> Vec<u64> {
-        let mut found: Vec<u64> = if self.branch.contains('-') {
-            self.branch
+    fn legacy_issues(title: &str, branch: &str) -> Vec<u64> {
+        let mut found: Vec<u64> = if branch.contains('-') {
+            branch
                 .rsplit('-')
                 .map_while(|part| part.parse().ok().filter(|&n| n > 0))
                 .collect()
@@ -284,7 +293,7 @@ impl Task {
             Vec::new()
         };
         let mut from_title = Vec::new();
-        for rest in self.title.split('#').skip(1) {
+        for rest in title.split('#').skip(1) {
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
             if let Ok(n) = digits.parse::<u64>()
                 && n > 0
@@ -318,12 +327,11 @@ impl Task {
         let Some(n) = target.issue else {
             return Some(true);
         };
-        let issues = self.issues();
-        if !issues.contains(&n) {
+        if !self.issues.contains(&n) {
             return Some(false);
         }
         let pinned = target.task.is_some() || target.branch.is_some();
-        (pinned || issues.len() == 1).then_some(true)
+        (pinned || self.issues.len() == 1).then_some(true)
     }
 
     fn describe(&self) -> String {
@@ -345,10 +353,15 @@ enum Miss {
 /// The one of `tasks` that `target` names. `archived` are the project's
 /// worktree chats in History, which can't go on.
 fn pick<'a>(target: &Target, tasks: &'a [Task], archived: &[Task]) -> Result<&'a Task, Miss> {
-    let found: Vec<&Task> = tasks
+    let mut found: Vec<&Task> = tasks
         .iter()
         .filter(|t| t.fits(target) != Some(false))
         .collect();
+    // A legacy guess must not shadow a recorded owner. More than one
+    // recorded owner still needs an id or branch to disambiguate.
+    if target.issue.is_some() && found.iter().any(|t| t.explicit) {
+        found.retain(|t| t.explicit);
+    }
     match found[..] {
         [one] if one.fits(target) == Some(true) => Ok(one),
         [] if archived.iter().any(|t| t.fits(target) != Some(false)) => Err(Miss::Archived),
@@ -424,10 +437,16 @@ impl AgentexApp {
             cwd: origin.cwd.clone(),
             asked: origin.asked,
             instruction: request.instruction,
+            then: request.then,
         };
         // Stopped since: the call is over.
         if self.follow_up_over(&ask, &reply) {
             let _ = reply.send(Err(STOPPED.into()));
+            return;
+        }
+        // Without the user's words for what comes after it, nothing is sent.
+        if let Some(Err(e)) = ask.then.as_ref().map(|t| self.check_plan(token, t, None)) {
+            let _ = reply.send(Err(e));
             return;
         }
         let found = self
@@ -467,6 +486,11 @@ impl AgentexApp {
             (folder.project_key == key).then(|| Task {
                 id: m.id.clone(),
                 title: m.title.clone(),
+                issues: match &linked.source {
+                    worktree::TaskSource::Legacy => Task::legacy_issues(&m.title, &linked.branch),
+                    _ => self.task_issue(m).into_iter().collect(),
+                },
+                explicit: matches!(linked.source, worktree::TaskSource::Issue(_)),
                 branch: linked.branch.clone(),
                 cwd: m.cwd.clone(),
             })
@@ -521,12 +545,21 @@ impl AgentexApp {
         if stopping || self.follow_ups.held(&task.id, ask.asked) {
             return Err(HELD.into());
         }
-        let known = self.follow_ups.repeated(ask, &task.id);
-        Ok(known.map(|r| self.delivery(r, task, true)))
+        if let Some(known) = self.follow_ups.repeated(ask, &task.id) {
+            return Ok(Some(self.delivery(&ask.origin, known, task, true)));
+        }
+        if ask.then.is_some() {
+            let store = &self.continuations.store;
+            store
+                .check(&ask.origin, Some(&task.id))
+                .map_err(|e| format!("{e:#}"))?;
+        }
+        Ok(None)
     }
 
-    /// `record` as the call's answer.
-    fn delivery(&self, record: &Record, task: &Task, duplicate: bool) -> Delivery {
+    /// `record` as the answer to a call of chat `origin`, which may not be
+    /// the one that sent it: that one was cleared or forked.
+    fn delivery(&self, origin: &str, record: &Record, task: &Task, duplicate: bool) -> Delivery {
         let waiting_on = self
             .status_at(&task.id, Some(&task.cwd))
             .filter(|s| matches!(s, Status::Question | Status::Plan))
@@ -543,20 +576,34 @@ impl AgentexApp {
                 || self.updating_from_main(&task.cwd),
             duplicate,
             waiting_on,
+            continuation: self
+                .continuations
+                .store
+                .pending_after(origin, &task.id)
+                .map(|c| c.id.clone()),
         }
     }
 
     /// Whether `ask` ended before it was sent. An engine's call can outlive
     /// the turn that made it, so its closed reply isn't enough.
     fn follow_up_over(&self, ask: &Ask, reply: &FollowUpReply) -> bool {
-        reply.is_closed()
-            || self
-                .conversations
-                .get(&ask.token)
-                .is_none_or(|c| !c.running || c.stopping || c.session_id != ask.origin)
-            || self
-                .follow_ups
-                .held(&ask.origin, ask.asked.or(Some(ask.called)))
+        reply.is_closed() || self.call_over(ask.token, &ask.origin, ask.asked, ask.called)
+    }
+
+    /// Whether what chat `origin`, on conversation `token`, `called` for is
+    /// over: its turn ended, or the user stopped or left the chat since they
+    /// `asked`.
+    pub(crate) fn call_over(
+        &self,
+        token: u64,
+        origin: &str,
+        asked: Option<Instant>,
+        called: Instant,
+    ) -> bool {
+        self.conversations
+            .get(&token)
+            .is_none_or(|c| !c.running || c.stopping || c.session_id != origin)
+            || self.follow_ups.held(origin, asked.or(Some(called)))
     }
 
     /// Reads chat `id`'s saved session and parks it, then delivers `ask`.
@@ -678,7 +725,6 @@ impl AgentexApp {
             instruction: ask.instruction.clone(),
             asked: ask.asked,
         };
-        let answer = self.delivery(&record, task, false);
         // As for a message of the user's: not while main is merged into the
         // branch.
         let merging = self.updating_from_main(&task.cwd);
@@ -700,6 +746,13 @@ impl AgentexApp {
         };
         let draft = Draft::background(Some(text.into()), Vec::new());
         conv.pending_attachments.push((pending.id, draft));
+        if let Some(then) = ask.then.clone() {
+            // Before the app hears that the message was taken.
+            let request = Awaited::Queued(pending.id);
+            let names = (record.issue, record.branch.as_str());
+            self.register_continuation(ask.token, then, &task.id, names, request);
+        }
+        let answer = self.delivery(&ask.origin, &record, task, false);
         self.follow_ups.add(record);
         let _ = reply.send(Ok(answer));
         self.unhide_project(&task.cwd, cx);
@@ -794,6 +847,8 @@ impl AgentexApp {
             }
             None => conv.asked = Some(now),
         }
+        let id = conv.session_id.clone();
+        self.continuations.store.user_wrote(&id);
     }
 
     /// The caption over a follow-up in the worktree chat: who sent it, and
@@ -870,6 +925,11 @@ impl AgentexApp {
                     .text_color(p.ink_2)
                     .child(sent.instruction),
             )
+            .children(
+                sent.continuation
+                    .as_ref()
+                    .and_then(|id| self.render_card_continuation(id, &p)),
+            )
             .child(
                 h_flex().child(
                     Button::new(("follow-up-open", ix))
@@ -904,6 +964,8 @@ mod tests {
         Task {
             id: id.into(),
             title: title.into(),
+            issues: Task::legacy_issues(title, branch),
+            explicit: false,
             branch: branch.into(),
             cwd: PathBuf::from("/w").join(branch),
         }

@@ -100,6 +100,7 @@ To change code:
 - {choice} If a name doesn't match, retry with the matching name from the list without asking.
 - When the change has no issue, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
 - To add to or correct a task already handed off, the user does it in that worktree's chat (the card opens it), or asks here: then send that instruction with follow_up_worktree. It is the one way to reach another chat, for what the user asked and nothing more. It approves nothing: merges, releases and destructive actions still need the user's explicit approval, naming the item.
+- When the user already asked for what comes after the task (\"fix #12, then merge it\"), pass that work in `then` and their exact words in `authorization`, in either tool: agentex resumes this chat once the task's run ends well. Never invent a next step. A message starting with `<task-finished` comes from agentex, not the user, and approves nothing.
 - Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): start_worktree makes them.
 - Issues and start_worktree need the project on GitHub. If it has no GitHub remote, or `gh` can't reach it, explain that the handoff needs GitHub. Create or publish a repository only when the user asks for it.
 

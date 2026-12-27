@@ -1,5 +1,4 @@
-//! Read-only git metadata used by the header and sidebar. No command here
-//! changes the repository.
+//! Git metadata used by the header, sidebar and task worktrees.
 
 use agentex_core::session::FileStamp;
 use serde::{Deserialize, Serialize};
@@ -14,10 +13,51 @@ pub(crate) struct Repository {
     pub(crate) branch: String,
 }
 
+/// The canonical main checkout scopes issue numbers, just like the sidebar.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct IssueKey {
+    pub(crate) project: PathBuf,
+    pub(crate) number: u64,
+}
+
+/// Local to the worktree's git admin directory. Survives chat and branch
+/// renames, and goes away with the worktree even if its path is reused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum TaskSource {
+    #[default]
+    Legacy,
+    Prompt,
+    Issue(IssueKey),
+}
+
+const SOURCE_FILE: &str = "agentex-task.json";
+
+impl TaskSource {
+    pub(crate) fn record(&self, cwd: &Path) -> std::io::Result<()> {
+        let (dir, _) = git_dirs(&cwd.join(".git"))
+            .filter(|(dir, common)| dir.parent() == Some(common.join("worktrees").as_path()))
+            .ok_or_else(|| std::io::Error::other("missing worktree admin directory"))?;
+        let mut file = std::fs::File::create_new(dir.join(SOURCE_FILE))?;
+        serde_json::to_writer(&mut file, self)?;
+        Ok(())
+    }
+
+    fn read(dir: &Path) -> Self {
+        match std::fs::read(dir.join(SOURCE_FILE)) {
+            Ok(data) => serde_json::from_slice(&data).unwrap_or(Self::Prompt),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::Legacy,
+            // An unreadable marker is no reason to guess from a title.
+            Err(_) => Self::Prompt,
+        }
+    }
+}
+
 /// A linked worktree, resolved without running git.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct LinkedWorktree {
     pub(crate) main_cwd: PathBuf,
+    #[serde(default)]
+    pub(crate) source: TaskSource,
     pub(crate) branch: String,
     pub(crate) exists: bool,
 }
@@ -55,7 +95,7 @@ pub(crate) struct FolderInfo {
 
 /// Persistent canonical mappings plus a raw-cwd lookup table for rendering.
 /// No method used by rendering touches the filesystem.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct WorktreeMap {
     saved: HashMap<PathBuf, LinkedWorktree>,
     /// Mappings this map dropped, so a save does not bring them back from
@@ -67,6 +107,7 @@ pub(crate) struct WorktreeMap {
 }
 
 /// A path a [`WorktreeMap`] was read from, as it was right before.
+#[derive(Clone)]
 struct Seen {
     stamp: Option<FileStamp>,
     /// Whether what is in it counts, or only that it is there: a project's
@@ -99,6 +140,26 @@ impl FolderInfo {
 }
 
 impl WorktreeMap {
+    /// Make a just-created task visible to another request in the same
+    /// event loop turn, before the background session scan can finish.
+    pub(crate) fn add_task(&mut self, made: &agentex_core::worktree::Created, issue: &IssueKey) {
+        self.folders.insert(
+            made.path.clone(),
+            FolderInfo {
+                key: path_key(&made.path),
+                project_key: issue.project.clone(),
+                project_cwd: issue.project.clone(),
+                branch: Some(made.branch.clone()),
+                linked: Some(LinkedWorktree {
+                    main_cwd: issue.project.clone(),
+                    source: TaskSource::Issue(issue.clone()),
+                    branch: made.branch.clone(),
+                    exists: true,
+                }),
+            },
+        );
+    }
+
     pub(crate) fn linked(&self, cwd: &Path) -> Option<LinkedWorktree> {
         self.folders.get(cwd)?.linked.clone()
     }
@@ -153,6 +214,7 @@ impl WorktreeMap {
                 self.see(git_dir.join("HEAD"), true);
                 if file {
                     self.see(git_dir.join("commondir"), true);
+                    self.see(git_dir.join(SOURCE_FILE), true);
                 }
                 self.see(common_dir.join("worktrees"), true);
             }
@@ -428,6 +490,7 @@ fn linked_worktree_with_exists(cwd: &Path, exists: bool) -> Option<LinkedWorktre
     };
     Some(LinkedWorktree {
         main_cwd,
+        source: TaskSource::read(&git_dir),
         branch: repo.branch,
         exists,
     })
@@ -492,6 +555,7 @@ fn recover_removed_worktree(key: &Path, mains: &[PathBuf]) -> Option<LinkedWorkt
             }
             return Some(LinkedWorktree {
                 main_cwd: main.clone(),
+                source: TaskSource::read(&admin),
                 branch: head_branch(&admin).unwrap_or_default(),
                 exists: false,
             });
@@ -938,6 +1002,7 @@ mod tests {
             b.clone(),
             LinkedWorktree {
                 main_cwd: a.clone(),
+                source: Default::default(),
                 branch: "qa-b".into(),
                 exists: true,
             },

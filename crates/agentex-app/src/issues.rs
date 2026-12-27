@@ -9,6 +9,8 @@ use std::rc::Rc;
 use std::time::Instant;
 
 mod cache;
+#[cfg(test)]
+mod starts;
 use cache::{Cache, RepoKey, Request};
 
 use gpui_kit::component::{Side, WindowExt as _, dialog::Dialog, progress::ProgressCircle};
@@ -17,6 +19,7 @@ use serde::Deserialize;
 use super::*;
 use crate::icons::Lucide;
 use crate::style::{IconSize, Palette};
+use crate::worktree::{IssueKey, TaskSource};
 
 /// Issues per page.
 pub(crate) const PAGE: usize = 20;
@@ -163,13 +166,13 @@ pub(crate) struct Page {
 }
 
 #[cfg(test)]
-type MockGh = Arc<dyn Fn(&Path, &[String]) -> Result<Vec<u8>, String> + Send + Sync>;
+pub(crate) type MockGh = Arc<dyn Fn(&Path, &[String]) -> Result<Vec<u8>, String> + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct Issues {
     cache: Cache,
     #[cfg(test)]
-    mock_gh: Option<MockGh>,
+    pub(crate) mock_gh: Option<MockGh>,
     pub(crate) opened: Option<Opened>,
     /// The model and effort picked next to "Work on it in a worktree" for
     /// the opened issue; `None`, the model last used.
@@ -615,7 +618,7 @@ pub(crate) fn work_prompt(number: u64, title: &str, body: Option<&str>, comments
 }
 
 /// The branch an issue's worktree gets: its title's slug, then its number
-/// (`fix-the-login-bug-287`), which the sidebar reads back as the issue.
+/// (`fix-the-login-bug-287`). Git may append a collision counter.
 pub(crate) fn issue_branch(number: u64, title: &str) -> String {
     let name = if title.split_whitespace().next().is_some() {
         agentex_core::worktree::slug(title)
@@ -625,21 +628,54 @@ pub(crate) fn issue_branch(number: u64, title: &str) -> String {
     format!("{name}-{number}")
 }
 
-/// Whether a worktree's agent (its session `title` and `branch`) is for
-/// issue `number`: the issue the sidebar shows for it.
-fn names_issue(title: &str, branch: &str, number: u64) -> bool {
-    sidebar::issue_number(title, branch) == Some(number)
+/// Older worktrees have no marker. Accept the Issues pane's exact heading
+/// or a branch suffix, never a free-form #reference. A second numeric
+/// suffix could be a collision counter, so do not guess in that case.
+fn legacy_issue(title: &str, branch: &str) -> Option<u64> {
+    if let Some((number, _)) = title
+        .strip_prefix("Work on GitHub issue #")
+        .and_then(|s| s.split_once(": "))
+    {
+        return number.parse().ok();
+    }
+    let (name, number) = branch.rsplit_once('-')?;
+    if name.rsplit('-').next()?.parse::<u64>().is_ok()
+        || number.len() > 6
+        || !number.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    number.parse().ok()
 }
 
-/// The first of `rows` (session id, title, branch) whose worktree is for
-/// issue `number`.
-pub(crate) fn worktree_for<'a>(
-    rows: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+impl TaskSource {
+    fn issue_number(&self, project: &Path, title: &str, branch: &str) -> Option<u64> {
+        match self {
+            Self::Issue(key) => (key.project == project).then_some(key.number),
+            Self::Prompt => None,
+            Self::Legacy => legacy_issue(title, branch),
+        }
+    }
+}
+
+/// Explicit ownership outranks an older worktree, regardless of recency.
+/// A marked worktree never falls back to its title or branch.
+fn worktree_for<'a, T>(
+    rows: impl IntoIterator<Item = (T, &'a str, &'a str, &'a TaskSource)>,
+    project: &Path,
     number: u64,
-) -> Option<&'a str> {
-    rows.into_iter()
-        .find(|(_, title, branch)| names_issue(title, branch, number))
-        .map(|(id, ..)| id)
+) -> Option<T> {
+    let mut legacy = None;
+    for (row, title, branch, source) in rows {
+        if source.issue_number(project, title, branch) != Some(number) {
+            continue;
+        }
+        if matches!(source, TaskSource::Issue(_)) {
+            return Some(row);
+        }
+        legacy.get_or_insert(row);
+    }
+    legacy
 }
 
 /// The icon and label of "Work on this" when it works on the issue in a
@@ -698,6 +734,15 @@ impl AgentexApp {
         }
     }
 
+    /// The same issue shown in the sidebar and project activity.
+    pub(crate) fn task_issue(&self, meta: &SessionMeta) -> Option<u64> {
+        let folder = self.workspace.worktrees().info(&meta.cwd)?;
+        let linked = folder.linked.as_ref()?;
+        linked
+            .source
+            .issue_number(&folder.project_key, &meta.title, &linked.branch)
+    }
+
     /// The agent of the project's worktree for issue `number`, if it has
     /// one still on disk.
     pub(crate) fn issue_worktree(&self, project_key: &Path, number: u64) -> Option<String> {
@@ -726,27 +771,14 @@ impl AgentexApp {
                         .linked
                         .as_ref()?;
                     linked.exists.then_some((
-                        r.meta.id.as_str(),
+                        (r.meta, &linked.branch),
                         r.meta.title.as_str(),
                         linked.branch.as_str(),
+                        &linked.source,
                     ))
                 });
-            let id = worktree_for(rows, number)?;
-            let meta = s
-                .worktrees
-                .iter()
-                .flat_map(|g| &g.rows)
-                .find(|r| r.meta.id == id)?
-                .meta;
-            let branch = self
-                .workspace
-                .worktrees()
-                .info(&meta.cwd)?
-                .linked
-                .as_ref()?
-                .branch
-                .clone();
-            Some((id.to_string(), meta.cwd.clone(), branch))
+            let (meta, branch) = worktree_for(rows, project_key, number)?;
+            Some((meta.id.clone(), meta.cwd.clone(), branch.clone()))
         })
     }
 
@@ -777,7 +809,11 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.open_issue_worktree(number, cx) {
+        let key = IssueKey {
+            project: self.workspace.project_key(&project),
+            number,
+        };
+        if self.open_issue_worktree(number, cx) || self.join_issue_start(&key, cx) {
             return;
         }
         self.new_worktree_task(Some(project), window, cx);
@@ -787,7 +823,7 @@ impl AgentexApp {
         self.conv_mut().provider = provider.clone();
         self.conv().session.send(Command::SetProvider(provider));
         if let Some(draft) = self.worktree_draft_mut() {
-            draft.issue = Some((issue_branch(number, title), prompt.clone()));
+            draft.issue = Some(task_worktree::IssueDraft::new(number, title, &prompt));
         }
         // In the composer, as when sent from it: a failure leaves it there.
         let text = prompt.clone();
@@ -1003,8 +1039,11 @@ impl AgentexApp {
                 // A fresh chat set to make a worktree: its branch is the
                 // issue's if this prompt is sent, so "Work on this" finds it.
                 if let Some(draft) = self.worktree_draft_mut() {
-                    let branch = issue_branch(issue.number, &issue.title);
-                    draft.issue = Some((branch, text.clone()));
+                    draft.issue = Some(task_worktree::IssueDraft::new(
+                        issue.number,
+                        &issue.title,
+                        &text,
+                    ));
                 }
                 self.input.update(cx, |s, cx| {
                     s.set_value(text, window, cx);
@@ -1594,11 +1633,12 @@ impl RenderOnce for MarkView {
 #[cfg(test)]
 mod tests {
     use super::{
-        Category, Issue, IssueState, Mark, Status, StatusRef, WorkOn, age, detail_markdown,
-        gh_error, issue_branch, issue_mark, label_color, local_read_only, page_query, parse_page,
-        parse_statuses, search_query, status_mark, work_on, work_prompt, worktree_for,
+        Category, Issue, IssueKey, IssueState, Mark, Status, StatusRef, TaskSource, WorkOn, age,
+        detail_markdown, gh_error, issue_branch, issue_mark, label_color, legacy_issue,
+        local_read_only, page_query, parse_page, parse_statuses, search_query, status_mark,
+        work_on, work_prompt, worktree_for,
     };
-    use crate::sidebar;
+    use std::path::Path;
 
     fn issue(n: u64) -> Issue {
         Issue {
@@ -1821,30 +1861,57 @@ mod tests {
             "work-on-an-issue-in-a-287"
         );
         assert_eq!(issue_branch(9, "  "), "issue-9");
-        // The sidebar reads the number back from the branch.
-        assert_eq!(
-            sidebar::issue_number("", &issue_branch(287, "Fix it")),
-            Some(287)
-        );
+        // Old worktrees only had the branch and title.
+        assert_eq!(legacy_issue("", &issue_branch(287, "Fix it")), Some(287));
     }
 
     #[test]
-    fn an_existing_worktree_for_the_issue_is_found() {
+    fn a_dependency_does_not_own_the_chat() {
+        let project = Path::new("repo");
+        let source = TaskSource::Issue(IssueKey {
+            project: project.to_owned(),
+            number: 41,
+        });
+        let rows = [("first", "Depends on #42", "implement-search-41", &source)];
+        assert_eq!(worktree_for(rows, project, 42), None);
+        assert_eq!(worktree_for(rows, project, 41), Some("first"));
+        assert_eq!(worktree_for(rows, Path::new("other"), 41), None);
         let rows = [
-            ("a", "Fix the sidebar", "fix-the-sidebar"),
-            ("b", "Work on GitHub issue #12: Other", "other-12"),
-            ("c", "Something", "fix-it-287"),
-            ("d", "Work on GitHub issue #287: Fix it", "fix-it-287-2"),
+            ("legacy", "Something", "fix-it-41", &TaskSource::Legacy),
+            (
+                "first",
+                "Work on GitHub issue #42: renamed",
+                "other-42",
+                &source,
+            ),
+            (
+                "ordinary",
+                "Depends on #42",
+                "depends-on-42",
+                &TaskSource::Prompt,
+            ),
         ];
-        assert_eq!(worktree_for(rows, 287), Some("c"));
-        assert_eq!(worktree_for(rows, 12), Some("b"));
-        // Named by its first prompt, whatever its branch.
+        assert_eq!(worktree_for(rows, project, 41), Some("first"));
+        assert_eq!(worktree_for(rows, project, 42), None);
+    }
+
+    #[test]
+    fn legacy_worktrees_use_only_the_heading_or_an_unambiguous_suffix() {
         assert_eq!(
-            worktree_for([("e", "Work on GitHub issue #5: x", "custom")], 5),
-            Some("e")
+            legacy_issue("Depends on #42", "implement-search-41"),
+            Some(41)
         );
-        assert_eq!(worktree_for(rows, 99), None);
-        // A number inside a word is no issue.
-        assert_eq!(worktree_for([("f", "v2 release", "release-2x")], 2), None);
+        assert_eq!(legacy_issue("Depends on #42", "custom"), None);
+        assert_eq!(
+            legacy_issue("Work on GitHub issue #5: x", "custom"),
+            Some(5)
+        );
+        assert_eq!(
+            legacy_issue("Work on GitHub issue #287: Fix #42", "fix-it-287-2"),
+            Some(287)
+        );
+        assert_eq!(legacy_issue("Something", "fix-it-287-2"), None);
+        assert_eq!(legacy_issue("Something", "fix-it-287"), Some(287));
+        assert_eq!(legacy_issue("v2 release", "release-2x"), None);
     }
 }

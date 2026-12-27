@@ -15,6 +15,7 @@ use crate::ask::{Answers, Question};
 use crate::checkpoint::{self, Action, Checkpoint, Scope};
 use crate::compact::Trigger;
 use crate::config::{ProviderConfig, SearchApi};
+use crate::continuation::Outcome;
 use crate::followup::{Followup, Inbox, Pending};
 use crate::hooks::{self, Event as HookEvent, Hooks, Permission, RequestDecision};
 use crate::image::ImageSource;
@@ -192,6 +193,10 @@ pub enum AgentEvent {
         effort: Option<String>,
         /// Why the model chose them, for the card.
         reason: Option<String>,
+        /// The work the user asked for after it, unchecked: the UI checks
+        /// the quote ([`crate::continuation::said_by_user`]) before it makes
+        /// anything.
+        then: Option<crate::continuation::Plan>,
         reply: oneshot::Sender<Result<crate::start_worktree::Started, String>>,
     },
     /// The local chat asks how its project's tasks are going
@@ -311,6 +316,11 @@ pub enum AgentEvent {
     TurnEnded,
     /// The cancelled turn has returned and its pending messages were given back.
     CancelConfirmed,
+    /// The session has nothing left to run: its last turn ended, and no
+    /// message waits for the next. It comes after all their events. Work in
+    /// the background may still start another turn
+    /// ([`SessionHandle::background_busy`], [`SessionHandle::has_running_tasks`]).
+    Settled(Outcome),
 }
 
 pub struct Agent {
@@ -2754,6 +2764,7 @@ pub(crate) async fn start_worktree(
         anyhow::bail!(crate::start_worktree::NOT_LOCAL);
     }
     let req = crate::start_worktree::parse(input)?;
+    let continues = req.then.is_some();
     let (reply, rx) = oneshot::channel();
     let _ = tx.send(AgentEvent::StartWorktree {
         id: id.into(),
@@ -2762,6 +2773,7 @@ pub(crate) async fn start_worktree(
         model: req.model,
         effort: req.effort,
         reason: req.reason,
+        then: req.then,
         reply,
     });
     let started = tokio::select! {
@@ -2769,7 +2781,7 @@ pub(crate) async fn start_worktree(
         r = rx => r.map_err(|_| anyhow::anyhow!("no app to start the worktree chat in: start_worktree needs the agentex app"))?,
     };
     started
-        .map(|s| crate::start_worktree::result_text(&s))
+        .map(|s| crate::start_worktree::result_text(&s, continues))
         .map_err(|e| anyhow::anyhow!("could not start the worktree chat: {e}"))
 }
 
@@ -3024,6 +3036,8 @@ impl SessionHandle {
             // each, and a turn for the background shells that ended,
             // until one fails or is cancelled: then the follow-ups left are
             // dropped and given back, unless the user asked to send now.
+            // How the last one ended; `None` when closing, or when a stop
+            // came before there was any.
             async fn run(
                 agent: &mut Agent,
                 first: Option<Prompt>,
@@ -3032,17 +3046,20 @@ impl SessionHandle {
                 ev_tx: &mpsc::UnboundedSender<AgentEvent>,
                 working: &tokio::sync::watch::Sender<bool>,
                 closing: &AtomicBool,
-            ) {
+            ) -> Option<Outcome> {
                 // Set before anything is taken from a queue, so a waiter
                 // always sees work waiting or the loop working.
                 let _working = Working::start(working);
                 let mut next = first;
+                // Whether a hook blocked a prompt of this run: that turn
+                // ends without a failure, and nothing was done.
+                let mut missed = false;
                 loop {
                     // Closing drops what is still queued, even a turn that
                     // never started.
                     if closing.load(Ordering::SeqCst) {
                         drop_queue(queue, ev_tx);
-                        return;
+                        return None;
                     }
                     // Claim the prompt and publish its token under one lock:
                     // Stop either prevents dequeue or cancels that very token.
@@ -3053,8 +3070,9 @@ impl SessionHandle {
                         let Some(send_now) = turn_of(&mut turn, &token) else {
                             if next.is_some() {
                                 let _ = ev_tx.send(AgentEvent::TurnEnded);
+                                return Some(Outcome::Stopped);
                             }
-                            return;
+                            return None;
                         };
                         let prompt = match next.take() {
                             Some(p) => Some(p),
@@ -3069,7 +3087,8 @@ impl SessionHandle {
                                     Some(p.prompt)
                                 }
                                 None if agent.has_notifications() => None,
-                                None => return,
+                                None if missed => return Some(Outcome::Failed),
+                                None => return Some(Outcome::Finished),
                             },
                         };
                         (prompt, send_now)
@@ -3079,11 +3098,12 @@ impl SessionHandle {
                     // turn sees the cancellation.
                     if closing.load(Ordering::SeqCst) {
                         drop_queue(queue, ev_tx);
-                        return;
+                        return None;
                     }
                     let ok = match prompt {
                         Some(p) => {
                             let ok = agent.run_turn(p, ev_tx, &token).await;
+                            missed |= agent.prompt_blocked;
                             if let Some(text) = queued
                                 && let Some(why) = agent.unfinished(ok, &token)
                             {
@@ -3097,7 +3117,7 @@ impl SessionHandle {
                         // Closing wins over a send-now asked of this turn.
                         if closing.load(Ordering::SeqCst) {
                             drop_queue(queue, ev_tx);
-                            return;
+                            return None;
                         }
                         // Interrupt and send now: the user asked for what
                         // waits next, so keep it instead of giving it back.
@@ -3105,10 +3125,18 @@ impl SessionHandle {
                             continue;
                         }
                         drop_queue(queue, ev_tx);
-                        return;
+                        return Some(match token.is_cancelled() {
+                            true => Outcome::Stopped,
+                            false => Outcome::Failed,
+                        });
                     }
                 }
             }
+            let settle = |outcome: Option<Outcome>| {
+                if let Some(outcome) = outcome {
+                    let _ = ev_tx.send(AgentEvent::Settled(outcome));
+                }
+            };
             loop {
                 let cmd = tokio::select! {
                     cmd = cmd_rx.recv() => match cmd {
@@ -3143,7 +3171,8 @@ impl SessionHandle {
                                 drop_queue(&queue, &ev_tx);
                                 break;
                             }
-                            if !agent.claude_unprompted(idle, &ev_tx, &token).await {
+                            let ok = agent.claude_unprompted(idle, &ev_tx, &token).await;
+                            if !ok {
                                 // Closing wins over a send-now asked of this
                                 // turn.
                                 if stop.load(Ordering::SeqCst) {
@@ -3159,6 +3188,11 @@ impl SessionHandle {
                                 }
                                 drop_queue(&queue, &ev_tx);
                             }
+                            settle(Some(match (ok, token.is_cancelled()) {
+                                (true, _) => Outcome::Finished,
+                                (false, true) => Outcome::Stopped,
+                                (false, false) => Outcome::Failed,
+                            }));
                         }
                         continue;
                     }
@@ -3222,6 +3256,7 @@ impl SessionHandle {
                                         .await;
                                 }
                             }
+                            settle(Some(Outcome::Finished));
                             continue;
                         }
                         _ => {}
@@ -3229,7 +3264,7 @@ impl SessionHandle {
                 }
                 match cmd {
                     Command::Prompt(p) => {
-                        run(&mut agent, Some(p), &queue, &slot, &ev_tx, &flag, &stop).await
+                        settle(run(&mut agent, Some(p), &queue, &slot, &ev_tx, &flag, &stop).await)
                     }
                     Command::ConfirmCancel => {
                         // run() has returned and any earlier RunPending wakeups
@@ -3240,7 +3275,7 @@ impl SessionHandle {
                         let _ = ev_tx.send(AgentEvent::CancelConfirmed);
                     }
                     Command::RunPending => {
-                        run(&mut agent, None, &queue, &slot, &ev_tx, &flag, &stop).await
+                        settle(run(&mut agent, None, &queue, &slot, &ev_tx, &flag, &stop).await)
                     }
                     // Taken from the cell above: the command only wakes the
                     // loop. A later mode change by the agent itself (plan
@@ -3281,6 +3316,7 @@ impl SessionHandle {
                                 .send(AgentEvent::Error(format!("could not save session: {e:#}")));
                         }
                         let _ = ev_tx.send(AgentEvent::TurnEnded);
+                        settle(Some(Outcome::Finished));
                     }
                     Command::Clear => {
                         let _working = Working::start(&flag);
@@ -4087,6 +4123,10 @@ mod tests {
         // No await up to this point. The prompt is still buffered.
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             assert!(matches!(events.recv().await, Some(AgentEvent::TurnEnded)));
+            assert!(matches!(
+                events.recv().await,
+                Some(AgentEvent::Settled(Outcome::Stopped))
+            ));
             let Some(AgentEvent::FollowupsDropped(items)) = events.recv().await else {
                 panic!("missing queue")
             };

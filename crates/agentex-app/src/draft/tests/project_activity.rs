@@ -88,7 +88,7 @@ impl Fixture {
     }
 
     /// Ends chat `token`'s turn, saved first as its agent does.
-    fn end(&self, token: u64, cx: &mut VisualTestContext) {
+    pub(super) fn end(&self, token: u64, cx: &mut VisualTestContext) {
         let id = self
             .app
             .read_with(cx, |app, _| app.conversations[&token].session_id.clone());

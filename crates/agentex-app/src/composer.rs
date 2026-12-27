@@ -897,6 +897,7 @@ impl AgentexApp {
                 false => d.min_h_0(),
             })
             .gap_2()
+            .children(self.render_continuations(cx))
             .children(self.render_queue(cx))
             .child(self.render_stack(field, home, narrow, context_label, window, cx))
     }

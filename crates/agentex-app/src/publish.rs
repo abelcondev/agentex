@@ -28,6 +28,7 @@ static ASKING: Mutex<()> = Mutex::new(());
 pub(crate) async fn make_worktree(
     project: PathBuf,
     name: String,
+    issue: Option<worktree::IssueKey>,
     window: Option<AnyWindowHandle>,
     progress: impl Fn(String, &mut AsyncApp) -> bool,
     cx: &mut AsyncApp,
@@ -35,9 +36,20 @@ pub(crate) async fn make_worktree(
     let background = cx.background_executor().clone();
     let make = || {
         let (project, name) = (project.clone(), name.clone());
+        let source = issue
+            .clone()
+            .map_or(worktree::TaskSource::Prompt, worktree::TaskSource::Issue);
         background.spawn(async move {
             let root = agentex_core::config::worktrees_dir();
-            create_named(&project, &name, root.as_deref())
+            let made = create_named(&project, &name, root.as_deref())?;
+            if let Err(error) = source.record(&made.path) {
+                let mut message = format!("Could not record the worktree task: {error}");
+                if let Err(e) = agentex_core::worktree::discard(&made) {
+                    message.push_str(&format!("; could not remove {}: {e}", made.path.display()));
+                }
+                return Err(CreateError::Failed(message));
+            }
+            Ok(made)
         })
     };
     let mut made = make().await;

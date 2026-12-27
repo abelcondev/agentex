@@ -34,15 +34,33 @@ pub(crate) struct WorktreeDraft {
     error: Option<String>,
     /// An issue's branch, and the prompt it is for: used only when that
     /// prompt is the one sent, else the branch is made from the prompt.
-    pub(crate) issue: Option<(String, String)>,
+    pub(crate) issue: Option<IssueDraft>,
 }
 
-/// The name of a new worktree's branch for first prompt `text`: the issue's
-/// branch when `text` is still the issue's prompt, else the prompt's slug.
-pub(crate) fn draft_branch(issue: Option<&(String, String)>, text: &str) -> String {
+#[derive(Clone)]
+pub(crate) struct IssueDraft {
+    number: u64,
+    branch: String,
+    prompt: String,
+}
+
+impl IssueDraft {
+    pub(crate) fn new(number: u64, title: &str, prompt: &str) -> Self {
+        Self {
+            number,
+            branch: issues::issue_branch(number, title),
+            prompt: prompt.into(),
+        }
+    }
+}
+
+/// Replacing the Issues prompt drops both the branch and issue ownership.
+fn draft_branch(issue: Option<&IssueDraft>, text: &str) -> (String, Option<u64>) {
     match issue {
-        Some((branch, prompt)) if prompt.trim() == text.trim() => branch.clone(),
-        _ => task_wt::slug(text),
+        Some(issue) if issue.prompt.trim() == text.trim() => {
+            (issue.branch.clone(), Some(issue.number))
+        }
+        _ => (task_wt::slug(text), None),
     }
 }
 
@@ -160,11 +178,22 @@ impl AgentexApp {
             cx.notify();
             return;
         }
+        let project = draft.project.clone();
+        let (name, number) = draft_branch(draft.issue.as_ref(), &text);
+        let issue = number.map(|number| worktree::IssueKey {
+            project: self.workspace.project_key(&project),
+            number,
+        });
+        if let Some(key) = &issue {
+            if self.open_issue_worktree(key.number, cx) || self.join_issue_start(key, cx) {
+                return;
+            }
+            self.issue_starts.insert(key.clone(), Vec::new());
+        }
+        let draft = self.worktree_draft_mut().unwrap();
         draft.creating = Some(id);
         draft.progress = None;
         draft.error = None;
-        let project = draft.project.clone();
-        let name = draft_branch(draft.issue.as_ref(), &text);
         let handle = window.window_handle();
         cx.spawn_in(window, async move |this, cx| {
             let chat = this.clone();
@@ -181,8 +210,15 @@ impl AgentexApp {
                 })
                 .unwrap_or(false)
             };
-            let made =
-                crate::publish::make_worktree(project, name, Some(handle), progress, cx).await;
+            let made = crate::publish::make_worktree(
+                project,
+                name,
+                issue.clone(),
+                Some(handle),
+                progress,
+                cx,
+            )
+            .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // Still wanted only while its chat is open and still waits.
                 let ours = this
@@ -193,9 +229,21 @@ impl AgentexApp {
                 match made {
                     Ok(made) if wanted => {
                         this.worktree_draft = None;
+                        if let Some(key) = &issue {
+                            this.workspace.add_issue_task(&made, key);
+                        }
                         this.start_in_worktree(made, text, window, cx);
+                        if let Some(key) = &issue {
+                            this.finish_issue_start(key, Ok(()));
+                        }
                     }
                     Ok(made) => {
+                        if let Some(key) = &issue {
+                            this.finish_issue_start(
+                                key,
+                                Err("Worktree creation cancelled.".into()),
+                            );
+                        }
                         if ours {
                             this.worktree_draft = None;
                         }
@@ -209,6 +257,9 @@ impl AgentexApp {
                             .detach();
                     }
                     Err(e) => {
+                        if let Some(key) = &issue {
+                            this.finish_issue_start(key, Err(e.clone()));
+                        }
                         if let Some(d) = this
                             .worktree_draft
                             .as_mut()
@@ -997,17 +1048,14 @@ mod tests {
 
     #[test]
     fn the_issue_branch_is_used_only_for_the_issue_prompt() {
-        let issue = (
-            "fix-it-287".to_string(),
-            "Work on GitHub issue #287: Fix it".to_string(),
-        );
+        let issue = super::IssueDraft::new(287, "Fix it", "Work on GitHub issue #287: Fix it");
         assert_eq!(
             draft_branch(Some(&issue), "Work on GitHub issue #287: Fix it"),
-            "fix-it-287"
+            ("fix-it-287".into(), Some(287))
         );
         // The composer's text was replaced: the branch is the new task's.
         let other = draft_branch(Some(&issue), "Rename the sidebar");
-        assert_ne!(other, "fix-it-287");
+        assert_eq!(other.1, None);
         assert_eq!(other, draft_branch(None, "Rename the sidebar"));
     }
 }

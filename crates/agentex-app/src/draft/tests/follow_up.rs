@@ -34,7 +34,7 @@ fn chat(id: &str) -> Target {
 
 /// A runtime that only runs when a test drives it: the chats on it stay as
 /// they are until then.
-fn frozen() -> tokio::runtime::Runtime {
+pub(super) fn frozen() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -61,6 +61,7 @@ impl Fixture {
         let request = Request {
             target,
             instruction: instruction.into(),
+            then: None,
         };
         self.app.update(cx, |app, cx| {
             let ev = AgentEvent::FollowUpWorktree {
@@ -102,7 +103,7 @@ impl Fixture {
     }
 
     /// Chat `id` works, on a session that does nothing until `rt` runs.
-    fn busy(
+    pub(super) fn busy(
         &self,
         id: &str,
         rt: &tokio::runtime::Runtime,
@@ -138,6 +139,54 @@ impl Fixture {
         let token = self.turn(&p.local, cx);
         self.says(token, cx);
         token
+    }
+}
+
+#[gpui_kit::test]
+fn follow_ups_use_the_recorded_issue_even_after_a_rename(cx: &mut TestAppContext) {
+    use crate::worktree::{IssueKey, TaskSource, path_key};
+
+    let (t, cx) = Fixture::open(cx);
+    let a = Project::new(
+        &t.home,
+        &["renamed-99", "other-13-2", "legacy-12", "notes-14"],
+    );
+    let project = path_key(&a.main);
+    for (index, number, title) in [(0, 12, "Depends on #13"), (1, 13, "See #12")] {
+        let mut saved = session::Session::load(&a.tasks[index]).unwrap();
+        TaskSource::Issue(IssueKey {
+            project: project.clone(),
+            number,
+        })
+        .record(&saved.cwd)
+        .unwrap();
+        saved.title = title.into();
+        saved.custom_title = Some(title.into());
+        saved.save().unwrap();
+    }
+    TaskSource::Prompt
+        .record(&session::Session::load(&a.tasks[3]).unwrap().cwd)
+        .unwrap();
+    t.list(&[&a], cx);
+    let rt = frozen();
+    let (first, _first_events) = t.busy(&a.tasks[0], &rt, cx);
+    let (second, _second_events) = t.busy(&a.tasks[1], &rt, cx);
+    let local = t.local(&a, cx);
+    for n in [99, 2, 14] {
+        assert!(t.send(local, issue(n), "Wrong branch suffix", cx).is_err());
+    }
+    let mismatch = Target {
+        issue: Some(13),
+        ..chat(&a.tasks[0])
+    };
+    assert!(t.send(local, mismatch, "Wrong task", cx).is_err());
+    for (number, token, id) in [(12, first, &a.tasks[0]), (13, second, &a.tasks[1])] {
+        let sent = t.send(local, issue(number), "Update tests", cx).unwrap();
+        assert_eq!((&sent.task, sent.issue), (id, Some(number)));
+        assert_eq!(
+            t.queue(token, cx),
+            [follow::message(&sent.delivery_id, "Update tests")]
+        );
     }
 }
 
@@ -694,7 +743,7 @@ fn it_waits_while_main_is_merged_into_the_branch(cx: &mut TestAppContext) {
 
 /// A model that answers each request with the next step for its chat, told
 /// apart by what the conversation says. Its URL.
-fn model(steps: impl Fn(&str) -> serde_json::Value + Send + 'static) -> String {
+pub(super) fn model(mut steps: impl FnMut(&str) -> serde_json::Value + Send + 'static) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -742,13 +791,13 @@ fn model(steps: impl Fn(&str) -> serde_json::Value + Send + 'static) -> String {
     url
 }
 
-fn call(name: &str, input: serde_json::Value) -> serde_json::Value {
+pub(super) fn call(name: &str, input: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "tool_calls": [{ "index": 0, "id": format!("call-{name}"),
         "type": "function",
         "function": { "name": name, "arguments": input.to_string() } }] })
 }
 
-fn commit(dir: &Path, text: &str, message: &str) {
+pub(super) fn commit(dir: &Path, text: &str, message: &str) {
     std::fs::write(dir.join("notes.txt"), text).unwrap();
     git(dir, &["add", "."]);
     git(dir, &["commit", "-q", "-m", message]);

@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use super::*;
 use crate::attention::{Pr, PrState, Status, TurnEnd};
-use crate::sidebar::{folder_name, issue_number, title_of};
+use crate::sidebar::{folder_name, title_of};
 
 /// Tasks the tool lists at most; the card lists them all.
 const MAX_LISTED: usize = 30;
@@ -299,7 +299,7 @@ impl AgentexApp {
                 Some(e) => format!("{m} · {e}"),
                 None => m,
             }),
-            issue: issue_number(&meta.title, branch.as_deref().unwrap_or("")),
+            issue: self.task_issue(meta),
             branch,
             pr: known.map(|pr| ActivityPr::new(pr, stale)),
             follow_up: self

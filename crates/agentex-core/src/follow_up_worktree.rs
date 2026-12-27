@@ -11,7 +11,9 @@
 //! ([`parse_message`]).
 //!
 //! Nothing here waits for the task: [`State::Delivered`] means its agent
-//! took the instruction, not that it finished.
+//! took the instruction, not that it finished. When the user asked for work
+//! after it, the call says so and the local chat is resumed once the task is
+//! done ([`crate::continuation`]).
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::AgentEvent;
+use crate::continuation::{self, Plan};
 use crate::provider::ToolSpec;
 
 pub const TOOL: &str = "follow_up_worktree";
@@ -44,6 +47,8 @@ pub struct Target {
 pub struct Request {
     pub target: Target,
     pub instruction: String,
+    /// What the user asked for after it, if they did.
+    pub then: Option<Plan>,
 }
 
 /// Where a delivery is. All but [`State::Queued`] are final, except that one
@@ -113,6 +118,10 @@ pub struct Delivery {
     /// What the chat waits on the user for, if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_on: Option<String>,
+    /// The id of the [`continuation::Continuation`] that resumes the local
+    /// chat after this task, from this call or an earlier one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
 }
 
 /// An id for a delivery, unlike a session's at a glance.
@@ -121,17 +130,17 @@ pub fn new_id() -> String {
 }
 
 pub fn spec() -> ToolSpec {
-    ToolSpec {
+    let mut spec = ToolSpec {
         name: TOOL.into(),
-        description: "\
+        description: format!("\
 Send one follow-up instruction to a worktree chat that already works on a task of this project, when the user asks for it here (\"tell #12 to resolve its conflicts with main\"), so they don't have to copy it over. If that chat is working, the instruction waits in its queue until the turn ends; if it is idle, it starts on it now. Its worktree, model, conversation and permissions stay as they are.
 
 - Name the task with `task` (the id project_status and start_worktree give), `issue` or `branch`. What you pass has to fit one task: if none or several do, nothing is sent and the error lists this project's tasks. Take the right one from what the user said, or ask them; don't guess.
 - Write `instruction` for an agent who cannot see this conversation: what the user wants done, and only the facts from here it needs for that. Omit secrets, chat logs and unrelated messages. Keep private details out of GitHub.
 - It carries no approval. Merges, releases and destructive actions still need the user's explicit approval, given to that chat, so don't write that something is approved. Nor does it answer a question, permission or plan that chat waits on: `waiting_on` says when there is one, and the user answers it there.
 - Send each request once. Repeating the same call for the same request is safe: it returns the first delivery. If the error says the user stopped that chat or removed the instruction, leave it until they ask again in a message here; an answer on a card doesn't count.
-- You aren't told when that chat finishes, so don't wait for it or poll. Tell the user in one short sentence which task you sent it to and whether it is queued, then end your turn."
-            .into(),
+- Without `then` you aren't told when that chat finishes; either way, don't wait for it or poll. Tell the user in one short sentence which task you sent it to and whether it is queued, then end your turn.
+{}", continuation::GUIDE),
         schema: json!({
             "type": "object",
             "properties": {
@@ -143,7 +152,11 @@ Send one follow-up instruction to a worktree chat that already works on a task o
             "required": ["instruction"],
             "additionalProperties": false
         }),
+    };
+    for (key, schema) in continuation::properties() {
+        spec.schema["properties"][key] = schema;
     }
+    spec
 }
 
 /// Reads a call's input. The issue may come as a number or as text, like
@@ -183,6 +196,7 @@ pub fn parse(input: &Value) -> Result<Request> {
     Ok(Request {
         target,
         instruction,
+        then: continuation::parse(input)?,
     })
 }
 
@@ -199,8 +213,9 @@ pub fn summarize(input: &Value) -> String {
 }
 
 /// The call's result, for the model and the UI's card: the [`Delivery`] as
-/// JSON, with a note for the model.
-pub fn result_text(d: &Delivery) -> String {
+/// JSON, with a note for the model. `continues`: the call said what comes
+/// after it.
+pub fn result_text(d: &Delivery, continues: bool) -> String {
     let mut note = String::from(if d.duplicate {
         "This request was sent already; nothing was sent again."
     } else if d.busy {
@@ -211,7 +226,13 @@ pub fn result_text(d: &Delivery) -> String {
     if d.waiting_on.is_some() {
         note.push_str(" It waits on the user (`waiting_on`), and this doesn't answer that: tell them to answer in that chat.");
     }
-    note.push_str(" Tell the user in one short sentence, and that the card here opens that chat; you won't hear when it finishes. Then end your turn.");
+    note.push_str(if d.continuation.is_some() {
+        " agentex resumes this chat with a message once that chat's run ends well; if it fails or is stopped, nothing continues and the card says so. Tell the user in one short sentence what you sent and what you'll do after it. Then end your turn: don't wait, poll or do that work now."
+    } else if continues {
+        " What comes after it isn't registered: this chat won't resume by itself. Tell the user in one or two short sentences what you sent and that they must ask here for the next step once it is done. Then end your turn."
+    } else {
+        " Tell the user in one short sentence, and that the card here opens that chat; you won't hear when it finishes. Then end your turn."
+    });
     let mut v = serde_json::to_value(d).unwrap_or_default();
     v["note"] = json!(note);
     serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -261,6 +282,7 @@ pub(crate) async fn run(
         bail!(NOT_LOCAL);
     }
     let request = parse(input)?;
+    let continues = request.then.is_some();
     let (reply, rx) = oneshot::channel();
     let _ = tx.send(AgentEvent::FollowUpWorktree {
         id: id.into(),
@@ -271,7 +293,7 @@ pub(crate) async fn run(
         _ = cancel.cancelled() => bail!("Cancelled by user."),
         r = rx => r.map_err(|_| anyhow::anyhow!("no app to deliver it: follow_up_worktree needs the agentex app"))?,
     };
-    sent.map(|d| result_text(&d))
+    sent.map(|d| result_text(&d, continues))
         .map_err(|e| anyhow::anyhow!("not sent: {e}"))
 }
 
@@ -287,6 +309,10 @@ mod tests {
         let r = parse(&json!({ "task": "s1", "branch": "fix-12", "instruction": "x" })).unwrap();
         assert_eq!(r.target.task.as_deref(), Some("s1"));
         assert_eq!(r.target.branch.as_deref(), Some("fix-12"));
+        assert_eq!(r.then, None);
+        let after = json!({ "issue": 12, "instruction": "x", "then": "Merge it.",
+            "authorization": "then merge it" });
+        assert_eq!(parse(&after).unwrap().then.unwrap().then, "Merge it.");
         for bad in [
             json!({ "instruction": "x" }),
             json!({ "task": " ", "instruction": "x" }),
@@ -294,6 +320,7 @@ mod tests {
             // A bad issue isn't ignored for the other names.
             json!({ "issue": "abc", "branch": "b", "instruction": "x" }),
             json!({ "issue": 12, "instruction": "  " }),
+            json!({ "issue": 12, "instruction": "x", "then": "Merge it." }),
             json!({ "issue": 12, "instruction": "x".repeat(MAX_INSTRUCTION + 1) }),
         ] {
             assert!(parse(&bad).is_err(), "{bad}");
@@ -337,19 +364,32 @@ mod tests {
             busy: true,
             duplicate: false,
             waiting_on: Some("Permission to use bash".into()),
+            continuation: None,
         };
         assert!(d.delivery_id.starts_with("fu-"));
-        let text = result_text(&d);
+        let text = result_text(&d, false);
+        assert!(text.contains("won't hear when it finishes"));
+        assert!(result_text(&d, true).contains("won't resume by itself"));
+        let resumed = Delivery {
+            continuation: Some("then-1".into()),
+            ..d.clone()
+        };
+        let told = result_text(&resumed, true);
+        assert!(told.contains("agentex resumes this chat"));
+        assert_eq!(parse_result(&told), Some(resumed));
         assert!(text.contains("when its turn ends") && text.contains("answer in that chat"));
         assert_eq!(parse_result(&text), Some(d.clone()));
         // A PostToolUse hook adds its context after it.
         let hooked = format!("{text}\nPostToolUse hook additional context: ok");
         assert_eq!(parse_result(&hooked), Some(d.clone()));
-        let again = result_text(&Delivery {
-            duplicate: true,
-            waiting_on: None,
-            ..d
-        });
+        let again = result_text(
+            &Delivery {
+                duplicate: true,
+                waiting_on: None,
+                ..d
+            },
+            false,
+        );
         assert!(again.contains("nothing was sent again") && !again.contains("waiting_on"));
         // Not another tool's result.
         assert_eq!(parse_result(r#"{"issue":9,"branch":"b"}"#), None);
@@ -365,6 +405,7 @@ mod tests {
             "cannot see this conversation",
             "don't guess",
             "don't wait for it or poll",
+            "never invent a next step",
         ] {
             assert!(text.contains(rule), "missing {rule:?}");
         }
