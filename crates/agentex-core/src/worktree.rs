@@ -219,12 +219,14 @@ pub fn base_ref(cwd: &Path) -> Option<String> {
 }
 
 /// What a task made now in `cwd`'s repository would branch from, without
-/// fetching: the remote's default branch, else `HEAD`.
-pub fn planned_base(cwd: &Path) -> String {
-    has_origin(cwd)
-        .then(|| base_ref(cwd))
-        .flatten()
-        .unwrap_or_else(|| "HEAD".into())
+/// fetching: the remote's default branch, or `HEAD` without a remote. `None`
+/// when the remote's isn't known: never fetched, or it is empty.
+pub fn planned_base(cwd: &Path) -> Option<String> {
+    if has_origin(cwd) {
+        base_ref(cwd)
+    } else {
+        Some("HEAD".into())
+    }
 }
 
 pub(crate) fn ref_exists(cwd: &Path, name: &str) -> bool {
@@ -361,20 +363,50 @@ pub struct Created {
     pub note: Option<String>,
 }
 
+/// Why [`create`] made nothing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateError {
+    /// origin is empty: it needs its first branch, which only the user may
+    /// have published (see [`crate::publish`]).
+    EmptyOrigin,
+    Failed(String),
+}
+
+impl std::fmt::Display for CreateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyOrigin => {
+                f.write_str("origin is empty: it needs a main branch for worktrees to start from")
+            }
+            Self::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<String> for CreateError {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
 /// Makes a worktree for a task described by `text`, in the repository
 /// holding `cwd`: fetches origin, then adds a worktree on a new branch named
 /// after the task (made unique) from the remote's default branch. `root`
 /// overrides where it goes (see the module docs). The branch does not track
 /// `origin/main`, so a later push makes a branch of its own; it is marked
 /// as a task branch, which lets [`end`] delete it once merged.
-pub fn create(cwd: &Path, text: &str, root: Option<&Path>) -> Result<Created, String> {
+///
+/// With an origin that has no base branch as fetched, it is asked why: an
+/// empty one is [`CreateError::EmptyOrigin`], and one that can't be read
+/// fails, as nothing says what the task would be merged into.
+pub fn create(cwd: &Path, text: &str, root: Option<&Path>) -> Result<Created, CreateError> {
     create_named(cwd, &slug(text), root)
 }
 
 /// [`create`] with the branch named `name` (made unique) rather than after
 /// the task's text: an issue's worktree is named after the issue. `name`
 /// must be a plain branch name, as [`slug`] makes.
-pub fn create_named(cwd: &Path, name: &str, root: Option<&Path>) -> Result<Created, String> {
+pub fn create_named(cwd: &Path, name: &str, root: Option<&Path>) -> Result<Created, CreateError> {
     let repo = Repo::of(cwd)?;
     let mut note = None;
     let base = if has_origin(cwd) {
@@ -387,9 +419,21 @@ pub fn create_named(cwd: &Path, name: &str, root: Option<&Path>) -> Result<Creat
                 ));
                 base
             }
-            (None, _) => {
-                note = Some("origin has no main branch; the branch starts from HEAD.".into());
-                "HEAD".into()
+            (None, fetched) => {
+                if crate::publish::origin_is_empty(cwd).map_err(|e| e.to_string())? {
+                    return Err(CreateError::EmptyOrigin);
+                }
+                fetched?;
+                // A main branch by another name, which older gits don't note.
+                let _ = git_for(
+                    cwd,
+                    &["remote", "set-head", "origin", "--auto"],
+                    FETCH_TIMEOUT,
+                );
+                base_ref(cwd).unwrap_or_else(|| {
+                    note = Some("origin has no main branch; the branch starts from HEAD.".into());
+                    "HEAD".into()
+                })
             }
         }
     } else {
@@ -397,14 +441,13 @@ pub fn create_named(cwd: &Path, name: &str, root: Option<&Path>) -> Result<Creat
         "HEAD".into()
     };
     let project = repo.name();
-    let root = match root {
-        Some(root) => root.to_path_buf(),
-        None => repo
-            .home()
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or("the project has no parent folder to put worktrees in")?,
-    };
+    let root =
+        match root {
+            Some(root) => root.to_path_buf(),
+            None => repo.home().parent().map(Path::to_path_buf).ok_or_else(|| {
+                "the project has no parent folder to put worktrees in".to_string()
+            })?,
+        };
     let folder = |branch: &str| root.join(format!("{project}-{branch}"));
     let branch = unique(name, |b| branch_taken(cwd, b) || folder(b).exists());
     let path = folder(&branch);
@@ -427,7 +470,7 @@ pub fn create_named(cwd: &Path, name: &str, root: Option<&Path>) -> Result<Creat
         // Leave nothing half made behind: the worktree and branch just added.
         let _ = git(cwd, &["worktree", "remove", "--force", &path_arg]);
         let _ = git(cwd, &["branch", "-D", &branch]);
-        return Err(e);
+        return Err(e.into());
     }
     Ok(Created {
         path,
@@ -1375,7 +1418,9 @@ mod tests {
         let f = Fixture::new("marker-fails");
         // A config file git can't write: the lock file is in the way.
         fs::write(f.proj.join(".git/config.lock"), "").unwrap();
-        let err = create(&f.proj, "Half made", Some(&f.root)).unwrap_err();
+        let err = create(&f.proj, "Half made", Some(&f.root))
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("lock"), "{err}");
         fs::remove_file(f.proj.join(".git/config.lock")).unwrap();
         assert!(!f.root.join("proj-half-made").exists());

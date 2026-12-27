@@ -12,7 +12,6 @@ use std::path::PathBuf;
 
 use agentex_core::model_name::{format_model_id, model_display_name};
 use agentex_core::start_worktree::{self as start, Started};
-use agentex_core::worktree as task_wt;
 
 use super::*;
 use crate::cards;
@@ -59,6 +58,17 @@ pub(crate) fn card_header(started: &Started) -> &'static str {
         "Already in a worktree chat"
     } else {
         "Delegated to a worktree chat"
+    }
+}
+
+/// Why no worktree was made, as the call's result says it.
+fn for_the_model(error: String) -> String {
+    if error == crate::publish::NOT_APPROVED {
+        format!(
+            "{error} The user was asked and did not approve it: don't publish or push it yourself, and don't call this again until they ask."
+        )
+    } else {
+        error
     }
 }
 
@@ -131,7 +141,7 @@ impl AgentexApp {
         }
         self.issue_starts.insert(slot.clone(), vec![reply]);
         let dir = project.clone();
-        let made = cx.background_executor().spawn(async move {
+        let named = cx.background_executor().spawn(async move {
             // The issue must exist: its title names the branch.
             let n = issue.to_string();
             let json = issues::gh(
@@ -140,12 +150,21 @@ impl AgentexApp {
             )
             .map_err(|e| format!("could not read issue #{issue}: {e}"))?;
             let title = read_title(&json).unwrap_or_default();
-            let branch = issues::issue_branch(issue, &title);
-            let root = agentex_core::config::worktrees_dir();
-            task_wt::create_named(&dir, &branch, root.as_deref()).map(|m| (m, title))
+            Ok::<_, String>((issues::issue_branch(issue, &title), title))
         });
         cx.spawn(async move |this, cx| {
-            let made = made.await;
+            let made = match named.await {
+                Ok((branch, title)) => {
+                    // The app has one window; an empty origin is asked about
+                    // there, whichever chat is open.
+                    let window = cx.update(|cx| cx.windows().first().copied());
+                    crate::publish::make_worktree(project, branch, window, |_, _| true, cx)
+                        .await
+                        .map(|made| (made, title))
+                        .map_err(for_the_model)
+                }
+                Err(e) => Err(e),
+            };
             let _ = this.update(cx, |this, cx| {
                 let mut waiting = this
                     .issue_starts

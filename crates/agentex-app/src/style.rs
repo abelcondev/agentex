@@ -18,8 +18,8 @@ use gpui_kit::component::highlighter::HighlightTheme;
 use gpui_kit::component::text::TextViewStyle;
 use gpui_kit::component::{ActiveTheme, FocusableExt as _, Sizable, WindowExt as _, theme::Theme};
 use gpui_kit::{
-    App, BoxShadow, FontWeight, HighlightStyle, Hsla, ParentElement as _, Pixels, SharedString,
-    StyleRefinement, Styled, Window, div, hsla, point, px, rgb,
+    App, BoxShadow, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, ParentElement as _,
+    Pixels, SharedString, StyleRefinement, Styled, Window, div, hsla, point, px, rgb,
 };
 
 /// Sidebar width when the app opens, and the range it can be dragged in.
@@ -631,6 +631,57 @@ pub fn open_confirm_danger(
                             window.close_dialog(cx);
                         },
                     )),
+            )
+    });
+}
+
+/// Opens a dialog that asks to approve something, with `Cancel` and a
+/// primary button. Only a press of that button is a yes: the dialog can come
+/// up while the user types, so Enter doesn't answer it. `answer` hears yes
+/// or no, and is dropped with the dialog.
+pub fn open_approval(
+    window: &mut Window,
+    cx: &mut App,
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    ok_text: impl Into<SharedString>,
+    answer: impl Fn(bool) + 'static,
+) {
+    let title: SharedString = title.into();
+    let description: SharedString = description.into();
+    let ok_text: SharedString = ok_text.into();
+    let answer = Rc::new(answer);
+    window.open_alert_dialog(cx, move |alert, _, cx| {
+        let p = palette(cx);
+        let (yes, no, escape) = (answer.clone(), answer.clone(), answer.clone());
+        styled_alert(alert, title.clone(), description.clone(), &p)
+            .on_ok(|_, _, _| false)
+            .on_cancel(move |_, _, _| {
+                escape(false);
+                true
+            })
+            .footer(
+                DialogFooter::new()
+                    .pt_1()
+                    .gap_2()
+                    .child(
+                        alert_button("cancel", "Cancel")
+                            .debug_selector(|| "dialog-cancel".into())
+                            .on_click(move |_, window, cx| {
+                                no(false);
+                                window.close_dialog(cx);
+                            }),
+                    )
+                    .child(
+                        alert_button("ok", ok_text.clone())
+                            .debug_selector(|| "dialog-ok".into())
+                            .primary()
+                            .shadow(p.primary_shadow())
+                            .on_click(move |_, window, cx| {
+                                yes(true);
+                                window.close_dialog(cx);
+                            }),
+                    ),
             )
     });
 }
