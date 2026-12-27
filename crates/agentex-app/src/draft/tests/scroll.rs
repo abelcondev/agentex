@@ -584,3 +584,113 @@ fn streaming_mixed_heights_follows_at_bottom_and_holds_anchor_when_scrolled_up(
     t.draw(cx);
     bottom(&t, cx);
 }
+
+#[gpui_kit::test]
+fn dollar_amounts_in_complete_and_streamed_replies(cx: &mut TestAppContext) {
+    use crate::transcript::Item;
+
+    let (t, cx) = Fixture::open(cx);
+    let chat = t.saved_chat(cx);
+    t.go(&chat, cx);
+    const REPLY: &str = "muestra **$043**, y debería mostrar **$7**.";
+    let cases: &[(&[&str], &str)] = &[
+        (&[REPLY], "muestra $043, y debería mostrar $7."),
+        (
+            &[
+                "muestra *",
+                "*",
+                "$",
+                "043*",
+                "*, y debería mostrar *",
+                "*$",
+                "7*",
+                "*.",
+            ],
+            "muestra $043, y debería mostrar $7.",
+        ),
+        (&["A lone $"], "A lone $"),
+        (
+            &["`$a $b", "`\n\n```sh\n", "echo $a $b\n```"],
+            "$a $b\necho $a $b",
+        ),
+    ];
+    let mut check = |chunks: &[&str], plain: &str| {
+        let token = t.app.update(cx, |app, cx| {
+            let token = app.conv().token;
+            app.conv_mut()
+                .items
+                .push(Item::user("Test".into(), Vec::new()));
+            app.dispatch(token, AgentEvent::TurnStarted, cx);
+            token
+        });
+        for chunk in chunks {
+            t.app.update(cx, |app, cx| {
+                app.dispatch(token, AgentEvent::TextDelta((*chunk).into()), cx);
+            });
+            t.draw(cx);
+        }
+        let view = t.app.read_with(cx, |app, _| {
+            let Some(Item::Assistant { view, text }) = app.conv().items.last() else {
+                panic!("expected assistant reply");
+            };
+            assert_eq!(text, &chunks.concat());
+            view.clone()
+        });
+        t.draw(cx);
+        view.update(cx, |state, cx| {
+            assert_eq!(state.rendered_text().as_str().trim(), plain);
+            state.select_all(cx);
+            assert_eq!(state.selected_text().trim(), plain);
+        });
+        t.app
+            .update(cx, |app, cx| app.dispatch(token, AgentEvent::TurnEnded, cx));
+        view.read_with(cx, |state, _| state.rendered_text().source().to_owned())
+    };
+    for &(chunks, plain) in cases {
+        check(chunks, plain);
+    }
+
+    for (prefix, suffix, url) in [
+        (
+            "https://example.org/a/",
+            "LATEST",
+            "https://example.org/a/$LATEST",
+        ),
+        ("<https://example.org/", "x>", "https://example.org/$x"),
+    ] {
+        for price in [false, true] {
+            let mut chunks = vec!["see ", prefix, "$", suffix, " now"];
+            let mut plain = format!("see {url} now");
+            if price {
+                chunks.extend([" *", "*", "$", "5*", "*"]);
+                plain.push_str(" $5");
+            }
+            let whole = chunks.concat();
+            for input in [check(&[&whole], &plain), check(&chunks, &plain)] {
+                assert_autolink(&input, url, price);
+            }
+        }
+    }
+}
+
+// The view exposes plain text, so also inspect the actual view input using
+// gpui-base's math settings to check the destination and the bold run.
+fn assert_autolink(input: &str, url: &str, price: bool) {
+    use markdown::{ParseOptions, mdast::Node};
+    let mut options = ParseOptions::gfm();
+    options.constructs.math_text = true;
+    options.constructs.math_flow = true;
+    let root = markdown::to_mdast(input, &options).unwrap();
+    let paragraph = &root.children().unwrap()[0];
+    let children = paragraph.children().unwrap();
+    let Node::Link(link) = &children[1] else {
+        panic!("expected an autolink in {input}");
+    };
+    assert_eq!(link.url, url);
+    assert_eq!(link.children[0].to_string(), url);
+    if price {
+        let last = children.last().unwrap();
+        assert!(matches!(last, Node::Strong(_)));
+        assert_eq!(last.to_string(), "$5");
+    }
+}

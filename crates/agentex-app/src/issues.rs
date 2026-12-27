@@ -1002,7 +1002,7 @@ impl AgentexApp {
                         e
                     }
                 };
-                o.view = Some(cx.new(|cx| TextViewState::markdown(&md, cx)));
+                o.view = Some(cx.new(|cx| crate::prose::view(&md, cx)));
                 cx.notify();
             });
         })
