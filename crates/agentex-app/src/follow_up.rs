@@ -706,18 +706,17 @@ impl AgentexApp {
     }
 
     /// The turn of a message of conversation `token` didn't finish: with no
-    /// answer at all, a follow-up wasn't delivered after all.
+    /// answer at all, no agent has taken a follow-up.
     pub(crate) fn follow_up_unfinished(&mut self, token: u64, text: &str, why: Unfinished) {
         if self.conversations.get(&token).is_some_and(|c| c.answering) {
             return;
         }
         let state = match why {
             Unfinished::Blocked => State::Blocked,
-            Unfinished::Stopped => State::Stopped,
-            Unfinished::Failed => State::Failed,
+            Unfinished::Stopped | Unfinished::Failed => State::Unanswered,
         };
         if let Some((id, _)) = follow::parse_message(text) {
-            if state == State::Stopped {
+            if why == Unfinished::Stopped {
                 self.follow_ups.stopped(id);
             }
             self.follow_ups.change(id, State::Delivered, state);
@@ -797,15 +796,17 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = style::palette(cx);
-        let live = self.workspace.is_saved(&sent.task);
-        let id = sent.task.clone();
+        let record = self.follow_ups.get(&sent.delivery_id);
+        // The chat may go on as a fork since.
+        let id = record.map_or(&sent.task, |r| &r.task).clone();
+        let live = self.workspace.is_saved(&id);
         let name = if sent.title.is_empty() {
             sent.branch.clone()
         } else {
             sent.title.clone()
         };
         // An old one may not be on record any more: then nothing is claimed.
-        let state = self.follow_ups.get(&sent.delivery_id).map(|r| r.state);
+        let state = record.map(|r| r.state);
         v_flex()
             .id(("follow-up-card", ix))
             .w_full()

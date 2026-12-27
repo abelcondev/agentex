@@ -62,8 +62,10 @@ pub enum State {
     Removed,
     /// The user stopped the chat first.
     Stopped,
-    /// Its turn failed before any answer, or the one before it did and gave
-    /// the queue back.
+    /// Its turn started, but was stopped or failed before any answer. The
+    /// chat may have the message in its history.
+    Unanswered,
+    /// The turn before it failed, so the queue was given back.
     Failed,
     /// The chat was deleted first.
     Deleted,
@@ -77,10 +79,11 @@ impl State {
         match self {
             State::Queued => "Queued",
             State::Delivered => "Delivered",
+            State::Unanswered => "Not answered: its turn stopped or failed",
             State::Blocked => "Not delivered: a hook blocked it",
             State::Removed => "Not delivered: removed from the queue",
             State::Stopped => "Not delivered: the chat was stopped",
-            State::Failed => "Not delivered: the turn failed",
+            State::Failed => "Not delivered: the turn before it failed",
             State::Deleted => "Not delivered: the chat was deleted",
             State::Closed => "Not delivered: agentex closed first",
         }

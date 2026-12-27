@@ -2172,6 +2172,13 @@ impl Agent {
             }
             Some(json!({"action":"accept","content":{},"_meta":null}))
         };
+        // A rule against reaching other chats, by either name, comes before
+        // the card.
+        if own == Some(crate::follow_up_worktree::TOOL)
+            && let Verdict::Deny(note) = self.verdict(crate::follow_up_worktree::TOOL, input)
+        {
+            return cancel_elicitation(tx, &note);
+        }
         // Reading the project's status changes nothing: it runs unasked in
         // every mode, as in agentex's own loop, unless a rule denies it.
         if own == Some(crate::project_status::TOOL) {

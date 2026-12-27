@@ -56,6 +56,8 @@ pub(crate) struct Conversation {
     /// Whether the agent answered anything since it took the last message
     /// of the queue.
     pub(crate) answering: bool,
+    /// Whether it called a tool since, which a retry doesn't undo.
+    pub(crate) acted: bool,
     /// When they wrote each of those its agent hasn't got yet, by its id in
     /// the queue.
     pub(crate) asked_queued: HashMap<u64, Instant>,
@@ -132,6 +134,7 @@ impl Conversation {
             running: false,
             asked: None,
             answering: false,
+            acted: false,
             asked_queued: HashMap::new(),
             pending: VecDeque::new(),
             rewind_menu: None,

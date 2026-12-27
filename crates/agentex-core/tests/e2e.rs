@@ -6644,6 +6644,7 @@ async fn codex_mcp_approvals() {
         ("status", "accept"),
         ("status_plan", "accept"),
         ("status_deny", "cancel"),
+        ("follow_up_deny", "cancel"),
         ("default", "decline"),
         ("edits", "decline"),
         ("plan", "decline"),
@@ -6673,14 +6674,14 @@ async fn codex_mcp_approvals() {
             "policy" => rules(&[], &[mcp], &[]),
             "local_deny" => rules(&[], &["start_worktree"], &[]),
             "status_deny" => rules(&[], &["project_status"], &[]),
+            "follow_up_deny" => rules(&[], &["follow_up_worktree"], &[]),
             "ask" => rules(&[mcp], &[], &[mcp]),
             "local_ask" => rules(&[], &[], &["start_worktree"]),
             _ => Permissions::default(),
         });
         agent.set_mode(match scenario {
-            "default" | "allow" | "deny" | "stop" | "dropped" | "status" | "status_deny" => {
-                Mode::Default
-            }
+            "default" | "allow" | "deny" | "stop" | "dropped" | "status" | "status_deny"
+            | "follow_up_deny" => Mode::Default,
             "edits" => Mode::AcceptEdits,
             "plan" | "status_plan" => Mode::Plan,
             _ => Mode::Bypass,

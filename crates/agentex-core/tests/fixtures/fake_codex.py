@@ -480,6 +480,8 @@ while True:
             server, tool, args = "agentex", "start_worktree", {"issue": 346, "prompt": "fix it"}
             if scenario == "external":
                 server, tool, args = "docs", "search", {"q": "codex"}
+            elif scenario.startswith("follow_up"):
+                tool, args = "follow_up_worktree", {"issue": 346, "instruction": "merge main"}
             elif scenario.startswith("status"):
                 tool, args = "project_status", {}
             elif scenario == "lookalike":

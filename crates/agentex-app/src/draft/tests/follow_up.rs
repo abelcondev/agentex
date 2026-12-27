@@ -430,34 +430,48 @@ fn a_message_edited_or_sent_since_the_stop_asks_again(cx: &mut TestAppContext) {
     assert_eq!(t.state(&sent.delivery_id, cx), State::Blocked);
 
     // Cut off after it began to answer, it was delivered: the chat has it.
-    let sent = t.send(local, issue(12), "Merge main", cx).unwrap();
-    assert!(!sent.duplicate);
-    t.app.update(cx, |app, cx| {
-        let p = app.conversations[&task].session.pending().remove(0);
-        app.conversations[&task].session.remove_pending(p.id);
-        let text = p.prompt.text;
-        for ev in [
-            AgentEvent::FollowupSent {
+    // Not if the request started over, and that failed.
+    let turn = |answer: Vec<AgentEvent>, cx: &mut VisualTestContext| {
+        let sent = t.send(local, issue(12), "Merge main", cx).unwrap();
+        assert!(!sent.duplicate);
+        t.app.update(cx, |app, cx| {
+            let p = app.conversations[&task].session.pending().remove(0);
+            app.conversations[&task].session.remove_pending(p.id);
+            let text = p.prompt.text;
+            let taken = AgentEvent::FollowupSent {
                 id: p.id,
                 text: text.clone(),
                 guided: false,
-            },
-            AgentEvent::TextDelta("Merging".into()),
-            // The user's own word joins that turn.
-            AgentEvent::FollowupSent {
-                id: 999,
-                text: "Use tabs".into(),
-                guided: true,
-            },
-            AgentEvent::FollowupUnfinished {
+            };
+            let failed = AgentEvent::FollowupUnfinished {
                 text,
                 why: agentex_core::Unfinished::Failed,
-            },
-        ] {
-            app.dispatch(task, ev, cx);
-        }
-    });
-    assert_eq!(t.state(&sent.delivery_id, cx), State::Delivered);
+            };
+            for ev in std::iter::once(taken).chain(answer).chain([failed]) {
+                app.dispatch(task, ev, cx);
+            }
+        });
+        t.state(&sent.delivery_id, cx)
+    };
+    let some = || AgentEvent::TextDelta("Merging".into());
+    let retry = AgentEvent::Retrying {
+        attempt: 1,
+        max: 1,
+        delay: Duration::ZERO,
+        reason: "cut".into(),
+    };
+    assert_eq!(turn(vec![], cx), State::Unanswered);
+    assert_eq!(turn(vec![some(), retry], cx), State::Unanswered);
+    let answered = vec![
+        some(),
+        // The user's own word joins that turn.
+        AgentEvent::FollowupSent {
+            id: 999,
+            text: "Use tabs".into(),
+            guided: true,
+        },
+    ];
+    assert_eq!(turn(answered, cx), State::Delivered);
     // Project chat forked is the same user's request.
     t.app.update(cx, |app, _| {
         let conv = app.conversations.get_mut(&local).unwrap();

@@ -1370,12 +1370,13 @@ impl AgentexApp {
             conv.transcript.note_change(change);
             (conv.running, conv.turn_failed, conv.turn_started) =
                 (live.running, live.failed, live.started);
-            conv.answering |= matches!(
-                ev,
-                AgentEvent::TextDelta(_)
-                    | AgentEvent::ThinkingDelta(_)
-                    | AgentEvent::ToolCall { .. }
-            );
+            match &ev {
+                AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) => conv.answering = true,
+                AgentEvent::ToolCall { .. } => (conv.answering, conv.acted) = (true, true),
+                // The request starts over: what it streamed is dropped.
+                AgentEvent::Retrying { .. } => conv.answering = conv.acted,
+                _ => {}
+            }
             // A mode switch may have answered a card: the call goes on.
             if !conv.pending.is_empty() {
                 restate |= conv.drop_answered_cards();
@@ -1401,6 +1402,7 @@ impl AgentexApp {
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     // A guide joins a turn that may have answered already.
                     conv.answering &= guided;
+                    conv.acted &= guided;
                     // The work so far was for the message before; what
                     // follows counts for this one.
                     if guided && let Some(started) = conv.turn_started {
