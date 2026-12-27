@@ -1974,8 +1974,9 @@ impl AgentexApp {
                         if let Ok(c) = Config::load() {
                             this.config = c;
                         }
+                        let p = p.clone().with_effort_of(&this.conv().provider);
                         this.conv_mut().provider = p.clone();
-                        this.conv().session.send(Command::SetProvider(p.clone()));
+                        this.conv().session.send(Command::SetProvider(p));
                     }
                     &SettingsEvent::EngineChecked { api, signed_in } => {
                         this.usage_login_checked(api, signed_in, cx)

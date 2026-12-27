@@ -179,3 +179,20 @@ fn a_new_window_finds_renamed_chats_in_their_own_repositories(cx: &mut TestAppCo
         }
     });
 }
+
+#[gpui_kit::test]
+fn another_model_in_the_dialog_keeps_the_effort_picked_there(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    t.app.update(cx, |app, cx| {
+        let picked = |app: &AgentexApp| app.side.issues.worktree_model.clone().unwrap();
+        app.pick_issue_worktree_model(None, Some("low"), cx);
+        app.pick_issue_worktree_model(Some("claude-code/opus"), None, cx);
+        assert_eq!(picked(app).name, "claude-code");
+        assert_eq!(picked(app).effort.as_deref(), Some("low"));
+        // Codex has no `max`: the nearest it takes.
+        app.pick_issue_worktree_model(None, Some("max"), cx);
+        let codex = app.config.providers["codex"].model.clone();
+        app.pick_issue_worktree_model(Some(&format!("codex/{codex}")), None, cx);
+        assert_eq!(picked(app).effort.as_deref(), Some("xhigh"));
+    });
+}

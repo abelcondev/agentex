@@ -316,7 +316,6 @@ impl ProviderConfig {
 }
 
 impl ProviderConfig {
-    /// Whether web_search uses the provider's own search: `web_search` when
     /// The reasoning efforts this provider's API takes, lowest first, as
     /// `/effort` lists them.
     pub fn efforts(&self) -> &'static [&'static str] {
@@ -329,6 +328,21 @@ impl ProviderConfig {
         }
     }
 
+    /// This provider with the effort of the chat that switches to it: the
+    /// chat's own, or the nearest level this API takes. A chat without one
+    /// takes the provider's saved effort, as a new chat does.
+    pub fn with_effort_of(mut self, chat: &ProviderConfig) -> Self {
+        if let Some(effort) = &chat.effort {
+            self.effort = if self.api == chat.api {
+                Some(effort.clone())
+            } else {
+                nearest_effort(self.efforts(), effort).map(str::to_string)
+            };
+        }
+        self
+    }
+
+    /// Whether web_search uses the provider's own search: `web_search` when
     /// set, else yes for the Anthropic API itself (compatible endpoints of
     /// other vendors don't run Anthropic's server tools).
     pub fn native_web_search(&self) -> bool {
@@ -338,6 +352,20 @@ impl ProviderConfig {
                     .is_ok_and(|u| u.host_str() == Some("api.anthropic.com"))
             })
     }
+}
+
+/// The level of `levels` nearest to `wanted`; `None` without levels, or for
+/// a level no API has.
+fn nearest_effort(levels: &[&'static str], wanted: &str) -> Option<&'static str> {
+    const ORDER: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    let rank = |level: &str| ORDER.iter().position(|o| o.eq_ignore_ascii_case(level));
+    let wanted = rank(wanted)?;
+    levels
+        .iter()
+        .copied()
+        .filter_map(|l| Some((rank(l)?.abs_diff(wanted), l)))
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, level)| level)
 }
 
 /// A web search API, from `[web_search]` in the config file.
@@ -592,13 +620,14 @@ impl Config {
     }
 
     /// Makes `p` (with its model) the default for new sessions: writes
-    /// `default`, and the provider's entry only when its model changed.
+    /// `default`, and the provider's entry only when its model changed. The
+    /// provider's saved effort stays: only [`Self::save_effort`] changes it.
     pub fn save_selection(p: &ProviderConfig) -> Result<()> {
         save_selection_to(&config_path(), p)
     }
 
-    /// Makes a chat's provider, model and effort what new chats start on:
-    /// the last model used. Writes only what changed, and nothing while
+    /// Makes a chat's provider and model what new chats start on: the last
+    /// model used. Its effort is the chat's alone. Writes only what changed, and nothing while
     /// `AGENTEX_PROVIDER` or `AGENTEX_MODEL` override the file.
     pub fn save_last_used(p: &ProviderConfig) -> Result<()> {
         if ["AGENTEX_PROVIDER", "AGENTEX_MODEL"]
@@ -817,18 +846,19 @@ fn save_effort_to(path: &Path, name: &str, effort: Option<&str>) -> Result<()> {
 }
 
 fn save_selection_to(path: &Path, p: &ProviderConfig) -> Result<()> {
-    let configured = Config::load_from(path)?
-        .providers
-        .get(&p.name)
-        .map(|c| c.model.clone());
-    if configured.as_deref() == Some(p.model.as_str()) {
+    let configured = Config::load_from(path)?.providers.remove(&p.name);
+    if configured.as_ref().is_some_and(|c| c.model == p.model) {
         let mut doc = read_doc(path)?;
         doc["default"] = toml_edit::value(p.name.as_str());
         write_doc(path, &doc)
     } else {
         // `/model provider/other-id` may name a model the list does not
         // have: it is kept and enabled, not replaced.
-        save_provider_to(path, p, true, Unlisted::Keep)
+        let p = ProviderConfig {
+            effort: configured.and_then(|c| c.effort),
+            ..p.clone()
+        };
+        save_provider_to(path, &p, true, Unlisted::Keep)
     }
 }
 
@@ -837,9 +867,6 @@ fn save_last_used_to(path: &Path, p: &ProviderConfig) -> Result<()> {
     let saved = config.providers.get(&p.name);
     if config.default != p.name || saved.is_none_or(|s| s.model != p.model) {
         save_selection_to(path, p)?;
-    }
-    if saved.is_none_or(|s| s.effort != p.effort) {
-        save_effort_to(path, &p.name, p.effort.as_deref())?;
     }
     Ok(())
 }
@@ -1316,7 +1343,8 @@ mod tests {
                 next.model.as_str(),
                 next.effort.as_deref()
             ),
-            ("b", "b2", Some("high"))
+            ("b", "b2", None),
+            "the chat's effort isn't saved"
         );
         // Used again as it is: nothing to write.
         let text = std::fs::read_to_string(&path).unwrap();
@@ -1327,6 +1355,71 @@ mod tests {
         save_last_used_to(&path, &a).unwrap();
         assert_eq!(start(&path).model, "a1");
         assert_eq!(Config::load_from(&path).unwrap().providers["b"].model, "b2");
+    }
+
+    #[test]
+    fn only_an_explicit_change_saves_the_effort() {
+        let path = tmp("saved-effort");
+        let _ = std::fs::remove_file(&path);
+        let mut p = ProviderConfig::new("a", ApiKind::Codex, "codex", "a1");
+        p.models = vec![ModelEntry::new("a1"), ModelEntry::new("a2")];
+        save_provider_to(&path, &p, true, Unlisted::Keep).unwrap();
+        // `/effort medium`.
+        save_effort_to(&path, "a", Some("medium")).unwrap();
+        let saved = || Config::load_from(&path).unwrap().provider(None).unwrap();
+        assert_eq!(saved().effort.as_deref(), Some("medium"));
+        // A prompt in an old `high` chat, or a switch of model there: on the
+        // saved model, then on another.
+        for model in ["a1", "a2"] {
+            let chat = ProviderConfig {
+                model: model.into(),
+                effort: Some("high".into()),
+                ..p.clone()
+            };
+            save_last_used_to(&path, &chat).unwrap();
+            save_selection_to(&path, &chat).unwrap();
+            let next = saved();
+            assert_eq!(
+                (next.model.as_str(), next.effort.as_deref()),
+                (model, Some("medium"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_switch_keeps_the_chats_effort_or_the_nearest() {
+        let to = |api, from, effort: Option<&str>| {
+            let mut chat = ProviderConfig::new("from", from, "x", "m");
+            chat.effort = effort.map(String::from);
+            let mut next = ProviderConfig::new("to", api, "x", "m");
+            next.effort = Some("high".into());
+            next.with_effort_of(&chat).effort
+        };
+        use ApiKind::{Antigravity, ClaudeCode, Codex};
+        for (from, api, effort, want) in [
+            (Codex, ClaudeCode, "medium", "medium"),
+            (Codex, ClaudeCode, "none", "low"),
+            (Codex, ClaudeCode, "minimal", "low"),
+            (Codex, Antigravity, "minimal", "low"),
+            (ClaudeCode, Codex, "max", "xhigh"),
+            (ClaudeCode, Antigravity, "max", "xhigh"),
+            (ClaudeCode, Codex, "low", "low"),
+            (Antigravity, ClaudeCode, "medium", "medium"),
+            (Antigravity, Codex, "xhigh", "xhigh"),
+        ] {
+            assert_eq!(
+                to(api, from, Some(effort)).as_deref(),
+                Some(want),
+                "{from:?} {effort} to {api:?}"
+            );
+        }
+        // None to keep: the provider's saved one.
+        assert_eq!(to(ClaudeCode, Codex, None).as_deref(), Some("high"));
+        // One set by hand that no API is known to take goes no further.
+        assert_eq!(to(Codex, Codex, Some("ultra")).as_deref(), Some("ultra"));
+        assert_eq!(to(ClaudeCode, Codex, Some("ultra")), None);
+        // A provider without effort levels gets none.
+        assert_eq!(nearest_effort(&[], "high"), None);
     }
 
     #[test]
