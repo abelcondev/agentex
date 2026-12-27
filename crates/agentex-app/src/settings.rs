@@ -1207,6 +1207,7 @@ impl SettingsView {
             Some(browser::State::SetupUnfinished) => {
                 "Setup not finished. Open ego lite and follow its steps.".into()
             }
+            Some(browser::State::Ready { version, .. }) if version.is_empty() => "Ready.".into(),
             Some(browser::State::Ready { version, .. }) => format!("Ready, version {version}."),
         };
         let button = Button::new("browser-open").outline().small();

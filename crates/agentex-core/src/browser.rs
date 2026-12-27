@@ -14,7 +14,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::prompt::REMINDER_TAG;
 
@@ -27,6 +27,7 @@ pub const DOWNLOAD_URL: &str = "https://lite.ego.app/";
 /// The browser profile agents use, without the user's accounts.
 pub const PROFILE: &str = "agentex";
 const CLI_TIMEOUT: Duration = Duration::from_secs(5);
+const SLOW_CLI_REST: Duration = Duration::from_secs(300);
 
 /// Whether ego lite can be used here.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +37,7 @@ pub enum State {
     /// at the end of its own setup.
     SetupUnfinished,
     Ready {
+        /// Empty when the CLI was too slow to say it.
         version: String,
         /// The CLI as a shell command.
         command: String,
@@ -94,11 +96,8 @@ fn find_cli(path: Option<&OsStr>, home: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn status_of(cli: Option<PathBuf>, app: Option<PathBuf>) -> Status {
-    let state = match &cli {
-        Some(cli) => match version(cli) {
-            Ok(Some(version)) => ready(cli, version),
-            _ => State::SetupUnfinished,
-        },
+    let state = match cli {
+        Some(cli) => ask(&cli, CLI_TIMEOUT),
         None if app.is_some() => State::SetupUnfinished,
         None => State::NotInstalled,
     };
@@ -112,47 +111,67 @@ fn ready(cli: &Path, version: String) -> State {
     }
 }
 
-/// The last CLI a session found ready: its path, when that file was written
-/// and its version.
-static KNOWN: Mutex<Option<(PathBuf, SystemTime, String)>> = Mutex::new(None);
+/// A CLI found ready.
+#[derive(Clone)]
+struct Known {
+    cli: PathBuf,
+    /// When its file was written.
+    written: SystemTime,
+    version: String,
+    /// When to ask again, if it was too slow to answer.
+    until: Option<Instant>,
+}
+
+static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
 
 /// The state of `cli` for a session, which looks at every prompt: a CLI that
-/// was ready isn't asked again until its file changes, and one too slow to
-/// answer (a busy Mac, ego updating) counts as ready.
+/// was ready isn't asked again until its file changes.
 fn session_state(cli: Option<PathBuf>, timeout: Duration) -> State {
     let Some(cli) = cli else {
         return State::NotInstalled;
     };
-    let written = std::fs::metadata(&cli).and_then(|m| m.modified()).ok();
     let known = KNOWN.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some((path, at, version)) = known
-        && path == cli
-        && Some(at) == written
-    {
-        return ready(&cli, version);
-    }
-    match version_within(&cli, timeout) {
-        Ok(Some(version)) => {
-            if let Some(at) = written {
-                let known = (cli.clone(), at, version.clone());
-                *KNOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(known);
-            }
-            ready(&cli, version)
+    match known {
+        Some(k)
+            if k.cli == cli
+                && Some(k.written) == written(&cli)
+                && k.until.is_none_or(|until| Instant::now() < until) =>
+        {
+            ready(&cli, k.version)
         }
-        Ok(None) => State::SetupUnfinished,
-        Err(TimedOut) => ready(&cli, String::new()),
+        _ => ask(&cli, timeout),
     }
+}
+
+fn written(cli: &Path) -> Option<SystemTime> {
+    std::fs::metadata(cli).and_then(|m| m.modified()).ok()
+}
+
+/// Asks `cli` its version. One too slow to answer (a busy Mac, ego updating)
+/// counts as ready, and isn't asked again for a while.
+fn ask(cli: &Path, timeout: Duration) -> State {
+    let written = written(cli);
+    let (version, until) = match version(cli, timeout) {
+        Ok(Some(version)) => (version, None),
+        Ok(None) => return State::SetupUnfinished,
+        Err(TimedOut) => (String::new(), Some(Instant::now() + SLOW_CLI_REST)),
+    };
+    if let Some(written) = written {
+        *KNOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(Known {
+            cli: cli.to_path_buf(),
+            written,
+            version: version.clone(),
+            until,
+        });
+    }
+    ready(cli, version)
 }
 
 struct TimedOut;
 
-fn version(cli: &Path) -> Result<Option<String>, TimedOut> {
-    version_within(cli, CLI_TIMEOUT)
-}
-
 /// The version in `ego-browser 0.6.6.28`, the first line of `--version`,
 /// which ego prints to stderr; `None` when it doesn't say one.
-fn version_within(cli: &Path, timeout: Duration) -> Result<Option<String>, TimedOut> {
+fn version(cli: &Path, timeout: Duration) -> Result<Option<String>, TimedOut> {
     let mut command = Command::new(cli);
     command.arg("--version");
     let out = match crate::git::run_timed_for(command, timeout) {
@@ -323,88 +342,119 @@ fn is_cli(word: &str) -> bool {
 /// Whether shell command `cmd` runs a browser script, or anything else of
 /// `ego-browser` that does more than print (`import`, `upgrade`, `mcp`), in
 /// any of its parts. Such scripts have full access to files, so they are
-/// asked about every time outside Full access. Errs toward yes.
+/// asked about every time outside Full access. Errs toward yes: a command
+/// that names the CLI and runs something that can't be read here (a shell's
+/// input, a variable) counts.
 pub fn runs_script(cmd: &str) -> bool {
     cmd.contains(CLI) && runs_at(cmd, 0)
 }
 
 fn runs_at(cmd: &str, depth: u8) -> bool {
-    commands(cmd).iter().any(|c| {
-        crate::destructive::parts(c)
-            .iter()
-            .any(|words| part_runs(&crate::destructive::unwrap(words), depth))
+    let Some(commands) = commands(cmd).filter(|_| depth < 4) else {
+        return true;
+    };
+    commands.iter().any(|c| {
+        crate::destructive::parts(c).iter().any(|words| {
+            let mut words = crate::destructive::unwrap(words);
+            while words.first().is_some_and(|w| KEYWORDS.contains(&&**w)) {
+                words = crate::destructive::unwrap(&words[1..]);
+            }
+            part_runs(&words, depth)
+        })
     })
 }
 
-fn is_shell(word: &str) -> bool {
-    let name = word.rsplit('/').next().unwrap_or(word);
-    matches!(name, "sh" | "bash" | "zsh" | "dash" | "fish")
-}
+/// Shell words a command can follow.
+const KEYWORDS: &[&str] = &["if", "then", "elif", "else", "while", "until", "do", "!"];
 
 /// [`runs_script`] for the words of one simple command.
 fn part_runs(words: &[String], depth: u8) -> bool {
     let Some((program, args)) = words.split_first() else {
         return false;
     };
-    // A script from a variable or a substitution can be anything.
-    let script = |s: &str| s.starts_with('$') || depth >= 3 || runs_at(s, depth + 1);
-    if is_cli(program) {
-        return !prints(args);
+    // From standard input, or another command's output.
+    let unseen = |file: Option<&String>| file.is_none_or(|f| f.starts_with("/dev/"));
+    match program.as_str() {
+        p if quotes_words(p) => return false,
+        "eval" => return true,
+        "source" | "." => return unseen(args.first()),
+        // `$(command -v ego-browser) skill`, `$EGO nodejs`.
+        p if p.starts_with('$') => return args.is_empty() || !prints(args),
+        _ => {}
     }
-    if is_shell(program) {
-        // `-c`, `-lc`.
-        let c = |a: &String| a.starts_with('-') && !a.starts_with("--") && a.ends_with('c');
-        return match args.iter().position(c) {
-            Some(at) => args.get(at + 1).is_some_and(|s| script(s)),
-            // It reads its commands from a pipe or a here-document, which
-            // may be where the browser is mentioned.
-            None => {
-                let option =
-                    |a: &String| a.starts_with('-') || a == "pipefail" || a == "/dev/stdin";
-                args.iter().all(option) || args.iter().any(|a| a == "-s")
-            }
-        };
-    }
-    if program == "eval" {
-        return script(&args.join(" "));
-    }
-    // `$(command -v ego-browser) nodejs`, `$EGO nodejs`.
-    if program.starts_with('$') {
-        return args.iter().any(|a| a == "nodejs");
-    }
-    if quotes_words(program) {
+    // Anywhere, as another program may run it (`xargs`, `sudo -u me`).
+    words.iter().enumerate().any(|(at, word)| {
+        let rest = &words[at + 1..];
+        if is_cli(word) {
+            !prints(rest)
+        } else if is_shell(word) {
+            shell_runs(rest, depth)
+        } else {
+            word.contains(CLI) && word.contains(char::is_whitespace) && runs_at(word, depth + 1)
+        }
+    })
+}
+
+fn is_shell(word: &str) -> bool {
+    let name = word.rsplit('/').next().unwrap_or(word);
+    matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+}
+
+/// [`runs_script`] for a shell with `args`.
+fn shell_runs(args: &[String], depth: u8) -> bool {
+    let option = |a: &String| a.starts_with(['-', '+']);
+    // A script file, which isn't read.
+    if args
+        .first()
+        .is_some_and(|a| !option(a) && !a.starts_with("/dev/"))
+    {
         return false;
     }
-    // A program that runs another, or what a wrapper's option left in front
-    // (`xargs -n 1 ego-browser nodejs`, `find . -exec sh -c '…'`).
-    let direct = args
-        .windows(2)
-        .any(|pair| is_cli(&pair[0]) && pair[1] == "nodejs");
-    direct
-        || args.iter().any(|a| is_shell(a))
-            && args
-                .iter()
-                .any(|a| a.contains(CLI) && !is_cli(a) && script(a))
+    // `-c`, `-lc`, `-ce`.
+    let c = |a: &String| a.starts_with('-') && !a.starts_with("--") && a.contains('c');
+    let script = args
+        .iter()
+        .position(c)
+        .and_then(|at| args[at + 1..].iter().find(|a| !option(a)));
+    // Without one, it reads its commands from its input.
+    script.is_none_or(|s| s.starts_with('$') || runs_at(s, depth + 1))
 }
 
 /// Programs whose arguments are text, not a command.
 fn quotes_words(program: &str) -> bool {
     matches!(
         program,
-        "echo" | "printf" | "grep" | "rg" | "git" | "gh" | "ls" | "which" | "type" | "man"
+        "echo"
+            | "printf"
+            | "grep"
+            | "rg"
+            | "sed"
+            | "git"
+            | "gh"
+            | "ls"
+            | "which"
+            | "type"
+            | "man"
+            | "test"
+            | "["
+            | "[["
     )
 }
 
 /// The commands in shell command `cmd`: itself and each one it substitutes,
 /// where `$_` stands for it. Without comments, the targets of redirections
 /// and the bodies of here-documents: a quote in them would hide what
-/// follows, and text about the browser isn't a command.
-fn commands(cmd: &str) -> Vec<String> {
+/// follows, and text about the browser isn't a command. `None` when it is
+/// too complex to tell.
+fn commands(cmd: &str) -> Option<Vec<String>> {
     let mut scan = Scan::new(cmd.chars().collect());
     let own = scan.commands(None);
     scan.found.push(own);
-    scan.found
+    (!scan.lost).then_some(scan.found)
 }
+
+/// How many substitutions, one in another, are read.
+const MAX_LEVEL: usize = 50;
 
 struct Scan {
     chars: Vec<char>,
@@ -413,6 +463,8 @@ struct Scan {
     level: usize,
     /// The commands substituted so far.
     found: Vec<String>,
+    /// It may have misread where a substitution ends.
+    lost: bool,
 }
 
 impl Scan {
@@ -422,6 +474,7 @@ impl Scan {
             at: 0,
             level: 0,
             found: Vec::new(),
+            lost: false,
         }
     }
 
@@ -445,19 +498,17 @@ impl Scan {
     fn commands(&mut self, close: Option<char>) -> String {
         let mut out = String::new();
         let mut parens = 0usize;
+        let mut in_word = false;
         let mut docs: Vec<(String, bool)> = Vec::new();
         while let Some(c) = self.peek() {
             if parens == 0 && close == Some(c) {
                 self.at += 1;
                 break;
             }
-            let word_starts = out
-                .chars()
-                .next_back()
-                .is_none_or(|c| c.is_whitespace() || ";|&()".contains(c));
             match c {
-                '#' if word_starts => self.skip(|c| c != '\n'),
+                '#' if !in_word => self.skip(|c| c != '\n'),
                 '(' | ')' => {
+                    in_word = false;
                     self.at += 1;
                     out.push(c);
                     parens = match c {
@@ -466,6 +517,7 @@ impl Scan {
                     };
                 }
                 '\n' => {
+                    in_word = false;
                     self.at += 1;
                     out.push(c);
                     for (end, plain) in docs.drain(..) {
@@ -473,6 +525,7 @@ impl Scan {
                     }
                 }
                 '<' | '>' => {
+                    in_word = false;
                     let from = self.at;
                     self.skip(|c| "<>&".contains(c));
                     let heredoc = self.chars[from..self.at] == ['<', '<'];
@@ -499,7 +552,15 @@ impl Scan {
                     // The operator stays, for a descriptor before it (`2>`).
                     out.push_str(">_ ");
                 }
-                _ => self.piece(&mut out),
+                _ => {
+                    // A backslash before a line's end adds nothing.
+                    let joins = c == '\\' && self.chars.get(self.at + 1) == Some(&'\n');
+                    in_word = match joins {
+                        true => in_word,
+                        false => !c.is_whitespace() && !";|&".contains(c),
+                    };
+                    self.piece(&mut out);
+                }
             }
         }
         out
@@ -548,6 +609,18 @@ impl Scan {
                 }
                 out.push('\'');
             }
+            // `${TITLE% #*}`.
+            Some('$') if self.peek() == Some('{') => {
+                self.at += 1;
+                self.level += 1;
+                self.lost |= self.level > MAX_LEVEL;
+                while !self.lost && self.peek().is_some_and(|c| c != '}') {
+                    self.piece(&mut String::new());
+                }
+                self.next();
+                self.level -= 1;
+                out.push_str("$_");
+            }
             Some(c @ ('$' | '`')) => self.dollar(c, out),
             Some(c) => out.push(c),
             None => {}
@@ -568,13 +641,16 @@ impl Scan {
             _ if self.peek() == Some('(') => ')',
             _ => return out.push(c),
         };
-        if self.level >= 50 {
+        if self.level >= MAX_LEVEL {
+            self.lost = true;
             return out.push(c);
         }
         self.at += usize::from(close == ')');
         self.level += 1;
         let inner = self.commands(Some(close));
         self.level -= 1;
+        // The `)` of a pattern in `case` isn't the end.
+        self.lost |= inner.split_whitespace().any(|w| w == "case");
         self.found.push(inner);
         out.push_str("$_");
     }
@@ -597,6 +673,7 @@ impl Scan {
                     }
                 }
                 self.found.append(&mut body.found);
+                self.lost |= body.lost;
                 self.at = (line + len + 1).min(self.chars.len());
                 return;
             }
@@ -665,7 +742,8 @@ pub fn close_spaces(names: &[String]) {
     };
     let mut command = Command::new(cli);
     command.args(["nodejs", "-e", &close_script(names)]);
-    let _ = crate::git::run_timed_for(command, CLI_TIMEOUT);
+    let timeout = CLI_TIMEOUT * names.len().min(6) as u32;
+    let _ = crate::git::run_timed_for(command, timeout);
 }
 
 fn close_script(names: &[String]) -> String {
@@ -674,10 +752,12 @@ fn close_script(names: &[String]) -> String {
         "const names = {names};\n\
          for (const {{ name, ownership }} of await listTaskSpaces()) {{\n\
          \x20 if (!names.includes(name) || ownership === \"user\") continue;\n\
+         \x20 try {{\n\
          \x20 const task = ownership === \"agentDelegatedToUser\"\n\
          \x20   ? await takeOverTaskSpace(name)\n\
          \x20   : await useTaskSpace(name);\n\
          \x20 await task.finish({{ keep: [] }});\n\
+         \x20 }} catch {{}}\n\
          }}\n"
     )
 }
@@ -859,6 +939,26 @@ mod tests {
             "S='ego-browser nodejs -e 1'; bash -c \"$S\"",
             "bash <(echo 'ego-browser nodejs -e 1')",
             "find . -exec sh -c 'ego-browser nodejs < $1' _ {} \\;",
+            "if true; then bash <<'EOF'\nego-browser nodejs -e 1\nEOF\nfi",
+            "nice -n 10 bash <<'EOF'\nego-browser nodejs -e 1\nEOF",
+            "docker exec -i c bash <<'EOF'\nego-browser nodejs -e 1\nEOF",
+            "bash -o errexit -o pipefail <<'EOF'\nego-browser nodejs -e 1\nEOF",
+            "bash /dev/stdin arg <<'EOF'\nego-browser nodejs -e 1\nEOF",
+            "bash +x <<'EOF'\nego-browser nodejs -e 1\nEOF",
+            "source /dev/stdin <<'EOF'\nego-browser nodejs -e 1\nEOF",
+            ". <(echo 'ego-browser nodejs -e 1')",
+            "bash -ce 'ego-browser nodejs -e 1'",
+            "bash -c -e 'ego-browser nodejs -e 1'",
+            // Variables.
+            "EGO=~/.local/bin/ego-browser; ${EGO} nodejs < a.js",
+            "CMD=\"ego-browser nodejs\"; $CMD -e 1",
+            "S='ego-browser nodejs -e 1'; if true; then $S; fi",
+            // A `#` that starts no comment, a `)` that ends nothing.
+            "T=${TITLE% #*}; ego-browser nodejs < a.js",
+            "cd My\\ #1 && ego-browser nodejs < a.js",
+            "OUT=\"$(case $x in a) ego-browser nodejs -e 1;; esac)\"",
+            "if true; then ego-browser import --browser chrome; fi",
+            "if true; then ego-browser --ego-server-name=x nodejs -e 1; fi",
             "ego-browser import --browser chrome",
             "ego-browser upgrade",
             "ego-browser mcp",
@@ -877,6 +977,11 @@ mod tests {
             "ego-browser skill 2>&1 # then ego-browser nodejs",
             "cat > notes.md <<'EOF'\nego-browser nodejs -e 1\nEOF",
             "bash scripts/check.sh ego-browser",
+            "/bin/zsh -lc 'ego-browser skill | head -50'",
+            "/bin/zsh -lc \"rg 'ego-browser nodejs' crates\"",
+            "if test -x ~/.local/bin/ego-browser; then ego-browser skill; fi",
+            "$(command -v ego-browser) skill",
+            "sed -n '/ego-browser nodejs/p' README.md && cargo test browser",
             "gh issue create --title x --body \"$(cat <<'EOF'\nRun:\nego-browser nodejs -e 1\nEOF\n)\"",
         ] {
             assert!(!runs_script(cmd), "{cmd}");
@@ -911,7 +1016,9 @@ mod tests {
     #[test]
     fn deep_nesting_is_read_without_overflowing() {
         let deep = "$(".repeat(100_000);
-        assert!(!runs_script(&format!("echo ego-browser {deep}")));
+        assert!(runs_script(&format!("echo ego-browser {deep}")));
+        let deep = "${a:-".repeat(100_000);
+        assert!(runs_script(&format!("echo ego-browser {deep}")));
     }
 
     #[test]
@@ -939,6 +1046,10 @@ mod tests {
         let look = |ms| session_state(Some(cli.clone()), Duration::from_millis(ms));
         fake_cli(&cli, "sleep 30");
         assert_eq!(look(200), ready_with(""));
+        // Not asked again for a while.
+        let start = Instant::now();
+        assert_eq!(look(20_000), ready_with(""));
+        assert!(start.elapsed() < Duration::from_secs(10));
         fake_cli(&cli, "exit 1");
         assert_eq!(look(5000), State::SetupUnfinished);
         let log = dir.join("calls");
