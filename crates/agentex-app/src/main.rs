@@ -1041,7 +1041,6 @@ impl AgentexApp {
             self.set_composer("", window, cx);
             let cwd = self.conv().cwd.clone();
             self.unhide_project(&cwd, cx);
-            self.note_asked();
             let attachments = std::mem::take(&mut self.conv_mut().attachments);
             let pending = self.conv().session.follow_up(
                 Prompt {
@@ -1050,6 +1049,7 @@ impl AgentexApp {
                 },
                 Followup::Guide,
             );
+            self.note_asked(Some(pending.id));
             self.conv_mut().pending_attachments.push((
                 pending.id,
                 draft::Draft::background(Some(content), attachments),
@@ -1133,7 +1133,7 @@ impl AgentexApp {
             cx.notify();
             return;
         }
-        self.note_asked();
+        self.note_asked(None);
         let attached = std::mem::take(&mut self.conv_mut().attachments);
         // A task made in this folder: it comes back to the list if it was
         // removed from it.
@@ -1398,6 +1398,9 @@ impl AgentexApp {
                     if guided && let Some(started) = conv.turn_started {
                         transcript::set_elapsed(&mut conv.items, started);
                         conv.turn_started = Some(std::time::Instant::now());
+                    }
+                    if let Some(at) = conv.asked_queued.remove(&id) {
+                        conv.asked = Some(at);
                     }
                     let images = conv
                         .take_pending(id)
@@ -1802,6 +1805,9 @@ impl AgentexApp {
     fn answer_questions(&mut self, submit: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.conv_mut().questions.take() {
             let answers = if submit { p.answers(cx) } else { Vec::new() };
+            if answers.iter().any(Option::is_some) {
+                self.conv_mut().answered = Some(std::time::Instant::now());
+            }
             let _ = p.reply.send(answers);
         }
         self.after_card(window, cx);
