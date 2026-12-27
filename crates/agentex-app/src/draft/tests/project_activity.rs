@@ -2,6 +2,7 @@
 //! repositories made for the test. Their pull requests are put in the cache
 //! by hand: no `gh` runs.
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agentex_core::tasks::{TaskInfo, TaskKind};
@@ -16,6 +17,7 @@ use crate::Item;
 use crate::attention::{Status, parse_prs};
 use crate::project_activity::ProjectActivity;
 use crate::worktree::fixtures::git;
+use crate::worktrees_card::State;
 
 pub(super) fn permission(tool: &str) -> (AgentEvent, oneshot::Receiver<Decision>) {
     let (reply, rx) = oneshot::channel();
@@ -116,14 +118,25 @@ impl Fixture {
         })
     }
 
-    /// The titles under each of the card's sections: waiting, working,
-    /// results and older ones.
-    fn sections(&self, cx: &mut VisualTestContext) -> [Vec<String>; 4] {
+    /// What the card says of task `id`, and whether it is new.
+    fn row(&self, id: &str, cx: &mut VisualTestContext) -> Option<(State, bool)> {
         self.app.read_with(cx, |app, _| {
-            let m = &app.worktrees_card.model;
-            [&m.waiting, &m.working, &m.results, &m.older]
-                .map(|tasks| tasks.iter().map(|t| t.title.clone()).collect())
+            let mut rows = app.worktrees_card.model.rows.iter();
+            rows.find(|r| r.id == id).map(|r| (r.state, r.new))
         })
+    }
+
+    /// The counts in the card's header.
+    fn counts(&self, cx: &mut VisualTestContext) -> Vec<String> {
+        self.app.read_with(cx, |app, _| {
+            let counts = app.worktrees_card.model.counts();
+            counts.into_iter().map(|(_, text)| text).collect()
+        })
+    }
+
+    fn unread(&self, id: &str, cx: &mut VisualTestContext) -> bool {
+        self.app
+            .read_with(cx, |app, _| app.notifications.unread(id).is_some())
     }
 
     fn click(&self, selector: &'static str, cx: &mut VisualTestContext) {
@@ -199,15 +212,13 @@ fn the_card_and_the_tool_agree_and_stay_in_their_project(cx: &mut TestAppContext
         (Some(12), Some("login-12"))
     );
     assert!(first.model.is_some());
-    assert_eq!(
-        t.sections(cx),
-        [
-            vec!["Work on login-12".to_string()],
-            vec!["Work on cache-13".into()],
-            vec!["Work on docs-14".into()],
-            vec![],
-        ]
-    );
+    let [login_id, cache_id, docs_id] = &a.tasks[..] else {
+        panic!("three tasks")
+    };
+    assert_eq!(t.row(login_id, cx), Some((State::Permission, true)));
+    assert_eq!(t.row(cache_id, cx), Some((State::Working, false)));
+    assert_eq!(t.row(docs_id, cx), None, "idle, with no pull request");
+    assert_eq!(t.counts(cx), ["1 new", "1 working"]);
 
     // The tool says the same, whichever chat is open.
     let answer = t.ask(local, cx);
@@ -267,7 +278,7 @@ fn streaming_never_builds_or_draws_the_card(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let after = t.work(cx);
     assert_eq!((after.1, after.2), (builds + 1, renders + 1));
-    assert_eq!(t.sections(cx)[0].len(), 2);
+    assert_eq!(t.counts(cx), ["2 new"]);
 
     // Built again, but the same to the eye: not drawn.
     t.app.update(cx, |app, cx| app.refresh_sessions(cx));
@@ -276,7 +287,7 @@ fn streaming_never_builds_or_draws_the_card(cx: &mut TestAppContext) {
     assert!(after.1 > builds + 1);
     assert_eq!(after.2, renders + 1);
 
-    // Nor does it follow the clock.
+    // Nor does it follow the clock with nothing at work.
     let before = t.work(cx);
     for _ in 0..10 {
         cx.executor().advance_clock(Duration::from_secs(60));
@@ -327,99 +338,376 @@ fn elsewhere_it_does_nothing_and_comes_back_up_to_date(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
-fn results_stay_until_seen_or_dismissed_and_decisions_stay_anyway(cx: &mut TestAppContext) {
+fn seeing_a_task_clears_it_in_the_card_and_the_sidebar(cx: &mut TestAppContext) {
     let (t, cx) = Fixture::open(cx);
-    let a = Project::new(&t.home, &["done-1", "asks-2", "merged-3"]);
+    let a = Project::new(&t.home, &["done-1", "asks-2", "fails-3", "card-4"]);
     t.list(&[&a], cx);
-    let (done, asks) = (t.turn(&a.tasks[0], cx), t.turn(&a.tasks[1], cx));
+    let tokens: Vec<u64> = a.tasks.iter().map(|id| t.turn(id, cx)).collect();
     t.go(&a.local, cx);
-    let none = Vec::<String>::new();
-    assert_eq!(t.sections(cx)[1].len(), 2);
+    assert_eq!(t.counts(cx), ["4 working"]);
 
-    t.app.update(cx, |app, cx| {
-        app.dispatch(asks, AgentEvent::TextDelta("Merge this?".into()), cx)
-    });
-    t.end(asks, cx);
-    t.end(done, cx);
-    t.read_prs(
-        &a.main,
-        r#"[{"number":7,"state":"MERGED","headRefName":"merged-3"}]"#,
-        cx,
-    );
-    let [waiting, working, mut results, older] = t.sections(cx);
-    results.sort();
-    assert_eq!(waiting, ["Work on asks-2"]);
-    assert_eq!(results, ["Work on done-1", "Work on merged-3"]);
-    assert_eq!((&working, &older), (&none, &none));
-    // A finished turn, a question and a merge each say so.
-    let status = |id: &str, a: &ProjectActivity| {
-        let task = a.tasks.iter().find(|t| t.session_id == id).unwrap();
-        (task.status, task.line().to_string())
+    let ask = |t: &Fixture, token: u64, cx: &mut VisualTestContext| {
+        t.app.update(cx, |app, cx| {
+            app.dispatch(token, AgentEvent::TextDelta("Go on?".into()), cx)
+        });
+        t.end(token, cx);
     };
-    let shown = t.shown(cx);
-    assert_eq!(
-        status(&a.tasks[0], &shown),
-        (Some(Status::Done), "Finished".into())
-    );
-    assert_eq!(
-        status(&a.tasks[2], &shown),
-        (Some(Status::Merged), "PR #7 merged".into())
-    );
+    ask(&t, tokens[1], cx);
+    t.app.update(cx, |app, cx| {
+        app.dispatch(tokens[2], AgentEvent::Error("no".into()), cx)
+    });
+    t.end(tokens[2], cx);
+    let (request, _reply) = permission("bash");
+    t.app
+        .update(cx, |app, cx| app.dispatch(tokens[3], request, cx));
+    t.end(tokens[0], cx);
+    let news = [
+        (State::Finished, true),
+        (State::Question, true),
+        (State::Failed, true),
+        (State::Permission, true),
+    ];
+    for (id, says) in a.tasks.iter().zip(news) {
+        assert_eq!(t.row(id, cx), Some(says));
+        assert!(t.unread(id, cx));
+    }
+    assert_eq!(t.counts(cx), ["4 new"]);
 
-    // Seen in their own chats: the result is folded, the question waits.
-    t.go(&a.tasks[0], cx);
-    t.go(&a.tasks[1], cx);
-    t.go(&a.local, cx);
-    let [waiting, _, results, older] = t.sections(cx);
-    assert_eq!(waiting, ["Work on asks-2"]);
-    assert_eq!(results, ["Work on merged-3"]);
-    assert_eq!(older, ["Work on done-1"]);
-
-    // Dismissed from the card, which has no such thing for a question.
+    // Opened from its row, each is seen in both places.
     t.click("worktrees-header", cx);
-    assert!(cx.debug_bounds("older-results").is_some());
-    t.app.update(cx, |app, cx| app.dismiss_results(None, cx));
-    t.draw(cx);
-    let [waiting, _, results, older] = t.sections(cx);
-    assert_eq!((waiting.len(), results.len(), older.len()), (1, 0, 2));
-
-    // The same reads again bring nothing back; another turn does.
-    t.app.update(cx, |app, cx| app.refresh_sessions(cx));
-    t.draw(cx);
-    assert_eq!(t.sections(cx)[2], none);
+    for id in &a.tasks {
+        t.app
+            .update_in(cx, |app, window, cx| app.open_from_side(id, window, cx));
+        t.draw(cx);
+        t.go(&a.local, cx);
+        assert!(!t.unread(id, cx));
+        assert!(t.row(id, cx).is_none_or(|(_, new)| !new));
+    }
+    let seen = [
+        None,
+        Some((State::Waiting, false)),
+        None,
+        Some((State::Waiting, false)),
+    ];
+    let holds = |t: &Fixture, cx: &mut VisualTestContext| {
+        for (id, says) in a.tasks.iter().zip(seen) {
+            assert_eq!(t.row(id, cx), says);
+        }
+        assert!(t.counts(cx).is_empty());
+    };
+    holds(&t, cx);
+    // Reading the same again brings nothing back.
+    for _ in 0..2 {
+        t.app.update(cx, |app, cx| app.refresh_sessions(cx));
+        t.read_prs(&a.main, "[]", cx);
+        holds(&t, cx);
+    }
     // The tool still says it all.
     let local = t.app.read_with(cx, |app, _| app.conv().token);
-    assert!(t.ask(local, cx).contains("Results (2)"));
-    let mut saved = session::Session::load(&a.tasks[0]).unwrap();
-    saved.updated_at = session::now_ms() + 1;
-    saved.save().unwrap();
-    t.app.update(cx, |app, cx| app.refresh_sessions(cx));
-    t.draw(cx);
-    assert_eq!(t.sections(cx)[2], ["Work on done-1"]);
+    let answer = t.ask(local, cx);
+    assert!(answer.contains("Needs the user (3)") && answer.contains("Results (1)"));
+
+    // Another question does, and so does another result.
+    let (done, asks) = (t.turn(&a.tasks[0], cx), t.turn(&a.tasks[1], cx));
+    t.go(&a.local, cx);
+    ask(&t, asks, cx);
+    t.end(done, cx);
+    assert_eq!(t.row(&a.tasks[1], cx), Some((State::Question, true)));
+    assert_eq!(t.row(&a.tasks[0], cx), Some((State::Finished, true)));
+    assert_eq!(t.counts(cx), ["2 new"]);
+
+    // In a window the user isn't in, nothing is seen.
+    t.app
+        .update(cx, |app, _| app.notifications.set_window_active(false));
+    t.go(&a.tasks[0], cx);
+    t.go(&a.local, cx);
+    assert_eq!(t.row(&a.tasks[0], cx), Some((State::Finished, true)));
+    assert!(t.unread(&a.tasks[0], cx));
 }
 
 #[gpui_kit::test]
-fn with_nothing_new_only_the_base_shows_and_history_is_a_click_away(cx: &mut TestAppContext) {
+fn an_open_pr_stays_until_merged_or_closed(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let a = Project::new(&t.home, &["asks-1", "ready-2", "red-3", "gone-4"]);
+    t.list(&[&a], cx);
+    let token = t.turn(&a.tasks[0], cx);
+    t.go(&a.local, cx);
+    t.app.update(cx, |app, cx| {
+        app.dispatch(token, AgentEvent::TextDelta("Merge this?".into()), cx)
+    });
+    t.end(token, cx);
+    let prs = |states: [&str; 4]| {
+        let one = |(i, state): (usize, &str)| {
+            let branch = ["asks-1", "ready-2", "red-3", "gone-4"][i];
+            let (state, checks) = match state {
+                "FAILURE" | "SUCCESS" => ("OPEN", state),
+                state => (state, "SUCCESS"),
+            };
+            format!(
+                r#"{{"number":{},"state":"{state}","headRefName":"{branch}",
+                 "url":"https://github.com/o/r/pull/{0}",
+                 "statusCheckRollup":[{{"status":"COMPLETED","conclusion":"{checks}"}}]}}"#,
+                470 + i
+            )
+        };
+        let all: Vec<String> = states.into_iter().enumerate().map(one).collect();
+        format!("[{}]", all.join(","))
+    };
+    let open = prs(["SUCCESS", "SUCCESS", "FAILURE", "MERGED"]);
+    t.read_prs(&a.main, &open, cx);
+    // Its question is unseen; then the pull request speaks for it.
+    assert_eq!(t.row(&a.tasks[0], cx), Some((State::Question, true)));
+    t.go(&a.tasks[0], cx);
+    t.go(&a.local, cx);
+    let ready = Some((State::Ready, false));
+    let check = |t: &Fixture, cx: &mut VisualTestContext| {
+        assert_eq!(t.row(&a.tasks[0], cx), ready);
+        assert_eq!(t.row(&a.tasks[1], cx), ready);
+        assert_eq!(t.row(&a.tasks[2], cx), Some((State::ChecksFail, false)));
+        assert_eq!(t.row(&a.tasks[3], cx), None);
+        assert_eq!(t.counts(cx), ["2 ready to merge"]);
+    };
+    check(&t, cx);
+
+    // After a restart nothing is remembered as unread, and nothing is found
+    // to be new.
+    t.app.update(cx, |app, cx| {
+        app.notifications = Default::default();
+        cx.notify();
+    });
+    let key = crate::worktree::path_key(&a.main);
+    t.app
+        .update(cx, |app, _| app.notifications.prs_mut().start(&key));
+    t.read_prs(&a.main, &open, cx);
+    t.app.update(cx, |app, cx| {
+        for id in &a.tasks {
+            app.note_status(id, false, true);
+        }
+        cx.notify();
+    });
+    t.draw(cx);
+    check(&t, cx);
+
+    // A click on the number opens the pull request, not the chat.
+    t.click("worktrees-header", cx);
+    let keys = |cx: &mut VisualTestContext| {
+        t.app.update_in(cx, |app, window, cx| {
+            app.input.read(cx).focus_handle(cx).is_focused(window)
+        })
+    };
+    t.app.update_in(cx, |app, window, cx| {
+        app.input.update(cx, |input, cx| input.focus(window, cx))
+    });
+    let selector = format!("worktree-pr-{}", a.tasks[1]);
+    t.click(selector.leak(), cx);
+    assert!(keys(cx), "the keys stay in the prompt");
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://github.com/o/r/pull/471")
+    );
+    assert_eq!(
+        t.app.read_with(cx, |app, _| app.conv().session_id.clone()),
+        a.local
+    );
+
+    // GitHub can't be read: one line says so, and the rest stands.
+    assert!(cx.debug_bounds("worktrees-github").is_none());
+    t.app.update(cx, |app, cx| {
+        let offline = "offline".to_string();
+        app.notifications
+            .prs_mut()
+            .note_read(&key, Some(&offline), session::now_ms());
+        cx.notify();
+    });
+    t.draw(cx);
+    bounds("worktrees-github", cx);
+    check(&t, cx);
+
+    // Merged and closed, they leave, and the open card with them.
+    t.read_prs(&a.main, &prs(["MERGED", "CLOSED", "MERGED", "MERGED"]), cx);
+    assert!(cx.debug_bounds("worktrees-header").is_none());
+    assert!(t.app.read_with(cx, |app, _| !app.card_open()));
+    // What comes later finds it closed.
+    t.read_prs(&a.main, &open, cx);
+    bounds("worktrees-header", cx);
+    assert!(cx.debug_bounds("worktrees-list").is_none());
+}
+
+#[gpui_kit::test]
+fn rows_have_their_issues_title_once_read(cx: &mut TestAppContext) {
+    use crate::worktree::{IssueKey, TaskSource, path_key};
+    let (t, cx) = Fixture::open(cx);
+    let a = Project::new(&t.home, &["one", "two", "export-csv-3", "other-4", "five"]);
+    let key = |number| {
+        TaskSource::Issue(IssueKey {
+            project: path_key(&a.main),
+            number,
+        })
+    };
+    let cwd = |i: usize| session::Session::load(&a.tasks[i]).unwrap().cwd;
+    key(1).record(&cwd(0)).unwrap();
+    key(2).record(&cwd(1)).unwrap();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    t.app.update(cx, |app, _| {
+        app.side.issues.mock_gh = Some(Arc::new(move |_, args| {
+            log.lock().unwrap().push(args[2].clone());
+            match args[2].as_str() {
+                "1" => Ok(br#"{"title":"Add  export"}"#.to_vec()),
+                "3" => Ok(br#"{"title":"Export CSV"}"#.to_vec()),
+                // The branch only looks like issue 4's.
+                "4" => Ok(br#"{"title":"Something else"}"#.to_vec()),
+                _ => Err("no such issue".into()),
+            }
+        }));
+    });
+    t.list(&[&a], cx);
+    for id in &a.tasks {
+        t.turn(id, cx);
+    }
+    t.go(&a.local, cx);
+    t.draw(cx);
+    let titles = |t: &Fixture, cx: &mut VisualTestContext| {
+        t.app.read_with(cx, |app, _| {
+            let rows = &app.worktrees_card.model.rows;
+            let title = |id: &String| rows.iter().find(|r| r.id == *id).unwrap().title.clone();
+            a.tasks.iter().map(title).collect::<Vec<_>>()
+        })
+    };
+    let expected = [
+        "Add export",
+        "Work on two",
+        "Export CSV",
+        "Work on other-4",
+        "Work on five",
+    ];
+    assert_eq!(titles(&t, cx), expected);
+    // Each once, the one that failed too.
+    t.app.update(cx, |app, cx| app.refresh_sessions(cx));
+    t.draw(cx);
+    t.click("worktrees-header", cx);
+    let mut asked = asked.lock().unwrap().clone();
+    asked.sort();
+    assert_eq!(asked, ["1", "2", "3", "4"]);
+    // The tool goes on naming tasks by their chats.
+    let local = t.app.read_with(cx, |app, _| app.conv().token);
+    assert!(t.ask(local, cx).contains("Work on one"));
+}
+
+#[gpui_kit::test]
+fn long_titles_leave_the_state_and_the_pr_in_their_columns(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let a = Project::new(&t.home, &["long", "short"]);
+    let mut saved = session::Session::load(&a.tasks[0]).unwrap();
+    saved.title = "A title that goes on and on ".repeat(12);
+    saved.save().unwrap();
+    t.list(&[&a], cx);
+    t.go(&a.local, cx);
+    t.read_prs(
+        &a.main,
+        r#"[{"number":1470,"state":"OPEN","headRefName":"long"},
+            {"number":9,"state":"OPEN","headRefName":"short"}]"#,
+        cx,
+    );
+    t.click("worktrees-header", cx);
+    for (width, sidebar) in [(1180., true), (720., false), (720., true)] {
+        cx.simulate_resize(size(px(width), px(780.)));
+        t.app.update(cx, |app, cx| {
+            app.sidebar_open = sidebar;
+            cx.notify();
+        });
+        t.draw(cx);
+        let mut at =
+            |what: &str, i: usize| bounds(format!("worktree-{what}-{}", a.tasks[i]).leak(), cx);
+        let (row, state, pr) = (at("task", 0), at("state", 0), at("pr", 0));
+        assert_eq!(row.size.height, px(36.));
+        assert!(row.left() < state.left(), "{width}");
+        assert!(state.right() < pr.left() && pr.right() < row.right());
+        assert_eq!(state.right(), at("state", 1).right());
+        assert_eq!(pr.right(), at("pr", 1).right());
+    }
+}
+
+/// Only a working task in an open card asks for frames, and the transcript
+/// isn't drawn for them.
+#[gpui_kit::test]
+fn the_working_mark_turns_only_while_it_shows(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let a = Project::new(&t.home, &["works-1", "works-2"]);
+    t.list(&[&a], cx);
+    let tokens = [t.turn(&a.tasks[0], cx), t.turn(&a.tasks[1], cx)];
+    t.go(&a.local, cx);
+    // The sidebar has working marks of its own.
+    t.app.update(cx, |app, cx| {
+        app.sidebar_open = false;
+        app.conv_mut().items = vec![Item::Notice("hello".into())];
+        cx.notify();
+    });
+    t.draw(cx);
+    // Times the card and the transcript were drawn.
+    let drawn = |cx: &mut VisualTestContext| {
+        t.app.read_with(cx, |app, cx| {
+            let transcript = app.transcript_view.read(cx).renders;
+            (app.worktrees_card.renders(cx), transcript)
+        })
+    };
+    let turn = |n: usize, cx: &mut VisualTestContext| -> usize {
+        let next = |_| {
+            let asked = cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+            asked
+        };
+        (0..n).map(next).sum()
+    };
+    // Whether ten frames were asked for, and what they drew.
+    let frames = |cx: &mut VisualTestContext| {
+        // What was asked for before the last change.
+        turn(2, cx);
+        let before = drawn(cx);
+        let asked = turn(10, cx);
+        let after = drawn(cx);
+        (asked > 0, after.0 - before.0, after.1 - before.1)
+    };
+    assert_eq!(frames(cx), (false, 0, 0), "closed");
+    t.click("worktrees-header", cx);
+    assert_eq!(frames(cx), (true, 10, 0), "it turns");
+
+    // The time worked is written again without frames too.
+    let before = drawn(cx);
+    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.run_until_parked();
+    let after = drawn(cx);
+    assert!(after.0 > before.0 && after.1 == before.1);
+
+    // What changes in the conversation is still drawn.
+    t.app.update(cx, |app, cx| {
+        let token = app.conv().token;
+        app.dispatch(token, AgentEvent::TextDelta("hi".into()), cx);
+    });
+    cx.run_until_parked();
+    assert!(drawn(cx).1 > after.1);
+
+    // Open with nothing at work.
+    for token in tokens {
+        t.end(token, cx);
+    }
+    bounds("worktrees-list", cx);
+    assert_eq!(frames(cx), (false, 0, 0), "nothing works");
+}
+
+#[gpui_kit::test]
+fn with_nothing_to_list_only_the_base_shows(cx: &mut TestAppContext) {
     let (t, cx) = Fixture::open(cx);
     let a = Project::new(&t.home, &["old-1"]);
     t.list(&[&a], cx);
-    t.go(&a.tasks[0], cx);
     t.go(&a.local, cx);
     assert!(cx.debug_bounds("worktrees-header").is_none());
     assert!(cx.debug_bounds("background-header").is_none());
     bounds("context-strip", cx);
-    t.app
-        .update(cx, |app, cx| app.open_worktrees_card(true, cx));
+    t.app.update(cx, |app, cx| app.open_worktrees_card(cx));
     t.draw(cx);
-    bounds("worktrees-list", cx);
-    // Closed, it goes; so it does with another chat.
-    t.click("worktrees-header", cx);
     assert!(cx.debug_bounds("worktrees-header").is_none());
-    t.app
-        .update(cx, |app, cx| app.open_worktrees_card(true, cx));
-    t.go(&a.tasks[0], cx);
-    t.go(&a.local, cx);
-    assert!(cx.debug_bounds("worktrees-header").is_none());
+    assert!(t.app.read_with(cx, |app, _| !app.card_open()));
 }
 
 #[gpui_kit::test]
@@ -430,6 +718,12 @@ fn one_card_opens_at_a_time_and_the_prompt_keeps_its_place_and_keys(cx: &mut Tes
     let a = Project::new(&t.home, &branches);
     t.list(&[&a], cx);
     cx.update(|_, cx| crate::bind_keys(cx));
+    // Its tasks have pull requests open: the card lists them.
+    let prs: Vec<String> = branches
+        .iter()
+        .map(|b| format!(r#"{{"number":1,"state":"OPEN","headRefName":"{b}"}}"#))
+        .collect();
+    t.read_prs(&a.main, &format!("[{}]", prs.join(",")), cx);
     t.go(&a.local, cx);
     // On the home screen, in a chat, and in a narrow window with the drawer.
     for (home, width, height, side) in [
@@ -508,7 +802,7 @@ fn in_a_low_window_the_cards_make_way_for_what_the_chat_asks(cx: &mut TestAppCon
     let (t, cx) = Fixture::open(cx);
     let a = Project::new(&t.home, &["task-1"]);
     t.list(&[&a], cx);
-    t.go(&a.local, cx);
+    t.turn(&a.tasks[0], cx);
     let token = t.turn(&a.local, cx);
     cx.simulate_resize(size(px(720.), px(480.)));
     t.draw(cx);
@@ -548,7 +842,6 @@ fn opening_and_asking_read_nothing_from_github(cx: &mut TestAppContext) {
     let local = t.app.read_with(cx, |app, _| app.conv().token);
 
     // Nothing read yet: said, not taken for "no pull requests".
-    t.click("worktrees-header", cx);
     assert!(t.shown(cx).github().starts_with("GitHub not read yet"));
 
     // A read lands: green checks are not leave to merge.
@@ -643,15 +936,12 @@ fn read_questions_yield_to_merged_pr_and_leave_activity_intact(cx: &mut TestAppC
             assert!(!app.with_all_sections(false, |all| app.project_has_unread(all, &key)));
         }
     });
-    // Read, it yields its mark in the sidebar and goes on waiting here.
+    // Read, it yields its mark in the sidebar, and still waits for the tool.
     t.app.update(cx, |_, cx| cx.notify());
     t.draw(cx);
     assert_eq!(t.shown(cx).tasks[0].status, Some(Status::Question));
     t.app.read_with(cx, |app, _| {
-        let card = &app.worktrees_card.model;
-        assert_eq!(card.waiting.len(), 1);
-        assert_eq!(card.waiting[0].session_id, *id);
-        assert!(card.results.is_empty() && card.older.is_empty());
+        assert!(!app.worktrees_card.model.shows(), "merged, it left");
     });
 
     t.go(id, cx);

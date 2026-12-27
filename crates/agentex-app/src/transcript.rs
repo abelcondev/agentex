@@ -902,6 +902,52 @@ fn file_icon(path: &str) -> Lucide {
     }
 }
 
+/// The open conversation's list. A view of its own, drawn from GPUI's cache
+/// unless the app or something in the list changed: what moves around it (a
+/// turning mark, the prompt's cursor) redraws the app, and not its rows.
+pub(crate) struct TranscriptView {
+    app: WeakEntity<AgentexApp>,
+    #[cfg(test)]
+    pub(crate) renders: usize,
+}
+
+impl TranscriptView {
+    pub(crate) fn new(cx: &mut Context<AgentexApp>) -> Entity<Self> {
+        let app = cx.entity();
+        cx.new(|cx| {
+            cx.observe(&app, |_, _, cx| cx.notify()).detach();
+            Self {
+                app: app.downgrade(),
+                #[cfg(test)]
+                renders: 0,
+            }
+        })
+    }
+}
+
+impl Render for TranscriptView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        let transcript = div().id("transcript").relative().size_full();
+        let Some(app) = self.app.upgrade() else {
+            return transcript.into_any_element();
+        };
+        let scroll = app.read(cx).scroll.clone();
+        transcript
+            .child(
+                list(scroll.clone(), move |row_ix, _window, cx| {
+                    app.update(cx, |this, cx| this.render_transcript_row(row_ix, cx))
+                })
+                .size_full(),
+            )
+            .vertical_scrollbar(&scroll)
+            .into_any_element()
+    }
+}
+
 impl AgentexApp {
     /// Renders one row of the virtualized transcript list, centered within the
     /// reading column with vertical spacing matching the original `py_6`/`gap_5`.

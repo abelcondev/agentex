@@ -77,7 +77,7 @@ fn for_the_model(error: String) -> String {
 }
 
 /// The issue's title from `gh issue view --json title`'s output.
-fn read_title(json: &[u8]) -> Option<String> {
+pub(crate) fn read_title(json: &[u8]) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(json).ok()?;
     v["title"].as_str().map(|t| t.trim().to_string())
 }

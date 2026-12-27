@@ -24,7 +24,6 @@ mod project_activity;
 mod providers;
 mod publish;
 mod queue;
-mod reviewed;
 mod session_io;
 mod settings;
 mod side;
@@ -336,6 +335,7 @@ struct AgentexApp {
     todos_open: bool,
     input: Entity<TextareaState>,
     scroll: ListState,
+    transcript_view: Entity<transcript::TranscriptView>,
     status_card_id: u64,
     next_token: u64,
     idle_seq: u64,
@@ -474,6 +474,7 @@ impl AgentexApp {
             popup_data: Default::default(),
             input,
             scroll: new_transcript_list(0),
+            transcript_view: transcript::TranscriptView::new(cx),
             next_token: 1,
             idle_seq: 0,
             usage,
