@@ -395,6 +395,9 @@ pub struct Agent {
     retell_local: bool,
     /// Why the last prompt isn't in the conversation; `None` once it is.
     pub(crate) untaken: Option<Untaken>,
+    /// Prompts recorded in this turn: agentex adds its own after the
+    /// user's, such as what the project's checks said.
+    pub(crate) turn_prompts: u32,
     /// Messages the user sent during the turn; they join it as guides.
     pub(crate) inbox: Option<Inbox>,
     /// The project's memory directory. Markdown writes there need no
@@ -514,6 +517,7 @@ impl Agent {
             retell_full_access: false,
             retell_local: false,
             untaken: None,
+            turn_prompts: 0,
             inbox: None,
             memory: None,
             claude: None,
@@ -953,6 +957,7 @@ impl Agent {
             images,
         } = prompt.into();
         self.untaken = Some(Untaken::Failed);
+        self.turn_prompts = 0;
         if let Some(r) = crate::keep_current::take_reminder_async(&self.cwd).await {
             self.update_reminder = Some(r);
         }

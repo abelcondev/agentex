@@ -126,7 +126,7 @@ Send one follow-up instruction to a worktree chat that already works on a task o
 - Name the task with `task` (the id project_status and start_worktree give), `issue` or `branch`. What you pass has to fit one task: if none or several do, nothing is sent and the error lists this project's tasks. Take the right one from what the user said, or ask them; don't guess.
 - Write `instruction` for an agent who cannot see this conversation: what the user wants done, and only the facts from here it needs for that. Omit secrets, chat logs and unrelated messages. Keep private details out of GitHub.
 - It carries no approval. Merges, releases and destructive actions still need the user's explicit approval, given to that chat, so don't write that something is approved. Nor does it answer a question, permission or plan that chat waits on: `waiting_on` says when there is one, and the user answers it there.
-- Send each request once. Repeating the same call for the same request is safe: it returns the first delivery. If the error says the user stopped that chat or removed the instruction, leave it until they ask again.
+- Send each request once. Repeating the same call for the same request is safe: it returns the first delivery. If the error says the user stopped that chat or removed the instruction, leave it until they ask again in a message here; an answer on a card doesn't count.
 - You aren't told when that chat finishes, so don't wait for it or poll. Tell the user in one short sentence which task you sent it to and whether it is queued, then end your turn."
             .into(),
         schema: json!({

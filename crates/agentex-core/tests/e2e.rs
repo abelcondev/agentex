@@ -4529,15 +4529,19 @@ fn fake_claude(dir: &TempDir, script: &str) -> Agent {
 #[tokio::test]
 async fn a_queued_message_the_model_never_gets_is_said_to_be_untaken() {
     let untaken = async |agent: Agent| {
+        let prompt = match agent.provider.api {
+            ApiKind::Codex => "refuse-start",
+            _ => "Merge main",
+        };
         let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
-        session.follow_up("Merge main".into(), Followup::Queue);
+        session.follow_up(prompt.into(), Followup::Queue);
         let mut sent = false;
         let wait = async {
             loop {
                 match rx.recv().await.unwrap() {
                     AgentEvent::FollowupSent { .. } => sent = true,
                     AgentEvent::PromptUntaken { text, why } => {
-                        assert!(sent && text == "Merge main");
+                        assert!(sent && text == prompt);
                         return Some(why);
                     }
                     // Taken: its answer comes.
@@ -4556,6 +4560,9 @@ async fn a_queued_message_the_model_never_gets_is_said_to_be_untaken() {
     let cfg = ProviderConfig::new("cc", ApiKind::ClaudeCode, missing.to_str().unwrap(), "opus");
     let broken = Agent::new(cfg, dir.path().to_path_buf());
     assert_eq!(untaken(broken).await, Some(Untaken::Failed));
+    // It refuses the prompt.
+    let codex = TempDir::new();
+    assert_eq!(untaken(fake_codex(&codex)).await, Some(Untaken::Failed));
     // A hook blocks it.
     let reply = || {
         Reply::Sse(openai(
@@ -4862,6 +4869,34 @@ async fn cancelling_a_prompt_taken_back_with_no_turn_running_ends_at_once() {
     );
     let starts = std::fs::read_to_string(dir.path().join("starts.txt")).unwrap();
     assert_eq!(starts.lines().count(), 1, "claude was killed");
+}
+
+/// One the engine had and gave back is untaken too.
+#[tokio::test]
+async fn a_queued_message_taken_back_by_a_stop_is_said_to_be_untaken() {
+    let dir = TempDir::new();
+    let agent = fake_claude(&dir, FAKE_CLAUDE_BACKGROUND);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("stall".into()));
+    allowed_events(&mut rx, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    session.follow_up("victim".into(), Followup::Queue);
+    let why = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                AgentEvent::FollowupSent { .. } => {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    // Claude Code has it: it isn't one that wasn't sent.
+                    let sent = std::fs::read_to_string(dir.path().join("queued.txt"));
+                    assert!(sent.unwrap().contains("victim"));
+                    session.cancel();
+                }
+                AgentEvent::PromptUntaken { why, .. } => return why,
+                _ => {}
+            }
+        }
+    });
+    assert_eq!(why.await.unwrap(), Untaken::Stopped);
 }
 
 async fn cancelling_a_queued_prompt_takes_it_back_on(script: &str) {

@@ -139,8 +139,6 @@ impl PendingQuestions {
 /// A plan from exit_plan_mode waiting for approval.
 pub(crate) struct PendingPlan {
     pub(crate) plan: Entity<TextViewState>,
-    /// `plan` as written.
-    pub(crate) text: String,
     /// What to change, for "Keep planning" (made in render, which has the
     /// window).
     pub(crate) feedback: Option<Entity<InputState>>,

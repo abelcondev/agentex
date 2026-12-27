@@ -301,6 +301,9 @@ while True:
         turn_id = f"turn-{turns}"
         inputs = params.get("input", [])
         text = next((i.get("text", "") for i in inputs if i.get("type") == "text"), "")
+        if text.startswith("refuse-start"):
+            send({"id": rid, "error": {"code": -32603, "message": "can't start"}})
+            continue
         send({"id": rid, "result": {"turn": {"id": turn_id, "items": [], "status": "inProgress"}}})
         notify("turn/started", {"threadId": tid, "turn": {"id": turn_id, "items": [], "status": "inProgress"}})
 

@@ -971,6 +971,8 @@ impl Agent {
         // How many times the model was told, after a prompt, about the calls
         // agentex refused during it.
         let mut explained = 0;
+        // Whether the model answered anything.
+        let mut answered = false;
         let mut interrupted = false;
         // The user may switch the mode while the turn runs: Antigravity is
         // told at once.
@@ -1005,6 +1007,9 @@ impl Agent {
             };
             match msg {
                 Incoming::Response { id, result } if id == prompt => {
+                    if result.is_err() && !answered {
+                        self.prompt_refused();
+                    }
                     let r = result.map_err(anyhow::Error::from).map_err(signed_in)?;
                     self.agy_usage(&r["usage"], tx);
                     let reason = r["stopReason"].as_str().unwrap_or("end_turn");
@@ -1053,6 +1058,7 @@ impl Agent {
                 Incoming::Response { .. } => {}
                 Incoming::Notification { method, params } => {
                     if method == "session/update" && params["sessionId"] == json!(session) {
+                        answered = true;
                         self.agy_update(&params["update"], &mut state, tx);
                     }
                 }

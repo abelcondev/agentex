@@ -63,8 +63,6 @@ pub(crate) struct Record {
     /// The user's message the call answers ([`Conversation::asked`]).
     #[serde(skip)]
     asked: Option<Instant>,
-    #[serde(skip)]
-    sent: Option<Instant>,
 }
 
 /// The deliveries the app knows, oldest first.
@@ -191,6 +189,13 @@ impl FollowUps {
         self.holds.insert(task.to_string(), Instant::now());
     }
 
+    /// Chat `from` goes on as session `to`, and so does the user's stop.
+    pub(crate) fn forked(&mut self, from: &str, to: &str) {
+        if let Some(at) = self.holds.get(from).copied() {
+            self.holds.insert(to.to_string(), at);
+        }
+    }
+
     /// Whether the user held chat `task` after `since`.
     fn held(&self, task: &str, since: Option<Instant>) -> bool {
         self.holds
@@ -200,8 +205,7 @@ impl FollowUps {
 
     /// The delivery `ask` would repeat: the same instruction to the same
     /// chat, still queued, or taken already for the same message of the
-    /// user. Asked again later, it is a new one, and so it is when they
-    /// stopped it and then said to send it.
+    /// user. Asked again later, it is a new one.
     fn repeated(&self, ask: &Ask, task: &str) -> Option<&Record> {
         self.records.iter().rev().find(|r| {
             r.origin == ask.origin
@@ -209,7 +213,7 @@ impl FollowUps {
                 && r.instruction == ask.instruction
                 && match r.state {
                     State::Queued => true,
-                    State::Delivered => r.asked == ask.asked && !self.held(task, r.sent),
+                    State::Delivered => r.asked == ask.asked,
                     _ => false,
                 }
         })
@@ -265,21 +269,6 @@ impl Task {
         (pinned || named.iter().flatten().all(|i| *i == n)).then_some(true)
     }
 
-    /// Whether `text` says which task it is about, and it is this one.
-    fn named_in(&self, text: &str) -> bool {
-        let whole = |name: &str| {
-            text.match_indices(name).any(|(at, _)| {
-                let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '/');
-                !text[..at].ends_with(part) && !text[at + name.len()..].starts_with(part)
-            })
-        };
-        let title = self.title.trim();
-        self.issue().is_some_and(|n| whole(&format!("#{n}")))
-            || [self.id.as_str(), &self.branch, title]
-                .into_iter()
-                .any(|name| !name.is_empty() && whole(name))
-    }
-
     fn describe(&self) -> String {
         let issue = self
             .issue()
@@ -322,7 +311,7 @@ fn describe(target: &Target) -> String {
 }
 
 const STOPPED: &str = "the user stopped Project chat, so nothing was sent";
-const HELD: &str = "the user stopped that chat, or removed a follow-up from its queue, after asking for this. Don't send it again unless they ask again";
+const HELD: &str = "the user stopped that chat, or removed a follow-up from its queue, after asking for this. Don't send it again unless they ask for it in a new message here; an answer on a card doesn't count";
 
 /// The delivery a follow_up_worktree call made, from its result.
 pub(crate) fn sent_by(item: &Item) -> Option<Delivery> {
@@ -467,13 +456,7 @@ impl AgentexApp {
     /// that the user doesn't want it any more.
     fn follow_up_known(&self, ask: &Ask, task: &Task) -> Result<Option<Delivery>, String> {
         let stopping = self.conversation(&task.id).is_some_and(|c| c.stopping);
-        // The user's last word on it: the message, or an answer since to a
-        // card about this task. Another card's says nothing of it.
-        let answered = self.conversations.get(&ask.token).and_then(|c| {
-            let about = |(at, text): &(Instant, String)| task.named_in(text).then_some(*at);
-            c.answered.iter().filter_map(about).max()
-        });
-        if stopping || self.follow_ups.held(&task.id, ask.asked.max(answered)) {
+        if stopping || self.follow_ups.held(&task.id, ask.asked) {
             return Err(HELD.into());
         }
         let known = self.follow_ups.repeated(ask, &task.id);
@@ -626,7 +609,6 @@ impl AgentexApp {
             updated_at: now,
             instruction: ask.instruction.clone(),
             asked: ask.asked,
-            sent: Some(Instant::now()),
         };
         let answer = self.delivery(&record, task, false);
         // As for a message of the user's: not while main is merged into the
@@ -734,10 +716,7 @@ impl AgentexApp {
             Some(id) => {
                 conv.asked_queued.insert(id, now);
             }
-            None => {
-                conv.asked = Some(now);
-                conv.answered.clear();
-            }
+            None => conv.asked = Some(now),
         }
     }
 
@@ -908,7 +887,6 @@ mod tests {
             updated_at: 1,
             instruction: "private words".into(),
             asked: None,
-            sent: None,
         };
         let mut all = FollowUps::load_from(file.clone());
         for id in ["a", "b", "c"] {
@@ -918,6 +896,11 @@ mod tests {
         // The first end stands.
         all.settle("a", State::Stopped);
         all.settle("b", State::Removed);
+        // A stop goes with a chat that is forked.
+        all.hold("t");
+        all.forked("t", "t2");
+        all.forked("other", "t3");
+        assert!(all.held("t2", None) && !all.held("t3", None));
         assert!(!std::fs::read_to_string(&file).unwrap().contains("private"));
 
         let mut again = FollowUps::load_from(file.clone());

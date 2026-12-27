@@ -327,8 +327,7 @@ fn only_a_newer_word_in_the_project_chat_undoes_a_stop(cx: &mut TestAppContext) 
     let sent = t.send(local, issue(12), "Merge main", cx).unwrap();
     assert!(!sent.duplicate);
 
-    // Delivered, then stopped; the user says yes to sending it again, on a
-    // card in the same turn.
+    // Delivered, then stopped.
     t.app.update(cx, |app, cx| {
         let ev = AgentEvent::FollowupSent {
             id: app.conversations[&task].pending_attachments[0].0,
@@ -343,46 +342,38 @@ fn only_a_newer_word_in_the_project_chat_undoes_a_stop(cx: &mut TestAppContext) 
         app.follow_ups.hold(&a.tasks[0]);
     });
     refused(cx);
-    for (submit, question) in [
-        (false, "Send it to #12 anyway?"),
-        (true, "Which label should #123 have?"),
-        (true, "Send it to #12 anyway?"),
-    ] {
-        let (reply, _answers) = oneshot::channel();
-        let choice = |label: &str| agentex_core::ask::Choice {
-            label: label.into(),
-            description: String::new(),
-        };
-        let ev = AgentEvent::Question {
-            id: "ask".into(),
-            questions: vec![agentex_core::ask::Question {
-                question: question.into(),
-                header: "Send".into(),
-                options: vec![choice("Yes"), choice("No")],
-                multi_select: false,
+    // A yes on a card isn't enough: only their own message is.
+    let (reply, _answers) = oneshot::channel();
+    let ev = AgentEvent::Question {
+        id: "ask".into(),
+        questions: vec![agentex_core::ask::Question {
+            question: "Send it to #12 anyway?".into(),
+            header: "Send".into(),
+            options: vec![agentex_core::ask::Choice {
+                label: "Yes".into(),
+                description: String::new(),
             }],
-            reply,
-        };
-        t.app.update(cx, |app, cx| {
-            app.dispatch(local, ev, cx);
-            let card = app.conv_mut().questions.as_mut().unwrap();
-            card.picked[0].push(0);
-        });
-        t.draw(cx);
-        t.app.update_in(cx, |app, window, cx| {
-            app.answer_questions(submit, window, cx)
-        });
-        // Skipped, or about something else, it says nothing of this.
-        if !submit || question.starts_with("Which") {
-            refused(cx);
-        }
-    }
+            multi_select: false,
+        }],
+        reply,
+    };
+    t.app.update(cx, |app, cx| {
+        app.dispatch(local, ev, cx);
+        let card = app.conv_mut().questions.as_mut().unwrap();
+        card.picked[0].push(0);
+    });
+    t.draw(cx);
+    t.app
+        .update_in(cx, |app, window, cx| app.answer_questions(true, window, cx));
+    refused(cx);
+    submit("Send it again", cx);
+    takes(local, cx);
     let last = t.send(local, issue(12), "Merge main", cx).unwrap();
     assert!(!last.duplicate && last.delivery_id != sent.delivery_id);
 }
 
 #[gpui_kit::test]
-fn asking_again_counts_however_the_user_does_it(cx: &mut TestAppContext) {
+fn a_message_edited_or_sent_since_the_stop_asks_again(cx: &mut TestAppContext) {
     let (t, cx) = Fixture::open(cx);
     let a = Project::new(&t.home, &["login-12"]);
     t.list(&[&a], cx);
@@ -445,43 +436,31 @@ fn asking_again_counts_however_the_user_does_it(cx: &mut TestAppContext) {
         .update_in(cx, |app, window, cx| app.submit(window, cx));
     hold(cx);
     refused(cx);
-    let queued = t.app.read_with(cx, |app, _| {
-        app.conv().pending_attachments.last().unwrap().0
+    // Another waits behind it, which the edit makes the older one.
+    t.write("And #14?", cx);
+    t.app
+        .update_in(cx, |app, window, cx| app.submit(window, cx));
+    let [first, second] = t.app.read_with(cx, |app, _| {
+        let queue = &app.conv().pending_attachments;
+        [queue[0].0, queue[1].0]
     });
+    std::thread::sleep(Duration::from_millis(2));
     t.app.update_in(cx, |app, window, cx| {
-        app.edit_queued(queued, window, cx);
+        app.edit_queued(first, window, cx);
+        app.follow_ups.hold(&a.tasks[0]);
+        std::thread::sleep(Duration::from_millis(2));
         app.save_queued(cx);
-        let ev = AgentEvent::FollowupSent {
-            id: queued,
-            text: "Send it to #12 again".into(),
-            guided: true,
-        };
-        app.dispatch(local, ev, cx);
+        for id in [first, second] {
+            let ev = AgentEvent::FollowupSent {
+                id,
+                text: "Send it to #12 again".into(),
+                guided: true,
+            };
+            app.dispatch(local, ev, cx);
+        }
     });
     let again = t.send(local, issue(12), "Merge main", cx).unwrap();
     assert!(!again.duplicate);
-
-    // By approving a plan, not by just closing it.
-    hold(cx);
-    for approve in [false, true] {
-        refused(cx);
-        let (reply, _answer) = oneshot::channel();
-        let ev = AgentEvent::PlanApproval {
-            id: "plan".into(),
-            plan: "Send #12 the merge again".into(),
-            reply,
-        };
-        t.app.update_in(cx, |app, window, cx| {
-            app.dispatch(local, ev, cx);
-            app.answer_plan(approve, window, cx);
-        });
-    }
-    // The one from before the stop still waits in the queue: that is it.
-    let last = t.send(local, issue(12), "Merge main", cx).unwrap();
-    assert_eq!(
-        (last.duplicate, last.delivery_id),
-        (true, again.delivery_id)
-    );
 }
 
 #[gpui_kit::test]

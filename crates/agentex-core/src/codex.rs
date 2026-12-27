@@ -1420,6 +1420,9 @@ impl Agent {
             };
             match msg {
                 Incoming::Response { id, result } if id == start_req_id => {
+                    if result.is_err() {
+                        self.prompt_refused();
+                    }
                     let r = result.map_err(anyhow::Error::from).map_err(signed_in)?;
                     if let Some(tid) = r["turn"]["id"].as_str() {
                         state.turn_id = Some(tid.to_string());
