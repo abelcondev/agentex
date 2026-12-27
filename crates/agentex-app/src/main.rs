@@ -1963,8 +1963,9 @@ impl AgentexApp {
                         if let Ok(c) = Config::load() {
                             this.config = c;
                         }
+                        let p = p.clone().with_effort_of(&this.conv().provider);
                         this.conv_mut().provider = p.clone();
-                        this.conv().session.send(Command::SetProvider(p.clone()));
+                        this.conv().session.send(Command::SetProvider(p));
                     }
                     SettingsEvent::DefaultMode(m) => this.config.default_mode = *m,
                     SettingsEvent::Permissions(p) => {

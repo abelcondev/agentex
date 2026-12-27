@@ -922,7 +922,8 @@ impl AgentexApp {
 
     /// Picks the model (`provider/model`) or effort a worktree made from
     /// the opened issue starts on, as the composer's picker does for its
-    /// chat, but for that chat alone: nothing is saved.
+    /// chat, but for that chat alone: nothing is saved. Another model keeps
+    /// the effort, as there.
     fn pick_issue_worktree_model(
         &mut self,
         model: Option<&str>,
@@ -931,7 +932,10 @@ impl AgentexApp {
     ) {
         let current = self.issue_worktree_model();
         let config = Config::load().unwrap_or_else(|_| self.config.clone());
-        if let Ok(p) = agentex_core::start_worktree::choose(&config, &current, model, effort) {
+        if let Ok(mut p) = agentex_core::start_worktree::choose(&config, &current, model, effort) {
+            if effort.is_none() {
+                p = p.with_effort_of(&current);
+            }
             self.side.issues.worktree_model = Some(p);
             cx.notify();
         }

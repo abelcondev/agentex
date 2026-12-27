@@ -133,15 +133,19 @@ const NAMED: &str = "Pass the `model` and `effort` the user named, if given.";
 const CHOSEN: &str = "Pass the `model` and `effort` the user named, if given, unchanged. \
 Choose what they left open yourself, without asking, from the models start_worktree's description lists: \
 judge by the task's uncertainty and risk, not by how small it looks, and say why in `reason`. \
-If none stands out, leave out what the user didn't name.";
+If none stands out, leave out what the user didn't name. {effort}";
 
 /// [`LOCAL`] as a context section (starting with a blank line), for the
 /// main agent of the project's local chat: in its session context or first
 /// prompt, never in the system prompt. `chooses`: start_worktree lists
 /// models it may choose from ([`crate::start_worktree::candidates`]).
 pub fn local_section(chooses: bool) -> String {
-    let choice = if chooses { CHOSEN } else { NAMED };
-    format!("\n\n{}", LOCAL.replace("{choice}", choice))
+    let choice = if chooses {
+        CHOSEN.replace("{effort}", crate::start_worktree::EFFORT_RULE)
+    } else {
+        NAMED.to_string()
+    };
+    format!("\n\n{}", LOCAL.replace("{choice}", &choice))
 }
 
 /// [`local_section`] as a reminder in the conversation. `under_way`: the
