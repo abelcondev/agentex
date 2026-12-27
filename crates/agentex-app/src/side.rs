@@ -458,7 +458,7 @@ impl AgentexApp {
             self.side.open_dirs.insert(d.to_path_buf());
             dir = d.parent();
         }
-        let view = cx.new(|cx| TextViewState::markdown(&text, cx));
+        let view = cx.new(|cx| crate::prose::view(&text, cx));
         self.side.preview = Some((rel, view));
         self.show_side_tab(SideTab::Files, cx);
     }
