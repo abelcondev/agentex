@@ -68,6 +68,10 @@ impl AgentexApp {
         // A concurrent pop wins. Never enqueue another copy.
         if conv.session.edit_pending(id, text) {
             draft.content = Some(content);
+            // What it says now is the user's word as of now.
+            if let Some(at) = conv.asked_queued.get_mut(&id) {
+                *at = std::time::Instant::now();
+            }
         }
         conv.editing = None;
         cx.notify();

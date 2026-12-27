@@ -56,7 +56,7 @@ pub(crate) struct Conversation {
     /// When they wrote each of those its agent hasn't got yet, by its id in
     /// the queue.
     pub(crate) asked_queued: HashMap<u64, Instant>,
-    /// When they last answered a question here.
+    /// When they last answered a question or a plan here.
     pub(crate) answered: Option<Instant>,
     /// Permission requests in arrival order; the first is shown. Background
     /// agents can ask while the main turn does, or after it ended.

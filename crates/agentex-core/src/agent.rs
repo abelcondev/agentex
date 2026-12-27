@@ -271,6 +271,12 @@ pub enum AgentEvent {
         text: String,
         guided: bool,
     },
+    /// A UserPromptSubmit hook blocked prompt `text`, after its
+    /// [`AgentEvent::FollowupSent`] if it waited in the queue: the model
+    /// doesn't get it.
+    PromptBlocked {
+        text: String,
+    },
     /// The turn was cancelled or failed, so these messages were not sent;
     /// UIs give them back to the user.
     FollowupsDropped(Vec<Pending>),
@@ -1009,6 +1015,7 @@ impl Agent {
             let _ = tx.send(AgentEvent::Notice(format!(
                 "Prompt blocked by a UserPromptSubmit hook: {reason}"
             )));
+            let _ = tx.send(AgentEvent::PromptBlocked { text: prompt });
             let _ = tx.send(AgentEvent::TurnEnded);
             return !cancel.is_cancelled();
         }
