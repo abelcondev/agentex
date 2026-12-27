@@ -32,7 +32,7 @@ pub struct Request {
     /// The model to start it on, as the user named it or the local chat
     /// chose it ([`Candidate`]); `None`, the model last used. See [`choose`].
     pub model: Option<String>,
-    /// The reasoning effort to start it with; `None`, the model's own.
+    /// The reasoning effort to start it with; `None`, [`choose`]'s.
     pub effort: Option<String>,
     /// Why the local chat chose that model and effort, in one line.
     pub reason: Option<String>,
@@ -235,6 +235,16 @@ fn family_version(f: &Family, id: &str) -> Option<Vec<u32>> {
     found.then_some(version)
 }
 
+/// The effort a chat starts at when the call names its model alone.
+const DEFAULT_EFFORT: &str = "medium";
+
+/// How the local chat picks the effort, in the tool's description and in the
+/// chat's rules ([`crate::prompt::local_section`]).
+pub(crate) const EFFORT_RULE: &str = "\
+Effort: `medium` by default on every model, Opus included; choosing Opus is not in itself a reason for `high`. \
+Use `high` only for a concrete risk you name in `reason`: money or tax calculations, possible data loss, security, hard concurrency, or an earlier attempt at `medium` that failed. \
+Never pick `xhigh` or `max` unless the user names them.";
+
 /// How the local chat picks a model and effort among `candidates`, for the
 /// tool's description.
 fn guide(candidates: &[Candidate]) -> String {
@@ -252,11 +262,12 @@ fn guide(candidates: &[Candidate]) -> String {
         }
         s.push_str(&format!(" Efforts: {}.\n", c.efforts.join(", ")));
     }
-    s.push_str(
+    s.push_str(&format!(
         "\
-- Judge by uncertainty and risk, not by how small the change looks. Effort: `medium` by default, `high` when there is doubt or risk. If no model stands out, leave out whatever the user didn't name: the chat starts on the model last used.
-- A model or effort that isn't available fails with the valid ones, and nothing is started; when retrying, copy a name from that list exactly.",
-    );
+- Judge by uncertainty and risk, not by how small the change looks. If no model stands out, leave out whatever the user didn't name: the chat starts on the model last used.
+- {EFFORT_RULE}
+- A model or effort that isn't available fails with the valid ones, and nothing is started; when retrying, copy a name from that list exactly."
+    ));
     s
 }
 
@@ -264,7 +275,7 @@ fn guide(candidates: &[Candidate]) -> String {
 /// [`candidates`]). Without any, only the user picks the model.
 pub fn spec(candidates: &[Candidate]) -> ToolSpec {
     let choice = if candidates.is_empty() {
-        "- `model` and `effort`: set them only when the user names a model or a reasoning effort for that chat (\"hand it to a worktree on Opus, high effort\"); left out, it starts on the model last used. A model or effort that isn't available fails with the valid ones, and nothing is started; when retrying, copy a name from that list exactly.".to_string()
+        "- `model` and `effort`: set them only when the user names a model or a reasoning effort for that chat (\"hand it to a worktree on Opus, high effort\"); without a model, it starts on the one last used; a model without an effort starts at `medium`. A model or effort that isn't available fails with the valid ones, and nothing is started; when retrying, copy a name from that list exactly.".to_string()
     } else {
         guide(candidates)
     };
@@ -366,7 +377,9 @@ pub fn parse(input: &Value) -> Result<Request> {
 /// (`gpt astra 6.3` for `codex/gpt-6.3-astra`). When it names several,
 /// the one whose name has no other words wins, else `last`'s provider if
 /// it offers just one of them; otherwise it is ambiguous. `effort` must be one
-/// the chosen model's API takes. A wrong one fails with the valid options.
+/// the chosen model's API takes; a `model` without one starts at
+/// [`DEFAULT_EFFORT`] if it takes it, whatever effort its provider has saved.
+/// A wrong one fails with the valid options.
 pub fn choose(
     config: &Config,
     last: &ProviderConfig,
@@ -450,8 +463,10 @@ pub fn choose(
                     }
                 }
             };
+            let default = pick.0.efforts().iter().find(|e| **e == DEFAULT_EFFORT);
             ProviderConfig {
                 model: pick.1.clone(),
+                effort: default.map(|e| e.to_string()),
                 ..pick.0.clone()
             }
         }
@@ -753,10 +768,12 @@ pub(crate) mod tests {
                 "uncertainty and risk",
                 "say why in `reason`",
                 "stands out, leave out wh",
+                EFFORT_RULE,
             ] {
                 assert!(text.contains(rule), "missing {rule:?} in {text}");
             }
             assert!(!text.contains("only when the user names a model or"));
+            assert!(!text.contains("doubt or risk") && !text.contains("{effort}"));
             assert_eq!(crate::prompt::emphasis(text), None, "{text}");
         }
         assert!(tool.description.contains("never replaced"));
@@ -849,6 +866,26 @@ pub(crate) mod tests {
             (p.name.as_str(), p.model.as_str()),
             ("deepseek", "deepseek-chat")
         );
+    }
+
+    #[test]
+    fn a_model_without_an_effort_starts_at_medium() {
+        let mut c = config();
+        for p in c.providers.values_mut() {
+            p.effort = Some("high".into());
+        }
+        let last = c.providers["deepseek"].clone();
+        let effort = |model, effort| choose(&c, &last, model, effort).unwrap().effort;
+        // Not the provider's saved one, nor the last chat's.
+        for model in ["opus", "deepseek/deepseek-chat"] {
+            assert_eq!(effort(Some(model), None).as_deref(), Some("medium"));
+        }
+        // One the user names is used as is.
+        for named in ["low", "high", "max"] {
+            assert_eq!(effort(Some("opus"), Some(named)).as_deref(), Some(named));
+        }
+        // Without either, the model last used as it was.
+        assert_eq!(effort(None, None).as_deref(), Some("high"));
     }
 
     #[test]

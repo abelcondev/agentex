@@ -146,8 +146,9 @@ Asked for a change
 with no issue, it proposes one, files it once the user agrees, and hands it
 off the same way. Of the strong models you have enabled (the newest Claude
 Opus, GPT Astra and Gemini Neon), the agent picks the one that suits the task,
-and an effort, and the card says why; a model or effort you name is used as
-is, and other models only when you name them. The worktree chat runs in the
+and an effort, and the card says why. The effort is `medium` unless the task
+has a concrete risk, such as possible data loss or security. A model or effort
+you name is used as is, and other models only when you name them. The worktree chat runs in the
 background; a card in Project chat opens it. Project chat doesn't watch it
 afterwards.
 
@@ -251,11 +252,14 @@ permission mode mid-session:
   `/model PROVIDER/MODEL` to that provider with another model, and a bare
   `/model MODEL` keeps the provider. The choice is also saved as the default
   for new sessions (`default`, and the provider's `model` when it changed).
+  The chat keeps its reasoning effort, or the nearest level the new provider
+  takes.
 - `/effort` (alias `/variant`, or `/effort list`) shows the current reasoning
   effort and the levels the provider's API takes: `low|medium|high|xhigh|max`
   on Anthropic (`output_config.effort`), `none|minimal|low|medium|high|xhigh`
   on OpenAI-compatible APIs (`reasoning_effort`). `/effort LEVEL` switches it
-  and saves it as the provider's `effort` for new sessions.
+  and saves it as the provider's `effort` for new sessions; nothing else
+  changes the saved one.
 - `/mode` shows the mode; `/mode ask|edits|plan|bypass` switches it.
   ZCode's names work too: `build` and `guarded` are ask, `edit` is edits,
   `yolo` is bypass (`--mode` takes the same names).

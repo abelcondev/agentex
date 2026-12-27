@@ -147,6 +147,7 @@ pub const COMMANDS: &[Entry] = &[
         details: &[
             "Without arguments (or list), shows the current model and the configured providers.",
             "A provider takes its configured model; provider/model another model; a bare model id keeps the provider.",
+            "The session keeps its reasoning effort, or the nearest level the new provider takes.",
             "The switch is also saved as the default for new sessions.",
         ],
         only: None,
@@ -394,8 +395,9 @@ pub fn mode(current: Mode, args: &str) -> Reply<Mode> {
 /// switches. `provider` takes that provider's configured model,
 /// `provider/model` that provider with another model, and a bare model id
 /// (one with a slash included, when the part before it is no provider)
-/// keeps the current provider. Like ZCode, a switch is also saved as the
-/// default for new sessions.
+/// keeps the current provider. The chat keeps its effort, or the nearest
+/// the new provider takes. Like ZCode, a switch is also saved as the default
+/// for new sessions (the model, not the effort).
 pub fn model(config: &Config, current: &ProviderConfig, args: &str) -> Reply<ProviderConfig> {
     let arg = args.trim();
     if arg.is_empty() || arg == "list" {
@@ -476,7 +478,7 @@ fn effort_list(current: Option<&str>, levels: &[&str]) -> String {
 /// The provider and model `arg` names; see [`model`].
 pub(crate) fn resolve(config: &Config, current: &ProviderConfig, arg: &str) -> ProviderConfig {
     if let Some(p) = config.providers.get(arg) {
-        return p.clone();
+        return p.clone().with_effort_of(current);
     }
     if let Some((name, model)) = arg.split_once('/')
         && let Some(p) = config.providers.get(name)
@@ -484,7 +486,7 @@ pub(crate) fn resolve(config: &Config, current: &ProviderConfig, arg: &str) -> P
     {
         return ProviderConfig {
             model: model.trim().to_string(),
-            ..p.clone()
+            ..p.clone().with_effort_of(current)
         };
     }
     ProviderConfig {
@@ -738,6 +740,34 @@ mod tests {
                 .contains("- low\n- medium\n- high\n- xhigh\n- max\n")
         );
         assert!(effort(&cur, "minimal").switch.is_none());
+    }
+
+    #[test]
+    fn switching_models_keeps_the_effort() {
+        let mut c = config();
+        for (name, api) in [
+            ("claude-code", ApiKind::ClaudeCode),
+            ("codex", ApiKind::Codex),
+        ] {
+            let mut p = ProviderConfig::new(name, api, name, "m");
+            p.effort = Some("high".into());
+            c.providers.insert(name.into(), p);
+        }
+        let with = |name: &str, effort: &str| ProviderConfig {
+            effort: Some(effort.into()),
+            ..c.providers[name].clone()
+        };
+        for (current, arg, want) in [
+            (with("codex", "medium"), "claude-code", "medium"),
+            (with("codex", "medium"), "claude-code/opus", "medium"),
+            (with("claude-code", "max"), "codex/gpt", "xhigh"),
+            // Its own provider, by name or with a bare model.
+            (with("codex", "low"), "codex", "low"),
+            (with("codex", "low"), "gpt", "low"),
+        ] {
+            let p = resolve(&c, &current, arg);
+            assert_eq!(p.effort.as_deref(), Some(want), "{arg}");
+        }
     }
 
     #[test]
