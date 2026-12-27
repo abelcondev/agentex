@@ -9,7 +9,8 @@ the prompt says "twice"): outside bypassPermissions it asks with a
 `can_use_tool` request first. A prompt that says "edit" runs a Write call
 instead, asking first outside bypassPermissions and acceptEdits, as the
 real CLI does, and writes the file if allowed. One that says "force-push" asks
-to run a destructive command (nothing runs). A message that comes during a call
+to run a destructive command, and one that starts with "run:" the command after
+it (nothing runs). A message that comes during a call
 joins the turn after its result. The messages it gets go to `prompts.log`,
 and the arguments of each start to `starts.log`.
 """
@@ -157,7 +158,9 @@ def turn(msg):
               "session_id": SESSION, "result": "fixture failure", "user_message_uuids": [uuid]})
         return
     for n in range(2 if "twice" in text else 1):
-        if "force-push" in text:
+        if text_of(msg).startswith("run:"):
+            bash_call(f"{calls}_{n}", text_of(msg).splitlines()[0][4:])
+        elif "force-push" in text:
             bash_call(f"{calls}_{n}", "git push --force origin main")
         else:
             (write_call if "edit" in text else bash_call)(f"{calls}_{n}")

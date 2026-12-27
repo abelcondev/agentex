@@ -181,6 +181,7 @@ pub(crate) mod tests {
             unsafe {
                 std::env::set_var("AGENTEX_CONFIG_DIR", &dir);
                 std::env::set_var("AGENTEX_DATA_DIR", dir.join("data"));
+                std::env::set_var("AGENTEX_EGO_BROWSER", "");
             }
             dir
         })

@@ -4,6 +4,7 @@ pub mod antigravity;
 pub mod ask;
 pub mod breakdown;
 pub mod bridge;
+pub mod browser;
 pub mod checkpoint;
 pub mod claude_code;
 pub mod codex;

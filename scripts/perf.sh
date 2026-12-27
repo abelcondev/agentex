@@ -24,7 +24,7 @@ esac
 
 root=$(mktemp -d "${TMPDIR:-/tmp}/agentex-perf.XXXXXXXX")
 trap 'rm -rf "$root"' EXIT
-export AGENTEX_CONFIG_DIR="$root"
+export AGENTEX_CONFIG_DIR="$root" AGENTEX_EGO_BROWSER=
 cat > "$root/config.toml" <<'CONFIG'
 default = "mock"
 check_updates = false

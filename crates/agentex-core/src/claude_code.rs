@@ -2018,6 +2018,7 @@ impl Agent {
             ),
             false => (None, None),
         };
+        let browser = record.then(|| self.take_browser_news()).flatten();
         let engine = self.claude.as_mut().expect("started above");
         // What Claude Code wrote since the last turn was read (a turn of its
         // own that is running, say) is read as part of this one: its
@@ -2033,6 +2034,7 @@ impl Agent {
             .chain(reminders)
             .chain(local.clone())
             .chain(news.clone())
+            .chain(browser.clone())
             .collect::<Vec<_>>()
             .join("\n\n");
         engine.write(&user_message(&sent, images, &uuid)).await?;
@@ -2040,6 +2042,7 @@ impl Agent {
             self.record_prompt(text, images);
             self.record_reminder(local);
             self.record_reminder(news);
+            self.record_reminder(browser);
         }
         let turn = Turn { tx };
         self.claude_read_turn(None, record, &turn, cancel).await
@@ -2855,12 +2858,12 @@ impl Agent {
         // In the other modes a destructive command is asked about, every
         // time.
         let bypass = self.mode == Mode::Bypass;
-        let destructive = !bypass && self.destructive(&name, &shown).is_some();
-        if bypass || (!destructive && self.task_allows(&name, &shown)) {
+        let always_asks = !bypass && self.always_asks(&name, &shown);
+        if bypass || (!always_asks && self.task_allows(&name, &shown)) {
             return json!({ "behavior": "allow", "updatedInput": input });
         }
         let suggestions = &req["permission_suggestions"];
-        let rules = if destructive {
+        let rules = if always_asks {
             Vec::new()
         } else {
             suggested_rules(suggestions)
@@ -2888,7 +2891,7 @@ impl Agent {
                     let edit = crate::tools::kind(&name) == crate::tools::ToolKind::Edit;
                     if self.mode == Mode::Bypass
                         || (self.mode == Mode::AcceptEdits && edit)
-                        || (!destructive && self.task_allows(&name, &shown))
+                        || (!always_asks && self.task_allows(&name, &shown))
                     {
                         break Decision::Allow;
                     }
@@ -2898,7 +2901,7 @@ impl Agent {
         match decision {
             Decision::Allow => json!({ "behavior": "allow", "updatedInput": input }),
             // Nothing is remembered for a destructive command.
-            Decision::AllowAlways | Decision::AllowProject if destructive => {
+            Decision::AllowAlways | Decision::AllowProject if always_asks => {
                 json!({ "behavior": "allow", "updatedInput": input })
             }
             Decision::AllowAlways => json!({
@@ -2922,24 +2925,32 @@ impl Agent {
     /// this call, Claude Code's tool translated to agentex's: answered with
     /// agentex's matcher, since Claude Code's prefix rules can't tell a
     /// plain `gh pr create` from one that reads a file. Not in plan mode,
-    /// and not when one of agentex's deny or ask rules matches it.
+    /// and not when one of agentex's deny or ask rules matches it. In any
+    /// chat and mode, reading the browser's guide
+    /// ([`crate::browser::only_prints`]) is allowed too.
     pub(crate) fn task_allows(&self, name: &str, input: &Value) -> bool {
         // Only the task's shell commands, as in agentex's own loop: other
         // tools keep Claude Code's usual prompts.
-        if name != "bash" {
+        let Some(cmd) = crate::agent::bash_command(name, input) else {
             return false;
+        };
+        let user = &self.permissions;
+        if [
+            crate::permissions::Behavior::Deny,
+            crate::permissions::Behavior::Ask,
+        ]
+        .into_iter()
+        .any(|b| user.matches(b, name, input, &self.cwd))
+        {
+            return false;
+        }
+        if crate::browser::only_prints(cmd) {
+            return true;
         }
         let Some((_, task)) = self.task() else {
             return false;
         };
-        let user = &self.permissions;
         self.mode != Mode::Plan
-            && ![
-                crate::permissions::Behavior::Deny,
-                crate::permissions::Behavior::Ask,
-            ]
-            .into_iter()
-            .any(|b| user.matches(b, name, input, &self.cwd))
             && user.merged(task).matches(
                 crate::permissions::Behavior::Allow,
                 name,

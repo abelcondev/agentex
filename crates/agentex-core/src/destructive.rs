@@ -313,7 +313,7 @@ fn git(cwd: &Path, args: &[&str]) -> Option<String> {
 /// The simple commands of `cmd` as words, quotes removed. Loose on purpose:
 /// it splits on every operator, inside `$(…)` and backticks too, and a
 /// redirection ends a word, so nothing that runs is missed.
-fn parts(cmd: &str) -> Vec<Vec<String>> {
+pub(crate) fn parts(cmd: &str) -> Vec<Vec<String>> {
     let mut parts = Vec::new();
     let mut words = Vec::new();
     let mut word = String::new();
@@ -404,7 +404,7 @@ const WRAPPERS: [&str; 10] = [
 
 /// `words` without leading `VAR=value` assignments, wrappers and their
 /// options, and with the program's basename.
-fn unwrap(words: &[String]) -> Vec<String> {
+pub(crate) fn unwrap(words: &[String]) -> Vec<String> {
     let mut w: Vec<String> = words.to_vec();
     loop {
         let Some(first) = w.first() else {

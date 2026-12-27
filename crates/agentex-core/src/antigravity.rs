@@ -932,10 +932,12 @@ impl Agent {
             true => (self.take_local_news(true, tx), self.take_full_access_news()),
             false => (None, None),
         };
+        let browser = record.then(|| self.take_browser_news()).flatten();
         let sent = std::iter::once(text.to_string())
             .chain(reminders)
             .chain(local.clone())
             .chain(news.clone())
+            .chain(browser.clone())
             .collect::<Vec<_>>()
             .join("\n\n");
         let engine = self.agy.as_mut().expect("started above");
@@ -951,6 +953,7 @@ impl Agent {
             self.record_prompt(text, images);
             self.record_reminder(local);
             self.record_reminder(news);
+            self.record_reminder(browser);
         }
         // Saved once the prompt is on its way: the conversation is
         // Antigravity's from here, and a reopened chat resumes it.
@@ -1261,8 +1264,8 @@ impl Agent {
         // Full access never asks; in the other modes a destructive command
         // is asked about, every time.
         let bypass = self.mode == Mode::Bypass;
-        let destructive = !bypass && self.destructive(&name, &input).is_some();
-        if bypass || (!destructive && self.task_allows(&name, &input)) {
+        let always_asks = !bypass && self.always_asks(&name, &input);
+        if bypass || (!always_asks && self.task_allows(&name, &input)) {
             return allow(options);
         }
         let (reply, rx) = oneshot::channel();
@@ -1286,7 +1289,7 @@ impl Agent {
                     self.sync_mode();
                     if self.mode == Mode::Bypass
                         || (self.mode == Mode::AcceptEdits && edit)
-                        || (!destructive && self.task_allows(&name, &input))
+                        || (!always_asks && self.task_allows(&name, &input))
                     {
                         break Decision::Allow;
                     }

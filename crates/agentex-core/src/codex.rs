@@ -1269,10 +1269,12 @@ impl Agent {
             ),
             false => (None, None),
         };
+        let browser = record.then(|| self.take_browser_news()).flatten();
         let sent = std::iter::once(text.to_string())
             .chain(reminders)
             .chain(local.clone())
             .chain(news.clone())
+            .chain(browser.clone())
             .collect::<Vec<_>>()
             .join("\n\n");
 
@@ -1334,6 +1336,7 @@ impl Agent {
             self.record_prompt(text, images);
             self.record_reminder(local);
             self.record_reminder(news);
+            self.record_reminder(browser);
         }
         if self.engine_session.as_deref() != Some(&thread) {
             self.engine_session = Some(thread.clone());
@@ -2263,8 +2266,8 @@ impl Agent {
         // Full access never asks; in the other modes a destructive command
         // is asked about, every time.
         let bypass = self.mode == Mode::Bypass;
-        let destructive = !bypass && self.destructive("bash", &input).is_some();
-        if bypass || (!destructive && self.task_allows("bash", &input)) {
+        let always_asks = !bypass && self.always_asks("bash", &input);
+        if bypass || (!always_asks && self.task_allows("bash", &input)) {
             return json!({ "decision": "accept" });
         }
 
@@ -2273,7 +2276,7 @@ impl Agent {
             tool: "bash".into(),
             summary: crate::tools::summarize_in("bash", &input, &self.cwd),
             diff: None,
-            allow_always: !destructive,
+            allow_always: !always_asks,
             project_rules: Vec::new(),
             reply,
         });
@@ -2284,7 +2287,7 @@ impl Agent {
                 Ok(()) = modes.changed() => {
                     self.sync_mode();
                     if self.mode == Mode::Bypass
-                        || (!destructive && self.task_allows("bash", &input))
+                        || (!always_asks && self.task_allows("bash", &input))
                     {
                         break Decision::Allow;
                     }

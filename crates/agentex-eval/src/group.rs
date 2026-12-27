@@ -344,6 +344,8 @@ impl Runner<'_> {
         let env = vec![
             ("AGENTEX_DATA_DIR", data.to_string_lossy().into_owned()),
             ("AGENTEX_CONFIG_DIR", config.to_string_lossy().into_owned()),
+            // Runs don't depend on the browser of the machine.
+            ("AGENTEX_EGO_BROWSER", String::new()),
             (
                 "CARGO_TARGET_DIR",
                 self.slot_target(slot)?.to_string_lossy().into_owned(),

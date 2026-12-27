@@ -113,6 +113,7 @@ fn ends_on(signal: &str, code: i32) {
         .current_dir(&dir)
         .env("AGENTEX_CONFIG_DIR", dir.join("config"))
         .env("AGENTEX_DATA_DIR", dir.join("data"))
+        .env("AGENTEX_EGO_BROWSER", "")
         .env("AGENTEX_MOCK_KEY", "k")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

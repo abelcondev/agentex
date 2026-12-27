@@ -181,6 +181,64 @@ impl Repo {
     }
 }
 
+/// The name of the project holding `cwd`: its main checkout's folder, also
+/// from inside a linked worktree; outside git, the folder's own.
+pub fn project_name(cwd: &Path) -> String {
+    Repo::of(cwd).map(|r| r.name()).unwrap_or_else(|_| {
+        cwd.file_name()
+            .map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned())
+    })
+}
+
+/// A short id of the repository holding `cwd`, the same in all its worktrees.
+pub(crate) fn repo_id(cwd: &Path) -> String {
+    use sha2::Digest;
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    let dir = git(cwd, &args).unwrap_or_default();
+    let hash = sha2::Sha256::digest(dir.trim().as_bytes());
+    hash[..3].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Where a linked worktree notes the browser spaces its chats were given, in
+/// its own git folder, which goes away with it; `None` in a main checkout.
+fn spaces_file(cwd: &Path) -> Option<PathBuf> {
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+    ];
+    let dirs = git(cwd, &args).ok()?;
+    let (own, common) = dirs.trim().split_once('\n')?;
+    (own != common).then(|| Path::new(own).join("agentex-browser-spaces"))
+}
+
+/// Notes that a chat in `cwd` was given browser space `name`, for [`end`].
+pub(crate) fn note_space(cwd: &Path, name: &str) {
+    let Some(file) = spaces_file(cwd) else {
+        return;
+    };
+    if noted_in(&file).iter().any(|n| n == name) {
+        return;
+    }
+    let open = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file);
+    if let Ok(mut file) = open {
+        let _ = std::io::Write::write_all(&mut file, format!("{name}\n").as_bytes());
+    }
+}
+
+fn noted_in(file: &Path) -> Vec<String> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    text.lines().map(String::from).collect()
+}
+
+fn noted_spaces(cwd: &Path) -> Vec<String> {
+    spaces_file(cwd).map_or_else(Vec::new, |file| noted_in(&file))
+}
+
 /// The checkout the repository holding `cwd` was cloned to (the bare
 /// repository when there is none), also from inside a linked worktree.
 pub fn main_checkout(cwd: &Path) -> Result<PathBuf, String> {
@@ -872,7 +930,7 @@ pub struct Ended {
 /// Removes the worktree `check` describes and deletes its branch when
 /// [`EndCheck::branch_to_delete`] says so. Refuses when the worktree changed
 /// since the check (a new commit, a new change), and with risks unless
-/// `force`, which discards them.
+/// `force`, which discards them. The browser spaces its chats left are closed.
 pub fn end(check: &EndCheck, force: bool) -> Result<Ended, String> {
     let changed = || {
         format!(
@@ -903,7 +961,9 @@ pub fn end(check: &EndCheck, force: bool) -> Result<Ended, String> {
         args.push("--force");
     }
     args.push(&path);
+    let spaces = noted_spaces(&check.path);
     repo.git(&args)?;
+    crate::browser::close_spaces(&spaces);
     let mut out = Ended {
         deleted_branch: None,
         kept_branch: None,
@@ -929,6 +989,24 @@ pub fn end(check: &EndCheck, force: bool) -> Result<Ended, String> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_worktree_notes_each_browser_space_once_and_forgets_them_with_it() {
+        let dir = std::env::temp_dir().join(format!("agentex-spaces-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (main, wt) = task_fixture(&dir);
+        for name in ["p/a", "p/b", "p/a"] {
+            note_space(&wt, name);
+            note_space(&main, name);
+        }
+        assert_eq!(noted_spaces(&wt), ["p/a", "p/b"]);
+        assert!(noted_spaces(&main).is_empty());
+        assert_eq!(git(&wt, &["status", "--porcelain"]).unwrap(), "");
+        let file = spaces_file(&wt).unwrap();
+        end(&check_end(&wt).unwrap(), true).unwrap();
+        assert!(!file.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn only_a_repositorys_own_checkout_is_its_main_one() {

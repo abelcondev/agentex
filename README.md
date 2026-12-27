@@ -55,6 +55,32 @@ own work. It is part of the session context (and of Claude Code's system
 prompt), not a setting. How well a model follows it varies: Claude does;
 DeepSeek often goes straight to the change.
 
+### Browser
+
+Every agent, on any provider, can use a real browser through
+[ego lite](https://lite.ego.app/): to test a web app, check how it looks, read
+console and network errors, or read a page that needs one. Install ego lite and
+finish its setup; agentex doesn't download or install it. Settings › Browser
+shows whether it is ready and has the switch, on by default (`browser = false`
+in the config turns it off). agentex finds `ego-browser` in `PATH` or
+`~/.local/bin`; `AGENTEX_EGO_BROWSER` names another one, or none when empty.
+
+When it is on and ready, the agent is told so with the chat's next message, and
+learns the rest from `ego-browser skill`.
+
+- Agents work in a browser profile named "agentex", without your accounts. They
+  use another one only when you ask for it in that chat.
+- Each chat has its own task space: `<project>-<id>/<branch>` in its worktree
+  (the id tells apart two projects with the same folder name),
+  `<project>/<session>` elsewhere. Deleting the worktree from agentex closes its
+  chats' spaces if ego lite is open.
+- For a login, CAPTCHA or two-factor step the agent hands you the space and ends
+  its turn with a question.
+- Outside Full access, `ego-browser nodejs` asks every time, as its scripts can
+  read and write any file. `ego-browser skill`, `help` and `--version` don't ask.
+- Project chat refuses the scripts while its local checkout is protected.
+- Codex can use it only in Full access: its sandboxes block ego lite.
+
 ### Web search
 
 `web_search` (ZCode's WebSearch) takes a query and optional
@@ -109,14 +135,16 @@ session's own; `git reset --hard`; `git clean -f`; `git checkout -- .` or
 `git worktree remove` of another branch or worktree; `DROP`, `TRUNCATE` or
 `DELETE` without `WHERE` sent to a database client, `dropdb`,
 `docker volume rm|prune`, `docker system prune`; `gh repo delete` and
-`gh release delete`. The same list applies on every engine. In Full access
+`gh release delete`. So does a script for the [browser](#browser)
+(`ego-browser nodejs`). The same list applies on every engine. In Full access
 Claude Code and Antigravity run as `default`, so every call still reaches
 agentex, which allows it, and leaving Full access takes effect at once.
 
 **Project chat** runs on the project's local checkout, whatever the branch.
 Once the repository has a commit, Project chat doesn't edit files by default: whatever the mode, the file-editing tools are
 refused (but in a temp dir or the memory directory), and so are MCP tools their server marks as
-writing (`readOnlyHint: false` or `destructiveHint: true`), and the model is
+writing (`readOnlyHint: false` or `destructiveHint: true`) and
+[browser](#browser) scripts, and the model is
 told to propose a worktree instead. Full access cannot override this project setting
 (Settings → Permissions → Local checkout). Codex receives a read-only sandbox
 in every mode. Other engines can still run shell commands that write. agentex
@@ -962,32 +990,6 @@ commands, arguments and environment. `/plugins` lists the plugins with what
 each brings; `/plugins disable <id>` and `/plugins enable <id>` (ids are
 `<name>@inline`) save the switch in the config. Changes apply to new
 sessions; a plugin that fails to load is reported when the session starts.
-
-
-#### Built-in plugins
-
-Some plugins ship with agentex. They are written to
-`~/.local/share/agentex/plugins/builtin/<name>/`, named `<name>@builtin`, and
-start off: turn them on in Settings › Plugins (the Built-in group) or with
-`/plugins enable <name>`.
-
-- **chrome-devtools**: [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp)
-  on Chrome for Testing, with a skill for checking web UIs (snapshot first,
-  screenshots to judge looks, console and network for errors). It runs
-  through `npx`, so it needs Node.js 20 or later. Chrome for Testing is used
-  from `~/.cache/chrome-for-testing` (the newest there; `AGENTEX_CFT_DIR`
-  changes the folder) and, when missing, installed there in the background
-  with `@puppeteer/browsers`: the first browser call may fail while it
-  downloads. Each run gets a fresh profile (`--isolated`) at 1440x900, and
-  the server's usage statistics and CrUX lookups are off.
-- **agent-browser**: a skill for driving a web app through a real browser
-  with the [agent-browser](https://agent-browser.dev/) CLI (log in, fill
-  forms, click through flows, screenshots). It has no MCP server: the agent
-  runs the CLI through bash, so the CLI must be installed
-  (`brew install agent-browser`); agentex does not install it. Compact
-  snapshots and several steps per bash call make it cheaper than
-  chrome-devtools for flows; use chrome-devtools for debugging (console,
-  network, performance, Lighthouse).
 
 ### Memory
 

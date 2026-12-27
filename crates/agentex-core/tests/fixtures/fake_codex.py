@@ -612,6 +612,11 @@ while True:
             notify("turn/completed", {
                 "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "completed"},
             })
+        elif text.startswith("run:"):
+            run_command(tid, turn_id, f"cmd{turns}", text.splitlines()[0][4:])
+            notify("turn/completed", {
+                "threadId": tid, "turn": {"id": turn_id, "items": [], "status": "completed"},
+            })
         elif text.startswith("push"):
             run_command(tid, turn_id, f"cmd{turns}", "git push --force origin main")
             notify("turn/completed", {
