@@ -583,8 +583,9 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
             "--allowedTools".into(),
             crate::bridge::START_WORKTREE.into(),
             crate::bridge::PROJECT_STATUS.into(),
-            crate::bridge::FOLLOW_UP_WORKTREE.into(),
         ]);
+        // follow_up_worktree isn't there: Claude Code asks for each call,
+        // and agentex answers by the user's rules, without a card.
     }
     let model = options.model.trim();
     if !model.is_empty() && model != "default" {
@@ -3267,13 +3268,47 @@ mod tests {
             config["mcpServers"]["agentex"],
             json!({ "type": "http", "url": "http://127.0.0.1:1/mcp/s" })
         );
-        assert!(a.windows(4).any(|w| w
+        assert!(a.windows(3).any(|w| w
             == [
                 "--allowedTools",
                 crate::bridge::START_WORKTREE,
                 crate::bridge::PROJECT_STATUS,
-                crate::bridge::FOLLOW_UP_WORKTREE
             ]));
+        assert!(!a.iter().any(|x| x == crate::bridge::FOLLOW_UP_WORKTREE));
+    }
+
+    #[tokio::test]
+    async fn a_rule_can_keep_the_project_chat_from_following_up() {
+        let dir = std::env::temp_dir().join(format!("agentex-deny-claude-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (main_dir, _) = crate::worktree::task_fixture(&dir);
+        let claude = crate::config::ProviderConfig::new(
+            "claude-code",
+            crate::config::ApiKind::ClaudeCode,
+            "claude",
+            "opus",
+        );
+        let mut local = Agent::new(claude, main_dir);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let req = json!({
+            "tool_name": crate::bridge::FOLLOW_UP_WORKTREE,
+            "tool_use_id": "t1",
+            "input": { "issue": 1, "instruction": "Merge main" },
+        });
+        for mode in [Mode::Default, Mode::Plan, Mode::Bypass] {
+            for (deny, answer) in [(&[][..], "allow"), (&["follow_up_worktree"][..], "deny")] {
+                local.set_mode(mode);
+                local.permissions =
+                    crate::permissions::Permissions::from_lists(&[], deny, &[]).unwrap();
+                let said = local
+                    .claude_permission(&req, &tx, &CancellationToken::new())
+                    .await;
+                assert_eq!(said["behavior"], answer, "{mode:?}: {said}");
+            }
+        }
+        // No card in any of them.
+        assert!(rx.try_recv().is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

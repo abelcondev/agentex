@@ -1399,7 +1399,8 @@ impl AgentexApp {
             AgentEvent::FollowupSent { id, text, guided } => {
                 self.follow_up_sent(&text);
                 if let Some(conv) = self.conversations.get_mut(&token) {
-                    conv.answering = false;
+                    // A guide joins a turn that may have answered already.
+                    conv.answering &= guided;
                     // The work so far was for the message before; what
                     // follows counts for this one.
                     if guided && let Some(started) = conv.turn_started {

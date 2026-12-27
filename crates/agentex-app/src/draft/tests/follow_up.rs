@@ -443,6 +443,12 @@ fn a_message_edited_or_sent_since_the_stop_asks_again(cx: &mut TestAppContext) {
                 guided: false,
             },
             AgentEvent::TextDelta("Merging".into()),
+            // The user's own word joins that turn.
+            AgentEvent::FollowupSent {
+                id: 999,
+                text: "Use tabs".into(),
+                guided: true,
+            },
             AgentEvent::FollowupUnfinished {
                 text,
                 why: agentex_core::Unfinished::Failed,

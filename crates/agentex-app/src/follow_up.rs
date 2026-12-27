@@ -266,13 +266,32 @@ struct Task {
 }
 
 impl Task {
+    /// The issue it is listed with, as everywhere in the app.
     fn issue(&self) -> Option<u64> {
-        sidebar::issue_number("", &self.branch).or_else(|| sidebar::issue_number(&self.title, ""))
+        sidebar::issue_number(&self.title, &self.branch)
+    }
+
+    /// The issues it may work on: one when that is sure. A branch ends with
+    /// its issue, and with a number more when that name was taken
+    /// (`login-12-2`).
+    fn issues(&self) -> Vec<u64> {
+        let mut found: Vec<u64> = self
+            .branch
+            .rsplit('-')
+            .map_while(|part| part.parse().ok())
+            .collect();
+        if let Some(n) = sidebar::issue_number(&self.title, "") {
+            if found.contains(&n) {
+                return vec![n];
+            }
+            found.push(n);
+        }
+        found
     }
 
     /// Whether what the call gives is true of this chat; `None` when it may
-    /// be: its branch names one issue and its title another, and nothing
-    /// else in the call tells.
+    /// be: its branch and title name several issues, and nothing else in the
+    /// call tells.
     fn fits(&self, target: &Target) -> Option<bool> {
         if target.task.as_ref().is_some_and(|t| *t != self.id)
             || target.branch.as_ref().is_some_and(|b| *b != self.branch)
@@ -282,15 +301,12 @@ impl Task {
         let Some(n) = target.issue else {
             return Some(true);
         };
-        let named = [
-            sidebar::issue_number("", &self.branch),
-            sidebar::issue_number(&self.title, ""),
-        ];
-        if !named.contains(&Some(n)) {
+        let issues = self.issues();
+        if !issues.contains(&n) {
             return Some(false);
         }
         let pinned = target.task.is_some() || target.branch.is_some();
-        (pinned || named.iter().flatten().all(|i| *i == n)).then_some(true)
+        (pinned || issues.len() == 1).then_some(true)
     }
 
     fn describe(&self) -> String {
@@ -881,6 +897,9 @@ mod tests {
             task("c", "Like #12, but for docs", "docs-14"),
             task("d", "One try", "twice-15"),
             task("e", "Another try", "again-15"),
+            // The branch's name was taken.
+            task("g", "Fix the cache (#17)", "cache-17-2"),
+            task("h", "No number", "menu-18-3"),
         ];
         let old = [task("f", "Old", "old-16")];
         let by = |t: &Target| pick(t, &tasks, &old).map(|t| t.id.as_str());
@@ -889,6 +908,11 @@ mod tests {
         assert_eq!(by(&issue(12)), Err(Miss::Several));
         assert_eq!(by(&issue(14)), Err(Miss::Several));
         assert_eq!(by(&issue(15)), Err(Miss::Several));
+        assert_eq!(by(&issue(17)), Ok("g"));
+        assert_eq!(tasks[5].issue(), Some(17));
+        assert_eq!(by(&issue(2)), Err(Miss::Unknown));
+        assert_eq!(by(&issue(18)), Err(Miss::Several));
+        assert_eq!(by(&issue(3)), Err(Miss::Several));
         assert_eq!(by(&issue(16)), Err(Miss::Archived));
         assert_eq!(by(&issue(99)), Err(Miss::Unknown));
         let branch = |b: &str| Target {
