@@ -797,7 +797,7 @@ fn unwrapped(part: &str) -> Vec<String> {
 /// words joined by single spaces (quotes removed). `None` when the command
 /// redirects, substitutes, expands variables or is otherwise too complex to
 /// be sure what runs; `2>&1` and the like are fine.
-fn split_command(cmd: &str) -> Option<Vec<String>> {
+pub(crate) fn split_command(cmd: &str) -> Option<Vec<String>> {
     let mut parts = Vec::new();
     let mut words: Vec<String> = Vec::new();
     let mut word = String::new();

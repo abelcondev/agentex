@@ -61,6 +61,7 @@ fn exits_by_itself(name: &str, ending: &str, limit: Duration) {
         .current_dir(&dir)
         .env("AGENTEX_CONFIG_DIR", dir.join("config"))
         .env("AGENTEX_DATA_DIR", dir.join("data"))
+        .env("AGENTEX_EGO_BROWSER", "")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

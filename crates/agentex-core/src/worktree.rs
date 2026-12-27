@@ -181,6 +181,15 @@ impl Repo {
     }
 }
 
+/// The name of the project holding `cwd`: its main checkout's folder, also
+/// from inside a linked worktree; outside git, the folder's own.
+pub fn project_name(cwd: &Path) -> String {
+    Repo::of(cwd).map(|r| r.name()).unwrap_or_else(|_| {
+        cwd.file_name()
+            .map_or_else(|| "project".into(), |n| n.to_string_lossy().into_owned())
+    })
+}
+
 /// The checkout the repository holding `cwd` was cloned to (the bare
 /// repository when there is none), also from inside a linked worktree.
 pub fn main_checkout(cwd: &Path) -> Result<PathBuf, String> {
@@ -872,7 +881,7 @@ pub struct Ended {
 /// Removes the worktree `check` describes and deletes its branch when
 /// [`EndCheck::branch_to_delete`] says so. Refuses when the worktree changed
 /// since the check (a new commit, a new change), and with risks unless
-/// `force`, which discards them.
+/// `force`, which discards them. A browser space its chat left is closed.
 pub fn end(check: &EndCheck, force: bool) -> Result<Ended, String> {
     let changed = || {
         format!(
@@ -904,6 +913,13 @@ pub fn end(check: &EndCheck, force: bool) -> Result<Ended, String> {
     }
     args.push(&path);
     repo.git(&args)?;
+    if let Some(branch) = check.branch.as_deref().filter(|_| check.task) {
+        let project = Repo {
+            git_dir: check.git_dir.clone(),
+            main: (check.main != check.git_dir).then(|| check.main.clone()),
+        };
+        crate::browser::close_space(&crate::browser::worktree_space(&project.name(), branch));
+    }
     let mut out = Ended {
         deleted_branch: None,
         kept_branch: None,

@@ -165,6 +165,8 @@ struct FileConfig {
     #[serde(default)]
     followup: Followup,
     memory: Option<bool>,
+    /// See [`browser_enabled`].
+    browser: Option<bool>,
     #[serde(default)]
     appearance: Appearance,
     check_updates: Option<bool>,
@@ -483,6 +485,19 @@ pub fn worktrees_dir() -> Option<PathBuf> {
     }
 }
 
+/// Whether agents may use the browser ([`crate::browser`]) when it is
+/// installed: `browser` in the config file, on unless it is `false`.
+pub fn browser_enabled() -> bool {
+    browser_enabled_in(&config_path())
+}
+
+fn browser_enabled_in(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| toml::from_str::<FileConfig>(&text).ok()?.browser)
+        .unwrap_or(true)
+}
+
 /// Whether `name` is a built-in preset.
 pub fn is_preset(name: &str) -> bool {
     presets().iter().any(|p| p.name == name)
@@ -572,6 +587,11 @@ impl Config {
         let mut doc = read_doc(&path)?;
         doc["memory"] = toml_edit::value(on);
         write_doc(&path, &doc)
+    }
+
+    /// Writes `browser = <on>` to the config file, keeping the rest.
+    pub fn save_browser(on: bool) -> Result<()> {
+        save_browser_to(&config_path(), on)
     }
 
     /// Writes `check_updates = <on>` to the config file, keeping the rest.
@@ -814,6 +834,12 @@ impl ProviderConfig {
 
 fn config_path() -> PathBuf {
     config_dir().join("config.toml")
+}
+
+fn save_browser_to(path: &Path, on: bool) -> Result<()> {
+    let mut doc = read_doc(path)?;
+    doc["browser"] = toml_edit::value(on);
+    write_doc(path, &doc)
 }
 
 fn save_sounds_to(path: &Path, sounds: &Sounds) -> Result<()> {
@@ -1184,6 +1210,21 @@ mod tests {
         let file: FileConfig = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(file.default.as_deref(), Some("x"));
         assert_eq!(file.providers["x"].base_url, "http://h");
+    }
+
+    #[test]
+    fn the_browser_is_on_until_turned_off() {
+        let path = tmp("browser");
+        let _ = std::fs::remove_file(&path);
+        assert!(browser_enabled_in(&path));
+        std::fs::write(&path, "# mine\nmemory = false\n").unwrap();
+        assert!(browser_enabled_in(&path));
+        save_browser_to(&path, false).unwrap();
+        assert!(!browser_enabled_in(&path));
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "# mine\nmemory = false\nbrowser = false\n");
+        save_browser_to(&path, true).unwrap();
+        assert!(browser_enabled_in(&path));
     }
 
     #[test]

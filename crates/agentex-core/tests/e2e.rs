@@ -378,6 +378,8 @@ fn isolate_sessions() {
         unsafe {
             std::env::set_var("AGENTEX_DATA_DIR", dir);
             std::env::set_var("AGENTEX_CONFIG_DIR", config);
+            // Nor the user's browser.
+            std::env::set_var("AGENTEX_EGO_BROWSER", "");
         }
     });
 }
@@ -7169,6 +7171,8 @@ async fn codex_signed_out_and_model_list() {
 
 #[path = "e2e/becomes_local.rs"]
 mod becomes_local;
+#[path = "e2e/browser.rs"]
+mod browser;
 #[path = "e2e/engine_behavior.rs"]
 mod engine_behavior;
 #[path = "e2e/full_access.rs"]

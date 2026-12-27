@@ -10,13 +10,10 @@
 //!   dirs = ["~/code/my-plugin"]
 //!   ```
 //!
-//! - and each folder in `~/.config/agentex/plugins/`;
-//! - and the built-in plugins, which ship with agentex (see [`BUILTINS`]):
-//!   written to `<data>/plugins/builtin/<name>/` and named `<name>@builtin`.
-//!   They are off until the user turns them on.
+//! - and each folder in `~/.config/agentex/plugins/`.
 //!
-//! A local plugin's id is `<name>@inline`, as ZCode names them. Local plugins
-//! are on by default; `/plugins disable <id>` writes
+//! A plugin's id is `<name>@inline`, as ZCode names them. Plugins are on by
+//! default; `/plugins disable <id>` writes
 //! `[plugins.enabled_plugins] "<id>" = false`, and `[plugins] enabled =
 //! false` turns them all off. Changes apply to new sessions.
 //!
@@ -54,116 +51,19 @@ pub const MANIFESTS: &[&str] = &[
 ];
 /// The marketplace of local plugins, as ZCode calls it.
 pub const MARKETPLACE: &str = "inline";
-/// The marketplace of the plugins that ship with agentex.
-pub const BUILTIN: &str = "builtin";
+/// The plugins older versions shipped with agentex, written to
+/// `<data>/plugins/builtin/<name>/`: [`crate::browser`] replaced them.
+const OLD_BUILTINS: [&str; 2] = ["agent-browser", "chrome-devtools"];
 
-/// A file of a built-in plugin.
-struct File {
-    /// Its path in the plugin.
-    path: &'static str,
-    text: &'static str,
-    executable: bool,
-}
-
-macro_rules! file {
-    ($plugin:literal, $path:literal) => {
-        file!($plugin, $path, false)
-    };
-    ($plugin:literal, $path:literal, $exec:expr) => {
-        File {
-            path: $path,
-            text: include_str!(concat!("../plugins/", $plugin, "/", $path)),
-            executable: $exec,
-        }
-    };
-}
-
-/// The plugins that ship with agentex, by name.
-const BUILTINS: &[(&str, &[File])] = &[
-    (
-        "chrome-devtools",
-        &[
-            file!("chrome-devtools", ".claude-plugin/plugin.json"),
-            file!("chrome-devtools", ".mcp.json"),
-            file!("chrome-devtools", "scripts/start.sh", true),
-            file!("chrome-devtools", "scripts/chrome.sh", true),
-            file!("chrome-devtools", "skills/verify-web-ui/SKILL.md"),
-        ],
-    ),
-    (
-        "agent-browser",
-        &[
-            file!("agent-browser", ".claude-plugin/plugin.json"),
-            file!("agent-browser", "skills/browse-web-app/SKILL.md"),
-        ],
-    ),
-];
-
-/// Where the built-in plugins are written.
-fn builtin_dir() -> PathBuf {
-    crate::session::data_dir().join("plugins").join(BUILTIN)
-}
-
-/// Writes each built-in plugin to `dir/<name>/` unless it is there as it
-/// ships (a changed one is written anew, so no stale file stays); their
-/// folders. Sessions and threads may discover plugins at the same time: one
-/// thread of a process writes at a time, and a plugin is written to a
-/// folder of its own and then renamed into place, so another process never
-/// sees half of one.
-fn install_builtins(dir: &Path, warnings: &mut Vec<String>) -> Vec<PathBuf> {
-    static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
-    let mut roots = Vec::new();
-    for (name, files) in BUILTINS {
-        let root = dir.join(name);
-        let current = |root: &Path| {
-            files
-                .iter()
-                .all(|f| std::fs::read_to_string(root.join(f.path)).is_ok_and(|t| t == f.text))
-        };
-        if !current(&root)
-            && let Err(e) = write_builtin(dir, name, files)
-            && !current(&root)
-        {
-            warnings.push(format!("built-in plugin {name}: {}: {e}", root.display()));
-            continue;
-        }
-        roots.push(root);
+/// Removes from `dir` (`<data>/plugins/builtin`) what older versions wrote
+/// there, and `dir` once empty.
+fn remove_old_builtins(dir: &Path) {
+    for name in OLD_BUILTINS {
+        let _ = std::fs::remove_dir_all(dir.join(name));
     }
-    roots
+    let _ = std::fs::remove_dir(dir);
 }
 
-/// Writes built-in plugin `name` to a scratch folder in `dir`, then puts it
-/// in place of `dir/<name>`.
-fn write_builtin(dir: &Path, name: &str, files: &[File]) -> std::io::Result<()> {
-    let tag = format!("{}-{:?}", std::process::id(), std::thread::current().id())
-        .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "");
-    let fresh = dir.join(format!(".{name}.new-{tag}"));
-    let old = dir.join(format!(".{name}.old-{tag}"));
-    let _ = std::fs::remove_dir_all(&fresh);
-    for f in files {
-        let path = fresh.join(f.path);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&path, f.text)?;
-        #[cfg(unix)]
-        if f.executable {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
-        }
-    }
-    let root = dir.join(name);
-    if root.exists() {
-        std::fs::rename(&root, &old)?;
-    }
-    let placed = std::fs::rename(&fresh, &root);
-    let _ = std::fs::remove_dir_all(&old);
-    if placed.is_err() {
-        let _ = std::fs::remove_dir_all(&fresh);
-    }
-    placed
-}
 /// Manifest components ZCode reports but does not run.
 const UNSUPPORTED: &[&str] = &["channels", "lspServers", "outputStyles", "settings"];
 pub const USAGE: &str = "Usage: /plugins [list|enable <plugin>|disable <plugin>]";
@@ -180,14 +80,12 @@ pub struct Plugin {
     pub manifest_path: PathBuf,
     pub manifest: Value,
     pub enabled: bool,
-    /// It ships with agentex.
-    pub builtin: bool,
 }
 
 /// The plugins of the user's config, enabled or not.
 #[derive(Debug, Default)]
 pub struct Plugins {
-    /// Built-ins first, then by id.
+    /// By id.
     pub plugins: Vec<Plugin>,
     /// Plugins that could not be loaded, and why.
     pub warnings: Vec<String>,
@@ -285,38 +183,15 @@ pub fn set_plugin_enabled(key: &str, on: bool) -> Result<String> {
 
 /// The plugins of the user's config.
 pub fn discover() -> Plugins {
+    remove_old_builtins(&crate::session::data_dir().join("plugins").join("builtin"));
     discover_in(&crate::config::config_dir())
 }
 
 pub(crate) fn discover_in(config_dir: &Path) -> Plugins {
-    // Unit tests leave the built-ins out, so they see only their own.
-    let builtins = (!cfg!(test)).then(builtin_dir);
-    discover_from(config_dir, builtins.as_deref())
-}
-
-/// The plugins of `config_dir`'s config, and the built-ins written to
-/// `builtins`.
-fn discover_from(config_dir: &Path, builtins: Option<&Path>) -> Plugins {
     let mut out = Plugins::default();
     let settings = settings(config_dir, &mut out.warnings);
     if !settings.enabled {
         return out;
-    }
-    if let Some(dir) = builtins {
-        for root in install_builtins(dir, &mut out.warnings) {
-            let manifest_path = MANIFESTS.iter().map(|m| root.join(m)).find(|p| p.is_file());
-            match manifest_path.map(|m| load(&root, &m, BUILTIN)) {
-                Some(Ok(mut p)) => {
-                    p.enabled = settings.switches.get(&p.id).copied().unwrap_or(false);
-                    p.builtin = true;
-                    out.plugins.push(p);
-                }
-                Some(Err(e)) => out.warnings.push(format!("{}: {e:#}", root.display())),
-                None => out
-                    .warnings
-                    .push(format!("{}: no plugin manifest", root.display())),
-            }
-        }
     }
     let mut roots: Vec<(PathBuf, bool)> = settings.dirs.iter().map(|d| (d.clone(), true)).collect();
     if let Ok(entries) = std::fs::read_dir(config_dir.join("plugins")) {
@@ -351,7 +226,7 @@ fn discover_from(config_dir: &Path, builtins: Option<&Path>) -> Plugins {
             ));
             continue;
         };
-        match load(&root, &manifest_path, MARKETPLACE) {
+        match load(&root, &manifest_path) {
             Ok(mut p) => {
                 if out.plugins.iter().any(|q| q.id == p.id) {
                     out.warnings.push(format!(
@@ -369,9 +244,7 @@ fn discover_from(config_dir: &Path, builtins: Option<&Path>) -> Plugins {
                 .push(format!("{}: {e:#}", manifest_path.display())),
         }
     }
-    // Built-ins first, then by id.
-    out.plugins
-        .sort_by(|a, b| b.builtin.cmp(&a.builtin).then_with(|| a.id.cmp(&b.id)));
+    out.plugins.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
@@ -384,7 +257,7 @@ fn valid_name(name: &str) -> bool {
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c))
 }
 
-fn load(root: &Path, manifest_path: &Path, marketplace: &str) -> Result<Plugin> {
+fn load(root: &Path, manifest_path: &Path) -> Result<Plugin> {
     let text = std::fs::read_to_string(manifest_path)?;
     let manifest: Value = serde_json::from_str(&text).map_err(|e| anyhow!("invalid JSON: {e}"))?;
     if !manifest.is_object() {
@@ -395,7 +268,7 @@ fn load(root: &Path, manifest_path: &Path, marketplace: &str) -> Result<Plugin> 
         bail!("invalid plugin name `{name}` (lowercase letters, digits, `.`, `_` and `-`)");
     }
     Ok(Plugin {
-        id: format!("{name}@{marketplace}"),
+        id: format!("{name}@{MARKETPLACE}"),
         version: manifest["version"].as_str().unwrap_or("0.0.0").to_string(),
         description: manifest["description"]
             .as_str()
@@ -407,7 +280,6 @@ fn load(root: &Path, manifest_path: &Path, marketplace: &str) -> Result<Plugin> 
         manifest_path: manifest_path.to_path_buf(),
         manifest,
         enabled: true,
-        builtin: false,
     })
 }
 
@@ -978,96 +850,37 @@ mod tests {
     }
 
     #[test]
-    fn built_ins_are_written_off_by_default_and_kept_current() {
-        let dir = tmp("builtin");
+    fn old_built_ins_are_removed_and_their_switches_ignored() {
+        let dir = tmp("old-builtin");
         let config = dir.join("config");
-        let builtins = dir.join("builtin");
-        // A user plugin that sorts before both built-ins by name.
-        write(
-            &config.join("plugins/aaa-user/.claude-plugin/plugin.json"),
-            r#"{"name":"aaa-user"}"#,
-        );
-        let plugins = discover_from(&config, Some(&builtins));
-        let p = plugins.find("chrome-devtools").unwrap();
-        assert_eq!(p.id, "chrome-devtools@builtin");
-        assert!(p.builtin && !p.enabled);
-        let ids: Vec<_> = plugins.plugins.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "agent-browser@builtin",
-                "chrome-devtools@builtin",
-                "aaa-user@inline"
-            ],
-            "built-ins come first, then the others"
-        );
-        let start = builtins.join("chrome-devtools/scripts/start.sh");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&start).unwrap().permissions().mode();
-            assert_eq!(mode & 0o111, 0o111, "scripts are executable");
+        let builtins = dir.join("data/plugins/builtin");
+        for name in OLD_BUILTINS {
+            write(
+                &builtins.join(name).join(".claude-plugin/plugin.json"),
+                "{}",
+            );
         }
-        let servers = p.mcp_servers(&dir, &mut Vec::new());
-        let server = &servers["plugin:chrome-devtools:chrome-devtools"];
-        assert_eq!(server.command, "sh");
-        assert_eq!(server.args, [start.display().to_string()]);
+        write(&builtins.join("mine/notes.txt"), "kept");
+        remove_old_builtins(&builtins);
+        assert!(OLD_BUILTINS.iter().all(|n| !builtins.join(n).exists()));
+        assert!(builtins.join("mine/notes.txt").exists());
+        std::fs::remove_dir_all(builtins.join("mine")).unwrap();
+        remove_old_builtins(&builtins);
+        assert!(!builtins.exists() && dir.join("data/plugins").exists());
 
-        // A changed or extra file goes; the plugin is written as it ships.
-        std::fs::write(&start, "changed").unwrap();
-        write(&builtins.join("chrome-devtools/stale.txt"), "old");
-        discover_from(&config, Some(&builtins));
-        assert!(
-            std::fs::read_to_string(&start)
-                .unwrap()
-                .contains("chrome-devtools-mcp")
+        // The user's own plugin of the same name isn't the old one.
+        write(
+            &config.join("plugins/chrome-devtools/.claude-plugin/plugin.json"),
+            r#"{"name":"chrome-devtools"}"#,
         );
-        assert!(!builtins.join("chrome-devtools/stale.txt").exists());
-
-        // The browser CLI plugin is a skill only: no server, off by default.
-        let ab = plugins.find("agent-browser").unwrap();
-        assert!(ab.builtin && !ab.enabled);
-        assert!(ab.mcp_servers(&dir, &mut Vec::new()).is_empty());
-        assert!(
-            builtins
-                .join("agent-browser/skills/browse-web-app/SKILL.md")
-                .exists()
-        );
-
-        // Turned on in the config.
         write(
             &config.join("config.toml"),
-            "[plugins.enabled_plugins]\n\"chrome-devtools@builtin\" = true\n",
+            "[plugins.enabled_plugins]\n\"chrome-devtools@builtin\" = false\n\"agent-browser@builtin\" = true\n",
         );
-        let plugins = discover_from(&config, Some(&builtins));
-        assert!(plugins.find("chrome-devtools@builtin").unwrap().enabled);
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn built_ins_written_by_many_threads_at_once() {
-        let dir = tmp("builtin-race");
-        let config = dir.join("config");
-        let builtins = dir.join("builtin");
-        let runs: Vec<_> = (0..16)
-            .map(|_| {
-                let (config, builtins) = (config.clone(), builtins.clone());
-                std::thread::spawn(move || discover_from(&config, Some(&builtins)))
-            })
-            .collect();
-        for run in runs {
-            let plugins = run.join().unwrap();
-            assert!(plugins.warnings.is_empty(), "{:?}", plugins.warnings);
-            assert!(plugins.find("chrome-devtools@builtin").is_some());
-            assert!(plugins.find("agent-browser@builtin").is_some());
-        }
-        // Only the plugins are left: no scratch folders.
-        let mut names: Vec<String> = std::fs::read_dir(&builtins)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        assert_eq!(names, ["agent-browser", "chrome-devtools"]);
+        let plugins = discover_in(&config);
+        assert!(plugins.warnings.is_empty(), "{:?}", plugins.warnings);
+        let ids: Vec<_> = plugins.enabled().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["chrome-devtools@inline"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentex_core::{
-    Config, Mode, ProviderConfig,
+    Config, Mode, ProviderConfig, browser,
     config::{self, Appearance, Sounds},
     hooks::{Hook, Hooks},
     mcp::{Mcp, ServerConfig, ServerState},
@@ -46,6 +46,7 @@ pub enum Section {
     Skills,
     Hooks,
     Memory,
+    Browser,
     Notifications,
     Appearance,
     About,
@@ -78,6 +79,7 @@ impl Group {
                 Section::Providers,
                 Section::Skills,
                 Section::Memory,
+                Section::Browser,
                 Section::Mcp,
                 Section::Plugins,
             ],
@@ -97,6 +99,7 @@ impl Section {
             Section::Skills => "Skills",
             Section::Hooks => "Hooks",
             Section::Memory => "Memory",
+            Section::Browser => "Browser",
             Section::Notifications => "Notifications",
             Section::Appearance => "Appearance",
             Section::About => "About",
@@ -112,6 +115,7 @@ impl Section {
             Section::Skills => Lucide::Sparkles,
             Section::Hooks => Lucide::Webhook,
             Section::Memory => Lucide::Brain,
+            Section::Browser => Lucide::Globe,
             Section::Notifications => Lucide::Bell,
             Section::Appearance => Lucide::Palette,
             Section::About => Lucide::Info,
@@ -128,12 +132,15 @@ impl Section {
             }
             Section::Mcp => "Model Context Protocol servers whose tools the agent can use.",
             Section::Plugins => {
-                "Plugins bundle skills, commands, hooks and MCP servers. Built-in ones ship with agentex and start off. Changes apply to new sessions."
+                "Plugins bundle skills, commands, hooks and MCP servers. Changes apply to new sessions."
             }
             Section::Skills => "Instructions the agent loads when a task calls for them.",
             Section::Hooks => "Commands that run on agent events, such as before a tool call.",
             Section::Memory => {
                 "Facts the agent saves about this project and loads into every session."
+            }
+            Section::Browser => {
+                "A real browser for every agent, through ego lite: to test web apps and read pages that need one."
             }
             Section::Notifications => {
                 "Sounds for tasks that finish, fail or need your approval while you look elsewhere."
@@ -230,6 +237,9 @@ pub struct SettingsView {
     default_mode: Mode,
     appearance: Appearance,
     memory_on: bool,
+    browser_on: bool,
+    /// What is installed; `None` while it is looked up.
+    browser: Option<browser::Status>,
     sounds: Sounds,
     /// The macOS system sounds, to pick from.
     system_sounds: Vec<String>,
@@ -286,6 +296,8 @@ impl SettingsView {
             default_mode,
             appearance,
             memory_on,
+            browser_on: browser::enabled(),
+            browser: None,
             sounds,
             system_sounds: notify::system_sounds(),
             mcp,
@@ -316,7 +328,25 @@ impl SettingsView {
         self.section = section;
         self.message = None;
         self.reload(cx);
+        if section == Section::Browser {
+            self.check_browser(cx);
+        }
         cx.notify();
+    }
+
+    /// Looks at the browser off the main thread: it runs the CLI.
+    fn check_browser(&mut self, cx: &mut Context<Self>) {
+        self.browser = None;
+        self.browser_on = browser::enabled();
+        let look = cx.background_spawn(async { browser::status() });
+        cx.spawn(async move |this, cx| {
+            let status = look.await;
+            let _ = this.update(cx, |this, cx| {
+                this.browser = Some(status);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The config file a scope's settings live in.
@@ -398,6 +428,17 @@ impl SettingsView {
             }
             Err(e) => self.message = Some((format!("{e:#}"), true)),
         }
+        cx.notify();
+    }
+
+    fn set_browser(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.message = Some(match Config::save_browser(on) {
+            Ok(()) => {
+                self.browser_on = on;
+                ("Applies from each chat's next message.".into(), false)
+            }
+            Err(e) => (format!("{e:#}"), true),
+        });
         cx.notify();
     }
 
@@ -856,16 +897,11 @@ impl SettingsView {
 
     fn render_plugins(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let plugins = &self.data.plugins;
-        let (builtin, installed): (Vec<_>, Vec<_>) = plugins
-            .plugins
-            .iter()
-            .enumerate()
-            .partition(|(_, p)| p.builtin);
-        let list = |items: Vec<(usize, &plugins::Plugin)>, cx: &mut Context<Self>| {
-            card(p).children(items.into_iter().enumerate().map(|(row_ix, (ix, plugin))| {
+        let list = |cx: &mut Context<Self>| {
+            card(p).children(plugins.plugins.iter().enumerate().map(|(ix, plugin)| {
                 let id = plugin.id.clone();
                 let on = plugin.enabled;
-                row(("plugin", ix), row_ix, p)
+                row(("plugin", ix), ix, p)
                     .child(
                         v_flex()
                             .flex_1()
@@ -881,9 +917,7 @@ impl SettingsView {
                             .children(plugin.description.clone().map(|d| {
                                 div().text_xs().text_color(p.muted).line_clamp(2).child(d)
                             }))
-                            .when(!plugin.builtin, |d| {
-                                d.child(mono_line(home_relative(&plugin.root), p, &self.mono))
-                            }),
+                            .child(mono_line(home_relative(&plugin.root), p, &self.mono)),
                     )
                     .child(
                         Switch::new(("plugin-switch", ix))
@@ -895,16 +929,15 @@ impl SettingsView {
                     )
             }))
         };
-        let installed_list: AnyElement = if installed.is_empty() {
+        let installed_list: AnyElement = if plugins.plugins.is_empty() {
             empty(
                 "No plugins. Put a plugin folder in ~/.config/agentex/plugins/ or list it in [plugins] dirs.",
                 p,
             )
             .into_any_element()
         } else {
-            list(installed, cx).into_any_element()
+            list(cx).into_any_element()
         };
-        let builtin_list = (!builtin.is_empty()).then(|| list(builtin, cx));
         v_flex()
             .gap_2()
             .children(
@@ -913,11 +946,6 @@ impl SettingsView {
                     .iter()
                     .map(|w| error_text(w, p).into_any_element()),
             )
-            .when_some(builtin_list, |d, l| {
-                d.child(subheading("Built-in", None, p))
-                    .child(l)
-                    .child(div().h_2())
-            })
             .child(subheading("Installed", Some(user_file()), p))
             .child(installed_list)
             .into_any_element()
@@ -1163,6 +1191,82 @@ impl SettingsView {
                     )
                     .child(mono_line(home_relative(&root), p, &self.mono))
                     .child(files),
+            )
+            .into_any_element()
+    }
+
+    /// ego lite's status, a way to get or open it, and the switch.
+    fn render_browser(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.browser.as_ref().map(|b| &b.state);
+        let ready = matches!(state, Some(browser::State::Ready { .. }));
+        let status = match state {
+            None => "Checking…".to_string(),
+            Some(browser::State::NotInstalled) => {
+                "Not installed. Download it, open it and finish its setup.".into()
+            }
+            Some(browser::State::SetupUnfinished) => {
+                "Setup not finished. Open ego lite and follow its steps.".into()
+            }
+            Some(browser::State::Ready { version, .. }) => format!("Ready, version {version}."),
+        };
+        let button = Button::new("browser-open").outline().small();
+        let button = match self.browser.as_ref().map(|b| b.app.clone()) {
+            None => None,
+            Some(Some(app)) => Some(
+                button
+                    .label("Open ego lite")
+                    .on_click(move |_, _, cx| cx.open_with_system(&app)),
+            ),
+            Some(None) => Some(
+                button
+                    .label("Download")
+                    .on_click(|_, _, cx| cx.open_url(browser::DOWNLOAD_URL)),
+            ),
+        };
+        card(p)
+            .child(
+                row("browser-status", 0, p)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().child("ego lite"))
+                            .child(div().text_xs().text_color(p.muted).child(status)),
+                    )
+                    .child(
+                        Button::new("browser-check")
+                            .ghost()
+                            .small()
+                            .label("Check again")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.check_browser(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .children(button),
+            )
+            .child(
+                row("browser-switch-row", 1, p)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().child("Let agents use the browser"))
+                            .child(div().text_xs().text_color(p.muted).child(
+                                "They work in an \"agentex\" profile without your accounts, unless you ask for another. \
+                                 Outside Full access, each script asks first. Codex can use it only in Full access. \
+                                 Project chat can't while its local checkout is protected.",
+                            )),
+                    )
+                    .child(
+                        Switch::new("browser-switch")
+                            .checked(ready && self.browser_on)
+                            .disabled(!ready)
+                            .small()
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.set_browser(*checked, cx)
+                            })),
+                    ),
             )
             .into_any_element()
     }
@@ -1503,6 +1607,7 @@ impl Render for SettingsView {
             Section::Skills => self.render_skills(&p),
             Section::Hooks => self.render_hooks(&p, cx),
             Section::Memory => self.render_memory(&p, cx),
+            Section::Browser => self.render_browser(&p, cx),
             Section::Notifications => self.render_notifications(&p, cx),
             Section::Appearance => self.render_appearance(&p, cx),
             Section::About => self.render_about(&p, cx),

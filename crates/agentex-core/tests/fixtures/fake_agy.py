@@ -14,6 +14,7 @@ What a prompt does depends on its text:
 - anything else: a thought, text, and `run_command rm -rf build`, asking
   first; the result says whether it ran.
 - `push`: a destructive `git push --force origin main`, asking first.
+- `run:<command>`: that command, asking first (nothing runs).
 - `edit`: an `edit_file` of `notes.txt`, asking first.
 - `steps`: an `edit`, then, at each `<system-reminder>`, the next step: another
   `edit`, then `ls`. A refused call ends the prompt, as in the real CLI.
@@ -173,6 +174,9 @@ while True:
                 {"content": "paint", "status": "pending", "priority": "medium"}]})
             mode = "plan"
             update(sid, {"sessionUpdate": "current_mode_update", "currentModeId": "plan"})
+            answer(rid)
+        elif text.startswith("run:"):
+            command(sid, turns, text.splitlines()[0][4:])
             answer(rid)
         elif text.startswith("push"):
             command(sid, turns, "git push --force origin main")

@@ -405,6 +405,13 @@ pub struct Agent {
     pub(crate) retell_full_access: bool,
     /// The same for the local chat's rules; see [`Agent::local_news`].
     retell_local: bool,
+    /// How this chat uses the browser ([`crate::browser`]), when it can;
+    /// looked up at each prompt ([`Self::sync_browser`]).
+    browser: Option<String>,
+    /// The browser this session gets instead of the user's.
+    browser_setup: Option<crate::browser::Setup>,
+    /// The same as [`Self::retell_full_access`] for the browser.
+    retell_browser: bool,
     /// Whether a UserPromptSubmit hook blocked the last prompt.
     prompt_blocked: bool,
     /// Messages the user sent during the turn; they join it as guides.
@@ -525,6 +532,9 @@ impl Agent {
             update_reminder: None,
             retell_full_access: false,
             retell_local: false,
+            browser: None,
+            browser_setup: None,
+            retell_browser: false,
             prompt_blocked: false,
             inbox: None,
             memory: None,
@@ -969,6 +979,7 @@ impl Agent {
             self.update_reminder = Some(r);
         }
         self.sync_checkout().await;
+        self.sync_browser().await;
         if self.provider.api == crate::config::ApiKind::ClaudeCode {
             return self.run_claude_code(prompt, images, tx, cancel).await;
         }
@@ -1198,6 +1209,10 @@ impl Agent {
         if let Some(text) = self.local_news(false, false) {
             self.add_reminder(text);
         }
+        self.retell_browser = false;
+        if let Some(text) = self.browser_news(false) {
+            self.add_reminder(text);
+        }
     }
 
     /// Why the prompt's turn that just ended didn't finish, if so.
@@ -1339,11 +1354,49 @@ impl Agent {
         news
     }
 
+    /// Gives the session this browser rather than the user's (for tests and
+    /// embedders).
+    pub fn with_browser(mut self, setup: crate::browser::Setup) -> Self {
+        self.browser_setup = Some(setup);
+        self
+    }
+
+    /// Looks up, as a prompt starts, whether this chat can use the browser
+    /// and in which space. Project chat can't while its checkout is
+    /// protected ([`Self::local_verdict`]), so it isn't told.
+    async fn sync_browser(&mut self) {
+        self.browser = None;
+        if self.local_read_only() {
+            return;
+        }
+        let (cwd, id) = (self.cwd.clone(), self.session_id.clone());
+        let setup = self.browser_setup.clone();
+        let look = move || crate::browser::section_for(setup, &cwd, &id);
+        self.browser = tokio::task::spawn_blocking(look).await.unwrap_or(None);
+    }
+
+    /// The reminder the model needs about the browser, if what it was told
+    /// changed. Like [`Self::local_news`], it goes in the history once sent.
+    /// `fresh`: the engine's conversation is a new one.
+    fn browser_news(&self, fresh: bool) -> Option<String> {
+        let told = crate::browser::announced(self.user_texts());
+        let told = told.filter(|_| !fresh && !self.retell_browser);
+        crate::browser::news(self.browser.as_deref(), told)
+    }
+
+    /// [`Self::browser_news`] for an engine's next prompt.
+    pub(crate) fn take_browser_news(&mut self) -> Option<String> {
+        let news = self.browser_news(self.claude_lacks_history());
+        self.retell_browser = false;
+        news
+    }
+
     /// The engine may have lost what it was told in reminders: it hears the
     /// ones that still hold again.
     pub(crate) fn retell_reminders(&mut self) {
         self.retell_full_access = true;
         self.retell_local = true;
+        self.retell_browser = true;
     }
 
     /// Starts the MCP server that gives a CLI engine the local chat's tools
@@ -1388,7 +1441,8 @@ impl Agent {
     /// ([`crate::prompt::local_section`]), not enforced on them. A deny rule
     /// still refuses. Markdown writes to the memory directory, outside the
     /// project, stay allowed, and so do writes and edits of files in a temp
-    /// dir ([`permissions::local_tmp_file`]).
+    /// dir ([`permissions::local_tmp_file`]). Browser scripts, which can
+    /// write anywhere, are refused.
     pub(crate) fn local_verdict(&self, name: &str, input: &Value) -> Option<Verdict> {
         if !self.local_read_only() || self.memory_file(name, input) {
             return None;
@@ -1412,7 +1466,10 @@ impl Agent {
         if self.mcp.as_ref().is_some_and(|m| m.writes(name)) {
             return Some(Verdict::Deny(LOCAL_MCP_REFUSAL.into()));
         }
-        let asks = self.mode != Mode::Bypass && self.destructive(name, input).is_some();
+        if bash_command(name, input).is_some_and(crate::browser::runs_script) {
+            return Some(Verdict::Deny(crate::browser::LOCAL_REFUSAL.into()));
+        }
+        let asks = self.mode != Mode::Bypass && self.always_asks(name, input);
         Some(if asks {
             Verdict::Ask {
                 forced: true,
@@ -1427,12 +1484,17 @@ impl Agent {
     /// Why a call destroys work that can't be recovered
     /// ([`crate::destructive`]): asked about in every mode but Full access,
     /// which never asks. Only shell commands are checked.
-    pub(crate) fn destructive(&self, name: &str, input: &Value) -> Option<String> {
-        if name != "bash" {
-            return None;
-        }
-        let cmd = input.get("command").and_then(Value::as_str)?;
-        crate::destructive::check(cmd, &self.cwd)
+    fn destructive(&self, name: &str, input: &Value) -> Option<String> {
+        crate::destructive::check(bash_command(name, input)?, &self.cwd)
+    }
+
+    /// Whether a call is asked about every time, whatever the rules allow,
+    /// in every mode but Full access: a destructive one
+    /// ([`Self::destructive`]), or a browser script
+    /// ([`crate::browser::runs_script`]).
+    pub(crate) fn always_asks(&self, name: &str, input: &Value) -> bool {
+        bash_command(name, input).is_some_and(crate::browser::runs_script)
+            || self.destructive(name, input).is_some()
     }
 
     /// Adds a reminder to the conversation: to the last user message, or as
@@ -2544,8 +2606,9 @@ impl Agent {
     /// mode, deny rules, ask rules, plan mode, allow rules (and tools
     /// allowed for the session), then the mode's defaults. So deny always
     /// wins, ask beats allow, and allow rules don't loosen plan mode. A
-    /// destructive command ([`Self::destructive`]) is asked about, every
-    /// time, in every other mode that would run it; Full access never asks.
+    /// destructive command or a browser script ([`Self::always_asks`]) is
+    /// asked about, every time, in every other mode that would run it; Full
+    /// access never asks.
     pub(crate) fn verdict(&self, name: &str, input: &Value) -> Verdict {
         if let Some(v) = self.local_verdict(name, input) {
             return v;
@@ -2570,6 +2633,10 @@ impl Agent {
         // As in ZCode: Markdown writes to the memory directory are allowed,
         // even in plan mode, unless a rule above says otherwise.
         if self.memory_file(name, input) {
+            return Verdict::Allow;
+        }
+        // The browser's guide is only read, even in plan mode.
+        if bash_command(name, input).is_some_and(crate::browser::only_prints) {
             return Verdict::Allow;
         }
         // Every MCP call asks, whatever the server's annotations say.
@@ -2605,7 +2672,7 @@ impl Agent {
                 ),
             };
         }
-        if self.destructive(name, input).is_some() {
+        if self.always_asks(name, input) {
             return forced;
         }
         if kind == ToolKind::Network && mcp_destructive.is_none() {
@@ -2726,6 +2793,11 @@ impl Agent {
             Decision::Deny => Some("The user denied this tool call.".into()),
         }
     }
+}
+
+/// The shell command of a `bash` call.
+pub(crate) fn bash_command<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
+    (name == "bash").then(|| input.get("command")?.as_str())?
 }
 
 /// Runs ask_user_question: sends the questions to the UI and waits for the
@@ -3713,6 +3785,59 @@ mod tests {
         normal.main_context();
         let (context, _) = normal.session_context.clone().unwrap();
         assert!(!context.contains(TASK_MARK));
+    }
+
+    #[test]
+    fn a_browser_script_always_asks_and_project_chat_refuses_it() {
+        const SCRIPT: &str = "cd app && ego-browser nodejs < a.js";
+        const GUIDE: &str = "ego-browser skill";
+        let (main_dir, wt) = task_repo("browser-verdict");
+        let bash = |a: &Agent, cmd: &str| a.verdict("bash", &json!({ "command": cmd }));
+        let mut task = Agent::new(deepseek(), wt);
+        // Neither a rule nor "always allow" lets a script through.
+        task.permissions = Permissions::from_lists(&["bash"], &[], &[]).unwrap();
+        task.always_allow.insert("bash".into());
+        for mode in [Mode::Default, Mode::AcceptEdits] {
+            task.set_mode(mode);
+            let asks = matches!(
+                bash(&task, SCRIPT),
+                Verdict::Ask {
+                    forced: true,
+                    allow_always: false,
+                    ..
+                }
+            );
+            assert!(asks, "{mode:?}");
+        }
+        task.set_mode(Mode::Plan);
+        assert!(matches!(bash(&task, SCRIPT), Verdict::Deny(_)));
+        task.set_mode(Mode::Bypass);
+        assert!(matches!(bash(&task, SCRIPT), Verdict::Allow));
+
+        // The guide never asks, but the user's own rules still win.
+        task.permissions = Permissions::default();
+        task.always_allow.clear();
+        for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan, Mode::Bypass] {
+            task.set_mode(mode);
+            assert!(matches!(bash(&task, GUIDE), Verdict::Allow), "{mode:?}");
+            assert!(task.task_allows("bash", &json!({ "command": GUIDE })));
+        }
+        task.set_mode(Mode::Default);
+        task.permissions = Permissions::from_lists(&[], &["bash(ego-browser:*)"], &[]).unwrap();
+        assert!(matches!(bash(&task, GUIDE), Verdict::Deny(_)));
+
+        let mut local = Agent::new(deepseek(), main_dir);
+        for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan, Mode::Bypass] {
+            local.set_mode(mode);
+            let Verdict::Deny(why) = bash(&local, SCRIPT) else {
+                panic!("{mode:?}");
+            };
+            assert!(why.contains("start_worktree"), "{why}");
+            assert!(matches!(bash(&local, GUIDE), Verdict::Allow), "{mode:?}");
+        }
+        // With local edits allowed it is a chat like any other.
+        local.permissions.local_edits = true;
+        assert!(matches!(bash(&local, SCRIPT), Verdict::Allow));
     }
 
     #[test]

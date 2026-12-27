@@ -452,6 +452,8 @@ impl<'a> Runner<'a> {
         env.extend([
             ("AGENTEX_DATA_DIR", data.to_string_lossy().into_owned()),
             ("AGENTEX_CONFIG_DIR", config.to_string_lossy().into_owned()),
+            // Runs don't depend on the browser of the machine.
+            ("AGENTEX_EGO_BROWSER", String::new()),
             // The worktree shares the repo's remotes: no push from a run,
             // and no GitHub writes through gh.
             ("GIT_CONFIG_COUNT", "1".into()),
