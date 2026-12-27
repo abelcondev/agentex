@@ -21,6 +21,7 @@ mod notify;
 mod perf;
 mod popup;
 mod project_activity;
+mod prose;
 mod providers;
 mod publish;
 mod queue;
@@ -1670,7 +1671,7 @@ impl AgentexApp {
                 }
             }
             AgentEvent::PlanApproval { plan, reply, .. } => {
-                let plan_view = cx.new(|cx| TextViewState::markdown(&plan, cx));
+                let plan_view = cx.new(|cx| crate::prose::view(&plan, cx));
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     self.notifications.new_request(&conv.session_id);
                     conv.plan = Some(PendingPlan {

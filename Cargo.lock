@@ -200,6 +200,7 @@ dependencies = [
  "futures",
  "gpui-kit",
  "libc",
+ "markdown",
  "merman",
  "reqwest",
  "serde",
