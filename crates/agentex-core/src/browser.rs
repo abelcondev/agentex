@@ -2,9 +2,9 @@
 //! driven from the shell with its `ego-browser` CLI. agentex tells each
 //! engine about it ([`section`]) when it is installed and on, asks before
 //! its scripts run ([`runs_script`]), and closes the space a deleted
-//! worktree left ([`close_spaces`]). It never installs, downloads or starts
-//! ego: looking at its [`status`] only runs `ego-browser --version`, which
-//! doesn't open the browser.
+//! worktree left ([`close_spaces`]). [`watch`] shows a chat's pages live.
+//! It never installs, downloads or starts ego: looking at its [`status`]
+//! only runs `ego-browser --version`, which doesn't open the browser.
 //!
 //! `browser = false` in the user's config file turns it off.
 //! `AGENTEX_EGO_BROWSER` is the CLI to use instead of the one found; empty
@@ -17,6 +17,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::prompt::REMINDER_TAG;
+
+pub mod watch;
 
 const CLI: &str = "ego-browser";
 /// Where ego links its CLI, under the home folder. Looked at besides `PATH`,
@@ -53,15 +55,19 @@ pub struct Status {
 
 /// What is installed, asking the CLI each time. Doesn't start ego.
 pub fn status() -> Status {
-    let app = [Some(PathBuf::from("/")), dirs::home_dir()]
+    match override_cli() {
+        Some(cli) => status_of(cli, None),
+        None => status_of(found_cli(), app()),
+    }
+}
+
+/// ego lite, where it is installed.
+pub fn app() -> Option<PathBuf> {
+    [Some(PathBuf::from("/")), dirs::home_dir()]
         .into_iter()
         .flatten()
         .map(|root| root.join("Applications").join(APP))
-        .find(|app| app.is_dir());
-    match override_cli() {
-        Some(cli) => status_of(cli, None),
-        None => status_of(found_cli(), app),
-    }
+        .find(|app| app.is_dir())
 }
 
 /// `AGENTEX_EGO_BROWSER`, when set: the CLI it names, or none.
@@ -827,7 +833,11 @@ fn close_script(names: &[String]) -> String {
 /// Whether ego is open: something answers on the socket Chromium keeps so a
 /// second launch reaches the first.
 fn running() -> bool {
-    dirs::data_dir().is_some_and(|d| answers(&d.join("Citro Labs/ego lite/SingletonSocket")))
+    ego_socket().is_some_and(|socket| answers(&socket))
+}
+
+fn ego_socket() -> Option<PathBuf> {
+    dirs::data_dir().map(|d| d.join("Citro Labs/ego lite/SingletonSocket"))
 }
 
 fn answers(socket: &Path) -> bool {

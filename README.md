@@ -525,7 +525,7 @@ same at once either way.
 | ⌘N | New session |
 | ⇧⌘N | New task in its own worktree |
 | ⌘O | Open a folder |
-| ⌘J | Show or hide the side pane (Files, Terminal, Issues, Notifications, Usage) |
+| ⌘J | Show or hide the side pane (Files, Terminal, Browser, Issues, Notifications, Usage) |
 | 1–9 | On a permission, question or plan card: pick that option |
 | ↑ ↓ / Tab / Shift+Tab | On a card: move between options |
 | Enter | On a card: confirm the highlighted option (on a multiple-choice question: go on) |
@@ -563,11 +563,30 @@ expand it over the conversation):
   preview it with syntax highlighting. Clicking a path in a read/write/edit
   row of the transcript opens it here.
 - **Terminal**: your shell, in the chat's folder.
+- **Browser**: the page the chat's agent has open in ego lite, live; there while
+  the [browser](#browser) is on and ready. See
+  [Watching the browser](#watching-the-browser-app).
 - **Issues**: the project's GitHub issues.
 - **Notifications**: what finished or started waiting on you while you
   weren't looking.
 - **Usage**: opened from the sidebar instead; see
   [Subscription usage](#subscription-usage-app).
+
+### Watching the browser (app)
+
+The side pane's Browser tab shows what the open chat's agent does in its
+[browser](#browser). Its icon has a dot while the agent has a page open; the
+pane never opens by itself.
+
+- It only shows: click and type in ego's own window. **Open in ego** brings ego
+  lite to the front; ego has no way to bring one chat's space there.
+- With several pages it follows the one the agent used last, until you pick
+  another. A page in the background is refreshed about once a second.
+- It streams, at up to 15 frames per second, only while the tab shows in the
+  active window. The frames stay in memory.
+- It doesn't disturb the agent: its page, focus and snapshot refs stay as they
+  are. While you have control in ego, agentex shows no page.
+- It never starts ego lite.
 
 ### Subscription usage (app)
 

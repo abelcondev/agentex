@@ -1,9 +1,10 @@
 //! The side pane on the right of the conversation: Files (the project tree
-//! and a preview), Terminal (the user's shell), Issues (the project's GitHub
-//! issues), Notifications, and Usage, which the sidebar's usage row opens
-//! ([`crate::usage`]). An icon rail on the window's right edge, shown
-//! whether the pane is open or not, picks the tab; the open tab's key, the
-//! pane's close button and ⌘J close it.
+//! and a preview), Terminal (the user's shell), Browser (the agent's page,
+//! live: [`crate::browser_view`]; there while the browser is ready), Issues
+//! (the project's GitHub issues), Notifications, and Usage, which the
+//! sidebar's usage row opens ([`crate::usage`]). An icon rail on the
+//! window's right edge, shown whether the pane is open or not, picks the
+//! tab; the open tab's key, the pane's close button and ⌘J close it.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use super::*;
 
 use crate::icons::Lucide;
 use crate::style::{IconSize, Palette, TypeExt};
-use crate::{issues, terminal};
+use crate::{browser_view, issues, terminal};
 
 /// Width when the pane first opens, and the range it can be dragged in.
 pub(crate) const SIDE_WIDTH: Pixels = px(420.);
@@ -30,6 +31,7 @@ const MAX_PREVIEW_BYTES: usize = 256 << 10;
 pub(crate) enum SideTab {
     Files,
     Terminal,
+    Browser,
     Issues,
     Notifications,
     /// Not in the rail: the sidebar's usage row is its key.
@@ -40,13 +42,17 @@ impl SideTab {
     /// The rail's groups, top to bottom, a hairline between them: the
     /// project's own files and shell, then the work around it.
     /// Notifications is pinned to the rail's foot.
-    const RAIL: [&[SideTab]; 2] = [&[SideTab::Files, SideTab::Terminal], &[SideTab::Issues]];
+    const RAIL: [&[SideTab]; 2] = [
+        &[SideTab::Files, SideTab::Terminal, SideTab::Browser],
+        &[SideTab::Issues],
+    ];
 
     fn icon(self) -> Lucide {
         match self {
             Self::Files => Lucide::FolderClosed,
             Self::Issues => Lucide::CircleDot,
             Self::Terminal => Lucide::Terminal,
+            Self::Browser => Lucide::Globe,
             Self::Notifications => Lucide::Bell,
             Self::Usage => Lucide::CircleGauge,
         }
@@ -57,6 +63,7 @@ impl SideTab {
             Self::Files => "Files",
             Self::Issues => "Issues",
             Self::Terminal => "Terminal",
+            Self::Browser => "Browser",
             Self::Notifications => "Notifications",
             Self::Usage => "Usage",
         }
@@ -157,10 +164,11 @@ pub(crate) struct SidePane {
     pub(crate) issues: issues::Issues,
     /// The shells, one per project; they keep running on other tabs.
     pub(crate) terminals: terminal::Terminals,
+    pub(crate) browser: browser_view::Browser,
 }
 
-impl Default for SidePane {
-    fn default() -> Self {
+impl SidePane {
+    pub(crate) fn new(cx: &mut Context<AgentexApp>) -> Self {
         Self {
             open: false,
             tab: SideTab::Files,
@@ -174,6 +182,7 @@ impl Default for SidePane {
             preview: None,
             issues: Default::default(),
             terminals: Default::default(),
+            browser: browser_view::Browser::new(cx),
         }
     }
 }
@@ -299,7 +308,8 @@ impl AgentexApp {
                 let cwd = self.conv().cwd.clone();
                 self.side.terminals.get(&cwd, cx);
             }
-            SideTab::Notifications => {}
+            // Its view starts with the next `sync_browser`.
+            SideTab::Browser | SideTab::Notifications => {}
             SideTab::Usage => self.usage_opened(cx),
         }
         cx.notify();
@@ -509,7 +519,7 @@ impl AgentexApp {
                     (unread > 0).then(|| format!("{unread} unread"))
                 }
             }
-            SideTab::Usage => None,
+            SideTab::Browser | SideTab::Usage => None,
         }
     }
 
@@ -533,6 +543,7 @@ impl AgentexApp {
                 let cwd = self.conv().cwd.clone();
                 self.side.terminals.get(&cwd, cx).into_any_element()
             }
+            SideTab::Browser => self.render_browser(&p),
             SideTab::Notifications => self.render_notifications(&p, cx),
             SideTab::Usage => self.render_usage(&p, cx),
         };
@@ -665,7 +676,13 @@ impl AgentexApp {
                 );
             }
             for &t in *tabs {
-                keys.push(rail_button(t, shown == Some(t), None, &p, cx));
+                let browser = &self.side.browser;
+                let dot = match t {
+                    SideTab::Browser if browser.cli.is_none() => continue,
+                    SideTab::Browser => browser_view::rail_dot(browser, &p),
+                    _ => None,
+                };
+                keys.push(rail_button(t, shown == Some(t), dot, &p, cx));
             }
         }
         // Needs you: a still ember dot; else unread notices: a muted one.
@@ -795,7 +812,7 @@ impl AgentexApp {
 
 /// A tab's key in the rail: a 28px ghost icon button, `selected` with an
 /// ink icon while its tab shows, and a small dot in `dot`'s colour: muted
-/// for unread notifications, ember when a task needs you.
+/// for unread notifications or an open page, ember when a task needs you.
 fn rail_button(
     tab: SideTab,
     active: bool,
@@ -806,6 +823,7 @@ fn rail_button(
     let name = tab.label();
     div()
         .id(("side-tab", tab as usize))
+        .debug_selector(move || format!("side-tab-{name}"))
         .relative()
         .size(px(28.))
         .flex_none()
@@ -853,7 +871,10 @@ mod tests {
             .chain([&SideTab::Notifications])
             .map(|tab| tab.label())
             .collect();
-        assert_eq!(labels, ["Files", "Terminal", "Issues", "Notifications"]);
+        assert_eq!(
+            labels,
+            ["Files", "Terminal", "Browser", "Issues", "Notifications"]
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 mod activity;
 mod attention;
+mod browser_view;
 mod cards;
 mod composer;
 mod composer_stack;
@@ -308,6 +309,7 @@ struct AgentexApp {
     window_drag: bool,
     activity: activity::Activity,
     side: side::SidePane,
+    sidebar_view: Entity<sidebar::SidebarView>,
     /// How the open Project chat's tasks are going, and the card that says it.
     activity_cache: project_activity::ActivityCache,
     worktrees_card: worktrees_card::WorktreesCard,
@@ -412,7 +414,9 @@ impl AgentexApp {
                 .set_window_active(window.is_window_active());
             if this.notifications.window_active() {
                 this.mark_open_read(cx);
+                this.find_browser(cx);
             }
+            this.sync_browser(cx);
         });
         let items = rules_error
             .into_iter()
@@ -458,7 +462,8 @@ impl AgentexApp {
             renaming: None,
             window_drag: false,
             activity: Default::default(),
-            side: Default::default(),
+            side: side::SidePane::new(cx),
+            sidebar_view: sidebar::SidebarView::new(cx),
             activity_cache: Default::default(),
             worktrees_card: worktrees_card::WorktreesCard::new(cx),
             settings: None,
@@ -497,6 +502,7 @@ impl AgentexApp {
                         this.note_status(&id, id == this.conv().session_id, false);
                     }
                     this.sync_composer_stack(cx);
+                    this.sync_browser(cx);
                 }),
             ],
         };
@@ -514,6 +520,7 @@ impl AgentexApp {
         this.watch_activity(cx);
         this.watch_prs(cx);
         this.watch_usage(cx);
+        this.find_browser(cx);
         let deferred = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let _ = deferred.update(cx, |this, cx| this.refresh_git_header(cx));
@@ -910,6 +917,8 @@ impl AgentexApp {
         self.git_header = None;
         self.refresh_git_header(cx);
         self.watch_activity(cx);
+        self.set_page_open(false, cx);
+        self.look_for_page(cx);
         self.reveal_conversation = true;
         if self.side.tree_root.as_deref() != Some(self.conv().cwd.as_path()) {
             self.side.preview = None;
@@ -1445,11 +1454,17 @@ impl AgentexApp {
             if conv.has_card() {
                 restate |= conv.drop_answered_cards();
             }
+            let used_browser = matches!(change, transcript::TranscriptChange::ToolResult(ix)
+                if browser_view::used_browser(&conv.items[ix]));
             if let transcript::TranscriptChange::ToolResult(ix) = change
                 && issues::changed_issues(&conv.items[ix])
             {
                 let cwd = conv.cwd.clone();
                 self.invalidate_issues(&cwd, cx);
+            }
+            // A page it leaves open, or one it closed as the turn ended.
+            if open && (used_browser || ended && self.side.browser.page_open) {
+                self.look_for_page(cx);
             }
         }
         match ev {
@@ -1992,6 +2007,7 @@ impl AgentexApp {
                         apply_appearance(*look, window, cx);
                     }
                     SettingsEvent::Memory(on) => this.config.memory = *on,
+                    SettingsEvent::Browser => this.find_browser(cx),
                     SettingsEvent::Sounds(s) => this.config.sounds = s.clone(),
                     SettingsEvent::RestartToUpdate => this.restart_to_update(window, cx),
                 }
@@ -2891,7 +2907,8 @@ impl Render for AgentexApp {
             };
             self.render_side(window, cx, width).into_any_element()
         });
-        let (sidebar, local_selected) = self.render_sidebar(window, cx);
+        let local_selected = self.local_selected();
+        let sidebar = self.sidebar();
 
         h_flex()
             .track_focus(&self.root_focus)

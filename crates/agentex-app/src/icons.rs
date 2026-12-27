@@ -68,6 +68,8 @@ icon_assets!(
         Archive,
         X,
         CircleGauge,
+        Globe,
+        ExternalLink,
         RefreshCw,
         Maximize2,
         Minus,

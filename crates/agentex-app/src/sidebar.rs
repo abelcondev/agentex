@@ -34,6 +34,52 @@ impl Render for NoDragImage {
     }
 }
 
+/// How often the sidebar's "5m" are written again.
+const TIMES: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The sidebar as a view of its own, so what moves elsewhere (the agent's
+/// page, the prompt's cursor) redraws the app and not its rows.
+pub(crate) struct SidebarView {
+    app: WeakEntity<AgentexApp>,
+    _times: Task<()>,
+    #[cfg(test)]
+    pub(crate) renders: usize,
+}
+
+impl SidebarView {
+    pub(crate) fn new(cx: &mut Context<AgentexApp>) -> Entity<Self> {
+        let app = cx.entity();
+        cx.new(|cx| {
+            cx.observe(&app, |_, _, cx| cx.notify()).detach();
+            Self {
+                app: app.downgrade(),
+                _times: cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor().timer(TIMES).await;
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            return;
+                        }
+                    }
+                }),
+                #[cfg(test)]
+                renders: 0,
+            }
+        })
+    }
+}
+
+impl Render for SidebarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        let app = self.app.upgrade();
+        app.map(|app| app.update(cx, |app, cx| app.render_sidebar(window, cx)))
+            .unwrap_or_else(div)
+    }
+}
+
 /// A project or provider avatar: two mono letters on a hairline tile, never
 /// a gradient avatar or a logo.
 pub(crate) fn monogram(name: &str, size: Pixels, p: &Palette) -> Div {
@@ -1148,11 +1194,66 @@ impl AgentexApp {
         })
     }
 
-    pub(crate) fn render_sidebar(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> (Option<Div>, bool) {
+    /// The sidebar, while it is open: drawn from GPUI's cache unless the
+    /// app or something in it changed, as the transcript is.
+    pub(crate) fn sidebar(&self) -> Option<AnyElement> {
+        let view = AnyView::from(self.sidebar_view.clone());
+        // A field being typed in changes without the app.
+        let typing = self.sidebar_search.is_some() || self.renaming.is_some();
+        self.sidebar_open.then(|| match typing {
+            true => view.into_any_element(),
+            false => view
+                .cached(
+                    StyleRefinement::default()
+                        .w(self.sidebar_width)
+                        .h_full()
+                        .flex_none(),
+                )
+                .into_any_element(),
+        })
+    }
+
+    /// Whether the open chat is its project's local one, as the sidebar
+    /// marks it, and as the panel shows it when the sidebar is closed.
+    pub(crate) fn local_selected(&self) -> bool {
+        let placeholder = self.new_task_placeholder();
+        let fresh = self.fresh(placeholder.as_ref());
+        let (active, hidden) = self.shown_project();
+        let all = self.sections_matching("", &hidden, fresh);
+        self.settings.is_none() && all.local_selected(&active, &self.conv().session_id)
+    }
+
+    /// The project the sidebar shows, the open conversation's, and the
+    /// folders it leaves out. It shows even when it was removed from the
+    /// list.
+    fn shown_project(&self) -> (PathBuf, std::collections::HashSet<PathBuf>) {
+        let active = self.project_key(&self.conv().cwd);
+        let mut hidden = self.workspace.project_hidden().clone();
+        hidden.remove(&active);
+        if let Some(folder) = self.workspace.worktrees().info(&self.conv().cwd) {
+            hidden.remove(&folder.key);
+        }
+        (active, hidden)
+    }
+
+    fn sections_matching<'a>(
+        &'a self,
+        filter: &str,
+        hidden: &std::collections::HashSet<PathBuf>,
+        fresh: Option<Fresh<'a>>,
+    ) -> Sections<'a> {
+        sections(
+            self.workspace.sessions(),
+            &self.conv().cwd,
+            filter,
+            hidden,
+            fresh,
+            self.workspace.archived(),
+            self.workspace.worktrees(),
+        )
+    }
+
+    fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let p = style::palette(cx);
         let filter = self
             .sidebar_search
@@ -1161,39 +1262,12 @@ impl AgentexApp {
             .unwrap_or_default();
         let placeholder = self.new_task_placeholder();
         let fresh = self.fresh(placeholder.as_ref());
-        // The sidebar shows one project: the open conversation's. It shows
-        // even when it was removed from the list.
-        let active = self.project_key(&self.conv().cwd);
-        let mut hidden = self.workspace.project_hidden().clone();
-        hidden.remove(&active);
-        if let Some(folder) = self.workspace.worktrees().info(&self.conv().cwd) {
-            hidden.remove(&folder.key);
-        }
-        let all = sections(
-            self.workspace.sessions(),
-            &self.conv().cwd,
-            "",
-            &hidden,
-            fresh,
-            self.workspace.archived(),
-            self.workspace.worktrees(),
-        );
-        // Share the row selection with the panel even when the sidebar is collapsed.
+        let (active, hidden) = self.shown_project();
+        let all = self.sections_matching("", &hidden, fresh);
         let local_selected =
             self.settings.is_none() && all.local_selected(&active, &self.conv().session_id);
-        if !self.sidebar_open {
-            return (None, local_selected);
-        }
         let switcher = self.render_switcher(&all, &active, &p, cx);
-        let mut sections = sections(
-            self.workspace.sessions(),
-            &self.conv().cwd,
-            &filter,
-            &hidden,
-            fresh,
-            self.workspace.archived(),
-            self.workspace.worktrees(),
-        );
+        let mut sections = self.sections_matching(&filter, &hidden, fresh);
         crate::subagents::add_rows(
             &mut sections,
             &self.subagent_worktrees,
@@ -1222,7 +1296,7 @@ impl AgentexApp {
         );
         let searching = !filter.trim().is_empty();
         let history_open = self.history_open || (searching && !sections.history.is_empty());
-        let sidebar = v_flex()
+        v_flex()
             .relative()
             .w(self.sidebar_width)
             .h_full()
@@ -1357,8 +1431,7 @@ impl AgentexApp {
                     .h_full()
                     .cursor_col_resize()
                     .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| NoDragImage)),
-            );
-        (Some(sidebar), local_selected)
+            )
     }
 
     /// Unread notices across the local chat and its worktrees.

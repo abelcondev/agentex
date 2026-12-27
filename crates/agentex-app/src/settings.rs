@@ -177,6 +177,8 @@ pub enum SettingsEvent {
     Permissions(Permissions),
     Appearance(Appearance),
     Memory(bool),
+    /// The browser was turned on or off.
+    Browser,
     Sounds(Sounds),
     /// Install the downloaded update.
     RestartToUpdate,
@@ -443,6 +445,7 @@ impl SettingsView {
         self.message = Some(match Config::save_browser(on) {
             Ok(()) => {
                 self.browser_on = on;
+                cx.emit(SettingsEvent::Browser);
                 ("Applies from each chat's next message.".into(), false)
             }
             Err(e) => (format!("{e:#}"), true),
