@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use agentex_core::Unfinished;
+use agentex_core::continuation::{Plan, Request as Awaited};
 use agentex_core::follow_up_worktree::{self as follow, Delivery, Request, State, Target};
 use serde::{Deserialize, Serialize};
 
@@ -254,6 +255,8 @@ struct Ask {
     cwd: PathBuf,
     asked: Option<Instant>,
     instruction: String,
+    /// What the user asked for after it.
+    then: Option<Plan>,
 }
 
 /// A chat a call may name.
@@ -434,10 +437,16 @@ impl AgentexApp {
             cwd: origin.cwd.clone(),
             asked: origin.asked,
             instruction: request.instruction,
+            then: request.then,
         };
         // Stopped since: the call is over.
         if self.follow_up_over(&ask, &reply) {
             let _ = reply.send(Err(STOPPED.into()));
+            return;
+        }
+        // Without the user's words for what comes after it, nothing is sent.
+        if let Some(Err(e)) = ask.then.as_ref().map(|t| self.check_plan(token, t, None)) {
+            let _ = reply.send(Err(e));
             return;
         }
         let found = self
@@ -536,12 +545,21 @@ impl AgentexApp {
         if stopping || self.follow_ups.held(&task.id, ask.asked) {
             return Err(HELD.into());
         }
-        let known = self.follow_ups.repeated(ask, &task.id);
-        Ok(known.map(|r| self.delivery(r, task, true)))
+        if let Some(known) = self.follow_ups.repeated(ask, &task.id) {
+            return Ok(Some(self.delivery(&ask.origin, known, task, true)));
+        }
+        if ask.then.is_some() {
+            let store = &self.continuations.store;
+            store
+                .check(&ask.origin, Some(&task.id))
+                .map_err(|e| format!("{e:#}"))?;
+        }
+        Ok(None)
     }
 
-    /// `record` as the call's answer.
-    fn delivery(&self, record: &Record, task: &Task, duplicate: bool) -> Delivery {
+    /// `record` as the answer to a call of chat `origin`, which may not be
+    /// the one that sent it: that one was cleared or forked.
+    fn delivery(&self, origin: &str, record: &Record, task: &Task, duplicate: bool) -> Delivery {
         let waiting_on = self
             .status_at(&task.id, Some(&task.cwd))
             .filter(|s| matches!(s, Status::Question | Status::Plan))
@@ -558,20 +576,34 @@ impl AgentexApp {
                 || self.updating_from_main(&task.cwd),
             duplicate,
             waiting_on,
+            continuation: self
+                .continuations
+                .store
+                .pending_after(origin, &task.id)
+                .map(|c| c.id.clone()),
         }
     }
 
     /// Whether `ask` ended before it was sent. An engine's call can outlive
     /// the turn that made it, so its closed reply isn't enough.
     fn follow_up_over(&self, ask: &Ask, reply: &FollowUpReply) -> bool {
-        reply.is_closed()
-            || self
-                .conversations
-                .get(&ask.token)
-                .is_none_or(|c| !c.running || c.stopping || c.session_id != ask.origin)
-            || self
-                .follow_ups
-                .held(&ask.origin, ask.asked.or(Some(ask.called)))
+        reply.is_closed() || self.call_over(ask.token, &ask.origin, ask.asked, ask.called)
+    }
+
+    /// Whether what chat `origin`, on conversation `token`, `called` for is
+    /// over: its turn ended, or the user stopped or left the chat since they
+    /// `asked`.
+    pub(crate) fn call_over(
+        &self,
+        token: u64,
+        origin: &str,
+        asked: Option<Instant>,
+        called: Instant,
+    ) -> bool {
+        self.conversations
+            .get(&token)
+            .is_none_or(|c| !c.running || c.stopping || c.session_id != origin)
+            || self.follow_ups.held(origin, asked.or(Some(called)))
     }
 
     /// Reads chat `id`'s saved session and parks it, then delivers `ask`.
@@ -693,7 +725,6 @@ impl AgentexApp {
             instruction: ask.instruction.clone(),
             asked: ask.asked,
         };
-        let answer = self.delivery(&record, task, false);
         // As for a message of the user's: not while main is merged into the
         // branch.
         let merging = self.updating_from_main(&task.cwd);
@@ -715,6 +746,13 @@ impl AgentexApp {
         };
         let draft = Draft::background(Some(text.into()), Vec::new());
         conv.pending_attachments.push((pending.id, draft));
+        if let Some(then) = ask.then.clone() {
+            // Before the app hears that the message was taken.
+            let request = Awaited::Queued(pending.id);
+            let names = (record.issue, record.branch.as_str());
+            self.register_continuation(ask.token, then, &task.id, names, request);
+        }
+        let answer = self.delivery(&ask.origin, &record, task, false);
         self.follow_ups.add(record);
         let _ = reply.send(Ok(answer));
         self.unhide_project(&task.cwd, cx);
@@ -809,6 +847,8 @@ impl AgentexApp {
             }
             None => conv.asked = Some(now),
         }
+        let id = conv.session_id.clone();
+        self.continuations.store.user_wrote(&id);
     }
 
     /// The caption over a follow-up in the worktree chat: who sent it, and
@@ -884,6 +924,11 @@ impl AgentexApp {
                     .text_sm()
                     .text_color(p.ink_2)
                     .child(sent.instruction),
+            )
+            .children(
+                sent.continuation
+                    .as_ref()
+                    .and_then(|id| self.render_card_continuation(id, &p)),
             )
             .child(
                 h_flex().child(

@@ -34,6 +34,7 @@ fn tool(
             model: None,
             effort: None,
             reason: None,
+            then: None,
             reply,
         },
         cx,

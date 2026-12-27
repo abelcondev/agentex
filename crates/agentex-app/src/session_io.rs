@@ -29,6 +29,8 @@ pub(super) struct SessionIo {
     /// What was asked for while a scan runs.
     dirty: Option<Refresh>,
     startup: bool,
+    /// No scan has ended yet.
+    first_scan: bool,
     prompt: Option<String>,
     latest: Option<String>,
     reading: bool,
@@ -45,6 +47,7 @@ impl SessionIo {
     pub(super) fn startup(prompt: Option<String>) -> Self {
         Self {
             startup: true,
+            first_scan: true,
             scanner: Some(Scanner::default()),
             prompt,
             ..Default::default()
@@ -213,6 +216,9 @@ impl AgentexApp {
             snapshot.hidden,
             live,
         );
+        if std::mem::take(&mut self.session_io.first_scan) {
+            self.continue_after_launch(cx);
+        }
         if std::mem::take(&mut self.session_io.startup) {
             let cwd = self.conv().cwd.clone();
             self.unhide_project(&cwd, cx);

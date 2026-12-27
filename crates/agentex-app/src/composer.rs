@@ -861,6 +861,7 @@ impl AgentexApp {
         v_flex()
             .w_full()
             .gap_2()
+            .children(self.render_continuations(cx))
             .children(self.render_queue(cx))
             .child(
                 div()

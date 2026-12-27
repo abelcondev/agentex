@@ -675,6 +675,7 @@ impl AgentexApp {
             self.workspace.set_archived(archived);
         }
         let old = self.conv().session_id.clone();
+        self.end_continuations(&old);
         self.reset(None, cx);
         let new = self.conv().session_id.clone();
         self.follow_ups.carry_hold(&old, &new);
@@ -886,6 +887,7 @@ impl AgentexApp {
                 .push(Item::Error(format!("could not delete the task: {e:#}")));
         }
         self.session_io.forget(id);
+        self.end_continuations(id);
         self.workspace.forget_task(id);
         self.notifications.forget(id);
         self.follow_ups.forget_task(id);
@@ -1053,6 +1055,7 @@ impl AgentexApp {
     /// draft, the transcripts of its agents, and a rename in progress.
     fn forget_task(&mut self, id: &str) {
         self.session_io.forget(id);
+        self.end_continuations(id);
         self.workspace.forget_task(id);
         self.notifications.forget(id);
         self.follow_ups.forget_task(id);

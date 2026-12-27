@@ -79,13 +79,16 @@ impl AgentexApp {
 
     pub(crate) fn remove_queued(&mut self, id: u64, cx: &mut Context<Self>) {
         let conv = self.conv_mut();
+        let (token, chat) = (conv.token, conv.session_id.clone());
         // If the agent's engine has it, the row stays until the engine says
         // whether it gave it back or the agent had taken it.
-        if conv.session.remove_pending(id).is_some()
-            && let Some(draft) = conv.take_pending(id)
-        {
-            let task = conv.session_id.clone();
-            self.follow_up_removed(&task, &draft);
+        if conv.session.remove_pending(id).is_some() {
+            let draft = conv.take_pending(id);
+            self.continuations.store.dropped(&chat, id);
+            if let Some(draft) = draft {
+                self.follow_up_removed(&chat, &draft);
+            }
+            self.queue_shrank(token);
         }
         cx.notify();
     }

@@ -34,7 +34,7 @@ fn chat(id: &str) -> Target {
 
 /// A runtime that only runs when a test drives it: the chats on it stay as
 /// they are until then.
-fn frozen() -> tokio::runtime::Runtime {
+pub(super) fn frozen() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -61,6 +61,7 @@ impl Fixture {
         let request = Request {
             target,
             instruction: instruction.into(),
+            then: None,
         };
         self.app.update(cx, |app, cx| {
             let ev = AgentEvent::FollowUpWorktree {
@@ -102,7 +103,7 @@ impl Fixture {
     }
 
     /// Chat `id` works, on a session that does nothing until `rt` runs.
-    fn busy(
+    pub(super) fn busy(
         &self,
         id: &str,
         rt: &tokio::runtime::Runtime,
@@ -742,7 +743,7 @@ fn it_waits_while_main_is_merged_into_the_branch(cx: &mut TestAppContext) {
 
 /// A model that answers each request with the next step for its chat, told
 /// apart by what the conversation says. Its URL.
-fn model(steps: impl Fn(&str) -> serde_json::Value + Send + 'static) -> String {
+pub(super) fn model(mut steps: impl FnMut(&str) -> serde_json::Value + Send + 'static) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -790,13 +791,13 @@ fn model(steps: impl Fn(&str) -> serde_json::Value + Send + 'static) -> String {
     url
 }
 
-fn call(name: &str, input: serde_json::Value) -> serde_json::Value {
+pub(super) fn call(name: &str, input: serde_json::Value) -> serde_json::Value {
     serde_json::json!({ "tool_calls": [{ "index": 0, "id": format!("call-{name}"),
         "type": "function",
         "function": { "name": name, "arguments": input.to_string() } }] })
 }
 
-fn commit(dir: &Path, text: &str, message: &str) {
+pub(super) fn commit(dir: &Path, text: &str, message: &str) {
     std::fs::write(dir.join("notes.txt"), text).unwrap();
     git(dir, &["add", "."]);
     git(dir, &["commit", "-q", "-m", message]);

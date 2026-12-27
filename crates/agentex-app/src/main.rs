@@ -4,6 +4,7 @@ mod activity;
 mod attention;
 mod cards;
 mod composer;
+mod continuation;
 mod conversation;
 mod draft;
 mod follow_up;
@@ -232,6 +233,15 @@ fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// Where continuations are saved.
+fn continuations_dir() -> PathBuf {
+    // Tests share a data directory, and one app at a time holds them.
+    #[cfg(test)]
+    return session::data_dir().join(session::new_id());
+    #[cfg(not(test))]
+    session::data_dir()
+}
+
 struct AgentexApp {
     rt: tokio::runtime::Handle,
     config: Config,
@@ -274,6 +284,8 @@ struct AgentexApp {
     /// Issues being started from the Issues pane or start_worktree, by
     /// project and issue, with the calls waiting to hear of it.
     issue_starts: std::collections::HashMap<worktree::IssueKey, Vec<worktree_chat::StartReply>>,
+    /// What Project chats do after the tasks they handed off.
+    continuations: continuation::ContinuationState,
     /// What the local chats sent to worktree chats, and where it is.
     follow_ups: follow_up::FollowUps,
     /// Task worktrees being checked or removed by Delete.
@@ -427,6 +439,7 @@ impl AgentexApp {
             git_menu_pending: false,
             worktree_draft: None,
             issue_starts: Default::default(),
+            continuations: continuation::ContinuationState::open(&continuations_dir()),
             follow_ups: follow_up::FollowUps::load(),
             ending: Default::default(),
             subagent_worktrees: Vec::new(),
@@ -634,6 +647,24 @@ impl AgentexApp {
         mcp: Option<Arc<Mcp>>,
         cx: &mut Context<Self>,
     ) {
+        let token = self.open_agent(agent, provider, mcp, cx);
+        let (key, draft) = (self.draft_key(), self.take_draft(cx));
+        let old_token = self.active;
+        self.active = token;
+        self.leave(old_token, key, draft);
+        self.load_draft();
+        self.after_switch(cx);
+    }
+
+    /// Starts `agent` with the rules and hooks of its folder, as a
+    /// conversation nobody has open yet; its token.
+    fn open_agent(
+        &mut self,
+        agent: Agent,
+        provider: ProviderConfig,
+        mcp: Option<Arc<Mcp>>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
         let (permissions, rules_error) = load_permissions(&agent.cwd);
         let (hooks, hooks_error) = load_hooks(&agent.cwd);
         let agent = agent
@@ -659,13 +690,16 @@ impl AgentexApp {
         conv.todos = todos;
         conv.usage = usage;
         conv.context_tokens = context_tokens;
-        let (key, draft) = (self.draft_key(), self.take_draft(cx));
-        let old_token = self.active;
         self.conversations.insert(token, conv);
-        self.active = token;
-        self.leave(old_token, key, draft);
-        self.load_draft();
-        self.after_switch(cx);
+        token
+    }
+
+    /// Opens a saved chat in the background, as one left while it works.
+    fn resume_saved(&mut self, saved: Session, cx: &mut Context<Self>) -> u64 {
+        // Keep the session's provider and model if that provider still exists.
+        let provider = slash::resumed_provider(&self.config, &saved, &self.conv().provider);
+        let mcp = self.mcp_for(&saved.cwd);
+        self.open_agent(Agent::resume(saved, provider.clone()), provider, mcp, cx)
     }
 
     /// Whether a provider/effort save is pending for a conversation that will
@@ -915,7 +949,8 @@ impl AgentexApp {
                 return;
             }
         };
-        // A follow-up resumed it during the read: that one has the work.
+        // Opened in the background while this was read, for a follow-up or
+        // to go on after a task: one agent per chat.
         if self.conversation(&saved.id).is_some() {
             self.open_session(&saved.id, cx);
             return;
@@ -1415,6 +1450,7 @@ impl AgentexApp {
             AgentEvent::FollowupSent { id, text, guided } => {
                 self.follow_up_sent(&text);
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    self.continuations.store.taken(&conv.session_id, id);
                     // A guide joins a turn that may have answered already.
                     conv.answering &= guided;
                     conv.acted &= guided;
@@ -1450,6 +1486,7 @@ impl AgentexApp {
                     let Some(conv) = self.conversations.get_mut(&token) else {
                         break;
                     };
+                    self.continuations.store.dropped(&conv.session_id, p.id);
                     let draft = conv.take_pending(p.id).unwrap_or_else(|| {
                         draft::Draft::background(Some(p.prompt.text.into()), Vec::new())
                     });
@@ -1459,19 +1496,22 @@ impl AgentexApp {
                 }
             }
             AgentEvent::FollowupRemoved { id } => {
-                if let Some((task, draft)) = self
-                    .conversations
-                    .get_mut(&token)
-                    .and_then(|conv| Some((conv.session_id.clone(), conv.take_pending(id)?)))
-                {
+                let removed = self.conversations.get_mut(&token).map(|conv| {
+                    let task = conv.session_id.clone();
+                    self.continuations.store.dropped(&task, id);
+                    (task, conv.take_pending(id))
+                });
+                if let Some((task, Some(draft))) = removed {
                     self.follow_up_removed(&task, &draft);
                 }
+                self.queue_shrank(token);
             }
             AgentEvent::CancelConfirmed => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     conv.stopping = false;
                 }
             }
+            AgentEvent::Settled(outcome) => self.chat_settled(token, outcome, cx),
             AgentEvent::TextDelta(_)
             | AgentEvent::ThinkingDelta(_)
             | AgentEvent::ToolCall { .. }
@@ -1564,8 +1604,10 @@ impl AgentexApp {
                         conv.restore_input = Some(follow_up::own_words(prompt).into());
                     }
                 }
+                self.end_rewound_continuations(token, cx);
             }
             AgentEvent::Forked {
+                parent,
                 session_id,
                 report,
                 prompt,
@@ -1591,6 +1633,7 @@ impl AgentexApp {
                     self.watch_activity(cx);
                     self.reset_transcript_scroll();
                 }
+                self.end_continuations(&parent);
                 self.refresh_sessions(cx);
             }
             AgentEvent::Question {
@@ -1647,9 +1690,13 @@ impl AgentexApp {
                 model,
                 effort,
                 reason,
+                then,
                 reply,
                 ..
-            } => self.start_issue_chat(token, issue, prompt, (model, effort, reason), reply, cx),
+            } => {
+                let on = (model, effort, reason);
+                self.start_issue_chat(token, issue, prompt, on, then, reply, cx)
+            }
             AgentEvent::ProjectStatus { reply } => {
                 // The asking chat's project, whichever chat is open.
                 if let Some(conv) = self.conversations.get(&token) {
@@ -1881,6 +1928,7 @@ impl AgentexApp {
     fn stop(&mut self, cx: &mut Context<Self>) {
         if self.conv().turn_active() && !self.conv().stopping {
             self.conv_mut().stopping = true;
+            self.stop_continuations();
             self.conv().session.cancel();
             let id = self.conv().session_id.clone();
             self.follow_ups.hold(&id);

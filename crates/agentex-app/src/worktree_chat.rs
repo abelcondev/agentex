@@ -4,13 +4,15 @@
 //! worktree is made on the issue's branch and its chat starts with the
 //! prompt, in the background: the local chat stays open. Fire and forget:
 //! from then on the user talks to that chat, or has the local chat send it a
-//! follow-up ([`crate::follow_up`]). The call's result says where
+//! follow-up ([`crate::follow_up`]), unless they asked for work after it
+//! ([`crate::continuation`]). The call's result says where
 //! the chat is, and the local chat shows it in a card with a button to open
 //! it; the card is read from the saved result, so it is back when the
 //! session is reopened.
 
 use std::path::PathBuf;
 
+use agentex_core::continuation::{Plan, Request};
 use agentex_core::model_name::{format_model_id, model_display_name};
 use agentex_core::start_worktree::{self as start, Started};
 
@@ -95,6 +97,7 @@ impl AgentexApp {
                     model,
                     effort,
                     reason: None,
+                    continuation: None,
                 }
             })
     }
@@ -145,23 +148,33 @@ impl AgentexApp {
     /// with `prompt`, on the `model` and `effort` the call names (else the
     /// model last used). A model or effort that isn't available fails the call
     /// before anything is made. `reason` is why the chat chose them, kept
-    /// for the card only when they are applied.
+    /// for the card only when they are applied. `then` is what the user asked
+    /// for after it ([`crate::continuation`]): without their words for it, the
+    /// call fails too; a chat found, not started, continues nothing.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_issue_chat(
         &mut self,
         token: u64,
         issue: u64,
         prompt: String,
         (model, effort, reason): (Option<String>, Option<String>, Option<String>),
+        then: Option<Plan>,
         reply: StartReply,
         cx: &mut Context<Self>,
     ) {
-        let Some((cwd, fallback_provider)) = self
-            .conversations
-            .get(&token)
-            .map(|c| (c.cwd.clone(), c.provider.clone()))
+        let Some((cwd, fallback_provider, origin, asked)) =
+            self.conversations.get(&token).map(|c| {
+                (
+                    c.cwd.clone(),
+                    c.provider.clone(),
+                    c.session_id.clone(),
+                    c.asked,
+                )
+            })
         else {
             return;
         };
+        let called = std::time::Instant::now();
         let provider = match self.worktree_provider_for(
             &fallback_provider,
             model.as_deref(),
@@ -173,6 +186,10 @@ impl AgentexApp {
                 return;
             }
         };
+        if let Some(Err(e)) = then.as_ref().map(|t| self.check_plan(token, t, None)) {
+            let _ = reply.send(Err(e));
+            return;
+        }
         let (project, key) = self.chat_project_for(&cwd);
         // One agent per worktree: the issue's, if it has one.
         let slot = IssueKey {
@@ -241,6 +258,21 @@ impl AgentexApp {
                     let effort = provider.effort.clone();
                     let session_id =
                         this.start_parked(made.path.clone(), provider, prompt, notice, cx);
+                    // Only the call that sent the prompt may continue, and
+                    // only if its turn is still asking for the result.
+                    let continuation = then
+                        .filter(|_| {
+                            !reply.is_closed() && !this.call_over(token, &origin, asked, called)
+                        })
+                        .and_then(|plan| {
+                            this.register_continuation(
+                                token,
+                                plan,
+                                &session_id,
+                                (Some(slot.number), &made.branch),
+                                Request::Running,
+                            )
+                        });
                     Started {
                         issue,
                         title,
@@ -251,6 +283,7 @@ impl AgentexApp {
                         model,
                         effort,
                         reason,
+                        continuation,
                     }
                 });
                 this.finish_issue_start(&slot, result.as_ref().map(|_| ()).map_err(Clone::clone));
@@ -458,6 +491,12 @@ impl AgentexApp {
                         .child(reason),
                 )
             })
+            .children(
+                started
+                    .continuation
+                    .as_deref()
+                    .and_then(|id| self.render_card_continuation(id, &p)),
+            )
             .into_any_element()
     }
 }
@@ -498,6 +537,7 @@ mod tests {
             model: None,
             effort: None,
             reason: None,
+            continuation: None,
         };
         let (reply, mut rx) = super::oneshot::channel();
         assert!(
@@ -518,6 +558,7 @@ mod tests {
             model: Some("GPT-6.3 Astra".into()),
             effort: Some("high".into()),
             reason: Some("Well-defined, with tests.".into()),
+            continuation: Some("then-1".into()),
         };
         let tool = |name: &str, output: Option<(String, bool)>| Item::Tool {
             id: "c".into(),
@@ -535,7 +576,7 @@ mod tests {
             live: String::new(),
             expanded: false,
         };
-        let ok = Some((start::result_text(&s), false));
+        let ok = Some((start::result_text(&s, true), false));
         assert_eq!(started_by(&tool("start_worktree", ok.clone())), Some(s));
         assert_eq!(started_by(&tool("bash", ok)), None);
         let failed = Some(("could not read issue #4".into(), true));

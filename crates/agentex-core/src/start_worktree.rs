@@ -5,7 +5,9 @@
 //! chat (or finds the issue's worktree, if it has one), and answers with
 //! where it is ([`Started`]). Fire and forget: the local chat doesn't watch
 //! that chat afterwards. It can send it one more instruction when the user
-//! asks for that ([`crate::follow_up_worktree`]).
+//! asks for that ([`crate::follow_up_worktree`]). Only when the user asked for
+//! work after it does agentex resume the local chat once the task is done
+//! ([`crate::continuation`]).
 
 use std::path::PathBuf;
 
@@ -14,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{ApiKind, Config, ProviderConfig};
+use crate::continuation::{self, Plan};
 use crate::model_name::{format_model_id, model_display_name};
 use crate::provider::ToolSpec;
 
@@ -33,6 +36,8 @@ pub struct Request {
     pub effort: Option<String>,
     /// Why the local chat chose that model and effort, in one line.
     pub reason: Option<String>,
+    /// The work the user asked for after it.
+    pub then: Option<Plan>,
 }
 
 /// The worktree chat the call started, or found.
@@ -63,6 +68,10 @@ pub struct Started {
     /// as the choice wasn't applied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The id of what this chat does once the task is done, when registered
+    /// ([`crate::continuation`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
 }
 
 impl Started {
@@ -282,6 +291,10 @@ pub fn spec(candidates: &[Candidate]) -> ToolSpec {
             "description": "When you chose the model or the effort: why they suit this task, in one short sentence, in the user's language. The card shows it to the user"
         });
     }
+    for (key, schema) in continuation::properties() {
+        properties[key] = schema;
+    }
+    let after = continuation::GUIDE;
     ToolSpec {
         name: TOOL.into(),
         description: format!(
@@ -291,9 +304,10 @@ Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for t
 - Write `prompt` for an agent who can read the issue but cannot see this conversation. The app supplies the issue number. If the issue suffices, one line like \"Fix the login bug.\" is enough.
 - Ask what the agent might do differently given this conversation. Add only those details missing from the issue: current decisions and why, constraints, observed reproduction steps or acceptance checks. For example, \"Keep the old cookie name so existing sessions survive. Reproduced only after restart. Verify that a signed-in user stays signed in.\" Omit superseded ideas, secrets, chat logs and unrelated messages. Keep private details out of GitHub.
 - One agent per worktree: if the issue already has one, it is returned instead and the prompt isn't sent.
-- Fire and forget: you aren't told how that chat goes, so don't wait for it or report on its work. To change the task later, the user does it in that worktree's chat (the card here opens it), or asks here and you send it with follow_up_worktree, the one way to reach another chat.
+- Fire and forget, except for `then`: you aren't told how that chat goes, so don't wait for it or report on its work. To change the task later, the user does it in that worktree's chat (the card here opens it), or asks here and you send it with follow_up_worktree, the one way to reach another chat.
 - The user stays in this chat. Once the call succeeds, tell them in one short sentence that you handed the issue off (its number and the worktree's branch), and that the card here opens that chat; then end your turn.
 - The user asking for the work is the go-ahead; don't ask for confirmation first.
+{after}
 {choice}"
         ),
         schema: json!({
@@ -339,6 +353,7 @@ pub fn parse(input: &Value) -> Result<Request> {
         effort: text("effort"),
         // One line, whatever it was written as.
         reason: text("reason").map(|r| r.split_whitespace().collect::<Vec<_>>().join(" ")),
+        then: continuation::parse(input)?,
     })
 }
 
@@ -475,9 +490,15 @@ pub fn summarize(input: &Value) -> String {
 }
 
 /// The call's result, for the model and the UI's card: [`Started`] as JSON,
-/// with a note for the model.
-pub fn result_text(started: &Started) -> String {
-    let note = if started.existing {
+/// with a note for the model. `continues`: the call said what comes after it.
+pub fn result_text(started: &Started, continues: bool) -> String {
+    let note = if started.continuation.is_some() {
+        "The worktree chat started with the prompt. agentex resumes this chat with a message once its run ends well; if it fails or is stopped, nothing continues and the card says so. Tell the user in one short sentence that you handed the issue off (number and branch) and what you'll do after it, then end your turn: don't wait, poll or do that work now."
+    } else if continues && !started.existing {
+        "The worktree chat started with the prompt, but what comes after it couldn't be registered: this chat won't resume by itself. Tell the user in one or two short sentences that you handed the issue off (number and branch) and that they must ask here for the next step once it is done. Then end your turn."
+    } else if continues {
+        "The issue already had this worktree chat; nothing new was started, the prompt was not sent, and this chat won't resume by itself. If the user asked for something new on it, send that with follow_up_worktree (`task` is this session_id), with the same `then` and `authorization`. Otherwise tell them in one or two short sentences that the issue is already being worked on in that worktree, which the card here opens, and that they must ask here for the next step once it is done. Then end your turn."
+    } else if started.existing {
         "The issue already had this worktree chat; nothing new was started and the prompt was not sent. If the user asked for something new on it, send that with follow_up_worktree (`task` is this session_id). Otherwise tell them in one short sentence that the issue is already being worked on in that worktree, which the card here opens; then end your turn."
     } else {
         "The worktree chat started with the prompt. Tell the user in one short sentence that you handed the issue off to it (number and branch), and that the card here opens it; you don't follow up on it unless they ask. Then end your turn."
@@ -518,6 +539,7 @@ pub(crate) mod tests {
                 model: None,
                 effort: None,
                 reason: None,
+                then: None,
             }
         );
         assert_eq!(
@@ -869,8 +891,9 @@ pub(crate) mod tests {
             model: Some("GPT-6.3 Astra".into()),
             effort: Some("high".into()),
             reason: None,
+            continuation: None,
         };
-        let text = result_text(&s);
+        let text = result_text(&s, false);
         assert!(!text.contains("\"reason\""));
         assert!(text.contains("already had"));
         assert_eq!(s.model_label().as_deref(), Some("GPT-6.3 Astra · high"));
@@ -890,8 +913,9 @@ pub(crate) mod tests {
             model: None,
             effort: None,
             reason: Some("Well-defined, with tests.".into()),
+            continuation: None,
         };
-        let read = parse_result(&result_text(&s)).unwrap();
+        let read = parse_result(&result_text(&s, false)).unwrap();
         assert_eq!(read, s);
         assert_eq!(read.shown_reason(), Some("Well-defined, with tests."));
         let found = Started {
@@ -972,5 +996,45 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("unknown model 'astra 7'"), "{e}");
+    }
+
+    #[test]
+    fn what_comes_after_the_task_needs_the_users_words() {
+        let call = |v: Value| parse(&v).map(|r| r.then);
+        assert_eq!(call(json!({ "issue": 3, "prompt": "x" })).unwrap(), None);
+        assert!(call(json!({ "issue": 3, "prompt": "x", "then": "merge it" })).is_err());
+        let then = call(json!({
+            "issue": 3, "prompt": "x", "then": "Merge it.", "authorization": "then merge it",
+        }))
+        .unwrap()
+        .unwrap();
+        assert_eq!(then.then, "Merge it.");
+        assert_eq!(then.authorization, "then merge it");
+    }
+
+    #[test]
+    fn the_result_says_whether_the_chat_resumes() {
+        let s = |existing, continuation: Option<&str>| Started {
+            issue: 3,
+            title: "T".into(),
+            branch: "t-3".into(),
+            path: "/w/t-3".into(),
+            session_id: "s".into(),
+            existing,
+            model: None,
+            effort: None,
+            reason: None,
+            continuation: continuation.map(String::from),
+        };
+        let registered = result_text(&s(false, Some("then-1")), true);
+        assert!(registered.contains("agentex resumes this chat"));
+        assert_eq!(
+            parse_result(&registered).unwrap().continuation.as_deref(),
+            Some("then-1")
+        );
+        for existing in [false, true] {
+            assert!(result_text(&s(existing, None), true).contains("won't resume by itself"));
+            assert!(!result_text(&s(existing, None), false).contains("resume"));
+        }
     }
 }
