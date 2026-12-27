@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use agentex_core::Untaken;
 use agentex_core::follow_up_worktree::{self as follow, Delivery, Request, State, Target};
 use serde::{Deserialize, Serialize};
 
@@ -152,14 +153,17 @@ impl FollowUps {
         self.records.drain(..extra);
     }
 
-    /// Notes how a queued delivery ended. The first end stands, but for a
-    /// hook that blocks a message as its turn starts.
+    /// Notes how a queued delivery ended. The first end stands.
     fn settle(&mut self, id: &str, state: State) {
-        let Some(r) = self.records.iter_mut().find(|r| {
-            r.id == id
-                && (r.state == State::Queued
-                    || (r.state == State::Delivered && state == State::Blocked))
-        }) else {
+        self.change(id, State::Queued, state);
+    }
+
+    fn change(&mut self, id: &str, from: State, state: State) {
+        let Some(r) = self
+            .records
+            .iter_mut()
+            .find(|r| r.id == id && r.state == from)
+        else {
             return;
         };
         r.state = state;
@@ -221,8 +225,6 @@ struct Ask {
     /// The asking chat's folder: its project is where tasks are looked for.
     cwd: PathBuf,
     asked: Option<Instant>,
-    /// The user's last word there: that message, or an answer since.
-    said: Option<Instant>,
     instruction: String,
 }
 
@@ -261,6 +263,21 @@ impl Task {
         }
         let pinned = target.task.is_some() || target.branch.is_some();
         (pinned || named.iter().flatten().all(|i| *i == n)).then_some(true)
+    }
+
+    /// Whether `text` says which task it is about, and it is this one.
+    fn named_in(&self, text: &str) -> bool {
+        let whole = |name: &str| {
+            text.match_indices(name).any(|(at, _)| {
+                let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '/');
+                !text[..at].ends_with(part) && !text[at + name.len()..].starts_with(part)
+            })
+        };
+        let title = self.title.trim();
+        self.issue().is_some_and(|n| whole(&format!("#{n}")))
+            || [self.id.as_str(), &self.branch, title]
+                .into_iter()
+                .any(|name| !name.is_empty() && whole(name))
     }
 
     fn describe(&self) -> String {
@@ -360,7 +377,6 @@ impl AgentexApp {
             origin: origin.session_id.clone(),
             cwd: origin.cwd.clone(),
             asked: origin.asked,
-            said: origin.asked.max(origin.answered),
             instruction: request.instruction,
         };
         let found = self
@@ -451,7 +467,13 @@ impl AgentexApp {
     /// that the user doesn't want it any more.
     fn follow_up_known(&self, ask: &Ask, task: &Task) -> Result<Option<Delivery>, String> {
         let stopping = self.conversation(&task.id).is_some_and(|c| c.stopping);
-        if stopping || self.follow_ups.held(&task.id, ask.said) {
+        // The user's last word on it: the message, or an answer since to a
+        // card about this task. Another card's says nothing of it.
+        let answered = self.conversations.get(&ask.token).and_then(|c| {
+            let about = |(at, text): &(Instant, String)| task.named_in(text).then_some(*at);
+            c.answered.iter().filter_map(about).max()
+        });
+        if stopping || self.follow_ups.held(&task.id, ask.asked.max(answered)) {
             return Err(HELD.into());
         }
         let known = self.follow_ups.repeated(ask, &task.id);
@@ -657,11 +679,16 @@ impl AgentexApp {
         }
     }
 
-    /// A hook blocked a prompt as its turn started: a follow-up wasn't
+    /// A message's turn ended before its model had it: a follow-up wasn't
     /// delivered after all.
-    pub(crate) fn follow_up_blocked(&mut self, text: &str) {
+    pub(crate) fn follow_up_untaken(&mut self, text: &str, why: Untaken) {
+        let state = match why {
+            Untaken::Blocked => State::Blocked,
+            Untaken::Stopped => State::Stopped,
+            Untaken::Failed => State::Failed,
+        };
         if let Some((id, _)) = follow::parse_message(text) {
-            self.follow_ups.settle(id, State::Blocked);
+            self.follow_ups.change(id, State::Delivered, state);
         }
     }
 
@@ -707,7 +734,10 @@ impl AgentexApp {
             Some(id) => {
                 conv.asked_queued.insert(id, now);
             }
-            None => conv.asked = Some(now),
+            None => {
+                conv.asked = Some(now);
+                conv.answered.clear();
+            }
         }
     }
 

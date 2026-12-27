@@ -19,7 +19,7 @@ use agentex_core::permissions::{self, Permissions};
 use agentex_core::plan::PlanReply;
 use agentex_core::{
     Agent, AgentEvent, Command, Decision, Followup, Mode, Prompt, ProviderConfig, Session,
-    SessionHandle, session,
+    SessionHandle, Untaken, session,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -446,7 +446,7 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         AgentEvent::Todos(t) => format!("todos:{}", t.len()),
         AgentEvent::Compacted { .. } => "compacted".into(),
         AgentEvent::Checkpoint { .. } => return None,
-        AgentEvent::PromptBlocked { text } => format!("blocked:{text}"),
+        AgentEvent::PromptUntaken { text, why } => format!("untaken:{why:?}:{text}"),
         AgentEvent::Rewound { report, .. } => format!("rewound:{report}"),
         AgentEvent::Forked { report, .. } => format!("forked:{report}"),
         AgentEvent::Retrying { .. } => "retrying".into(),
@@ -2251,7 +2251,6 @@ async fn prompt_and_session_hooks_add_context_or_block() {
         [
             "turn_started",
             "notice:Prompt blocked by a UserPromptSubmit hook: no secrets",
-            "blocked:my password is x",
             "turn_ended",
         ]
     );
@@ -4523,6 +4522,56 @@ fn fake_claude(dir: &TempDir, script: &str) -> Agent {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = ProviderConfig::new("cc", ApiKind::ClaudeCode, path.to_str().unwrap(), "opus");
     Agent::new(cfg, dir.path().to_path_buf())
+}
+
+/// A queued message is said to be sent when its turn starts; if the model
+/// never gets it, that is corrected.
+#[tokio::test]
+async fn a_queued_message_the_model_never_gets_is_said_to_be_untaken() {
+    let untaken = async |agent: Agent| {
+        let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+        session.follow_up("Merge main".into(), Followup::Queue);
+        let mut sent = false;
+        let wait = async {
+            loop {
+                match rx.recv().await.unwrap() {
+                    AgentEvent::FollowupSent { .. } => sent = true,
+                    AgentEvent::PromptUntaken { text, why } => {
+                        assert!(sent && text == "Merge main");
+                        return Some(why);
+                    }
+                    // Taken: its answer comes.
+                    AgentEvent::TextDelta(_) => return None,
+                    _ => {}
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), wait)
+            .await
+            .unwrap()
+    };
+    let dir = TempDir::new();
+    // The engine doesn't start.
+    let missing = dir.path().join("no-claude");
+    let cfg = ProviderConfig::new("cc", ApiKind::ClaudeCode, missing.to_str().unwrap(), "opus");
+    let broken = Agent::new(cfg, dir.path().to_path_buf());
+    assert_eq!(untaken(broken).await, Some(Untaken::Failed));
+    // A hook blocks it.
+    let reply = || {
+        Reply::Sse(openai(
+            [vec![o_text("hi")], o_finish("stop", 10, 1)].concat(),
+        ))
+    };
+    let mock = MockProvider::start(vec![reply()]).await;
+    let native = || agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let block = hook(
+        HookEvent::UserPromptSubmit,
+        None,
+        r#"echo '{"decision":"block","reason":"no"}'"#,
+    );
+    let hooked = native().with_hooks(Hooks::from_hooks(vec![block]));
+    assert_eq!(untaken(hooked).await, Some(Untaken::Blocked));
+    assert_eq!(untaken(native()).await, None);
 }
 
 #[tokio::test]
