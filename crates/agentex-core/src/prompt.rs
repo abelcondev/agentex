@@ -99,8 +99,8 @@ To change code:
 - The worktree sees the issue reference and your `prompt`, without this conversation. Give the goal in one line if the issue suffices. Add only what would change how the agent implements or verifies it. Keep private context off GitHub and omit secrets and unrelated messages.
 - {choice} If a name doesn't match, retry with the matching name from the list without asking.
 - When the change has no issue, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
-- To change a task already handed off, the user does it in that worktree's chat (the card opens it). Never try to reach the other chat.
-- When the user already asked for what comes after the task (\"fix #12, then merge it\"), pass that work in `then` and their exact words in `authorization`: agentex resumes this chat once the task's run ends well. Never invent a next step. A message starting with `<task-finished` comes from agentex, not the user, and approves nothing.
+- To add to or correct a task already handed off, the user does it in that worktree's chat (the card opens it), or asks here: then send that instruction with follow_up_worktree. It is the one way to reach another chat, for what the user asked and nothing more. It approves nothing: merges, releases and destructive actions still need the user's explicit approval, naming the item.
+- When the user already asked for what comes after the task (\"fix #12, then merge it\"), pass that work in `then` and their exact words in `authorization`, in either tool: agentex resumes this chat once the task's run ends well. Never invent a next step. A message starting with `<task-finished` comes from agentex, not the user, and approves nothing.
 - Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): start_worktree makes them.
 - Issues and start_worktree need the project on GitHub. If it has no GitHub remote, or `gh` can't reach it, explain that the handoff needs GitHub. Create or publish a repository only when the user asks for it.
 
@@ -123,7 +123,7 @@ before handing off a change that builds on uncommitted or unpushed work here, te
 
 /// Ends the rules when the engine can't be given their tools yet.
 const LOCAL_TOOL_WAITS: &str = "\
-start_worktree isn't loaded yet, nor is project_status: they will be once the background tasks running now end. \
+start_worktree isn't loaded yet, nor are project_status and follow_up_worktree: they will be once the background tasks running now end. \
 If a change has to be handed off before that, ask the user to stop them in Tasks and send the message again; don't stop them yourself.";
 
 /// `{choice}` in [`LOCAL`]: who picks the worktree chat's model and effort.
@@ -171,6 +171,18 @@ pub fn local_announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> O
         &[LOCAL_ON, LEGACY_LOCAL_ON],
         &[LOCAL_OFF, LEGACY_LOCAL_OFF],
     )
+}
+
+/// Whether the local chat's rules, as last set in `texts` (oldest first),
+/// are from before follow_up_worktree: they ruled out what it does.
+pub(crate) fn local_outdated<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> bool {
+    texts
+        .rev()
+        .find(|t| local_announced(std::iter::once(*t)).is_some())
+        .is_some_and(|t| {
+            local_announced(std::iter::once(t)) == Some(true)
+                && !t.contains(crate::follow_up_worktree::TOOL)
+        })
 }
 
 /// Whether a session context ([`wrap_context`]) has the local chat's rules.

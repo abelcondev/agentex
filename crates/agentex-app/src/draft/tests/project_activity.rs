@@ -14,7 +14,7 @@ use crate::project_activity::ProjectActivity;
 use crate::side::SideTab;
 use crate::worktree::fixtures::git;
 
-fn permission(tool: &str) -> (AgentEvent, oneshot::Receiver<Decision>) {
+pub(super) fn permission(tool: &str) -> (AgentEvent, oneshot::Receiver<Decision>) {
     let (reply, rx) = oneshot::channel();
     let ev = AgentEvent::PermissionRequest {
         tool: tool.into(),
@@ -75,7 +75,7 @@ impl Fixture {
     }
 
     /// Opens chat `id` and starts a turn in it.
-    fn turn(&self, id: &str, cx: &mut VisualTestContext) -> u64 {
+    pub(super) fn turn(&self, id: &str, cx: &mut VisualTestContext) -> u64 {
         self.go(id, cx);
         self.app.update(cx, |app, cx| {
             let token = app.conv().token;
@@ -111,7 +111,7 @@ impl Fixture {
     }
 
     /// What project_status answers chat `token`.
-    fn ask(&self, token: u64, cx: &mut VisualTestContext) -> String {
+    pub(super) fn ask(&self, token: u64, cx: &mut VisualTestContext) -> String {
         let (reply, mut rx) = oneshot::channel();
         self.app.update(cx, |app, cx| {
             app.dispatch(token, AgentEvent::ProjectStatus { reply }, cx)

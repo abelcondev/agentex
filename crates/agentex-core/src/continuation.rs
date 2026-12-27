@@ -15,8 +15,8 @@
 //!   prompt, or a message in its queue by its [`crate::followup::Pending`]
 //!   id. A run that ends before that message was taken is not its end.
 //!
-//! A later way to hand work to a chat that exists registers the same way,
-//! with [`Request::Queued`].
+//! [`crate::start_worktree`] registers the first, [`crate::follow_up_worktree`]
+//! the second.
 //!
 //! The rules:
 //! - It carries no authority. The plan quotes the user, and the quote must be
@@ -400,7 +400,9 @@ impl Continuations {
         }
         let same = |c: &&Continuation| c.origin == origin && Some(c.task.as_str()) == task;
         if self.all.iter().filter(same).any(Continuation::pending) {
-            bail!("this chat already waits for that task; cancel that first");
+            bail!(
+                "agentex already resumes this chat once that task is done, with whatever it is sent before that: leave 'then' and 'authorization' out"
+            );
         }
         if self
             .all
@@ -413,6 +415,13 @@ impl Continuations {
             );
         }
         Ok(())
+    }
+
+    /// The continuation `origin` still has after `task`.
+    pub fn pending_after(&self, origin: &str, task: &str) -> Option<&Continuation> {
+        self.all
+            .iter()
+            .find(|c| c.pending() && c.origin == origin && c.task == task)
     }
 
     /// Registers `new`; its id.

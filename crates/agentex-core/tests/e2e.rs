@@ -435,6 +435,11 @@ fn describe(ev: &AgentEvent) -> Option<String> {
             format!("start_worktree:#{issue}:{prompt}")
         }
         AgentEvent::ProjectStatus { .. } => "project_status".into(),
+        AgentEvent::FollowUpWorktree { request, .. } => format!(
+            "follow_up_worktree:#{}:{}",
+            request.target.issue.unwrap_or_default(),
+            request.instruction
+        ),
         AgentEvent::ModeChanged(m) => format!("mode:{}", m.label()),
         AgentEvent::HookReview { hooks, .. } => format!("hook_review:{}", hooks.join(" ; ")),
         AgentEvent::Notice(n) => format!("notice:{n}"),
@@ -524,6 +529,24 @@ async fn run_turn(
                     let _ = reply.send(decision == Some(Decision::Allow));
                 }
                 AgentEvent::ProjectStatus { reply } => reply.send("Project: demo".into()).unwrap(),
+                AgentEvent::FollowUpWorktree { request, reply, .. } => reply
+                    .send(match request.target.issue {
+                        Some(12) => Ok(agentex_core::follow_up_worktree::Delivery {
+                            delivery_id: "fu-1".into(),
+                            task: "s1".into(),
+                            issue: Some(12),
+                            branch: "issue-12".into(),
+                            title: String::new(),
+                            instruction: request.instruction,
+                            state: agentex_core::follow_up_worktree::State::Queued,
+                            busy: true,
+                            duplicate: false,
+                            waiting_on: None,
+                            continuation: None,
+                        }),
+                        _ => Err("No task fits.".into()),
+                    })
+                    .unwrap(),
                 AgentEvent::StartWorktree { issue, reply, .. } => match decision {
                     Some(Decision::Deny) => reply.send(Err("no repository".into())).unwrap(),
                     _ => reply
@@ -5964,6 +5987,71 @@ async fn only_the_local_chat_reads_the_projects_status() {
         events
             .iter()
             .any(|e| e.starts_with("error:") && e.contains("project_status only runs")),
+        "{events:#?}"
+    );
+}
+
+#[tokio::test]
+async fn only_the_local_chat_follows_up_on_a_worktree_chat() {
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    let call = |issue: u32| {
+        [(
+            "follow_up_worktree",
+            match issue {
+                12 => r#"{"issue": 12, "instruction": "Resolve the conflicts with main"}"#,
+                _ => r#"{"issue": 99, "instruction": "Resolve the conflicts with main"}"#,
+            },
+        )]
+    };
+    let offered = |body: &Value| {
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["function"]["name"] == "follow_up_worktree")
+    };
+    // Whatever the mode, the app decides: it runs without a card.
+    for mode in [Mode::Default, Mode::Bypass] {
+        let mock = mock_calls(&call(12)).await;
+        let a = agent(ApiKind::Openai, &mock.url, dir.path(), mode);
+        let (_, events) = run_turn(a, "tell #12 to resolve its conflicts", no_permissions).await;
+        assert!(offered(&mock.requests()[0].body));
+        assert!(!asked(&events), "{events:#?}");
+        let sent = "follow_up_worktree:#12:Resolve the conflicts with main".to_string();
+        assert!(events.contains(&sent), "{events:#?}");
+        let result = events.iter().find_map(|e| e.strip_prefix("ok:{")).unwrap();
+        let delivery =
+            agentex_core::follow_up_worktree::parse_result(&format!("{{{result}")).unwrap();
+        assert_eq!(delivery.delivery_id, "fu-1");
+    }
+
+    // What the app refuses is the call's error.
+    let mock = mock_calls(&call(99)).await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(a, "tell #99 to resolve its conflicts", no_permissions).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("error:") && e.contains("No task fits.")),
+        "{events:#?}"
+    );
+
+    // A task's chat isn't offered it, and a call is refused before it
+    // reaches the app: one task can't reach another.
+    let other = TempDir::new();
+    let mock = mock_calls(&call(12)).await;
+    let a = agent(ApiKind::Openai, &mock.url, other.path(), Mode::Bypass);
+    let (_, events) = run_turn(a, "tell #12 to resolve its conflicts", no_permissions).await;
+    assert!(!offered(&mock.requests()[0].body));
+    assert!(
+        !events.iter().any(|e| e.starts_with("follow_up_worktree:")),
+        "{events:#?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e.starts_with("error:") && e.contains("follow_up_worktree only runs")),
         "{events:#?}"
     );
 }

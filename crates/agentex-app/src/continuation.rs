@@ -9,7 +9,8 @@
 //!
 //! A tool that hands work to a chat calls [`AgentexApp::check_plan`] before it
 //! does anything, and [`AgentexApp::register_continuation`] once the request
-//! is on its way.
+//! is on its way: start_worktree with the new chat's first prompt,
+//! follow_up_worktree with the message it queued.
 
 use std::collections::HashSet;
 
@@ -168,6 +169,19 @@ impl AgentexApp {
         }));
     }
 
+    /// A message left the queue of chat `token` unsent. One kept there while
+    /// the user edited it holds back the end of a run that is over, so the
+    /// session says again that it settled.
+    pub(crate) fn queue_shrank(&self, token: u64) {
+        let Some(conv) = self.conversations.get(&token) else {
+            return;
+        };
+        let store = &self.continuations.store;
+        if store.runs(&conv.session_id) || store.ready(&conv.session_id).is_some() {
+            conv.session.send(Command::RunPending);
+        }
+    }
+
     /// Sends Project chat `origin` the oldest message ready for it, if it is
     /// free: it doesn't run, wait on a card, or wait for an answer.
     pub(crate) fn continue_chat(&mut self, origin: &str, cx: &mut Context<Self>) {
@@ -302,12 +316,6 @@ impl AgentexApp {
         self.continuations
             .store
             .end_where(Ended::ChatStopped, |c| c.origin == id);
-    }
-
-    /// The user sent a prompt in the open chat.
-    pub(crate) fn note_user_wrote(&mut self) {
-        let id = self.conv().session_id.clone();
-        self.continuations.store.user_wrote(&id);
     }
 
     /// Where a continuation stands, in a few words.

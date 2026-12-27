@@ -1359,6 +1359,10 @@ mod tests {
             "project_status"
         );
         assert_eq!(
+            translate(crate::bridge::FOLLOW_UP_WORKTREE, &json!({ "issue": 1 })),
+            ("follow_up_worktree".into(), json!({ "issue": 1 }))
+        );
+        assert_eq!(
             translate("browser", &json!({"url": "u"})),
             ("browser".into(), json!({"url": "u"}))
         );

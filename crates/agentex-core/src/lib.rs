@@ -12,6 +12,7 @@ pub mod config;
 pub mod continuation;
 pub mod destructive;
 pub mod diff;
+pub mod follow_up_worktree;
 pub mod followup;
 pub mod git;
 pub mod hooks;

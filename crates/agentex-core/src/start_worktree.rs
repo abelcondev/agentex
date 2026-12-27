@@ -3,10 +3,11 @@
 //! worktree chat, as the Issues pane's "Work on it in a worktree" does, with
 //! the prompt the local chat wrote. The UI makes the worktree and starts its
 //! chat (or finds the issue's worktree, if it has one), and answers with
-//! where it is ([`Started`]). Fire and forget: the local chat neither
-//! messages nor watches that chat afterwards; the user talks to it. Only when
-//! the user asked for work after it does agentex resume the local chat once
-//! the task is done ([`crate::continuation`]).
+//! where it is ([`Started`]). Fire and forget: the local chat doesn't watch
+//! that chat afterwards. It can send it one more instruction when the user
+//! asks for that ([`crate::follow_up_worktree`]). Only when the user asked for
+//! work after it does agentex resume the local chat once the task is done
+//! ([`crate::continuation`]).
 
 use std::path::PathBuf;
 
@@ -303,7 +304,7 @@ Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for t
 - Write `prompt` for an agent who can read the issue but cannot see this conversation. The app supplies the issue number. If the issue suffices, one line like \"Fix the login bug.\" is enough.
 - Ask what the agent might do differently given this conversation. Add only those details missing from the issue: current decisions and why, constraints, observed reproduction steps or acceptance checks. For example, \"Keep the old cookie name so existing sessions survive. Reproduced only after restart. Verify that a signed-in user stays signed in.\" Omit superseded ideas, secrets, chat logs and unrelated messages. Keep private details out of GitHub.
 - One agent per worktree: if the issue already has one, it is returned instead and the prompt isn't sent.
-- Fire and forget, except for `then`: you can't message or watch that chat afterwards; the user talks to it from now on. Don't wait for it or report on its work. To change the task later, the user does it in that worktree's chat (the card here opens it); never try to reach the other chat.
+- Fire and forget, except for `then`: you aren't told how that chat goes, so don't wait for it or report on its work. To change the task later, the user does it in that worktree's chat (the card here opens it), or asks here and you send it with follow_up_worktree, the one way to reach another chat.
 - The user stays in this chat. Once the call succeeds, tell them in one short sentence that you handed the issue off (its number and the worktree's branch), and that the card here opens that chat; then end your turn.
 - The user asking for the work is the go-ahead; don't ask for confirmation first.
 {after}
@@ -318,15 +319,20 @@ Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for t
     }
 }
 
-/// Reads a call's input. The issue may come as a number or as text
-/// (`"12"`, `"#12"`).
-pub fn parse(input: &Value) -> Result<Request> {
-    let issue = match &input["issue"] {
+/// An issue's number as a call gives it: 12, "12" or "#12".
+pub(crate) fn issue_number(value: &Value) -> Option<u64> {
+    match value {
         Value::Number(n) => n.as_u64(),
         Value::String(s) => s.trim().trim_start_matches('#').parse().ok(),
         _ => None,
-    };
-    let Some(issue) = issue.filter(|n| *n > 0) else {
+    }
+    .filter(|n| *n > 0)
+}
+
+/// Reads a call's input. The issue may come as a number or as text
+/// (`"12"`, `"#12"`).
+pub fn parse(input: &Value) -> Result<Request> {
+    let Some(issue) = issue_number(&input["issue"]) else {
         bail!("'issue' must be the issue's number, like 12");
     };
     let prompt = input["prompt"].as_str().unwrap_or("").trim().to_string();
@@ -491,11 +497,11 @@ pub fn result_text(started: &Started, continues: bool) -> String {
     } else if continues && !started.existing {
         "The worktree chat started with the prompt, but what comes after it couldn't be registered: this chat won't resume by itself. Tell the user in one or two short sentences that you handed the issue off (number and branch) and that they must ask here for the next step once it is done. Then end your turn."
     } else if continues {
-        "The issue already had this worktree chat; nothing new was started, the prompt was not sent, and this chat won't resume by itself. Tell the user so in one or two short sentences: the issue is already being worked on in that worktree, which the card here opens, and they must ask here for the next step once it is done. Then end your turn."
+        "The issue already had this worktree chat; nothing new was started, the prompt was not sent, and this chat won't resume by itself. If the user asked for something new on it, send that with follow_up_worktree (`task` is this session_id), with the same `then` and `authorization`. Otherwise tell them in one or two short sentences that the issue is already being worked on in that worktree, which the card here opens, and that they must ask here for the next step once it is done. Then end your turn."
     } else if started.existing {
-        "The issue already had this worktree chat; nothing new was started and the prompt was not sent. Tell the user in one short sentence that the issue is already being worked on in that worktree, which the card here opens; then end your turn."
+        "The issue already had this worktree chat; nothing new was started and the prompt was not sent. If the user asked for something new on it, send that with follow_up_worktree (`task` is this session_id). Otherwise tell them in one short sentence that the issue is already being worked on in that worktree, which the card here opens; then end your turn."
     } else {
-        "The worktree chat started with the prompt. Tell the user in one short sentence that you handed the issue off to it (number and branch), and that the card here opens it; they talk to it from now on and you don't follow up on it. Then end your turn."
+        "The worktree chat started with the prompt. Tell the user in one short sentence that you handed the issue off to it (number and branch), and that the card here opens it; you don't follow up on it unless they ask. Then end your turn."
     };
     let mut v = serde_json::to_value(started).unwrap_or_default();
     v["note"] = json!(note);

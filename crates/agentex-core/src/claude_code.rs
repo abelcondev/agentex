@@ -583,6 +583,7 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
             "--allowedTools".into(),
             crate::bridge::START_WORKTREE.into(),
             crate::bridge::PROJECT_STATUS.into(),
+            crate::bridge::FOLLOW_UP_WORKTREE.into(),
         ]);
     }
     let model = options.model.trim();
@@ -3156,7 +3157,7 @@ mod tests {
         assert_eq!(task.claude_task_reminder(), None);
         assert_eq!(task.claude_carried_conversation(), None);
         // The local chat hears its rules instead.
-        let mut local = Agent::new(claude, main_dir);
+        let mut local = Agent::new(claude, main_dir.clone());
         assert_eq!(local.claude_task_reminder(), None);
         let rules = local.local_news(false, false).unwrap();
         assert!(rules.contains("Project chat") && rules.contains("start_worktree"));
@@ -3169,6 +3170,16 @@ mod tests {
         local.record_reminder(Some(rules));
         local.engine_session = Some("cc-1".into());
         assert_eq!(local.local_news(false, false), None);
+        // A chat told the rules before follow_up_worktree, which ruled it
+        // out, hears today's once.
+        let mut old = Agent::new(local.provider.clone(), main_dir);
+        let rules = old.local_news(false, false).unwrap();
+        assert!(rules.contains("follow_up_worktree"), "{rules}");
+        old.record_prompt("go", &[]);
+        old.record_reminder(Some(rules.replace("follow_up_worktree", "another chat")));
+        let again = old.local_news(false, false).unwrap();
+        old.record_reminder(Some(again));
+        assert_eq!(old.local_news(false, false), None);
         // Unless the engine may have lost it.
         local.retell_reminders();
         assert!(local.local_news(false, false).is_some());
@@ -3256,11 +3267,12 @@ mod tests {
             config["mcpServers"]["agentex"],
             json!({ "type": "http", "url": "http://127.0.0.1:1/mcp/s" })
         );
-        assert!(a.windows(3).any(|w| w
+        assert!(a.windows(4).any(|w| w
             == [
                 "--allowedTools",
                 crate::bridge::START_WORKTREE,
-                crate::bridge::PROJECT_STATUS
+                crate::bridge::PROJECT_STATUS,
+                crate::bridge::FOLLOW_UP_WORKTREE
             ]));
     }
 
@@ -3284,6 +3296,10 @@ mod tests {
         assert_eq!(
             translate(crate::bridge::PROJECT_STATUS, &json!({})).0,
             "project_status"
+        );
+        assert_eq!(
+            translate(crate::bridge::FOLLOW_UP_WORKTREE, &json!({ "issue": 1 })),
+            ("follow_up_worktree".into(), json!({ "issue": 1 }))
         );
     }
 
@@ -3446,7 +3462,7 @@ mod tests {
         assert_eq!(r["behavior"], "deny");
         // The local chat runs commands and refuses edits, with no card, in
         // every mode.
-        let mut local = Agent::new(claude, main_dir);
+        let mut local = Agent::new(claude, main_dir.clone());
         for mode in Mode::ALL {
             local.set_mode(mode);
             for cmd in [

@@ -1,13 +1,14 @@
 //! The MCP server that gives a CLI engine's local chat agentex's own
-//! start_worktree ([`crate::start_worktree`]) and project_status
-//! ([`crate::project_status`]) tools.
+//! start_worktree ([`crate::start_worktree`]), project_status
+//! ([`crate::project_status`]) and follow_up_worktree
+//! ([`crate::follow_up_worktree`]) tools.
 //!
 //! On Claude Code and Antigravity the agent loop runs in the CLI, which
-//! only reaches tools through MCP. agentex serves both tools to it over
+//! only reaches tools through MCP. agentex serves them to it over
 //! MCP's streamable HTTP transport, on `127.0.0.1` at a random path the URL
 //! carries as its secret: both CLIs take an `http` server. A call runs as
-//! agentex's own tool does: an [`AgentEvent::StartWorktree`] or
-//! [`AgentEvent::ProjectStatus`] to the UI, whose answer is the call's
+//! agentex's own tool does: an [`AgentEvent::StartWorktree`],
+//! [`AgentEvent::ProjectStatus`] or [`AgentEvent::FollowUpWorktree`] to the UI, whose answer is the call's
 //! result. The server lives as long as
 //! its session's agent, and holds the session's events only weakly: they
 //! end when the session does.
@@ -30,8 +31,14 @@ pub const SERVER: &str = "agentex";
 pub const START_WORKTREE: &str = "mcp__agentex__start_worktree";
 /// The same for project_status.
 pub const PROJECT_STATUS: &str = "mcp__agentex__project_status";
+/// The same for follow_up_worktree.
+pub const FOLLOW_UP_WORKTREE: &str = "mcp__agentex__follow_up_worktree";
 /// The tools only the project's local chat has, by agentex's names.
-pub(crate) const TOOLS: [&str; 2] = [crate::start_worktree::TOOL, crate::project_status::TOOL];
+pub(crate) const TOOLS: [&str; 3] = [
+    crate::start_worktree::TOOL,
+    crate::project_status::TOOL,
+    crate::follow_up_worktree::TOOL,
+];
 
 /// The longest a request's headers or body may be.
 const MAX_HEADERS: usize = 64 * 1024;
@@ -45,6 +52,7 @@ pub fn local_name(name: &str) -> Option<&'static str> {
     match name {
         START_WORKTREE => Some(crate::start_worktree::TOOL),
         PROJECT_STATUS => Some(crate::project_status::TOOL),
+        FOLLOW_UP_WORKTREE => Some(crate::follow_up_worktree::TOOL),
         _ => None,
     }
 }
@@ -244,11 +252,15 @@ async fn handle(
                     .as_str()
                     .unwrap_or_default();
                 let run = async {
-                    if name == crate::project_status::TOOL {
-                        crate::project_status::run(true, &tx, cancel).await
-                    } else {
-                        crate::agent::start_worktree(true, call, &params["arguments"], &tx, cancel)
-                            .await
+                    let input = &params["arguments"];
+                    match name {
+                        crate::project_status::TOOL => {
+                            crate::project_status::run(true, &tx, cancel).await
+                        }
+                        crate::follow_up_worktree::TOOL => {
+                            crate::follow_up_worktree::run(true, call, input, &tx, cancel).await
+                        }
+                        _ => crate::agent::start_worktree(true, call, input, &tx, cancel).await,
                     }
                 };
                 match tokio::time::timeout(CALL_TIMEOUT, run).await {
@@ -313,7 +325,11 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let candidates = crate::start_worktree::tests::found();
         let spec = crate::start_worktree::spec(&candidates);
-        let tools = vec![spec.clone(), crate::project_status::spec()];
+        let tools = vec![
+            spec.clone(),
+            crate::project_status::spec(),
+            crate::follow_up_worktree::spec(),
+        ];
         let bridge = Bridge::start(&tx, tools).await.unwrap();
         let url = bridge.url().to_string();
 
@@ -364,6 +380,24 @@ mod tests {
             while let Some(ev) = rx.recv().await {
                 if let AgentEvent::ProjectStatus { reply } = ev {
                     let _ = reply.send("Project: demo".into());
+                } else if let AgentEvent::FollowUpWorktree { id, request, reply } = ev {
+                    assert_eq!((id.as_str(), request.target.issue), ("toolu_2", Some(5)));
+                    let _ = reply.send(match request.instruction.as_str() {
+                        "Rebase" => Err("No task works on #5.".into()),
+                        _ => Ok(crate::follow_up_worktree::Delivery {
+                            delivery_id: "fu-1".into(),
+                            task: "s1".into(),
+                            issue: Some(5),
+                            branch: "fix-5".into(),
+                            title: String::new(),
+                            instruction: request.instruction,
+                            state: crate::follow_up_worktree::State::Queued,
+                            busy: true,
+                            duplicate: false,
+                            waiting_on: None,
+                            continuation: None,
+                        }),
+                    });
                 } else if let AgentEvent::StartWorktree {
                     id,
                     issue,
@@ -420,6 +454,24 @@ mod tests {
         let r = r.unwrap();
         assert_eq!(r["result"]["isError"], false);
         assert_eq!(r["result"]["content"][0]["text"], "Project: demo");
+
+        for (instruction, error) in [("Merge main", false), ("Rebase", true)] {
+            let (_, r) = post(
+                &url,
+                json!({ "jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {
+                    "name": "follow_up_worktree",
+                    "arguments": { "issue": 5, "instruction": instruction },
+                    "_meta": { "claudecode/toolUseId": "toolu_2" } } }),
+            )
+            .await;
+            let r = r.unwrap();
+            assert_eq!(r["result"]["isError"], error, "{r}");
+            let text = r["result"]["content"][0]["text"].as_str().unwrap();
+            match crate::follow_up_worktree::parse_result(text) {
+                Some(sent) => assert_eq!((sent.delivery_id.as_str(), error), ("fu-1", false)),
+                None => assert!(error && text.contains("No task works on #5."), "{text}"),
+            }
+        }
 
         let (_, r) = post(
             &url,
