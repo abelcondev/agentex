@@ -316,7 +316,7 @@ impl AgentexApp {
     ) {
         if self.settings.take().is_some() {
             let id = self.conv().session_id.clone();
-            self.notifications.mark_read(&id);
+            self.notifications.mark_open_read(&id, false);
         } else if self.side.open && self.side.tab == tab {
             self.close_side(window, cx);
             return;

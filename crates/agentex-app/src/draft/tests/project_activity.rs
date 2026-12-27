@@ -351,3 +351,55 @@ fn opening_and_asking_read_nothing_from_github(cx: &mut TestAppContext) {
     // Each test put its own reads under way; the tab and the tool, none.
     assert_eq!(reads(cx), before + 2);
 }
+
+#[gpui_kit::test]
+fn read_questions_yield_to_merged_pr_and_leave_activity_intact(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let p = Project::new(&t.home, &["feature"]);
+    let key = crate::worktree::path_key(&p.main);
+    t.list(&[&p], cx);
+    let id = &p.tasks[0];
+    let task = t.turn(id, cx);
+    let local = t.turn(&p.local, cx);
+    t.app.update(cx, |app, cx| {
+        app.dispatch(task, AgentEvent::TextDelta("Merge this?".into()), cx);
+        app.dispatch(task, AgentEvent::TurnEnded, cx);
+        assert_eq!(app.notifications.unread(id), Some(Status::Question));
+        assert!(app.with_all_sections(false, |all| app.project_has_unread(all, &key)));
+    });
+    t.go(id, cx);
+    t.go(&p.local, cx);
+    t.app.update(cx, |app, _| {
+        for _ in 0..2 {
+            let prs =
+                parse_prs(br#"[{"number":5,"state":"MERGED","headRefName":"feature"}]"#).unwrap();
+            app.notifications
+                .prs_mut()
+                .finish(&key, Ok(prs), Instant::now());
+            app.note_status(id, false, false);
+            let cwd = &app.workspace.session(id).unwrap().cwd;
+            assert_eq!(app.sidebar_status(id, cwd), Some(Status::Merged));
+            assert!(!app.with_all_sections(false, |all| app.project_has_unread(all, &key)));
+        }
+    });
+    t.show(SideTab::Activity, cx);
+    assert_eq!(t.shown(cx).tasks[0].status, Some(Status::Question));
+
+    t.go(id, cx);
+    let (request, _reply) = permission("bash");
+    t.app.update(cx, |app, cx| {
+        app.dispatch(local, request, cx);
+        assert_eq!(
+            app.sidebar_status(&p.local, &p.main),
+            Some(Status::Question)
+        );
+        assert!(app.with_all_sections(false, |all| app.project_has_unread(all, &key)));
+    });
+    t.go(&p.local, cx);
+    t.go(id, cx);
+    t.app.read_with(cx, |app, _| {
+        assert_eq!(app.sidebar_status(&p.local, &p.main), None);
+        assert!(!app.with_all_sections(false, |all| app.project_has_unread(all, &key)));
+        assert_eq!(app.status(&p.local), Some(Status::Question));
+    });
+}
