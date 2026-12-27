@@ -425,6 +425,10 @@ pub struct Agent {
     /// The models the local chat may choose for a worktree chat (see
     /// [`Agent::worktree_candidates`]).
     worktree_candidates: std::sync::OnceLock<Vec<crate::start_worktree::Candidate>>,
+    /// How much of each subscription is used, shared with the app: what the
+    /// engine reports goes in, and the local chat's model hears of it (see
+    /// [`Agent::usage_news`]).
+    usage_board: crate::usage::Board,
     /// The engine's own id for the conversation (Claude Code's session id),
     /// to resume it.
     pub(crate) engine_session: Option<String>,
@@ -534,6 +538,7 @@ impl Agent {
             codex_state: Default::default(),
             bridge: None,
             worktree_candidates: std::sync::OnceLock::new(),
+            usage_board: Default::default(),
             engine_session: None,
             claude_state: Default::default(),
             closing: Arc::new(AtomicBool::new(false)),
@@ -583,6 +588,19 @@ impl Agent {
     pub fn with_web_search(mut self, api: Option<SearchApi>) -> Self {
         self.search_api = api;
         self
+    }
+
+    /// Shares the app's usage of each subscription with the agent.
+    pub fn with_usage(mut self, board: crate::usage::Board) -> Self {
+        self.usage_board = board;
+        self
+    }
+
+    /// Notes the usage limits the running engine reported.
+    pub(crate) fn note_usage(&self, windows: Vec<crate::usage::Window>) {
+        if let Some(sub) = crate::usage::Subscription::of(&self.provider) {
+            self.usage_board.merge(&sub, windows, crate::usage::now());
+        }
     }
 
     /// Sets the permission rules (see [`Permissions::load`]).
@@ -1198,6 +1216,9 @@ impl Agent {
         if let Some(text) = self.local_news(false, false) {
             self.add_reminder(text);
         }
+        if let Some(text) = self.usage_news(false) {
+            self.add_reminder(text);
+        }
     }
 
     /// Why the prompt's turn that just ended didn't finish, if so.
@@ -1328,7 +1349,9 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
     ) -> Option<String> {
         let waits = !has_tool && self.bridge.is_some();
-        let news = self.local_news(self.claude_lacks_history(), waits);
+        let fresh = self.claude_lacks_history();
+        let usage = self.usage_news(fresh || self.retell_local);
+        let news = self.local_news(fresh, waits);
         self.retell_local = false;
         if waits && news.is_some() && self.local_read_only() {
             let _ = tx.send(AgentEvent::Notice(
@@ -1336,7 +1359,31 @@ impl Agent {
                     .into(),
             ));
         }
-        news
+        // The rules first: they are found by how the text starts.
+        let news: Vec<String> = news.into_iter().chain(usage).collect();
+        (!news.is_empty()).then(|| news.join("\n\n"))
+    }
+
+    /// How much is used of the subscriptions the local chat may hand work
+    /// to, when it changed since the model last heard ([`crate::usage`]).
+    /// Kept in the history like [`Self::local_news`]. `again`: the model may
+    /// have lost what it was told.
+    fn usage_news(&self, again: bool) -> Option<String> {
+        let told = self.user_texts().rev().find_map(crate::usage::note_in);
+        if !self.usage_board.has_news(told.is_some())
+            || !self.local_read_only()
+            || self.worktree_candidates().is_empty()
+        {
+            return None;
+        }
+        let last = crate::Config::load().and_then(|c| c.provider(None)).ok();
+        let note = self.usage_board.note(
+            self.worktree_candidates(),
+            last.as_ref(),
+            told.is_some(),
+            crate::usage::now(),
+        )?;
+        (again || told != Some(note.as_str())).then_some(note)
     }
 
     /// The engine may have lost what it was told in reminders: it hears the

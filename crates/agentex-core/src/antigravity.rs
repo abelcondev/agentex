@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -30,6 +31,7 @@ use crate::image::ImageSource;
 use crate::mcp::ServerConfig;
 use crate::message::{Block, Message, Role, Usage};
 use crate::tools::Todo;
+use crate::usage::{Span, Window, when};
 
 /// The models offered for the engine until the user picks others in
 /// Settings: `default` leaves Antigravity's own choice.
@@ -63,39 +65,6 @@ pub fn program(base_url: &str) -> &str {
     }
 }
 
-/// One of the account's usage limits, as `agy usage` reports it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Quota {
-    /// The models that share it ("Gemini Models").
-    pub group: String,
-    /// `5h` or `weekly`.
-    pub window: String,
-    /// What is left, 0 to 1.
-    pub remaining: f64,
-    /// When it is full again (ISO 8601).
-    pub resets: Option<String>,
-}
-
-impl Quota {
-    /// One line for the user: `Gemini Models, 5-hour limit: 99% left
-    /// (resets 2026-12-14 22:37 UTC)`.
-    pub fn summary(&self) -> String {
-        let window = match self.window.as_str() {
-            "5h" => "5-hour",
-            other => other,
-        };
-        let mut s = format!(
-            "{}, {window} limit: {:.0}% left",
-            self.group,
-            (self.remaining * 100.0).clamp(0.0, 100.0)
-        );
-        if let Some(r) = self.resets.as_deref().filter(|r| r.len() >= 16) {
-            s.push_str(&format!(" (resets {} {} UTC)", &r[..10], &r[11..16]));
-        }
-        s
-    }
-}
-
 /// Whether Antigravity is installed and signed in, for Settings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
@@ -105,7 +74,7 @@ pub struct Status {
     /// The Google account, as `agy login --status` shows it.
     pub account: Option<String>,
     /// The account's limits (`agy usage --json`).
-    pub quotas: Vec<Quota>,
+    pub limits: Vec<Window>,
     /// Why the status is unknown.
     pub error: Option<String>,
 }
@@ -151,51 +120,72 @@ fn parse_account(out: &str) -> Option<String> {
     (!account.is_empty()).then(|| account.to_string())
 }
 
-/// The limits in `agy usage --json`.
-fn parse_usage(json: &Value) -> Vec<Quota> {
-    let mut quotas = Vec::new();
+/// The limits in `agy usage --json`, which says what remains of each.
+fn parse_usage(json: &Value) -> Vec<Window> {
+    let mut windows = Vec::new();
     for group in json["command"]["data"]["groups"]
         .as_array()
         .into_iter()
         .flatten()
     {
-        let name = group["name"].as_str().unwrap_or("").to_string();
+        let name = group["name"].as_str().filter(|n| !n.is_empty());
         for b in group["buckets"].as_array().into_iter().flatten() {
             let Some(remaining) = b["remaining_fraction"].as_f64() else {
                 continue;
             };
-            quotas.push(Quota {
-                group: name.clone(),
-                window: b["window"].as_str().unwrap_or("").to_string(),
-                remaining,
-                resets: b["reset_time"]
-                    .as_str()
-                    .filter(|r| !r.is_empty())
-                    .map(String::from),
-            });
+            let span = match b["window"].as_str() {
+                Some("5h") => Span::FiveHour,
+                Some("weekly") => Span::Weekly,
+                other => Span::Other(other.unwrap_or("usage").to_string()),
+            };
+            let used = (1. - remaining) * 100.;
+            windows.push(Window::new(name, span, used, when(&b["reset_time"])));
         }
     }
-    quotas
+    windows
+}
+
+/// The account's limits (`agy usage`); `None` when nobody is signed in.
+pub(crate) async fn usage(program: &str) -> Result<Option<Vec<Window>>> {
+    let (signed_in, ..) = run_cli(program, &["login", "--status"]).await?;
+    if !signed_in {
+        return Ok(None);
+    }
+    read_usage(program).await.map(Some)
+}
+
+async fn read_usage(program: &str) -> Result<Vec<Window>> {
+    let (ok, out, err) = run_cli(program, &["usage", "--json"]).await?;
+    if !ok {
+        return Err(anyhow!("`agy usage` failed: {err}"));
+    }
+    let json = serde_json::from_str(&out).context("unreadable `agy usage`")?;
+    Ok(parse_usage(&json))
 }
 
 /// Runs `program args` with a timeout: whether it succeeded, and its stdout
 /// and stderr.
 async fn run_cli(program: &str, args: &[&str]) -> Result<(bool, String, String)> {
-    let out = tokio::time::timeout(
-        Duration::from_secs(20),
+    // In a process group of its own: what it started ends with it.
+    let mut child = acp::ProviderChild::spawn(
         tokio::process::Command::new(program)
             .args(args)
             .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .context("timed out")??;
-    Ok((
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        String::from_utf8_lossy(&out.stderr).trim().to_string(),
-    ))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    let mut stdout = child.0.stdout.take().context("no stdout")?;
+    let mut stderr = child.0.stderr.take().context("no stderr")?;
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let done = async {
+        tokio::try_join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err))?;
+        child.0.wait().await
+    };
+    let status = tokio::time::timeout(Duration::from_secs(20), done)
+        .await
+        .context("timed out")??;
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).trim().to_string();
+    Ok((status.success(), text(&out), text(&err)))
 }
 
 /// Asks the `agy` at `base_url` whether it is installed and signed in, and
@@ -224,11 +214,8 @@ pub async fn status(base_url: &str) -> Status {
         }
         Err(e) => status.error = Some(format!("{e:#}")),
     }
-    if status.logged_in
-        && let Ok((true, out, _)) = run_cli(program, &["usage", "--json"]).await
-        && let Ok(json) = serde_json::from_str::<Value>(&out)
-    {
-        status.quotas = parse_usage(&json);
+    if status.logged_in {
+        status.limits = read_usage(program).await.unwrap_or_default();
     }
     status
 }
@@ -1417,15 +1404,22 @@ mod tests {
             ]},
             {"name": "Claude and GPT models", "buckets": [{"window": "5h", "remaining_fraction": 1}]},
         ]}}});
-        let quotas = parse_usage(&usage);
-        assert_eq!(quotas.len(), 3);
-        assert_eq!(
-            quotas[1].summary(),
-            "Gemini Models, 5-hour limit: 50% left (resets 2026-12-14 22:37 UTC)"
+        let limits = parse_usage(&usage);
+        assert_eq!(limits.len(), 3);
+        let group = Some("Gemini Models");
+        let resets = when(&json!("2026-12-14T22:37:07Z"));
+        assert!(resets.is_some());
+        assert_eq!(limits[1], Window::new(group, Span::FiveHour, 50., resets));
+        // What remains, turned into what is used.
+        assert_eq!((limits[0].percent(), limits[2].percent()), (1, 0));
+        assert!(
+            limits[1]
+                .summary()
+                .starts_with("Gemini Models 5-hour limit: 50% used (resets Dec 1")
         );
         assert_eq!(
-            quotas[2].summary(),
-            "Claude and GPT models, 5-hour limit: 100% left"
+            limits[2].summary(),
+            "Claude and GPT models 5-hour limit: 0% used"
         );
         let status = Status {
             version: Some("1.5.30".into()),

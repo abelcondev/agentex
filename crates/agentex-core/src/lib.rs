@@ -40,6 +40,7 @@ pub mod start_worktree;
 pub mod status;
 pub mod tasks;
 pub mod tools;
+pub mod usage;
 pub mod verify;
 pub mod web;
 pub mod worktree;

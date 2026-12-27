@@ -1,6 +1,7 @@
 //! The side pane on the right of the conversation: Files (the project tree
 //! and a preview), Terminal (the user's shell), Issues (the project's GitHub
-//! issues) and Notifications. An icon rail on the window's right edge, shown
+//! issues), Notifications, and Usage, which the sidebar's usage row opens
+//! ([`crate::usage`]). An icon rail on the window's right edge, shown
 //! whether the pane is open or not, picks the tab; the open tab's key, the
 //! pane's close button and ⌘J close it.
 
@@ -31,6 +32,8 @@ pub(crate) enum SideTab {
     Terminal,
     Issues,
     Notifications,
+    /// Not in the rail: the sidebar's usage row is its key.
+    Usage,
 }
 
 impl SideTab {
@@ -45,6 +48,7 @@ impl SideTab {
             Self::Issues => Lucide::CircleDot,
             Self::Terminal => Lucide::Terminal,
             Self::Notifications => Lucide::Bell,
+            Self::Usage => Lucide::CircleGauge,
         }
     }
 
@@ -54,6 +58,7 @@ impl SideTab {
             Self::Issues => "Issues",
             Self::Terminal => "Terminal",
             Self::Notifications => "Notifications",
+            Self::Usage => "Usage",
         }
     }
 }
@@ -295,6 +300,7 @@ impl AgentexApp {
                 self.side.terminals.get(&cwd, cx);
             }
             SideTab::Notifications => {}
+            SideTab::Usage => self.usage_opened(cx),
         }
         cx.notify();
     }
@@ -503,6 +509,7 @@ impl AgentexApp {
                     (unread > 0).then(|| format!("{unread} unread"))
                 }
             }
+            SideTab::Usage => None,
         }
     }
 
@@ -527,6 +534,7 @@ impl AgentexApp {
                 self.side.terminals.get(&cwd, cx).into_any_element()
             }
             SideTab::Notifications => self.render_notifications(&p, cx),
+            SideTab::Usage => self.render_usage(&p, cx),
         };
         let expanded = self.side.expanded;
         let slide = width.unwrap_or(self.side.width);

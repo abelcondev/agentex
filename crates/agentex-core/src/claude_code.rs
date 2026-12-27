@@ -2503,6 +2503,7 @@ impl Agent {
             }
             "rate_limit_event" => {
                 let info = &msg["rate_limit_info"];
+                self.note_usage(crate::usage::claude_event(info));
                 let status = info["status"].as_str().unwrap_or("allowed").to_string();
                 if let Some(e) = self.claude.as_mut()
                     && e.rate_status != status

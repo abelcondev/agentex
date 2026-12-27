@@ -2110,6 +2110,7 @@ mod tests {
             effort: None,
             reason: None,
             continuation: None,
+            warning: None,
         })
         .unwrap();
         let wt_ix = items.len();

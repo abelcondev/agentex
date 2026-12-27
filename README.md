@@ -493,7 +493,7 @@ same at once either way.
 | ⌘N | New session |
 | ⇧⌘N | New task in its own worktree |
 | ⌘O | Open a folder |
-| ⌘J | Show or hide the side pane (Files, Terminal, Issues, Notifications) |
+| ⌘J | Show or hide the side pane (Files, Terminal, Issues, Notifications, Usage) |
 | 1–9 | On a permission, question or plan card: pick that option |
 | ↑ ↓ / Tab / Shift+Tab | On a card: move between options |
 | Enter | On a card: confirm the highlighted option (on a multiple-choice question: go on) |
@@ -534,6 +534,30 @@ expand it over the conversation):
 - **Issues**: the project's GitHub issues.
 - **Notifications**: what finished or started waiting on you while you
   weren't looking.
+- **Usage**: opened from the sidebar instead; see
+  [Subscription usage](#subscription-usage-app).
+
+### Subscription usage (app)
+
+A row at the foot of the sidebar shows, for each subscription you are signed
+in to (Claude Code, Codex, Antigravity), the percentage **used** of its most
+constrained limit, with a small dot from 90% on. A click opens **Usage** in
+the side pane: every limit (5-hour, weekly, and those of a group of models)
+with its percentage used, when it resets and when it was read, and a button
+to read it again. When a read fails, or a limit started over since the last
+one, the last value stays, marked as out of date.
+
+agentex asks the official CLIs only (`claude`'s `get_usage`, `codex
+app-server`'s `account/rateLimits/read`, `agy usage`): no prompt is sent, no
+credentials are read, and the process ends with its answer. It asks when the
+app starts, when the view opens, after a turn, and every 5 minutes while the
+window is active; running Claude Code and Codex chats also report changes.
+
+Project chat is told the usage of the models it may hand work to. It doesn't
+choose one at 90% or more by itself, and says so in its reason. A model you
+name is started as you asked, with a warning that gives the reset time.
+Usage that isn't known never stops a hand-off, and a running chat is never
+moved to another provider.
 
 ### / commands and @ mentions
 
@@ -652,8 +676,8 @@ its `default` mode so agentex answers every request, allowing them all;
 agentex's MCP servers are passed to it, `/compact`
 runs its own compaction, and the project's checks run as for Claude Code.
 Fork and rewind are not available. Settings › Models shows whether `agy` is
-installed and signed in, and what is left of the account's 5-hour and
-weekly limits (`agy usage`).
+installed and signed in, and how much of the account's 5-hour and weekly
+limits is used (`agy usage`).
 
 ```sh
 agentex --provider antigravity --model gemini-4-carbon

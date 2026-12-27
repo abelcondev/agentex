@@ -98,6 +98,7 @@ impl AgentexApp {
                     effort,
                     reason: None,
                     continuation: None,
+                    warning: None,
                 }
             })
     }
@@ -256,6 +257,10 @@ impl AgentexApp {
                     }
                     let model = Some(model_display_name(&provider, &provider.model));
                     let effort = provider.effort.clone();
+                    let warning = this
+                        .usage
+                        .board
+                        .warning(&provider, agentex_core::usage::now());
                     let session_id =
                         this.start_parked(made.path.clone(), provider, prompt, notice, cx);
                     // Only the call that sent the prompt may continue, and
@@ -284,6 +289,7 @@ impl AgentexApp {
                         effort,
                         reason,
                         continuation,
+                        warning,
                     }
                 });
                 this.finish_issue_start(&slot, result.as_ref().map(|_| ()).map_err(Clone::clone));
@@ -383,6 +389,7 @@ impl AgentexApp {
             .with_mcp(mcp.clone())
             .with_web_search(self.config.web_search.clone())
             .with_memory(self.config.memory)
+            .with_usage(self.usage.board.clone())
             .with_permissions(permissions)
             .with_hooks(hooks);
         items.extend(rules_error.into_iter().chain(hooks_error).map(Item::Error));
@@ -538,6 +545,7 @@ mod tests {
             effort: None,
             reason: None,
             continuation: None,
+            warning: None,
         };
         let (reply, mut rx) = super::oneshot::channel();
         assert!(
@@ -559,6 +567,7 @@ mod tests {
             effort: Some("high".into()),
             reason: Some("Well-defined, with tests.".into()),
             continuation: Some("then-1".into()),
+            warning: None,
         };
         let tool = |name: &str, output: Option<(String, bool)>| Item::Tool {
             id: "c".into(),

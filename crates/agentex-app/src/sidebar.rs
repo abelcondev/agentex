@@ -1334,6 +1334,7 @@ impl AgentexApp {
                     .border_t_1()
                     .border_color(p.hairline)
                     .children(self.render_update_row(&p, cx))
+                    .children(self.render_usage_row(&p, cx))
                     .child(
                         nav_row("settings", IconName::Settings, "Settings", &p)
                             .text_color(p.muted)

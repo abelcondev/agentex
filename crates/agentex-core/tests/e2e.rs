@@ -562,6 +562,7 @@ async fn run_turn(
                             effort: None,
                             reason: None,
                             continuation: None,
+                            warning: None,
                         }))
                         .unwrap(),
                 },
@@ -4283,7 +4284,9 @@ async fn claude_code_engine_questions_plans_subagents_and_compact() {
         script.to_str().unwrap(),
         "default",
     );
-    let mut agent = Agent::new(cfg, dir.path().to_path_buf());
+    let board = agentex_core::usage::Board::default();
+    let subscription = agentex_core::usage::Subscription::of(&cfg).unwrap();
+    let mut agent = Agent::new(cfg, dir.path().to_path_buf()).with_usage(board.clone());
     agent.set_mode(Mode::AcceptEdits);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -4318,6 +4321,7 @@ async fn claude_code_engine_questions_plans_subagents_and_compact() {
     });
     assert!(agent.run_turn("go", &tx, &CancellationToken::new()).await);
     drop(tx);
+    assert_eq!(board.get(&subscription).unwrap().windows[0].percent(), 90);
     let seen = seen.await.unwrap();
     let at = |s: &str| {
         seen.iter()
@@ -5985,6 +5989,55 @@ async fn the_local_chat_runs_commands_and_refuses_edits() {
     assert!(dir.path().join("new.txt").exists(), "{events:#?}");
 }
 
+/// Project chat's model hears how much of each subscription is used with the
+/// user's messages, only when it changed, and never through the tool's
+/// description, which would undo the prompt cache.
+#[tokio::test]
+async fn the_local_chat_hears_of_usage_when_it_changes() {
+    use agentex_core::usage::{Board, Span, Subscription, Window, now};
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    let said = || {
+        Reply::Sse(openai(
+            [vec![o_text("ok")], o_finish("stop", 10, 1)].concat(),
+        ))
+    };
+    let mock = MockProvider::start(vec![said(), said(), said()]).await;
+    let claude = Subscription {
+        api: ApiKind::ClaudeCode,
+        program: "claude".into(),
+    };
+    let board = Board::default();
+    let used = |used: f64| {
+        let w = Window::new(None, Span::FiveHour, used, Some(now() + 3600));
+        board.finish_read(&claude, Ok(Some(vec![w])), now());
+    };
+    used(40.);
+    let mut a =
+        agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_usage(board.clone());
+    for (prompt, percent) in [("a", 40.), ("b", 40.), ("c", 100.)] {
+        if percent == 100. {
+            used(percent);
+        }
+        (a, _) = run_turn(a, prompt, no_permissions).await;
+    }
+    let requests = mock.requests();
+    let notes = |ix: usize| {
+        let sent = requests[ix].text();
+        let of = |s: &str| sent.matches(s).count();
+        (
+            of("Subscription usage of the models"),
+            of("5-hour limit: 40% used"),
+            of("5-hour limit: 100% used"),
+        )
+    };
+    assert_eq!(
+        [notes(0), notes(1), notes(2)],
+        [(1, 1, 0), (1, 1, 0), (2, 1, 1)]
+    );
+    assert_eq!(requests[0].body["tools"], requests[2].body["tools"]);
+}
+
 #[tokio::test]
 async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
     let dir = TempDir::new();
@@ -6675,6 +6728,22 @@ fn fake_codex(dir: &TempDir) -> Agent {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = ProviderConfig::new("codex", ApiKind::Codex, path.to_str().unwrap(), "default");
     Agent::new(cfg, dir.path().to_path_buf())
+}
+
+#[tokio::test]
+async fn codex_reports_its_limits_during_a_turn() {
+    use agentex_core::usage::{Board, Span, Subscription, Window};
+    let dir = TempDir::new();
+    let board = Board::default();
+    let mut agent = fake_codex(&dir).with_usage(board.clone());
+    let cancel = CancellationToken::new();
+    let (ok, _) = codex_turn(&mut agent, "limits", Decision::Allow, None, &cancel).await;
+    assert!(ok);
+    let state = board.get(&Subscription::of(&agent.provider).unwrap());
+    assert_eq!(
+        state.unwrap().windows,
+        [Window::new(None, Span::FiveHour, 92., None)]
+    );
 }
 
 /// What the fake `codex` was sent, as `method` → params, in order.

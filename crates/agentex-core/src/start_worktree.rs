@@ -19,6 +19,7 @@ use crate::config::{ApiKind, Config, ProviderConfig};
 use crate::continuation::{self, Plan};
 use crate::model_name::{format_model_id, model_display_name};
 use crate::provider::ToolSpec;
+use crate::usage::Subscription;
 
 pub const TOOL: &str = "start_worktree";
 
@@ -72,6 +73,10 @@ pub struct Started {
     /// ([`crate::continuation`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<String>,
+    /// Its subscription's limit is reached or nearly so
+    /// ([`crate::usage::Board::warning`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 impl Started {
@@ -138,6 +143,8 @@ pub struct Candidate {
     pub efforts: &'static [&'static str],
     /// The tasks it suits.
     suits: &'static str,
+    /// The subscription it runs on, whose usage the chat hears of.
+    pub(crate) subscription: Option<Subscription>,
     /// It runs on Antigravity, where a message can't join a running turn.
     waits: bool,
 }
@@ -200,6 +207,7 @@ fn candidates_with(config: &Config, resolve: impl Fn(&str) -> Option<String>) ->
                 display: model_display_name(p, id),
                 efforts: p.efforts(),
                 suits: f.suits,
+                subscription: Subscription::of(p),
                 waits: p.api == ApiKind::Antigravity,
             })
         })
@@ -255,6 +263,7 @@ fn guide(candidates: &[Candidate]) -> String {
     s.push_str(
         "\
 - Judge by uncertainty and risk, not by how small the change looks. Effort: `medium` by default, `high` when there is doubt or risk. If no model stands out, leave out whatever the user didn't name: the chat starts on the model last used.
+- A model whose subscription is at 90% of a limit or more, as the reminders with the user's messages say, isn't one to choose by yourself: take another and say so in `reason`. One the user names is started as asked.
 - A model or effort that isn't available fails with the valid ones, and nothing is started; when retrying, copy a name from that list exactly.",
     );
     s
@@ -474,7 +483,7 @@ pub fn choose(
 /// The words of a model's name, for [`choose`]'s loose match: lowercase,
 /// split on anything but letters, digits and dots, so a version (`6.3`)
 /// stays one word. `GPT-6.3 Astra` → `gpt`, `6.3`, `astra`.
-fn tokens(name: &str) -> Vec<String> {
+pub(crate) fn tokens(name: &str) -> Vec<String> {
     name.split(|c: char| !(c.is_alphanumeric() || c == '.'))
         .map(|t| t.trim_matches('.').to_lowercase())
         .filter(|t| !t.is_empty())
@@ -503,6 +512,10 @@ pub fn result_text(started: &Started, continues: bool) -> String {
     } else {
         "The worktree chat started with the prompt. Tell the user in one short sentence that you handed the issue off to it (number and branch), and that the card here opens it; you don't follow up on it unless they ask. Then end your turn."
     };
+    let mut note = note.to_string();
+    if started.warning.is_some() {
+        note.push_str(" Also tell the user what `warning` says, with the reset time.");
+    }
     let mut v = serde_json::to_value(started).unwrap_or_default();
     v["note"] = json!(note);
     serde_json::to_string_pretty(&v).unwrap_or_default()
@@ -892,6 +905,7 @@ pub(crate) mod tests {
             effort: Some("high".into()),
             reason: None,
             continuation: None,
+            warning: None,
         };
         let text = result_text(&s, false);
         assert!(!text.contains("\"reason\""));
@@ -914,6 +928,7 @@ pub(crate) mod tests {
             effort: None,
             reason: Some("Well-defined, with tests.".into()),
             continuation: None,
+            warning: None,
         };
         let read = parse_result(&result_text(&s, false)).unwrap();
         assert_eq!(read, s);
@@ -1025,6 +1040,7 @@ pub(crate) mod tests {
             effort: None,
             reason: None,
             continuation: continuation.map(String::from),
+            warning: None,
         };
         let registered = result_text(&s(false, Some("then-1")), true);
         assert!(registered.contains("agentex resumes this chat"));

@@ -41,6 +41,9 @@ pub const MODELS: [&str; 4] = ["default", "gpt-5.4", "gpt-5.3-codex", "gpt-5.4-m
 /// The reasoning efforts Codex accepts, lowest first.
 pub const EFFORTS: [&str; 6] = ["none", "minimal", "low", "medium", "high", "xhigh"];
 
+/// Tells of the account's usage limits, in no thread.
+const RATE_LIMITS: &str = "account/rateLimits/updated";
+
 /// How long starting or resuming a thread (or compacting) may take.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -56,7 +59,7 @@ const INSTALL_HINT: &str =
     "Install the Codex CLI (https://github.com/openai/codex) and sign in with `codex login`.";
 
 /// Arguments passed to `codex` when launching the app-server.
-const APP_SERVER_ARGS: [&str; 3] = ["app-server", "-c", "thread_unload_delay_secs=0"];
+pub(crate) const APP_SERVER_ARGS: [&str; 3] = ["app-server", "-c", "thread_unload_delay_secs=0"];
 
 /// The executable a provider's `base_url` names: `codex` when empty.
 pub fn program(base_url: &str) -> &str {
@@ -203,7 +206,7 @@ pub fn model_name(id: &str) -> Option<String> {
 
 /// Performs the `initialize` + `initialized` handshake on a freshly spawned
 /// `codex app-server` client.
-async fn handshake(client: &mut acp::Client, timeout: Duration) -> Result<Value> {
+pub(crate) async fn handshake(client: &mut acp::Client, timeout: Duration) -> Result<Value> {
     let resp = client
         .call(
             "initialize",
@@ -958,6 +961,10 @@ impl Agent {
                             .await;
                     }
                     Incoming::Notification { method, params } => {
+                        if method == RATE_LIMITS {
+                            self.note_usage(crate::usage::codex_event(&params));
+                            return;
+                        }
                         if params["threadId"].as_str() != Some(thread.as_str()) {
                             return;
                         }
@@ -1737,6 +1744,7 @@ impl Agent {
                 self.context_tokens = 0;
                 let _ = tx.send(AgentEvent::ContextTokens(0));
             }
+            RATE_LIMITS => self.note_usage(crate::usage::codex_event(params)),
             "error" => {
                 if params["willRetry"].as_bool() == Some(true)
                     && let Some(msg) = params["error"]["message"].as_str()
