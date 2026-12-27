@@ -252,7 +252,7 @@ fn what_comes_next_and_the_worktrees_card_tell_one_story(cx: &mut TestAppContext
             t.draw(cx);
             let mut at = |selector: &'static str| cx.debug_bounds(selector).expect(selector);
             let (next, header) = (at("continuations"), at("worktrees-header"));
-            assert!(next.size.height >= px(20.), "{height} {open}: {next:?}");
+            assert!(next.size.height >= px(24.), "{height} {open}: {next:?}");
             assert!(next.bottom() <= header.top());
             assert!(at("composer-base").bottom() <= px(height));
         }

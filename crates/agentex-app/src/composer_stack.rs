@@ -32,6 +32,10 @@ const ASK_FITS_FROM: f32 = 640.;
 /// Tallest an open card's list gets where they don't.
 const TIGHT_BODY: f32 = 72.;
 
+/// Least height of a list over the stack (what waits to be sent, what comes
+/// next) where an open card takes the room: one whole row, the rest scrolls.
+pub(crate) const LEAST_ROW: Pixels = px(24.);
+
 /// Tallest an open card's list gets in a window `viewport` tall.
 pub(crate) fn max_body(viewport: Pixels) -> Pixels {
     (viewport * 0.42).clamp(px(120.), px(360.))

@@ -394,6 +394,7 @@ impl AgentexApp {
             v_flex()
                 .id("continuations")
                 .debug_selector(|| "continuations".into())
+                .min_h(crate::composer_stack::LEAST_ROW)
                 .max_h(px(120.))
                 .overflow_y_scroll()
                 .gap_1()
