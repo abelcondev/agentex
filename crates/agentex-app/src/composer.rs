@@ -707,7 +707,8 @@ impl AgentexApp {
                 .px_6()
                 .pb(home_foot(viewport))
                 .when(
-                    !self.has_cards() || viewport >= px(HOME_GREETING_FROM),
+                    // An open card has the greeting's room for its list.
+                    !self.has_cards() || (viewport >= px(HOME_GREETING_FROM) && !self.card_open()),
                     |d| {
                         d.child(
                             div()
@@ -733,8 +734,6 @@ impl AgentexApp {
         self.sync_active_transcript();
         let p = style::palette(cx);
         let at_bottom = self.at_bottom();
-        let scroll = self.scroll.clone();
-        let app = cx.entity().clone();
         v_flex()
             .flex_1()
             .min_h_0()
@@ -752,19 +751,9 @@ impl AgentexApp {
                     }))
                     .w_full()
                     .child(
-                        div()
-                            .id("transcript")
-                            .relative()
-                            .size_full()
-                            .child(
-                                list(scroll.clone(), move |row_ix, _window, cx| {
-                                    app.update(cx, |this, cx| {
-                                        this.render_transcript_row(row_ix, cx)
-                                    })
-                                })
-                                .size_full(),
-                            )
-                            .vertical_scrollbar(&scroll),
+                        self.transcript_view
+                            .clone()
+                            .cached(StyleRefinement::default().size_full()),
                     )
                     .when(!at_bottom, |area| {
                         area.child(

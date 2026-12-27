@@ -265,6 +265,18 @@ fn baseline(cx: &mut TestAppContext) {
     }
     report("transcript 5000 stream frame", stream_frames, 1);
 
+    // Frames asked for around the transcript (the Worktrees card's working
+    // mark, the prompt's cursor), which leave its 5,000 items as they are.
+    let mut around_frames = Vec::with_capacity(11);
+    for _ in 0..11 {
+        let input = app.read_with(cx, |app, _| app.input.clone());
+        let start = Instant::now();
+        input.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        around_frames.push(start.elapsed());
+    }
+    report("transcript 5000 frame around it", around_frames, 1);
+
     // Scroll frame times on 5,000 items.
     let center = app.read_with(cx, |app, _| app.scroll.viewport_bounds().center());
     let mut scroll_frames = Vec::with_capacity(11);

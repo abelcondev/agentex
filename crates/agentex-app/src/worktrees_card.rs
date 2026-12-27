@@ -1,114 +1,254 @@
 //! The composer stack's Worktrees card, in Project chat: how the project's
-//! tasks are going, without opening their chats. Its header counts what
-//! waits on the user, what works and the results they haven't gone over;
-//! open, it lists them, with older results a click away.
+//! tasks are going, without opening their chats. One list, a line per task:
+//! what is new to the user first, then what works, then the rest, with what
+//! is ready to merge last. Its header counts them.
 //!
-//! It shows [`ProjectActivity`], what the project_status tool answers with,
-//! and only draws it: nothing here reads a conversation or GitHub. The card
-//! is a view of its own, drawn from GPUI's cache while what it shows stands,
-//! so a streamed token redraws the app around it and not the card. Its rows
-//! have fixed heights for that: a cached view can't ask its content for one.
+//! What is new is what the sidebar marks unread (see [`crate::notify`]), so
+//! seeing a task's chat clears both. Seen, a task stays only while it has an
+//! open pull request or waits for an answer.
+//!
+//! It draws [`ProjectActivity`], what the project_status tool answers with,
+//! and reads no conversation. The one thing it asks GitHub for is the title
+//! of an issue it lists, once. The card is a view of its own, drawn from
+//! GPUI's cache while what it shows stands, so a streamed token redraws the
+//! app around it and not the card. Its rows have fixed heights for that: a
+//! cached view can't ask its content for one. While it is open and a task
+//! works, that task's mark turns, which redraws the card and the app around
+//! it, but not the transcript ([`transcript::TranscriptView`]).
 
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use super::*;
-use crate::attention::{PrState, Status};
+use crate::attention::{self, Card, Pr, Signals, Status, TurnEnd};
 use crate::composer_stack::{self as stack, HEADER, TUCK};
 use crate::icons::Lucide;
-use crate::project_activity::{ActivityTask, Group, ProjectActivity};
-use crate::reviewed::Reviewed;
+use crate::project_activity::{ActivityTask, ProjectActivity};
 use crate::style::{IconSize as _, Palette, TypeExt as _};
+use crate::worktree::{IssueKey, TaskSource};
 
-const ROW: f32 = 52.;
-const SECTION: f32 = 28.;
-/// How fresh the pull requests are; a failed read takes two lines to say.
-const GITHUB: f32 = 24.;
-const GITHUB_FAILED: f32 = 40.;
-const PADDING: f32 = 8.;
+const ROW: f32 = 36.;
+/// The line that says GitHub couldn't be read.
+const GITHUB_FAILED: f32 = 24.;
+const PADDING: f32 = 4.;
+/// The diameter of the dot by what is new.
+const DOT: f32 = 7.;
+/// Width of a character of a pull request's number, and the least its
+/// column takes.
+const DIGIT: f32 = 7.25;
+const PR_COLUMN: f32 = 40.;
 /// Width of the conversation from which the header has room for its title
 /// next to three counts.
 const TITLE_FROM: f32 = 400.;
+/// How often the time a task has worked for is written again.
+const CLOCK: Duration = Duration::from_secs(20);
+/// How long an issue whose title couldn't be read waits for another try.
+const TITLE_RETRY: Duration = Duration::from_secs(180);
+
+/// How a task is going, as its row says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum State {
+    Question,
+    Permission,
+    Plan,
+    Failed,
+    ConflictsWithMain,
+    ChecksFail,
+    Finished,
+    Working,
+    /// A question, a plan or a permission the user has seen.
+    Waiting,
+    /// Its pull request is open and not ready, and why.
+    Open(&'static str),
+    Ready,
+}
+
+impl State {
+    fn label(self) -> &'static str {
+        match self {
+            State::Question => "Asks a question",
+            State::Permission => "Asks permission",
+            State::Plan => "Plan to approve",
+            State::Failed => "Failed",
+            State::ConflictsWithMain => "Conflicts with main",
+            State::ChecksFail => "Checks fail",
+            State::Finished => "Finished",
+            State::Working => "Working",
+            State::Waiting => "Waiting for your answer",
+            State::Open(why) => why,
+            State::Ready => "Ready to merge",
+        }
+    }
+
+    fn failed(self) -> bool {
+        matches!(
+            self,
+            State::Failed | State::ConflictsWithMain | State::ChecksFail
+        )
+    }
+
+    /// Its icon once it isn't new; a working one turns instead.
+    fn icon(self, p: &Palette) -> (Lucide, Hsla) {
+        match self {
+            State::Ready => (Lucide::GitPullRequest, p.success),
+            State::Open(_) => (Lucide::GitPullRequest, p.muted),
+            s if s.failed() => (Lucide::X, p.danger),
+            _ => (Lucide::GitBranch, p.muted),
+        }
+    }
+}
+
+/// Why an open pull request isn't ready; `stale`, a turn ran on its branch
+/// since it was read.
+fn open_label(pr: &Pr, stale: bool) -> &'static str {
+    match pr.waiting.filter(|_| !stale) {
+        Some("a draft") => "Draft",
+        Some("with conflicts") => "Conflicts",
+        Some("checks running") => "Checks running",
+        Some("no checks yet") => "No checks yet",
+        _ => "PR open",
+    }
+}
+
+/// A task's state in the card and whether it is new to the user; `None`, it
+/// isn't listed. `pr` is its branch's pull request as last read, even if a
+/// turn ran there since (then `s` has none).
+fn state(s: Signals, pr: Option<&Pr>) -> Option<(State, bool)> {
+    let blocked = || {
+        if s.turn_end == Some(TurnEnd::Failed) {
+            State::Failed
+        } else if s.main_conflict {
+            State::ConflictsWithMain
+        } else {
+            State::ChecksFail
+        }
+    };
+    if s.unread.is_some() {
+        let new = match attention::derive(s) {
+            Some(Status::Question) if s.card == Some(Card::Permission) => Some(State::Permission),
+            Some(Status::Question) => Some(State::Question),
+            Some(Status::Plan) => Some(State::Plan),
+            Some(Status::Blocked) => Some(blocked()),
+            Some(Status::Done) => Some(State::Finished),
+            // Green checks speak for themselves, and what works again has
+            // left its last news behind.
+            Some(Status::PrReady | Status::Working | Status::Merged) | None => None,
+        };
+        if let Some(new) = new {
+            return Some((new, true));
+        }
+    }
+    if s.card.is_some() {
+        return Some((State::Waiting, false));
+    }
+    if s.running {
+        return Some((State::Working, false));
+    }
+    let open = pr.filter(|pr| !pr.settled());
+    // As the sidebar marks it once seen: a question in the turn's last words
+    // yields to a pull request that is ready.
+    let seen = attention::sidebar_mark(Signals { unread: None, ..s });
+    let asked = s.turn_end == Some(TurnEnd::Question);
+    let state = match seen {
+        Some(Status::PrReady) => State::Ready,
+        _ if asked && (pr.is_none() || open.is_some()) => State::Waiting,
+        Some(Status::Blocked) if open.is_some() => blocked(),
+        _ => State::Open(open_label(open?, s.pr.is_none())),
+    };
+    Some((state, false))
+}
+
+/// A task in the card.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Row {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) state: State,
+    pub(crate) new: bool,
+    /// The pull request's number and page.
+    pub(crate) pr: Option<(u64, String)>,
+    /// Its state in full, for the tooltip.
+    detail: String,
+    /// When its running turn started.
+    since: Option<Instant>,
+}
+
+impl Row {
+    fn new(t: &ActivityTask, title: Option<&str>, (state, new): (State, bool)) -> Self {
+        let title = title.unwrap_or(&t.title);
+        Self {
+            id: t.session_id.clone(),
+            title: title.split_whitespace().collect::<Vec<_>>().join(" "),
+            state,
+            new,
+            pr: t.pr.as_ref().map(|pr| (pr.number, pr.url.clone())),
+            detail: t.line().into(),
+            since: None,
+        }
+    }
+
+    /// Its place in the list: new, working, the rest, ready to merge.
+    fn rank(&self) -> u8 {
+        match self.state {
+            _ if self.new => 0,
+            State::Working => 1,
+            State::Ready => 3,
+            _ => 2,
+        }
+    }
+}
 
 /// What the card shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CardModel {
     pub(crate) open: bool,
-    pub(crate) older_open: bool,
-    pub(crate) waiting: Vec<ActivityTask>,
-    pub(crate) working: Vec<ActivityTask>,
-    /// Results the user hasn't gone over, and the rest.
-    pub(crate) results: Vec<ActivityTask>,
-    pub(crate) older: Vec<ActivityTask>,
-    github: String,
-    github_failed: bool,
+    pub(crate) rows: Vec<Row>,
+    /// Why GitHub couldn't be read, in full, if it couldn't.
+    pub(crate) github_failed: Option<String>,
 }
 
 impl CardModel {
-    /// `current` is the open chat: what it waits on shows in it already.
-    fn new(data: &ProjectActivity, current: &str, is_new: impl Fn(&ActivityTask) -> bool) -> Self {
-        let of = |group| {
-            data.group(group)
-                .filter(|t| t.session_id != current)
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let (results, older) = of(Group::Results).into_iter().partition(|t| is_new(t));
+    /// `rows` come as [`ProjectActivity`] has them: the most urgent first,
+    /// then the newest.
+    fn new(mut rows: Vec<Row>, github_failed: Option<String>) -> Self {
+        rows.sort_by_key(Row::rank);
         Self {
-            waiting: of(Group::NeedsYou),
-            working: of(Group::Working),
-            results,
-            older,
-            github: data.github(),
-            github_failed: data.read_error.is_some(),
-            ..Self::default()
+            open: false,
+            rows,
+            github_failed,
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.waiting.is_empty() && self.working.is_empty() && self.results.is_empty()
-    }
-
-    /// Idle, the stack is only its base.
+    /// With nothing to list, the stack is only its base.
     pub(crate) fn shows(&self) -> bool {
-        self.open || !self.is_empty()
+        !self.rows.is_empty()
     }
 
-    /// The header's counts, those that aren't zero.
-    fn counts(&self) -> Vec<(usize, String)> {
-        let results = self.results.len();
-        [
-            (self.waiting.len(), "waiting"),
-            (self.working.len(), "working"),
-            (results, if results == 1 { "result" } else { "results" }),
-        ]
-        .into_iter()
-        .enumerate()
-        .filter(|(_, (n, _))| *n > 0)
-        .map(|(i, (n, what))| (i, format!("{n} {what}")))
-        .collect()
+    fn works(&self) -> bool {
+        self.rows.iter().any(|r| r.state == State::Working)
+    }
+
+    /// The header's counts, those that aren't zero, and whether each is of
+    /// what is new.
+    pub(crate) fn counts(&self) -> Vec<(bool, String)> {
+        [(0, "new"), (1, "working"), (3, "ready to merge")]
+            .into_iter()
+            .map(|(rank, what)| {
+                let n = self.rows.iter().filter(|r| r.rank() == rank).count();
+                (n, rank == 0, what)
+            })
+            .filter(|(n, ..)| *n > 0)
+            .map(|(n, new, what)| (new, format!("{n} {what}")))
+            .collect()
     }
 
     fn body_height(&self) -> f32 {
-        let list = |rows: usize| match rows {
-            0 => 0.,
-            n => SECTION + ROW * n as f32,
-        };
-        let older = match (self.older.len(), self.older_open) {
-            (0, _) => 0.,
-            (_, false) => SECTION,
-            (n, true) => list(n),
-        };
-        let github = if self.github_failed {
+        let failed = if self.github_failed.is_some() {
             GITHUB_FAILED
         } else {
-            GITHUB
+            0.
         };
-        github
-            + list(self.waiting.len())
-            + list(self.working.len())
-            + list(self.results.len())
-            + older
-            + PADDING
+        failed + ROW * self.rows.len() as f32 + PADDING
     }
 
     fn height(&self, max: Pixels) -> Pixels {
@@ -120,21 +260,27 @@ impl CardModel {
         // Its top border is drawn inside its height.
         px(HEADER + TUCK + 1.) + body
     }
+
+    /// Width of the pull requests' column, the same in every row.
+    fn pr_column(&self) -> Pixels {
+        let digits = self.rows.iter().filter_map(|r| r.pr.as_ref());
+        let digits = digits.map(|(n, _)| n.to_string().len()).max().unwrap_or(0);
+        px((DIGIT * (digits + 1) as f32).max(PR_COLUMN))
+    }
 }
 
 /// The card's state in the app.
 pub(crate) struct WorktreesCard {
     panel: Entity<WorktreesPanel>,
     pub(crate) model: Arc<CardModel>,
-    pub(crate) reviewed: Reviewed,
     open: bool,
-    older_open: bool,
     /// The chat it was opened in: another one starts with it closed.
     session: String,
-    /// The [`Reviewed::revision`] `model` was made at.
-    revision: u64,
-    /// The last result seen in its own chat.
-    seen: Option<u64>,
+    /// The titles of the issues listed, or when their last read started if
+    /// it hasn't given one.
+    titles: HashMap<IssueKey, Result<String, Instant>>,
+    /// Writes working times again, while one shows.
+    clock: Option<Task<()>>,
 }
 
 impl WorktreesCard {
@@ -149,15 +295,10 @@ impl WorktreesCard {
                 renders: 0,
             }),
             model,
-            reviewed: Reviewed::load(
-                session::data_dir().join("reviewed-results.json"),
-                session::now_ms(),
-            ),
             open: false,
-            older_open: false,
             session: String::new(),
-            revision: 0,
-            seen: None,
+            titles: HashMap::new(),
+            clock: None,
         }
     }
 
@@ -177,31 +318,62 @@ impl AgentexApp {
             let session = session.clone();
             let card = &mut self.worktrees_card;
             card.session = session;
-            (card.open, card.older_open) = (false, false);
+            card.open = false;
         }
-        if changed
-            || moved
-            || self.worktrees_card.revision != self.worktrees_card.reviewed.revision()
-        {
+        if changed || moved {
             self.refresh_worktrees_card(cx);
+            self.load_issue_titles(cx);
         }
     }
 
+    fn card_model(&self, data: &ProjectActivity) -> CardModel {
+        let current = &self.conv().session_id;
+        let prs = self.notifications.prs();
+        let rows = data
+            .tasks
+            .iter()
+            // What the open chat waits on shows in it already.
+            .filter(|t| t.session_id != *current)
+            .filter_map(|t| {
+                let meta = self.workspace.session(&t.session_id)?;
+                let branch = self.task_branch(&meta.cwd);
+                let pr = branch.and_then(|b| prs.last_known(&b.repo, &b.branch));
+                let state = state(self.signals(&t.session_id, Some(&meta.cwd)), pr)?;
+                let mut row = Row::new(t, self.issue_title(meta), state);
+                if state.0 == State::Working {
+                    row.since = self
+                        .conversation(&t.session_id)
+                        .and_then(|c| c.turn_started);
+                }
+                Some(row)
+            })
+            .collect();
+        CardModel::new(rows, data.read_error.is_some().then(|| data.github()))
+    }
+
     fn refresh_worktrees_card(&mut self, cx: &mut Context<Self>) {
-        let card = &self.worktrees_card;
-        let mut model = match self.current_activity() {
-            Some(data) => CardModel::new(data, &self.conv().session_id, |t| {
-                let updated_at = self
-                    .workspace
-                    .session(&t.session_id)
-                    .map_or(0, |m| m.updated_at);
-                card.reviewed.is_new(&t.session_id, updated_at, merged(t))
-            }),
-            None => CardModel::default(),
-        };
-        (model.open, model.older_open) = (card.open, card.older_open);
+        let mut model = self
+            .current_activity()
+            .map(|data| self.card_model(data))
+            .unwrap_or_default();
         let card = &mut self.worktrees_card;
-        card.revision = card.reviewed.revision();
+        // Gone with its last task, it comes back closed.
+        card.open &= model.shows();
+        model.open = card.open;
+        if !(model.open && model.works()) {
+            card.clock = None;
+        } else if card.clock.is_none() {
+            card.clock = Some(card.panel.update(cx, |_, cx| {
+                cx.spawn(async move |panel, cx| {
+                    loop {
+                        cx.background_executor().timer(CLOCK).await;
+                        if panel.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    }
+                })
+            }));
+        }
         if *card.model == model {
             return;
         }
@@ -214,82 +386,99 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// The user looks at a task's chat with its turn over: they have gone
-    /// over its result. What it waits on them for goes on waiting.
-    pub(crate) fn note_seen_result(&mut self) {
-        let c = self.conv();
-        if c.turn_active() || !self.notifications.seen(true, self.settings.is_some()) {
-            return;
-        }
-        let Some(task) = self.task_branch(&c.cwd) else {
-            return;
+    /// The title of the issue a task is for, once read. A worktree that only
+    /// looks like the issue's by its branch must be named after that title.
+    fn issue_title(&self, meta: &SessionMeta) -> Option<&str> {
+        let folder = self.workspace.worktrees().info(&meta.cwd)?;
+        let linked = folder.linked.as_ref()?;
+        let number = self.task_issue(meta)?;
+        let key = IssueKey {
+            project: folder.project_key.clone(),
+            number,
         };
-        let id = c.session_id.clone();
-        let Some(updated_at) = self.workspace.session(&id).map(|m| m.updated_at) else {
-            return;
-        };
-        let merged = self
-            .notifications
-            .prs()
-            .last_known(&task.repo, &task.branch)
-            .is_some_and(|pr| pr.state == PrState::Merged);
-        let ended = self.notifications.turn_end(&id);
-        let mut h = DefaultHasher::new();
-        (&id, updated_at, merged, ended.map(|e| e as u8)).hash(&mut h);
-        let seen = Some(h.finish());
-        if self.worktrees_card.seen == seen {
-            return;
-        }
-        self.worktrees_card.seen = seen;
-        let reviewed = &mut self.worktrees_card.reviewed;
-        // A turn that ended just now may not be in the list's dates yet.
-        if ended.is_some() || reviewed.is_new(&id, updated_at, merged) {
-            reviewed.review([(id.as_str(), merged)], session::now_ms());
-        }
+        let title = self.worktrees_card.titles.get(&key)?.as_deref().ok()?;
+        let owned = matches!(linked.source, TaskSource::Issue(_))
+            || issues::issue_branch(number, title) == linked.branch;
+        (owned && !title.is_empty()).then_some(title)
     }
 
-    /// Folds results away: `id`'s, or all of them. Only results: nothing
-    /// that waits on the user is in this list.
-    pub(crate) fn dismiss_results(&mut self, id: Option<&str>, cx: &mut Context<Self>) {
-        let model = self.worktrees_card.model.clone();
-        let gone = model
-            .results
+    /// Reads the titles of the issues listed that aren't known yet.
+    fn load_issue_titles(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        let Some(gh) = self.side.issues.mock_gh.clone() else {
+            return;
+        };
+        #[cfg(not(test))]
+        let gh = issues::gh;
+        let Some(data) = self.current_activity() else {
+            return;
+        };
+        let (dir, project) = self.chat_project();
+        let card = &self.worktrees_card;
+        let wanted: Vec<IssueKey> = data
+            .tasks
             .iter()
-            .filter(|t| id.is_none_or(|id| t.session_id == id))
-            .map(|t| (t.session_id.as_str(), merged(t)));
-        self.worktrees_card.reviewed.review(gone, session::now_ms());
-        self.refresh_worktrees_card(cx);
+            .filter(|t| card.model.rows.iter().any(|r| r.id == t.session_id))
+            .filter_map(|t| t.issue)
+            .map(|number| IssueKey {
+                project: project.clone(),
+                number,
+            })
+            .filter(|key| match card.titles.get(key) {
+                None => true,
+                Some(Err(at)) => at.elapsed() >= TITLE_RETRY,
+                Some(Ok(_)) => false,
+            })
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let started = Instant::now();
+        for key in &wanted {
+            let titles = &mut self.worktrees_card.titles;
+            titles.insert(key.clone(), Err(started));
+        }
+        let read = cx.background_executor().spawn(async move {
+            let read = |key: IssueKey| {
+                let n = key.number.to_string();
+                let args = issues::args(&["issue", "view", &n, "--json", "title"]);
+                let title = worktree_chat::read_title(&gh(&dir, &args).ok()?)?;
+                Some((key, title))
+            };
+            wanted.into_iter().filter_map(read).collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = this.update(cx, |this, cx| {
+                let read = read.into_iter().map(|(key, title)| (key, Ok(title)));
+                this.worktrees_card.titles.extend(read);
+                this.refresh_worktrees_card(cx);
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_worktrees_card(&mut self, cx: &mut Context<Self>) {
         if self.worktrees_card.open {
             self.fold_worktrees_card(cx);
         } else {
-            self.open_worktrees_card(false, cx);
+            self.open_worktrees_card(cx);
         }
     }
 
-    pub(crate) fn open_worktrees_card(&mut self, older: bool, cx: &mut Context<Self>) {
+    pub(crate) fn open_worktrees_card(&mut self, cx: &mut Context<Self>) {
         // One card at a time.
         if self.activity.open {
             self.close_activity(cx);
         }
-        let card = &mut self.worktrees_card;
-        (card.open, card.older_open) = (true, older);
+        self.worktrees_card.open = true;
         self.refresh_worktrees_card(cx);
     }
 
     pub(crate) fn fold_worktrees_card(&mut self, cx: &mut Context<Self>) {
-        let card = &mut self.worktrees_card;
-        if std::mem::take(&mut card.open) {
-            card.older_open = false;
+        if std::mem::take(&mut self.worktrees_card.open) {
             self.refresh_worktrees_card(cx);
         }
-    }
-
-    fn toggle_older_results(&mut self, cx: &mut Context<Self>) {
-        self.worktrees_card.older_open = !self.worktrees_card.older_open;
-        self.refresh_worktrees_card(cx);
     }
 
     /// The card, drawn again only when what it shows changed.
@@ -308,35 +497,16 @@ impl AgentexApp {
                 .into_any_element()
         })
     }
-
-    /// In the base's strip: the way to older results while the card has
-    /// nothing to say.
-    pub(crate) fn render_worktree_history_button(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let model = &self.worktrees_card.model;
-        (!model.shows() && !model.older.is_empty()).then(|| {
-            sidebar::row_icon_button("worktree-history", Lucide::FolderGit)
-                .text_color(style::palette(cx).muted)
-                .tooltip("Worktree history")
-                .on_click(cx.listener(|this, _, _, cx| this.open_worktrees_card(true, cx)))
-                .into_any_element()
-        })
-    }
 }
 
-fn merged(t: &ActivityTask) -> bool {
-    t.pr.as_ref().is_some_and(|pr| pr.state == PrState::Merged)
-}
-
-/// A still mark for a task: a turning one would redraw the card each frame.
-fn mark(t: &ActivityTask, p: &Palette) -> (Lucide, Hsla) {
-    match (t.status, &t.pr) {
-        (Some(s), _) => s.icon(p),
-        (None, Some(_)) => (Lucide::GitPullRequest, p.muted),
-        (None, None) if t.what.is_some() => Status::Done.icon(p),
-        (None, None) => (Lucide::Circle, p.faint),
+/// "12m", "1h 5m"; nothing under a minute.
+fn worked(since: Instant) -> Option<String> {
+    let minutes = since.elapsed().as_secs() / 60;
+    match (minutes / 60, minutes % 60) {
+        (0, 0) => None,
+        (0, m) => Some(format!("{m}m")),
+        (h, 0) => Some(format!("{h}h")),
+        (h, m) => Some(format!("{h}h {m}m")),
     }
 }
 
@@ -360,13 +530,19 @@ impl Render for WorktreesPanel {
             .app
             .upgrade()
             .map_or(f32::MAX, |app| app.read(cx).conversation_width(window));
-        let narrow = width < composer::LABELS_FROM;
         let app = self.app.clone();
         let icon = Icon::new(Lucide::FolderGit)
             .medium()
             .flex_none()
             .text_color(p.muted)
             .into_any_element();
+        let counts = m.counts();
+        // The icon says it where the counts need the room.
+        let title = if width < TITLE_FROM && !counts.is_empty() {
+            ""
+        } else {
+            "Worktrees"
+        };
         stack::card(&p)
             .size_full()
             .pb(px(TUCK))
@@ -374,9 +550,8 @@ impl Render for WorktreesPanel {
                 stack::header(
                     "worktrees-header",
                     icon,
-                    // The icon says it where the counts need the room.
-                    if width < TITLE_FROM { "" } else { "Worktrees" },
-                    counts(&m, &p),
+                    title,
+                    render_counts(counts, &p),
                     m.open,
                     &p,
                 )
@@ -384,158 +559,105 @@ impl Render for WorktreesPanel {
                     let _ = app.update(cx, |app, cx| app.toggle_worktrees_card(cx));
                 }),
             )
-            .when(m.open, |d| d.child(self.body(&m, narrow, &p)))
+            .when(m.open, |d| d.child(self.body(&m, &p)))
     }
 }
 
-/// "2 waiting · 1 working · 3 results", an ember dot on what waits.
-fn counts(m: &CardModel, p: &Palette) -> AnyElement {
-    let counts = m.counts();
-    if counts.is_empty() {
-        return div().truncate().child("Nothing new").into_any_element();
+fn dot(p: &Palette) -> Div {
+    div().flex_none().size(px(DOT)).rounded_full().bg(p.ember)
+}
+
+/// "2 new · 1 working · 2 ready to merge", an ember dot by what is new.
+fn render_counts(counts: Vec<(bool, String)>, p: &Palette) -> impl IntoElement {
+    let mut line = h_flex().gap(px(7.));
+    for (i, (new, text)) in counts.into_iter().enumerate() {
+        line = line
+            .when(i > 0, |d| d.child(div().text_color(p.faint).child("·")))
+            .child(
+                h_flex()
+                    .flex_none()
+                    .gap(px(6.))
+                    .when(new, |d| {
+                        d.text_color(p.ink)
+                            .font_weight(style::EMPHASIS)
+                            .child(dot(p))
+                    })
+                    .child(text),
+            );
     }
-    h_flex()
-        .gap_3()
-        .children(counts.into_iter().map(|(i, text)| {
-            let waits = i == 0;
-            h_flex()
-                .flex_none()
-                .gap(px(6.))
-                .when(waits, |d| {
-                    d.text_color(p.ink)
-                        .child(div().size(px(6.)).rounded_full().bg(p.ember))
-                })
-                .child(text)
-        }))
-        .into_any_element()
+    line
 }
 
 impl WorktreesPanel {
-    fn body(&self, m: &CardModel, narrow: bool, p: &Palette) -> AnyElement {
-        let github = m.github.clone();
-        let section = |title: &str, n: usize| {
-            h_flex()
-                .flex_none()
-                .h(px(SECTION))
-                .px_2()
-                .gap_1p5()
-                .type_style(style::LABEL)
-                .text_color(p.faint)
-                .child(title.to_string())
-                .child(n.to_string())
-        };
-        let mut list = v_flex()
+    fn body(&self, m: &CardModel, p: &Palette) -> AnyElement {
+        let pr_column = m.pr_column();
+        v_flex()
             .id("worktrees-list")
             .debug_selector(|| "worktrees-list".into())
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .px_1()
+            .px(px(6.))
             .pb(px(PADDING))
-            .child(
+            .children(m.github_failed.clone().map(|why| {
                 div()
                     .id("worktrees-github")
+                    .debug_selector(|| "worktrees-github".into())
                     .flex_none()
-                    .h(px(if m.github_failed {
-                        GITHUB_FAILED
-                    } else {
-                        GITHUB
-                    }))
+                    .h(px(GITHUB_FAILED))
                     .px_2()
-                    .overflow_hidden()
+                    .truncate()
                     .type_style(style::CAPTION)
-                    .text_color(if m.github_failed { p.ink_2 } else { p.faint })
-                    .line_clamp(if m.github_failed { 2 } else { 1 })
-                    .child(github.clone())
-                    .tooltip(move |window, cx| Tooltip::new(github.clone()).build(window, cx)),
-            );
-        for (title, tasks) in [("Waiting on you", &m.waiting), ("Working", &m.working)] {
-            if !tasks.is_empty() {
-                list = list
-                    .child(section(title, tasks.len()))
-                    .children(tasks.iter().map(|t| self.row(t, false, narrow, p)));
-            }
-        }
-        if !m.results.is_empty() {
-            let app = self.app.clone();
-            list = list
-                .child(
-                    section("Results", m.results.len())
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("dismiss-results")
-                                .ghost()
-                                .xsmall()
-                                .label("Dismiss all")
-                                .on_click(move |_, _, cx| {
-                                    let _ = app.update(cx, |app, cx| app.dismiss_results(None, cx));
-                                }),
-                        ),
-                )
-                .children(m.results.iter().map(|t| self.row(t, true, narrow, p)));
-        }
-        if !m.older.is_empty() {
-            let app = self.app.clone();
-            list = list
-                .child(
-                    section("Older results", m.older.len())
-                        .id("older-results")
-                        .debug_selector(|| "older-results".into())
-                        .focusable()
-                        .tab_stop(true)
-                        .focus_visible(|d| d.bg(p.hover))
-                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                        .rounded(style::RADIUS_SM)
-                        .cursor_pointer()
-                        .hover(|d| d.text_color(p.muted))
-                        .child(
-                            Icon::new(if m.older_open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .small(),
-                        )
-                        .on_click(move |_, _, cx| {
-                            let _ = app.update(cx, |app, cx| app.toggle_older_results(cx));
-                        }),
-                )
-                .when(m.older_open, |d| {
-                    d.children(m.older.iter().map(|t| self.row(t, false, narrow, p)))
-                });
-        }
-        list.into_any_element()
+                    .text_color(p.muted)
+                    .child("Couldn't read GitHub. PR states may be out of date.")
+                    .tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx))
+            }))
+            .children(m.rows.iter().map(|r| self.row(r, pr_column, p)))
+            .into_any_element()
     }
 
-    /// A task: its state's mark, its title, how it is going, then its pull
-    /// request and, for a new result, a way to fold it. A click opens its
-    /// chat.
-    fn row(&self, t: &ActivityTask, dismiss: bool, narrow: bool, p: &Palette) -> AnyElement {
-        let id = t.session_id.clone();
-        let (icon, color) = mark(t, p);
-        let needs = Group::of(t.status) == Group::NeedsYou;
-        let title = t.title.split_whitespace().collect::<Vec<_>>().join(" ");
-        // What it waits on or how it ended, and its pull request's checks.
-        let mut how = t.line().to_string();
-        if let (Some(_), Some(pr)) = (&t.what, &t.pr) {
-            how = format!("{how} · {}", pr.text);
+    /// A task on one line: its mark, its title, how it is going and its pull
+    /// request. A click opens its chat, or the pull request on its number.
+    fn row(&self, r: &Row, pr_column: Pixels, p: &Palette) -> AnyElement {
+        let id = r.id.clone();
+        let mark = if r.new {
+            sidebar::mark_box(dot(p))
+        } else if r.state == State::Working {
+            sidebar::working_mark(p)
+        } else {
+            let (icon, color) = r.state.icon(p);
+            sidebar::mark_box(Icon::new(icon).medium().text_color(color))
+        };
+        let mut how = r.state.label().to_string();
+        if let Some(worked) = r.since.and_then(worked) {
+            how = format!("{how} · {worked}");
         }
-        let facts: Vec<String> = t
-            .issue
-            .map(|n| format!("#{n}"))
-            .into_iter()
-            .chain(t.branch.clone())
-            .chain(t.model.clone())
-            .collect();
-        let facts = facts.join(" · ");
         // Whole, as the row cuts it.
-        let tip = [title.as_str(), how.as_str(), facts.as_str()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let (open, dismissed) = (self.app.clone(), self.app.clone());
-        let dismiss_id = id.clone();
+        let tip = format!("{}\n{}", r.title, r.detail);
+        let hover = p.ink;
+        let pr = r.pr.clone().map(|(number, url)| {
+            div()
+                .id(SharedString::from(format!("worktree-pr-{id}")))
+                .debug_selector({
+                    let id = id.clone();
+                    move || format!("worktree-pr-{id}")
+                })
+                .when(!url.is_empty(), |d| {
+                    d.focusable()
+                        .tab_stop(true)
+                        .focus_visible(|d| d.text_color(hover))
+                        .hover(|d| d.text_color(hover))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Open the pull request").build(window, cx)
+                        })
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            cx.open_url(&url);
+                        })
+                })
+                .child(format!("#{number}"))
+        });
+        let app = self.app.clone();
         h_flex()
             .id(SharedString::from(format!("worktree-task-{id}")))
             .debug_selector({
@@ -553,82 +675,49 @@ impl WorktreesPanel {
             .rounded(style::RADIUS_MD)
             .cursor_pointer()
             .hover(|d| d.bg(p.hover))
-            .child(Icon::new(icon).medium().flex_none().text_color(color))
+            .child(mark)
             .child(
-                v_flex()
-                    .id("text")
+                div()
+                    .id("title")
                     .flex_1()
                     .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .truncate()
-                            .type_style(style::UI)
-                            .text_color(p.ink)
-                            .when(needs, |d| d.font_weight(style::EMPHASIS))
-                            .child(title),
-                    )
-                    .child(
-                        h_flex()
-                            .min_w_0()
-                            .gap_2()
-                            .type_style(style::CAPTION)
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_color(if needs { p.ink_2 } else { p.muted })
-                                    .child(how),
-                            )
-                            .when(!narrow, |d| {
-                                d.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(80.))
-                                        .truncate()
-                                        .text_color(p.faint)
-                                        .child(facts),
-                                )
-                            }),
-                    )
+                    .truncate()
+                    .type_style(style::UI)
+                    .text_color(if r.new { p.ink } else { p.ink_2 })
+                    .when(r.new, |d| d.font_weight(style::EMPHASIS))
+                    .child(r.title.clone())
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
             )
-            .children(t.pr.as_ref().map(|pr| {
-                let url = pr.url.clone();
-                Button::new(SharedString::from(format!("worktree-pr-{id}")))
-                    .ghost()
-                    .xsmall()
-                    .flex_none()
-                    .rounded(style::RADIUS_SM)
-                    .h(style::BUTTON_SM_HEIGHT)
-                    .child(composer::chip_body(
-                        Lucide::GitPullRequest,
-                        Some(format!("#{}", pr.number).into()),
-                    ))
-                    .tooltip("Open the pull request")
-                    .disabled(url.is_empty())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        cx.open_url(&url);
+            .child(
+                div()
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("worktree-state-{id}")
                     })
-            }))
-            .when(dismiss, |d| {
-                d.child(
-                    sidebar::row_icon_button(
-                        SharedString::from(format!("dismiss-{dismiss_id}")),
-                        IconName::Close,
-                    )
+                    // Gives way after the title, in the narrowest windows.
+                    .min_w_0()
+                    .truncate()
+                    .type_style(style::LABEL)
+                    .font_weight(FontWeight::NORMAL)
+                    .text_color(match r.state {
+                        s if s.failed() => p.danger,
+                        _ if r.new => p.ink_2,
+                        _ => p.muted,
+                    })
+                    .child(how),
+            )
+            .child(
+                h_flex()
                     .flex_none()
-                    .tooltip("Dismiss")
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        let _ = dismissed
-                            .update(cx, |app, cx| app.dismiss_results(Some(&dismiss_id), cx));
-                    }),
-                )
-            })
+                    .w(pr_column)
+                    .justify_end()
+                    .font_family(crate::fonts::mono())
+                    .type_style(style::CODE_INLINE)
+                    .text_color(p.faint)
+                    .children(pr),
+            )
             .on_click(move |_, window, cx| {
-                let _ = open.update(cx, |app, cx| app.open_from_side(&id, window, cx));
+                let _ = app.update(cx, |app, cx| app.open_from_side(&id, window, cx));
             })
             .into_any_element()
     }
@@ -637,66 +726,195 @@ impl WorktreesPanel {
 #[cfg(test)]
 mod tests {
     // Not `*`: it would bring GPUI's own `test` attribute.
-    use super::{CardModel, GITHUB, HEADER, PADDING, ROW, SECTION, TUCK, px};
-    use crate::attention::Status;
-    use crate::project_activity::{ActivityTask, ProjectActivity};
+    use super::{
+        Card, CardModel, GITHUB_FAILED, HEADER, PADDING, PR_COLUMN, ROW, Row, Signals, State,
+        Status, TUCK, TurnEnd, px, state, worked,
+    };
+    use crate::attention::{Pr, PrState};
+    use std::time::{Duration, Instant};
 
-    fn task(id: &str, status: Option<Status>) -> ActivityTask {
-        ActivityTask {
-            session_id: id.into(),
+    fn pr(state: PrState) -> Pr {
+        Pr {
+            number: 7,
+            state,
+            waiting: None,
+            url: String::new(),
+        }
+    }
+
+    /// What the card says with `pr` read since the last turn.
+    fn says(s: Signals, state_of: Option<PrState>) -> Option<(State, bool)> {
+        let s = Signals { pr: state_of, ..s };
+        state(s, state_of.map(pr).as_ref())
+    }
+
+    fn asked(unread: bool) -> Signals {
+        Signals {
+            turn_end: Some(TurnEnd::Question),
+            unread: unread.then_some(Status::Question),
+            ..Signals::default()
+        }
+    }
+
+    #[test]
+    fn each_state_is_new_until_seen() {
+        use PrState::{Closed, Failing, Merged, Open, Ready};
+        let card = |card, unread: Option<Status>| Signals {
+            running: true,
+            card: Some(card),
+            unread,
+            ..Signals::default()
+        };
+        let ended = |turn_end, unread| Signals {
+            turn_end: Some(turn_end),
+            unread,
+            ..Signals::default()
+        };
+        // A card waits until it is answered, whatever its pull request says.
+        for (which, status, new) in [
+            (Card::Question, Status::Question, State::Question),
+            (Card::Permission, Status::Question, State::Permission),
+            (Card::Plan, Status::Plan, State::Plan),
+        ] {
+            for pr in [None, Some(Ready), Some(Merged)] {
+                assert_eq!(says(card(which, Some(status)), pr), Some((new, true)));
+                assert_eq!(says(card(which, None), pr), Some((State::Waiting, false)));
+            }
+        }
+        // A turn that ended leaves once seen, unless its pull request is open.
+        for (end, status, new) in [
+            (TurnEnd::Failed, Status::Blocked, State::Failed),
+            (TurnEnd::Done, Status::Done, State::Finished),
+        ] {
+            assert_eq!(says(ended(end, Some(status)), None), Some((new, true)));
+            for pr in [None, Some(Merged), Some(Closed)] {
+                assert_eq!(says(ended(end, None), pr), None, "{end:?} {pr:?}");
+            }
+        }
+        let done = ended(TurnEnd::Done, None);
+        assert_eq!(
+            says(done, Some(Open)),
+            Some((State::Open("PR open"), false))
+        );
+        assert_eq!(says(done, Some(Ready)), Some((State::Ready, false)));
+        let failed = ended(TurnEnd::Failed, None);
+        assert_eq!(says(failed, Some(Open)), Some((State::Failed, false)));
+        let red = Signals {
+            unread: Some(Status::Blocked),
+            ..Signals::default()
+        };
+        assert_eq!(says(red, Some(Failing)), Some((State::ChecksFail, true)));
+        let red = Signals::default();
+        assert_eq!(says(red, Some(Failing)), Some((State::ChecksFail, false)));
+        // It turned green unseen: no dot for that.
+        let green = Signals {
+            unread: Some(Status::PrReady),
+            ..Signals::default()
+        };
+        assert_eq!(says(green, Some(Ready)), Some((State::Ready, false)));
+        // Back at work, its last news is old.
+        let again = Signals {
+            running: true,
+            unread: Some(Status::Done),
+            ..Signals::default()
+        };
+        assert_eq!(says(again, None), Some((State::Working, false)));
+    }
+
+    #[test]
+    fn a_closing_question_yields_to_a_ready_pr_once_seen() {
+        use PrState::{Closed, Failing, Merged, Open, Ready};
+        for pr in [None, Some(Ready), Some(Merged)] {
+            assert_eq!(says(asked(true), pr), Some((State::Question, true)));
+        }
+        assert_eq!(says(asked(false), Some(Ready)), Some((State::Ready, false)));
+        for pr in [None, Some(Open), Some(Failing)] {
+            assert_eq!(says(asked(false), pr), Some((State::Waiting, false)));
+        }
+        for pr in [Merged, Closed] {
+            assert_eq!(says(asked(false), Some(pr)), None);
+        }
+        // Not mergeable while main conflicts, whatever its checks say.
+        let conflict = Signals {
+            main_conflict: true,
+            ..Signals::default()
+        };
+        assert_eq!(
+            says(conflict, Some(Ready)),
+            Some((State::ConflictsWithMain, false))
+        );
+    }
+
+    #[test]
+    fn a_pr_not_read_since_the_last_turn_is_only_open() {
+        let s = Signals::default();
+        let mut known = pr(PrState::Ready);
+        assert_eq!(
+            state(s, Some(&known)),
+            Some((State::Open("PR open"), false))
+        );
+        known.state = PrState::Open;
+        known.waiting = Some("checks running");
+        assert_eq!(
+            state(s, Some(&known)),
+            Some((State::Open("PR open"), false))
+        );
+        let read = Signals {
+            pr: Some(PrState::Open),
+            ..s
+        };
+        assert_eq!(
+            state(read, Some(&known)),
+            Some((State::Open("Checks running"), false))
+        );
+        known.state = PrState::Merged;
+        assert_eq!(state(s, Some(&known)), None);
+    }
+
+    fn row(id: &str, state: State, new: bool) -> Row {
+        Row {
+            id: id.into(),
             title: id.into(),
-            status,
-            what: status.map(|s| s.label().into()),
-            model: None,
-            branch: Some(id.into()),
-            issue: None,
+            state,
+            new,
             pr: None,
-            follow_up: None,
+            detail: String::new(),
+            since: None,
         }
     }
 
     fn model() -> CardModel {
-        let data = ProjectActivity {
-            tasks: vec![
-                task("local", Some(Status::Question)),
-                task("asks", Some(Status::Question)),
-                task("ready", Some(Status::PrReady)),
-                task("works", Some(Status::Working)),
-                task("new", Some(Status::Done)),
-                task("merged", Some(Status::Merged)),
-                task("old", None),
+        CardModel::new(
+            vec![
+                row("waits", State::Waiting, false),
+                row("asks", State::Question, true),
+                row("ready", State::Ready, false),
+                row("works", State::Working, false),
+                row("open", State::Open("Draft"), false),
+                row("done", State::Finished, true),
             ],
-            ..Default::default()
-        };
-        CardModel::new(&data, "local", |t| t.session_id != "old")
-    }
-
-    fn ids(tasks: &[ActivityTask]) -> Vec<&str> {
-        tasks.iter().map(|t| t.session_id.as_str()).collect()
+            None,
+        )
     }
 
     #[test]
-    fn tasks_are_split_by_what_they_ask_of_the_user() {
+    fn one_list_with_the_new_first_and_the_ready_last() {
         let m = model();
-        // The open chat's own question shows in it, not here.
-        assert_eq!(ids(&m.waiting), ["asks", "ready"]);
-        assert_eq!(ids(&m.working), ["works"]);
-        assert_eq!(ids(&m.results), ["new", "merged"]);
-        assert_eq!(ids(&m.older), ["old"]);
-        let counts: Vec<String> = m.counts().into_iter().map(|(_, text)| text).collect();
-        assert_eq!(counts, ["2 waiting", "1 working", "2 results"]);
-    }
-
-    #[test]
-    fn history_alone_shows_no_card_unless_opened() {
-        let mut m = CardModel {
-            older: vec![task("old", None)],
-            ..Default::default()
-        };
-        assert!(!m.shows() && m.counts().is_empty());
-        m.open = true;
-        assert!(m.shows());
-        assert!(model().shows());
+        let ids: Vec<&str> = m.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["asks", "done", "works", "waits", "open", "ready"]);
+        let counts: Vec<(bool, String)> = m.counts();
+        assert_eq!(
+            counts,
+            [
+                (true, "2 new".into()),
+                (false, "1 working".into()),
+                (false, "1 ready to merge".into())
+            ]
+        );
+        // Nothing counted, it is still listed.
+        let quiet = CardModel::new(vec![row("a", State::Waiting, false)], None);
+        assert!(quiet.shows() && quiet.counts().is_empty());
+        assert!(!CardModel::new(vec![], Some("offline".into())).shows());
     }
 
     #[test]
@@ -705,10 +923,27 @@ mod tests {
         let closed = px(HEADER + TUCK + 1.);
         assert_eq!(m.height(px(400.)), closed);
         m.open = true;
-        let rows = GITHUB + 3. * SECTION + 5. * ROW + SECTION + PADDING;
+        let rows = 6. * ROW + PADDING;
         assert_eq!(m.height(px(1000.)), closed + px(rows));
         assert_eq!(m.height(px(200.)), closed + px(200.));
-        m.older_open = true;
-        assert_eq!(m.height(px(1000.)), closed + px(rows + ROW));
+        m.github_failed = Some("offline".into());
+        assert_eq!(m.height(px(1000.)), closed + px(rows + GITHUB_FAILED));
+    }
+
+    #[test]
+    fn the_pr_column_fits_the_longest_number() {
+        let mut m = model();
+        assert_eq!(m.pr_column(), px(PR_COLUMN));
+        m.rows[0].pr = Some((123_456, String::new()));
+        assert!(m.pr_column() > px(PR_COLUMN));
+    }
+
+    #[test]
+    fn working_time_is_in_minutes() {
+        let ago = |s| worked(Instant::now().checked_sub(Duration::from_secs(s)).unwrap());
+        assert_eq!(ago(59), None);
+        assert_eq!(ago(12 * 60 + 5).as_deref(), Some("12m"));
+        assert_eq!(ago(3600).as_deref(), Some("1h"));
+        assert_eq!(ago(3900).as_deref(), Some("1h 5m"));
     }
 }

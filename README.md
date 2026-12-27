@@ -173,9 +173,9 @@ Project chat, on every engine: Claude Code and Antigravity reach it
 through a small MCP server agentex serves on `127.0.0.1` at a secret path.
 
 Asked how the tasks are going, Project chat's agent calls `project_status`,
-offered the same way. It returns what the
-[Worktrees card](#tasks-in-their-own-worktree) over its composer shows, older
-results included, as a short text. It only reads: it asks the app, not the
+offered the same way. It returns every task of the project as a short text:
+what waits on you, what works and results, those the
+[Worktrees card](#tasks-in-their-own-worktree) no longer lists included. It only reads: it asks the app, not the
 tasks' chats or GitHub, and never sees another project. It runs in every
 mode without asking; a deny rule still refuses it. The CLI has no app to
 answer it, so it fails there.
@@ -446,27 +446,27 @@ so it stays on while a PR is ready to merge, until you merge it.
 
 **Worktrees**, a card tucked behind Project chat's composer, shows how the
 project's tasks are going without opening their chats. Its header counts what
-waits on you, what is being worked on and the results you haven't gone over;
-a click opens the list upward. What needs you comes first (questions,
-permissions, plans, blocked tasks, PRs ready to merge), then what works, then
-results: a finished turn, an open PR and a merged one each say which they
-are. Each row says why in a few words, with the task's issue, branch, model
-and PR when known; a click opens its chat, or the PR in the browser. "Checks
-green" is only that: merging still needs your approval.
+is new, what is being worked on and what is ready to merge; a click opens the
+list upward. Each task takes a line: its issue's title (or its chat's, when it
+has no issue), how it is going, and its PR. A click opens its chat, or the PR
+in the browser on its number. What is new comes first, then what works, then
+the rest, with what is ready to merge last. "Ready to merge" means open, no
+conflicts and every check green: merging is still yours to decide.
 
-A result stays in the card until you see it in its chat or dismiss it, and
-comes back if the task works again or its PR is merged. The others are under
-**Older results**, or behind the worktree button in the composer's strip when
-the card has nothing to say. That is about results only: seeing or
-dismissing one never answers what a task waits on you for. What you have gone
-over is kept in `reviewed-results.json`, in the data directory.
+An ember dot marks what is new: a question, a plan, a permission request, a
+failure or a finished turn you haven't seen. It is the sidebar's unread mark,
+so opening the chat clears both. After that, a task waiting for your answer
+stays listed until you give it, and one with an open PR until the PR is merged
+or closed; a last reply that only asks something gives way to a PR that is
+ready. The others leave the card and stay in the sidebar, and with nothing to
+list there is no card. Seeing a task never answers or approves anything.
 
 The card uses what the app already knows, so it is as fresh as the PR reads
-above: opening it reads nothing from GitHub. Its first line gives the time of
-the last good read, and says so when the last one failed or none was made
-yet. After a turn, a task's PR shows as not read until the next read lands.
-Only the branches of the repository's 60 latest PRs are known. Working tasks
-have a still mark and no running time: nothing in the card moves on its own.
+above: opening it asks GitHub for no PR. If the last read failed, a line says
+that PR states may be out of date. After a turn, a task's PR shows only as
+open until the next read lands. Only the branches of the repository's 60
+latest PRs are known. Issue titles are read with `gh` too, once each while the
+app runs.
 
 **Delete…** in a worktree's menu (or `agentex --end-task [PATH]`) removes
 the worktree after confirming, files git ignores there (such as
