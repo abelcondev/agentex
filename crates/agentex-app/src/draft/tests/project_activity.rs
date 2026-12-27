@@ -14,7 +14,7 @@ use crate::project_activity::ProjectActivity;
 use crate::side::SideTab;
 use crate::worktree::fixtures::git;
 
-fn permission(tool: &str) -> (AgentEvent, oneshot::Receiver<Decision>) {
+pub(super) fn permission(tool: &str) -> (AgentEvent, oneshot::Receiver<Decision>) {
     let (reply, rx) = oneshot::channel();
     let ev = AgentEvent::PermissionRequest {
         tool: tool.into(),
@@ -29,14 +29,14 @@ fn permission(tool: &str) -> (AgentEvent, oneshot::Receiver<Decision>) {
 
 /// A project with a saved local chat and a saved chat in a worktree per
 /// branch.
-struct Project {
-    main: PathBuf,
-    local: String,
-    tasks: Vec<String>,
+pub(super) struct Project {
+    pub(super) main: PathBuf,
+    pub(super) local: String,
+    pub(super) tasks: Vec<String>,
 }
 
 impl Project {
-    fn new(home: &Path, branches: &[&str]) -> Self {
+    pub(super) fn new(home: &Path, branches: &[&str]) -> Self {
         let dir = folder(home);
         let main = dir.join("app");
         std::fs::create_dir_all(&main).unwrap();
@@ -63,7 +63,7 @@ impl Project {
 impl Fixture {
     /// Lists `projects` in the app, with a read of each one's pull requests
     /// under way that never ends, so no other starts.
-    fn list(&self, projects: &[&Project], cx: &mut VisualTestContext) {
+    pub(super) fn list(&self, projects: &[&Project], cx: &mut VisualTestContext) {
         self.app.update(cx, |app, _| {
             for p in projects {
                 let key = crate::worktree::path_key(&p.main);
@@ -75,7 +75,7 @@ impl Fixture {
     }
 
     /// Opens chat `id` and starts a turn in it.
-    fn turn(&self, id: &str, cx: &mut VisualTestContext) -> u64 {
+    pub(super) fn turn(&self, id: &str, cx: &mut VisualTestContext) -> u64 {
         self.go(id, cx);
         self.app.update(cx, |app, cx| {
             let token = app.conv().token;
@@ -111,7 +111,7 @@ impl Fixture {
     }
 
     /// What project_status answers chat `token`.
-    fn ask(&self, token: u64, cx: &mut VisualTestContext) -> String {
+    pub(super) fn ask(&self, token: u64, cx: &mut VisualTestContext) -> String {
         let (reply, mut rx) = oneshot::channel();
         self.app.update(cx, |app, cx| {
             app.dispatch(token, AgentEvent::ProjectStatus { reply }, cx)

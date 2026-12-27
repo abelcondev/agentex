@@ -900,6 +900,7 @@ impl AgentexApp {
         self.session_io.forget(id);
         self.workspace.forget_task(id);
         self.notifications.forget(id);
+        self.follow_ups.forget_task(id);
         self.drafts.remove(&DraftKey::Chat(id.to_string()));
         if self.workspace.archived().contains(id) {
             let archived = write_archived(&archived_file(), id, false);
@@ -1066,6 +1067,7 @@ impl AgentexApp {
         self.session_io.forget(id);
         self.workspace.forget_task(id);
         self.notifications.forget(id);
+        self.follow_ups.forget_task(id);
         self.drafts.remove(&DraftKey::Chat(id.to_string()));
         if self
             .renaming

@@ -50,6 +50,9 @@ pub(crate) struct Conversation {
     /// What the context holds, by source (none from the Claude Code engine).
     pub(crate) context_breakdown: Breakdown,
     pub(crate) running: bool,
+    /// When the user last wrote here, in this run of the app: what tells a
+    /// repeated follow_up_worktree call from a new request.
+    pub(crate) asked: Option<Instant>,
     /// Permission requests in arrival order; the first is shown. Background
     /// agents can ask while the main turn does, or after it ended.
     pub(crate) pending: VecDeque<PendingPermission>,
@@ -121,6 +124,7 @@ impl Conversation {
             context_window: None,
             context_breakdown: Breakdown::default(),
             running: false,
+            asked: None,
             pending: VecDeque::new(),
             rewind_menu: None,
             restore_input: None,

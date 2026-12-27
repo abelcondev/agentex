@@ -149,6 +149,15 @@ impl MainSync {
         self.updating.contains(key)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_updating(&mut self, key: &Path, on: bool) {
+        if on {
+            self.updating.insert(key.to_path_buf());
+        } else {
+            self.updating.remove(key);
+        }
+    }
+
     /// Why `repo`'s main checkout was last left behind, if it was.
     pub(crate) fn held(&self, repo: &Path) -> Option<&MainHeld> {
         self.held.get(repo)
@@ -510,6 +519,7 @@ impl AgentexApp {
             // The worktree is given back before any push.
             let Ok((alert, push)) = this.update(cx, |this, cx| {
                 this.main_sync.updating.remove(&key);
+                this.release_follow_ups(&key);
                 let alert = this.apply_update(&key, &cwd, &out, manual.is_some(), cx);
                 let push = match &out {
                     Ok(Outcome::Updated {
