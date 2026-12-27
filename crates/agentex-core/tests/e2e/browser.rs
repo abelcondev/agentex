@@ -73,7 +73,8 @@ async fn each_engine_is_told_only_when_the_browser_is_on_and_ready() {
             };
             assert_eq!(said, expected, "{at}: {got:?}");
             if on && ready {
-                assert!(got[0].contains("`main/task`"), "{at}: {}", got[0]);
+                let named = got[0].contains("`main-") && got[0].contains("/task`");
+                assert!(named, "{at}: {}", got[0]);
             }
         }
     }

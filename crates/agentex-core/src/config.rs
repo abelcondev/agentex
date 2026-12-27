@@ -165,8 +165,6 @@ struct FileConfig {
     #[serde(default)]
     followup: Followup,
     memory: Option<bool>,
-    /// See [`browser_enabled`].
-    browser: Option<bool>,
     #[serde(default)]
     appearance: Appearance,
     check_updates: Option<bool>,
@@ -486,16 +484,24 @@ pub fn worktrees_dir() -> Option<PathBuf> {
 }
 
 /// Whether agents may use the browser ([`crate::browser`]) when it is
-/// installed: `browser` in the config file, on unless it is `false`.
+/// installed: `browser` in the config file, on when it doesn't say. Off when
+/// the file can't be read: it may be what it says.
 pub fn browser_enabled() -> bool {
     browser_enabled_in(&config_path())
 }
 
 fn browser_enabled_in(path: &Path) -> bool {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| toml::from_str::<FileConfig>(&text).ok()?.browser)
-        .unwrap_or(true)
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    // Only this key: a mistake in another one doesn't matter here.
+    match toml::from_str::<toml::Table>(&text) {
+        Ok(file) => file
+            .get("browser")
+            .is_none_or(|on| on.as_bool() == Some(true)),
+        Err(_) => false,
+    }
 }
 
 /// Whether `name` is a built-in preset.
@@ -1223,6 +1229,12 @@ mod tests {
         assert!(!browser_enabled_in(&path));
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, "# mine\nmemory = false\nbrowser = false\n");
+        // A mistake elsewhere doesn't turn it back on.
+        for text in ["browser = false\nmemory = 3\n", "browser = false\nx = \n"] {
+            std::fs::write(&path, text).unwrap();
+            assert!(!browser_enabled_in(&path), "{text}");
+        }
+        std::fs::write(&path, "").unwrap();
         save_browser_to(&path, true).unwrap();
         assert!(browser_enabled_in(&path));
     }

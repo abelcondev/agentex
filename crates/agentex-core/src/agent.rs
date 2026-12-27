@@ -979,7 +979,7 @@ impl Agent {
             self.update_reminder = Some(r);
         }
         self.sync_checkout().await;
-        self.sync_browser().await;
+        self.sync_browser(cancel).await;
         if self.provider.api == crate::config::ApiKind::ClaudeCode {
             return self.run_claude_code(prompt, images, tx, cancel).await;
         }
@@ -1364,23 +1364,28 @@ impl Agent {
     /// Looks up, as a prompt starts, whether this chat can use the browser
     /// and in which space. Project chat can't while its checkout is
     /// protected ([`Self::local_verdict`]), so it isn't told.
-    async fn sync_browser(&mut self) {
-        self.browser = None;
+    async fn sync_browser(&mut self, cancel: &CancellationToken) {
         if self.local_read_only() {
+            self.browser = None;
             return;
         }
         let (cwd, id) = (self.cwd.clone(), self.session_id.clone());
         let setup = self.browser_setup.clone();
         let look = move || crate::browser::section_for(setup, &cwd, &id);
-        self.browser = tokio::task::spawn_blocking(look).await.unwrap_or(None);
+        tokio::select! {
+            found = tokio::task::spawn_blocking(look) => self.browser = found.unwrap_or(None),
+            _ = cancel.cancelled() => {}
+        }
     }
 
     /// The reminder the model needs about the browser, if what it was told
     /// changed. Like [`Self::local_news`], it goes in the history once sent.
-    /// `fresh`: the engine's conversation is a new one.
+    /// `fresh`: the engine's conversation is a new one, which hears that
+    /// there is none too: it may get the old one's text.
     fn browser_news(&self, fresh: bool) -> Option<String> {
         let told = crate::browser::announced(self.user_texts());
-        let told = told.filter(|_| !fresh && !self.retell_browser);
+        let again = self.browser.is_some() && (fresh || self.retell_browser);
+        let told = told.filter(|_| !again);
         crate::browser::news(self.browser.as_deref(), told)
     }
 

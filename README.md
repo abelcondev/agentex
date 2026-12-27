@@ -70,9 +70,10 @@ learns the rest from `ego-browser skill`.
 
 - Agents work in a browser profile named "agentex", without your accounts. They
   use another one only when you ask for it in that chat.
-- Each chat has its own task space: `<project>/<branch>` in its worktree,
-  `<project>/<session>` elsewhere. Deleting the worktree from agentex closes the
-  space if ego lite is open.
+- Each chat has its own task space: `<project>-<id>/<branch>` in its worktree
+  (the id tells apart two projects with the same folder name),
+  `<project>/<session>` elsewhere. Deleting the worktree from agentex closes its
+  chats' spaces if ego lite is open.
 - For a login, CAPTCHA or two-factor step the agent hands you the space and ends
   its turn with a question.
 - Outside Full access, `ego-browser nodejs` asks every time, as its scripts can
