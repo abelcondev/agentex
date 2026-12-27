@@ -1977,6 +1977,9 @@ impl AgentexApp {
                         this.conv_mut().provider = p.clone();
                         this.conv().session.send(Command::SetProvider(p.clone()));
                     }
+                    &SettingsEvent::EngineChecked { api, signed_in } => {
+                        this.usage_login_checked(api, signed_in, cx)
+                    }
                     SettingsEvent::DefaultMode(m) => this.config.default_mode = *m,
                     SettingsEvent::Permissions(p) => {
                         this.local_edits.borrow_mut().clear();

@@ -190,3 +190,56 @@ fn a_hand_off_to_a_spent_subscription_starts_and_warns(cx: &mut TestAppContext) 
         assert_eq!(result.contains("what `warning` says"), warns.is_some());
     }
 }
+
+#[gpui_kit::test]
+fn a_turn_that_ends_just_after_a_read_is_read_later(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let reads = t.reads(|_| used(85.), cx);
+    let codex = |app: &crate::AgentexApp| Fixture::percent(app, ApiKind::Codex, "codex");
+    t.wait_for("a read", |app| codex(app) == Some(85), cx);
+    let provider = ProviderConfig::new("codex", ApiKind::Codex, "codex", "default");
+    t.app.update(cx, |app, cx| {
+        app.usage_after_turn(&provider, cx);
+        app.usage_after_turn(&provider, cx);
+    });
+    t.draw(cx);
+    let count = || reads.load(Ordering::SeqCst);
+    assert_eq!(count(), 1);
+    // Even with the window inactive; once for both turns.
+    t.app
+        .update(cx, |app, _| app.notifications.set_window_active(false));
+    cx.executor().advance_clock(Duration::from_secs(61));
+    t.wait_for("the later read", |_| count() == 2, cx);
+    cx.executor().advance_clock(Duration::from_secs(61));
+    t.draw(cx);
+    assert_eq!(count(), 2);
+}
+
+#[gpui_kit::test]
+fn signing_in_or_out_in_settings_reads_at_once(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let signed_in = Arc::new(AtomicUsize::new(0));
+    let now_in = signed_in.clone();
+    let answer = move |_| match now_in.load(Ordering::SeqCst) {
+        0 => Ok(None),
+        _ => used(30.),
+    };
+    let reads = t.reads(answer, cx);
+    let count = || reads.load(Ordering::SeqCst);
+    t.wait_for("a read", |app| count() == 1 && !app.usage.busy(), cx);
+    let codex = |app: &crate::AgentexApp| Fixture::percent(app, ApiKind::Codex, "codex");
+    for (state, percent) in [(1, Some(30)), (0, None)] {
+        signed_in.store(state, Ordering::SeqCst);
+        t.app.update(cx, |app, cx| {
+            app.usage_login_checked(ApiKind::Codex, state == 1, cx)
+        });
+        t.wait_for("the change", |app| codex(app) == percent, cx);
+        t.wait_for("its end", |app| !app.usage.busy(), cx);
+    }
+    // Nothing changed: nothing to read.
+    let before = count();
+    t.app.update(cx, |app, cx| {
+        app.usage_login_checked(ApiKind::Codex, false, cx)
+    });
+    assert_eq!(count(), before);
+}

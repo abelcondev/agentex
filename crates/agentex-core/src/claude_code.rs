@@ -225,6 +225,14 @@ pub(crate) fn models_at(path: &Path) -> Arc<Vec<Model>> {
     models
 }
 
+/// The model alias `id` stands for, when Claude Code has told us.
+pub(crate) fn resolved_model(id: &str) -> Option<String> {
+    models()
+        .iter()
+        .find(|m| m.value == id)
+        .and_then(|m| m.resolved.clone())
+}
+
 /// The name Claude Code shows for `id` (an alias such as `opus`, or the
 /// model one resolves to), when it has told us; see [`models`].
 pub fn model_name(id: &str) -> Option<String> {

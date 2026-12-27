@@ -41,6 +41,9 @@ struct Read {
     of: Subscription,
     started: Instant,
     running: bool,
+    /// When the last turn that this read may have missed ended; another is
+    /// on its way.
+    missed: Option<Instant>,
 }
 
 pub(crate) struct Usage {
@@ -98,6 +101,11 @@ impl Usage {
         self.reads.clear();
     }
 
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> bool {
+        self.reads.iter().any(|r| r.running)
+    }
+
     fn reading(&self, sub: &Subscription) -> bool {
         self.reads.iter().any(|r| r.of == *sub && r.running)
     }
@@ -109,10 +117,14 @@ impl Usage {
             of: sub.clone(),
             started: now,
             running: true,
+            missed: None,
         };
         match self.reads.iter_mut().find(|r| r.of == *sub) {
             Some(r) if r.running || now.duration_since(r.started) < min_age => return false,
-            Some(r) => *r = read,
+            Some(r) => {
+                let missed = r.missed;
+                *r = Read { missed, ..read };
+            }
             None => self.reads.push(read),
         }
         true
@@ -236,10 +248,46 @@ impl AgentexApp {
         self.refresh_usage(None, MAX_AGE, cx);
     }
 
-    /// The turn of a chat on `provider` ended: it used some.
+    /// The turn of a chat on `provider` ended: it used some. Read now, or as
+    /// soon as the last read is old enough.
     pub(crate) fn usage_after_turn(&mut self, provider: &ProviderConfig, cx: &mut Context<Self>) {
-        if let Some(sub) = Subscription::of(provider) {
-            self.refresh_usage(Some(&sub), SOON, cx);
+        let Some(sub) = Subscription::of(provider) else {
+            return;
+        };
+        let ended = Instant::now();
+        self.refresh_usage(Some(&sub), SOON, cx);
+        let Some(read) = self.usage.reads.iter_mut().find(|r| r.of == sub) else {
+            return;
+        };
+        if read.started >= ended || read.missed.replace(ended).is_some() {
+            return;
+        }
+        let wait = SOON.saturating_sub(ended.duration_since(read.started));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                let mut reads = this.usage.reads.iter_mut();
+                if let Some(ended) = reads.find(|r| r.of == sub).and_then(|r| r.missed.take()) {
+                    // Unless one started since the turn ended.
+                    this.refresh_usage(Some(&sub), ended.elapsed(), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Settings checked whether engine `api` is signed in: when that isn't
+    /// what the row shows, it is read now.
+    pub(crate) fn usage_login_checked(
+        &mut self,
+        api: ApiKind,
+        signed_in: bool,
+        cx: &mut Context<Self>,
+    ) {
+        for sub in self.usage.subscriptions.clone() {
+            if sub.api == api && self.usage.board.get(&sub).is_some() != signed_in {
+                self.refresh_usage(Some(&sub), Duration::ZERO, cx);
+            }
         }
     }
 

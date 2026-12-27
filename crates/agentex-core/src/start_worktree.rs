@@ -151,12 +151,7 @@ pub struct Candidate {
 
 /// The candidates `config` has, in the order of [`FAMILIES`].
 pub fn candidates(config: &Config) -> Vec<Candidate> {
-    candidates_with(config, |id| {
-        crate::claude_code::models()
-            .iter()
-            .find(|m| m.value == id)
-            .and_then(|m| m.resolved.clone())
-    })
+    candidates_with(config, crate::claude_code::resolved_model)
 }
 
 /// [`candidates`], where `resolve` gives the model a Claude Code alias

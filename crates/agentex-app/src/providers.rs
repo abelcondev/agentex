@@ -25,7 +25,9 @@ use crate::style::{self, IconSize, Palette};
 
 pub enum ProvidersEvent {
     /// The provider was saved and became the default: switch to it.
-    Use(ProviderConfig),
+    Use(Box<ProviderConfig>),
+    /// Whether an engine is signed in was checked.
+    Checked { api: ApiKind, signed_in: bool },
 }
 
 enum Models {
@@ -346,6 +348,10 @@ impl ProvidersPage {
             let status = job.await.unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 if this.status_gen[ix] == generation {
+                    cx.emit(ProvidersEvent::Checked {
+                        api,
+                        signed_in: status.logged_in,
+                    });
                     this.engine_status[ix] = Some(status);
                     cx.notify();
                 }
@@ -625,7 +631,7 @@ impl ProvidersPage {
                 ),
                 false,
             ));
-            cx.emit(ProvidersEvent::Use(saved));
+            cx.emit(ProvidersEvent::Use(Box::new(saved)));
         } else {
             self.message = Some((
                 format!(
@@ -671,7 +677,7 @@ impl ProvidersPage {
                         p
                     };
                     self.current = p.name.clone();
-                    cx.emit(ProvidersEvent::Use(p));
+                    cx.emit(ProvidersEvent::Use(Box::new(p)));
                 }
             }
             Err(e) => self.message = Some((format!("{e:#}"), true)),

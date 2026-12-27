@@ -23,6 +23,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 
 use crate::acp;
+use crate::claude_code::resolved_model;
 use crate::config::{ApiKind, ProviderConfig};
 use crate::prompt::REMINDER_TAG;
 use crate::start_worktree::{Candidate, tokens};
@@ -168,10 +169,10 @@ impl Window {
         format!("{}: {}% used{resets}", self.limit(), self.percent())
     }
 
-    /// Whether it counts `names`, a model's id and display name. Antigravity
+    /// Whether it counts the model of these [`model_names`]. Antigravity
     /// names a group's vendors ("Claude and GPT models"), the others one
     /// model.
-    fn counts(&self, api: ApiKind, names: &[&str]) -> bool {
+    fn counts(&self, api: ApiKind, names: &[String]) -> bool {
         let Some(scope) = &self.scope else {
             return true;
         };
@@ -183,6 +184,19 @@ impl Window {
             words.all(|w| model.contains(&w))
         }
     }
+}
+
+/// What a limit may call model `id`: its id, its display name and, for one
+/// of Claude Code's aliases, the model it stands for.
+fn model_names(
+    api: ApiKind,
+    id: &str,
+    display: &str,
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let model = (api == ApiKind::ClaudeCode).then(|| resolve(id)).flatten();
+    let names = [id.to_string(), display.to_string()];
+    names.into_iter().chain(model).collect()
 }
 
 /// A fixed local time, "Dec 26, 14:32".
@@ -237,7 +251,7 @@ impl State {
     /// The most constrained window that counts a model, by its `names`.
     /// Usage only grows until a window starts over, so a value whose refresh
     /// failed still holds; one that started over is unknown.
-    fn for_model(&self, api: ApiKind, names: &[&str], now: u64) -> Option<&Window> {
+    fn for_model(&self, api: ApiKind, names: &[String], now: u64) -> Option<&Window> {
         tightest(
             self.windows
                 .iter()
@@ -329,15 +343,25 @@ impl Board {
         }
         self.update(sub, |s| {
             let same = |a: &Window, b: &Window| a.scope == b.scope && a.span == b.span;
-            if s.windows
+            let all = s
+                .windows
                 .iter()
-                .all(|old| windows.iter().any(|new| same(old, new)))
-            {
+                .all(|old| windows.iter().any(|new| same(old, new)));
+            if s.windows.is_empty() {
+                // Never read well: there may be more than these.
+                s.read_at = now;
+            } else if all {
                 (s.read_at, s.error) = (now, None);
             }
-            for new in windows {
+            for mut new in windows {
                 match s.windows.iter_mut().find(|old| same(old, &new)) {
-                    Some(old) => *old = new,
+                    Some(old) => {
+                        // Left out of the report, not gone.
+                        if new.resets_at.is_none() && !old.passed(now) {
+                            new.resets_at = old.resets_at;
+                        }
+                        *old = new;
+                    }
                     None => s.windows.push(new),
                 }
             }
@@ -348,10 +372,8 @@ impl Board {
     fn of_model(&self, p: &ProviderConfig, now: u64) -> Option<(Subscription, Window)> {
         let sub = Subscription::of(p)?;
         let display = crate::model_name::model_display_name(p, &p.model);
-        let window = self
-            .get(&sub)?
-            .for_model(sub.api, &[&p.model, &display], now)?
-            .clone();
+        let names = model_names(sub.api, &p.model, &display, resolved_model);
+        let window = self.get(&sub)?.for_model(sub.api, &names, now)?.clone();
         Some((sub, window))
     }
 
@@ -393,7 +415,9 @@ impl Board {
                 continue;
             };
             let state = self.get(sub).unwrap_or_default();
-            let w = state.for_model(sub.api, &[&c.name, &c.display], now);
+            let id = c.name.split_once('/').map_or(&*c.name, |(_, id)| id);
+            let names = model_names(sub.api, id, &c.display, resolved_model);
+            let w = state.for_model(sub.api, &names, now);
             s.push_str(&format!("- `{}`: {}\n", c.name, say(w)));
         }
         if let Some((_, w)) = last.and_then(|p| self.of_model(p, now)) {
@@ -642,7 +666,11 @@ fn parse_codex(answer: &Value) -> Vec<Window> {
         .flatten()
     {
         if main["limitId"].as_str().unwrap_or(CODEX_LIMIT) != id {
-            let name = limit["limitName"].as_str().unwrap_or(id);
+            // The model it counts, else what it is called.
+            let name = limit["normalModelSlug"]
+                .as_str()
+                .or(limit["limitName"].as_str())
+                .unwrap_or(id);
             windows.extend(codex_snapshot(limit, Some(name)));
         }
     }
@@ -668,17 +696,18 @@ fn codex_snapshot(limit: &Value, scope: Option<&str>) -> Vec<Window> {
         .collect()
 }
 
-/// The windows an `account/rateLimits/updated` notification tells of. One of
-/// a model's own limit that leaves out its name can't be told apart: the
-/// next read has it.
+/// The windows an `account/rateLimits/updated` notification tells of: the
+/// account's, when it says how long they last. It is sparse, so one without
+/// its length, or of a model's own limit, can't be told apart: the read after
+/// the turn has it.
 pub(crate) fn codex_event(params: &Value) -> Vec<Window> {
     let limit = &params["rateLimits"];
-    let name = limit["limitName"].as_str();
-    match limit["limitId"].as_str() {
-        None | Some(CODEX_LIMIT) => codex_snapshot(limit, None),
-        Some(_) if name.is_some() => codex_snapshot(limit, name),
-        Some(_) => Vec::new(),
+    if limit["limitId"].as_str().unwrap_or(CODEX_LIMIT) != CODEX_LIMIT {
+        return Vec::new();
     }
+    let mut windows = codex_snapshot(limit, None);
+    windows.retain(|w| w.span != Span::minutes(None));
+    windows
 }
 
 /// A time as the CLIs give it: seconds since the epoch, or ISO 8601.
@@ -777,7 +806,7 @@ mod tests {
             "secondary": { "usedPercent": 63, "windowDurationMins": 10080, "resetsAt": null },
         });
         let own = json!({
-            "limitId": "codex_mini", "limitName": "GPT-6.3-Mini",
+            "limitId": "codex_mini", "limitName": null, "normalModelSlug": "gpt-6.3-mini",
             "primary": { "usedPercent": 8, "windowDurationMins": 4320 }, "secondary": null,
         });
         let answer = json!({ "rateLimits": main, "accountId": "acct-example",
@@ -786,22 +815,17 @@ mod tests {
             Window::new(None, Span::FiveHour, 100., Some(NOW)),
             Window::new(None, Span::Weekly, 63., None),
         ];
-        let mini = Window::new(Some("GPT-6.3-Mini"), Span::Other("3-day".into()), 8., None);
+        let mini = Window::new(Some("gpt-6.3-mini"), Span::Other("3-day".into()), 8., None);
         let mut all = account.to_vec();
-        all.push(mini.clone());
+        all.push(mini);
         assert_eq!(parse_codex(&answer), all);
         assert_eq!(parse_codex(&json!({})), []);
 
-        // An update is sparse, and tells of one limit.
+        // An update is sparse: what can't be told apart is left to a read.
         assert_eq!(codex_event(&json!({ "rateLimits": main })), account);
-        assert_eq!(codex_event(&json!({ "rateLimits": own })), [mini]);
-        let unnamed = json!({ "limitId": "codex_mini", "primary": { "usedPercent": 8 } });
-        assert_eq!(codex_event(&json!({ "rateLimits": unnamed })), []);
+        assert_eq!(codex_event(&json!({ "rateLimits": own })), []);
         let odd = json!({ "primary": { "usedPercent": 8, "windowDurationMins": null } });
-        assert_eq!(
-            codex_event(&json!({ "rateLimits": odd })),
-            [Window::new(None, Span::Other("usage".into()), 8., None)]
-        );
+        assert_eq!(codex_event(&json!({ "rateLimits": odd })), []);
     }
 
     #[test]
@@ -866,7 +890,10 @@ mod tests {
         let all = state.headline(NOW + 7200).unwrap();
         assert_eq!((all.percent, all.level), (100, Level::Fine));
         assert!(all.out_of_date);
-        assert_eq!(state.for_model(ApiKind::Codex, &["m"], NOW + 7200), None);
+        assert_eq!(
+            state.for_model(ApiKind::Codex, &["m".to_string()], NOW + 7200),
+            None
+        );
     }
 
     #[test]
@@ -895,15 +922,36 @@ mod tests {
         let state = board.get(&s).unwrap();
         assert!(state.error.is_none() && state.read_at == NOW + 3);
         assert!(changes.has_changed().unwrap());
+
+        // A report without its reset keeps the one known, until it passes.
+        let bare = Window::new(None, Span::FiveHour, 95., None);
+        board.merge(&s, vec![bare.clone()], NOW + 4);
+        assert_eq!(board.get(&s).unwrap().windows[0], five(95.));
+        board.merge(&s, vec![bare.clone()], NOW + 3600);
+        assert_eq!(board.get(&s).unwrap().windows[0], bare);
+
+        // The first values after a failed read may not be all of them.
+        let s = sub(ApiKind::Codex);
+        board.finish_read(&s, Err("no".into()), NOW);
+        board.merge(&s, vec![five(20.)], NOW + 1);
+        let state = board.get(&s).unwrap();
+        assert!(state.error.is_some() && state.read_at == NOW + 1);
     }
 
     #[test]
     fn a_scoped_limit_counts_its_models_only() {
-        let counts =
-            |api, scope, names: &[&str]| window(Some(scope), Span::Weekly, 1.).counts(api, names);
+        let counts = |api, scope, names: &[&str]| {
+            let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            window(Some(scope), Span::Weekly, 1.).counts(api, &names)
+        };
         use ApiKind::{Antigravity, ClaudeCode, Codex};
         assert!(counts(ClaudeCode, "Opus", &["opus", "Opus 5.6"]));
         assert!(!counts(ClaudeCode, "Opus", &["sonnet", "Sonnet 5.6"]));
+        // An alias counts as the model it stands for.
+        let latest = |id: &str| (id == "default").then(|| "claude-opus-5-6".to_string());
+        let names = model_names(ClaudeCode, "default", "Default (recommended)", latest);
+        assert!(window(Some("Opus"), Span::Weekly, 1.).counts(ClaudeCode, &names));
+        assert_eq!(model_names(Codex, "default", "Default", latest).len(), 2);
         let astra = &["codex/gpt-6.3-astra", "GPT-6.3 Astra"];
         assert!(!counts(Codex, "GPT-6.3-Mini", astra));
         assert!(counts(Codex, "GPT-6.3-Astra", astra));
@@ -1055,17 +1103,20 @@ esac; done
         assert_eq!(read(codex("null")).await, Ok(None));
         assert_eq!(read(codex(r#"{"type":"apiKey"}"#)).await, Ok(None));
 
-        let agy = |signed_in: u8, usage: &str| {
-            let script = format!(
-                "case \"$1\" in login) exit {signed_in};; usage) {usage};; *) exit 9;; esac\n"
-            );
+        let agy = |signed_in: &str, usage: &str| {
+            let script =
+                format!("case \"$1\" in login) {signed_in};; usage) {usage};; *) exit 9;; esac\n");
             fake("agy", ApiKind::Antigravity, &script)
         };
         let usage = r#"echo '{"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.25}]}]}}}'"#;
         let gemini = Window::new(Some("Gemini Models"), Span::FiveHour, 75., None);
-        assert_eq!(read(agy(0, usage)).await, Ok(Some(vec![gemini])));
-        assert_eq!(read(agy(1, usage)).await, Ok(None));
-        let failed = read(agy(0, "echo 'no network' >&2; exit 1")).await;
+        assert_eq!(read(agy("exit 0", usage)).await, Ok(Some(vec![gemini])));
+        let out = "echo 'Error: not signed in; run agy login' >&2; exit 1";
+        assert_eq!(read(agy(out, usage)).await, Ok(None));
+        // Any other failure says nothing of the login.
+        let broken = read(agy("echo 'locked' >&2; exit 1", usage)).await;
+        assert!(broken.unwrap_err().contains("locked"));
+        let failed = read(agy("exit 0", "echo 'no network' >&2; exit 1")).await;
         assert!(failed.unwrap_err().contains("no network"));
 
         for api in [ApiKind::ClaudeCode, ApiKind::Codex, ApiKind::Antigravity] {

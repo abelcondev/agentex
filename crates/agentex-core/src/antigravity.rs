@@ -147,9 +147,14 @@ fn parse_usage(json: &Value) -> Vec<Window> {
 
 /// The account's limits (`agy usage`); `None` when nobody is signed in.
 pub(crate) async fn usage(program: &str) -> Result<Option<Vec<Window>>> {
-    let (signed_in, ..) = run_cli(program, &["login", "--status"]).await?;
+    let (signed_in, out, err) = run_cli(program, &["login", "--status"]).await?;
     if !signed_in {
-        return Ok(None);
+        // Another failure says nothing of the login.
+        let said = format!("{out}\n{err}");
+        if said.to_lowercase().contains("not signed in") {
+            return Ok(None);
+        }
+        return Err(anyhow!("`agy login --status` failed: {}", said.trim()));
     }
     read_usage(program).await.map(Some)
 }
