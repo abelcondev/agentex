@@ -7,6 +7,7 @@ mod composer;
 mod composer_stack;
 mod conversation;
 mod draft;
+mod follow_up;
 mod fonts;
 mod icons;
 mod issues;
@@ -276,6 +277,8 @@ struct AgentexApp {
     /// Issues whose worktree chat a start_worktree call is making, by
     /// project and issue, with the calls waiting to hear of it.
     issue_starts: std::collections::HashMap<(PathBuf, u64), Vec<worktree_chat::StartReply>>,
+    /// What the local chats sent to worktree chats, and where it is.
+    follow_ups: follow_up::FollowUps,
     /// Task worktrees being checked or removed by Delete.
     ending: std::collections::HashSet<PathBuf>,
     /// Claude Code subagents' worktrees in the listed projects, and the
@@ -428,6 +431,7 @@ impl AgentexApp {
             git_menu_pending: false,
             worktree_draft: None,
             issue_starts: Default::default(),
+            follow_ups: follow_up::FollowUps::load(),
             ending: Default::default(),
             subagent_worktrees: Vec::new(),
             subagent_tasks: Default::default(),
@@ -461,7 +465,19 @@ impl AgentexApp {
                 subscription,
                 updater_sub,
                 activation,
-                cx.observe_self(Self::sync_composer_stack),
+                cx.observe_self(|this, cx| {
+                    // Reply channels can close without another event in that chat.
+                    let mut resolved = Vec::new();
+                    for c in this.conversations_mut() {
+                        if c.has_card() && c.drop_answered_cards() {
+                            resolved.push(c.session_id.clone());
+                        }
+                    }
+                    for id in resolved {
+                        this.note_status(&id, id == this.conv().session_id, false);
+                    }
+                    this.sync_composer_stack(cx);
+                }),
             ],
         };
         let git_menu =
@@ -839,7 +855,7 @@ impl AgentexApp {
         }
         self.reclaim_idle_conversations(cx);
         let id = self.conv().session_id.clone();
-        self.notifications.mark_opened(&id);
+        self.notifications.mark_open_read(&id, false);
         self.forget_popup_files();
         let has_card = self.conv().has_card();
         self.conv_mut().focus_permission = has_card;
@@ -904,6 +920,11 @@ impl AgentexApp {
                 return;
             }
         };
+        // A follow-up resumed it during the read: that one has the work.
+        if self.conversation(&saved.id).is_some() {
+            self.open_session(&saved.id, cx);
+            return;
+        }
         // Keep the session's provider and model if that provider still exists.
         let provider = slash::resumed_provider(&self.config, &saved, &self.conv().provider);
         let mcp = self.mcp_for(&saved.cwd);
@@ -1045,6 +1066,7 @@ impl AgentexApp {
                 },
                 Followup::Guide,
             );
+            self.note_asked(Some(pending.id));
             self.conv_mut().pending_attachments.push((
                 pending.id,
                 draft::Draft::background(Some(content), attachments),
@@ -1128,6 +1150,7 @@ impl AgentexApp {
             cx.notify();
             return;
         }
+        self.note_asked(None);
         let attached = std::mem::take(&mut self.conv_mut().attachments);
         // A task made in this folder: it comes back to the list if it was
         // removed from it.
@@ -1364,8 +1387,18 @@ impl AgentexApp {
             conv.transcript.note_change(change);
             (conv.running, conv.turn_failed, conv.turn_started) =
                 (live.running, live.failed, live.started);
+            match &ev {
+                AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) => conv.answering = true,
+                AgentEvent::ToolCall { .. }
+                | AgentEvent::PermissionRequest { .. }
+                | AgentEvent::Question { .. }
+                | AgentEvent::PlanApproval { .. } => (conv.answering, conv.acted) = (true, true),
+                // The request starts over: what it streamed is dropped.
+                AgentEvent::Retrying { .. } => conv.answering = conv.acted,
+                _ => {}
+            }
             // A mode switch may have answered a card: the call goes on.
-            if !conv.pending.is_empty() {
+            if conv.has_card() {
                 restate |= conv.drop_answered_cards();
             }
             if let transcript::TranscriptChange::ToolResult(ix) = change
@@ -1385,12 +1418,21 @@ impl AgentexApp {
                 }
             }
             AgentEvent::FollowupSent { id, text, guided } => {
+                self.follow_up_sent(&text);
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    // A guide joins a turn that may have answered already.
+                    conv.answering &= guided;
+                    conv.acted &= guided;
                     // The work so far was for the message before; what
                     // follows counts for this one.
                     if guided && let Some(started) = conv.turn_started {
                         transcript::set_elapsed(&mut conv.items, started);
                         conv.turn_started = Some(std::time::Instant::now());
+                    }
+                    if let Some(at) = conv.asked_queued.remove(&id) {
+                        // One edited meanwhile may be newer than those
+                        // taken after it.
+                        conv.asked = conv.asked.max(Some(at));
                     }
                     let images = conv
                         .take_pending(id)
@@ -1404,19 +1446,30 @@ impl AgentexApp {
                     conv.rewind_menu = None;
                 }
             }
+            AgentEvent::FollowupUnfinished { text, why } => {
+                self.follow_up_unfinished(token, &text, why)
+            }
             AgentEvent::FollowupsDropped(dropped) => {
-                if let Some(conv) = self.conversations.get_mut(&token) {
-                    for p in dropped {
-                        let draft = conv.take_pending(p.id).unwrap_or_else(|| {
-                            draft::Draft::background(Some(p.prompt.text.into()), Vec::new())
-                        });
+                for p in dropped {
+                    let follow_up = self.follow_up_dropped(token, &p.prompt.text);
+                    let Some(conv) = self.conversations.get_mut(&token) else {
+                        break;
+                    };
+                    let draft = conv.take_pending(p.id).unwrap_or_else(|| {
+                        draft::Draft::background(Some(p.prompt.text.into()), Vec::new())
+                    });
+                    if !follow_up {
                         conv.recovered.push(draft);
                     }
                 }
             }
             AgentEvent::FollowupRemoved { id } => {
-                if let Some(conv) = self.conversations.get_mut(&token) {
-                    conv.take_pending(id);
+                if let Some((task, draft)) = self
+                    .conversations
+                    .get_mut(&token)
+                    .and_then(|conv| Some((conv.session_id.clone(), conv.take_pending(id)?)))
+                {
+                    self.follow_up_removed(&task, &draft);
                 }
             }
             AgentEvent::CancelConfirmed => {
@@ -1447,6 +1500,7 @@ impl AgentexApp {
             } => {
                 let diff = diff.and_then(|d| DiffView::new(&d, true, cx));
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    self.notifications.new_request(&conv.session_id);
                     conv.pending.push_back(PendingPermission {
                         tool,
                         summary,
@@ -1470,6 +1524,7 @@ impl AgentexApp {
             }
             AgentEvent::HookReview { hooks, reply } => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    self.notifications.new_request(&conv.session_id);
                     conv.pending.push_back(PendingPermission {
                         tool: String::new(),
                         summary: hooks.join("\n"),
@@ -1511,7 +1566,7 @@ impl AgentexApp {
                     conv.todos = todos;
                     conv.rewind_menu = None;
                     if let Some(prompt) = prompt {
-                        conv.restore_input = Some(prompt.into());
+                        conv.restore_input = Some(follow_up::own_words(prompt).into());
                     }
                 }
             }
@@ -1525,6 +1580,7 @@ impl AgentexApp {
                 ..
             } => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    self.follow_ups.forked(&conv.session_id, &session_id);
                     conv.session_id = session_id;
                     conv.items = items_from_history(&history, &marks, &conv.cwd, cx);
                     conv.transcript.invalidate_all();
@@ -1533,7 +1589,7 @@ impl AgentexApp {
                     conv.todos = todos;
                     conv.rewind_menu = None;
                     if let Some(prompt) = prompt {
-                        conv.restore_input = Some(prompt.into());
+                        conv.restore_input = Some(follow_up::own_words(prompt).into());
                     }
                 }
                 if open {
@@ -1546,6 +1602,7 @@ impl AgentexApp {
                 questions, reply, ..
             } => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    self.notifications.new_request(&conv.session_id);
                     conv.questions = Some(PendingQuestions {
                         picked: vec![Vec::new(); questions.len()],
                         page: 0,
@@ -1563,6 +1620,7 @@ impl AgentexApp {
             AgentEvent::PlanApproval { plan, reply, .. } => {
                 let plan_view = cx.new(|cx| TextViewState::markdown(&plan, cx));
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    self.notifications.new_request(&conv.session_id);
                     conv.plan = Some(PendingPlan {
                         plan: plan_view,
                         feedback: None,
@@ -1602,6 +1660,9 @@ impl AgentexApp {
                 if let Some(conv) = self.conversations.get(&token) {
                     let _ = reply.send(self.activity_for(&conv.cwd).summary());
                 }
+            }
+            AgentEvent::FollowUpWorktree { request, reply, .. } => {
+                self.follow_up_worktree(token, request, reply, cx)
             }
             AgentEvent::Todos(t) => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
@@ -1646,18 +1707,6 @@ impl AgentexApp {
                 self.refresh_sessions(cx);
                 if open {
                     self.refresh_git_header(cx);
-                }
-                // Drop only the prompts nobody waits for any more (a cancelled
-                // turn's): a background agent may still be waiting on one, and
-                // dropping its reply would deny it unanswered.
-                if let Some(conv) = self.conversations.get_mut(&token) {
-                    conv.pending.retain(|p| !p.reply.is_closed());
-                    if conv.questions.as_ref().is_some_and(|q| q.reply.is_closed()) {
-                        conv.questions = None;
-                    }
-                    if conv.plan.as_ref().is_some_and(|p| p.reply.is_closed()) {
-                        conv.plan = None;
-                    }
                 }
                 // The main checkout's sync may have waited for this turn.
                 self.retry_main_sync_after_turn(token, cx);
@@ -1838,6 +1887,8 @@ impl AgentexApp {
         if self.conv().turn_active() && !self.conv().stopping {
             self.conv_mut().stopping = true;
             self.conv().session.cancel();
+            let id = self.conv().session_id.clone();
+            self.follow_ups.hold(&id);
             cx.notify();
         }
     }
@@ -1886,7 +1937,7 @@ impl AgentexApp {
             self.settings = Some(view);
         } else {
             let id = self.conv().session_id.clone();
-            self.notifications.mark_read(&id);
+            self.notifications.mark_open_read(&id, false);
             self.focus_home(window, cx);
         }
         cx.notify();

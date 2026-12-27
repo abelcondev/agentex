@@ -44,11 +44,11 @@ fn last_start(calls: Vec<(String, Value)>, prefix: &str) -> Value {
         .1
 }
 
-/// Whether `list` has both of the local chat's tools.
+/// Whether `list` has all of the local chat's tools.
 fn has_tools(list: &str) -> bool {
-    [r#""name":"start_worktree""#, r#""name":"project_status""#]
+    ["start_worktree", "project_status", "follow_up_worktree"]
         .iter()
-        .all(|tool| list.contains(tool))
+        .all(|tool| list.contains(&format!(r#""name":"{tool}""#)))
 }
 
 /// Whether the server at `url` answers, and offers the local chat's tools.

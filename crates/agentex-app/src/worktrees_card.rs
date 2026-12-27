@@ -651,6 +651,7 @@ mod tests {
             branch: Some(id.into()),
             issue: None,
             pr: None,
+            follow_up: None,
         }
     }
 

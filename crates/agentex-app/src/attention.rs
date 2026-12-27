@@ -123,8 +123,8 @@ pub(crate) struct Signals {
     pub(crate) running: bool,
     pub(crate) card: Option<Card>,
     pub(crate) turn_end: Option<TurnEnd>,
-    /// A finished turn the user hasn't seen.
-    pub(crate) unread: bool,
+    /// The latest unseen notice, independent of any pending decision.
+    pub(crate) unread: Option<Status>,
     pub(crate) pr: Option<PrState>,
     /// The task's branch conflicts with main, or a merge from main couldn't
     /// be undone there (see [`crate::keep_current`]).
@@ -155,7 +155,21 @@ pub(crate) fn derive(s: Signals) -> Option<Status> {
         Some(PrState::Merged) => return Some(Status::Merged),
         _ => {}
     }
-    s.unread.then_some(Status::Done)
+    s.unread.filter(|s| *s == Status::Done)
+}
+
+/// Once seen, a decision stays in the Worktrees card but yields its sidebar slot
+/// to the underlying branch state. A turn paused on a card isn't working.
+fn sidebar_mark(mut s: Signals) -> Option<Status> {
+    if s.unread.is_none() {
+        if s.card.take().is_some() {
+            s.running = false;
+        }
+        if s.turn_end == Some(TurnEnd::Question) {
+            s.turn_end = None;
+        }
+    }
+    derive(s)
 }
 
 /// Whether a reply ends by asking the user something: its last line ends
@@ -531,17 +545,23 @@ impl AgentexApp {
 
     /// [`Self::status`] for a task whose folder is known.
     pub(crate) fn status_at(&self, id: &str, cwd: Option<&Path>) -> Option<Status> {
+        derive(self.signals(id, cwd))
+    }
+
+    fn signals(&self, id: &str, cwd: Option<&Path>) -> Signals {
         let (running, card) = self.live(id);
-        let branch = cwd.and_then(|c| self.task_branch(c));
-        self.notifications.status_from_signals(
-            id,
+        Signals {
             running,
             card,
-            branch
-                .as_ref()
-                .map(|t| (t.repo.as_path(), t.branch.as_str())),
-            cwd.is_some_and(|c| self.main_trouble(c).is_some()),
-        )
+            turn_end: self.notifications.turn_end(id),
+            unread: self.notifications.unread(id),
+            pr: cwd.and_then(|c| self.pr_for(c)).map(|p| p.state),
+            main_conflict: cwd.is_some_and(|c| self.main_trouble(c).is_some()),
+        }
+    }
+
+    pub(crate) fn sidebar_status(&self, id: &str, cwd: &Path) -> Option<Status> {
+        sidebar_mark(self.signals(id, Some(cwd)))
     }
 
     /// What the task waits on, in a few words, for the hover card and the
@@ -809,6 +829,7 @@ impl AgentexApp {
 
 #[cfg(test)]
 mod tests {
+    use super::sidebar_mark;
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -827,7 +848,7 @@ mod tests {
             running: true,
             card,
             turn_end: Some(TurnEnd::Failed),
-            unread: true,
+            unread: Some(Status::Done),
             pr: pr(PrState::Ready),
             main_conflict: true,
         };
@@ -838,12 +859,33 @@ mod tests {
     }
 
     #[test]
+    fn read_questions_reveal_the_branch_without_changing_activity() {
+        let mut s = Signals {
+            turn_end: Some(TurnEnd::Question),
+            pr: Some(PrState::Merged),
+            ..Signals::default()
+        };
+        s.unread = Some(Status::Question);
+        assert_eq!(sidebar_mark(s), Some(Status::Question));
+        s.unread = None;
+        assert_eq!(sidebar_mark(s), Some(Status::Merged));
+        assert_eq!(derive(s), Some(Status::Question));
+        s.pr = Some(PrState::Failing);
+        assert_eq!(sidebar_mark(s), Some(Status::Blocked));
+        s.running = true;
+        assert_eq!(sidebar_mark(s), Some(Status::Working));
+        s.card = Some(Card::Plan);
+        assert_eq!(sidebar_mark(s), Some(Status::Blocked));
+        assert_eq!(derive(s), Some(Status::Plan));
+    }
+
+    #[test]
     fn an_idle_task_reads_its_last_turn_then_its_pr() {
-        let s = |turn_end, pr, unread| Signals {
+        let s = |turn_end, pr, unread: bool| Signals {
             running: false,
             card: None,
             turn_end,
-            unread,
+            unread: unread.then_some(Status::Done),
             pr,
             main_conflict: false,
         };

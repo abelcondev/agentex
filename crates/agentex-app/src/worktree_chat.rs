@@ -3,7 +3,8 @@
 //! local chat's agent wrote. The issue's worktree chat is found, or a task
 //! worktree is made on the issue's branch and its chat starts with the
 //! prompt, in the background: the local chat stays open. Fire and forget:
-//! from then on the user talks to that chat. The call's result says where
+//! from then on the user talks to that chat, or has the local chat send it a
+//! follow-up ([`crate::follow_up`]). The call's result says where
 //! the chat is, and the local chat shows it in a card with a button to open
 //! it; the card is read from the saved result, so it is back when the
 //! session is reopened.
@@ -274,10 +275,35 @@ impl AgentexApp {
         notice: String,
         cx: &mut Context<Self>,
     ) -> String {
-        let mcp = self.mcp_for(&cwd);
         // As a new chat: the saved default mode.
         let mut agent = Agent::new(provider.clone(), cwd.clone());
         agent.set_mode(self.config.default_mode);
+        let session_id = agent.session_id.clone();
+        self.unhide_project(&cwd, cx);
+        let token = self.park(agent, provider, vec![Item::Notice(notice)], cx);
+        if let Some(conv) = self.conversations.get_mut(&token) {
+            conv.items.push(Item::user(prompt.clone(), Vec::new()));
+            conv.session.send(Command::Prompt(prompt.into()));
+            conv.running = true;
+            conv.turn_started = Some(std::time::Instant::now());
+        }
+        // In the sidebar at once, and found by the next call for the issue.
+        self.refresh_sessions(cx);
+        session_id
+    }
+
+    /// Runs `agent` in a conversation that isn't opened, showing `items`,
+    /// with the permission rules, hooks and MCP servers of its folder. Its
+    /// token.
+    pub(crate) fn park(
+        &mut self,
+        agent: Agent,
+        provider: ProviderConfig,
+        mut items: Vec<Item>,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let cwd = agent.cwd.clone();
+        let mcp = self.mcp_for(&cwd);
         let (permissions, rules_error) = load_permissions(&cwd);
         let (hooks, hooks_error) = load_hooks(&cwd);
         let agent = agent
@@ -286,32 +312,16 @@ impl AgentexApp {
             .with_memory(self.config.memory)
             .with_permissions(permissions)
             .with_hooks(hooks);
-        let mut items = vec![Item::Notice(notice)];
         items.extend(rules_error.into_iter().chain(hooks_error).map(Item::Error));
-        items.push(Item::user(prompt.clone(), Vec::new()));
         let (session_id, mode) = (agent.session_id.clone(), agent.mode);
         self.next_token += 1;
         let token = self.next_token;
-        self.unhide_project(&cwd, cx);
         let (session, events) = Self::start_session(&self.rt, agent, token, cx);
-        session.send(Command::Prompt(prompt.into()));
-        let mut conv = Conversation::new(
-            token,
-            session,
-            events,
-            session_id.clone(),
-            provider,
-            cwd,
-            mcp,
-            mode,
-            items,
+        let conv = Conversation::new(
+            token, session, events, session_id, provider, cwd, mcp, mode, items,
         );
-        conv.running = true;
-        conv.turn_started = Some(std::time::Instant::now());
         self.conversations.insert(token, conv);
-        // In the sidebar at once, and found by the next call for the issue.
-        self.refresh_sessions(cx);
-        session_id
+        token
     }
 
     /// The card under a start_worktree call (item `ix`): the issue, its

@@ -17,7 +17,7 @@ use crate::attention::{Status, parse_prs};
 use crate::project_activity::ProjectActivity;
 use crate::worktree::fixtures::git;
 
-fn permission(tool: &str) -> (AgentEvent, oneshot::Receiver<Decision>) {
+pub(super) fn permission(tool: &str) -> (AgentEvent, oneshot::Receiver<Decision>) {
     let (reply, rx) = oneshot::channel();
     let ev = AgentEvent::PermissionRequest {
         tool: tool.into(),
@@ -32,14 +32,14 @@ fn permission(tool: &str) -> (AgentEvent, oneshot::Receiver<Decision>) {
 
 /// A project with a saved local chat and a saved chat in a worktree per
 /// branch.
-struct Project {
-    main: PathBuf,
-    local: String,
-    tasks: Vec<String>,
+pub(super) struct Project {
+    pub(super) main: PathBuf,
+    pub(super) local: String,
+    pub(super) tasks: Vec<String>,
 }
 
 impl Project {
-    fn new(home: &Path, branches: &[&str]) -> Self {
+    pub(super) fn new(home: &Path, branches: &[&str]) -> Self {
         let dir = folder(home);
         let main = dir.join("app");
         std::fs::create_dir_all(&main).unwrap();
@@ -66,7 +66,7 @@ impl Project {
 impl Fixture {
     /// Lists `projects` in the app, with a read of each one's pull requests
     /// under way that never ends, so no other starts.
-    fn list(&self, projects: &[&Project], cx: &mut VisualTestContext) {
+    pub(super) fn list(&self, projects: &[&Project], cx: &mut VisualTestContext) {
         self.app.update(cx, |app, _| {
             for p in projects {
                 let key = crate::worktree::path_key(&p.main);
@@ -78,7 +78,7 @@ impl Fixture {
     }
 
     /// Opens chat `id` and starts a turn in it.
-    fn turn(&self, id: &str, cx: &mut VisualTestContext) -> u64 {
+    pub(super) fn turn(&self, id: &str, cx: &mut VisualTestContext) -> u64 {
         self.go(id, cx);
         self.app.update(cx, |app, cx| {
             let token = app.conv().token;
@@ -147,7 +147,7 @@ impl Fixture {
     }
 
     /// What project_status answers chat `token`.
-    fn ask(&self, token: u64, cx: &mut VisualTestContext) -> String {
+    pub(super) fn ask(&self, token: u64, cx: &mut VisualTestContext) -> String {
         let (reply, mut rx) = oneshot::channel();
         self.app.update(cx, |app, cx| {
             app.dispatch(token, AgentEvent::ProjectStatus { reply }, cx)
@@ -611,4 +611,64 @@ fn opening_and_asking_read_nothing_from_github(cx: &mut TestAppContext) {
 
     // Each test put its own reads under way; the card and the tool, none.
     assert_eq!(reads(cx), before + 2);
+}
+
+#[gpui_kit::test]
+fn read_questions_yield_to_merged_pr_and_leave_activity_intact(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let p = Project::new(&t.home, &["feature"]);
+    let key = crate::worktree::path_key(&p.main);
+    t.list(&[&p], cx);
+    let id = &p.tasks[0];
+    let task = t.turn(id, cx);
+    let local = t.turn(&p.local, cx);
+    t.app.update(cx, |app, cx| {
+        app.dispatch(task, AgentEvent::TextDelta("Merge this?".into()), cx);
+        app.dispatch(task, AgentEvent::TurnEnded, cx);
+        assert_eq!(app.notifications.unread(id), Some(Status::Question));
+        assert!(app.with_all_sections(false, |all| app.project_has_unread(all, &key)));
+    });
+    t.go(id, cx);
+    t.go(&p.local, cx);
+    t.app.update(cx, |app, _| {
+        for _ in 0..2 {
+            let prs =
+                parse_prs(br#"[{"number":5,"state":"MERGED","headRefName":"feature"}]"#).unwrap();
+            app.notifications
+                .prs_mut()
+                .finish(&key, Ok(prs), Instant::now());
+            app.note_status(id, false, false);
+            let cwd = &app.workspace.session(id).unwrap().cwd;
+            assert_eq!(app.sidebar_status(id, cwd), Some(Status::Merged));
+            assert!(!app.with_all_sections(false, |all| app.project_has_unread(all, &key)));
+        }
+    });
+    // Read, it yields its mark in the sidebar and goes on waiting here.
+    t.app.update(cx, |_, cx| cx.notify());
+    t.draw(cx);
+    assert_eq!(t.shown(cx).tasks[0].status, Some(Status::Question));
+    t.app.read_with(cx, |app, _| {
+        let card = &app.worktrees_card.model;
+        assert_eq!(card.waiting.len(), 1);
+        assert_eq!(card.waiting[0].session_id, *id);
+        assert!(card.results.is_empty() && card.older.is_empty());
+    });
+
+    t.go(id, cx);
+    let (request, _reply) = permission("bash");
+    t.app.update(cx, |app, cx| {
+        app.dispatch(local, request, cx);
+        assert_eq!(
+            app.sidebar_status(&p.local, &p.main),
+            Some(Status::Question)
+        );
+        assert!(app.with_all_sections(false, |all| app.project_has_unread(all, &key)));
+    });
+    t.go(&p.local, cx);
+    t.go(id, cx);
+    t.app.read_with(cx, |app, _| {
+        assert_eq!(app.sidebar_status(&p.local, &p.main), None);
+        assert!(!app.with_all_sections(false, |all| app.project_has_unread(all, &key)));
+        assert_eq!(app.status(&p.local), Some(Status::Question));
+    });
 }

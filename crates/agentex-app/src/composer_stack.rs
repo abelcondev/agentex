@@ -141,9 +141,7 @@ impl AgentexApp {
     /// shows no closed card, the question scrolls in what is left, and the
     /// prompt stays whole.
     pub(crate) fn tight(&self, window: &Window) -> bool {
-        let c = self.conv();
-        (!c.pending.is_empty() || c.questions.is_some() || c.plan.is_some())
-            && window.viewport_size().height < px(ASK_FITS_FROM)
+        self.conv().has_card() && window.viewport_size().height < px(ASK_FITS_FROM)
     }
 
     /// What the chat asks, over the composer.

@@ -11,6 +11,7 @@ pub mod compact;
 pub mod config;
 pub mod destructive;
 pub mod diff;
+pub mod follow_up_worktree;
 pub mod followup;
 pub mod git;
 pub mod hooks;
@@ -42,7 +43,7 @@ pub mod verify;
 pub mod web;
 pub mod worktree;
 
-pub use agent::{Agent, AgentEvent, Command, Decision, Mode, Prompt, SessionHandle};
+pub use agent::{Agent, AgentEvent, Command, Decision, Mode, Prompt, SessionHandle, Unfinished};
 pub use config::{Config, ProviderConfig};
 pub use followup::Followup;
 pub use hooks::Hooks;

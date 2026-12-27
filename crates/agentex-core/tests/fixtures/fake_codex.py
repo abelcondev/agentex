@@ -301,6 +301,9 @@ while True:
         turn_id = f"turn-{turns}"
         inputs = params.get("input", [])
         text = next((i.get("text", "") for i in inputs if i.get("type") == "text"), "")
+        if text.startswith("refuse-start"):
+            send({"id": rid, "error": {"code": -32603, "message": "can't start"}})
+            continue
         send({"id": rid, "result": {"turn": {"id": turn_id, "items": [], "status": "inProgress"}}})
         notify("turn/started", {"threadId": tid, "turn": {"id": turn_id, "items": [], "status": "inProgress"}})
 
@@ -477,6 +480,8 @@ while True:
             server, tool, args = "agentex", "start_worktree", {"issue": 346, "prompt": "fix it"}
             if scenario == "external":
                 server, tool, args = "docs", "search", {"q": "codex"}
+            elif scenario.startswith("follow_up"):
+                tool, args = "follow_up_worktree", {"issue": 346, "instruction": "merge main"}
             elif scenario.startswith("status"):
                 tool, args = "project_status", {}
             elif scenario == "lookalike":
