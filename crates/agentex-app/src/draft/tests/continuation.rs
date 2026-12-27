@@ -677,6 +677,8 @@ fn a_conflict_is_fixed_by_its_task_and_project_chat_goes_on(cx: &mut TestAppCont
     let p = Project::new(&t.home, &["login-12"]);
     let mut saved = session::Session::load(&p.tasks[0]).unwrap();
     saved.mode = Mode::Bypass;
+    // Not the provider of the config file the tests share, which has no URL.
+    saved.provider = "scripted".into();
     saved.model = "task-model".into();
     saved.save().unwrap();
     commit(&saved.cwd, "ours\n", "task");
@@ -705,7 +707,11 @@ fn a_conflict_is_fixed_by_its_task_and_project_chat_goes_on(cx: &mut TestAppCont
         }
     });
     t.app.update(cx, |app, _| {
-        app.config.providers.get_mut("mock").unwrap().base_url = url;
+        let providers = &mut app.config.providers;
+        providers.get_mut("mock").unwrap().base_url = url;
+        let mut scripted = providers["mock"].clone();
+        scripted.name = "scripted".into();
+        providers.insert("scripted".into(), scripted);
     });
     t.list(&[&p], cx);
     t.go(&p.local, cx);
