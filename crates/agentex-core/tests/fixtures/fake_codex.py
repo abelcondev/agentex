@@ -307,6 +307,11 @@ while True:
         send({"id": rid, "result": {"turn": {"id": turn_id, "items": [], "status": "inProgress"}}})
         notify("turn/started", {"threadId": tid, "turn": {"id": turn_id, "items": [], "status": "inProgress"}})
 
+        if text.startswith("limits"):
+            notify("account/rateLimits/updated", {"rateLimits": {
+                "limitId": "codex", "secondary": None,
+                "primary": {"usedPercent": 92, "windowDurationMins": 300}}})
+
         if text.startswith(("agents", "slow-agents")):
             def emit(item, owner=tid, turn=turn_id):
                 notify("item/completed", {"threadId": owner, "turnId": turn, "item": item,

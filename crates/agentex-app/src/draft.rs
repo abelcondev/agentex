@@ -148,6 +148,7 @@ pub(crate) mod tests {
     mod project_activity;
     mod retention;
     mod scroll;
+    mod usage;
     mod workspace_notifications;
     use std::path::PathBuf;
 

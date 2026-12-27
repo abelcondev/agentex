@@ -25,7 +25,9 @@ use crate::style::{self, IconSize, Palette};
 
 pub enum ProvidersEvent {
     /// The provider was saved and became the default: switch to it.
-    Use(ProviderConfig),
+    Use(Box<ProviderConfig>),
+    /// Whether an engine is signed in was checked.
+    Checked { api: ApiKind, signed_in: bool },
 }
 
 enum Models {
@@ -55,8 +57,8 @@ struct EngineStatus {
     logged_in: bool,
     /// One line for the user.
     summary: String,
-    /// What is left of the account's limits, one line each.
-    quotas: Vec<String>,
+    /// How much of the account's limits is used, one line each.
+    limits: Vec<String>,
 }
 
 impl From<claude_code::Status> for EngineStatus {
@@ -65,7 +67,7 @@ impl From<claude_code::Status> for EngineStatus {
             installed: s.version.is_some(),
             logged_in: s.logged_in,
             summary: s.summary(),
-            quotas: Vec::new(),
+            limits: Vec::new(),
         }
     }
 }
@@ -76,7 +78,7 @@ impl From<antigravity::Status> for EngineStatus {
             installed: s.version.is_some(),
             logged_in: s.logged_in,
             summary: s.summary(),
-            quotas: s.quotas.iter().map(antigravity::Quota::summary).collect(),
+            limits: s.limits.iter().map(|w| w.summary()).collect(),
         }
     }
 }
@@ -87,7 +89,7 @@ impl From<codex::Status> for EngineStatus {
             installed: s.version.is_some(),
             logged_in: s.logged_in,
             summary: s.summary(),
-            quotas: Vec::new(),
+            limits: Vec::new(),
         }
     }
 }
@@ -346,6 +348,10 @@ impl ProvidersPage {
             let status = job.await.unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
                 if this.status_gen[ix] == generation {
+                    cx.emit(ProvidersEvent::Checked {
+                        api,
+                        signed_in: status.logged_in,
+                    });
                     this.engine_status[ix] = Some(status);
                     cx.notify();
                 }
@@ -625,7 +631,7 @@ impl ProvidersPage {
                 ),
                 false,
             ));
-            cx.emit(ProvidersEvent::Use(saved));
+            cx.emit(ProvidersEvent::Use(Box::new(saved)));
         } else {
             self.message = Some((
                 format!(
@@ -671,7 +677,7 @@ impl ProvidersPage {
                         p
                     };
                     self.current = p.name.clone();
-                    cx.emit(ProvidersEvent::Use(p));
+                    cx.emit(ProvidersEvent::Use(Box::new(p)));
                 }
             }
             Err(e) => self.message = Some((format!("{e:#}"), true)),
@@ -1273,7 +1279,7 @@ impl ProvidersPage {
     }
 
     /// The open engine's install and login status (and for Antigravity,
-    /// what is left of the account's limits), with Sign in / Sign out, as a
+    /// how much of the account's limits is used), with Sign in / Sign out, as a
     /// card like ZCode's Coding Plan.
     fn render_account(&self, pal: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let status = self.status_of(self.api);
@@ -1300,7 +1306,7 @@ impl ProvidersPage {
         };
         let installed = status.is_some_and(|s| s.installed);
         let logged_in = status.is_some_and(|s| s.logged_in);
-        let quotas = status.map(|s| s.quotas.clone()).unwrap_or_default();
+        let limits = status.map(|s| s.limits.clone()).unwrap_or_default();
         h_flex()
             .gap_3()
             .p_4()
@@ -1339,9 +1345,9 @@ impl ProvidersPage {
                             ),
                     )
                     .children(
-                        quotas
+                        limits
                             .into_iter()
-                            .map(|q| div().text_xs().text_color(pal.muted).child(q)),
+                            .map(|l| div().text_xs().text_color(pal.muted).child(l)),
                     )
                     .child(div().text_xs().text_color(pal.faint).child(how)),
             )

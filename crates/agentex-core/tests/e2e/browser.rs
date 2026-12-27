@@ -144,3 +144,64 @@ async fn scripts_ask_outside_full_access_and_the_guide_does_not() {
         }
     }
 }
+
+/// A chat that had the browser and becomes Project chat hears, with the same
+/// message, that it is gone and how much of each subscription is used (#468).
+#[tokio::test]
+async fn the_browser_and_the_usage_are_told_together() {
+    use agentex_core::usage::{Board, Span, Subscription, Window, now};
+    const USAGE: &str = "Subscription usage of the models";
+    let editable = |on: bool| Permissions {
+        local_edits: on,
+        ..Default::default()
+    };
+    for engine in ENGINES {
+        let dir = TempDir::new();
+        main_checkout(dir.path());
+        let claude = Subscription {
+            api: ApiKind::ClaudeCode,
+            program: "claude".into(),
+        };
+        let board = Board::default();
+        let window = Window::new(None, Span::FiveHour, 40., Some(now() + 3600));
+        board.finish_read(&claude, Ok(Some(vec![window])), now());
+        let mock = MockProvider::start((0..3).map(|_| o_reply_text("a")).collect()).await;
+        let mut agent = match engine {
+            Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass),
+            _ => cli(engine, &dir),
+        }
+        .with_usage(board)
+        .with_browser(setup(true, true));
+        agent.set_mode(Mode::Bypass);
+        for edits in [true, false, true] {
+            agent = agent.with_permissions(editable(edits));
+            (agent, _) = run_turn(agent, "ls", no_permissions).await;
+        }
+        let got: Vec<String> = match engine {
+            Engine::Native => {
+                let requests = mock.requests();
+                // What each request adds to the one before.
+                let sent = |n: usize| requests[n].body["messages"].as_array().unwrap().clone();
+                let new = |n: usize| {
+                    let from = if n == 0 { 0 } else { sent(n - 1).len() };
+                    json!(sent(n)[from..]).to_string()
+                };
+                (0..3).map(new).collect()
+            }
+            _ => received(engine, &dir),
+        };
+        let said: Vec<_> = got
+            .iter()
+            .map(|t| (t.contains(TOLD), t.contains(LIFTED), t.contains(USAGE)))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                (true, false, false),
+                (false, true, true),
+                (true, false, false)
+            ],
+            "{engine:?}: {got:#?}"
+        );
+    }
+}
