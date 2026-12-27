@@ -24,8 +24,10 @@ use crate::worktree::{IssueKey, TaskSource};
 /// Issues per page.
 pub(crate) const PAGE: usize = 20;
 
-const NO_GH: &str = "The GitHub CLI (gh) isn't installed. Install it with `brew install gh`, \
+pub(crate) const NO_GH: &str = "The GitHub CLI (gh) isn't installed. Install it with `brew install gh`, \
      then sign in with `gh auth login` in the Terminal tab.";
+
+pub(crate) const NOT_GITHUB: &str = "This folder isn't a GitHub repository.";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub(crate) enum IssueState {
@@ -529,7 +531,7 @@ pub(crate) fn gh_error(stderr: &str) -> String {
     if lower.contains("gh auth login") || lower.contains("not logged") {
         "gh isn't signed in. Run `gh auth login` in the Terminal tab, then refresh.".into()
     } else if lower.contains("no git remote") || lower.contains("not a git repository") {
-        "This folder isn't a GitHub repository.".into()
+        NOT_GITHUB.into()
     } else if text.is_empty() {
         "gh failed without saying why.".into()
     } else {

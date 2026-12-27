@@ -34,8 +34,8 @@ impl Render for NoDragImage {
     }
 }
 
-/// A project or provider avatar: two mono letters on a hairline tile, never
-/// a gradient avatar or a logo.
+/// A project avatar: two mono letters on a hairline tile, never a gradient
+/// avatar or a logo.
 pub(crate) fn monogram(name: &str, size: Pixels, p: &Palette) -> Div {
     let letters: String = name
         .chars()
@@ -43,6 +43,15 @@ pub(crate) fn monogram(name: &str, size: Pixels, p: &Palette) -> Div {
         .take(2)
         .collect::<String>()
         .to_uppercase();
+    monogram_tile(letters, size, p)
+}
+
+/// A provider avatar: its canonical monogram on a hairline tile.
+pub(crate) fn provider_badge(provider: &str, size: Pixels, p: &Palette) -> Div {
+    monogram_tile(crate::composer::provider_monogram(provider), size, p)
+}
+
+fn monogram_tile(letters: String, size: Pixels, p: &Palette) -> Div {
     let small = size < px(24.);
     div()
         .size(size)
