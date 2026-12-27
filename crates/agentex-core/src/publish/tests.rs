@@ -2,7 +2,8 @@
 //! project, or a port on this machine that refuses.
 
 use std::fs;
-use std::io::{Read as _, Write as _};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::TcpListener;
 
 use super::*;
 use crate::worktree::{CreateError, create};
@@ -374,27 +375,41 @@ fn the_address_pushed_to_is_the_one_shown_and_asked() {
     assert!(plan(&f.proj).unwrap_err().contains("2 addresses"));
 }
 
-/// A server on this machine that answers every request with `status`.
-fn answering(status: &'static str) -> String {
-    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = server.local_addr().unwrap().port();
-    std::thread::spawn(move || {
-        for stream in server.incoming() {
-            let Ok(mut stream) = stream else { return };
-            let _ = stream.read(&mut [0; 4096]);
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status}\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            );
+/// Answer each discovery GET with an HTTP status, or reset the connection
+/// after reading the request to simulate a network failure.
+async fn remote(status: Option<&str>) -> String {
+    let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let response = status.map(|status| format!(
+        "HTTP/1.1 {status}\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ));
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = server.accept().await {
+            // Git's discovery GET can arrive in several reads. Closing with
+            // unread headers can reset the connection and hide the status.
+            let mut headers = BufReader::new(&mut stream).lines();
+            while let Ok(Some(line)) = headers.next_line().await {
+                if line.is_empty() {
+                    if let Some(response) = &response {
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    } else {
+                        stream.set_zero_linger().unwrap();
+                    }
+                    break;
+                }
+            }
         }
     });
-    format!("http://me:hunter2@127.0.0.1:{port}/o/r.git")
+    format!("http://me:hunter2@{addr}/o/r.git")
 }
 
-#[test]
-fn an_unreadable_remote_is_not_an_empty_one() {
+// Serve HTTP while the test thread waits for Git. The runtime drops all
+// listeners when the test ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_unreadable_remote_is_not_an_empty_one() {
     let f = Fixture::with_commits("unreadable");
     run(&f.proj, &["config", "credential.helper", ""]);
+    run(&f.proj, &["config", "http.proxy", ""]);
     let error = |url: &str| {
         f.set_origin(url);
         let e = origin_is_empty(&f.proj).unwrap_err();
@@ -406,16 +421,17 @@ fn an_unreadable_remote_is_not_an_empty_one() {
         assert!(!f.root.exists());
         e
     };
-    // Nothing listens on port 1.
-    let e = error("http://me:hunter2@127.0.0.1:1/o/r.git");
+    // A refused connection includes the elapsed time, which varies between
+    // Git invocations. Exercise that diagnostic separately below.
+    let e = error(&remote(None).await);
     assert!(matches!(e, RemoteError::Network(_)), "{e:?}");
     for status in ["401 Unauthorized", "403 Forbidden", "404 Not Found"] {
-        let e = error(&answering(status));
+        let e = error(&remote(Some(status)).await);
         assert!(matches!(e, RemoteError::Access(_)), "{status}: {e:?}");
     }
     let e = error(f.dir.join("gone.git").to_str().unwrap());
     assert!(matches!(e, RemoteError::Access(_)), "{e:?}");
-    let e = error(&answering("500 Internal Server Error"));
+    let e = error(&remote(Some("500 Internal Server Error")).await);
     assert!(matches!(e, RemoteError::Other(_)), "{e:?}");
 }
 
@@ -428,6 +444,10 @@ fn tells_what_hosts_and_ssh_say_apart() {
         ),
         ("git@github.com: Permission denied (publickey).", false),
         ("Host key verification failed.", false),
+        (
+            "fatal: unable to access 'http://127.0.0.1:1/o/r.git/': Failed to connect to 127.0.0.1 port 1 after 2 ms: Could not connect to server",
+            true,
+        ),
         (
             "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
             false,
