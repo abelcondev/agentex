@@ -2555,10 +2555,13 @@ mod tests {
             thread_policy(Mode::Bypass, false),
             ("untrusted", "danger-full-access")
         );
-        assert_eq!(
-            thread_policy(Mode::Bypass, true),
-            ("untrusted", "read-only")
-        );
+        for mode in [Mode::Plan, Mode::Default, Mode::AcceptEdits, Mode::Bypass] {
+            assert_eq!(thread_policy(mode, true), ("untrusted", "read-only"));
+            assert_eq!(
+                turn_policy(mode, true),
+                ("untrusted", json!({ "type": "readOnly" }))
+            );
+        }
 
         assert_eq!(
             turn_policy(Mode::Plan, false),

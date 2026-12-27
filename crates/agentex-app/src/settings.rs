@@ -757,9 +757,10 @@ impl SettingsView {
                                 .flex_1()
                                 .child(div().text_sm().child("Allow edits in this project's local checkout"))
                                 .child(div().text_xs().text_color(p.muted).child(
-                                    "Off: a chat on the main checkout can't use the file-editing tools, whatever its mode; \
-                                     shell commands run, and destructive ones ask unless it is in Full access. Coding happens in worktrees. Folders outside git are never restricted. \
-                                     Saved in your config file, for all of the project's worktrees.",
+                                    "This project setting applies to Local chat in every mode, including Full access. \
+                                     When off, Codex uses a read-only sandbox. agentex blocks checkout edits through file tools, \
+                                     but other engines can still run shell commands that write. Use a worktree for code changes. \
+                                     Worktrees and folders outside Git are unaffected.",
                                 )),
                         )
                         .child(
@@ -779,7 +780,7 @@ impl SettingsView {
         let ok = if on {
             "Local chats in this project can change files."
         } else {
-            "Local chats in this project don't change files."
+            "Local checkout protected. Use a worktree for code changes."
         };
         self.rules_changed(result, ok.into(), cx);
     }
