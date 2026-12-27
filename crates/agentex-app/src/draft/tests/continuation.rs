@@ -291,7 +291,18 @@ fn the_user_can_cancel_stop_or_go_back(cx: &mut TestAppContext) {
 
     let stopped = hand_off(1, cx);
     t.events(local, vec![AgentEvent::TurnStarted], cx);
-    t.app.update(cx, |app, cx| app.stop(cx));
+    // A hand-off still on its way then registers nothing; a later one may.
+    t.app.update(cx, |app, cx| {
+        let over = |app: &crate::AgentexApp, at| app.call_over(local, &p.local, at);
+        let called = Instant::now();
+        assert!(!over(app, called));
+        std::thread::sleep(Duration::from_millis(2));
+        app.stop(cx);
+        assert!(over(app, called));
+        app.conv_mut().stopping = false;
+        assert!(over(app, called) && !over(app, Instant::now()));
+        app.conv_mut().stopping = true;
+    });
     t.events(
         local,
         vec![
@@ -617,7 +628,7 @@ fn a_follow_up_that_is_never_taken_continues_nothing(cx: &mut TestAppContext) {
     let (task, _events) = t.busy(&p.tasks[0], &rt, cx);
     let send = |instruction: &str, cx: &mut VisualTestContext| {
         t.go(&p.local, cx);
-        t.app.update(cx, |app, _| app.note_asked());
+        t.app.update(cx, |app, _| app.note_asked(None));
         let local = t.token(&p.local, cx);
         let sent = t.follow_up(local, instruction, Some(plan()), cx).unwrap();
         sent.continuation.unwrap()

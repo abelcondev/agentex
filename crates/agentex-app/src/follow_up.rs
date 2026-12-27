@@ -63,6 +63,8 @@ pub(crate) struct Record {
     /// The user's message the call answers ([`Conversation::asked`]).
     #[serde(skip)]
     asked: Option<Instant>,
+    #[serde(skip)]
+    sent: Option<Instant>,
 }
 
 /// The deliveries the app knows, oldest first.
@@ -70,7 +72,7 @@ pub(crate) struct Record {
 pub(crate) struct FollowUps {
     records: Vec<Record>,
     /// When the user last stopped a chat or took a follow-up out of its
-    /// queue, by session, until they write there again.
+    /// queue, by session.
     holds: HashMap<String, Instant>,
     file: PathBuf,
     /// Grows when a state changes.
@@ -185,21 +187,17 @@ impl FollowUps {
         self.holds.insert(task.to_string(), Instant::now());
     }
 
-    /// The user wrote to chat `task`: it goes on.
-    pub(crate) fn release(&mut self, task: &str) {
-        self.holds.remove(task);
-    }
-
-    /// Whether the user held chat `task` after they `asked`.
-    fn held(&self, task: &str, asked: Option<Instant>) -> bool {
+    /// Whether the user held chat `task` after `since`.
+    fn held(&self, task: &str, since: Option<Instant>) -> bool {
         self.holds
             .get(task)
-            .is_some_and(|at| asked.is_none_or(|asked| *at > asked))
+            .is_some_and(|at| since.is_none_or(|since| *at > since))
     }
 
     /// The delivery `ask` would repeat: the same instruction to the same
     /// chat, still queued, or taken already for the same message of the
-    /// user. Asked again later, it is a new one.
+    /// user. Asked again later, it is a new one, and so it is when they
+    /// stopped it and then said to send it.
     fn repeated(&self, ask: &Ask, task: &str) -> Option<&Record> {
         self.records.iter().rev().find(|r| {
             r.origin == ask.origin
@@ -207,7 +205,7 @@ impl FollowUps {
                 && r.instruction == ask.instruction
                 && match r.state {
                     State::Queued => true,
-                    State::Delivered => r.asked == ask.asked,
+                    State::Delivered => r.asked == ask.asked && !self.held(task, r.sent),
                     _ => false,
                 }
         })
@@ -216,12 +214,15 @@ impl FollowUps {
 
 /// A call, and the message of the user it answers.
 struct Ask {
-    /// The asking conversation, and its session.
+    /// The asking conversation, and when it called.
     token: u64,
+    called: Instant,
     origin: String,
     /// The asking chat's folder: its project is where tasks are looked for.
     cwd: PathBuf,
     asked: Option<Instant>,
+    /// The user's last word there: that message, or an answer since.
+    said: Option<Instant>,
     instruction: String,
     /// What the user asked for after it.
     then: Option<Plan>,
@@ -305,6 +306,7 @@ fn describe(target: &Target) -> String {
     parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
 }
 
+const STOPPED: &str = "the user stopped Project chat, so nothing was sent";
 const HELD: &str = "the user stopped that chat, or removed a follow-up from its queue, after asking for this. Don't send it again unless they ask again";
 
 /// The delivery a follow_up_worktree call made, from its result.
@@ -365,9 +367,11 @@ impl AgentexApp {
         }
         let ask = Ask {
             token,
+            called: Instant::now(),
             origin: origin.session_id.clone(),
             cwd: origin.cwd.clone(),
             asked: origin.asked,
+            said: origin.asked.max(origin.answered),
             instruction: request.instruction,
             then: request.then,
         };
@@ -459,7 +463,7 @@ impl AgentexApp {
     /// that the user doesn't want it any more.
     fn follow_up_known(&self, ask: &Ask, task: &Task) -> Result<Option<Delivery>, String> {
         let stopping = self.conversation(&task.id).is_some_and(|c| c.stopping);
-        if stopping || self.follow_ups.held(&task.id, ask.asked) {
+        if stopping || self.follow_ups.held(&task.id, ask.said) {
             return Err(HELD.into());
         }
         if let Some(known) = self.follow_ups.repeated(ask, &task.id) {
@@ -500,6 +504,21 @@ impl AgentexApp {
         }
     }
 
+    /// Whether `ask` ended before it was sent. An engine's call can outlive
+    /// the turn that made it, so its closed reply isn't enough.
+    fn follow_up_over(&self, ask: &Ask, reply: &FollowUpReply) -> bool {
+        reply.is_closed() || self.call_over(ask.token, &ask.origin, ask.called)
+    }
+
+    /// Whether chat `origin`, on conversation `token`, was stopped or left
+    /// since it `called`.
+    pub(crate) fn call_over(&self, token: u64, origin: &str, called: Instant) -> bool {
+        self.conversations
+            .get(&token)
+            .is_none_or(|c| c.stopping || c.session_id != origin)
+            || self.follow_ups.held(origin, Some(called))
+    }
+
     /// Reads chat `id`'s saved session and parks it, then delivers `ask`.
     /// Whatever changed while it was read is looked at again.
     fn resume_and_deliver(
@@ -518,7 +537,8 @@ impl AgentexApp {
             let saved = read.await;
             let _ = this.update(cx, |this, cx| {
                 // Stopped meanwhile: nothing was sent, and nothing is.
-                if reply.is_closed() {
+                if this.follow_up_over(&ask, &reply) {
+                    let _ = reply.send(Err(STOPPED.into()));
                     return;
                 }
                 let target = Target {
@@ -585,7 +605,8 @@ impl AgentexApp {
     /// Puts `ask` in the queue of `task`'s live chat, once.
     fn deliver(&mut self, ask: &Ask, task: &Task, reply: FollowUpReply, cx: &mut Context<Self>) {
         // The call was stopped: it must not act after that.
-        if reply.is_closed() {
+        if self.follow_up_over(ask, &reply) {
+            let _ = reply.send(Err(STOPPED.into()));
             return;
         }
         match self.follow_up_known(ask, task) {
@@ -612,6 +633,7 @@ impl AgentexApp {
             updated_at: now,
             instruction: ask.instruction.clone(),
             asked: ask.asked,
+            sent: Some(Instant::now()),
         };
         // As for a message of the user's: not while main is merged into the
         // branch.
@@ -703,13 +725,17 @@ impl AgentexApp {
         }
     }
 
-    /// The user wrote in the open chat: what its agent does next answers
-    /// that, and a stop before it is over.
-    pub(crate) fn note_asked(&mut self) {
-        let conv = self.conv_mut();
-        conv.asked = Some(Instant::now());
+    /// The user wrote in the open chat. What its agent does answers that
+    /// once it has it: at once, or when it takes message `queued`.
+    pub(crate) fn note_asked(&mut self, queued: Option<u64>) {
+        let (conv, now) = (self.conv_mut(), Instant::now());
+        match queued {
+            Some(id) => {
+                conv.asked_queued.insert(id, now);
+            }
+            None => conv.asked = Some(now),
+        }
         let id = conv.session_id.clone();
-        self.follow_ups.release(&id);
         self.continuations.store.user_wrote(&id);
     }
 
@@ -885,6 +911,7 @@ mod tests {
             updated_at: 1,
             instruction: "private words".into(),
             asked: None,
+            sent: None,
         };
         let mut all = FollowUps::load_from(file.clone());
         for id in ["a", "b", "c"] {

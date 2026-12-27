@@ -276,6 +276,109 @@ fn a_stop_or_a_removal_ends_that_request(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn only_a_newer_word_in_the_project_chat_undoes_a_stop(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let a = Project::new(&t.home, &["login-12"]);
+    t.list(&[&a], cx);
+    let rt = frozen();
+    let (task, _events) = t.busy(&a.tasks[0], &rt, cx);
+    let (local, _local_events) = t.busy(&a.local, &rt, cx);
+    t.says(local, cx);
+    let submit = |text: &str, cx: &mut VisualTestContext| {
+        t.write(text, cx);
+        t.app
+            .update_in(cx, |app, window, cx| app.submit(window, cx));
+    };
+    let refused = |cx: &mut VisualTestContext| {
+        let e = t.send(local, issue(12), "Merge main", cx).unwrap_err();
+        assert!(e.contains("the user stopped that chat"), "{e}");
+    };
+    // The agent of `token` takes the last message the user queued there.
+    let takes = |token: u64, cx: &mut VisualTestContext| {
+        t.app.update(cx, |app, cx| {
+            let p = app.conversations[&token].session.pending();
+            let p = p.last().unwrap();
+            let ev = AgentEvent::FollowupSent {
+                id: p.id,
+                text: p.prompt.text.clone(),
+                guided: true,
+            };
+            app.dispatch(token, ev, cx);
+        });
+    };
+
+    t.send(local, issue(12), "Merge main", cx).unwrap();
+    t.go(&a.tasks[0], cx);
+    t.app.update(cx, |app, cx| {
+        let id = app.conv().pending_attachments[0].0;
+        app.remove_queued(id, cx);
+    });
+    refused(cx);
+    // What they write to the task instead doesn't bring it back.
+    submit("Do something else", cx);
+    takes(task, cx);
+    refused(cx);
+
+    // Nor does a message Project chat's agent hasn't got yet: it is still
+    // on the request from before the stop.
+    t.go(&a.local, cx);
+    submit("Send it after all", cx);
+    refused(cx);
+    takes(local, cx);
+    let sent = t.send(local, issue(12), "Merge main", cx).unwrap();
+    assert!(!sent.duplicate);
+
+    // Delivered, then stopped; the user says yes to sending it again, on a
+    // card in the same turn.
+    t.app.update(cx, |app, cx| {
+        let ev = AgentEvent::FollowupSent {
+            id: app.conversations[&task].pending_attachments[0].0,
+            text: follow::message(&sent.delivery_id, "Merge main"),
+            guided: false,
+        };
+        app.dispatch(task, ev, cx);
+    });
+    let again = t.send(local, issue(12), "Merge main", cx).unwrap();
+    assert!(again.duplicate, "one request, one delivery");
+    t.app.update(cx, |app, _| {
+        app.follow_ups.hold(&a.tasks[0]);
+    });
+    refused(cx);
+    for submit in [false, true] {
+        let (reply, _answers) = oneshot::channel();
+        let choice = |label: &str| agentex_core::ask::Choice {
+            label: label.into(),
+            description: String::new(),
+        };
+        let ev = AgentEvent::Question {
+            id: "ask".into(),
+            questions: vec![agentex_core::ask::Question {
+                question: "Send it to #12 anyway?".into(),
+                header: "Send".into(),
+                options: vec![choice("Yes"), choice("No")],
+                multi_select: false,
+            }],
+            reply,
+        };
+        t.app.update(cx, |app, cx| {
+            app.dispatch(local, ev, cx);
+            let card = app.conv_mut().questions.as_mut().unwrap();
+            card.picked[0].push(0);
+        });
+        t.draw(cx);
+        t.app.update_in(cx, |app, window, cx| {
+            app.answer_questions(submit, window, cx)
+        });
+        // Skipped, it says nothing.
+        if !submit {
+            refused(cx);
+        }
+    }
+    let last = t.send(local, issue(12), "Merge main", cx).unwrap();
+    assert!(!last.duplicate && last.delivery_id != sent.delivery_id);
+}
+
+#[gpui_kit::test]
 fn a_failed_turn_gives_it_back_and_it_can_be_sent_again(cx: &mut TestAppContext) {
     let (t, cx) = Fixture::open(cx);
     let a = Project::new(&t.home, &["login-12"]);
@@ -368,6 +471,34 @@ fn a_call_stopped_before_its_chat_opens_sends_nothing(cx: &mut TestAppContext) {
         assert!(app.parked(&a.tasks[0]).is_none());
         assert!(app.follow_ups.last_to(&a.tasks[0]).is_none());
     });
+}
+
+#[gpui_kit::test]
+fn stopping_the_project_chat_stops_a_call_that_outlives_its_turn(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let a = Project::new(&t.home, &["login-12"]);
+    t.list(&[&a], cx);
+    let rt = frozen();
+    let (local, _events) = t.busy(&a.local, &rt, cx);
+    t.says(local, cx);
+    // An engine's call, whose reply stays open: while the turn stops, and
+    // once it has.
+    for confirmed in [false, true] {
+        let mut rx = t.call(local, issue(12), "Merge main", cx);
+        t.app.update(cx, |app, cx| {
+            assert!(app.parked(&a.tasks[0]).is_none());
+            app.stop(cx);
+            app.conv_mut().stopping = !confirmed;
+        });
+        t.wait("an answer", cx, |_, _| !rx.is_empty());
+        let e = rx.try_recv().unwrap().unwrap_err();
+        assert!(e.contains("the user stopped Project chat"), "{e}");
+        t.app.update(cx, |app, _| {
+            assert!(app.parked(&a.tasks[0]).is_none());
+            assert!(app.follow_ups.last_to(&a.tasks[0]).is_none());
+            app.conv_mut().stopping = false;
+        });
+    }
 }
 
 #[gpui_kit::test]

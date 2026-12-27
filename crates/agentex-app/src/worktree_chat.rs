@@ -101,13 +101,14 @@ impl AgentexApp {
         reply: StartReply,
         cx: &mut Context<Self>,
     ) {
-        let Some((cwd, fallback_provider)) = self
+        let Some((cwd, fallback_provider, origin)) = self
             .conversations
             .get(&token)
-            .map(|c| (c.cwd.clone(), c.provider.clone()))
+            .map(|c| (c.cwd.clone(), c.provider.clone(), c.session_id.clone()))
         else {
             return;
         };
+        let called = std::time::Instant::now();
         let provider = match self.worktree_provider_for(
             &fallback_provider,
             model.as_deref(),
@@ -199,7 +200,8 @@ impl AgentexApp {
                         let session_id =
                             this.start_parked(made.path.clone(), provider, prompt, notice, cx);
                         // Unless the turn that asked was stopped meanwhile.
-                        let asks = waiting.as_slice().first().is_some_and(|w| !w.is_closed());
+                        let asks = waiting.as_slice().first().is_some_and(|w| !w.is_closed())
+                            && !this.call_over(token, &origin, called);
                         let continuation = then.filter(|_| asks).and_then(|plan| {
                             let task = (Some(issue), made.branch.as_str());
                             this.register_continuation(
