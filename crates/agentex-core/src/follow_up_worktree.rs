@@ -51,8 +51,9 @@ pub struct Request {
     pub then: Option<Plan>,
 }
 
-/// Where a delivery is. All but [`State::Queued`] are final, except that a
-/// hook may block one just [`State::Delivered`].
+/// Where a delivery is. All but [`State::Queued`] are final, except that one
+/// just [`State::Delivered`] is corrected if its turn ends before the model
+/// has it ([`AgentEvent::PromptUntaken`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -66,7 +67,8 @@ pub enum State {
     Removed,
     /// The user stopped the chat first.
     Stopped,
-    /// The turn before it failed, so the queue was given back.
+    /// Its turn couldn't start, or the one before it failed and gave the
+    /// queue back.
     Failed,
     /// The chat was deleted first.
     Deleted,
@@ -83,7 +85,7 @@ impl State {
             State::Blocked => "Not delivered: a hook blocked it",
             State::Removed => "Not delivered: removed from the queue",
             State::Stopped => "Not delivered: the chat was stopped",
-            State::Failed => "Not delivered: the turn before it failed",
+            State::Failed => "Not delivered: the turn failed",
             State::Deleted => "Not delivered: the chat was deleted",
             State::Closed => "Not delivered: agentex closed first",
         }

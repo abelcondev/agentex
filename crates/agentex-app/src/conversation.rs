@@ -56,8 +56,8 @@ pub(crate) struct Conversation {
     /// When they wrote each of those its agent hasn't got yet, by its id in
     /// the queue.
     pub(crate) asked_queued: HashMap<u64, Instant>,
-    /// When they last answered a question or a plan here.
-    pub(crate) answered: Option<Instant>,
+    /// The questions and plans they answered here since, and when.
+    pub(crate) answered: Vec<(Instant, String)>,
     /// Permission requests in arrival order; the first is shown. Background
     /// agents can ask while the main turn does, or after it ended.
     pub(crate) pending: VecDeque<PendingPermission>,
@@ -134,7 +134,7 @@ impl Conversation {
             running: false,
             asked: None,
             asked_queued: HashMap::new(),
-            answered: None,
+            answered: Vec::new(),
             pending: VecDeque::new(),
             rewind_menu: None,
             restore_input: None,
@@ -153,6 +153,11 @@ impl Conversation {
             reclaim_watch: None,
             background_watch: None,
         }
+    }
+
+    /// The user answered a card that said `text`, their answer included.
+    pub(crate) fn note_answered(&mut self, text: String) {
+        self.answered.push((Instant::now(), text));
     }
 
     pub(crate) fn take_pending(&mut self, id: u64) -> Option<crate::draft::Draft> {

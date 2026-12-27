@@ -1437,6 +1437,7 @@ impl AgentexApp {
                     }
                     if let Some(at) = conv.asked_queued.remove(&id) {
                         conv.asked = Some(at);
+                        conv.answered.retain(|(answered, _)| *answered > at);
                     }
                     let images = conv
                         .take_pending(id)
@@ -1450,13 +1451,7 @@ impl AgentexApp {
                     conv.rewind_menu = None;
                 }
             }
-            AgentEvent::PromptBlocked { text } => {
-                self.follow_up_blocked(&text);
-                // Its turn ends without an error, and nothing was done.
-                if let Some(conv) = self.conversations.get(&token) {
-                    self.continuations.store.blocked(&conv.session_id);
-                }
-            }
+            AgentEvent::PromptUntaken { text, why } => self.follow_up_untaken(&text, why),
             AgentEvent::FollowupsDropped(dropped) => {
                 for p in dropped {
                     let follow_up = self.follow_up_dropped(token, &p.prompt.text);
@@ -1629,6 +1624,7 @@ impl AgentexApp {
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     conv.plan = Some(PendingPlan {
                         plan: plan_view,
+                        text: plan,
                         feedback: None,
                         reply,
                     });
@@ -1860,7 +1856,9 @@ impl AgentexApp {
         if let Some(p) = self.conv_mut().questions.take() {
             let answers = if submit { p.answers(cx) } else { Vec::new() };
             if answers.iter().any(Option::is_some) {
-                self.conv_mut().answered = Some(std::time::Instant::now());
+                let mut said = answers.iter().flatten().cloned().collect::<Vec<_>>();
+                said.extend(p.questions.iter().map(|q| q.question.clone()));
+                self.conv_mut().note_answered(said.join("\n"));
             }
             let _ = p.reply.send(answers);
         }
@@ -1890,8 +1888,9 @@ impl AgentexApp {
                 let feedback = p.feedback.map(|f| f.read(cx).value().trim().to_string());
                 PlanReply::KeepPlanning(feedback.unwrap_or_default())
             };
-            if !matches!(&reply, PlanReply::KeepPlanning(f) if f.is_empty()) {
-                self.conv_mut().answered = Some(std::time::Instant::now());
+            match &reply {
+                PlanReply::Approve => self.conv_mut().note_answered(p.text),
+                PlanReply::KeepPlanning(said) => self.conv_mut().note_answered(said.clone()),
             }
             let _ = p.reply.send(reply);
         }

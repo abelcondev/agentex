@@ -1957,6 +1957,7 @@ impl Agent {
             role: Role::User,
             content,
         });
+        self.untaken = None;
     }
 
     async fn claude_code_turn(

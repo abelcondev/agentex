@@ -344,7 +344,11 @@ fn only_a_newer_word_in_the_project_chat_undoes_a_stop(cx: &mut TestAppContext) 
         app.follow_ups.hold(&a.tasks[0]);
     });
     refused(cx);
-    for submit in [false, true] {
+    for (submit, question) in [
+        (false, "Send it to #12 anyway?"),
+        (true, "Which label should #123 have?"),
+        (true, "Send it to #12 anyway?"),
+    ] {
         let (reply, _answers) = oneshot::channel();
         let choice = |label: &str| agentex_core::ask::Choice {
             label: label.into(),
@@ -353,7 +357,7 @@ fn only_a_newer_word_in_the_project_chat_undoes_a_stop(cx: &mut TestAppContext) 
         let ev = AgentEvent::Question {
             id: "ask".into(),
             questions: vec![agentex_core::ask::Question {
-                question: "Send it to #12 anyway?".into(),
+                question: question.into(),
                 header: "Send".into(),
                 options: vec![choice("Yes"), choice("No")],
                 multi_select: false,
@@ -369,8 +373,8 @@ fn only_a_newer_word_in_the_project_chat_undoes_a_stop(cx: &mut TestAppContext) 
         t.app.update_in(cx, |app, window, cx| {
             app.answer_questions(submit, window, cx)
         });
-        // Skipped, it says nothing.
-        if !submit {
+        // Skipped, or about something else, it says nothing of this.
+        if !submit || question.starts_with("Which") {
             refused(cx);
         }
     }
@@ -424,7 +428,14 @@ fn asking_again_counts_however_the_user_does_it(cx: &mut TestAppContext) {
             guided: false,
         };
         app.dispatch(task, taken, cx);
-        app.dispatch(task, AgentEvent::PromptBlocked { text }, cx);
+        app.dispatch(
+            task,
+            AgentEvent::PromptUntaken {
+                text,
+                why: agentex_core::Untaken::Blocked,
+            },
+            cx,
+        );
     });
     assert_eq!(t.state(&sent.delivery_id, cx), State::Blocked);
 

@@ -648,32 +648,10 @@ fn a_follow_up_that_is_never_taken_continues_nothing(cx: &mut TestAppContext) {
         session.remove_pending(dropped[0].id);
         app.dispatch(task, AgentEvent::FollowupsDropped(dropped), cx);
     });
-    // Taken, and blocked by a hook: that turn ends well, with nothing done.
-    let blocked = send("Merge main once more", cx);
-    let message = t.app.read_with(cx, |app, _| {
-        app.conversations[&task].session.pending().remove(0)
-    });
-    let text = message.prompt.text;
-    t.events(
-        task,
-        vec![
-            AgentEvent::FollowupSent {
-                id: message.id,
-                text: text.clone(),
-                guided: false,
-            },
-            AgentEvent::TurnStarted,
-            AgentEvent::PromptBlocked { text },
-            AgentEvent::TurnEnded,
-            AgentEvent::Settled(Outcome::Finished),
-        ],
-        cx,
-    );
     t.run(task, "Done.", cx);
     for id in [removed, given_back] {
         assert_eq!(t.stands(&id, cx), State::Ended(Ended::NotDelivered));
     }
-    assert_eq!(t.stands(&blocked, cx), State::Ended(Ended::Blocked));
     assert!(t.messages(&p.local, cx).is_empty());
 }
 

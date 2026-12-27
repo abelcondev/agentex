@@ -44,7 +44,7 @@ pub mod verify;
 pub mod web;
 pub mod worktree;
 
-pub use agent::{Agent, AgentEvent, Command, Decision, Mode, Prompt, SessionHandle};
+pub use agent::{Agent, AgentEvent, Command, Decision, Mode, Prompt, SessionHandle, Untaken};
 pub use config::{Config, ProviderConfig};
 pub use followup::Followup;
 pub use hooks::Hooks;

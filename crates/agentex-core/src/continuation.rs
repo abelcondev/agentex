@@ -63,6 +63,8 @@ pub struct Plan {
 pub enum Outcome {
     /// Its last turn ended by itself.
     Finished,
+    /// A turn failed, or its model never got the prompt: a hook blocked it,
+    /// say.
     Failed,
     /// The user stopped it.
     Stopped,
@@ -92,9 +94,6 @@ pub enum Ended {
     TaskFailed,
     /// The request was never taken: removed, or given back.
     NotDelivered,
-    /// A UserPromptSubmit hook blocked a prompt of the task, so its turn
-    /// ended with nothing done.
-    Blocked,
     /// agentex closed while the task worked.
     Interrupted,
     /// One of the two chats was deleted, cleared, or taken back to before
@@ -110,7 +109,6 @@ impl Ended {
             Ended::TaskStopped => "you stopped the task",
             Ended::TaskFailed => "the task failed",
             Ended::NotDelivered => "the task never got the request",
-            Ended::Blocked => "a hook blocked a message to the task",
             Ended::Interrupted => "agentex closed before the task ended",
             Ended::ChatGone => "a chat it needs is gone",
         }
@@ -462,13 +460,6 @@ impl Continuations {
     pub fn dropped(&mut self, task: &str, message: u64) -> bool {
         self.end_where(Ended::NotDelivered, |c| {
             c.task == task && c.state == State::Waiting(Request::Queued(message))
-        })
-    }
-
-    /// A hook blocked the prompt `task` had just started on.
-    pub fn blocked(&mut self, task: &str) -> bool {
-        self.end_where(Ended::Blocked, |c| {
-            c.task == task && c.state == State::Waiting(Request::Running)
         })
     }
 
