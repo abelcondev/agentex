@@ -111,6 +111,18 @@ impl From<&str> for Prompt {
     }
 }
 
+/// Why a turn didn't finish ([`AgentEvent::FollowupUnfinished`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unfinished {
+    /// A UserPromptSubmit hook blocked it.
+    Blocked,
+    /// The user stopped it.
+    Stopped,
+    /// It failed: its engine didn't start, say, or the API refused the
+    /// request.
+    Failed,
+}
+
 pub enum AgentEvent {
     TurnStarted,
     TextDelta(String),
@@ -188,6 +200,14 @@ pub enum AgentEvent {
     ProjectStatus {
         reply: oneshot::Sender<String>,
     },
+    /// The local chat sends an instruction to a worktree chat of its project
+    /// (follow_up_worktree): the UI finds the chat, queues the instruction
+    /// there and says so. Dropping `reply` fails the call.
+    FollowUpWorktree {
+        id: String,
+        request: crate::follow_up_worktree::Request,
+        reply: oneshot::Sender<Result<crate::follow_up_worktree::Delivery, String>>,
+    },
     /// The agent changed its own mode (enter_plan_mode, or an approved plan).
     ModeChanged(Mode),
     /// The project declares hooks the user has not trusted yet. Reply
@@ -257,6 +277,13 @@ pub enum AgentEvent {
         id: u64,
         text: String,
         guided: bool,
+    },
+    /// The turn of `text`, sent with [`AgentEvent::FollowupSent`], didn't
+    /// finish. Sent after its [`AgentEvent::TurnEnded`]; what the agent
+    /// answered until then came in the turn's events, if anything did.
+    FollowupUnfinished {
+        text: String,
+        why: Unfinished,
     },
     /// The turn was cancelled or failed, so these messages were not sent;
     /// UIs give them back to the user.
@@ -368,6 +395,8 @@ pub struct Agent {
     pub(crate) retell_full_access: bool,
     /// The same for the local chat's rules; see [`Agent::local_news`].
     retell_local: bool,
+    /// Whether a UserPromptSubmit hook blocked the last prompt.
+    prompt_blocked: bool,
     /// Messages the user sent during the turn; they join it as guides.
     pub(crate) inbox: Option<Inbox>,
     /// The project's memory directory. Markdown writes there need no
@@ -381,7 +410,7 @@ pub struct Agent {
     pub(crate) codex: Option<crate::codex::Engine>,
     pub(crate) codex_state: crate::codex::background::CodexState,
     /// The MCP server that gives an engine's local chat start_worktree and
-    /// project_status (see [`crate::bridge`]), once started.
+    /// its other tools (see [`crate::bridge`]), once started.
     pub(crate) bridge: Option<crate::bridge::Bridge>,
     /// The models the local chat may choose for a worktree chat (see
     /// [`Agent::worktree_candidates`]).
@@ -486,6 +515,7 @@ impl Agent {
             update_reminder: None,
             retell_full_access: false,
             retell_local: false,
+            prompt_blocked: false,
             inbox: None,
             memory: None,
             claude: None,
@@ -924,6 +954,7 @@ impl Agent {
             text: prompt,
             images,
         } = prompt.into();
+        self.prompt_blocked = false;
         if let Some(r) = crate::keep_current::take_reminder_async(&self.cwd).await {
             self.update_reminder = Some(r);
         }
@@ -991,6 +1022,7 @@ impl Agent {
             let _ = tx.send(AgentEvent::Notice(format!(
                 "Prompt blocked by a UserPromptSubmit hook: {reason}"
             )));
+            self.prompt_blocked = true;
             let _ = tx.send(AgentEvent::TurnEnded);
             return !cancel.is_cancelled();
         }
@@ -1158,6 +1190,16 @@ impl Agent {
         }
     }
 
+    /// Why the prompt's turn that just ended didn't finish, if so.
+    fn unfinished(&self, ok: bool, token: &CancellationToken) -> Option<Unfinished> {
+        match (self.prompt_blocked, ok, token.is_cancelled()) {
+            (true, ..) => Some(Unfinished::Blocked),
+            (_, true, _) => None,
+            (.., true) => Some(Unfinished::Stopped),
+            (.., false) => Some(Unfinished::Failed),
+        }
+    }
+
     /// The task this session carries to a PR: its branch, and the commands
     /// that needs without asking ([`permissions::task_rules`]). Only a
     /// session in a task worktree has one.
@@ -1248,8 +1290,11 @@ impl Agent {
     /// start_worktree yet.
     pub(crate) fn local_news(&self, fresh: bool, tool_waits: bool) -> Option<String> {
         let told = if fresh { None } else { self.local_told() };
+        // A chat from before follow_up_worktree was told never to reach
+        // another one.
+        let outdated = crate::prompt::local_outdated(self.user_texts());
         match (self.local_read_only(), told) {
-            (true, Some(true)) if !self.retell_local => None,
+            (true, Some(true)) if !self.retell_local && !outdated => None,
             (true, _) => {
                 let under_way = !fresh && self.history.iter().any(|m| m.role == Role::Assistant);
                 Some(crate::prompt::local_reminder(
@@ -1291,10 +1336,9 @@ impl Agent {
         self.retell_local = true;
     }
 
-    /// Starts the MCP server that gives a CLI engine start_worktree and
-    /// project_status, in the project's local chat only (see
-    /// [`crate::bridge`]); none elsewhere, or if it can't start (said in a
-    /// notice).
+    /// Starts the MCP server that gives a CLI engine the local chat's tools
+    /// ([`crate::bridge::TOOLS`]), in that chat only; none elsewhere, or if
+    /// it can't start (said in a notice).
     pub(crate) async fn ensure_bridge(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) {
         if let Some(b) = &self.bridge {
             b.send_to(tx);
@@ -1303,12 +1347,17 @@ impl Agent {
         if !self.local_read_only() {
             return;
         }
-        let tools = vec![self.worktree_spec(), crate::project_status::spec()];
+        let tools = vec![
+            self.worktree_spec(),
+            crate::project_status::spec(),
+            crate::follow_up_worktree::spec(),
+        ];
         match crate::bridge::Bridge::start(tx, tools).await {
             Ok(b) => self.bridge = Some(b),
             Err(e) => {
                 let _ = tx.send(AgentEvent::Notice(format!(
-                    "start_worktree and project_status are not available to the engine: {e:#}"
+                    "{} are not available to the engine: {e:#}",
+                    crate::bridge::TOOLS.join(", ")
                 )));
             }
         }
@@ -1492,8 +1541,7 @@ impl Agent {
             self.resource_reminders(&mut clock);
             // web_search is offered only with a way to search, which
             // depends on the provider (it can change between turns).
-            // start_worktree and project_status only in the project's local
-            // chat.
+            // The local chat's tools (`bridge::TOOLS`) only there.
             let search = crate::search::available(&self.provider, self.search_api.as_ref());
             let local = self.local_read_only();
             let specs: Vec<ToolSpec>;
@@ -1882,6 +1930,10 @@ impl Agent {
             }
             None if name == crate::project_status::TOOL => {
                 tools::finish(crate::project_status::run(self.local_read_only(), tx, cancel).await)
+            }
+            None if name == crate::follow_up_worktree::TOOL => {
+                let local = self.local_read_only();
+                tools::finish(crate::follow_up_worktree::run(local, id, input, tx, cancel).await)
             }
             None if name == crate::plan::ENTER_TOOL => {
                 if self.mode != Mode::Plan {
@@ -2995,6 +3047,7 @@ impl SessionHandle {
                     // Claim the prompt and publish its token under one lock:
                     // Stop either prevents dequeue or cancels that very token.
                     let token = CancellationToken::new();
+                    let mut queued = None;
                     let (prompt, send_now) = {
                         let mut turn = slot.lock().unwrap();
                         let Some(send_now) = turn_of(&mut turn, &token) else {
@@ -3007,6 +3060,7 @@ impl SessionHandle {
                             Some(p) => Some(p),
                             None => match queue.pop() {
                                 Some(p) => {
+                                    queued = Some(p.prompt.text.clone());
                                     let _ = ev_tx.send(AgentEvent::FollowupSent {
                                         id: p.id,
                                         text: p.prompt.text.clone(),
@@ -3028,7 +3082,15 @@ impl SessionHandle {
                         return;
                     }
                     let ok = match prompt {
-                        Some(p) => agent.run_turn(p, ev_tx, &token).await,
+                        Some(p) => {
+                            let ok = agent.run_turn(p, ev_tx, &token).await;
+                            if let Some(text) = queued
+                                && let Some(why) = agent.unfinished(ok, &token)
+                            {
+                                let _ = ev_tx.send(AgentEvent::FollowupUnfinished { text, why });
+                            }
+                            ok
+                        }
                         None => agent.run_notifications(ev_tx, &token).await,
                     };
                     if !ok {
@@ -3359,6 +3421,12 @@ impl SessionHandle {
         let pending = self.inbox.push(prompt, mode);
         let _ = self.cmd.send(Command::RunPending);
         pending
+    }
+
+    /// Queues a message that isn't sent, even with no turn running, until
+    /// [`Self::release_pending`].
+    pub fn follow_up_held(&self, prompt: Prompt) -> Pending {
+        self.inbox.push_held(prompt)
     }
 
     /// Keeps a waiting message from being sent while the user edits it, until

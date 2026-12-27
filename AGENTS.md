@@ -26,7 +26,7 @@ Starts when the user says so (e.g. "me voy, modo autónomo") and ends when they 
 ## How work is done
 
 - **One git worktree per task**, on its own branch from `origin/main`, so tasks run in parallel without touching each other. The user's main checkout is theirs: agents don't switch its branch or work in it.
-- **A handed-off task is changed in its own chat.** To correct or add to a task already handed off, the user does it in that task's chat; never try to reach another chat.
+- **A handed-off task is changed in its own chat.** To correct or add to a task already handed off, the user does it in that task's chat, or asks Project chat, which sends that one instruction there with `follow_up_worktree`. That is the only way into another chat: only from Project chat, only to an existing worktree chat of the same project, and only what the user asked for. It approves nothing: merges, releases and destructive steps still need the user's explicit OK, naming the item.
 - **Long work runs in the background** (the coding agent's own subagents, such as Claude Code's, and CI watches), so the user can keep talking to the agent. A subagent commits locally; the agent that owns the task pushes.
 - **Before asking to merge**, run `scripts/app-check.sh` from the task's worktree once the PR's head is pushed: it builds, lints and tests `agentex-app` locally and posts the `app (local)` status, because the hosted macOS runner only runs on `main`. A merge needs `core` and `app (local)` green.
 - **QA with a copy of the user's data**: point `AGENTEX_DATA_DIR` at a copy of `~/.local/share/agentex`, never the real one. Prompts sent during QA still reach real providers and cost money.

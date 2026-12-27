@@ -689,7 +689,10 @@ impl AgentexApp {
             let archived = write_archived(&archived_file(), &self.conv().session_id, true);
             self.workspace.set_archived(archived);
         }
+        let old = self.conv().session_id.clone();
         self.reset(None, cx);
+        let new = self.conv().session_id.clone();
+        self.follow_ups.carry_hold(&old, &new);
     }
 
     /// Opens a session from the sidebar, remembering the current one for Back.
@@ -900,6 +903,7 @@ impl AgentexApp {
         self.session_io.forget(id);
         self.workspace.forget_task(id);
         self.notifications.forget(id);
+        self.follow_ups.forget_task(id);
         self.drafts.remove(&DraftKey::Chat(id.to_string()));
         if self.workspace.archived().contains(id) {
             let archived = write_archived(&archived_file(), id, false);
@@ -1066,6 +1070,7 @@ impl AgentexApp {
         self.session_io.forget(id);
         self.workspace.forget_task(id);
         self.notifications.forget(id);
+        self.follow_ups.forget_task(id);
         self.drafts.remove(&DraftKey::Chat(id.to_string()));
         if self
             .renaming

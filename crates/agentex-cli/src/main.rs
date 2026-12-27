@@ -1106,6 +1106,7 @@ async fn show_events(
                 waiting.remove(&id);
             }
             AgentEvent::Checkpoint { .. }
+            | AgentEvent::FollowupUnfinished { .. }
             | AgentEvent::Rewound { .. }
             | AgentEvent::Forked { .. } => {}
             AgentEvent::TextDelta(t) => {
@@ -1250,6 +1251,8 @@ async fn show_events(
             // Unanswered, the call says it needs the app: only it knows the
             // project's tasks.
             AgentEvent::ProjectStatus { reply } => drop(reply),
+            // The same: the other chats are the app's.
+            AgentEvent::FollowUpWorktree { reply, .. } => drop(reply),
             AgentEvent::StartWorktree { issue, reply, .. } => {
                 // The CLI has no chats to start: the app does that.
                 println!(

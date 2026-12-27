@@ -635,14 +635,20 @@ impl AgentexApp {
     /// Cancels the turns of every conversation in `cwd` that works or waits
     /// on the user, open or parked, and hands back their sessions to wait
     /// for. Nothing is closed: if the worktree can't go, its chat stays.
-    fn stop_agents_in(&self, cwd: &Path) -> Vec<SessionHandle> {
+    fn stop_agents_in(&mut self, cwd: &Path) -> Vec<SessionHandle> {
         let key = self.folder_key(cwd);
         let mut stopped = Vec::new();
+        let mut ids = Vec::new();
         for c in self.conversations() {
             if c.busy() && self.folder_key(&c.cwd) == key {
                 c.session.cancel();
                 stopped.push(c.session.clone());
+                ids.push(c.session_id.clone());
             }
+        }
+        // Should the worktree stay, so does the user's stop.
+        for id in ids {
+            self.follow_ups.hold(&id);
         }
         stopped
     }

@@ -1,6 +1,6 @@
 //! Per-conversation state, shared by the active chat and parked background chats.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -50,6 +50,17 @@ pub(crate) struct Conversation {
     /// What the context holds, by source (none from the Claude Code engine).
     pub(crate) context_breakdown: Breakdown,
     pub(crate) running: bool,
+    /// When the user wrote the message the agent is on, in this run of the
+    /// app: what tells a repeated follow_up_worktree call from a new request.
+    pub(crate) asked: Option<Instant>,
+    /// Whether the agent answered anything since it took the last message
+    /// of the queue.
+    pub(crate) answering: bool,
+    /// Whether it called a tool since, which a retry doesn't undo.
+    pub(crate) acted: bool,
+    /// When they wrote each of those its agent hasn't got yet, by its id in
+    /// the queue.
+    pub(crate) asked_queued: HashMap<u64, Instant>,
     /// Permission requests in arrival order; the first is shown. Background
     /// agents can ask while the main turn does, or after it ended.
     pub(crate) pending: VecDeque<PendingPermission>,
@@ -121,6 +132,10 @@ impl Conversation {
             context_window: None,
             context_breakdown: Breakdown::default(),
             running: false,
+            asked: None,
+            answering: false,
+            acted: false,
+            asked_queued: HashMap::new(),
             pending: VecDeque::new(),
             rewind_menu: None,
             restore_input: None,
@@ -141,6 +156,7 @@ impl Conversation {
     }
 
     pub(crate) fn take_pending(&mut self, id: u64) -> Option<crate::draft::Draft> {
+        self.asked_queued.remove(&id);
         if self.editing.as_ref().is_some_and(|(key, _)| *key == id) {
             self.editing = None;
         }
