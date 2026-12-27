@@ -1414,6 +1414,7 @@ impl AgentexApp {
                     conv.rewind_menu = None;
                 }
             }
+            AgentEvent::PromptBlocked { text } => self.follow_up_blocked(&text),
             AgentEvent::FollowupsDropped(dropped) => {
                 for p in dropped {
                     let follow_up = self.follow_up_dropped(token, &p.prompt.text);
@@ -1836,6 +1837,9 @@ impl AgentexApp {
                 let feedback = p.feedback.map(|f| f.read(cx).value().trim().to_string());
                 PlanReply::KeepPlanning(feedback.unwrap_or_default())
             };
+            if !matches!(&reply, PlanReply::KeepPlanning(f) if f.is_empty()) {
+                self.conv_mut().answered = Some(std::time::Instant::now());
+            }
             let _ = p.reply.send(reply);
         }
         self.after_card(window, cx);

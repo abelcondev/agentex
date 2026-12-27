@@ -46,7 +46,8 @@ pub struct Request {
     pub instruction: String,
 }
 
-/// Where a delivery is. All but [`State::Queued`] are final.
+/// Where a delivery is. All but [`State::Queued`] are final, except that a
+/// hook may block one just [`State::Delivered`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -54,6 +55,8 @@ pub enum State {
     Queued,
     /// The chat's agent took it: a turn started with it.
     Delivered,
+    /// A UserPromptSubmit hook blocked it, so its agent never got it.
+    Blocked,
     /// The user took it out of the queue.
     Removed,
     /// The user stopped the chat first.
@@ -72,6 +75,7 @@ impl State {
         match self {
             State::Queued => "Queued",
             State::Delivered => "Delivered",
+            State::Blocked => "Not delivered: a hook blocked it",
             State::Removed => "Not delivered: removed from the queue",
             State::Stopped => "Not delivered: the chat was stopped",
             State::Failed => "Not delivered: the turn before it failed",
@@ -210,7 +214,7 @@ pub fn result_text(d: &Delivery) -> String {
 
 /// The [`Delivery`] of a successful call's result ([`result_text`]).
 pub fn parse_result(content: &str) -> Option<Delivery> {
-    serde_json::from_str(content.trim()).ok()
+    crate::start_worktree::first_json(content)
 }
 
 const FROM: &str =
@@ -333,6 +337,9 @@ mod tests {
         let text = result_text(&d);
         assert!(text.contains("when its turn ends") && text.contains("answer in that chat"));
         assert_eq!(parse_result(&text), Some(d.clone()));
+        // A PostToolUse hook adds its context after it.
+        let hooked = format!("{text}\nPostToolUse hook additional context: ok");
+        assert_eq!(parse_result(&hooked), Some(d.clone()));
         let again = result_text(&Delivery {
             duplicate: true,
             waiting_on: None,

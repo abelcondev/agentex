@@ -446,6 +446,7 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         AgentEvent::Todos(t) => format!("todos:{}", t.len()),
         AgentEvent::Compacted { .. } => "compacted".into(),
         AgentEvent::Checkpoint { .. } => return None,
+        AgentEvent::PromptBlocked { text } => format!("blocked:{text}"),
         AgentEvent::Rewound { report, .. } => format!("rewound:{report}"),
         AgentEvent::Forked { report, .. } => format!("forked:{report}"),
         AgentEvent::Retrying { .. } => "retrying".into(),
@@ -2250,6 +2251,7 @@ async fn prompt_and_session_hooks_add_context_or_block() {
         [
             "turn_started",
             "notice:Prompt blocked by a UserPromptSubmit hook: no secrets",
+            "blocked:my password is x",
             "turn_ended",
         ]
     );

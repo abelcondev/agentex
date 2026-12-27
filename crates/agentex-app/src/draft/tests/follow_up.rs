@@ -378,6 +378,102 @@ fn only_a_newer_word_in_the_project_chat_undoes_a_stop(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn asking_again_counts_however_the_user_does_it(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let a = Project::new(&t.home, &["login-12"]);
+    t.list(&[&a], cx);
+    let rt = frozen();
+    let (task, _events) = t.busy(&a.tasks[0], &rt, cx);
+    let (local, _local_events) = t.busy(&a.local, &rt, cx);
+    t.says(local, cx);
+    let refused = |cx: &mut VisualTestContext| {
+        let e = t.send(local, issue(12), "Merge main", cx).unwrap_err();
+        assert!(e.contains("the user stopped that chat"), "{e}");
+    };
+    let hold = |cx: &mut VisualTestContext| {
+        t.app.update(cx, |app, _| app.follow_ups.hold(&a.tasks[0]));
+        std::thread::sleep(Duration::from_millis(2));
+    };
+
+    // Asked again while the task still stops: the stop is from before.
+    let sent = t.send(local, issue(12), "Merge main", cx).unwrap();
+    t.go(&a.tasks[0], cx);
+    t.app.update(cx, |app, cx| app.stop(cx));
+    t.says(local, cx);
+    refused(cx);
+    t.app.update(cx, |app, cx| {
+        let session = app.conversations[&task].session.clone();
+        let dropped = session.pending();
+        session.remove_pending(dropped[0].id);
+        app.dispatch(task, AgentEvent::FollowupsDropped(dropped), cx);
+        app.conversations.get_mut(&task).unwrap().stopping = false;
+    });
+    assert_eq!(t.state(&sent.delivery_id, cx), State::Stopped);
+    let sent = t.send(local, issue(12), "Merge main", cx).unwrap();
+
+    // A hook blocks it as its turn starts: not delivered, and not a
+    // duplicate when it is sent again.
+    t.app.update(cx, |app, cx| {
+        let p = app.conversations[&task].session.pending().remove(0);
+        app.conversations[&task].session.remove_pending(p.id);
+        let text = p.prompt.text;
+        let taken = AgentEvent::FollowupSent {
+            id: p.id,
+            text: text.clone(),
+            guided: false,
+        };
+        app.dispatch(task, taken, cx);
+        app.dispatch(task, AgentEvent::PromptBlocked { text }, cx);
+    });
+    assert_eq!(t.state(&sent.delivery_id, cx), State::Blocked);
+
+    // By editing a message that waited since before the stop.
+    t.go(&a.local, cx);
+    t.write("How is #13?", cx);
+    t.app
+        .update_in(cx, |app, window, cx| app.submit(window, cx));
+    hold(cx);
+    refused(cx);
+    let queued = t.app.read_with(cx, |app, _| {
+        app.conv().pending_attachments.last().unwrap().0
+    });
+    t.app.update_in(cx, |app, window, cx| {
+        app.edit_queued(queued, window, cx);
+        app.save_queued(cx);
+        let ev = AgentEvent::FollowupSent {
+            id: queued,
+            text: "Send it to #12 again".into(),
+            guided: true,
+        };
+        app.dispatch(local, ev, cx);
+    });
+    let again = t.send(local, issue(12), "Merge main", cx).unwrap();
+    assert!(!again.duplicate);
+
+    // By approving a plan, not by just closing it.
+    hold(cx);
+    for approve in [false, true] {
+        refused(cx);
+        let (reply, _answer) = oneshot::channel();
+        let ev = AgentEvent::PlanApproval {
+            id: "plan".into(),
+            plan: "Send #12 the merge again".into(),
+            reply,
+        };
+        t.app.update_in(cx, |app, window, cx| {
+            app.dispatch(local, ev, cx);
+            app.answer_plan(approve, window, cx);
+        });
+    }
+    // The one from before the stop still waits in the queue: that is it.
+    let last = t.send(local, issue(12), "Merge main", cx).unwrap();
+    assert_eq!(
+        (last.duplicate, last.delivery_id),
+        (true, again.delivery_id)
+    );
+}
+
+#[gpui_kit::test]
 fn a_failed_turn_gives_it_back_and_it_can_be_sent_again(cx: &mut TestAppContext) {
     let (t, cx) = Fixture::open(cx);
     let a = Project::new(&t.home, &["login-12"]);

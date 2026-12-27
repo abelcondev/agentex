@@ -489,7 +489,14 @@ pub fn result_text(started: &Started) -> String {
 
 /// The [`Started`] of a successful call's result ([`result_text`]).
 pub fn parse_result(content: &str) -> Option<Started> {
-    serde_json::from_str(content.trim()).ok()
+    first_json(content)
+}
+
+/// The JSON a tool's result starts with: a PostToolUse hook may add its
+/// context after it.
+pub(crate) fn first_json<T: serde::de::DeserializeOwned>(content: &str) -> Option<T> {
+    let mut values = serde_json::Deserializer::from_str(content).into_iter();
+    values.next()?.ok()
 }
 
 /// What the model is told when it calls the tool outside the local chat.

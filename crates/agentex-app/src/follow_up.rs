@@ -152,13 +152,14 @@ impl FollowUps {
         self.records.drain(..extra);
     }
 
-    /// Notes how a queued delivery ended. The first end stands.
+    /// Notes how a queued delivery ended. The first end stands, but for a
+    /// hook that blocks a message as its turn starts.
     fn settle(&mut self, id: &str, state: State) {
-        let Some(r) = self
-            .records
-            .iter_mut()
-            .find(|r| r.id == id && r.state == State::Queued)
-        else {
+        let Some(r) = self.records.iter_mut().find(|r| {
+            r.id == id
+                && (r.state == State::Queued
+                    || (r.state == State::Delivered && state == State::Blocked))
+        }) else {
             return;
         };
         r.state = state;
@@ -656,6 +657,14 @@ impl AgentexApp {
         }
     }
 
+    /// A hook blocked a prompt as its turn started: a follow-up wasn't
+    /// delivered after all.
+    pub(crate) fn follow_up_blocked(&mut self, text: &str) {
+        if let Some((id, _)) = follow::parse_message(text) {
+            self.follow_ups.settle(id, State::Blocked);
+        }
+    }
+
     /// A message of conversation `token` was given back unsent, because its
     /// turn was stopped or failed. Whether it was a follow-up: the chat says
     /// so, instead of offering it back as the user's own words.
@@ -667,8 +676,9 @@ impl AgentexApp {
             return true;
         };
         let deleting = self.ending.contains(&conv.cwd);
+        // The stop held the chat from when the user asked for it: they may
+        // have asked for this again since.
         let state = if conv.stopping || deleting {
-            self.follow_ups.hold(&conv.session_id);
             State::Stopped
         } else {
             State::Failed
