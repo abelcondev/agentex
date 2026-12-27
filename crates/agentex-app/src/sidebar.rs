@@ -458,21 +458,6 @@ pub(crate) fn archived_sessions() -> std::collections::HashSet<String> {
     read_archived(&archived_file())
 }
 
-/// A PR or issue number a task names: `#123` in its title, else a branch
-/// ending in `-123`.
-pub(crate) fn issue_number(title: &str, branch: &str) -> Option<u64> {
-    let from_title = title.split('#').skip(1).find_map(|rest| {
-        let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        digits.parse().ok()
-    });
-    from_title.or_else(|| {
-        let (_, tail) = branch.rsplit_once('-')?;
-        (!tail.is_empty() && tail.len() <= 6 && tail.chars().all(|c| c.is_ascii_digit()))
-            .then(|| tail.parse().ok())
-            .flatten()
-    })
-}
-
 /// The folder's name, or its whole path when it has none (`/`).
 pub(crate) fn folder_name(cwd: &Path) -> String {
     cwd.file_name()
@@ -1898,8 +1883,7 @@ impl AgentexApp {
         };
         let number = match pr {
             Some(pr) => Some((Lucide::GitPullRequest, pr.number)),
-            None => issue_number(&meta.title, branch.as_deref().unwrap_or(""))
-                .map(|n| (Lucide::CircleDot, n)),
+            None => self.task_issue(meta).map(|n| (Lucide::CircleDot, n)),
         };
         let group = SharedString::from(format!("session-{}", meta.id));
         // A worktree on disk: Update from main waits until nothing works
@@ -2252,8 +2236,8 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        Fresh, folder_name, issue_number, projects, projects_with_worktrees, read_archived,
-        sections, title_of, write_archived,
+        Fresh, folder_name, projects, projects_with_worktrees, read_archived, sections, title_of,
+        write_archived,
     };
     use crate::worktree::WorktreeMap;
     use crate::worktree::fixtures::{cleanup, git, nested_worktrees};
@@ -2785,13 +2769,5 @@ mod tests {
         assert_eq!(ids, HashSet::from(["b".to_string()]));
         assert_eq!(read_archived(&file), ids);
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
-    }
-
-    #[test]
-    fn issue_numbers_come_from_titles_or_branches() {
-        assert_eq!(issue_number("Implement #286 in the app", ""), Some(286));
-        assert_eq!(issue_number("no number", "ataca-276"), Some(276));
-        assert_eq!(issue_number("no number", "fix-mode-switch"), None);
-        assert_eq!(issue_number("a # sign", "v2"), None);
     }
 }

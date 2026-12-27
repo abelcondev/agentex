@@ -270,9 +270,9 @@ struct AgentexApp {
     git_menu_pending: bool,
     /// "New worktree" picked in the open fresh task's composer.
     worktree_draft: Option<task_worktree::WorktreeDraft>,
-    /// Issues whose worktree chat a start_worktree call is making, by
+    /// Issues being started from the Issues pane or start_worktree, by
     /// project and issue, with the calls waiting to hear of it.
-    issue_starts: std::collections::HashMap<(PathBuf, u64), Vec<worktree_chat::StartReply>>,
+    issue_starts: std::collections::HashMap<worktree::IssueKey, Vec<worktree_chat::StartReply>>,
     /// Task worktrees being checked or removed by Delete.
     ending: std::collections::HashSet<PathBuf>,
     /// Claude Code subagents' worktrees in the listed projects, and the

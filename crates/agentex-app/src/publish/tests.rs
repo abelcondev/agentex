@@ -85,7 +85,7 @@ fn start(
                 tell.borrow_mut().push(text);
                 wanted
             };
-            let result = make_worktree(proj, name, Some(window), progress, cx).await;
+            let result = make_worktree(proj, name, None, Some(window), progress, cx).await;
             *out.borrow_mut() = Some(result);
         })
         .detach();
