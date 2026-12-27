@@ -9,7 +9,7 @@ use agentex_core::continuation::{Ended, NOT_SAID, Outcome, Plan, Request, State,
 use agentex_core::follow_up_worktree::{self as follow, Delivery, Target};
 use agentex_core::message::Message;
 use agentex_core::{AgentEvent, Command, Mode, session};
-use gpui_kit::{TestAppContext, VisualTestContext};
+use gpui_kit::{TestAppContext, VisualTestContext, px, size};
 use serde_json::json;
 use tokio::sync::oneshot;
 
@@ -198,6 +198,105 @@ fn a_finished_task_resumes_project_chat_once(cx: &mut TestAppContext) {
         let e = app.check_plan(token, &plan(), Some(&p.tasks[0]));
         assert!(e.unwrap_err().contains("hasn't written since"));
     });
+}
+
+/// What Project chat does next stays over the Worktrees card, which knows the
+/// task by its recorded issue and keeps its result until its chat is seen.
+#[gpui_kit::test]
+fn what_comes_next_and_the_worktrees_card_tell_one_story(cx: &mut TestAppContext) {
+    use crate::worktree::{IssueKey, TaskSource, path_key};
+
+    let (t, cx) = Fixture::open(cx);
+    let p = Project::new(&t.home, &["renamed-99"]);
+    say(&p.local, ASKED);
+    let mut saved = session::Session::load(&p.tasks[0]).unwrap();
+    let source = TaskSource::Issue(IssueKey {
+        project: path_key(&p.main),
+        number: 12,
+    });
+    source.record(&saved.cwd).unwrap();
+    saved.title = "Depends on #13".into();
+    saved.custom_title = Some(saved.title.clone());
+    saved.save().unwrap();
+    t.list(&[&p], cx);
+    let rt = frozen();
+    let (task, _events) = t.busy(&p.tasks[0], &rt, cx);
+    t.go(&p.local, cx);
+    let local = t.token(&p.local, cx);
+    let id = t.hand_off(&p.local, &p.tasks[0], 12, Request::Running, cx);
+    let sent = t.follow_up(local, "Merge main", None, cx).unwrap();
+    let notify = |t: &Fixture, cx: &mut VisualTestContext| {
+        t.app.update(cx, |_, cx| cx.notify());
+        t.draw(cx);
+    };
+    notify(&t, cx);
+
+    t.app.read_with(cx, |app, _| {
+        let card = &app.worktrees_card.model;
+        assert_eq!((card.waiting.len(), card.working.len()), (0, 1));
+        assert_eq!(card.working[0].issue, Some(12));
+    });
+    let answer = t.ask(local, cx);
+    assert!(answer.contains("issue #12;"), "{answer}");
+    assert!(answer.contains("last follow-up "), "{answer}");
+
+    // Both whole over the prompt, with the card closed and open, in a low
+    // window too.
+    for (width, height) in [(1180., 780.), (720., 480.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        for open in [false, true] {
+            t.app.update(cx, |app, cx| match open {
+                true => app.open_worktrees_card(false, cx),
+                false => app.fold_worktrees_card(cx),
+            });
+            t.draw(cx);
+            let mut at = |selector: &'static str| cx.debug_bounds(selector).expect(selector);
+            let (next, header) = (at("continuations"), at("worktrees-header"));
+            assert!(next.size.height >= px(24.), "{height} {open}: {next:?}");
+            assert!(next.bottom() <= header.top());
+            assert!(at("composer-base").bottom() <= px(height));
+        }
+    }
+
+    // Its agent takes the follow-up: until then it isn't done.
+    let message = t.app.read_with(cx, |app, _| {
+        let session = &app.conversations[&task].session;
+        let message = session.pending()[0].id;
+        session.remove_pending(message);
+        message
+    });
+    let taken = AgentEvent::FollowupSent {
+        id: message,
+        text: follow::message(&sent.delivery_id, "Merge main"),
+        guided: false,
+    };
+    t.events(task, vec![taken], cx);
+    assert!(t.ask(local, cx).contains(": Delivered"));
+
+    // It ends: Project chat goes on, and the result is news until seen.
+    let said = vec![
+        AgentEvent::TurnStarted,
+        AgentEvent::TextDelta("Done.".into()),
+    ];
+    t.events(task, said, cx);
+    t.end(task, cx);
+    t.events(task, vec![AgentEvent::Settled(Outcome::Finished)], cx);
+    assert_eq!(t.stands(&id, cx), State::Sent);
+    assert_eq!(t.messages(&p.local, cx).len(), 1);
+    notify(&t, cx);
+    assert!(cx.debug_bounds("continuations").is_none());
+    let results = |t: &Fixture, cx: &mut VisualTestContext| {
+        t.app.read_with(cx, |app, _| {
+            let card = &app.worktrees_card.model;
+            (card.results.len(), card.older.len())
+        })
+    };
+    assert_eq!(results(&t, cx), (1, 0));
+    t.go(&p.tasks[0], cx);
+    notify(&t, cx);
+    t.go(&p.local, cx);
+    notify(&t, cx);
+    assert_eq!(results(&t, cx), (0, 1));
 }
 
 #[gpui_kit::test]

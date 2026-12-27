@@ -323,10 +323,8 @@ impl AgentexApp {
             (None, Some(b)) => format!("{b}\n{path}"),
             (None, None) => path.clone(),
         };
-        // Keep protection visible even when only icons fit.
-        let chip_icon = if no_edits {
-            Lucide::PencilOff
-        } else if pick || branch.is_none() {
+        // That it is protected shows at the strip's other end.
+        let chip_icon = if pick || branch.is_none() {
             icon
         } else {
             Lucide::GitBranch
@@ -422,7 +420,7 @@ impl AgentexApp {
     /// Whether the open folder is its project's main checkout (not a linked
     /// worktree, not outside git, not before the first commit); read once
     /// per folder, and again by [`Self::refresh_git_header`] until it is.
-    fn main_checkout(&self) -> bool {
+    pub(crate) fn main_checkout(&self) -> bool {
         *self
             .main_checkout
             .borrow_mut()

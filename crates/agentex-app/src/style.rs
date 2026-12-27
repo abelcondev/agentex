@@ -130,6 +130,9 @@ pub struct Palette {
     /// A step above the panel: the composer, task cards, the switcher.
     /// Always paired with [`Palette::raised_shadow`].
     pub raised: Hsla,
+    /// The composer's stack: the outer panel its field is set into and the
+    /// cards behind it, between `panel` and `raised`.
+    pub stack: Hsla,
     /// Menus and popovers, with [`Palette::overlay_shadow`].
     pub overlay: Hsla,
     /// Code blocks, diffs and tool output inside the transcript.
@@ -207,6 +210,7 @@ pub fn palette_for(dark: bool) -> Palette {
             canvas: hex(0x09090a),
             panel: hex(0x111112),
             raised: hex(0x18181a),
+            stack: hex(0x141416),
             overlay: hex(0x1c1c1f),
             sunken: hex(0x0c0c0d),
             bubble: hex(0x1f1f22),
@@ -238,6 +242,7 @@ pub fn palette_for(dark: bool) -> Palette {
             canvas: hex(0xf3f3f2),
             panel: hex(0xffffff),
             raised: hex(0xffffff),
+            stack: hex(0xf6f6f5),
             overlay: hex(0xffffff),
             sunken: hex(0xf7f7f6),
             bubble: hex(0xefefed),
