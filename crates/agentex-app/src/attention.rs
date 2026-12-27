@@ -158,9 +158,9 @@ pub(crate) fn derive(s: Signals) -> Option<Status> {
     s.unread.filter(|s| *s == Status::Done)
 }
 
-/// Once seen, a decision stays in the Worktrees card but yields its sidebar slot
-/// to the underlying branch state. A turn paused on a card isn't working.
-fn sidebar_mark(mut s: Signals) -> Option<Status> {
+/// Once seen, a decision yields its sidebar slot to the underlying branch
+/// state; the Worktrees card goes on listing it as waiting for an answer. A turn paused on a card isn't working.
+pub(crate) fn sidebar_mark(mut s: Signals) -> Option<Status> {
     if s.unread.is_none() {
         if s.card.take().is_some() {
             s.running = false;
@@ -237,7 +237,7 @@ impl Pr {
     }
 
     /// Whether it can still change.
-    fn settled(&self) -> bool {
+    pub(crate) fn settled(&self) -> bool {
         matches!(self.state, PrState::Merged | PrState::Closed)
     }
 }
@@ -548,7 +548,7 @@ impl AgentexApp {
         derive(self.signals(id, cwd))
     }
 
-    fn signals(&self, id: &str, cwd: Option<&Path>) -> Signals {
+    pub(crate) fn signals(&self, id: &str, cwd: Option<&Path>) -> Signals {
         let (running, card) = self.live(id);
         Signals {
             running,
