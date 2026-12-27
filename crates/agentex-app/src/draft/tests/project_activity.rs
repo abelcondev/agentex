@@ -29,14 +29,14 @@ fn permission(tool: &str) -> (AgentEvent, oneshot::Receiver<Decision>) {
 
 /// A project with a saved local chat and a saved chat in a worktree per
 /// branch.
-struct Project {
-    main: PathBuf,
-    local: String,
-    tasks: Vec<String>,
+pub(super) struct Project {
+    pub(super) main: PathBuf,
+    pub(super) local: String,
+    pub(super) tasks: Vec<String>,
 }
 
 impl Project {
-    fn new(home: &Path, branches: &[&str]) -> Self {
+    pub(super) fn new(home: &Path, branches: &[&str]) -> Self {
         let dir = folder(home);
         let main = dir.join("app");
         std::fs::create_dir_all(&main).unwrap();
@@ -63,7 +63,7 @@ impl Project {
 impl Fixture {
     /// Lists `projects` in the app, with a read of each one's pull requests
     /// under way that never ends, so no other starts.
-    fn list(&self, projects: &[&Project], cx: &mut VisualTestContext) {
+    pub(super) fn list(&self, projects: &[&Project], cx: &mut VisualTestContext) {
         self.app.update(cx, |app, _| {
             for p in projects {
                 let key = crate::worktree::path_key(&p.main);

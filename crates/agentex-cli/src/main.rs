@@ -1086,7 +1086,7 @@ async fn show_events(
             thinking = false;
         }
         match ev {
-            AgentEvent::CancelConfirmed => {}
+            AgentEvent::CancelConfirmed | AgentEvent::Settled(_) => {}
             AgentEvent::TurnStarted => running = true,
             AgentEvent::FollowupSent { id, text, guided } => {
                 waiting.remove(&id);

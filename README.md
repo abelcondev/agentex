@@ -145,7 +145,25 @@ Opus, GPT Astra and Gemini Neon), the agent picks the one that suits the task,
 and an effort, and the card says why; a model or effort you name is used as
 is, and other models only when you name them. The worktree chat runs in the
 background; a card in Project chat opens it. Project chat doesn't
-message or watch it afterwards. The tool is offered only in
+message or watch it afterwards.
+
+When you ask for work that comes after a task ("work on #12, then merge it once
+its checks pass"), the agent hands it off with that work and your exact words
+for it, and agentex resumes Project chat once the task is done. agentex checks
+that the words are in what you wrote in that chat, and starts nothing if they
+aren't. A task is done when its run ends without an error, with no message
+queued, no command in the background and no question for you. If it fails or you
+stop it, nothing continues. Project chat then gets one short message from
+agentex: the issue, branch and pull request, what was left to do, and a
+reminder to check the current state first. It never has the task's own words,
+and it approves nothing: permissions, and what needs your OK, stay the same.
+If Project chat is busy or asked you something, the message waits. What is
+pending shows over the composer of both chats, with **Cancel**; the card says
+how it ended. Stopping Project chat, clearing it, or going back to before the
+hand-off cancels it too. After a restart, a task that was still working no
+longer continues Project chat; one that was already done does, once.
+
+`start_worktree` is offered only in
 Project chat, on every engine: Claude Code and Antigravity reach it
 through a small MCP server agentex serves on `127.0.0.1` at a secret path.
 

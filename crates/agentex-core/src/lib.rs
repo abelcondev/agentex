@@ -9,6 +9,7 @@ pub mod claude_code;
 pub mod codex;
 pub mod compact;
 pub mod config;
+pub mod continuation;
 pub mod destructive;
 pub mod diff;
 pub mod followup;

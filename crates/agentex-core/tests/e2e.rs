@@ -462,7 +462,7 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         ),
         AgentEvent::FollowupRemoved { .. } => "removed".into(),
         AgentEvent::Error(e) => format!("failed:{e}"),
-        AgentEvent::CancelConfirmed => return None,
+        AgentEvent::CancelConfirmed | AgentEvent::Settled(_) => return None,
         AgentEvent::TurnEnded => "turn_ended".into(),
     })
 }
@@ -537,6 +537,7 @@ async fn run_turn(
                             model: None,
                             effort: None,
                             reason: None,
+                            continuation: None,
                         }))
                         .unwrap(),
                 },
@@ -1315,6 +1316,93 @@ async fn background_shell_wakes_the_agent_when_it_ends() {
     assert!(body.contains("hi"));
 }
 
+/// Whether nothing came since, but that the session settled.
+fn quiet(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> bool {
+    std::iter::from_fn(|| rx.try_recv().ok()).all(|e| matches!(e, AgentEvent::Settled(_)))
+}
+
+/// The next event, but that the session settled.
+async fn unsettled(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) -> Option<AgentEvent> {
+    loop {
+        match rx.recv().await {
+            Some(AgentEvent::Settled(_)) => {}
+            ev => return ev,
+        }
+    }
+}
+
+/// The outcomes `rx` says the session settled with, each with how many turns
+/// had ended by then, until `count` came.
+async fn settled(
+    rx: &mut mpsc::UnboundedReceiver<AgentEvent>,
+    count: usize,
+) -> Vec<(usize, agentex_core::continuation::Outcome)> {
+    let (mut turns, mut out) = (0, Vec::new());
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while out.len() < count {
+            match rx.recv().await.expect("the session lives") {
+                AgentEvent::TurnEnded => turns += 1,
+                AgentEvent::Settled(outcome) => out.push((turns, outcome)),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("settles");
+    out
+}
+
+#[tokio::test]
+async fn a_session_settles_once_after_its_last_queued_turn() {
+    use agentex_core::continuation::Outcome;
+    let dir = TempDir::new();
+    let mock = MockProvider::routed(vec![(
+        "",
+        vec![
+            Routed::After(Duration::from_millis(400), o_text_sse("One.")),
+            Routed::Sse(o_text_sse("Two.")),
+        ],
+    )])
+    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("first".into()));
+    session.follow_up("second".into(), Followup::Queue);
+    // Not between the two turns.
+    assert_eq!(settled(&mut rx, 1).await, [(2, Outcome::Finished)]);
+}
+
+#[tokio::test]
+async fn a_session_settles_as_stopped_or_failed() {
+    use agentex_core::continuation::Outcome;
+    let dir = TempDir::new();
+    let mock = MockProvider::routed(vec![(
+        "",
+        vec![Routed::After(Duration::from_secs(10), o_text_sse("Late."))],
+    )])
+    .await;
+    let slow = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), slow);
+    session.send(Command::Prompt("go".into()));
+    session_events_until_started(&mut rx).await;
+    session.cancel();
+    assert_eq!(settled(&mut rx, 1).await, [(1, Outcome::Stopped)]);
+
+    // Refused before any request: this model takes no images.
+    let mock = MockProvider::start(vec![]).await;
+    let blind = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), blind);
+    session.send(Command::Prompt(Prompt {
+        text: "look".into(),
+        images: vec![png(dir.path(), "a.png")],
+    }));
+    assert_eq!(settled(&mut rx, 1).await, [(1, Outcome::Failed)]);
+}
+
+async fn session_events_until_started(rx: &mut mpsc::UnboundedReceiver<AgentEvent>) {
+    while !matches!(rx.recv().await, Some(AgentEvent::TurnStarted)) {}
+}
+
 /// A UI that waits for the session to settle (`-p` mode) must not see it
 /// idle while the notification turn is still to run or running.
 #[tokio::test]
@@ -1391,7 +1479,7 @@ async fn background_shell_read_to_the_end_is_not_notified() {
     );
     // No turn follows, and nothing is waiting.
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(rx.try_recv().is_err());
+    assert!(quiet(&mut rx));
     assert!(!session.background_busy());
     let reqs = mock.requests();
     assert_eq!(reqs.len(), 3);
@@ -3586,8 +3674,8 @@ async fn stop_at_the_end_of_a_turn_prevents_a_buffered_wakeup_from_sending() {
     let p = session.follow_up("waiting".into(), Followup::Queue);
     session.cancel();
     tokio::time::timeout(Duration::from_secs(5), async {
-        assert!(matches!(rx.recv().await, Some(AgentEvent::FollowupsDropped(d)) if d.len()==1 && d[0].id==p.id));
-        assert!(matches!(rx.recv().await, Some(AgentEvent::CancelConfirmed)));
+        assert!(matches!(unsettled(&mut rx).await, Some(AgentEvent::FollowupsDropped(d)) if d.len()==1 && d[0].id==p.id));
+        assert!(matches!(unsettled(&mut rx).await, Some(AgentEvent::CancelConfirmed)));
         assert_eq!(mock.requests().len(), 1);
     }).await.unwrap();
 }
@@ -4545,7 +4633,7 @@ async fn claude_code_turns_it_starts_by_itself_run_live() {
     session.send(Command::Prompt("next".into()));
     let events = allowed_events(&mut rx, 1).await;
     assert_eq!(events, ["turn_started", "text:reply:next", "turn_ended"]);
-    assert!(rx.try_recv().is_err());
+    assert!(quiet(&mut rx));
 }
 
 /// Stopping a turn Claude Code started for the user sends the waiting
@@ -4846,7 +4934,7 @@ async fn waiters_are_woken_when_a_task_ends_without_a_turn() {
     })
     .await
     .expect("nobody was woken");
-    assert!(rx.try_recv().is_err());
+    assert!(quiet(&mut rx));
 }
 
 #[tokio::test]
@@ -4916,7 +5004,7 @@ async fn a_request_between_turns_reaches_the_user_without_a_turn() {
         "allow"
     );
     session.idle().await;
-    assert!(rx.try_recv().is_err());
+    assert!(quiet(&mut rx));
 }
 
 #[tokio::test]
