@@ -52,8 +52,8 @@ pub struct Request {
 }
 
 /// Where a delivery is. All but [`State::Queued`] are final, except that one
-/// just [`State::Delivered`] is corrected if its turn ends before the model
-/// has it ([`AgentEvent::PromptUntaken`]).
+/// just [`State::Delivered`] is corrected if its turn ends with no answer
+/// ([`AgentEvent::FollowupUnfinished`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
@@ -67,8 +67,10 @@ pub enum State {
     Removed,
     /// The user stopped the chat first.
     Stopped,
-    /// Its turn couldn't start, or the one before it failed and gave the
-    /// queue back.
+    /// Its turn started, but was stopped or failed before any answer. The
+    /// chat may have the message in its history.
+    Unanswered,
+    /// The turn before it failed, so the queue was given back.
     Failed,
     /// The chat was deleted first.
     Deleted,
@@ -82,10 +84,11 @@ impl State {
         match self {
             State::Queued => "Queued",
             State::Delivered => "Delivered",
+            State::Unanswered => "Not answered: its turn stopped or failed",
             State::Blocked => "Not delivered: a hook blocked it",
             State::Removed => "Not delivered: removed from the queue",
             State::Stopped => "Not delivered: the chat was stopped",
-            State::Failed => "Not delivered: the turn failed",
+            State::Failed => "Not delivered: the turn before it failed",
             State::Deleted => "Not delivered: the chat was deleted",
             State::Closed => "Not delivered: agentex closed first",
         }
@@ -135,7 +138,7 @@ Send one follow-up instruction to a worktree chat that already works on a task o
 - Name the task with `task` (the id project_status and start_worktree give), `issue` or `branch`. What you pass has to fit one task: if none or several do, nothing is sent and the error lists this project's tasks. Take the right one from what the user said, or ask them; don't guess.
 - Write `instruction` for an agent who cannot see this conversation: what the user wants done, and only the facts from here it needs for that. Omit secrets, chat logs and unrelated messages. Keep private details out of GitHub.
 - It carries no approval. Merges, releases and destructive actions still need the user's explicit approval, given to that chat, so don't write that something is approved. Nor does it answer a question, permission or plan that chat waits on: `waiting_on` says when there is one, and the user answers it there.
-- Send each request once. Repeating the same call for the same request is safe: it returns the first delivery. If the error says the user stopped that chat or removed the instruction, leave it until they ask again.
+- Send each request once. Repeating the same call for the same request is safe: it returns the first delivery. If the error says the user stopped that chat or removed the instruction, leave it until they ask again in a message here; an answer on a card doesn't count.
 - Without `then` you aren't told when that chat finishes; either way, don't wait for it or poll. Tell the user in one short sentence which task you sent it to and whether it is queued, then end your turn.
 {}", continuation::GUIDE),
         schema: json!({

@@ -689,9 +689,11 @@ impl AgentexApp {
             let archived = write_archived(&archived_file(), &self.conv().session_id, true);
             self.workspace.set_archived(archived);
         }
-        let id = self.conv().session_id.clone();
-        self.end_continuations(&id);
+        let old = self.conv().session_id.clone();
+        self.end_continuations(&old);
         self.reset(None, cx);
+        let new = self.conv().session_id.clone();
+        self.follow_ups.carry_hold(&old, &new);
     }
 
     /// Opens a session from the sidebar, remembering the current one for Back.

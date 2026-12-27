@@ -1405,6 +1405,16 @@ impl AgentexApp {
             conv.transcript.note_change(change);
             (conv.running, conv.turn_failed, conv.turn_started) =
                 (live.running, live.failed, live.started);
+            match &ev {
+                AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) => conv.answering = true,
+                AgentEvent::ToolCall { .. }
+                | AgentEvent::PermissionRequest { .. }
+                | AgentEvent::Question { .. }
+                | AgentEvent::PlanApproval { .. } => (conv.answering, conv.acted) = (true, true),
+                // The request starts over: what it streamed is dropped.
+                AgentEvent::Retrying { .. } => conv.answering = conv.acted,
+                _ => {}
+            }
             // A mode switch may have answered a card: the call goes on.
             if !conv.pending.is_empty() {
                 restate |= conv.drop_answered_cards();
@@ -1429,6 +1439,9 @@ impl AgentexApp {
                 self.follow_up_sent(&text);
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     self.continuations.store.taken(&conv.session_id, id);
+                    // A guide joins a turn that may have answered already.
+                    conv.answering &= guided;
+                    conv.acted &= guided;
                     // The work so far was for the message before; what
                     // follows counts for this one.
                     if guided && let Some(started) = conv.turn_started {
@@ -1436,8 +1449,9 @@ impl AgentexApp {
                         conv.turn_started = Some(std::time::Instant::now());
                     }
                     if let Some(at) = conv.asked_queued.remove(&id) {
-                        conv.asked = Some(at);
-                        conv.answered.retain(|(answered, _)| *answered > at);
+                        // One edited meanwhile may be newer than those
+                        // taken after it.
+                        conv.asked = conv.asked.max(Some(at));
                     }
                     let images = conv
                         .take_pending(id)
@@ -1451,7 +1465,9 @@ impl AgentexApp {
                     conv.rewind_menu = None;
                 }
             }
-            AgentEvent::PromptUntaken { text, why } => self.follow_up_untaken(&text, why),
+            AgentEvent::FollowupUnfinished { text, why } => {
+                self.follow_up_unfinished(token, &text, why)
+            }
             AgentEvent::FollowupsDropped(dropped) => {
                 for p in dropped {
                     let follow_up = self.follow_up_dropped(token, &p.prompt.text);
@@ -1468,9 +1484,13 @@ impl AgentexApp {
                 }
             }
             AgentEvent::FollowupRemoved { id } => {
-                if let Some(conv) = self.conversations.get_mut(&token) {
-                    conv.take_pending(id);
-                    self.continuations.store.dropped(&conv.session_id, id);
+                let removed = self.conversations.get_mut(&token).map(|conv| {
+                    let task = conv.session_id.clone();
+                    self.continuations.store.dropped(&task, id);
+                    (task, conv.take_pending(id))
+                });
+                if let Some((task, Some(draft))) = removed {
+                    self.follow_up_removed(&task, &draft);
                 }
                 self.queue_shrank(token);
             }
@@ -1583,6 +1603,7 @@ impl AgentexApp {
                 ..
             } => {
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    self.follow_ups.forked(&conv.session_id, &session_id);
                     conv.session_id = session_id;
                     conv.items = items_from_history(&history, &marks, &conv.cwd, cx);
                     conv.transcript.invalidate_all();
@@ -1624,7 +1645,6 @@ impl AgentexApp {
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     conv.plan = Some(PendingPlan {
                         plan: plan_view,
-                        text: plan,
                         feedback: None,
                         reply,
                     });
@@ -1855,11 +1875,6 @@ impl AgentexApp {
     fn answer_questions(&mut self, submit: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.conv_mut().questions.take() {
             let answers = if submit { p.answers(cx) } else { Vec::new() };
-            if answers.iter().any(Option::is_some) {
-                let mut said = answers.iter().flatten().cloned().collect::<Vec<_>>();
-                said.extend(p.questions.iter().map(|q| q.question.clone()));
-                self.conv_mut().note_answered(said.join("\n"));
-            }
             let _ = p.reply.send(answers);
         }
         self.after_card(window, cx);
@@ -1888,10 +1903,6 @@ impl AgentexApp {
                 let feedback = p.feedback.map(|f| f.read(cx).value().trim().to_string());
                 PlanReply::KeepPlanning(feedback.unwrap_or_default())
             };
-            match &reply {
-                PlanReply::Approve => self.conv_mut().note_answered(p.text),
-                PlanReply::KeepPlanning(said) => self.conv_mut().note_answered(said.clone()),
-            }
             let _ = p.reply.send(reply);
         }
         self.after_card(window, cx);

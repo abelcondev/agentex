@@ -1106,7 +1106,7 @@ async fn show_events(
                 waiting.remove(&id);
             }
             AgentEvent::Checkpoint { .. }
-            | AgentEvent::PromptUntaken { .. }
+            | AgentEvent::FollowupUnfinished { .. }
             | AgentEvent::Rewound { .. }
             | AgentEvent::Forked { .. } => {}
             AgentEvent::TextDelta(t) => {

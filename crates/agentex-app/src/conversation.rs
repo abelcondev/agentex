@@ -53,11 +53,14 @@ pub(crate) struct Conversation {
     /// When the user wrote the message the agent is on, in this run of the
     /// app: what tells a repeated follow_up_worktree call from a new request.
     pub(crate) asked: Option<Instant>,
+    /// Whether the agent answered anything since it took the last message
+    /// of the queue.
+    pub(crate) answering: bool,
+    /// Whether it called a tool since, which a retry doesn't undo.
+    pub(crate) acted: bool,
     /// When they wrote each of those its agent hasn't got yet, by its id in
     /// the queue.
     pub(crate) asked_queued: HashMap<u64, Instant>,
-    /// The questions and plans they answered here since, and when.
-    pub(crate) answered: Vec<(Instant, String)>,
     /// Permission requests in arrival order; the first is shown. Background
     /// agents can ask while the main turn does, or after it ended.
     pub(crate) pending: VecDeque<PendingPermission>,
@@ -133,8 +136,9 @@ impl Conversation {
             context_breakdown: Breakdown::default(),
             running: false,
             asked: None,
+            answering: false,
+            acted: false,
             asked_queued: HashMap::new(),
-            answered: Vec::new(),
             pending: VecDeque::new(),
             rewind_menu: None,
             restore_input: None,
@@ -153,11 +157,6 @@ impl Conversation {
             reclaim_watch: None,
             background_watch: None,
         }
-    }
-
-    /// The user answered a card that said `text`, their answer included.
-    pub(crate) fn note_answered(&mut self, text: String) {
-        self.answered.push((Instant::now(), text));
     }
 
     pub(crate) fn take_pending(&mut self, id: u64) -> Option<crate::draft::Draft> {

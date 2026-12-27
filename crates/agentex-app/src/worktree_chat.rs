@@ -101,10 +101,15 @@ impl AgentexApp {
         reply: StartReply,
         cx: &mut Context<Self>,
     ) {
-        let Some((cwd, fallback_provider, origin)) = self
-            .conversations
-            .get(&token)
-            .map(|c| (c.cwd.clone(), c.provider.clone(), c.session_id.clone()))
+        let Some((cwd, fallback_provider, origin, asked)) =
+            self.conversations.get(&token).map(|c| {
+                (
+                    c.cwd.clone(),
+                    c.provider.clone(),
+                    c.session_id.clone(),
+                    c.asked,
+                )
+            })
         else {
             return;
         };
@@ -201,7 +206,7 @@ impl AgentexApp {
                             this.start_parked(made.path.clone(), provider, prompt, notice, cx);
                         // Unless the turn that asked was stopped meanwhile.
                         let asks = waiting.as_slice().first().is_some_and(|w| !w.is_closed())
-                            && !this.call_over(token, &origin, called);
+                            && !this.call_over(token, &origin, asked, called);
                         let continuation = then.filter(|_| asks).and_then(|plan| {
                             let task = (Some(issue), made.branch.as_str());
                             this.register_continuation(

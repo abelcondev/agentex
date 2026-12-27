@@ -136,7 +136,16 @@ impl Fixture {
         };
         let id = "call".into();
         let ev = AgentEvent::FollowUpWorktree { id, request, reply };
+        // A call comes from a running turn.
+        let running = |on: bool, cx: &mut VisualTestContext| {
+            self.app.update(cx, |app, _| {
+                let conv = app.conversations.get_mut(&token).unwrap();
+                std::mem::replace(&mut conv.running, on)
+            })
+        };
+        let before = running(true, cx);
         self.events(token, vec![ev], cx);
+        running(before, cx);
         rx.try_recv().expect("answered at once")
     }
 
@@ -293,7 +302,7 @@ fn the_user_can_cancel_stop_or_go_back(cx: &mut TestAppContext) {
     t.events(local, vec![AgentEvent::TurnStarted], cx);
     // A hand-off still on its way then registers nothing; a later one may.
     t.app.update(cx, |app, cx| {
-        let over = |app: &crate::AgentexApp, at| app.call_over(local, &p.local, at);
+        let over = |app: &crate::AgentexApp, at| app.call_over(local, &p.local, None, at);
         let called = Instant::now();
         assert!(!over(app, called));
         std::thread::sleep(Duration::from_millis(2));
@@ -301,6 +310,10 @@ fn the_user_can_cancel_stop_or_go_back(cx: &mut TestAppContext) {
         assert!(over(app, called));
         app.conv_mut().stopping = false;
         assert!(over(app, called) && !over(app, Instant::now()));
+        // So does one whose turn ended without waiting for it.
+        app.conv_mut().running = false;
+        assert!(over(app, Instant::now()));
+        app.conv_mut().running = true;
         app.conv_mut().stopping = true;
     });
     t.events(

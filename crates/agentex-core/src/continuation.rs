@@ -63,8 +63,7 @@ pub struct Plan {
 pub enum Outcome {
     /// Its last turn ended by itself.
     Finished,
-    /// A turn failed, or its model never got the prompt: a hook blocked it,
-    /// say.
+    /// A turn failed, or a hook blocked its prompt, so nothing was done.
     Failed,
     /// The user stopped it.
     Stopped,

@@ -112,14 +112,15 @@ impl From<&str> for Prompt {
     }
 }
 
-/// Why a model didn't get a prompt ([`AgentEvent::PromptUntaken`]).
+/// Why a turn didn't finish ([`AgentEvent::FollowupUnfinished`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Untaken {
+pub enum Unfinished {
     /// A UserPromptSubmit hook blocked it.
     Blocked,
-    /// The user stopped the turn first.
+    /// The user stopped it.
     Stopped,
-    /// The turn couldn't start: its engine didn't, say.
+    /// It failed: its engine didn't start, say, or the API refused the
+    /// request.
     Failed,
 }
 
@@ -282,11 +283,12 @@ pub enum AgentEvent {
         text: String,
         guided: bool,
     },
-    /// The turn of `text`, sent with [`AgentEvent::FollowupSent`], ended
-    /// before its model got it: it isn't in the conversation.
-    PromptUntaken {
+    /// The turn of `text`, sent with [`AgentEvent::FollowupSent`], didn't
+    /// finish. Sent after its [`AgentEvent::TurnEnded`]; what the agent
+    /// answered until then came in the turn's events, if anything did.
+    FollowupUnfinished {
         text: String,
-        why: Untaken,
+        why: Unfinished,
     },
     /// The turn was cancelled or failed, so these messages were not sent;
     /// UIs give them back to the user.
@@ -403,8 +405,8 @@ pub struct Agent {
     pub(crate) retell_full_access: bool,
     /// The same for the local chat's rules; see [`Agent::local_news`].
     retell_local: bool,
-    /// Why the last prompt isn't in the conversation; `None` once it is.
-    pub(crate) untaken: Option<Untaken>,
+    /// Whether a UserPromptSubmit hook blocked the last prompt.
+    prompt_blocked: bool,
     /// Messages the user sent during the turn; they join it as guides.
     pub(crate) inbox: Option<Inbox>,
     /// The project's memory directory. Markdown writes there need no
@@ -523,7 +525,7 @@ impl Agent {
             update_reminder: None,
             retell_full_access: false,
             retell_local: false,
-            untaken: None,
+            prompt_blocked: false,
             inbox: None,
             memory: None,
             claude: None,
@@ -962,7 +964,7 @@ impl Agent {
             text: prompt,
             images,
         } = prompt.into();
-        self.untaken = Some(Untaken::Failed);
+        self.prompt_blocked = false;
         if let Some(r) = crate::keep_current::take_reminder_async(&self.cwd).await {
             self.update_reminder = Some(r);
         }
@@ -1030,7 +1032,7 @@ impl Agent {
             let _ = tx.send(AgentEvent::Notice(format!(
                 "Prompt blocked by a UserPromptSubmit hook: {reason}"
             )));
-            self.untaken = Some(Untaken::Blocked);
+            self.prompt_blocked = true;
             let _ = tx.send(AgentEvent::TurnEnded);
             return !cancel.is_cancelled();
         }
@@ -1092,7 +1094,6 @@ impl Agent {
             role: Role::User,
             content,
         });
-        self.untaken = None;
         let id = self.checkpoints.last().map_or(1, |c| c.id + 1);
         self.checkpoints
             .push(Checkpoint::new(id, &prompt, self.history.len() - 1));
@@ -1196,6 +1197,16 @@ impl Agent {
         self.retell_local = false;
         if let Some(text) = self.local_news(false, false) {
             self.add_reminder(text);
+        }
+    }
+
+    /// Why the prompt's turn that just ended didn't finish, if so.
+    fn unfinished(&self, ok: bool, token: &CancellationToken) -> Option<Unfinished> {
+        match (self.prompt_blocked, ok, token.is_cancelled()) {
+            (true, ..) => Some(Unfinished::Blocked),
+            (_, true, _) => None,
+            (.., true) => Some(Unfinished::Stopped),
+            (.., false) => Some(Unfinished::Failed),
         }
     }
 
@@ -3040,7 +3051,8 @@ impl SessionHandle {
                 // always sees work waiting or the loop working.
                 let _working = Working::start(working);
                 let mut next = first;
-                // Whether a prompt of this run never reached the model.
+                // Whether a hook blocked a prompt of this run: that turn
+                // ends without a failure, and nothing was done.
                 let mut missed = false;
                 loop {
                     // Closing drops what is still queued, even a turn that
@@ -3091,14 +3103,11 @@ impl SessionHandle {
                     let ok = match prompt {
                         Some(p) => {
                             let ok = agent.run_turn(p, ev_tx, &token).await;
-                            let untaken = agent.untaken.take();
-                            missed |= untaken.is_some();
-                            if let (Some(why), Some(text)) = (untaken, queued) {
-                                let why = match token.is_cancelled() {
-                                    true => Untaken::Stopped,
-                                    false => why,
-                                };
-                                let _ = ev_tx.send(AgentEvent::PromptUntaken { text, why });
+                            missed |= agent.prompt_blocked;
+                            if let Some(text) = queued
+                                && let Some(why) = agent.unfinished(ok, &token)
+                            {
+                                let _ = ev_tx.send(AgentEvent::FollowupUnfinished { text, why });
                             }
                             ok
                         }

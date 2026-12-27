@@ -19,7 +19,7 @@ use agentex_core::permissions::{self, Permissions};
 use agentex_core::plan::PlanReply;
 use agentex_core::{
     Agent, AgentEvent, Command, Decision, Followup, Mode, Prompt, ProviderConfig, Session,
-    SessionHandle, Untaken, session,
+    SessionHandle, Unfinished, session,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -446,7 +446,7 @@ fn describe(ev: &AgentEvent) -> Option<String> {
         AgentEvent::Todos(t) => format!("todos:{}", t.len()),
         AgentEvent::Compacted { .. } => "compacted".into(),
         AgentEvent::Checkpoint { .. } => return None,
-        AgentEvent::PromptUntaken { text, why } => format!("untaken:{why:?}:{text}"),
+        AgentEvent::FollowupUnfinished { text, why } => format!("unfinished:{why:?}:{text}"),
         AgentEvent::Rewound { report, .. } => format!("rewound:{report}"),
         AgentEvent::Forked { report, .. } => format!("forked:{report}"),
         AgentEvent::Retrying { .. } => "retrying".into(),
@@ -4628,20 +4628,24 @@ fn fake_claude(dir: &TempDir, script: &str) -> Agent {
     Agent::new(cfg, dir.path().to_path_buf())
 }
 
-/// A queued message is said to be sent when its turn starts; if the model
-/// never gets it, that is corrected.
+/// A queued message is said to be sent when its turn starts, and why, if
+/// that turn doesn't finish.
 #[tokio::test]
-async fn a_queued_message_the_model_never_gets_is_said_to_be_untaken() {
-    let untaken = async |agent: Agent| {
+async fn a_queued_message_whose_turn_does_not_finish_says_why() {
+    let ended = async |agent: Agent| {
+        let prompt = match agent.provider.api {
+            ApiKind::Codex => "refuse-start",
+            _ => "Merge main",
+        };
         let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
-        session.follow_up("Merge main".into(), Followup::Queue);
+        session.follow_up(prompt.into(), Followup::Queue);
         let mut sent = false;
         let wait = async {
             loop {
                 match rx.recv().await.unwrap() {
                     AgentEvent::FollowupSent { .. } => sent = true,
-                    AgentEvent::PromptUntaken { text, why } => {
-                        assert!(sent && text == "Merge main");
+                    AgentEvent::FollowupUnfinished { text, why } => {
+                        assert!(sent && text == prompt);
                         return Some(why);
                     }
                     // Taken: its answer comes.
@@ -4659,7 +4663,13 @@ async fn a_queued_message_the_model_never_gets_is_said_to_be_untaken() {
     let missing = dir.path().join("no-claude");
     let cfg = ProviderConfig::new("cc", ApiKind::ClaudeCode, missing.to_str().unwrap(), "opus");
     let broken = Agent::new(cfg, dir.path().to_path_buf());
-    assert_eq!(untaken(broken).await, Some(Untaken::Failed));
+    assert_eq!(ended(broken).await, Some(Unfinished::Failed));
+    // It starts, and ends before it answers.
+    let dies = fake_claude(&dir, "#!/bin/sh\nread -r line\nexit 1\n");
+    assert_eq!(ended(dies).await, Some(Unfinished::Failed));
+    // It refuses the prompt.
+    let codex = TempDir::new();
+    assert_eq!(ended(fake_codex(&codex)).await, Some(Unfinished::Failed));
     // A hook blocks it.
     let reply = || {
         Reply::Sse(openai(
@@ -4674,8 +4684,8 @@ async fn a_queued_message_the_model_never_gets_is_said_to_be_untaken() {
         r#"echo '{"decision":"block","reason":"no"}'"#,
     );
     let hooked = native().with_hooks(Hooks::from_hooks(vec![block]));
-    assert_eq!(untaken(hooked).await, Some(Untaken::Blocked));
-    assert_eq!(untaken(native()).await, None);
+    assert_eq!(ended(hooked).await, Some(Unfinished::Blocked));
+    assert_eq!(ended(native()).await, None);
 }
 
 #[tokio::test]
@@ -4966,6 +4976,33 @@ async fn cancelling_a_prompt_taken_back_with_no_turn_running_ends_at_once() {
     );
     let starts = std::fs::read_to_string(dir.path().join("starts.txt")).unwrap();
     assert_eq!(starts.lines().count(), 1, "claude was killed");
+}
+
+#[tokio::test]
+async fn a_queued_message_taken_back_by_a_stop_says_so() {
+    let dir = TempDir::new();
+    let agent = fake_claude(&dir, FAKE_CLAUDE_BACKGROUND);
+    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
+    session.send(Command::Prompt("stall".into()));
+    allowed_events(&mut rx, 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    session.follow_up("victim".into(), Followup::Queue);
+    let why = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match rx.recv().await.unwrap() {
+                AgentEvent::FollowupSent { .. } => {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    // Claude Code has it: it isn't one that wasn't sent.
+                    let sent = std::fs::read_to_string(dir.path().join("queued.txt"));
+                    assert!(sent.unwrap().contains("victim"));
+                    session.cancel();
+                }
+                AgentEvent::FollowupUnfinished { why, .. } => return why,
+                _ => {}
+            }
+        }
+    });
+    assert_eq!(why.await.unwrap(), Unfinished::Stopped);
 }
 
 async fn cancelling_a_queued_prompt_takes_it_back_on(script: &str) {
@@ -6711,6 +6748,7 @@ async fn codex_mcp_approvals() {
         ("status", "accept"),
         ("status_plan", "accept"),
         ("status_deny", "cancel"),
+        ("follow_up_deny", "cancel"),
         ("default", "decline"),
         ("edits", "decline"),
         ("plan", "decline"),
@@ -6740,14 +6778,14 @@ async fn codex_mcp_approvals() {
             "policy" => rules(&[], &[mcp], &[]),
             "local_deny" => rules(&[], &["start_worktree"], &[]),
             "status_deny" => rules(&[], &["project_status"], &[]),
+            "follow_up_deny" => rules(&[], &["follow_up_worktree"], &[]),
             "ask" => rules(&[mcp], &[], &[mcp]),
             "local_ask" => rules(&[], &[], &["start_worktree"]),
             _ => Permissions::default(),
         });
         agent.set_mode(match scenario {
-            "default" | "allow" | "deny" | "stop" | "dropped" | "status" | "status_deny" => {
-                Mode::Default
-            }
+            "default" | "allow" | "deny" | "stop" | "dropped" | "status" | "status_deny"
+            | "follow_up_deny" => Mode::Default,
             "edits" => Mode::AcceptEdits,
             "plan" | "status_plan" => Mode::Plan,
             _ => Mode::Bypass,

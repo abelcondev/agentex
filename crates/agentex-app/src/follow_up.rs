@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use agentex_core::Untaken;
+use agentex_core::Unfinished;
 use agentex_core::continuation::{Plan, Request as Awaited};
 use agentex_core::follow_up_worktree::{self as follow, Delivery, Request, State, Target};
 use serde::{Deserialize, Serialize};
@@ -64,8 +64,6 @@ pub(crate) struct Record {
     /// The user's message the call answers ([`Conversation::asked`]).
     #[serde(skip)]
     asked: Option<Instant>,
-    #[serde(skip)]
-    sent: Option<Instant>,
 }
 
 /// The deliveries the app knows, oldest first.
@@ -192,6 +190,38 @@ impl FollowUps {
         self.holds.insert(task.to_string(), Instant::now());
     }
 
+    /// Chat `from` goes on as session `to`, with its deliveries and the
+    /// user's stop.
+    pub(crate) fn forked(&mut self, from: &str, to: &str) {
+        self.carry_hold(from, to);
+        let mut moved = Vec::new();
+        for r in self.records.iter_mut().filter(|r| r.task == from) {
+            r.task = to.to_string();
+            moved.push(r.clone());
+        }
+        for r in moved {
+            self.save(&r);
+        }
+    }
+
+    /// The user's stop of chat `from` holds for `to`, which takes its place.
+    pub(crate) fn carry_hold(&mut self, from: &str, to: &str) {
+        if let Some(at) = self.holds.get(from).copied() {
+            self.holds.insert(to.to_string(), at);
+        }
+    }
+
+    /// Delivery `id` ended because the user stopped its chat, which holds
+    /// it. A stop already noted keeps its time: they may have asked for this
+    /// again since.
+    fn stopped(&mut self, id: &str) {
+        let Some(r) = self.get(id) else { return };
+        if !self.held(&r.task, r.asked) {
+            let task = r.task.clone();
+            self.hold(&task);
+        }
+    }
+
     /// Whether the user held chat `task` after `since`.
     fn held(&self, task: &str, since: Option<Instant>) -> bool {
         self.holds
@@ -201,16 +231,14 @@ impl FollowUps {
 
     /// The delivery `ask` would repeat: the same instruction to the same
     /// chat, still queued, or taken already for the same message of the
-    /// user. Asked again later, it is a new one, and so it is when they
-    /// stopped it and then said to send it.
+    /// user. Asked again later, it is a new one.
     fn repeated(&self, ask: &Ask, task: &str) -> Option<&Record> {
         self.records.iter().rev().find(|r| {
-            r.origin == ask.origin
-                && r.task == task
+            r.task == task
                 && r.instruction == ask.instruction
                 && match r.state {
                     State::Queued => true,
-                    State::Delivered => r.asked == ask.asked && !self.held(task, r.sent),
+                    State::Delivered => r.asked == ask.asked,
                     _ => false,
                 }
         })
@@ -241,13 +269,49 @@ struct Task {
 }
 
 impl Task {
+    /// The issue it is listed with, as everywhere in the app.
     fn issue(&self) -> Option<u64> {
-        sidebar::issue_number("", &self.branch).or_else(|| sidebar::issue_number(&self.title, ""))
+        sidebar::issue_number(&self.title, &self.branch)
+    }
+
+    /// The issues it may work on: one when that is sure. A branch ends with
+    /// its issue, and with a number more when that name was taken
+    /// (`login-12-2`).
+    fn issues(&self) -> Vec<u64> {
+        let mut found: Vec<u64> = if self.branch.contains('-') {
+            self.branch
+                .rsplit('-')
+                .map_while(|part| part.parse().ok().filter(|&n| n > 0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut from_title = Vec::new();
+        for rest in self.title.split('#').skip(1) {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(n) = digits.parse::<u64>()
+                && n > 0
+                && !from_title.contains(&n)
+            {
+                from_title.push(n);
+            }
+        }
+        if let [n] = from_title[..]
+            && found.contains(&n)
+        {
+            return vec![n];
+        }
+        for n in from_title {
+            if !found.contains(&n) {
+                found.push(n);
+            }
+        }
+        found
     }
 
     /// Whether what the call gives is true of this chat; `None` when it may
-    /// be: its branch names one issue and its title another, and nothing
-    /// else in the call tells.
+    /// be: its branch and title name several issues, and nothing else in the
+    /// call tells.
     fn fits(&self, target: &Target) -> Option<bool> {
         if target.task.as_ref().is_some_and(|t| *t != self.id)
             || target.branch.as_ref().is_some_and(|b| *b != self.branch)
@@ -257,30 +321,12 @@ impl Task {
         let Some(n) = target.issue else {
             return Some(true);
         };
-        let named = [
-            sidebar::issue_number("", &self.branch),
-            sidebar::issue_number(&self.title, ""),
-        ];
-        if !named.contains(&Some(n)) {
+        let issues = self.issues();
+        if !issues.contains(&n) {
             return Some(false);
         }
         let pinned = target.task.is_some() || target.branch.is_some();
-        (pinned || named.iter().flatten().all(|i| *i == n)).then_some(true)
-    }
-
-    /// Whether `text` says which task it is about, and it is this one.
-    fn named_in(&self, text: &str) -> bool {
-        let whole = |name: &str| {
-            text.match_indices(name).any(|(at, _)| {
-                let part = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '/');
-                !text[..at].ends_with(part) && !text[at + name.len()..].starts_with(part)
-            })
-        };
-        let title = self.title.trim();
-        self.issue().is_some_and(|n| whole(&format!("#{n}")))
-            || [self.id.as_str(), &self.branch, title]
-                .into_iter()
-                .any(|name| !name.is_empty() && whole(name))
+        (pinned || issues.len() == 1).then_some(true)
     }
 
     fn describe(&self) -> String {
@@ -325,7 +371,7 @@ fn describe(target: &Target) -> String {
 }
 
 const STOPPED: &str = "the user stopped Project chat, so nothing was sent";
-const HELD: &str = "the user stopped that chat, or removed a follow-up from its queue, after asking for this. Don't send it again unless they ask again";
+const HELD: &str = "the user stopped that chat, or removed a follow-up from its queue, after asking for this. Don't send it again unless they ask for it in a new message here; an answer on a card doesn't count";
 
 /// The delivery a follow_up_worktree call made, from its result.
 pub(crate) fn sent_by(item: &Item) -> Option<Delivery> {
@@ -370,19 +416,10 @@ impl AgentexApp {
         reply: FollowUpReply,
         cx: &mut Context<Self>,
     ) {
-        // Stopped since: the call is over.
-        let Some(origin) = self.conversations.get(&token).filter(|c| !c.stopping) else {
+        let Some(origin) = self.conversations.get(&token) else {
+            let _ = reply.send(Err(STOPPED.into()));
             return;
         };
-        // Without the user's words for what comes after it, nothing is sent.
-        if let Some(Err(e)) = request
-            .then
-            .as_ref()
-            .map(|t| self.check_plan(token, t, None))
-        {
-            let _ = reply.send(Err(e));
-            return;
-        }
         let ask = Ask {
             token,
             called: Instant::now(),
@@ -392,6 +429,16 @@ impl AgentexApp {
             instruction: request.instruction,
             then: request.then,
         };
+        // Stopped since: the call is over.
+        if self.follow_up_over(&ask, &reply) {
+            let _ = reply.send(Err(STOPPED.into()));
+            return;
+        }
+        // Without the user's words for what comes after it, nothing is sent.
+        if let Some(Err(e)) = ask.then.as_ref().map(|t| self.check_plan(token, t, None)) {
+            let _ = reply.send(Err(e));
+            return;
+        }
         let found = self
             .follow_up_target(&ask.cwd, &request.target)
             .and_then(|task| {
@@ -480,17 +527,11 @@ impl AgentexApp {
     /// that the user doesn't want it any more.
     fn follow_up_known(&self, ask: &Ask, task: &Task) -> Result<Option<Delivery>, String> {
         let stopping = self.conversation(&task.id).is_some_and(|c| c.stopping);
-        // The user's last word on it: the message, or an answer since to a
-        // card about this task. Another card's says nothing of it.
-        let answered = self.conversations.get(&ask.token).and_then(|c| {
-            let about = |(at, text): &(Instant, String)| task.named_in(text).then_some(*at);
-            c.answered.iter().filter_map(about).max()
-        });
-        if stopping || self.follow_ups.held(&task.id, ask.asked.max(answered)) {
+        if stopping || self.follow_ups.held(&task.id, ask.asked) {
             return Err(HELD.into());
         }
         if let Some(known) = self.follow_ups.repeated(ask, &task.id) {
-            return Ok(Some(self.delivery(known, task, true)));
+            return Ok(Some(self.delivery(&ask.origin, known, task, true)));
         }
         if ask.then.is_some() {
             let store = &self.continuations.store;
@@ -501,8 +542,9 @@ impl AgentexApp {
         Ok(None)
     }
 
-    /// `record` as the call's answer.
-    fn delivery(&self, record: &Record, task: &Task, duplicate: bool) -> Delivery {
+    /// `record` as the answer to a call of chat `origin`, which may not be
+    /// the one that sent it: that one was cleared or forked.
+    fn delivery(&self, origin: &str, record: &Record, task: &Task, duplicate: bool) -> Delivery {
         let waiting_on = self
             .status_at(&task.id, Some(&task.cwd))
             .filter(|s| matches!(s, Status::Question | Status::Plan))
@@ -522,7 +564,7 @@ impl AgentexApp {
             continuation: self
                 .continuations
                 .store
-                .pending_after(&record.origin, &task.id)
+                .pending_after(origin, &task.id)
                 .map(|c| c.id.clone()),
         }
     }
@@ -530,16 +572,23 @@ impl AgentexApp {
     /// Whether `ask` ended before it was sent. An engine's call can outlive
     /// the turn that made it, so its closed reply isn't enough.
     fn follow_up_over(&self, ask: &Ask, reply: &FollowUpReply) -> bool {
-        reply.is_closed() || self.call_over(ask.token, &ask.origin, ask.called)
+        reply.is_closed() || self.call_over(ask.token, &ask.origin, ask.asked, ask.called)
     }
 
-    /// Whether chat `origin`, on conversation `token`, was stopped or left
-    /// since it `called`.
-    pub(crate) fn call_over(&self, token: u64, origin: &str, called: Instant) -> bool {
+    /// Whether what chat `origin`, on conversation `token`, `called` for is
+    /// over: its turn ended, or the user stopped or left the chat since they
+    /// `asked`.
+    pub(crate) fn call_over(
+        &self,
+        token: u64,
+        origin: &str,
+        asked: Option<Instant>,
+        called: Instant,
+    ) -> bool {
         self.conversations
             .get(&token)
-            .is_none_or(|c| c.stopping || c.session_id != origin)
-            || self.follow_ups.held(origin, Some(called))
+            .is_none_or(|c| !c.running || c.stopping || c.session_id != origin)
+            || self.follow_ups.held(origin, asked.or(Some(called)))
     }
 
     /// Reads chat `id`'s saved session and parks it, then delivers `ask`.
@@ -598,8 +647,12 @@ impl AgentexApp {
     /// Opens a saved chat without showing it, as it was left: its model,
     /// mode, conversation and unsent draft.
     fn park_saved(&mut self, saved: Session, cx: &mut Context<Self>) -> Result<(), String> {
-        let provider = self
-            .config
+        // As for a new worktree chat: the file may have changed.
+        let config = Config::load()
+            .ok()
+            .filter(|c| c.provider(Some(&saved.provider)).is_ok())
+            .unwrap_or_else(|| self.config.clone());
+        let provider = config
             .provider(Some(&saved.provider))
             .map_err(|_| {
                 format!(
@@ -607,7 +660,7 @@ impl AgentexApp {
                     saved.provider
                 )
             })?;
-        let provider = slash::resumed_provider(&self.config, &saved, &provider);
+        let provider = slash::resumed_provider(&config, &saved, &provider);
         let agent = Agent::resume(saved, provider.clone());
         let items = items_from_history(&agent.history, &agent.checkpoint_marks(), &agent.cwd, cx);
         let (todos, usage, context_tokens) =
@@ -656,7 +709,6 @@ impl AgentexApp {
             updated_at: now,
             instruction: ask.instruction.clone(),
             asked: ask.asked,
-            sent: Some(Instant::now()),
         };
         // As for a message of the user's: not while main is merged into the
         // branch.
@@ -685,9 +737,10 @@ impl AgentexApp {
             let names = (record.issue, record.branch.as_str());
             self.register_continuation(ask.token, then, &task.id, names, request);
         }
-        let answer = self.delivery(&record, task, false);
+        let answer = self.delivery(&ask.origin, &record, task, false);
         self.follow_ups.add(record);
         let _ = reply.send(Ok(answer));
+        self.unhide_project(&task.cwd, cx);
         self.refresh_sessions(cx);
         cx.notify();
     }
@@ -715,17 +768,23 @@ impl AgentexApp {
         }
     }
 
-    /// A message's turn ended before its model had it: a follow-up wasn't
-    /// delivered after all.
-    pub(crate) fn follow_up_untaken(&mut self, text: &str, why: Untaken) {
-        let state = match why {
-            Untaken::Blocked => State::Blocked,
-            Untaken::Stopped => State::Stopped,
-            Untaken::Failed => State::Failed,
+    /// The turn of a message of conversation `token` didn't finish: with no
+    /// answer at all, no agent has taken a follow-up.
+    pub(crate) fn follow_up_unfinished(&mut self, token: u64, text: &str, why: Unfinished) {
+        let Some((id, _)) = follow::parse_message(text) else {
+            return;
         };
-        if let Some((id, _)) = follow::parse_message(text) {
-            self.follow_ups.change(id, State::Delivered, state);
+        if why == Unfinished::Stopped {
+            self.follow_ups.stopped(id);
         }
+        if self.conversations.get(&token).is_some_and(|c| c.answering) {
+            return;
+        }
+        let state = match why {
+            Unfinished::Blocked => State::Blocked,
+            Unfinished::Stopped | Unfinished::Failed => State::Unanswered,
+        };
+        self.follow_ups.change(id, State::Delivered, state);
     }
 
     /// A message of conversation `token` was given back unsent, because its
@@ -739,8 +798,6 @@ impl AgentexApp {
             return true;
         };
         let deleting = self.ending.contains(&conv.cwd);
-        // The stop held the chat from when the user asked for it: they may
-        // have asked for this again since.
         let state = if conv.stopping || deleting {
             State::Stopped
         } else {
@@ -750,6 +807,9 @@ impl AgentexApp {
             "Follow-up from Project chat. {}.\n{instruction}",
             state.label()
         )));
+        if state == State::Stopped {
+            self.follow_ups.stopped(id);
+        }
         self.follow_ups.settle(id, state);
         true
     }
@@ -770,10 +830,7 @@ impl AgentexApp {
             Some(id) => {
                 conv.asked_queued.insert(id, now);
             }
-            None => {
-                conv.asked = Some(now);
-                conv.answered.clear();
-            }
+            None => conv.asked = Some(now),
         }
         let id = conv.session_id.clone();
         self.continuations.store.user_wrote(&id);
@@ -805,15 +862,17 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = style::palette(cx);
-        let live = self.workspace.is_saved(&sent.task);
-        let id = sent.task.clone();
+        let record = self.follow_ups.get(&sent.delivery_id);
+        // The chat may go on as a fork since.
+        let id = record.map_or(&sent.task, |r| &r.task).clone();
+        let live = self.workspace.is_saved(&id);
         let name = if sent.title.is_empty() {
             sent.branch.clone()
         } else {
             sent.title.clone()
         };
         // An old one may not be on record any more: then nothing is claimed.
-        let state = self.follow_ups.get(&sent.delivery_id).map(|r| r.state);
+        let state = record.map(|r| r.state);
         v_flex()
             .id(("follow-up-card", ix))
             .w_full()
@@ -882,7 +941,8 @@ impl AgentexApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        FollowUps, MAX_RECORDS, Miss, PathBuf, Record, State, Target, Task, pick, read, session,
+        FollowUps, Instant, MAX_RECORDS, Miss, PathBuf, Record, State, Target, Task, pick, read,
+        session,
     };
 
     fn task(id: &str, title: &str, branch: &str) -> Task {
@@ -909,6 +969,10 @@ mod tests {
             task("c", "Like #12, but for docs", "docs-14"),
             task("d", "One try", "twice-15"),
             task("e", "Another try", "again-15"),
+            // The branch's name was taken.
+            task("g", "Fix the cache (#17)", "cache-17-2"),
+            task("h", "No number", "menu-18-3"),
+            task("i", "Port #19 to #20", "port-20"),
         ];
         let old = [task("f", "Old", "old-16")];
         let by = |t: &Target| pick(t, &tasks, &old).map(|t| t.id.as_str());
@@ -917,6 +981,13 @@ mod tests {
         assert_eq!(by(&issue(12)), Err(Miss::Several));
         assert_eq!(by(&issue(14)), Err(Miss::Several));
         assert_eq!(by(&issue(15)), Err(Miss::Several));
+        assert_eq!(by(&issue(17)), Ok("g"));
+        assert_eq!(tasks[5].issue(), Some(17));
+        assert_eq!(by(&issue(2)), Err(Miss::Unknown));
+        assert_eq!(by(&issue(18)), Err(Miss::Several));
+        assert_eq!(by(&issue(3)), Err(Miss::Several));
+        assert_eq!(by(&issue(19)), Err(Miss::Several));
+        assert_eq!(by(&issue(20)), Err(Miss::Several));
         assert_eq!(by(&issue(16)), Err(Miss::Archived));
         assert_eq!(by(&issue(99)), Err(Miss::Unknown));
         let branch = |b: &str| Target {
@@ -951,7 +1022,6 @@ mod tests {
             updated_at: 1,
             instruction: "private words".into(),
             asked: None,
-            sent: None,
         };
         let mut all = FollowUps::load_from(file.clone());
         for id in ["a", "b", "c"] {
@@ -969,6 +1039,16 @@ mod tests {
         assert_eq!(state(&again, "b"), State::Removed);
         assert_eq!(state(&again, "c"), State::Closed);
         assert_eq!(again.last_to("t").unwrap().id, "c");
+
+        // A chat that is forked takes them along, and the user's stop.
+        again.hold("t");
+        again.forked("t", "t2");
+        assert!(again.held("t2", None) && again.last_to("t").is_none());
+        assert_eq!(read(&file).last().unwrap().task, "t2");
+        // A stop noted already keeps its time.
+        let asked = Some(Instant::now());
+        again.stopped("c");
+        assert!(!again.held("t2", asked));
 
         for n in 0..MAX_RECORDS {
             again.add(record(&n.to_string()));
