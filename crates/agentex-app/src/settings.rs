@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use agentex_core::{
     Config, Mode, ProviderConfig,
-    config::{self, Appearance, Sounds},
+    config::{self, ApiKind, Appearance, Sounds},
     hooks::{Hook, Hooks},
     mcp::{Mcp, ServerConfig, ServerState},
     memory,
@@ -159,6 +159,11 @@ impl Section {
 pub enum SettingsEvent {
     /// A provider was saved: switch to it.
     Use(ProviderConfig),
+    /// Whether an engine is signed in was checked.
+    EngineChecked {
+        api: ApiKind,
+        signed_in: bool,
+    },
     /// The mode new sessions start in was saved.
     DefaultMode(Mode),
     /// The saved permission rules changed.
@@ -273,7 +278,10 @@ impl SettingsView {
             .collect();
         let providers = cx.new(|cx| ProvidersPage::new(rt.clone(), config, current, window, cx));
         let sub = cx.subscribe(&providers, |_, _, ev: &ProvidersEvent, cx| match ev {
-            ProvidersEvent::Use(p) => cx.emit(SettingsEvent::Use(p.clone())),
+            ProvidersEvent::Use(p) => cx.emit(SettingsEvent::Use((**p).clone())),
+            &ProvidersEvent::Checked { api, signed_in } => {
+                cx.emit(SettingsEvent::EngineChecked { api, signed_in })
+            }
         });
         let updater_sub = cx.observe(&updater, |_, _, cx| cx.notify());
         let rule_input = cx.new(|cx| {

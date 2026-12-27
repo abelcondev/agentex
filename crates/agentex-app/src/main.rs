@@ -38,6 +38,7 @@ mod terminal;
 mod titles;
 mod transcript;
 mod update;
+mod usage;
 mod workspace;
 mod worktree;
 mod worktree_chat;
@@ -338,6 +339,8 @@ struct AgentexApp {
     status_card_id: u64,
     next_token: u64,
     idle_seq: u64,
+    /// How much of each subscription is used.
+    usage: usage::Usage,
     /// Finds and installs new releases; Settings › About shares it.
     updater: Entity<update::Updater>,
     /// Notification inbox, unread marks, attention tracking, PR cache, and sounds.
@@ -382,6 +385,7 @@ impl AgentexApp {
         );
         input.update(cx, |s, cx| s.focus(window, cx));
 
+        let usage = usage::Usage::default();
         let mcp = Mcp::start(&rt, &config.mcp_servers, &cwd);
         let (permissions, rules_error) = load_permissions(&cwd);
         let (hooks, hooks_error) = load_hooks(&cwd);
@@ -393,6 +397,7 @@ impl AgentexApp {
             .with_mcp(mcp.clone())
             .with_web_search(config.web_search.clone())
             .with_memory(config.memory)
+            .with_usage(usage.board.clone())
             .with_permissions(permissions)
             .with_hooks(hooks);
         let session_id = agent.session_id.clone();
@@ -472,6 +477,7 @@ impl AgentexApp {
             transcript_view: transcript::TranscriptView::new(cx),
             next_token: 1,
             idle_seq: 0,
+            usage,
             updater,
             notifications: Default::default(),
             main_sync: Default::default(),
@@ -507,6 +513,7 @@ impl AgentexApp {
         this.watch_subagents(cx);
         this.watch_activity(cx);
         this.watch_prs(cx);
+        this.watch_usage(cx);
         let deferred = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             let _ = deferred.update(cx, |this, cx| this.refresh_git_header(cx));
@@ -677,6 +684,7 @@ impl AgentexApp {
             .with_mcp(mcp.clone())
             .with_web_search(self.config.web_search.clone())
             .with_memory(self.config.memory)
+            .with_usage(self.usage.board.clone())
             .with_permissions(permissions)
             .with_hooks(hooks);
         let mut items =
@@ -1739,6 +1747,9 @@ impl AgentexApp {
             }
             AgentEvent::TurnEnded => {
                 self.note_turn(token, false);
+                if let Some(provider) = self.conversations.get(&token).map(|c| c.provider.clone()) {
+                    self.usage_after_turn(&provider, cx);
+                }
                 // The agent may have merged main and resolved a conflict:
                 // read before the restate below, so no stale "Blocked".
                 self.recheck_main_trouble_after_turn(token, cx);
@@ -1967,6 +1978,9 @@ impl AgentexApp {
                         let p = p.clone().with_effort_of(&this.conv().provider);
                         this.conv_mut().provider = p.clone();
                         this.conv().session.send(Command::SetProvider(p));
+                    }
+                    &SettingsEvent::EngineChecked { api, signed_in } => {
+                        this.usage_login_checked(api, signed_in, cx)
                     }
                     SettingsEvent::DefaultMode(m) => this.config.default_mode = *m,
                     SettingsEvent::Permissions(p) => {

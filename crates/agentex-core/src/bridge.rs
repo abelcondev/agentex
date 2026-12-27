@@ -425,6 +425,7 @@ mod tests {
                         effort: None,
                         reason,
                         continuation: None,
+                        warning: None,
                     }));
                 }
             }
