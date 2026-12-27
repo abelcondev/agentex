@@ -490,8 +490,17 @@ fn an_open_pr_stays_until_merged_or_closed(cx: &mut TestAppContext) {
 
     // A click on the number opens the pull request, not the chat.
     t.click("worktrees-header", cx);
+    let keys = |cx: &mut VisualTestContext| {
+        t.app.update_in(cx, |app, window, cx| {
+            app.input.read(cx).focus_handle(cx).is_focused(window)
+        })
+    };
+    t.app.update_in(cx, |app, window, cx| {
+        app.input.update(cx, |input, cx| input.focus(window, cx))
+    });
     let selector = format!("worktree-pr-{}", a.tasks[1]);
     t.click(selector.leak(), cx);
+    assert!(keys(cx), "the keys stay in the prompt");
     assert_eq!(
         cx.opened_url().as_deref(),
         Some("https://github.com/o/r/pull/471")

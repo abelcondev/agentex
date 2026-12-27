@@ -130,6 +130,8 @@ fn state(s: Signals, pr: Option<&Pr>) -> Option<(State, bool)> {
             Some(Status::Plan) => Some(State::Plan),
             Some(Status::Blocked) => Some(blocked()),
             Some(Status::Done) => Some(State::Finished),
+            // A turn that ended after its pull request was merged.
+            Some(Status::Merged) if s.unread == Some(Status::Done) => Some(State::Finished),
             // Green checks speak for themselves, and what works again has
             // left its last news behind.
             Some(Status::PrReady | Status::Working | Status::Merged) | None => None,
@@ -643,7 +645,9 @@ impl WorktreesPanel {
                     move || format!("worktree-pr-{id}")
                 })
                 .when(!url.is_empty(), |d| {
-                    d.focusable()
+                    // A click leaves the keys in the prompt.
+                    d.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                        .focusable()
                         .tab_stop(true)
                         .focus_visible(|d| d.text_color(hover))
                         .hover(|d| d.text_color(hover))
@@ -786,8 +790,8 @@ mod tests {
             (TurnEnd::Failed, Status::Blocked, State::Failed),
             (TurnEnd::Done, Status::Done, State::Finished),
         ] {
-            assert_eq!(says(ended(end, Some(status)), None), Some((new, true)));
             for pr in [None, Some(Merged), Some(Closed)] {
+                assert_eq!(says(ended(end, Some(status)), pr), Some((new, true)));
                 assert_eq!(says(ended(end, None), pr), None, "{end:?} {pr:?}");
             }
         }
@@ -812,6 +816,11 @@ mod tests {
             ..Signals::default()
         };
         assert_eq!(says(green, Some(Ready)), Some((State::Ready, false)));
+        let merged = Signals {
+            unread: Some(Status::PrReady),
+            ..Signals::default()
+        };
+        assert_eq!(says(merged, Some(Merged)), None);
         // Back at work, its last news is old.
         let again = Signals {
             running: true,

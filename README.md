@@ -457,8 +457,8 @@ An ember dot marks what is new: a question, a plan, a permission request, a
 failure or a finished turn you haven't seen. It is the sidebar's unread mark,
 so opening the chat clears both. After that, a task waiting for your answer
 stays listed until you give it, and one with an open PR until the PR is merged
-or closed; a last reply that only asks something gives way to a PR that is
-ready. The others leave the card and stay in the sidebar, and with nothing to
+or closed. A last reply that only asks something, once seen, gives way to a PR
+that is ready, merged or closed. The others leave the card and stay in the sidebar, and with nothing to
 list there is no card. Seeing a task never answers or approves anything.
 
 The card uses what the app already knows, so it is as fresh as the PR reads
