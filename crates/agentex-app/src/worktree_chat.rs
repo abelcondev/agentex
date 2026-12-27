@@ -20,6 +20,7 @@ use super::*;
 use crate::cards;
 use crate::icons::Lucide;
 use crate::transcript::Item;
+use crate::worktree::IssueKey;
 
 /// Where a call waits to hear of the worktree chat it asked for.
 pub(crate) type StartReply = oneshot::Sender<Result<Started, String>>;
@@ -82,6 +83,66 @@ fn read_title(json: &[u8]) -> Option<String> {
 }
 
 impl AgentexApp {
+    fn existing_issue_chat(&self, key: &IssueKey) -> Option<Started> {
+        self.issue_worktree_at(&key.project, key.number)
+            .map(|(session_id, path, branch)| {
+                let (model, effort) = self.session_model(&session_id);
+                Started {
+                    issue: key.number,
+                    title: String::new(),
+                    branch,
+                    path,
+                    session_id,
+                    existing: true,
+                    model,
+                    effort,
+                    reason: None,
+                    continuation: None,
+                }
+            })
+    }
+
+    /// Only the request that reserved the issue sends a prompt. Everyone
+    /// else gets the same chat (or the same creation error).
+    pub(crate) fn finish_issue_start(&mut self, key: &IssueKey, result: Result<(), String>) {
+        let Some(waiting) = self.issue_starts.remove(key).filter(|w| !w.is_empty()) else {
+            return;
+        };
+        let result = result.and_then(|()| {
+            self.existing_issue_chat(key)
+                .ok_or_else(|| "The issue chat did not start.".to_owned())
+        });
+        for reply in waiting {
+            let _ = reply.send(result.clone());
+        }
+    }
+
+    /// The Issues pane joined an in-flight tool call. Open the chat only
+    /// if the user hasn't switched away in the meantime.
+    pub(crate) fn join_issue_start(&mut self, key: &IssueKey, cx: &mut Context<Self>) -> bool {
+        let Some(waiting) = self.issue_starts.get_mut(key) else {
+            return false;
+        };
+        let (reply, answer) = oneshot::channel();
+        waiting.push(reply);
+        let token = self.active;
+        cx.spawn(async move |this, cx| {
+            if let Ok(result) = answer.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.is_active(token) {
+                        match result {
+                            Ok(chat) => this.open_from_list(&chat.session_id, cx),
+                            Err(error) => this.conv_mut().items.push(Item::Error(error)),
+                        }
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+        true
+    }
+
     /// Answers a start_worktree call of conversation `token`: the worktree
     /// chat of issue `issue` in that conversation's project, found or started
     /// with `prompt`, on the `model` and `effort` the call names (else the
@@ -131,38 +192,29 @@ impl AgentexApp {
         }
         let (project, key) = self.chat_project_for(&cwd);
         // One agent per worktree: the issue's, if it has one.
-        let existing = self
-            .issue_worktree_at(&key, issue)
-            .map(|(session_id, path, branch)| {
-                let (model, effort) = self.session_model(&session_id);
-                Started {
-                    issue,
-                    title: String::new(),
-                    branch,
-                    path,
-                    session_id,
-                    existing: true,
-                    model,
-                    effort,
-                    reason: None,
-                    continuation: None,
-                }
-            });
+        let slot = IssueKey {
+            project: key,
+            number: issue,
+        };
+        let existing = self.existing_issue_chat(&slot);
         let Some((prompt, reply)) = first_message(issue, prompt, existing, reply) else {
             return;
         };
         // Being made for an earlier call: this one hears of it too.
-        let slot = (key, issue);
         if let Some(waiting) = self.issue_starts.get_mut(&slot) {
             waiting.push(reply);
             return;
         }
-        self.issue_starts.insert(slot.clone(), vec![reply]);
+        self.issue_starts.insert(slot.clone(), Vec::new());
+        #[cfg(test)]
+        let gh = self.side.issues.mock_gh.clone().expect("supply a fake gh");
+        #[cfg(not(test))]
+        let gh = issues::gh;
         let dir = project.clone();
         let named = cx.background_executor().spawn(async move {
             // The issue must exist: its title names the branch.
             let n = issue.to_string();
-            let json = issues::gh(
+            let json = gh(
                 &dir,
                 &issues::args(&["issue", "view", &n, "--json", "title"]),
             )
@@ -176,77 +228,66 @@ impl AgentexApp {
                     // The app has one window; an empty origin is asked about
                     // there, whichever chat is open.
                     let window = cx.update(|cx| cx.windows().first().copied());
-                    crate::publish::make_worktree(project, branch, window, |_, _| true, cx)
-                        .await
-                        .map(|made| (made, title))
-                        .map_err(for_the_model)
+                    crate::publish::make_worktree(
+                        project,
+                        branch,
+                        Some(slot.clone()),
+                        window,
+                        |_, _| true,
+                        cx,
+                    )
+                    .await
+                    .map(|made| (made, title))
+                    .map_err(for_the_model)
                 }
                 Err(e) => Err(e),
             };
             let _ = this.update(cx, |this, cx| {
-                let mut waiting = this
-                    .issue_starts
-                    .remove(&slot)
-                    .unwrap_or_default()
-                    .into_iter();
-                match made {
-                    Ok((made, title)) => {
-                        let mut notice = format!(
-                            "Working in {} on the new branch {}, from {}.",
-                            sidebar::folder_name(&made.path),
-                            made.branch,
-                            made.base
-                        );
-                        if let Some(note) = &made.note {
-                            notice = format!("{notice} {note}");
-                        }
-                        let model = Some(model_display_name(&provider, &provider.model));
-                        let effort = provider.effort.clone();
-                        let session_id =
-                            this.start_parked(made.path.clone(), provider, prompt, notice, cx);
-                        // Unless the turn that asked was stopped meanwhile.
-                        let asks = waiting.as_slice().first().is_some_and(|w| !w.is_closed())
-                            && !this.call_over(token, &origin, asked, called);
-                        let continuation = then.filter(|_| asks).and_then(|plan| {
-                            let task = (Some(issue), made.branch.as_str());
+                let result = made.map(|(made, title)| {
+                    this.workspace.add_issue_task(&made, &slot);
+                    let mut notice = format!(
+                        "Working in {} on the new branch {}, from {}.",
+                        sidebar::folder_name(&made.path),
+                        made.branch,
+                        made.base
+                    );
+                    if let Some(note) = &made.note {
+                        notice = format!("{notice} {note}");
+                    }
+                    let model = Some(model_display_name(&provider, &provider.model));
+                    let effort = provider.effort.clone();
+                    let session_id =
+                        this.start_parked(made.path.clone(), provider, prompt, notice, cx);
+                    // Only the call that sent the prompt may continue, and
+                    // only if its turn is still asking for the result.
+                    let continuation = then
+                        .filter(|_| {
+                            !reply.is_closed() && !this.call_over(token, &origin, asked, called)
+                        })
+                        .and_then(|plan| {
                             this.register_continuation(
                                 token,
                                 plan,
                                 &session_id,
-                                task,
+                                (Some(slot.number), &made.branch),
                                 Request::Running,
                             )
                         });
-                        let started = Started {
-                            issue,
-                            title,
-                            branch: made.branch,
-                            path: made.path,
-                            session_id,
-                            existing: false,
-                            model,
-                            effort,
-                            reason,
-                            continuation,
-                        };
-                        if let Some(first) = waiting.next() {
-                            let _ = first.send(Ok(started.clone()));
-                        }
-                        for w in waiting {
-                            let _ = w.send(Ok(Started {
-                                existing: true,
-                                reason: None,
-                                continuation: None,
-                                ..started.clone()
-                            }));
-                        }
+                    Started {
+                        issue,
+                        title,
+                        branch: made.branch,
+                        path: made.path,
+                        session_id,
+                        existing: false,
+                        model,
+                        effort,
+                        reason,
+                        continuation,
                     }
-                    Err(e) => {
-                        for w in waiting {
-                            let _ = w.send(Err(e.clone()));
-                        }
-                    }
-                }
+                });
+                this.finish_issue_start(&slot, result.as_ref().map(|_| ()).map_err(Clone::clone));
+                let _ = reply.send(result);
                 cx.notify();
             });
         })

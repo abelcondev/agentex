@@ -155,6 +155,15 @@ impl Workspace {
 
     // ---- worktrees & project identity --------------------------------------
 
+    pub(crate) fn add_issue_task(
+        &mut self,
+        made: &agentex_core::worktree::Created,
+        issue: &worktree::IssueKey,
+    ) {
+        Arc::make_mut(&mut self.worktrees).add_task(made, issue);
+        self.revision += 1;
+    }
+
     pub(crate) fn worktrees(&self) -> &WorktreeMap {
         &self.worktrees
     }

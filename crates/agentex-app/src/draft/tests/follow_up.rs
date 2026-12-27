@@ -143,6 +143,54 @@ impl Fixture {
 }
 
 #[gpui_kit::test]
+fn follow_ups_use_the_recorded_issue_even_after_a_rename(cx: &mut TestAppContext) {
+    use crate::worktree::{IssueKey, TaskSource, path_key};
+
+    let (t, cx) = Fixture::open(cx);
+    let a = Project::new(
+        &t.home,
+        &["renamed-99", "other-13-2", "legacy-12", "notes-14"],
+    );
+    let project = path_key(&a.main);
+    for (index, number, title) in [(0, 12, "Depends on #13"), (1, 13, "See #12")] {
+        let mut saved = session::Session::load(&a.tasks[index]).unwrap();
+        TaskSource::Issue(IssueKey {
+            project: project.clone(),
+            number,
+        })
+        .record(&saved.cwd)
+        .unwrap();
+        saved.title = title.into();
+        saved.custom_title = Some(title.into());
+        saved.save().unwrap();
+    }
+    TaskSource::Prompt
+        .record(&session::Session::load(&a.tasks[3]).unwrap().cwd)
+        .unwrap();
+    t.list(&[&a], cx);
+    let rt = frozen();
+    let (first, _first_events) = t.busy(&a.tasks[0], &rt, cx);
+    let (second, _second_events) = t.busy(&a.tasks[1], &rt, cx);
+    let local = t.local(&a, cx);
+    for n in [99, 2, 14] {
+        assert!(t.send(local, issue(n), "Wrong branch suffix", cx).is_err());
+    }
+    let mismatch = Target {
+        issue: Some(13),
+        ..chat(&a.tasks[0])
+    };
+    assert!(t.send(local, mismatch, "Wrong task", cx).is_err());
+    for (number, token, id) in [(12, first, &a.tasks[0]), (13, second, &a.tasks[1])] {
+        let sent = t.send(local, issue(number), "Update tests", cx).unwrap();
+        assert_eq!((&sent.task, sent.issue), (id, Some(number)));
+        assert_eq!(
+            t.queue(token, cx),
+            [follow::message(&sent.delivery_id, "Update tests")]
+        );
+    }
+}
+
+#[gpui_kit::test]
 fn a_busy_chat_queues_it_and_what_it_waits_on_stays(cx: &mut TestAppContext) {
     let (t, cx) = Fixture::open(cx);
     let a = Project::new(&t.home, &["login-12", "cache-13"]);

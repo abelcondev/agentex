@@ -138,7 +138,11 @@ Asked to work on an issue ("work on #12"), Project chat's agent hands it
 off with its `start_worktree` tool: the app makes a worktree on the issue's
 branch and starts a chat there with the prompt the agent wrote, as the
 Issues pane's "Work on it in a worktree" does, or finds the issue's
-worktree if it has one (never two agents in one worktree). Asked for a change
+worktree if it has one (never two agents in one worktree). The app records
+the project and issue number in the worktree's local Git metadata. Renaming
+the chat or mentioning a dependency like #13 leaves it linked to #12.
+
+Asked for a change
 with no issue, it proposes one, files it once the user agrees, and hands it
 off the same way. Of the strong models you have enabled (the newest Claude
 Opus, GPT Astra and Gemini Neon), the agent picks the one that suits the task,
