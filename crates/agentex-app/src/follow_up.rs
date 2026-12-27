@@ -275,16 +275,33 @@ impl Task {
     /// its issue, and with a number more when that name was taken
     /// (`login-12-2`).
     fn issues(&self) -> Vec<u64> {
-        let mut found: Vec<u64> = self
-            .branch
-            .rsplit('-')
-            .map_while(|part| part.parse().ok())
-            .collect();
-        if let Some(n) = sidebar::issue_number(&self.title, "") {
-            if found.contains(&n) {
-                return vec![n];
+        let mut found: Vec<u64> = if self.branch.contains('-') {
+            self.branch
+                .rsplit('-')
+                .map_while(|part| part.parse().ok().filter(|&n| n > 0))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut from_title = Vec::new();
+        for rest in self.title.split('#').skip(1) {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(n) = digits.parse::<u64>()
+                && n > 0
+                && !from_title.contains(&n)
+            {
+                from_title.push(n);
             }
-            found.push(n);
+        }
+        if let [n] = from_title[..]
+            && found.contains(&n)
+        {
+            return vec![n];
+        }
+        for n in from_title {
+            if !found.contains(&n) {
+                found.push(n);
+            }
         }
         found
     }
@@ -396,8 +413,8 @@ impl AgentexApp {
         reply: FollowUpReply,
         cx: &mut Context<Self>,
     ) {
-        // Stopped since: the call is over.
-        let Some(origin) = self.conversations.get(&token).filter(|c| !c.stopping) else {
+        let Some(origin) = self.conversations.get(&token) else {
+            let _ = reply.send(Err(STOPPED.into()));
             return;
         };
         let ask = Ask {
@@ -408,6 +425,11 @@ impl AgentexApp {
             asked: origin.asked,
             instruction: request.instruction,
         };
+        // Stopped since: the call is over.
+        if self.follow_up_over(&ask, &reply) {
+            let _ = reply.send(Err(STOPPED.into()));
+            return;
+        }
         let found = self
             .follow_up_target(&ask.cwd, &request.target)
             .and_then(|task| {
@@ -531,8 +553,10 @@ impl AgentexApp {
             || self
                 .conversations
                 .get(&ask.token)
-                .is_none_or(|c| c.stopping || c.session_id != ask.origin)
-            || self.follow_ups.held(&ask.origin, Some(ask.called))
+                .is_none_or(|c| !c.running || c.stopping || c.session_id != ask.origin)
+            || self
+                .follow_ups
+                .held(&ask.origin, ask.asked.or(Some(ask.called)))
     }
 
     /// Reads chat `id`'s saved session and parks it, then delivers `ask`.
@@ -678,6 +702,7 @@ impl AgentexApp {
         conv.pending_attachments.push((pending.id, draft));
         self.follow_ups.add(record);
         let _ = reply.send(Ok(answer));
+        self.unhide_project(&task.cwd, cx);
         self.refresh_sessions(cx);
         cx.notify();
     }
@@ -708,6 +733,12 @@ impl AgentexApp {
     /// The turn of a message of conversation `token` didn't finish: with no
     /// answer at all, no agent has taken a follow-up.
     pub(crate) fn follow_up_unfinished(&mut self, token: u64, text: &str, why: Unfinished) {
+        let Some((id, _)) = follow::parse_message(text) else {
+            return;
+        };
+        if why == Unfinished::Stopped {
+            self.follow_ups.stopped(id);
+        }
         if self.conversations.get(&token).is_some_and(|c| c.answering) {
             return;
         }
@@ -715,12 +746,7 @@ impl AgentexApp {
             Unfinished::Blocked => State::Blocked,
             Unfinished::Stopped | Unfinished::Failed => State::Unanswered,
         };
-        if let Some((id, _)) = follow::parse_message(text) {
-            if why == Unfinished::Stopped {
-                self.follow_ups.stopped(id);
-            }
-            self.follow_ups.change(id, State::Delivered, state);
-        }
+        self.follow_ups.change(id, State::Delivered, state);
     }
 
     /// A message of conversation `token` was given back unsent, because its
@@ -901,6 +927,7 @@ mod tests {
             // The branch's name was taken.
             task("g", "Fix the cache (#17)", "cache-17-2"),
             task("h", "No number", "menu-18-3"),
+            task("i", "Port #19 to #20", "port-20"),
         ];
         let old = [task("f", "Old", "old-16")];
         let by = |t: &Target| pick(t, &tasks, &old).map(|t| t.id.as_str());
@@ -914,6 +941,8 @@ mod tests {
         assert_eq!(by(&issue(2)), Err(Miss::Unknown));
         assert_eq!(by(&issue(18)), Err(Miss::Several));
         assert_eq!(by(&issue(3)), Err(Miss::Several));
+        assert_eq!(by(&issue(19)), Err(Miss::Several));
+        assert_eq!(by(&issue(20)), Err(Miss::Several));
         assert_eq!(by(&issue(16)), Err(Miss::Archived));
         assert_eq!(by(&issue(99)), Err(Miss::Unknown));
         let branch = |b: &str| Target {

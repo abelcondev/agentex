@@ -1372,7 +1372,10 @@ impl AgentexApp {
                 (live.running, live.failed, live.started);
             match &ev {
                 AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) => conv.answering = true,
-                AgentEvent::ToolCall { .. } => (conv.answering, conv.acted) = (true, true),
+                AgentEvent::ToolCall { .. }
+                | AgentEvent::PermissionRequest { .. }
+                | AgentEvent::Question { .. }
+                | AgentEvent::PlanApproval { .. } => (conv.answering, conv.acted) = (true, true),
                 // The request starts over: what it streamed is dropped.
                 AgentEvent::Retrying { .. } => conv.answering = conv.acted,
                 _ => {}
@@ -1444,8 +1447,12 @@ impl AgentexApp {
                 }
             }
             AgentEvent::FollowupRemoved { id } => {
-                if let Some(conv) = self.conversations.get_mut(&token) {
-                    conv.take_pending(id);
+                if let Some((task, draft)) = self
+                    .conversations
+                    .get_mut(&token)
+                    .and_then(|conv| Some((conv.session_id.clone(), conv.take_pending(id)?)))
+                {
+                    self.follow_up_removed(&task, &draft);
                 }
             }
             AgentEvent::CancelConfirmed => {

@@ -620,25 +620,39 @@ fn stopping_the_project_chat_stops_a_call_that_outlives_its_turn(cx: &mut TestAp
     t.list(&[&a], cx);
     let rt = frozen();
     let (local, _events) = t.busy(&a.local, &rt, cx);
-    t.says(local, cx);
-    // An engine's call, whose reply stays open: while the turn stops, and
-    // once it has.
+    // An engine's call, whose reply stays open: while the turn stops, once
+    // it has, and even if the bridge delivers the request after both.
     for confirmed in [false, true] {
+        t.says(local, cx);
         let mut rx = t.call(local, issue(12), "Merge main", cx);
         t.app.update(cx, |app, cx| {
             assert!(app.parked(&a.tasks[0]).is_none());
             app.stop(cx);
             app.conv_mut().stopping = !confirmed;
         });
+        let late = t.send(local, issue(12), "Merge main", cx).unwrap_err();
+        assert!(late.contains("the user stopped Project chat"), "{late}");
         t.wait("an answer", cx, |_, _| !rx.is_empty());
         let e = rx.try_recv().unwrap().unwrap_err();
         assert!(e.contains("the user stopped Project chat"), "{e}");
-        t.app.update(cx, |app, _| {
+        t.app.update(cx, |app, cx| {
+            if confirmed {
+                app.dispatch(local, AgentEvent::TurnEnded, cx);
+            }
             assert!(app.parked(&a.tasks[0]).is_none());
             assert!(app.follow_ups.last_to(&a.tasks[0]).is_none());
             app.conv_mut().stopping = false;
+            app.conv_mut().running = true;
         });
     }
+    t.app
+        .update(cx, |app, cx| app.dispatch(local, AgentEvent::TurnEnded, cx));
+    let after = t.send(local, issue(12), "Merge main", cx).unwrap_err();
+    assert!(after.contains("the user stopped Project chat"), "{after}");
+    t.app.read_with(cx, |app, _| {
+        assert!(app.parked(&a.tasks[0]).is_none());
+        assert!(app.follow_ups.last_to(&a.tasks[0]).is_none());
+    });
 }
 
 #[gpui_kit::test]
