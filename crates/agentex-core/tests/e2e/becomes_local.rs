@@ -6,10 +6,10 @@
 use super::full_access::{Engine, cli, git, received};
 use super::*;
 
-const RULES: &str = "This session is the project's local chat";
+const RULES: &str = "This session is Project chat";
 const FROM_NOW: &str = "These rules hold from now on";
 const TOOL_WAITS: &str = "start_worktree isn't loaded yet";
-const LIFTED: &str = "The local chat's rules no longer apply";
+const LIFTED: &str = "Project chat's rules no longer apply";
 
 fn count(texts: &[String], what: &str) -> usize {
     texts.iter().map(|t| t.matches(what).count()).sum()

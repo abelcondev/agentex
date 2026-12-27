@@ -30,7 +30,7 @@ Read how this project's tasks are going, as the app's Activity tab shows it: wha
 }
 
 /// What the model is told when it calls the tool outside the local chat.
-pub const NOT_LOCAL: &str = "project_status only runs in the project's local chat.";
+pub const NOT_LOCAL: &str = "project_status only runs in Project chat.";
 
 /// Runs the tool: asks the UI for the summary. Only in the project's `local`
 /// chat.

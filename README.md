@@ -113,8 +113,8 @@ session's own; `git reset --hard`; `git clean -f`; `git checkout -- .` or
 Claude Code and Antigravity run as `default`, so every call still reaches
 agentex, which allows it, and leaving Full access takes effect at once.
 
-The project's **local chat** (its main checkout, whatever the branch, once it
-has a commit) doesn't edit files: whatever the mode, the file-editing tools are
+**Project chat** runs on the project's local checkout, whatever the branch.
+Once the repository has a commit, Project chat doesn't edit files by default: whatever the mode, the file-editing tools are
 refused (but in a temp dir or the memory directory), and so are MCP tools their server marks as
 writing (`readOnlyHint: false` or `destructiveHint: true`), and the model is
 told to propose a worktree instead. Everything else runs: shell commands run
@@ -123,7 +123,7 @@ deny rules still refuse. agentex doesn't check whether a command writes: the
 model is told not to change the checkout from the shell, but nothing stops it.
 The model hears these rules once, with its first prompt. A folder can also become
 a repository during the chat (`git init` and a first commit): the turn that does
-it finishes as it began, and the next prompt makes it the local chat, with the
+it finishes as it began, and the next prompt makes it Project chat, with the
 rules and the `start_worktree` and `project_status` tools, in the same
 conversation. Handing work off
 needs the project on GitHub: without it the agent says so, and creates or
@@ -133,7 +133,7 @@ agentex sends the note for the refused call in a prompt of its own, in the
 same turn, and the model carries on. Allowing edits in the local checkout (Settings) makes it
 a normal session.
 
-Asked to work on an issue ("work on #12"), the local chat's agent hands it
+Asked to work on an issue ("work on #12"), Project chat's agent hands it
 off with its `start_worktree` tool: the app makes a worktree on the issue's
 branch and starts a chat there with the prompt the agent wrote, as the
 Issues pane's "Work on it in a worktree" does, or finds the issue's
@@ -143,12 +143,12 @@ off the same way. Of the strong models you have enabled (the newest Claude
 Opus, GPT Astra and Gemini Neon), the agent picks the one that suits the task,
 and an effort, and the card says why; a model or effort you name is used as
 is, and other models only when you name them. The worktree chat runs in the
-background; a card in the local chat opens it. Fire and forget: the local
-chat doesn't message or watch it afterwards. The tool is offered only in
-the local chat, on every engine: Claude Code and Antigravity reach it
+background; a card in Project chat opens it. Project chat doesn't
+message or watch it afterwards. The tool is offered only in
+Project chat, on every engine: Claude Code and Antigravity reach it
 through a small MCP server agentex serves on `127.0.0.1` at a secret path.
 
-Asked how the tasks are going, the local chat's agent calls `project_status`,
+Asked how the tasks are going, Project chat's agent calls `project_status`,
 offered the same way. It returns what the [Activity tab](#tasks-in-their-own-worktree) shows for
 that project, as a short text. It only reads: it asks the app, not the
 tasks' chats or GitHub, and never sees another project. It runs in every
@@ -324,7 +324,7 @@ conversation rewind the prompt goes back into the message box. In the CLI,
 To run several tasks at once without them touching each other or your
 checkout, start each in its own git worktree:
 
-- App: pick **New worktree** instead of **Local** above the home composer
+- App: pick **New worktree** instead of **Project chat** above the home composer
   (or open a chat with it picked: **New task in worktree**, ⇧⌘N, or a
   project's ⋯ menu), then paste the ticket or describe the task and send.
   The worktree is made when you send; leaving the chat before it's ready
@@ -383,7 +383,7 @@ permissions, plans, blocked tasks, PRs ready to merge), then what is being
 worked on, then results. Each row says why in a few words, with the task's
 model, branch, issue and PR when known; a click opens its chat, or the PR in
 the browser. "Checks green" is only that: merging still needs your approval.
-The project's local chat is listed only when it waits on you.
+Project chat is listed only when it waits on you.
 
 The tab uses what the app already knows, so it is as fresh as the PR reads
 above: opening it reads nothing from GitHub. Its first line gives the time of

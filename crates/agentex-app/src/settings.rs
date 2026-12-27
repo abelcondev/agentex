@@ -757,7 +757,7 @@ impl SettingsView {
                                 .flex_1()
                                 .child(div().text_sm().child("Allow edits in this project's local checkout"))
                                 .child(div().text_xs().text_color(p.muted).child(
-                                    "Off: a chat on the main checkout can't use the file-editing tools, whatever its mode; \
+                                    "Off: Project chat can't use the file-editing tools, whatever its mode; \
                                      shell commands run, and destructive ones ask unless it is in Full access. Coding happens in worktrees. Folders outside git are never restricted. \
                                      Saved in your config file, for all of the project's worktrees.",
                                 )),
@@ -777,9 +777,9 @@ impl SettingsView {
     fn set_local_edits(&mut self, on: bool, cx: &mut Context<Self>) {
         let result = permissions::set_local_edits(&user_file(), &self.cwd, on);
         let ok = if on {
-            "Local chats in this project can change files."
+            "Project chat can change files in the local checkout."
         } else {
-            "Local chats in this project don't change files."
+            "Project chat can't change files in the local checkout."
         };
         self.rules_changed(result, ok.into(), cx);
     }

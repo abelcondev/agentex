@@ -85,7 +85,7 @@ impl MainHeld {
                     .map(|f| f.to_uppercase().chain(c).collect())
                     .unwrap_or_default()
             }
-            MainHeld::Busy => "Waiting for the local chat's turn to end".into(),
+            MainHeld::Busy => "Waiting for Project chat's turn to end".into(),
             MainHeld::Failed(e) => {
                 let first = e.lines().find(|l| !l.trim().is_empty()).unwrap_or(e);
                 format!("Couldn't sync: {}", first.trim())

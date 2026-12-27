@@ -121,7 +121,7 @@ sqlite3 "$W/todo-ab/evals.sqlite" \
   the other). Fewer calls alone are insufficient. Mixed, small or incomplete
   samples are inconclusive. Repeat before changing production.
 
-### Separate local chat experiment
+### Separate Project chat experiment
 
 `run` uses detached worktrees. `group` uses task branches. Neither exercises
 the app's read-only main checkout and its `start_worktree` handoff.
@@ -336,7 +336,7 @@ records them.
 ## Manual check for start_worktree context
 
 Compare the same model and effort before and after a prompt change. In a
-fresh local chat per case, supply the synthetic issue and discussion below,
+fresh Project chat per case, supply the synthetic issue and discussion below,
 then ask to work on #12. Capture the first tool call with a stub that
 returns a synthetic success so no real worktree or GitHub issue is needed.
 Judge the model's `prompt` by meaning. The automated tests use scripted

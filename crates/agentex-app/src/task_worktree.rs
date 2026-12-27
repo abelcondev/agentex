@@ -88,7 +88,7 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// Picks "New worktree" (`on`) or "Local" for the open fresh task.
+    /// Picks "New worktree" (`on`) or "Project chat" for the open fresh task.
     /// Leaving "New worktree" while the worktree is being made drops it.
     pub(crate) fn set_worktree_mode(&mut self, on: bool, cx: &mut Context<Self>) {
         self.session_io.cancel_open();
@@ -134,7 +134,7 @@ impl AgentexApp {
     /// Sent in "New worktree" mode: makes the worktree off the UI thread,
     /// then opens a session in it and sends `text` there. The text stays in
     /// the composer until then, and after a failure. Left meanwhile (another
-    /// chat, "Local", ⌘N), the worktree made is removed again.
+    /// chat, "Project chat", ⌘N), the worktree made is removed again.
     pub(crate) fn create_task_worktree(
         &mut self,
         text: String,
@@ -255,7 +255,7 @@ impl AgentexApp {
             (None, Some(b)) => format!("{b}\n{path}"),
             (None, None) => path.clone(),
         };
-        // Picking Local or New worktree shows which; otherwise it is the
+        // Picking Project chat or New worktree shows which; otherwise it is the
         // branch, read-only information (the access chip says whether the
         // chat may edit).
         let chip_icon = if pick || branch.is_none() {
@@ -271,7 +271,7 @@ impl AgentexApp {
         let label: Option<SharedString> = match &branch {
             Some(b) if !narrow => Some(short_branch(b, CHIP_BRANCH_CHARS).into()),
             // Outside git the picker still says what it picks.
-            None if pick && !narrow => Some("Local".into()),
+            None if pick && !narrow => Some("Project chat".into()),
             _ => None,
         };
         chip = match label {
@@ -287,7 +287,7 @@ impl AgentexApp {
                 .disabled(self.creating_worktree())
                 .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
                     let mut menu = menu.check_side(Side::Right).min_w(px(200.));
-                    for (value, label) in [(false, "Local"), (true, "New worktree")] {
+                    for (value, label) in [(false, "Project chat"), (true, "New worktree")] {
                         let this = this.clone();
                         menu = menu.item(
                             PopupMenuItem::new(label)
