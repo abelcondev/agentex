@@ -355,6 +355,74 @@ fn the_user_can_cancel_stop_or_go_back(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn only_the_call_starting_the_issue_can_continue_project_chat(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let p = t.handing_off(&[], cx);
+    let local = t.token(&p.local, cx);
+    // Drive the new worktree chat's events by hand.
+    let rt = frozen();
+    t.app.update(cx, |app, _| {
+        app.rt = rt.handle().clone();
+        app.side.issues.mock_gh = Some(Arc::new(|_, _| Ok(br#"{"title":"Login"}"#.to_vec())));
+    });
+    let start = |id: &str, issue| {
+        let (reply, answer) = oneshot::channel();
+        let event = AgentEvent::StartWorktree {
+            id: id.into(),
+            issue,
+            prompt: "Depends on #13".into(),
+            model: None,
+            effort: None,
+            reason: None,
+            then: Some(plan()),
+            reply,
+        };
+        (event, answer)
+    };
+    let (first, mut started) = start("first", 12);
+    let (again, mut joined) = start("again", 12);
+    t.events(local, vec![AgentEvent::TurnStarted, first, again], cx);
+    t.draw(cx);
+    let started = started.try_recv().unwrap().unwrap();
+    let joined = joined.try_recv().unwrap().unwrap();
+    assert!(!started.existing && joined.existing);
+    assert_eq!(started.session_id, joined.session_id);
+    assert!(joined.continuation.is_none());
+    let id = started.continuation.unwrap();
+    t.app.read_with(cx, |app, _| {
+        let store = &app.continuations.store;
+        assert_eq!(store.all().len(), 1);
+        let record = store.get(&id).unwrap();
+        assert_eq!(record.issue, Some(12));
+        assert_eq!(record.task, started.session_id);
+        assert_eq!(
+            app.issue_worktree(&record.project, 12).as_ref(),
+            Some(&record.task)
+        );
+        assert_eq!(app.issue_worktree(&record.project, 13), None);
+    });
+    // An open waiter cannot keep the original call's continuation alive.
+    let (other, closed) = start("other", 13);
+    let (retry, mut waiter) = start("retry", 13);
+    drop(closed);
+    t.events(local, vec![other, retry], cx);
+    t.draw(cx);
+    let waiter = waiter.try_recv().unwrap().unwrap();
+    assert!(waiter.existing && waiter.continuation.is_none());
+    assert_ne!(waiter.session_id, started.session_id);
+    t.app.read_with(cx, |app, _| {
+        assert_eq!(app.continuations.store.all().len(), 1)
+    });
+
+    t.events(local, vec![AgentEvent::TurnEnded], cx);
+    let task = t.token(&started.session_id, cx);
+    t.run(task, "Done.", cx);
+    t.events(task, vec![AgentEvent::Settled(Outcome::Finished)], cx);
+    assert_eq!(t.stands(&id, cx), State::Sent);
+    assert_eq!(t.messages(&p.local, cx).len(), 1);
+}
+
+#[gpui_kit::test]
 fn a_hand_off_without_the_users_words_starts_nothing(cx: &mut TestAppContext) {
     let (t, cx) = Fixture::open(cx);
     let p = t.handing_off(&["login-12"], cx);

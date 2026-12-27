@@ -266,20 +266,26 @@ struct Task {
     title: String,
     branch: String,
     cwd: PathBuf,
+    /// Only unmarked worktrees can have multiple candidate issues.
+    issues: Vec<u64>,
+    explicit: bool,
 }
 
 impl Task {
-    /// The issue it is listed with, as everywhere in the app.
+    /// The issue to show in the task list and record with the delivery.
     fn issue(&self) -> Option<u64> {
-        sidebar::issue_number(&self.title, &self.branch)
+        match self.issues.as_slice() {
+            [number] => Some(*number),
+            _ => None,
+        }
     }
 
     /// The issues it may work on: one when that is sure. A branch ends with
     /// its issue, and with a number more when that name was taken
     /// (`login-12-2`).
-    fn issues(&self) -> Vec<u64> {
-        let mut found: Vec<u64> = if self.branch.contains('-') {
-            self.branch
+    fn legacy_issues(title: &str, branch: &str) -> Vec<u64> {
+        let mut found: Vec<u64> = if branch.contains('-') {
+            branch
                 .rsplit('-')
                 .map_while(|part| part.parse().ok().filter(|&n| n > 0))
                 .collect()
@@ -287,7 +293,7 @@ impl Task {
             Vec::new()
         };
         let mut from_title = Vec::new();
-        for rest in self.title.split('#').skip(1) {
+        for rest in title.split('#').skip(1) {
             let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
             if let Ok(n) = digits.parse::<u64>()
                 && n > 0
@@ -321,12 +327,11 @@ impl Task {
         let Some(n) = target.issue else {
             return Some(true);
         };
-        let issues = self.issues();
-        if !issues.contains(&n) {
+        if !self.issues.contains(&n) {
             return Some(false);
         }
         let pinned = target.task.is_some() || target.branch.is_some();
-        (pinned || issues.len() == 1).then_some(true)
+        (pinned || self.issues.len() == 1).then_some(true)
     }
 
     fn describe(&self) -> String {
@@ -348,10 +353,15 @@ enum Miss {
 /// The one of `tasks` that `target` names. `archived` are the project's
 /// worktree chats in History, which can't go on.
 fn pick<'a>(target: &Target, tasks: &'a [Task], archived: &[Task]) -> Result<&'a Task, Miss> {
-    let found: Vec<&Task> = tasks
+    let mut found: Vec<&Task> = tasks
         .iter()
         .filter(|t| t.fits(target) != Some(false))
         .collect();
+    // A legacy guess must not shadow a recorded owner. More than one
+    // recorded owner still needs an id or branch to disambiguate.
+    if target.issue.is_some() && found.iter().any(|t| t.explicit) {
+        found.retain(|t| t.explicit);
+    }
     match found[..] {
         [one] if one.fits(target) == Some(true) => Ok(one),
         [] if archived.iter().any(|t| t.fits(target) != Some(false)) => Err(Miss::Archived),
@@ -476,6 +486,11 @@ impl AgentexApp {
             (folder.project_key == key).then(|| Task {
                 id: m.id.clone(),
                 title: m.title.clone(),
+                issues: match &linked.source {
+                    worktree::TaskSource::Legacy => Task::legacy_issues(&m.title, &linked.branch),
+                    _ => self.task_issue(m).into_iter().collect(),
+                },
+                explicit: matches!(linked.source, worktree::TaskSource::Issue(_)),
                 branch: linked.branch.clone(),
                 cwd: m.cwd.clone(),
             })
@@ -949,6 +964,8 @@ mod tests {
         Task {
             id: id.into(),
             title: title.into(),
+            issues: Task::legacy_issues(title, branch),
+            explicit: false,
             branch: branch.into(),
             cwd: PathBuf::from("/w").join(branch),
         }
