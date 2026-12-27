@@ -48,7 +48,7 @@ pub struct Request {
 
 /// Where a delivery is. All but [`State::Queued`] are final, except that one
 /// just [`State::Delivered`] is corrected if its turn ends with no answer
-/// ([`AgentEvent::PromptUntaken`]).
+/// ([`AgentEvent::FollowupUnfinished`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {

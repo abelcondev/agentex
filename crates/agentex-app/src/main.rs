@@ -1370,6 +1370,12 @@ impl AgentexApp {
             conv.transcript.note_change(change);
             (conv.running, conv.turn_failed, conv.turn_started) =
                 (live.running, live.failed, live.started);
+            conv.answering |= matches!(
+                ev,
+                AgentEvent::TextDelta(_)
+                    | AgentEvent::ThinkingDelta(_)
+                    | AgentEvent::ToolCall { .. }
+            );
             // A mode switch may have answered a card: the call goes on.
             if !conv.pending.is_empty() {
                 restate |= conv.drop_answered_cards();
@@ -1393,6 +1399,7 @@ impl AgentexApp {
             AgentEvent::FollowupSent { id, text, guided } => {
                 self.follow_up_sent(&text);
                 if let Some(conv) = self.conversations.get_mut(&token) {
+                    conv.answering = false;
                     // The work so far was for the message before; what
                     // follows counts for this one.
                     if guided && let Some(started) = conv.turn_started {
@@ -1416,7 +1423,9 @@ impl AgentexApp {
                     conv.rewind_menu = None;
                 }
             }
-            AgentEvent::PromptUntaken { text, why } => self.follow_up_untaken(&text, why),
+            AgentEvent::FollowupUnfinished { text, why } => {
+                self.follow_up_unfinished(token, &text, why)
+            }
             AgentEvent::FollowupsDropped(dropped) => {
                 for p in dropped {
                     let follow_up = self.follow_up_dropped(token, &p.prompt.text);

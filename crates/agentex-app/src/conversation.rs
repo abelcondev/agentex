@@ -53,6 +53,9 @@ pub(crate) struct Conversation {
     /// When the user wrote the message the agent is on, in this run of the
     /// app: what tells a repeated follow_up_worktree call from a new request.
     pub(crate) asked: Option<Instant>,
+    /// Whether the agent answered anything since it took the last message
+    /// of the queue.
+    pub(crate) answering: bool,
     /// When they wrote each of those its agent hasn't got yet, by its id in
     /// the queue.
     pub(crate) asked_queued: HashMap<u64, Instant>,
@@ -128,6 +131,7 @@ impl Conversation {
             context_breakdown: Breakdown::default(),
             running: false,
             asked: None,
+            answering: false,
             asked_queued: HashMap::new(),
             pending: VecDeque::new(),
             rewind_menu: None,

@@ -111,15 +111,15 @@ impl From<&str> for Prompt {
     }
 }
 
-/// Why no agent took up a prompt ([`AgentEvent::PromptUntaken`]).
+/// Why a turn didn't finish ([`AgentEvent::FollowupUnfinished`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Untaken {
+pub enum Unfinished {
     /// A UserPromptSubmit hook blocked it.
     Blocked,
-    /// The user stopped the turn first.
+    /// The user stopped it.
     Stopped,
-    /// The turn failed first: its engine didn't start, say, or the API
-    /// refused the request.
+    /// It failed: its engine didn't start, say, or the API refused the
+    /// request.
     Failed,
 }
 
@@ -278,12 +278,12 @@ pub enum AgentEvent {
         text: String,
         guided: bool,
     },
-    /// The turn of `text`, sent with [`AgentEvent::FollowupSent`], ended
-    /// with no answer at all. The conversation may have the message, but
-    /// no agent took it up.
-    PromptUntaken {
+    /// The turn of `text`, sent with [`AgentEvent::FollowupSent`], didn't
+    /// finish. Sent after its [`AgentEvent::TurnEnded`]; what the agent
+    /// answered until then came in the turn's events, if anything did.
+    FollowupUnfinished {
         text: String,
-        why: Untaken,
+        why: Unfinished,
     },
     /// The turn was cancelled or failed, so these messages were not sent;
     /// UIs give them back to the user.
@@ -1190,22 +1190,14 @@ impl Agent {
         }
     }
 
-    /// Why nothing came of the prompt of the turn that just ended, if so:
-    /// it failed or was stopped (not `ok`) with no answer after the first
-    /// `before` messages, whatever kept the engine or the API from it.
-    fn untaken(&self, before: usize, ok: bool, token: &CancellationToken) -> Option<Untaken> {
-        if self.prompt_blocked {
-            return Some(Untaken::Blocked);
+    /// Why the prompt's turn that just ended didn't finish, if so.
+    fn unfinished(&self, ok: bool, token: &CancellationToken) -> Option<Unfinished> {
+        match (self.prompt_blocked, ok, token.is_cancelled()) {
+            (true, ..) => Some(Unfinished::Blocked),
+            (_, true, _) => None,
+            (.., true) => Some(Unfinished::Stopped),
+            (.., false) => Some(Unfinished::Failed),
         }
-        // Compacted meanwhile, it is shorter: a model was at work.
-        let new = self.history.get(before..)?;
-        if ok || new.iter().any(|m| m.role == Role::Assistant) {
-            return None;
-        }
-        Some(match token.is_cancelled() {
-            true => Untaken::Stopped,
-            false => Untaken::Failed,
-        })
     }
 
     /// The task this session carries to a PR: its branch, and the commands
@@ -3091,12 +3083,11 @@ impl SessionHandle {
                     }
                     let ok = match prompt {
                         Some(p) => {
-                            let before = agent.history.len();
                             let ok = agent.run_turn(p, ev_tx, &token).await;
                             if let Some(text) = queued
-                                && let Some(why) = agent.untaken(before, ok, &token)
+                                && let Some(why) = agent.unfinished(ok, &token)
                             {
-                                let _ = ev_tx.send(AgentEvent::PromptUntaken { text, why });
+                                let _ = ev_tx.send(AgentEvent::FollowupUnfinished { text, why });
                             }
                             ok
                         }

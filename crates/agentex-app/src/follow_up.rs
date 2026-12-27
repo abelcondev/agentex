@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use agentex_core::Untaken;
+use agentex_core::Unfinished;
 use agentex_core::follow_up_worktree::{self as follow, Delivery, Request, State, Target};
 use serde::{Deserialize, Serialize};
 
@@ -233,8 +233,7 @@ impl FollowUps {
     /// user. Asked again later, it is a new one.
     fn repeated(&self, ask: &Ask, task: &str) -> Option<&Record> {
         self.records.iter().rev().find(|r| {
-            r.origin == ask.origin
-                && r.task == task
+            r.task == task
                 && r.instruction == ask.instruction
                 && match r.state {
                     State::Queued => true,
@@ -690,13 +689,16 @@ impl AgentexApp {
         }
     }
 
-    /// A message's turn ended with no answer: a follow-up wasn't delivered
-    /// after all.
-    pub(crate) fn follow_up_untaken(&mut self, text: &str, why: Untaken) {
+    /// The turn of a message of conversation `token` didn't finish: with no
+    /// answer at all, a follow-up wasn't delivered after all.
+    pub(crate) fn follow_up_unfinished(&mut self, token: u64, text: &str, why: Unfinished) {
+        if self.conversations.get(&token).is_some_and(|c| c.answering) {
+            return;
+        }
         let state = match why {
-            Untaken::Blocked => State::Blocked,
-            Untaken::Stopped => State::Stopped,
-            Untaken::Failed => State::Failed,
+            Unfinished::Blocked => State::Blocked,
+            Unfinished::Stopped => State::Stopped,
+            Unfinished::Failed => State::Failed,
         };
         if let Some((id, _)) = follow::parse_message(text) {
             if state == State::Stopped {

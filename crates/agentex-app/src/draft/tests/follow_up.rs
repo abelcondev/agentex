@@ -420,14 +420,49 @@ fn a_message_edited_or_sent_since_the_stop_asks_again(cx: &mut TestAppContext) {
         app.dispatch(task, taken, cx);
         app.dispatch(
             task,
-            AgentEvent::PromptUntaken {
+            AgentEvent::FollowupUnfinished {
                 text,
-                why: agentex_core::Untaken::Blocked,
+                why: agentex_core::Unfinished::Blocked,
             },
             cx,
         );
     });
     assert_eq!(t.state(&sent.delivery_id, cx), State::Blocked);
+
+    // Cut off after it began to answer, it was delivered: the chat has it.
+    let sent = t.send(local, issue(12), "Merge main", cx).unwrap();
+    assert!(!sent.duplicate);
+    t.app.update(cx, |app, cx| {
+        let p = app.conversations[&task].session.pending().remove(0);
+        app.conversations[&task].session.remove_pending(p.id);
+        let text = p.prompt.text;
+        for ev in [
+            AgentEvent::FollowupSent {
+                id: p.id,
+                text: text.clone(),
+                guided: false,
+            },
+            AgentEvent::TextDelta("Merging".into()),
+            AgentEvent::FollowupUnfinished {
+                text,
+                why: agentex_core::Unfinished::Failed,
+            },
+        ] {
+            app.dispatch(task, ev, cx);
+        }
+    });
+    assert_eq!(t.state(&sent.delivery_id, cx), State::Delivered);
+    // Project chat forked is the same user's request.
+    t.app.update(cx, |app, _| {
+        let conv = app.conversations.get_mut(&local).unwrap();
+        conv.session_id = "forked".into();
+    });
+    let again = t.send(local, issue(12), "Merge main", cx).unwrap();
+    assert!(again.duplicate);
+    t.app.update(cx, |app, _| {
+        let conv = app.conversations.get_mut(&local).unwrap();
+        conv.session_id = a.local.clone();
+    });
 
     // By editing a message that waited since before the stop.
     t.go(&a.local, cx);
