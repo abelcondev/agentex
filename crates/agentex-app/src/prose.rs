@@ -24,6 +24,14 @@ fn display(source: &str) -> Cow<'_, str> {
     let mut start = 0;
     let mut pending = vec![&root];
     while let Some(node) = pending.pop() {
+        // An autolink's text is also its destination. Only explicit links
+        // have a separate Markdown label that can safely contain escapes.
+        if let Node::Link(link) = node
+            && let Some(pos) = &link.position
+            && !source[pos.start.offset..].starts_with('[')
+        {
+            continue;
+        }
         if let Some(children) = node.children() {
             pending.extend(children.iter().rev());
         }
@@ -85,6 +93,23 @@ mod tests {
             .map(ToString::to_string)
             .collect();
         assert_eq!(bold, ["$043", "$7"]);
+    }
+
+    #[test]
+    fn autolinks_keep_their_text_and_destination() {
+        let url = "https://example.org/$x";
+        for source in [url.to_string(), format!("<{url}>")] {
+            let input = display(&source);
+            assert_eq!(input, source);
+            let root = markdown::to_mdast(&input, &ParseOptions::gfm()).unwrap();
+            let paragraph = &root.children().unwrap()[0];
+            let Node::Link(link) = &paragraph.children().unwrap()[0] else {
+                panic!("expected an autolink");
+            };
+            assert_eq!(link.url, url);
+            assert_eq!(link.children[0].to_string(), url);
+        }
+        assert_eq!(display("[**$5**](url)"), r"[**\$5**](url)");
     }
 
     #[test]
