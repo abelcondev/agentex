@@ -6,7 +6,7 @@
 //! the sidebar.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use agentex_core::browser::{
     self,
@@ -41,6 +41,8 @@ pub(crate) struct Browser {
     pub(crate) view: Entity<BrowserView>,
     /// Whether the open chat's agent has a page open, for the rail.
     pub(crate) page_open: bool,
+    /// Whether the open chat's agent ran it in this turn.
+    pub(crate) used: bool,
     finding: Option<Task<()>>,
     looking: Option<Task<()>>,
     /// What [`Cli::find`] finds.
@@ -61,6 +63,7 @@ impl Browser {
             cli: None,
             view,
             page_open: false,
+            used: false,
             finding: None,
             looking: None,
             #[cfg(test)]
@@ -106,7 +109,7 @@ impl AgentexApp {
             return self.set_page_open(false, cx);
         };
         // The view says it as it changes.
-        if self.side.browser.view.read(cx).watch.is_some() {
+        if self.side.browser.view.read(cx).tells() {
             return;
         }
         let chat = Chat::open_in(self);
@@ -122,6 +125,14 @@ impl AgentexApp {
                 }
             });
         }));
+    }
+
+    /// A turn of the open chat starts, whose agent is told its space's name
+    /// again: its branch may have changed.
+    pub(crate) fn check_browser_space(&mut self, cx: &mut Context<Self>) {
+        self.side.browser.used = false;
+        let view = self.side.browser.view.clone();
+        view.update(cx, |view, cx| view.check_space(cx));
     }
 
     pub(crate) fn set_page_open(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -186,6 +197,10 @@ pub(crate) struct PageOpen(bool);
 struct Watching {
     watch: Watch,
     cli: Cli,
+    /// The name of the space it watches, once known.
+    space: Arc<OnceLock<String>>,
+    /// Whether it said anything yet.
+    told: bool,
     _frames: Task<()>,
 }
 
@@ -264,9 +279,11 @@ impl BrowserView {
         self.ego = browser::app();
         let news = Arc::new(Notify::new());
         let wake = news.clone();
+        let space = Arc::new(OnceLock::new());
+        let known = space.clone();
         let watch = Watch::start(
             cli.clone(),
-            move || chat.space(),
+            move || known.get_or_init(|| chat.space()).clone(),
             self.wanted(),
             move || wake.notify_one(),
         );
@@ -304,16 +321,49 @@ impl BrowserView {
         self.watch = Some(Watching {
             watch,
             cli,
+            space,
+            told: false,
             _frames: frames,
         });
     }
 
+    /// Whether a watch is running, and says when pages open and close.
+    fn tells(&self) -> bool {
+        self.watch.is_some() && !matches!(self.status, Status::Failed(_))
+    }
+
+    /// Watches the chat's space anew if it has another name now.
+    fn check_space(&mut self, cx: &mut Context<Self>) {
+        let (Some(watching), Some(chat)) = (&self.watch, self.chat.clone()) else {
+            return;
+        };
+        let watched = watching.space.clone();
+        let name = cx.background_spawn(async move { chat.space() });
+        cx.spawn(async move |this, cx| {
+            let name = name.await;
+            let _ = this.update(cx, |this, cx| {
+                let current = |w: &Watching| Arc::ptr_eq(&w.space, &watched);
+                if this.watch.as_ref().is_some_and(current)
+                    && watched.get().is_some_and(|old| *old != name)
+                {
+                    this.pick = None;
+                    this.set_image(None, cx);
+                    this.retry(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// The watch's news: its status, and the newest frame with its page.
     fn take(&mut self, cx: &mut Context<Self>) -> Option<(String, Vec<u8>)> {
-        let watch = &self.watch.as_ref()?.watch;
-        let (status, frame) = (watch.status(), watch.take_frame());
+        let watching = self.watch.as_mut()?;
+        let (status, frame) = (watching.watch.status(), watching.watch.take_frame());
         // While it starts, what was last seen stays.
-        if status != self.status && status != Status::Starting {
+        let news = status != Status::Starting;
+        // The rail may have learned otherwise since the last watch.
+        let first = news && !std::mem::replace(&mut watching.told, news);
+        if first || news && status != self.status {
             match status {
                 Status::Live { .. } | Status::UserControl => cx.emit(PageOpen(true)),
                 Status::NoPage | Status::Closed | Status::EgoClosed => cx.emit(PageOpen(false)),

@@ -179,20 +179,31 @@ fn each_state_is_told() {
 }
 
 #[test]
-fn a_stream_that_dies_says_so() {
+fn a_stream_that_keeps_dying_says_so() {
     let fake = Fake::new();
     let watch = fake.watch_with(fake.cli());
     fake.play(live("a", &["a"]));
     wait("live", || shows(&watch, "a"));
     fake.play(json!({ "die": true }));
     wait("it failed", || matches!(watch.status(), Status::Failed(_)));
-    // It doesn't start again by itself.
-    std::thread::sleep(Duration::from_millis(200));
     let starts = |l: &&String| l.starts_with("start");
-    assert_eq!(fake.calls().iter().filter(starts).count(), 1);
+    assert_eq!(fake.calls().iter().filter(starts).count(), 1 + RESTARTS);
 
     let missing = fake.watch_with(Cli::at(fake.dir.join("none"), None));
     wait("no CLI", || matches!(missing.status(), Status::Failed(_)));
+}
+
+#[test]
+fn a_stream_that_breaks_once_goes_on() {
+    let fake = Fake::new();
+    let watch = fake.watch_with(fake.cli());
+    fake.play(live("a", &["a"]));
+    wait("live", || shows(&watch, "a"));
+    std::fs::write(fake.dir.join("scene"), "").unwrap();
+    // SAFETY: the fake this test started.
+    unsafe { libc::kill(fake.pid(), libc::SIGKILL) };
+    fake.play(live("b", &["b"]));
+    wait("live again", || shows(&watch, "b"));
 }
 
 #[test]

@@ -19,6 +19,7 @@ const QUIET = 150; // A page that sent nothing for this long is still.
 const HIDDEN = 1000; // How often a page in the background is captured.
 const TIMEOUT = 5000;
 const MAX_FAILURES = 5;
+const MAX_TEXT = 500; // Of an address: a `data:` one can take megabytes.
 
 const out = connect(socket);
 await new Promise((ok, no) => {
@@ -77,7 +78,7 @@ const tell = (state) => {
 
 const leave = async () => {
   const old = session;
-  session = target = null;
+  session = target = capturing = null;
   castSize = "";
   if (old) await cdp("Target.detachFromTarget", { sessionId: old }, undefined, TIMEOUT).catch(() => {});
 };
@@ -112,7 +113,11 @@ const look = async () => {
   tell({
     state: "live",
     shown: shown.targetId,
-    pages: pages.map((t) => ({ id: t.targetId, title: t.title ?? "", url: t.url })),
+    pages: pages.map((t) => ({
+      id: t.targetId,
+      title: (t.title ?? "").slice(0, MAX_TEXT),
+      url: t.url.slice(0, MAX_TEXT),
+    })),
   });
   const size = `${view.width}x${view.height}`;
   if (size !== castSize) {
@@ -123,10 +128,15 @@ const look = async () => {
   }
 };
 
+// Whether it was sent.
 const frame = (page, data) => {
   // The reader is behind: this one is late, and the page is captured later.
-  if (out.writableLength > 0) return void (changedAt ||= Date.now());
+  if (out.writableLength > 0) {
+    changedAt ||= Date.now();
+    return false;
+  }
   send({ frame: page }, Buffer.from(data, "base64"));
+  return true;
 };
 
 // Not awaited: a page with a dialog open doesn't answer until it closes.
@@ -134,14 +144,16 @@ const capture = () => {
   const [on, page] = [session, target];
   capturedAt = Date.now();
   changedAt = 0;
-  capturing = cdp("Page.captureScreenshot", { format: "jpeg", quality: 60, optimizeForSpeed: true }, on, TIMEOUT)
+  const shot = cdp("Page.captureScreenshot", { format: "jpeg", quality: 60, optimizeForSpeed: true }, on, TIMEOUT)
     .then(({ data }) => {
       if (on !== session || data === last) return;
-      last = data;
-      frame(page, data);
+      if (frame(page, data)) last = data;
     })
     .catch(() => {})
-    .finally(() => (capturing = null));
+    .finally(() => {
+      if (capturing === shot) capturing = null;
+    });
+  capturing = shot;
 };
 
 const pump = async () => {

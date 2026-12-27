@@ -1462,14 +1462,22 @@ impl AgentexApp {
                 let cwd = conv.cwd.clone();
                 self.invalidate_issues(&cwd, cx);
             }
-            // A page it leaves open, or one it closed as the turn ended.
-            if open && (used_browser || ended && self.side.browser.page_open) {
-                self.look_for_page(cx);
+            // At the turn's end too: a script in the background goes on
+            // after its call, and a page may have been closed.
+            if open {
+                self.side.browser.used |= used_browser;
+                let browser = &self.side.browser;
+                if used_browser || ended && (browser.used || browser.page_open) {
+                    self.look_for_page(cx);
+                }
             }
         }
         match ev {
             AgentEvent::TurnStarted => {
                 self.note_turn(token, true);
+                if open {
+                    self.check_browser_space(cx);
+                }
                 // The agent looks again at what its folder is as a prompt
                 // starts; so does what the chat shows.
                 if open && !self.local_read_only() {

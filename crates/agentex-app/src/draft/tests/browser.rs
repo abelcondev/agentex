@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::Fixture;
 use crate::AgentexApp;
+use crate::worktree::fixtures;
 
 const FAKE: &str = include_str!("../../../../agentex-core/tests/fixtures/fake_ego.py");
 /// A small JPEG, in base64.
@@ -289,7 +290,48 @@ fn each_state_has_its_words_and_a_dead_stream_a_retry(cx: &mut TestAppContext) {
     ego.play(&[live("a", &["a"]), frames("a", 1)]);
     t.press("browser-retry", cx);
     t.until_seen("a picture", |s| s.1, cx);
-    assert_eq!(ego.log("start").len(), 2);
+    assert!(ego.log("start").len() > 1);
+    assert!(t.page_open(cx));
+
+    // The rail is told of what a new watch sees first, though the view saw
+    // the same last time.
+    t.press("side-tab-Files", cx);
+    std::fs::write(ego.dir.join("scene"), "").unwrap();
+    ego.play(&[state("none")]);
+    t.press("side-tab-Browser", cx);
+    t.until_seen("no page", |s| s.0 == Status::NoPage, cx);
+    t.press("side-tab-Files", cx);
+    t.app.update(cx, |app, cx| app.set_page_open(true, cx));
+    t.press("side-tab-Browser", cx);
+    t.until_app("unmarked", |app| !app.side.browser.page_open, cx);
+}
+
+#[gpui_kit::test]
+fn a_chat_whose_branch_changes_is_watched_in_its_new_space(cx: &mut TestAppContext) {
+    super::test_home();
+    let (main, tree, _) = fixtures::nested_worktrees("browser");
+    // Marked as a task's, as agentex does: its space is named after it.
+    fixtures::git(&tree, &["config", "branch.qa-a.agentex-task", "true"]);
+    let (t, cx) = Fixture::open_in(cx, tree.clone(), None);
+    let ego = Ego::install(&t, cx);
+    t.press("side-tab-Browser", cx);
+    wait("its space", || ego.log("space").len() == 1);
+    let turn = |cx: &mut VisualTestContext| {
+        t.app.update(cx, |app, cx| {
+            let token = app.conv().token;
+            app.dispatch(token, AgentEvent::TurnStarted, cx);
+            app.dispatch(token, AgentEvent::TurnEnded, cx);
+        });
+        cx.run_until_parked();
+    };
+    turn(cx);
+    fixtures::git(&tree, &["branch", "-m", "renamed"]);
+    turn(cx);
+    t.until_app("the new space", |_| ego.log("space").len() == 2, cx);
+    let spaces = ego.log("space");
+    assert!(spaces[0].ends_with("/qa-a"), "{spaces:?}");
+    assert!(spaces[1].ends_with("/renamed"), "{spaces:?}");
+    fixtures::cleanup(&main);
 }
 
 #[gpui_kit::test]
@@ -335,6 +377,21 @@ fn the_rail_marks_an_open_page_without_the_tab(cx: &mut TestAppContext) {
         app.dispatch(token, AgentEvent::TurnEnded, cx);
     });
     t.until_app("unmarked", |app| !app.side.browser.page_open, cx);
+
+    // A script in the background opens its page after its call ended.
+    let looks = ego.log("look").len();
+    t.app.update(cx, |app, cx| {
+        let token = app.conv().token;
+        app.dispatch(token, AgentEvent::TurnStarted, cx);
+    });
+    run("3", "ego-browser nodejs < b.js", cx);
+    t.until_app("a look", |_| ego.log("look").len() > looks, cx);
+    std::fs::write(ego.dir.join("open"), "").unwrap();
+    t.app.update(cx, |app, cx| {
+        let token = app.conv().token;
+        app.dispatch(token, AgentEvent::TurnEnded, cx);
+    });
+    t.until_app("marked at the end", |app| app.side.browser.page_open, cx);
     assert_eq!(ego.log("start").len(), 0);
 }
 

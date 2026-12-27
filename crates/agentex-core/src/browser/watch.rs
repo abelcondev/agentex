@@ -27,6 +27,13 @@ const CONNECT: Duration = Duration::from_secs(15);
 const END: Duration = Duration::from_secs(2);
 /// How often a closed ego is looked for.
 const EGO_CHECK: Duration = Duration::from_secs(1);
+/// How long ego must answer before a script runs: it still does while it
+/// quits, and the CLI would open it again.
+const SETTLED: Duration = Duration::from_millis(500);
+/// How many times in a row a stream that breaks is started again.
+const RESTARTS: usize = 2;
+/// A stream that lasted this long broke for a new reason.
+const LASTED: Duration = Duration::from_secs(30);
 const MAX_HEAD: usize = 1 << 20;
 const MAX_FRAME: usize = 32 << 20;
 
@@ -60,6 +67,12 @@ impl Cli {
     pub fn page_open(&self, space: &str) -> bool {
         if !self.ego_open() {
             return false;
+        }
+        if self.ego.is_some() {
+            std::thread::sleep(SETTLED);
+            if !self.ego_open() {
+                return false;
+            }
         }
         let mut command = Command::new(&self.path);
         command.args(["nodejs", "-e", &open_script(space)]);
@@ -204,6 +217,13 @@ impl Inner {
     }
 }
 
+/// Why a stream did.
+enum Ended {
+    /// It was going, and its connection closed.
+    Broke,
+    Failed(String),
+}
+
 /// What the script says before each frame, or instead.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -249,35 +269,58 @@ impl Shared {
 
     fn run(&self, cli: &Cli, space: &str) {
         let mut had_pages = false;
+        let mut restarts = 0;
         loop {
             while !cli.ego_open() {
                 self.set(Status::EgoClosed);
-                let inner = self.lock();
-                let wait = self
-                    .stop
-                    .wait_timeout_while(inner, EGO_CHECK, |i| !i.stopped);
-                if wait.unwrap_or_else(|e| e.into_inner()).0.stopped {
+                if self.stopped_within(EGO_CHECK) {
                     return;
                 }
             }
-            if self.lock().stopped {
+            let settle = if cli.ego.is_some() {
+                SETTLED
+            } else {
+                Duration::ZERO
+            };
+            if self.stopped_within(settle) {
                 return;
             }
+            if !cli.ego_open() {
+                continue;
+            }
+            let started = Instant::now();
             let ended = self.stream(cli, space, &mut had_pages);
-            if self.lock().stopped {
+            // It may be quitting, or opening again after an update.
+            if self.stopped_within(EGO_CHECK) {
                 return;
             }
-            if cli.ego_open() {
-                return self.set(Status::Failed(ended));
+            if started.elapsed() > LASTED {
+                restarts = 0;
+            }
+            match ended {
+                _ if !cli.ego_open() => {}
+                Ended::Broke if restarts < RESTARTS => restarts += 1,
+                Ended::Broke => {
+                    return self.set(Status::Failed("The connection to ego closed".into()));
+                }
+                Ended::Failed(why) => return self.set(Status::Failed(why)),
             }
         }
     }
 
+    /// Waits for `time`, or until the watch is stopped; whether it is.
+    fn stopped_within(&self, time: Duration) -> bool {
+        let wait = self
+            .stop
+            .wait_timeout_while(self.lock(), time, |i| !i.stopped);
+        wait.unwrap_or_else(|e| e.into_inner()).0.stopped
+    }
+
     /// Runs the script until it or the watch ends; why it did.
-    fn stream(&self, cli: &Cli, space: &str, had_pages: &mut bool) -> String {
+    fn stream(&self, cli: &Cli, space: &str, had_pages: &mut bool) -> Ended {
         let (listener, dir) = match listen() {
             Ok(l) => l,
-            Err(e) => return format!("Could not open a socket: {e}"),
+            Err(e) => return Ended::Failed(format!("Could not open a socket: {e}")),
         };
         let view = self.lock().view.clone();
         let child = Command::new(&cli.path)
@@ -289,14 +332,14 @@ impl Shared {
             .spawn();
         let mut child = match child {
             Ok(child) => Script(child),
-            Err(e) => return format!("Could not run ego-browser: {e}"),
+            Err(e) => return Ended::Failed(format!("Could not run ego-browser: {e}")),
         };
         let stream = self.accept(&listener, &mut child);
         // Nobody else can connect, and nothing is left on the disk.
         drop((listener, dir));
         let ended = match stream {
             Ok(stream) => self.read(stream, &view, had_pages),
-            Err(e) => e,
+            Err(e) => Ended::Failed(e),
         };
         if let Some(stream) = self.lock().stream.take() {
             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -325,7 +368,7 @@ impl Shared {
         }
     }
 
-    fn read(&self, mut stream: UnixStream, sent: &View, had_pages: &mut bool) -> String {
+    fn read(&self, mut stream: UnixStream, sent: &View, had_pages: &mut bool) -> Ended {
         // It is accepted as the listener is: without waiting.
         let ready = stream
             .set_nonblocking(false)
@@ -335,19 +378,19 @@ impl Shared {
             Ok(clone) => {
                 let mut inner = self.lock();
                 if inner.stopped {
-                    return String::new();
+                    return Ended::Broke;
                 }
                 inner.stream = Some(clone);
                 if inner.view != *sent {
                     inner.send_view();
                 }
             }
-            Err(e) => return e.to_string(),
+            Err(e) => return Ended::Failed(e.to_string()),
         }
         loop {
             let (head, body) = match message(&mut stream) {
                 Ok(message) => message,
-                Err(_) => return "The connection to ego closed".into(),
+                Err(_) => return Ended::Broke,
             };
             let status = match head {
                 Head::Frame { frame } => {
@@ -361,7 +404,7 @@ impl Shared {
                     }
                     continue;
                 }
-                Head::Error { error } => return error,
+                Head::Error { error } => return Ended::Failed(error),
                 Head::Live { shown, pages } => Status::Live { shown, pages },
                 Head::State { state } if state == "user" => Status::UserControl,
                 Head::State { .. } if *had_pages => Status::Closed,
