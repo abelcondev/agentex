@@ -136,11 +136,11 @@ pub(crate) fn apply(
         AgentEvent::TextDelta(t) => match items.last_mut() {
             Some(Item::Assistant { view, text }) => {
                 text.push_str(t);
-                view.update(cx, |s, cx| s.push_str(t, cx));
+                view.update(cx, |s, cx| crate::prose::append(s, text, t, cx));
                 TranscriptChange::ItemChanged(items.len() - 1)
             }
             _ => {
-                let view = cx.new(|cx| TextViewState::markdown(t, cx));
+                let view = cx.new(|cx| crate::prose::view(t, cx));
                 items.push(Item::Assistant {
                     view,
                     text: t.clone(),
@@ -1739,7 +1739,7 @@ pub(crate) fn items_from_history(
                     }
                 }
                 (Role::Assistant, Block::Text { text }) => {
-                    let view = cx.new(|cx| TextViewState::markdown(text, cx));
+                    let view = cx.new(|cx| crate::prose::view(text, cx));
                     items.push(Item::Assistant {
                         view,
                         text: text.clone(),
