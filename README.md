@@ -341,6 +341,27 @@ or in `worktrees_dir` from the config file (or `AGENTEX_WORKTREES_DIR`).
 In the sidebar the task is listed under its project, with its branch in the
 row's hover card.
 
+A new GitHub repository is empty, so there is no `origin/main` to start from
+yet. The first time you start a task there, agentex asks to publish the
+project: a dialog (in the CLI, a `[y/N]` question) shows the address, the
+branch and its commits, and what stays out. Nothing is published unless you
+press **Publish**, and then:
+
+- Only commits go: the local `main` (or `master`, else the branch checked
+  out in the project's folder), up to the commit shown. Uncommitted and
+  untracked files, other branches and tags stay out, and your files and index
+  aren't touched. The local chat stays as it is: publishing doesn't allow it
+  edits.
+- Without any commit, an empty folder gets an empty first commit. With files
+  in it, agentex asks you to commit the ones to publish first.
+- It never overwrites: if someone else publishes to origin meanwhile, it
+  stops, and the next try starts from what they published.
+- The task starts once `origin/main` is fetched back.
+
+An origin that can't be reached, or that refuses your credentials, isn't taken
+for an empty one: without a base branch already fetched, the task doesn't
+start and the error says which of the two it is.
+
 A task's agent carries it to a pull request you can merge: it verifies the
 work (the project's checks, and whatever its `AGENTS.md` or skills ask for
 before a PR), pushes the branch, opens the PR, watches CI with
