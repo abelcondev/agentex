@@ -395,6 +395,7 @@ mod tests {
                             busy: true,
                             duplicate: false,
                             waiting_on: None,
+                            continuation: None,
                         }),
                     });
                 } else if let AgentEvent::StartWorktree {
@@ -404,6 +405,7 @@ mod tests {
                     model,
                     effort,
                     reason,
+                    then,
                     reply,
                 } = ev
                 {
@@ -411,6 +413,7 @@ mod tests {
                     assert_eq!((id.as_str(), issue, prompt.as_str()), ("toolu_1", 5, "Go"));
                     assert_eq!((model.as_deref(), effort), (Some("opus"), None));
                     assert_eq!(reason.as_deref(), Some("Unclear cause"));
+                    assert_eq!(then.unwrap().authorization, "then merge it");
                     let _ = reply.send(Ok(crate::start_worktree::Started {
                         issue,
                         title: String::new(),
@@ -421,6 +424,7 @@ mod tests {
                         model: None,
                         effort: None,
                         reason,
+                        continuation: None,
                     }));
                 }
             }
@@ -429,7 +433,7 @@ mod tests {
             &url,
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
                 "name": "start_worktree", "arguments": { "issue": 5, "prompt": "Go", "model": "opus",
-                    "reason": "Unclear cause" },
+                    "reason": "Unclear cause", "then": "Merge it", "authorization": "then merge it" },
                 "_meta": { "claudecode/toolUseId": "toolu_1" } } }),
         )
         .await;

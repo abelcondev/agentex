@@ -98,6 +98,9 @@ pub(crate) struct Conversation {
     /// Wakes reclamation when a background conversation's tokio-side blocker
     /// (turn teardown, provider save, or background tasks) clears.
     pub(crate) reclaim_watch: Option<Task<()>>,
+    /// Waits for its background work to end, while a continuation waits for
+    /// this chat (see [`crate::continuation`]).
+    pub(crate) background_watch: Option<Task<()>>,
 }
 
 impl Conversation {
@@ -152,6 +155,7 @@ impl Conversation {
             idle_seq: None,
             unseen_error: false,
             reclaim_watch: None,
+            background_watch: None,
         }
     }
 
