@@ -19,6 +19,7 @@ mod perf;
 mod popup;
 mod project_activity;
 mod providers;
+mod publish;
 mod queue;
 mod session_io;
 mod settings;

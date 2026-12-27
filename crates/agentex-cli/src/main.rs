@@ -165,6 +165,32 @@ fn end_task_in(path: &std::path::Path, force: bool) -> Result<()> {
     Ok(())
 }
 
+/// The project's origin is empty, so a task has no branch to start from:
+/// says what publishing the project would do and does it if the user agrees;
+/// whether it was published.
+fn publish_first(cwd: &std::path::Path) -> Result<bool> {
+    use agentex_core::publish;
+    let plan = publish::plan(cwd).map_err(anyhow::Error::msg)?;
+    for line in plan.lines() {
+        println!("{line}");
+    }
+    // Only a person can approve it.
+    if !std::io::stdin().is_terminal() {
+        bail!("nothing was published: run this in a terminal to approve it");
+    }
+    print!("Publish {}? [y/N] ", plan.branch);
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+        println!("{DIM}nothing was published, and no task was started{RESET}");
+        return Ok(false);
+    }
+    let base = publish::publish(&plan).map_err(anyhow::Error::msg)?;
+    println!("{DIM}published {}: {base} is ready{RESET}", plan.branch);
+    Ok(true)
+}
+
 #[tokio::main]
 async fn main() {
     end_on_termination();
@@ -285,8 +311,17 @@ async fn run() -> Result<()> {
     let cwd = match &task {
         Some(text) => {
             let root = agentex_core::config::worktrees_dir();
-            let made = agentex_core::worktree::create(&cwd, text, root.as_deref())
-                .map_err(anyhow::Error::msg)?;
+            let create = || agentex_core::worktree::create(&cwd, text, root.as_deref());
+            let made = match create() {
+                Err(agentex_core::worktree::CreateError::EmptyOrigin) => {
+                    if !publish_first(&cwd)? {
+                        return Ok(());
+                    }
+                    create()
+                }
+                made => made,
+            }
+            .map_err(anyhow::Error::msg)?;
             println!(
                 "{DIM}worktree {} on branch {} from {}{RESET}",
                 made.path.display(),

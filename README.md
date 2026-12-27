@@ -87,7 +87,7 @@ and runs in plan mode, but deny and ask rules match its query, as in
 | Plan | refused (read-only) | refused |
 | Bypass / Full access (the app's default) | automatic | automatic, destructive commands too |
 
-**Full access runs everything without asking**, and the app's new sessions
+**Full access automatically approves permitted tool calls**, and the app's new sessions
 start in it: an agent can delete files outside its worktree, force-push or
 `DROP` a table, and you won't see a card first. To be asked, pick **Ask before
 changes** (edits and commands) or **Accept edits** (commands only) in the
@@ -117,10 +117,11 @@ agentex, which allows it, and leaving Full access takes effect at once.
 Once the repository has a commit, Project chat doesn't edit files by default: whatever the mode, the file-editing tools are
 refused (but in a temp dir or the memory directory), and so are MCP tools their server marks as
 writing (`readOnlyHint: false` or `destructiveHint: true`), and the model is
-told to propose a worktree instead. Everything else runs: shell commands run
-without asking, only the destructive ones above ask (not in Full access), and
-deny rules still refuse. agentex doesn't check whether a command writes: the
-model is told not to change the checkout from the shell, but nothing stops it.
+told to propose a worktree instead. Full access cannot override this project setting
+(Settings → Permissions → Local checkout). Codex receives a read-only sandbox
+in every mode. Other engines can still run shell commands that write. agentex
+instructs the model to leave the checkout alone, checks deny rules and asks
+about destructive commands outside Full access.
 The model hears these rules once, with its first prompt. A folder can also become
 a repository during the chat (`git init` and a first commit): the turn that does
 it finishes as it began, and the next prompt makes it Project chat, with the
@@ -340,6 +341,27 @@ worktree goes next to the project (`~/src/app` → `~/src/app-fix-the-login-bug`
 or in `worktrees_dir` from the config file (or `AGENTEX_WORKTREES_DIR`).
 In the sidebar the task is listed under its project, with its branch in the
 row's hover card.
+
+A new GitHub repository is empty, so there is no `origin/main` to start from
+yet. The first time you start a task there, agentex asks to publish the
+project: a dialog (in the CLI, a `[y/N]` question) shows the address, the
+branch and its commits, and what stays out. Nothing is published unless you
+press **Publish**, and then:
+
+- Only commits go: the local `main` (or `master`, else the branch checked
+  out in the project's folder), up to the commit shown. Uncommitted and
+  untracked files, other branches and tags stay out, and your files and index
+  aren't touched. Project chat stays as it is: publishing doesn't allow it
+  edits.
+- Without any commit, an empty folder gets an empty first commit. With files
+  in it, agentex asks you to commit the ones to publish first.
+- It never overwrites: if someone else publishes to origin meanwhile, it
+  stops, and the next try starts from what they published.
+- The task starts once `origin/main` is fetched back.
+
+An origin that can't be reached, or that refuses your credentials, isn't taken
+for an empty one: without a base branch already fetched, the task doesn't
+start and the error says which of the two it is.
 
 A task's agent carries it to a pull request you can merge: it verifies the
 work (the project's checks, and whatever its `AGENTS.md` or skills ask for

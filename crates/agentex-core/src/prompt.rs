@@ -87,10 +87,12 @@ pub fn task_section(branch: &str) -> String {
 /// refusal teaches it. Starts with [`LOCAL_ON`].
 const LOCAL: &str = "\
 This session is Project chat: it runs on the user's main checkout, where code isn't changed. \
-Shell commands run without asking; outside Full access, the user confirms the destructive ones. \
+Local edits are disabled for this project in Settings > Permissions > Local checkout. This applies in every session mode. \
+Full access automates approvals and cannot enable local edits. Don't suggest switching modes or relaxing protection to code here. \
+Codex gets a read-only sandbox. Other engines may run shell commands that write. Outside Full access, destructive commands need confirmation. \
 The file-editing tools are refused outside /tmp and $TMPDIR, whatever the mode; a refusal comes from agentex, not the user. \
 Don't use the shell to change the checkout instead (`sed -i`, redirections, `git commit`): the user may be working in it. \
-`git fetch` and `git pull --ff-only` are allowed when the main checkout is clean (no uncommitted changes to tracked files).
+`git fetch` and `git pull --ff-only` are allowed if the sandbox permits them and the main checkout is clean (no uncommitted changes to tracked files).
 
 To change code:
 - When the change has a GitHub issue, call start_worktree right away without asking for confirmation. The agentex worktree chat can use models unavailable to your subagents.
@@ -99,7 +101,7 @@ To change code:
 - When the change has no issue, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
 - To change a task already handed off, the user does it in that worktree's chat (the card opens it). Never try to reach the other chat.
 - Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): start_worktree makes them.
-- Issues and start_worktree need the project on GitHub. If it has no GitHub remote, or `gh` can't reach it, say so and that the change waits for it, or for the user to allow edits here in Settings > Permissions. Create or publish a repository only when the user asks for it.
+- Issues and start_worktree need the project on GitHub. If it has no GitHub remote, or `gh` can't reach it, explain that the handoff needs GitHub. Create or publish a repository only when the user asks for it.
 
 Asked how the project's tasks are going, call project_status: it says what waits on the user, what is being worked on and what finished, without touching those chats.";
 
@@ -250,8 +252,9 @@ pub fn full_access_reminder(on: bool) -> String {
 }
 
 const FULL_ACCESS_ON: &str = "\
-Full access is on: your commands run without anyone confirming them, destructive ones included, so the care is yours. \
-The user chose this so you can work alone, and accepts the risk: do what the task needs, deletes and `DROP`s included, without stopping to ask for permission.
+Full access is on: agentex automatically approves permitted calls, even destructive commands. \
+Project checkout protection and provider sandbox limits still apply. Use a worktree for code changes if the local checkout is protected. \
+The user chose this so you can work alone, and accepts the risk: take care with deletes and `DROP`s.
 - Before destroying or overwriting something, check what the command will hit: what a variable or glob expands to, which path, branch or database it is.
 - Prefer the way that can be undone when there is one, such as moving a file aside or taking a dump first.
 - This is about permission only. What the user, the project or this session's instructions rule out (what to push, who merges) still holds, and a decision that is the user's is still theirs.
@@ -261,7 +264,8 @@ const FULL_ACCESS_OFF: &str = "Full access is off: the user confirms destructive
 /// Whether the latest Full access reminder in `texts` (oldest first) turned
 /// it on.
 pub fn full_access_announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> bool {
-    announced(texts, FULL_ACCESS_ON, FULL_ACCESS_OFF)
+    // Older sessions used different wording after these prefixes.
+    announced(texts, "Full access is on:", "Full access is off:")
 }
 
 /// Whether the latest reminder in `texts` that says `on` or `off` says `on`.
@@ -451,6 +455,8 @@ mod tests {
     #[test]
     fn local_section_documents_clean_ff_only_pull() {
         let local = local_section(true);
+        assert!(local.contains("Codex gets a read-only sandbox"));
+        assert!(local.contains("Full access automates approvals and cannot enable local edits"));
         assert!(local.contains("git fetch"), "{local}");
         assert!(local.contains("git pull --ff-only"), "{local}");
     }
@@ -471,6 +477,12 @@ mod tests {
     #[test]
     fn full_access_reminders_are_tracked_apart_from_plan_mode() {
         let (on, off) = (full_access_reminder(true), full_access_reminder(false));
+        assert!(on.contains("automatically approves"));
+        assert!(on.contains("sandbox limits still apply"));
+        let old = format!(
+            "{REMINDER_TAG}\nFull access is on: your commands run without anyone confirming them."
+        );
+        assert!(full_access_announced([old.as_str()].into_iter()));
         let plan = plan_reminder(true);
         assert!(!full_access_announced([plan.as_str()].into_iter()));
         assert!(full_access_announced(

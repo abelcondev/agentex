@@ -28,6 +28,7 @@ pub mod plugins;
 pub mod project_status;
 pub mod prompt;
 pub mod provider;
+pub mod publish;
 pub mod search;
 pub mod session;
 pub mod shell;

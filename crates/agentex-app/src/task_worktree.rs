@@ -23,10 +23,13 @@ pub(crate) struct WorktreeDraft {
     session: String,
     /// The project the worktree is made from: its main checkout.
     project: PathBuf,
-    /// What the branch would start from, once known (`origin/main`, `HEAD`).
+    /// What the branch would start from, when known (`origin/main`, `HEAD`).
     base: Option<String>,
     /// Making the worktree: the attempt's id, to tell it from a later one.
     creating: Option<u64>,
+    /// What is being done, when it isn't just making the worktree: an empty
+    /// origin is published first (see [`crate::publish`]).
+    progress: Option<String>,
     /// Why the last attempt failed.
     error: Option<String>,
     /// An issue's branch, and the prompt it is for: used only when that
@@ -106,6 +109,7 @@ impl AgentexApp {
             project: project.clone(),
             base: None,
             creating: None,
+            progress: None,
             error: None,
             issue: None,
         });
@@ -122,7 +126,7 @@ impl AgentexApp {
                     .as_mut()
                     .filter(|d| d.session == session)
                 {
-                    d.base = Some(base);
+                    d.base = base;
                     cx.notify();
                 }
             });
@@ -157,15 +161,28 @@ impl AgentexApp {
             return;
         }
         draft.creating = Some(id);
+        draft.progress = None;
         draft.error = None;
         let project = draft.project.clone();
         let name = draft_branch(draft.issue.as_ref(), &text);
-        let made = cx.background_executor().spawn(async move {
-            let root = agentex_core::config::worktrees_dir();
-            task_wt::create_named(&project, &name, root.as_deref())
-        });
+        let handle = window.window_handle();
         cx.spawn_in(window, async move |this, cx| {
-            let made = made.await;
+            let chat = this.clone();
+            let progress = move |text: String, cx: &mut AsyncApp| {
+                chat.update(cx, |this, cx| {
+                    let wanted = this
+                        .worktree_draft()
+                        .is_some_and(|d| d.creating == Some(id));
+                    if wanted && let Some(d) = this.worktree_draft.as_mut() {
+                        d.progress = Some(text);
+                        cx.notify();
+                    }
+                    wanted
+                })
+                .unwrap_or(false)
+            };
+            let made =
+                crate::publish::make_worktree(project, name, Some(handle), progress, cx).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // Still wanted only while its chat is open and still waits.
                 let ours = this
@@ -255,10 +272,10 @@ impl AgentexApp {
             (None, Some(b)) => format!("{b}\n{path}"),
             (None, None) => path.clone(),
         };
-        // Picking Project chat or New worktree shows which; otherwise it is the
-        // branch, read-only information (the access chip says whether the
-        // chat may edit).
-        let chip_icon = if pick || branch.is_none() {
+        // Keep protection visible even when only icons fit.
+        let chip_icon = if no_edits {
+            Lucide::PencilOff
+        } else if pick || branch.is_none() {
             icon
         } else {
             Lucide::GitBranch
@@ -389,10 +406,12 @@ impl AgentexApp {
             return Some(
                 row.text_color(p.muted)
                     .child(Spinner::new().small())
-                    .child(format!(
-                        "Creating worktree for {}…",
-                        sidebar::folder_name(&draft.project)
-                    ))
+                    .child(draft.progress.clone().unwrap_or_else(|| {
+                        format!(
+                            "Creating worktree for {}…",
+                            sidebar::folder_name(&draft.project)
+                        )
+                    }))
                     .into_any_element(),
             );
         }

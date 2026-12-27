@@ -483,6 +483,26 @@ impl AgentexApp {
     }
 }
 
+fn composer_mode_info(mode: Mode, protected: bool) -> (&'static str, &'static str, Lucide) {
+    let (title, description, icon) = mode_info(mode);
+    let description = match (protected, mode) {
+        (true, Mode::Bypass) => "Auto-approve even destructive commands.",
+        (true, Mode::Plan) => "Plan changes for a worktree.",
+        (true, _) => "Confirm destructive commands.",
+        _ => description,
+    };
+    (title, description, icon)
+}
+
+fn mode_tooltip(mode: Mode, protected: bool) -> String {
+    let (title, description, _) = composer_mode_info(mode, protected);
+    let mut tip = format!("{title} (Shift+Tab)\n{description}");
+    if protected {
+        tip.push_str("\nLocal checkout protected in every mode. Use a worktree for code changes.\nProject setting in Settings > Permissions > Local checkout");
+    }
+    tip
+}
+
 /// How ZCode names and describes each permission mode in its menu.
 pub(crate) fn mode_info(mode: Mode) -> (&'static str, &'static str, Lucide) {
     match mode {
@@ -499,7 +519,7 @@ pub(crate) fn mode_info(mode: Mode) -> (&'static str, &'static str, Lucide) {
         ),
         Mode::Bypass => (
             "Full access",
-            "Run everything without asking.",
+            "Auto-approve permitted tool calls.",
             Lucide::Shield,
         ),
     }
@@ -867,7 +887,14 @@ impl AgentexApp {
             return Some("Edits land on a new branch in its own worktree".into());
         }
         if self.local_read_only() {
-            return Some("Code changes go to a chat with its own worktree".into());
+            return Some(
+                if self.conv().provider.api == agentex_core::config::ApiKind::Codex {
+                    "Local checkout protected · Codex read-only · Code in a worktree"
+                } else {
+                    "Local checkout protected · Code in a worktree"
+                }
+                .into(),
+            );
         }
         if let Some(w) = self
             .workspace
@@ -907,7 +934,8 @@ impl AgentexApp {
         let this = cx.entity().downgrade();
         let mode = self.conv().mode;
         let (title, _, icon) = mode_info(mode);
-        let tooltip = format!("{title} — Permission mode (Shift+Tab)");
+        let protected = self.local_read_only();
+        let tooltip = mode_tooltip(mode, protected);
         let mode_menu = chip(Button::new("mode"))
             .child(chip_body(icon, (!narrow).then(|| title.into())))
             .when(narrow, icon_chip)
@@ -920,9 +948,16 @@ impl AgentexApp {
                 move |menu, _, cx| {
                     let faint = style::palette(cx).muted;
                     let mut menu = menu.check_side(Side::Right).min_w(px(300.));
+                    if protected {
+                        menu = menu.item(
+                            PopupMenuItem::new("Local checkout protected in every mode")
+                                .icon(Icon::new(Lucide::PencilOff).medium())
+                                .disabled(true),
+                        );
+                    }
                     for m in MODE_MENU {
                         let this = this.clone();
-                        let (title, description, icon) = mode_info(m);
+                        let (title, description, icon) = composer_mode_info(m, protected);
                         menu = menu.item(
                             PopupMenuItem::element(move |_, _| {
                                 v_flex()
@@ -2141,6 +2176,17 @@ mod tests {
     };
     use agentex_core::tasks::TaskInfo;
     use gpui_kit::component::input::{InlineToken, InputContent};
+
+    #[test]
+    fn checkout_protection_is_independent_of_mode() {
+        for mode in super::MODE_MENU {
+            let tip = super::mode_tooltip(mode, true);
+            assert!(tip.contains("protected in every mode"));
+            assert!(tip.contains("worktree"));
+            assert!(!super::mode_tooltip(mode, false).contains("protected"));
+        }
+        assert!(super::mode_tooltip(super::Mode::Bypass, true).contains("Auto-approve"));
+    }
 
     #[test]
     fn image_token_index_parses_one_based_ids() {
