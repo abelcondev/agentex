@@ -2040,14 +2040,17 @@ impl AgentexApp {
                 Some(None) => continue,
                 None => slot,
                 Some(Some(image)) => slot
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .cursor_pointer()
                     .rounded(style::RADIUS_SM)
                     .bg(p.sunken)
                     .overflow_hidden()
                     .child(
                         img(image)
-                            .w(px(120.))
-                            .h(px(80.))
+                            .max_w(px(120.))
+                            .max_h(px(80.))
                             .object_fit(ObjectFit::Contain),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
