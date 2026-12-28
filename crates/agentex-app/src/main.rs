@@ -1446,6 +1446,12 @@ impl AgentexApp {
             if conv.has_card() {
                 restate |= conv.drop_answered_cards();
             }
+            // A live row may have loaded before the tool created the file.
+            if let transcript::TranscriptChange::ToolResult(ix) = change
+                && let Some(path) = transcript::image_path(&conv.items[ix])
+            {
+                cx.remove_asset::<transcript::Thumbnail>(&conv.cwd.join(path));
+            }
             if let transcript::TranscriptChange::ToolResult(ix) = change
                 && issues::changed_issues(&conv.items[ix])
             {

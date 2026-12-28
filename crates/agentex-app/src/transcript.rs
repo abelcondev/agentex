@@ -938,8 +938,10 @@ impl Render for TranscriptView {
         let scroll = app.read(cx).scroll.clone();
         transcript
             .child(
-                list(scroll.clone(), move |row_ix, _window, cx| {
-                    app.update(cx, |this, cx| this.render_transcript_row(row_ix, cx))
+                list(scroll.clone(), move |row_ix, window, cx| {
+                    app.update(cx, |this, cx| {
+                        this.render_transcript_row(row_ix, window, cx)
+                    })
                 })
                 .size_full(),
             )
@@ -954,6 +956,7 @@ impl AgentexApp {
     pub(crate) fn render_transcript_row(
         &self,
         row_ix: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let conv = self.conv();
@@ -963,7 +966,7 @@ impl AgentexApp {
             return div().into_any_element();
         };
         let content = match display_row {
-            DisplayRow::Row(row) => self.render_row(row, conv.transcript.kinds(), cx),
+            DisplayRow::Row(row) => self.render_row(row, conv.transcript.kinds(), window, cx),
             DisplayRow::WorktreeCard(ix) => {
                 if let Some(started) = conv
                     .items
@@ -1021,11 +1024,17 @@ impl AgentexApp {
         }
     }
 
-    fn render_row(&self, row: Row, kinds: &[Kind], cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(
+        &self,
+        row: Row,
+        kinds: &[Kind],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         match row {
-            Row::Item(ix) => self.render_item(ix, &self.conv().items[ix], cx),
-            Row::Tools(range) => self.render_tool_group(range, cx),
-            Row::Work { user, range } => self.render_work(user, range, kinds, cx),
+            Row::Item(ix) => self.render_item(ix, &self.conv().items[ix], window, cx),
+            Row::Tools(range) => self.render_tool_group(range, window, cx),
+            Row::Work { user, range } => self.render_work(user, range, kinds, window, cx),
         }
     }
 
@@ -1035,6 +1044,7 @@ impl AgentexApp {
         user: usize,
         range: Range<usize>,
         kinds: &[Kind],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = style::palette(cx);
@@ -1094,7 +1104,7 @@ impl AgentexApp {
                 col.children(
                     group(kinds, range)
                         .into_iter()
-                        .map(|row| self.render_row(row, kinds, cx)),
+                        .map(|row| self.render_row(row, kinds, window, cx)),
                 )
             })
             .into_any_element()
@@ -1102,7 +1112,12 @@ impl AgentexApp {
 
     /// A run of tool calls: its summary line, and the calls under a guide
     /// line when open. The run still going stays open.
-    fn render_tool_group(&self, range: Range<usize>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tool_group(
+        &self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = style::palette(cx);
         let start = range.start;
         let items = &self.conv().items;
@@ -1158,13 +1173,19 @@ impl AgentexApp {
                         .gap_2()
                         .border_l_1()
                         .border_color(p.hairline)
-                        .children(range.map(|ix| self.render_item(ix, &items[ix], cx))),
+                        .children(range.map(|ix| self.render_item(ix, &items[ix], window, cx))),
                 )
             })
             .into_any_element()
     }
 
-    pub(crate) fn render_item(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_item(
+        &self,
+        ix: usize,
+        item: &Item,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = style::palette(cx);
         match item {
             Item::User {
@@ -1271,7 +1292,7 @@ impl AgentexApp {
                 let theme = cx.theme();
                 let failed = matches!(output, Some((_, true)));
                 let verb_color = if failed { theme.danger } else { p.muted };
-                let file = matches!(name.as_str(), "read" | "write" | "edit");
+                let file = file_tool(name);
                 let done = output.is_some() || !self.conv().running;
                 let mut row = h_flex()
                     .id(("tool", ix))
@@ -1288,6 +1309,11 @@ impl AgentexApp {
                 if file {
                     let icon = file_icon(summary);
                     let path = PathBuf::from(summary);
+                    let hint = if images::is_image_path(&path) {
+                        "Preview image"
+                    } else {
+                        "Open in the side pane"
+                    };
                     row = row
                         .child(Icon::new(icon).medium().text_color(p.muted))
                         .child(
@@ -1296,12 +1322,10 @@ impl AgentexApp {
                                 .min_w_0()
                                 .truncate()
                                 .hover(|d| d.underline())
-                                .tooltip(|window, cx| {
-                                    Tooltip::new("Open in the side pane").build(window, cx)
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .tooltip(move |window, cx| Tooltip::new(hint).build(window, cx))
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.open_file(&path, cx);
+                                    this.open_file(&path, window, cx);
                                 }))
                                 .child(summary.clone()),
                         );
@@ -1347,6 +1371,14 @@ impl AgentexApp {
                 };
                 let row = row.on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)));
                 let mut col = v_flex().w_full().gap_1().child(row);
+                if let Some(path) = image_path(item) {
+                    col = col.children(self.file_thumbnail(
+                        ix,
+                        self.conv().cwd.join(path),
+                        window,
+                        cx,
+                    ));
+                }
                 if let (Some(d), true) = (diff.as_ref(), *expanded) {
                     col = col.child(d.render(cx));
                 }
@@ -1922,6 +1954,111 @@ pub(crate) fn last_lines(s: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join("\n")
 }
 
+fn file_tool(name: &str) -> bool {
+    matches!(name, "read" | "write" | "edit")
+}
+
+pub(crate) fn image_path(item: &Item) -> Option<&std::path::Path> {
+    let Item::Tool { name, summary, .. } = item else {
+        return None;
+    };
+    let path = std::path::Path::new(summary);
+    (file_tool(name) && !summary.contains("://") && images::is_image_path(path)).then_some(path)
+}
+
+// Decode only the first frame and keep the cached thumbnail small. GPUI
+// expects BGRA pixels. Both callers run this on the background executor.
+pub(crate) fn file_image(
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+) -> Option<Arc<RenderImage>> {
+    if !path.is_file() {
+        return None;
+    }
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let decoded = reader.decode().ok()?;
+    let mut pixels = if decoded.width() > width || decoded.height() > height {
+        decoded.thumbnail(width, height)
+    } else {
+        decoded
+    }
+    .into_rgba8();
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Some(Arc::new(RenderImage::new([image::Frame::new(pixels)])))
+}
+
+pub(crate) struct Thumbnail;
+
+impl Asset for Thumbnail {
+    type Source = PathBuf;
+    type Output = Option<(Arc<RenderImage>, Entity<()>)>;
+
+    fn load(path: PathBuf, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        // GPUI retains atlas textures after asset eviction. Tie cleanup to
+        // the cache entry, including when a tool invalidates a live preview.
+        let lifetime = cx.new(|_| ());
+        let texture = Arc::new(std::sync::OnceLock::<Arc<RenderImage>>::new());
+        let cleanup = texture.clone();
+        cx.observe_release(&lifetime, move |_, cx| {
+            if let Some(image) = cleanup.get() {
+                cx.drop_image(image.clone(), None);
+            }
+        })
+        .detach();
+        async move {
+            let image = file_image(&path, 240, 160)?;
+            let _ = texture.set(image.clone());
+            Some((image, lifetime))
+        }
+    }
+}
+
+impl AgentexApp {
+    fn file_thumbnail(
+        &self,
+        ix: usize,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let p = style::palette(cx);
+        let slot = div()
+            .id(("file-thumbnail", ix))
+            .flex_none()
+            .w(px(120.))
+            .h(px(80.));
+        // Reserve the final size while loading. Failed reads leave no slot.
+        let slot = match window.use_asset::<Thumbnail>(&path, cx) {
+            Some(None) => return None,
+            None => slot,
+            Some(Some((image, _))) => slot
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .rounded(style::RADIUS_SM)
+                .bg(p.sunken)
+                .overflow_hidden()
+                .child(
+                    img(image)
+                        .max_w(px(120.))
+                        .max_h(px(80.))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_image_file(path.clone(), window, cx)
+                })),
+        };
+        Some(slot.into_any_element())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -2087,6 +2224,27 @@ mod tests {
             full_load_pending: false,
             live: String::new(),
             expanded: false,
+        }
+    }
+
+    #[test]
+    fn only_local_image_file_rows_get_thumbnails() {
+        for (name, path, image) in [
+            ("read", "a.PNG", true),
+            ("write", "dir/b.jpg", true),
+            ("edit", "/tmp/c.webp", true),
+            ("read", "notes.md", false),
+            ("bash", "cat a.png", false),
+            ("read", "https://example.org/a.png", false),
+        ] {
+            let mut item = make_tool("id", name, None);
+            if let super::Item::Tool { summary, .. } = &mut item {
+                *summary = path.into();
+            }
+            assert_eq!(
+                super::image_path(&item),
+                image.then(|| std::path::Path::new(path))
+            );
         }
     }
 

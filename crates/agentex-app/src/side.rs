@@ -431,12 +431,12 @@ impl AgentexApp {
     }
 
     /// Shows `path` (absolute, or relative to the project) in Files.
-    pub(crate) fn open_file(&mut self, path: &Path, cx: &mut Context<Self>) {
-        let abs = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            self.conv().cwd.join(path)
-        };
+    pub(crate) fn open_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        let abs = self.conv().cwd.join(path);
+        if images::is_image_path(path) {
+            self.open_image_file(abs, window, cx);
+            return;
+        }
         let rel = abs
             .strip_prefix(&self.conv().cwd)
             .map(Path::to_path_buf)
@@ -765,14 +765,14 @@ impl AgentexApp {
                                 .rounded(px(6.))
                                 .cursor_pointer()
                                 .hover(|r| r.bg(p.hover))
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, window, cx| {
                                     if is_dir {
                                         if !this.side.open_dirs.remove(&path) {
                                             this.side.open_dirs.insert(path.clone());
                                         }
                                         cx.notify();
                                     } else {
-                                        this.open_file(&path, cx);
+                                        this.open_file(&path, window, cx);
                                     }
                                 }))
                                 .child(Icon::new(icon).medium().text_color(p.muted))
@@ -844,6 +844,37 @@ mod tests {
         drawer_under_traffic_lights, esc_in_drawer, fenced, visible_rows,
     };
     use crate::composer::ICONS_ONLY_MIN;
+
+    #[gpui_kit::test]
+    fn file_clicks_resolve_in_the_chat_folder(cx: &mut gpui_kit::TestAppContext) {
+        use gpui_kit::component::{Root, WindowExt as _};
+        let (fixture, cx) = crate::draft::tests::Fixture::open(cx);
+        cx.update(|window, cx| {
+            window.replace_root(cx, |window, cx| Root::new(fixture.app.clone(), window, cx));
+        });
+        fixture.app.update_in(cx, |app, window, cx| {
+            let cwd = app.conv().cwd.clone();
+            let image = cwd.join("sample.png");
+            assert!(crate::transcript::file_image(&image, 120, 80).is_none());
+            std::fs::write(&image, b"not an image").unwrap();
+            assert!(crate::transcript::file_image(&image, 120, 80).is_none());
+            image::RgbaImage::new(2, 2).save(&image).unwrap();
+            assert!(crate::transcript::file_image(&image, 120, 80).is_some());
+            app.open_file(Path::new("sample.png"), window, cx);
+            assert!(!app.side.open);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(window.has_active_dialog(cx));
+            window.close_dialog(cx);
+        });
+        fixture.app.update_in(cx, |app, window, cx| {
+            std::fs::write(app.conv().cwd.join("notes.txt"), "text").unwrap();
+            app.open_file(Path::new("notes.txt"), window, cx);
+            assert!(app.side.open && app.side.tab == SideTab::Files);
+            assert_eq!(app.side.preview.as_ref().unwrap().0, Path::new("notes.txt"));
+        });
+    }
 
     #[test]
     fn the_rail_has_the_panes_tabs_and_no_activity() {

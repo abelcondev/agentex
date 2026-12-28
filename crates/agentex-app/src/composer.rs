@@ -227,12 +227,12 @@ pub(crate) fn remove_image_reference(
     (updated, new_cursor)
 }
 
-/// Builds the lightbox preview dialog for an attached image.
+/// Builds the lightbox preview dialog for an attachment or a local file.
 fn attachment_preview_dialog(
     dialog: Dialog,
-    num: usize,
+    num: Option<usize>,
     name: &SharedString,
-    preview: &Arc<Image>,
+    preview: gpui_kit::ImageSource,
     window: &Window,
     cx: &App,
 ) -> Dialog {
@@ -249,21 +249,23 @@ fn attachment_preview_dialog(
         .pb_2()
         .border_b_1()
         .border_color(p.hairline)
-        .child(
-            div()
-                .flex_none()
-                .px_1p5()
-                .py(px(2.))
-                .rounded(style::RADIUS_XS)
-                .bg(p.sunken)
-                .border_1()
-                .border_color(p.hairline_strong)
-                .font_family(cx.theme().mono_font_family.clone())
-                .type_style(style::CAPTION)
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.ink_2)
-                .child(format!("#{num}")),
-        )
+        .when_some(num, |header, num| {
+            header.child(
+                div()
+                    .flex_none()
+                    .px_1p5()
+                    .py(px(2.))
+                    .rounded(style::RADIUS_XS)
+                    .bg(p.sunken)
+                    .border_1()
+                    .border_color(p.hairline_strong)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .type_style(style::CAPTION)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.ink_2)
+                    .child(format!("#{num}")),
+            )
+        })
         .child(
             div()
                 .flex_1()
@@ -291,7 +293,7 @@ fn attachment_preview_dialog(
         .justify_center()
         .overflow_hidden()
         .child(
-            img(preview.clone())
+            img(preview)
                 .max_w(max_img_w)
                 .max_h(max_img_h)
                 .rounded(style::RADIUS_SM)
@@ -371,6 +373,48 @@ impl AgentexApp {
         cx.notify();
     }
 
+    pub(crate) fn open_image_file(
+        &self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Always read again on click, even if a thumbnail is already visible.
+        cx.remove_asset::<transcript::Thumbnail>(&path);
+        let name = SharedString::from(
+            path.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        let load = cx.background_spawn(async move { transcript::file_image(&path, 1760, 1280) });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Some(image) = load.await {
+                let _ = this.update_in(cx, |_, window, cx| {
+                    // The dialog owns the texture until its last frame is gone.
+                    let image = cx.new(|cx| {
+                        cx.on_release(|image: &mut Arc<RenderImage>, cx| {
+                            cx.drop_image(image.clone(), None);
+                        })
+                        .detach();
+                        image
+                    });
+                    window.open_dialog(cx, move |dialog, window, cx| {
+                        attachment_preview_dialog(
+                            dialog,
+                            None,
+                            &name,
+                            image.read(cx).clone().into(),
+                            window,
+                            cx,
+                        )
+                    });
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Opens the click-to-enlarge lightbox modal for the `index`-th attachment.
     pub(crate) fn open_attachment_preview(
         &self,
@@ -385,7 +429,7 @@ impl AgentexApp {
         let name = attached.name.clone();
         let preview = attached.preview.clone();
         window.open_dialog(cx, move |dialog, window, cx| {
-            attachment_preview_dialog(dialog, num, &name, &preview, window, cx)
+            attachment_preview_dialog(dialog, Some(num), &name, preview.clone().into(), window, cx)
         });
     }
 
