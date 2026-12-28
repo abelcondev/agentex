@@ -391,12 +391,20 @@ impl AgentexApp {
         cx.spawn_in(window, async move |this, cx| {
             if let Some(image) = load.await {
                 let _ = this.update_in(cx, |_, window, cx| {
+                    // The dialog owns the texture until its last frame is gone.
+                    let image = cx.new(|cx| {
+                        cx.on_release(|image: &mut Arc<RenderImage>, cx| {
+                            cx.drop_image(image.clone(), None);
+                        })
+                        .detach();
+                        image
+                    });
                     window.open_dialog(cx, move |dialog, window, cx| {
                         attachment_preview_dialog(
                             dialog,
                             None,
                             &name,
-                            image.clone().into(),
+                            image.read(cx).clone().into(),
                             window,
                             cx,
                         )

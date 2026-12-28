@@ -1997,10 +1997,25 @@ pub(crate) struct Thumbnail;
 
 impl Asset for Thumbnail {
     type Source = PathBuf;
-    type Output = Option<Arc<RenderImage>>;
+    type Output = Option<(Arc<RenderImage>, Entity<()>)>;
 
-    fn load(path: PathBuf, _: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
-        futures::future::lazy(move |_| file_image(&path, 240, 160))
+    fn load(path: PathBuf, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        // GPUI retains atlas textures after asset eviction. Tie cleanup to
+        // the cache entry, including when a tool invalidates a live preview.
+        let lifetime = cx.new(|_| ());
+        let texture = Arc::new(std::sync::OnceLock::<Arc<RenderImage>>::new());
+        let cleanup = texture.clone();
+        cx.observe_release(&lifetime, move |_, cx| {
+            if let Some(image) = cleanup.get() {
+                cx.drop_image(image.clone(), None);
+            }
+        })
+        .detach();
+        async move {
+            let image = file_image(&path, 240, 160)?;
+            let _ = texture.set(image.clone());
+            Some((image, lifetime))
+        }
     }
 }
 
@@ -2022,7 +2037,7 @@ impl AgentexApp {
         let slot = match window.use_asset::<Thumbnail>(&path, cx) {
             Some(None) => return None,
             None => slot,
-            Some(Some(image)) => slot
+            Some(Some((image, _))) => slot
                 .flex()
                 .items_center()
                 .justify_center()
