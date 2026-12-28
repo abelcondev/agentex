@@ -235,28 +235,23 @@ pub struct Setup {
     pub state: State,
 }
 
-impl Setup {
-    /// The user's, from their config and what is installed.
-    fn load() -> Self {
-        let on = enabled();
-        let state = if on {
-            session_state(cli(), CLI_TIMEOUT)
-        } else {
-            State::NotInstalled
-        };
-        Self { on, state }
+/// An installed CLI can be advertised by an engine's own skill. When off,
+/// check for its file without running it or registering a task space.
+pub(crate) fn section_for(
+    setup: Option<Setup>,
+    cwd: &Path,
+    session_id: &str,
+    protected: bool,
+) -> Option<String> {
+    let on = setup.as_ref().map_or_else(enabled, |s| s.on);
+    if !on {
+        let installed = setup.map_or_else(|| cli().is_some(), |s| s.state != State::NotInstalled);
+        return installed.then(|| disabled(protected));
     }
-}
-
-/// [`section`] for the chat `session_id` in `cwd`, when the browser is on
-/// and ready: `setup`, else the user's. Its space is noted in the worktree,
-/// whose end closes it. Runs git and the CLI.
-pub(crate) fn section_for(setup: Option<Setup>, cwd: &Path, session_id: &str) -> Option<String> {
-    let setup = setup.unwrap_or_else(Setup::load);
-    if !setup.on {
+    if protected {
         return None;
     }
-    match setup.state {
+    match setup.map_or_else(|| session_state(cli(), CLI_TIMEOUT), |s| s.state) {
         State::Ready { command, .. } => {
             let space = space_name(cwd, session_id);
             crate::worktree::note_space(cwd, &space);
@@ -269,6 +264,18 @@ pub(crate) fn section_for(setup: Option<Setup>, cwd: &Path, session_id: &str) ->
 /// What [`section`] starts with, and what lifts it; see [`announced`].
 const ON: &str = "Browser: you have a real one";
 const OFF: &str = "Browser: ego lite can no longer be used in this chat";
+
+const DISABLED: &str = "Browser: ego lite is turned off";
+
+fn disabled(protected: bool) -> String {
+    let mut text = format!(
+        "{DISABLED}. Do not use ego lite or run `{CLI}`, even if a skill recommends it. A request for a browser is not permission to use ego."
+    );
+    if !protected {
+        text.push_str(&format!(" Only if the user explicitly asks to use ego by name for a task, use it for that task with the profileId of the \"{PROFILE}\" profile (create it if missing), unless they explicitly request another profile."));
+    }
+    text
+}
 
 /// How an agent uses the browser, for every engine. `command`: the CLI;
 /// `space`: the chat's [`space_name`].
@@ -313,7 +320,7 @@ pub(crate) fn announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> 
     texts.rev().find(|t| {
         t.strip_prefix(REMINDER_TAG)
             .map(str::trim_start)
-            .is_some_and(|t| t.starts_with(ON) || t.starts_with(OFF))
+            .is_some_and(|t| t.starts_with(ON) || t.starts_with(OFF) || t.starts_with(DISABLED))
     })
 }
 
@@ -963,6 +970,27 @@ mod tests {
         assert_eq!(announced([told.as_str(), &off].into_iter()), Some(&*off));
         assert_eq!(news(None, Some(&off)), None);
         assert_eq!(news(Some(&a), Some(&off)), Some(told));
+    }
+
+    #[test]
+    fn disabled_overrides_skills_without_offering_a_protected_checkout_an_exception() {
+        let rule = disabled(false);
+        for part in [
+            "Do not use ego",
+            "ego-browser",
+            "skill",
+            "by name",
+            "profileId",
+            PROFILE,
+        ] {
+            assert!(rule.contains(part));
+        }
+        assert!(!disabled(true).contains("by name"));
+        let first = news(Some(&rule), None).unwrap();
+        assert_eq!(
+            news(Some(&rule), announced([first.as_str()].into_iter())),
+            None
+        );
     }
 
     #[test]
