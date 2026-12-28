@@ -22,6 +22,15 @@ case "${1:-}" in
   *) echo "usage: scripts/perf.sh [--manual|--navigation|--smoke|--soak]" >&2; exit 2 ;;
 esac
 
+min_open_files=8192
+open_files=$(ulimit -Sn)
+if [ "$open_files" != "unlimited" ] && [ "$open_files" -lt "$min_open_files" ]; then
+  if ! ulimit -Sn "$min_open_files" 2>/dev/null; then
+    echo "perf.sh: cannot raise open-file limit from $open_files to $min_open_files (hard limit: $(ulimit -Hn))" >&2
+    exit 1
+  fi
+fi
+
 root=$(mktemp -d "${TMPDIR:-/tmp}/agentex-perf.XXXXXXXX")
 trap 'rm -rf "$root"' EXIT
 export AGENTEX_CONFIG_DIR="$root" AGENTEX_EGO_BROWSER=
