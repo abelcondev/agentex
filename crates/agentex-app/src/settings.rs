@@ -1263,8 +1263,8 @@ impl SettingsView {
                             .child(div().text_sm().child("Let agents use the browser"))
                             .child(div().text_xs().text_color(p.muted).child(
                                 "They work in an \"agentex\" profile without your accounts, unless you ask for another. \
-                                 Outside Full access, each script asks first. Codex can use it only in Full access. \
-                                 Project chat can't while its local checkout is protected.",
+                                 Outside Full access, each script asks first. Project chat can inspect and test pages. \
+                                 Codex requires Full access and can't use ego in protected Project chat.",
                             )),
                     )
                     .child(

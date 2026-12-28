@@ -1410,13 +1410,13 @@ impl Agent {
     }
 
     /// Looks up, as a prompt starts, whether this chat can use the browser
-    /// and in which space. Project chat can't while its checkout is
-    /// protected ([`Self::local_verdict`]), so it never gets the guide.
+    /// and in which space. Codex keeps its read-only sandbox in protected chats.
     async fn sync_browser(&mut self, cancel: &CancellationToken) {
         let protected = self.local_read_only();
         let (cwd, id) = (self.cwd.clone(), self.session_id.clone());
         let setup = self.browser_setup.clone();
-        let look = move || crate::browser::section_for(setup, &cwd, &id, protected);
+        let codex = self.provider.api == crate::config::ApiKind::Codex;
+        let look = move || crate::browser::section_for(setup, &cwd, &id, protected, codex);
         tokio::select! {
             found = tokio::task::spawn_blocking(look) => self.browser = found.unwrap_or(None),
             _ = cancel.cancelled() => {}
@@ -1485,14 +1485,13 @@ impl Agent {
     /// call, before the mode and the rules; `None` when it isn't. Whatever
     /// the mode, tools that change files are refused, with a note for the
     /// model, and so are MCP tools their server marks as writing; the rest
-    /// runs, but for a destructive shell command ([`Self::destructive`]),
+    /// runs, but for a destructive command or browser script,
     /// which asks outside Full access. Shell commands aren't checked for
     /// writes: that code changes go to a worktree is what the model is told
     /// ([`crate::prompt::local_section`]), not enforced on them. A deny rule
     /// still refuses. Markdown writes to the memory directory, outside the
     /// project, stay allowed, and so do writes and edits of files in a temp
-    /// dir ([`permissions::local_tmp_file`]). Browser scripts, which can
-    /// write anywhere, are refused.
+    /// dir ([`permissions::local_tmp_file`]).
     pub(crate) fn local_verdict(&self, name: &str, input: &Value) -> Option<Verdict> {
         if !self.local_read_only() || self.memory_file(name, input) {
             return None;
@@ -1515,9 +1514,6 @@ impl Agent {
         }
         if self.mcp.as_ref().is_some_and(|m| m.writes(name)) {
             return Some(Verdict::Deny(LOCAL_MCP_REFUSAL.into()));
-        }
-        if bash_command(name, input).is_some_and(crate::browser::runs_script) {
-            return Some(Verdict::Deny(crate::browser::LOCAL_REFUSAL.into()));
         }
         let asks = self.mode != Mode::Bypass && self.always_asks(name, input);
         Some(if asks {
@@ -3838,7 +3834,7 @@ mod tests {
     }
 
     #[test]
-    fn a_browser_script_always_asks_and_project_chat_refuses_it() {
+    fn browser_scripts_ask_outside_full_access_including_in_project_chat() {
         const SCRIPT: &str = "cd app && ego-browser nodejs < a.js";
         const GUIDE: &str = "ego-browser skill";
         let (main_dir, wt) = task_repo("browser-verdict");
@@ -3879,12 +3875,32 @@ mod tests {
         let mut local = Agent::new(deepseek(), main_dir);
         for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan, Mode::Bypass] {
             local.set_mode(mode);
-            let Verdict::Deny(why) = bash(&local, SCRIPT) else {
-                panic!("{mode:?}");
-            };
-            assert!(why.contains("start_worktree"), "{why}");
+            local.permissions = Permissions::default();
+            let script = bash(&local, SCRIPT);
+            if mode == Mode::Bypass {
+                assert!(matches!(script, Verdict::Allow));
+            } else {
+                assert!(
+                    matches!(
+                        script,
+                        Verdict::Ask {
+                            forced: true,
+                            allow_always: false,
+                            ..
+                        }
+                    ),
+                    "{mode:?}"
+                );
+            }
             assert!(matches!(bash(&local, GUIDE), Verdict::Allow), "{mode:?}");
+            assert!(matches!(
+                local.verdict("edit", &json!({"path":"src/main.rs"})),
+                Verdict::Deny(_)
+            ));
+            local.permissions = Permissions::from_lists(&[], &["bash"], &[]).unwrap();
+            assert!(matches!(bash(&local, SCRIPT), Verdict::Deny(_)), "{mode:?}");
         }
+        local.permissions = Permissions::default();
         // With local edits allowed it is a chat like any other.
         local.permissions.local_edits = true;
         assert!(matches!(bash(&local, SCRIPT), Verdict::Allow));

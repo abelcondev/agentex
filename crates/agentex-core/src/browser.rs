@@ -242,23 +242,34 @@ pub(crate) fn section_for(
     cwd: &Path,
     session_id: &str,
     protected: bool,
+    codex: bool,
 ) -> Option<String> {
     let on = setup.as_ref().map_or_else(enabled, |s| s.on);
-    if !on {
+    let mut text = if !on || (protected && codex) {
         let installed = setup.map_or_else(|| cli().is_some(), |s| s.state != State::NotInstalled);
-        return installed.then(|| disabled(protected));
-    }
-    if protected {
-        return None;
-    }
-    match setup.map_or_else(|| session_state(cli(), CLI_TIMEOUT), |s| s.state) {
-        State::Ready { command, .. } => {
-            let space = space_name(cwd, session_id);
-            crate::worktree::note_space(cwd, &space);
-            Some(section(&command, &space))
+        if !installed {
+            return None;
         }
-        _ => None,
+        if protected && codex {
+            return Some(format!(
+                "{OFF}. The read-only sandbox in Project chat blocks ego lite in every mode. Do not run `{CLI}`, even if a skill recommends it. Hand browser work to a worktree with start_worktree."
+            ));
+        }
+        disabled()
+    } else {
+        let State::Ready { command, .. } =
+            setup.map_or_else(|| session_state(cli(), CLI_TIMEOUT), |s| s.state)
+        else {
+            return None;
+        };
+        let space = space_name(cwd, session_id);
+        crate::worktree::note_space(cwd, &space);
+        section(&command, &space)
+    };
+    if protected {
+        text.push_str("\n- In Project chat, use the browser only to inspect pages and test. Do not change files in the checkout.");
     }
+    Some(text)
 }
 
 /// What [`section`] starts with, and what lifts it; see [`announced`].
@@ -267,14 +278,10 @@ const OFF: &str = "Browser: ego lite can no longer be used in this chat";
 
 const DISABLED: &str = "Browser: ego lite is turned off";
 
-fn disabled(protected: bool) -> String {
-    let mut text = format!(
-        "{DISABLED}. Do not use ego lite or run `{CLI}`, even if a skill recommends it. A request for a browser is not permission to use ego."
-    );
-    if !protected {
-        text.push_str(&format!(" Only if the user explicitly asks to use ego by name for a task, use it for that task with the profileId of the \"{PROFILE}\" profile (create it if missing), unless they explicitly request another profile."));
-    }
-    text
+fn disabled() -> String {
+    format!(
+        "{DISABLED}. Do not use ego lite or run `{CLI}`, even if a skill recommends it. A request for a browser is not permission to use ego. Only if the user explicitly asks to use ego by name for a task, use it for that task with the profileId of the \"{PROFILE}\" profile (create it if missing), unless they explicitly request another profile."
+    )
 }
 
 /// How an agent uses the browser, for every engine. `command`: the CLI;
@@ -325,12 +332,6 @@ pub(crate) fn announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> 
 }
 
 // ---- Permissions -----------------------------------------------------------
-
-/// What Project chat's model is told when it runs a browser script.
-pub const LOCAL_REFUSAL: &str = "Refused: browser scripts can read and write any file, so Project \
-     chat doesn't run them while the local checkout is protected. Hand the work that needs the \
-     browser to a worktree chat with start_worktree. The user can also allow edits here in \
-     Settings > Permissions > Local checkout. `ego-browser skill`, `help` and `--version` do run.";
 
 /// The CLI's arguments that only print something.
 fn prints(args: &[String]) -> bool {
@@ -973,8 +974,8 @@ mod tests {
     }
 
     #[test]
-    fn disabled_overrides_skills_without_offering_a_protected_checkout_an_exception() {
-        let rule = disabled(false);
+    fn disabled_overrides_skills_unless_requested_by_name() {
+        let rule = disabled();
         for part in [
             "Do not use ego",
             "ego-browser",
@@ -985,7 +986,6 @@ mod tests {
         ] {
             assert!(rule.contains(part));
         }
-        assert!(!disabled(true).contains("by name"));
         let first = news(Some(&rule), None).unwrap();
         assert_eq!(
             news(Some(&rule), announced([first.as_str()].into_iter())),

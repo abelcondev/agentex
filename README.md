@@ -57,7 +57,7 @@ DeepSeek often goes straight to the change.
 
 ### Browser
 
-Every agent, on any provider, can use a real browser through
+Agents can use a real browser through
 [ego lite](https://lite.ego.app/): to test a web app, check how it looks, read
 console and network errors, or read a page that needs one. Install ego lite and
 finish its setup; agentex doesn't download or install it. Settings › Browser
@@ -81,8 +81,12 @@ available and does not change sandbox permissions.
   its turn with a question.
 - Outside Full access, `ego-browser nodejs` asks every time, as its scripts can
   read and write any file. `ego-browser skill`, `help` and `--version` don't ask.
-- Project chat refuses the scripts while its local checkout is protected.
-- Codex can use it only in Full access: its sandboxes block ego lite.
+- With checkout protection on, Project chat can inspect pages and test apps.
+  Code changes go to a worktree. Like other shell commands, scripts can write
+  files, so keeping the checkout untouched relies on the agent following instructions.
+- Codex needs Full access and a writable sandbox. In protected Project chat
+  its sandbox stays read-only in every mode, even if you ask for ego by name.
+  Use a worktree for browser tasks there.
 
 ### Web search
 
@@ -146,11 +150,11 @@ agentex, which allows it, and leaving Full access takes effect at once.
 **Project chat** runs on the project's local checkout, whatever the branch.
 Once the repository has a commit, Project chat doesn't edit files by default: whatever the mode, the file-editing tools are
 refused (but in a temp dir or the memory directory), and so are MCP tools their server marks as
-writing (`readOnlyHint: false` or `destructiveHint: true`) and
-[browser](#browser) scripts, and the model is
-told to propose a worktree instead. Full access cannot override this project setting
+writing (`readOnlyHint: false` or `destructiveHint: true`). The model is
+told to propose a worktree for changes. Full access cannot override this project setting
 (Settings → Permissions → Local checkout). Codex receives a read-only sandbox
-in every mode. Other engines can still run shell commands that write. agentex
+in every mode. Other engines can still run shell commands, including
+[browser](#browser) scripts, that write files. agentex
 instructs the model to leave the checkout alone, checks deny rules and asks
 about destructive commands outside Full access.
 The model hears these rules once, with its first prompt. A folder can also become
