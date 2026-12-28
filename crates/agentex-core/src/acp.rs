@@ -8,6 +8,7 @@
 //! reuse it; what an agent's updates mean to a session is its engine's job
 //! (see [`crate::antigravity`]).
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -131,27 +132,128 @@ pub(crate) async fn interruptible<T>(
     }
 }
 
+/// The CLIs running now, in any session of this process, for
+/// [`end_engines`].
+static LIVE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+/// How long an engine asked to end has to finish writing its conversation.
+#[cfg(unix)]
+const END_GRACE: Duration = Duration::from_secs(1);
+
+/// Ends every engine still running, with what it started. For a program
+/// about to exit, which skips the destructors that would; it returns once
+/// they are gone. The engine is asked first, so it can finish writing its
+/// conversation. Closing its input is not enough: Claude Code lives on while
+/// a background task runs.
+pub(crate) fn end_engines() {
+    // Held to the end: another exit path waits for this one, and no engine
+    // starts meanwhile.
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(unix)]
+    {
+        live.retain(|&pid| running(pid));
+        if live.is_empty() {
+            return;
+        }
+        let table = processes();
+        for &pid in live.iter() {
+            end_tree(pid, &table, libc::SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + END_GRACE;
+        while live.iter().any(|&pid| running(pid)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for &pid in live.iter().filter(|&&pid| running(pid)) {
+            end_tree(pid, &processes(), libc::SIGKILL);
+        }
+    }
+    live.clear();
+}
+
+/// Whether `pid` is a child of this process that hasn't ended. Leaves its
+/// exit status for whoever waits for it.
+#[cfg(unix)]
+fn running(pid: u32) -> bool {
+    // SAFETY: `info` is a plain C struct the call fills in; zeroed, it says
+    // that no child ended.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let how = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, how) == 0 && info.si_pid() == 0
+    }
+}
+
+/// Every process with its parent, or none if they can't be listed.
+#[cfg(unix)]
+fn processes() -> Vec<(u32, u32)> {
+    let mut ps = std::process::Command::new("ps");
+    ps.args(["-A", "-o", "pid=", "-o", "ppid="]);
+    let out = crate::git::run_timed_for(ps, Duration::from_secs(1));
+    let text = out.map(|o| o.stdout).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let mut ids = line.split_whitespace().map(|id| id.parse().ok());
+            Some((ids.next()??, ids.next()??))
+        })
+        .collect()
+}
+
+/// What `root` started and still has a parent under it, at any depth.
+#[cfg(unix)]
+fn descendants(root: u32, table: &[(u32, u32)]) -> Vec<u32> {
+    let mut found = vec![root];
+    let mut next = 0;
+    while let Some(&parent) = found.get(next) {
+        for &(pid, ppid) in table {
+            if ppid == parent && !found.contains(&pid) {
+                found.push(pid);
+            }
+        }
+        next += 1;
+    }
+    found.split_off(1)
+}
+
+/// Sends `signal` to the group `pid` leads and kills its descendants, which
+/// may be in other groups: Claude Code gives each shell its own. One whose
+/// parent ended (a server started with `&`) is no longer a descendant, and
+/// nothing tells it from a process of the user's, so it is left alone.
+#[cfg(unix)]
+fn end_tree(pid: u32, table: &[(u32, u32)], signal: libc::c_int) {
+    // SAFETY: plain syscalls; `pid` is an unreaped child of ours that leads
+    // its own group, and the others were just listed under it.
+    unsafe {
+        libc::killpg(pid as libc::pid_t, signal);
+        for child in descendants(pid, table) {
+            libc::kill(child as libc::pid_t, libc::SIGKILL);
+        }
+    }
+}
+
 /// Each CLI owns a fresh process group. Also clean it up if cancellation
 /// drops an in-progress handshake before the engine is installed.
-pub(crate) struct ProviderChild(pub(crate) Child);
+pub(crate) struct ProviderChild(pub(crate) Child, Option<u32>);
 
 impl ProviderChild {
     pub(crate) fn spawn(command: &mut tokio::process::Command) -> std::io::Result<Self> {
         #[cfg(unix)]
         command.process_group(0);
-        command.kill_on_drop(true).spawn().map(Self)
+        let child = command.kill_on_drop(true).spawn()?;
+        let pid = child.id();
+        LIVE.lock().unwrap_or_else(|e| e.into_inner()).extend(pid);
+        Ok(Self(child, pid))
     }
 
-    fn kill_group(&self) {
+    /// Kills it and what it started.
+    fn kill_tree(&self) {
         #[cfg(unix)]
         if let Some(pid) = self.0.id() {
-            // The unreaped child's PID is the group ID we assigned at spawn.
-            unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL) };
+            end_tree(pid, &processes(), libc::SIGKILL);
         }
     }
 
     pub(crate) async fn terminate(&mut self) -> Result<()> {
-        self.kill_group();
+        self.kill_tree();
         tokio::time::timeout(Duration::from_secs(1), self.0.kill()).await??;
         Ok(())
     }
@@ -159,7 +261,10 @@ impl ProviderChild {
 
 impl Drop for ProviderChild {
     fn drop(&mut self) {
-        self.kill_group();
+        self.kill_tree();
+        if let Some(pid) = &self.1 {
+            LIVE.lock().unwrap_or_else(|e| e.into_inner()).remove(pid);
+        }
     }
 }
 
@@ -179,6 +284,18 @@ pub struct Client {
 impl Client {
     pub(crate) async fn terminate(&mut self) -> Result<()> {
         self.child.terminate().await
+    }
+
+    /// Whether commands it started are running: engines give each shell a
+    /// process group of its own, unlike their helpers and MCP servers.
+    pub(crate) fn runs_shells(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.0.id() {
+            // SAFETY: plain syscall that only reads.
+            let leads = |p: &u32| unsafe { libc::getpgid(*p as libc::pid_t) } == *p as libc::pid_t;
+            return descendants(pid, &processes()).iter().any(leads);
+        }
+        false
     }
 
     /// Starts `program args` in `cwd`.
@@ -369,6 +486,18 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn descendants_are_only_what_is_under_the_process() {
+        // 10 runs 11, which runs 12 and 13; 20 is another process's, and 14
+        // lost its parent.
+        let table = [(12, 11), (10, 1), (11, 10), (13, 11), (14, 1), (20, 2)];
+        assert_eq!(descendants(10, &table), [11, 12, 13]);
+        assert_eq!(descendants(20, &table), [0; 0]);
+        // A table read while processes change can have a loop.
+        assert_eq!(descendants(1, &[(2, 1), (1, 2)]), [2]);
+    }
 
     #[test]
     fn messages_are_told_apart() {

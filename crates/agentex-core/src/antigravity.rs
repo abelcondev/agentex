@@ -808,6 +808,14 @@ impl Agent {
         if let Some(e) = self.agy.as_mut()
             && (e.client.exited() || e.mcp != mcp || e.bridge != bridge)
         {
+            // agentex doesn't know its background commands, so it can't wait
+            // for them as it does for Claude Code's.
+            if e.client.runs_shells() {
+                let _ = tx.send(AgentEvent::Notice(
+                    "Antigravity restarted because its MCP servers changed, which stopped the commands it had left running."
+                        .into(),
+                ));
+            }
             self.agy = None;
         }
         if self.agy.is_none() {

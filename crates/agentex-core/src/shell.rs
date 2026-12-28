@@ -33,9 +33,16 @@ const MAX_PENDING_BYTES: usize = 4096;
 /// would stop them.
 static LIVE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
-/// Kills every background shell still running, with what it started. For a
-/// program about to exit; the shells' own tasks may not get to run again.
-pub fn kill_background_shells() {
+/// Ends what the chats of this process still run: their engines and
+/// background shells, with what those started. For a program about to exit.
+pub fn end_processes() {
+    crate::acp::end_engines();
+    kill_background_shells();
+}
+
+/// Kills every background shell still running, with what it started; the
+/// shells' own tasks may not get to run again.
+fn kill_background_shells() {
     #[cfg(unix)]
     for pid in std::mem::take(&mut *LIVE.lock().unwrap()) {
         // SAFETY: plain syscall; pid leads the process group of a shell

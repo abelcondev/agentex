@@ -30,6 +30,14 @@ You are the user's engineering partner: they want your judgment as well as your 
 - Before your first tool call, say in one sentence what you're about to do. While working, update the user only when you find something important or change direction. When you finish, lead with the outcome, then the details for whoever wants them.
 - Correct an earlier statement only when the error would change the user's code, conclusions or decisions; say it plainly and carry on.";
 
+/// What every engine is told about the processes it starts. Quitting ends
+/// background shells, but can't find a server detached with `&`.
+pub const PROCESSES: &str = "\
+Local servers and other long-running processes you start:
+- Stop each one once you no longer need it, at the latest when the task is done: with many tasks in parallel they pile up, holding ports and memory. If you leave one on purpose, for example because the user asked to keep the page open, say so, with its address and how to stop it.
+- Run them with your shell tool's background option if it has one, not with `&` or `nohup`: a detached process can't be listed or stopped from the app, and outlives it.
+- Stop only what you started, by its background task or process ID. Don't stop processes by name, pattern or port: that can hit another task's or the user's.";
+
 /// When to delegate, for Claude Code, whose own `Agent` tool starts
 /// subagents. agentex's own loop has no subagent tool, so it doesn't get it.
 pub const DELEGATING: &str = "\
@@ -41,17 +49,17 @@ Delegating:
 /// What agentex adds to Antigravity's system prompt: it has no subagent
 /// tool of its own to delegate to.
 pub fn antigravity_prompt() -> String {
-    PARTNER.to_string()
+    format!("{PARTNER}\n\n{PROCESSES}")
 }
 
 /// What agentex adds to Codex's developer instructions.
 pub fn codex_prompt() -> String {
-    PARTNER.to_string()
+    format!("{PARTNER}\n\n{PROCESSES}")
 }
 
 /// What agentex adds to Claude Code's system prompt.
 pub fn claude_code_prompt() -> String {
-    format!("{PARTNER}\n\n{DELEGATING}")
+    format!("{PARTNER}\n\n{PROCESSES}\n\n{DELEGATING}")
 }
 
 /// What done means in a task session (see [`task_section`]); `{branch}` is
@@ -434,6 +442,7 @@ mod tests {
         for text in [
             BASE,
             PARTNER,
+            PROCESSES,
             DELEGATING,
             PLAN_ON,
             PLAN_OFF,

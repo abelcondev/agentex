@@ -1214,8 +1214,9 @@ impl Agent {
                     Some(_) => String::new(),
                 };
                 let text = format!(
-                    "\n\n{}{text}{task}{}",
+                    "\n\n{}\n\n{}{text}{task}{}",
                     crate::prompt::PARTNER,
+                    crate::prompt::PROCESSES,
                     crate::limits::COMPACTION_NOTE
                 );
                 self.session_context = Some((crate::prompt::wrap_context(&text), today));

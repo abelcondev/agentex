@@ -7250,6 +7250,8 @@ mod engine_behavior;
 mod full_access;
 #[path = "e2e/guides.rs"]
 mod guides;
+#[path = "e2e/processes.rs"]
+mod processes;
 
 #[tokio::test]
 async fn codex_background_agents_are_read_only_and_scoped() {

@@ -3048,6 +3048,12 @@ fn main() {
             fonts::register(cx);
             bind_keys(cx);
             terminal::bind_keys(cx);
+            // macOS ends the process without running destructors.
+            cx.on_app_quit(|_| {
+                agentex_core::shell::end_processes();
+                async {}
+            })
+            .detach();
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(None, size(px(1180.), px(780.)), cx)),
                 titlebar: Some(TitlebarOptions {

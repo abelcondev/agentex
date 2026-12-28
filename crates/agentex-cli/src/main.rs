@@ -196,7 +196,7 @@ async fn main() {
     end_on_termination();
     let result = run().await;
     let _ = std::io::stdout().flush();
-    agentex_core::shell::kill_background_shells();
+    agentex_core::shell::end_processes();
     // Exit here rather than return: dropping the runtime would wait for the
     // stdin read still blocked in its thread (after Ctrl+C at the prompt).
     std::process::exit(match result {
@@ -209,8 +209,8 @@ async fn main() {
 }
 
 /// SIGTERM and SIGHUP end the process the way Ctrl+C does, and take the
-/// background shells with it: they run in their own process groups, so
-/// nothing else would stop them.
+/// engines and background shells with it: they run in their own process
+/// groups, so nothing else would stop them.
 fn end_on_termination() {
     #[cfg(unix)]
     for (kind, code) in [
@@ -220,7 +220,7 @@ fn end_on_termination() {
         if let Ok(mut signal) = tokio::signal::unix::signal(kind) {
             tokio::spawn(async move {
                 signal.recv().await;
-                agentex_core::shell::kill_background_shells();
+                agentex_core::shell::end_processes();
                 std::process::exit(code);
             });
         }
@@ -577,7 +577,7 @@ async fn run() -> Result<()> {
                 println!("\n{RED}[cancelled]{RESET}");
                 session.cancel();
                 let _ = std::io::stdout().flush();
-                agentex_core::shell::kill_background_shells();
+                agentex_core::shell::end_processes();
                 std::process::exit(130);
             }
             break;
