@@ -5,6 +5,7 @@ use super::*;
 use agentex_core::browser::{Setup, State};
 
 const TOLD: &str = "Browser: you have a real one";
+const DISABLED: &str = "Browser: ego lite is turned off";
 const LIFTED: &str = "can no longer be used in this chat";
 const ENGINES: [Engine; 4] = [
     Engine::Native,
@@ -36,7 +37,7 @@ fn worktree(dir: &TempDir, other: &TempDir) {
 }
 
 #[tokio::test]
-async fn each_engine_is_told_only_when_the_browser_is_on_and_ready() {
+async fn each_engine_hears_the_browser_setting_once_and_when_it_changes() {
     for engine in ENGINES {
         for (on, ready) in [(true, true), (true, false), (false, true)] {
             let at = format!("{engine:?}, on: {on}, ready: {ready}");
@@ -48,8 +49,8 @@ async fn each_engine_is_told_only_when_the_browser_is_on_and_ready() {
                 _ => cli(engine, &dir),
             };
             agent.set_mode(Mode::Bypass);
-            // Turned off in Settings before the last prompt.
-            for on in [on, on, false] {
+            // Switched in Settings before the last prompt.
+            for on in [on, on, !on] {
                 agent = agent.with_browser(setup(on, ready));
                 (agent, _) = run_turn(agent, "ls", no_permissions).await;
             }
@@ -65,17 +66,65 @@ async fn each_engine_is_told_only_when_the_browser_is_on_and_ready() {
             };
             let said: Vec<_> = got
                 .iter()
-                .map(|t| (t.contains(TOLD), t.contains(LIFTED)))
+                .map(|t| (t.contains(TOLD), t.contains(DISABLED)))
                 .collect();
-            let expected = match on && ready {
-                true => [(true, false), (false, false), (false, true)],
-                false => [(false, false); 3],
-            };
-            assert_eq!(said, expected, "{at}: {got:?}");
-            if on && ready {
-                let named = got[0].contains("`main-") && got[0].contains("/task`");
-                assert!(named, "{at}: {}", got[0]);
+            assert_eq!(
+                said,
+                [(on && ready, !on), (false, false), (!on && ready, on)],
+                "{at}: {got:?}"
+            );
+            if ready {
+                let guide = &got[if on { 0 } else { 2 }];
+                assert!(
+                    guide.contains("`main-") && guide.contains("/task`"),
+                    "{at}: {guide}"
+                );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn old_chats_resumed_or_forked_while_off_hear_the_rule() {
+    for engine in ENGINES {
+        for fork in [false, true] {
+            let dir = TempDir::new();
+            let mock = MockProvider::start((0..3).map(|_| o_reply_text("a")).collect()).await;
+            let mut agent = match engine {
+                Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass),
+                _ => cli(engine, &dir),
+            }
+            .with_browser(Setup {
+                on: false,
+                state: State::NotInstalled,
+            });
+            agent.set_mode(Mode::Bypass);
+            (agent, _) = run_turn(agent, "ls", no_permissions).await;
+            if fork {
+                agent.fork(None).unwrap();
+            } else {
+                agent = Agent::resume(agent.to_session(), agent.provider.clone());
+            }
+            agent.set_mode(Mode::Bypass);
+            agent = agent.with_browser(setup(false, true));
+            (agent, _) = run_turn(agent, "ls", no_permissions).await;
+            run_turn(agent, "ls", no_permissions).await;
+            let counts: Vec<_> = match engine {
+                Engine::Native => mock
+                    .requests()
+                    .iter()
+                    .map(|r| r.text().matches(DISABLED).count())
+                    .collect(),
+                _ => received(engine, &dir)
+                    .iter()
+                    .map(|t| t.matches(DISABLED).count())
+                    .collect(),
+            };
+            assert_eq!(
+                counts,
+                [0, 1, usize::from(engine == Engine::Native)],
+                "{engine:?}, fork={fork}"
+            );
         }
     }
 }
