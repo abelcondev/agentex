@@ -13,6 +13,17 @@ case "${1:-}" in
   *) echo "usage: $0 [--dry-run]" >&2; exit 2 ;;
 esac
 
+# macOS defaults to a soft limit of 256 open files in Finder-launched shells,
+# which makes parallel `cargo test` fail with EMFILE. Raise it for this process.
+min_open_files=8192
+open_files=$(ulimit -Sn)
+if [ "$open_files" != "unlimited" ] && [ "$open_files" -lt "$min_open_files" ]; then
+  if ! ulimit -Sn "$min_open_files" 2>/dev/null; then
+    echo "app-check: cannot raise open-file limit from $open_files to $min_open_files (hard limit: $(ulimit -Hn))" >&2
+    exit 1
+  fi
+fi
+
 cd "$(git rev-parse --show-toplevel)"
 
 if [ -n "$(git status --porcelain)" ]; then

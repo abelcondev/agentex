@@ -348,13 +348,17 @@ impl AgentexApp {
             let headline = state.headline(now);
             let stale = headline.is_none_or(|h| h.out_of_date);
             let dot = headline.and_then(|h| level_color(h.level, p));
+            let letters = crate::composer::provider_monogram(sub.name());
             h_flex()
                 .flex_none()
                 .gap(px(5.))
                 .child(
                     div()
                         .relative()
-                        .child(sidebar::monogram(sub.name(), px(18.), p))
+                        .child(
+                            sidebar::provider_badge(sub.name(), px(18.), p)
+                                .debug_selector(move || format!("usage-row-monogram-{letters}")),
+                        )
                         .when_some(dot, |d, color| {
                             d.child(
                                 div()
@@ -476,7 +480,11 @@ impl AgentexApp {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(sidebar::monogram(sub.name(), px(22.), p))
+                    .child({
+                        let letters = crate::composer::provider_monogram(sub.name());
+                        sidebar::provider_badge(sub.name(), px(22.), p)
+                            .debug_selector(move || format!("usage-view-monogram-{letters}"))
+                    })
                     .child(
                         v_flex()
                             .flex_1()
