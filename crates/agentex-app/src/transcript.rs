@@ -1032,21 +1032,7 @@ impl AgentexApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match row {
-            Row::Item(ix) => {
-                let item = &self.conv().items[ix];
-                let row = self.render_item(ix, item, cx);
-                if image_path(item).is_some()
-                    && let Some(strip) = self.image_strip(ix..ix + 1, window, cx)
-                {
-                    return v_flex()
-                        .w_full()
-                        .gap_2()
-                        .child(row)
-                        .child(strip)
-                        .into_any_element();
-                }
-                row
-            }
+            Row::Item(ix) => self.render_item(ix, &self.conv().items[ix], window, cx),
             Row::Tools(range) => self.render_tool_group(range, window, cx),
             Row::Work { user, range } => self.render_work(user, range, kinds, window, cx),
         }
@@ -1187,26 +1173,19 @@ impl AgentexApp {
                         .gap_2()
                         .border_l_1()
                         .border_color(p.hairline)
-                        .map(|mut col| {
-                            let mut start = range.start;
-                            for ix in range.clone() {
-                                col = col.child(self.render_item(ix, &items[ix], cx));
-                                if image_path(&items[ix]).is_none() {
-                                    start = ix + 1;
-                                } else if ix + 1 == range.end
-                                    || image_path(&items[ix + 1]).is_none()
-                                {
-                                    col = col.children(self.image_strip(start..ix + 1, window, cx));
-                                }
-                            }
-                            col
-                        }),
+                        .children(range.map(|ix| self.render_item(ix, &items[ix], window, cx))),
                 )
             })
             .into_any_element()
     }
 
-    pub(crate) fn render_item(&self, ix: usize, item: &Item, cx: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_item(
+        &self,
+        ix: usize,
+        item: &Item,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = style::palette(cx);
         match item {
             Item::User {
@@ -1392,6 +1371,14 @@ impl AgentexApp {
                 };
                 let row = row.on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)));
                 let mut col = v_flex().w_full().gap_1().child(row);
+                if let Some(path) = image_path(item) {
+                    col = col.children(self.file_thumbnail(
+                        ix,
+                        self.conv().cwd.join(path),
+                        window,
+                        cx,
+                    ));
+                }
                 if let (Some(d), true) = (diff.as_ref(), *expanded) {
                     col = col.child(d.render(cx));
                 }
@@ -2018,49 +2005,42 @@ impl Asset for Thumbnail {
 }
 
 impl AgentexApp {
-    fn image_strip(
+    fn file_thumbnail(
         &self,
-        range: Range<usize>,
+        ix: usize,
+        path: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let p = style::palette(cx);
-        let mut strip = h_flex().w_full().flex_wrap().gap_2();
-        let mut visible = false;
-        for ix in range {
-            let conv = self.conv();
-            let path = conv.cwd.join(image_path(&conv.items[ix])?);
-            let slot = div()
-                .id(("file-thumbnail", ix))
-                .flex_none()
-                .w(px(120.))
-                .h(px(80.));
-            // Reserve the final size while loading. Failed reads leave no slot.
-            let slot = match window.use_asset::<Thumbnail>(&path, cx) {
-                Some(None) => continue,
-                None => slot,
-                Some(Some(image)) => slot
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .rounded(style::RADIUS_SM)
-                    .bg(p.sunken)
-                    .overflow_hidden()
-                    .child(
-                        img(image)
-                            .max_w(px(120.))
-                            .max_h(px(80.))
-                            .object_fit(ObjectFit::Contain),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_image_file(path.clone(), window, cx)
-                    })),
-            };
-            strip = strip.child(slot);
-            visible = true;
-        }
-        visible.then(|| strip.into_any_element())
+        let slot = div()
+            .id(("file-thumbnail", ix))
+            .flex_none()
+            .w(px(120.))
+            .h(px(80.));
+        // Reserve the final size while loading. Failed reads leave no slot.
+        let slot = match window.use_asset::<Thumbnail>(&path, cx) {
+            Some(None) => return None,
+            None => slot,
+            Some(Some(image)) => slot
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .rounded(style::RADIUS_SM)
+                .bg(p.sunken)
+                .overflow_hidden()
+                .child(
+                    img(image)
+                        .max_w(px(120.))
+                        .max_h(px(80.))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_image_file(path.clone(), window, cx)
+                })),
+        };
+        Some(slot.into_any_element())
     }
 }
 
