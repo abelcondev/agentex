@@ -73,3 +73,38 @@ async fn an_engine_that_ends_takes_the_servers_under_it() {
     unsafe { libc::killpg(pid, libc::SIGKILL) };
     panic!("the server outlived its engine");
 }
+
+/// Antigravity restarts when its tools change, as when Project chat's
+/// checkout becomes protected.
+#[tokio::test]
+async fn an_antigravity_restart_says_that_it_stopped_commands() {
+    for server in [false, true] {
+        let dir = TempDir::new();
+        main_checkout(dir.path());
+        let mut agent = cli(Engine::Antigravity, &dir);
+        if server {
+            let path = dir.path().join("fake-agy");
+            let script = std::fs::read_to_string(&path).unwrap().replacen(
+                "import sys\n",
+                "import sys, subprocess\n\
+                 subprocess.Popen(['sleep', '300'], start_new_session=True)\n",
+                1,
+            );
+            std::fs::write(&path, script).unwrap();
+        }
+        agent.set_mode(Mode::Bypass);
+        let never = CancellationToken::new();
+        let mut said = Vec::new();
+        for edits in [true, false] {
+            agent = agent.with_permissions(Permissions {
+                local_edits: edits,
+                ..Default::default()
+            });
+            let (_, seen) = engine_turn(&mut agent, "ls", Decision::Allow, &never).await;
+            said.push(seen.iter().any(|s| s.contains("Antigravity restarted")));
+        }
+        let starts = agy_calls(&dir);
+        let starts = starts.iter().filter(|(m, _)| m == "initialize").count();
+        assert_eq!((starts, said), (2, vec![false, server]), "server: {server}");
+    }
+}

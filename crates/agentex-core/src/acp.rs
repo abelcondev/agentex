@@ -136,36 +136,61 @@ pub(crate) async fn interruptible<T>(
 /// [`end_engines`].
 static LIVE: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
+/// How long an engine asked to end has to finish writing its conversation.
+#[cfg(unix)]
+const END_GRACE: Duration = Duration::from_secs(1);
+
 /// Ends every engine still running, with what it started. For a program
-/// about to exit, which skips the destructors that would. The engine itself
-/// is asked to end, so it can finish writing its conversation; closing its
-/// input is not enough, as Claude Code lives on while a background task runs.
+/// about to exit, which skips the destructors that would; it returns once
+/// they are gone. The engine is asked first, so it can finish writing its
+/// conversation. Closing its input is not enough: Claude Code lives on while
+/// a background task runs.
 pub(crate) fn end_engines() {
-    let live = std::mem::take(&mut *LIVE.lock().unwrap_or_else(|e| e.into_inner()));
+    // Held to the end: another exit path waits for this one, and no engine
+    // starts meanwhile.
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(unix)]
-    if !live.is_empty() {
-        let table = processes();
-        let own = std::process::id();
-        for pid in live {
-            // Not one that ended, whose ID another process may have by now.
-            if table.contains(&(pid, own)) {
-                end_tree(pid, &table, libc::SIGTERM);
-            }
+    {
+        live.retain(|&pid| running(pid));
+        if live.is_empty() {
+            return;
         }
+        let table = processes();
+        for &pid in live.iter() {
+            end_tree(pid, &table, libc::SIGTERM);
+        }
+        let deadline = std::time::Instant::now() + END_GRACE;
+        while live.iter().any(|&pid| running(pid)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for &pid in live.iter().filter(|&&pid| running(pid)) {
+            end_tree(pid, &processes(), libc::SIGKILL);
+        }
+    }
+    live.clear();
+}
+
+/// Whether `pid` is a child of this process that hasn't ended. Leaves its
+/// exit status for whoever waits for it.
+#[cfg(unix)]
+fn running(pid: u32) -> bool {
+    // SAFETY: `info` is a plain C struct the call fills in; zeroed, it says
+    // that no child ended.
+    unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let how = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, how) == 0 && info.si_pid() == 0
     }
 }
 
 /// Every process with its parent, or none if they can't be listed.
 #[cfg(unix)]
 fn processes() -> Vec<(u32, u32)> {
-    let out = std::process::Command::new("ps")
-        .args(["-A", "-o", "pid=", "-o", "ppid="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
+    let mut ps = std::process::Command::new("ps");
+    ps.args(["-A", "-o", "pid=", "-o", "ppid="]);
+    let out = crate::git::run_timed_for(ps, Duration::from_secs(1));
     let text = out.map(|o| o.stdout).unwrap_or_default();
-    String::from_utf8_lossy(&text)
-        .lines()
+    text.lines()
         .filter_map(|line| {
             let mut ids = line.split_whitespace().map(|id| id.parse().ok());
             Some((ids.next()??, ids.next()??))
@@ -259,6 +284,18 @@ pub struct Client {
 impl Client {
     pub(crate) async fn terminate(&mut self) -> Result<()> {
         self.child.terminate().await
+    }
+
+    /// Whether commands it started are running: engines give each shell a
+    /// process group of its own, unlike their helpers and MCP servers.
+    pub(crate) fn runs_shells(&self) -> bool {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.0.id() {
+            // SAFETY: plain syscall that only reads.
+            let leads = |p: &u32| unsafe { libc::getpgid(*p as libc::pid_t) } == *p as libc::pid_t;
+            return descendants(pid, &processes()).iter().any(leads);
+        }
+        false
     }
 
     /// Starts `program args` in `cwd`.

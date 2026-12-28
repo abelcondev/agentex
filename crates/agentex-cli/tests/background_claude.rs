@@ -123,16 +123,29 @@ fn claude_dying_between_turns_ends_the_wait() {
 /// own, when only its input closes (#481).
 #[test]
 fn ending_the_cli_stops_claude_and_its_servers_and_nothing_else() {
-    let dir = temp("servers");
+    ends_with_its_servers("servers", "");
+}
+
+#[test]
+fn a_claude_that_ignores_sigterm_ends_with_the_cli_too() {
+    ends_with_its_servers(
+        "stubborn",
+        "import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n",
+    );
+}
+
+fn ends_with_its_servers(name: &str, first: &str) {
+    let dir = temp(name);
     let script = dir.join("fake-claude");
     let fake = fake_claude("    pass").replacen(
         "for line in sys.stdin:",
-        r#"import subprocess
+        &(first.to_string()
+            + r#"import subprocess
 servers = [subprocess.Popen(["sh", "-c", "sleep 300; :"], start_new_session=True) for _ in range(2)]
 with open("pids.tmp", "w") as f:
     f.write(" ".join(str(p) for p in [os.getpid()] + [s.pid for s in servers]))
 os.rename("pids.tmp", "pids")
-for line in sys.stdin:"#,
+for line in sys.stdin:"#),
         1,
     ) + "servers[0].wait()\n";
     write_provider(&dir, &script, &fake);
