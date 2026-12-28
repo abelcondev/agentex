@@ -350,7 +350,12 @@ impl AgentexApp {
                 Some(row)
             })
             .collect();
-        CardModel::new(rows, data.read_error.is_some().then(|| data.github()))
+        let github_failed = data
+            .read_error
+            .as_deref()
+            .filter(|e| *e != issues::NOT_GITHUB)
+            .map(|_| data.github());
+        CardModel::new(rows, github_failed)
     }
 
     fn refresh_worktrees_card(&mut self, cx: &mut Context<Self>) {

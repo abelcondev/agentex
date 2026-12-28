@@ -510,17 +510,47 @@ fn an_open_pr_stays_until_merged_or_closed(cx: &mut TestAppContext) {
         a.local
     );
 
-    // GitHub can't be read: one line says so, and the rest stands.
+    // A project without a GitHub remote isn't a failure: no line shows.
     assert!(cx.debug_bounds("worktrees-github").is_none());
-    t.app.update(cx, |app, cx| {
-        let offline = "offline".to_string();
-        app.notifications
-            .prs_mut()
-            .note_read(&key, Some(&offline), session::now_ms());
-        cx.notify();
-    });
-    t.draw(cx);
-    bounds("worktrees-github", cx);
+    for not_github in [
+        crate::issues::gh_error("no git remotes found\n"),
+        crate::issues::gh_error("not a git repository"),
+    ] {
+        t.app.update(cx, |app, cx| {
+            app.notifications
+                .prs_mut()
+                .note_read(&key, Some(&not_github), session::now_ms());
+            cx.notify();
+        });
+        t.draw(cx);
+        assert!(
+            cx.debug_bounds("worktrees-github").is_none(),
+            "no message for {not_github:?}"
+        );
+        t.app.read_with(cx, |app, _| {
+            assert!(app.worktrees_card.model.github_failed.is_none());
+        });
+    }
+
+    // Real GitHub failures (offline, signed out, missing gh): one line says so,
+    // and the rest stands.
+    for failure in [
+        "offline".to_string(),
+        crate::issues::gh_error("To get started with GitHub CLI, please run: gh auth login"),
+        crate::issues::NO_GH.to_string(),
+    ] {
+        t.app.update(cx, |app, cx| {
+            app.notifications
+                .prs_mut()
+                .note_read(&key, Some(&failure), session::now_ms());
+            cx.notify();
+        });
+        t.draw(cx);
+        bounds("worktrees-github", cx);
+        t.app.read_with(cx, |app, _| {
+            assert!(app.worktrees_card.model.github_failed.is_some());
+        });
+    }
     check(&t, cx);
 
     // Merged and closed, they leave, and the open card with them.

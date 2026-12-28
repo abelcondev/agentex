@@ -1271,12 +1271,19 @@ impl AgentexApp {
                                                 };
                                             cx.notify();
                                         }))
-                                        .child(
+                                        .child({
+                                            let monogram = tab.monogram.clone();
                                             div()
+                                                .debug_selector({
+                                                    let monogram = monogram.clone();
+                                                    move || {
+                                                        format!("picker-tab-monogram-{monogram}")
+                                                    }
+                                                })
                                                 .text_size(px(10.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .child(tab.monogram.clone()),
-                                        )
+                                                .child(monogram)
+                                        })
                                         .when(has_current && !is_selected, |d| {
                                             d.child(
                                                 div()
@@ -1378,6 +1385,10 @@ impl AgentexApp {
                                     }))
                                     .child(
                                         div()
+                                            .debug_selector({
+                                                let monogram = monogram.clone();
+                                                move || format!("picker-monogram-{monogram}")
+                                            })
                                             .size(px(18.))
                                             .flex_none()
                                             .flex()
@@ -1682,10 +1693,11 @@ pub(crate) fn effort_label(level: &str) -> String {
     }
 }
 
-/// A 1–2 letter monogram for a provider in the compact rail and model rows.
-fn provider_monogram(provider: &str) -> String {
+/// A 1–2 letter monogram for a provider in the compact rail, model rows,
+/// usage row/view, and Settings.
+pub(crate) fn provider_monogram(provider: &str) -> String {
     match provider.to_ascii_lowercase().as_str() {
-        "claude-code" => "CC".into(),
+        "claude-code" | "claude code" => "CC".into(),
         "antigravity" => "AG".into(),
         "codex" => "CX".into(),
         "anthropic" => "AN".into(),
@@ -2317,7 +2329,11 @@ mod tests {
         assert_eq!(effort_label("custom"), "Custom");
 
         assert_eq!(provider_monogram("claude-code"), "CC");
+        assert_eq!(provider_monogram("Claude Code"), "CC");
+        assert_eq!(provider_monogram("codex"), "CX");
+        assert_eq!(provider_monogram("Codex"), "CX");
         assert_eq!(provider_monogram("antigravity"), "AG");
+        assert_eq!(provider_monogram("Antigravity"), "AG");
         assert_eq!(provider_monogram("openai"), "OA");
         assert_eq!(provider_monogram("deepseek"), "DS");
         assert_eq!(provider_monogram("my-proxy"), "MP");

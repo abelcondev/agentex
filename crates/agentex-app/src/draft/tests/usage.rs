@@ -243,3 +243,81 @@ fn signing_in_or_out_in_settings_reads_at_once(cx: &mut TestAppContext) {
     });
     assert_eq!(count(), before);
 }
+
+#[gpui_kit::test]
+fn provider_initials_match_across_usage_settings_and_picker(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    t.reads(|_| used(25.), cx);
+    t.wait_for(
+        "all three subscriptions read",
+        |app| {
+            [
+                (ApiKind::ClaudeCode, "claude"),
+                (ApiKind::Codex, "codex"),
+                (ApiKind::Antigravity, "agy"),
+            ]
+            .into_iter()
+            .all(|(api, prog)| Fixture::percent(app, api, prog) == Some(25))
+        },
+        cx,
+    );
+
+    // Usage row in the sidebar uses CC, CX, AG (not CL, CO, AN).
+    for sel in [
+        "usage-row-monogram-CC",
+        "usage-row-monogram-CX",
+        "usage-row-monogram-AG",
+    ] {
+        assert!(cx.debug_bounds(sel).is_some(), "missing {sel}");
+    }
+    for sel in [
+        "usage-row-monogram-CL",
+        "usage-row-monogram-CO",
+        "usage-row-monogram-AN",
+    ] {
+        assert!(cx.debug_bounds(sel).is_none(), "unexpected {sel}");
+    }
+
+    // Usage view in the side panel uses the same initials.
+    let row = cx.debug_bounds("usage-row").unwrap();
+    cx.simulate_click(row.center(), Modifiers::none());
+    t.draw(cx);
+    for sel in [
+        "usage-view-monogram-CC",
+        "usage-view-monogram-CX",
+        "usage-view-monogram-AG",
+    ] {
+        assert!(cx.debug_bounds(sel).is_some(), "missing {sel}");
+    }
+
+    // Model picker uses the same initials.
+    t.app.update(cx, |app, cx| {
+        app.model_picker_open = true;
+        cx.notify();
+    });
+    t.draw(cx);
+    for sel in [
+        "picker-monogram-CC",
+        "picker-monogram-CX",
+        "picker-monogram-AG",
+    ] {
+        assert!(cx.debug_bounds(sel).is_some(), "missing {sel}");
+    }
+
+    // Settings › Models uses the same initials.
+    t.app.update_in(cx, |app, window, cx| {
+        app.model_picker_open = false;
+        app.toggle_settings(window, cx);
+    });
+    t.draw(cx);
+    for sel in [
+        "provider-monogram-CC",
+        "provider-monogram-CX",
+        "provider-monogram-AG",
+    ] {
+        assert!(cx.debug_bounds(sel).is_some(), "missing {sel}");
+    }
+    for sel in ["provider-monogram-CL", "provider-monogram-CO"] {
+        assert!(cx.debug_bounds(sel).is_none(), "unexpected {sel}");
+    }
+}
