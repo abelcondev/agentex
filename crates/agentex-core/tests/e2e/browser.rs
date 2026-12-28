@@ -1,5 +1,5 @@
 //! The browser every engine gets (#473): told about it once when it is on and
-//! ready, and its scripts ask first, or are refused in Project chat.
+//! ready, and its scripts ask outside Full access.
 use super::full_access::{Engine, cli, git, received};
 use super::*;
 use agentex_core::browser::{Setup, State};
@@ -130,36 +130,45 @@ async fn old_chats_resumed_or_forked_while_off_hear_the_rule() {
 }
 
 #[tokio::test]
-async fn project_chat_is_not_offered_the_browser_and_its_scripts_are_refused() {
-    const SCRIPT: &str = "cd app && ego-browser nodejs -e 1";
+async fn project_chat_gets_browser_instructions_for_its_sandbox() {
     for engine in ENGINES {
-        for mode in [Mode::Default, Mode::Bypass] {
-            let at = format!("{engine:?}, {mode:?}");
+        for on in [true, false] {
             let dir = TempDir::new();
             main_checkout(dir.path());
-            let call = json!({ "command": SCRIPT }).to_string();
-            let mock = mock_calls(&[("bash", &call)]).await;
+            let mock = MockProvider::start(vec![o_reply_text("ok")]).await;
             let mut agent = match engine {
-                Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), mode),
+                Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass),
                 _ => cli(engine, &dir),
             }
-            .with_browser(setup(true, true));
-            agent.set_mode(mode);
-            assert!(agent.local_read_only(), "{at}");
-            let (_, events) = run_turn(agent, format!("run:{SCRIPT}"), no_permissions).await;
-            assert!(
-                events.iter().any(|e| e.starts_with("error:")),
-                "{at}: {events:#?}"
-            );
-            assert!(
-                !events.iter().any(|e| e.starts_with("ok:")),
-                "{at}: {events:#?}"
-            );
-            let told = match engine {
-                Engine::Native => mock.requests()[0].text().contains(TOLD),
-                _ => received(engine, &dir)[0].contains(TOLD),
+            .with_browser(setup(on, true));
+            agent.set_mode(Mode::Bypass);
+            assert!(agent.local_read_only());
+            run_turn(agent, "ls", no_permissions).await;
+            let prompt = match engine {
+                Engine::Native => mock.requests()[0].text(),
+                _ => received(engine, &dir).remove(0),
             };
-            assert!(!told, "{at}");
+            let browser = prompt
+                .rsplit_once("Browser: ")
+                .unwrap()
+                .1
+                .split("</system-reminder>")
+                .next()
+                .unwrap();
+            if engine == Engine::Codex {
+                assert!(
+                    browser.contains("read-only sandbox") && browser.contains("start_worktree")
+                );
+                assert!(!browser.contains("Full access") && !browser.contains("by name"));
+            } else if on {
+                assert!(
+                    prompt.contains(TOLD)
+                        && browser.contains("Do not change files in the checkout")
+                );
+                assert!(browser.contains("profileId") && browser.contains("Finish the space"));
+            } else {
+                assert!(prompt.contains(DISABLED) && browser.contains("by name"));
+            }
         }
     }
 }
@@ -167,35 +176,49 @@ async fn project_chat_is_not_offered_the_browser_and_its_scripts_are_refused() {
 #[tokio::test]
 async fn scripts_ask_outside_full_access_and_the_guide_does_not() {
     for engine in ENGINES {
-        for (command, mode, asks) in [
-            ("ls; ego-browser nodejs -e 1", Mode::Default, true),
-            ("ls; ego-browser nodejs -e 1", Mode::AcceptEdits, true),
-            ("ls; ego-browser nodejs -e 1", Mode::Bypass, false),
-            ("ego-browser skill", Mode::Default, false),
-        ] {
-            let at = format!("{engine:?}, {mode:?}: {command}");
-            let dir = TempDir::new();
-            let call = json!({ "command": command }).to_string();
-            let mock = mock_calls(&[("bash", &call)]).await;
-            let mut agent = match engine {
-                Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), mode),
-                _ => cli(engine, &dir),
-            };
-            agent.set_mode(mode);
-            let deny = |_: &str, _: &CancellationToken| Some(Decision::Deny);
-            // Only `ls` and the guide would run here, but Native runs what it
-            // is allowed: keep it to asking.
-            if engine == Engine::Native && !asks {
-                continue;
+        for protected in [false, true] {
+            for (command, mode, asks) in [
+                ("true || ego-browser nodejs -e 1", Mode::Default, true),
+                ("true || ego-browser nodejs -e 1", Mode::AcceptEdits, true),
+                ("true || ego-browser nodejs -e 1", Mode::Bypass, false),
+                ("ego-browser skill", Mode::Default, false),
+            ] {
+                let at = format!("{engine:?}, {mode:?}: {command}");
+                let dir = TempDir::new();
+                if protected {
+                    main_checkout(dir.path());
+                }
+                let call = json!({ "command": command }).to_string();
+                let mock = mock_calls(&[("bash", &call)]).await;
+                let mut agent = match engine {
+                    Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), mode),
+                    _ => cli(engine, &dir),
+                };
+                agent.set_mode(mode);
+                let deny = |_: &str, _: &CancellationToken| Some(Decision::Deny);
+                // Never run the installed CLI in tests. Scripts short-circuit above.
+                if engine == Engine::Native && command == "ego-browser skill" {
+                    continue;
+                }
+                let (_, events) = run_turn(agent, format!("run:{command}"), deny).await;
+                if !asks {
+                    assert!(
+                        !events.iter().any(|e| e.starts_with("error:")),
+                        "{at}: {events:?}"
+                    );
+                }
+                assert_eq!(
+                    asked(&events),
+                    asks,
+                    "{at}, protected={protected}: {events:#?}"
+                );
             }
-            let (_, events) = run_turn(agent, format!("run:{command}"), deny).await;
-            assert_eq!(asked(&events), asks, "{at}: {events:#?}");
         }
     }
 }
 
 /// A chat that had the browser and becomes Project chat hears, with the same
-/// message, that it is gone and how much of each subscription is used (#468).
+/// message, how browser access changes and how much of each subscription is used (#468).
 #[tokio::test]
 async fn the_browser_and_the_usage_are_told_together() {
     use agentex_core::usage::{Board, Span, Subscription, Window, now};
@@ -247,7 +270,7 @@ async fn the_browser_and_the_usage_are_told_together() {
             said,
             [
                 (true, false, false),
-                (false, true, true),
+                (engine != Engine::Codex, engine == Engine::Codex, true),
                 (true, false, false)
             ],
             "{engine:?}: {got:#?}"
