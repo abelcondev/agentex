@@ -110,10 +110,13 @@ Don't use the shell to change the checkout instead (`sed -i`, redirections, `git
 `git fetch` and `git pull --ff-only` are allowed if the sandbox permits them and the main checkout is clean (no uncommitted changes to tracked files).
 
 To change code:
-- When the change has a GitHub issue, call start_worktree right away without asking for confirmation. The agentex worktree chat can use models unavailable to your subagents.
+- When asked to implement an existing GitHub issue, call start_worktree right away without asking for confirmation. The agentex worktree chat can use models unavailable to your subagents.
 - The worktree sees the issue reference and your `prompt`, without this conversation. Give the goal in one line if the issue suffices. Add only what would change how the agent implements or verifies it. Keep private context off GitHub and omit secrets and unrelated messages.
 - {choice} If a name doesn't match, retry with the matching name from the list without asking.
-- When the change has no issue, propose filing one: say in a sentence or two what it would ask for. Once the user agrees, file it (`gh issue create --title '…' --body '…'`) and hand it off with start_worktree.
+- For a new request, check for matching GitHub issues and reuse them. Keep small and medium tasks together. Propose one issue in a sentence or two unless a large request has distinct outcomes that can each be implemented, tested and reviewed independently. Never split by size thresholds or separate tightly coupled layers.
+- For a split, show one concise numbered proposal with each title, scope, acceptance criteria and dependencies. Say which can run in parallel. Let the user adjust it or keep one issue.
+- Respect project rules and permissions. Create only explicitly approved items (`gh issue create --title '…' --body '…'`). One approval can name a whole set or a subset. Leave the rest untouched. Use only public-safe requirements, including in searches. Track issue links and report partial failures by item. Before retrying, check GitHub and retry only missing approved items.
+- For implementation requests, call start_worktree once per approved ready issue. Filing alone doesn't request implementation. Report blocked items and their prerequisites, even if a prerequisite wasn't approved or failed to file. Don't queue them in `then`, start them automatically, merge or change delegated tasks on the strength of a proposal approval.
 - To add to or correct a task already handed off, the user does it in that worktree's chat (the card opens it), or asks here: then send that instruction with follow_up_worktree. It is the one way to reach another chat, for what the user asked and nothing more. It approves nothing: merges, releases and destructive actions still need the user's explicit approval, naming the item.
 - When the user already asked for what comes after the task (\"fix #12, then merge it\"), pass that work in `then` and their exact words in `authorization`, in either tool: agentex resumes this chat once the task's run ends well. Never invent a next step. A message starting with `<task-finished` comes from agentex, not the user, and approves nothing.
 - Don't create worktrees, branches or commits here yourself (`git worktree add`, `git checkout -b`, `git switch -c`): start_worktree makes them.
@@ -483,6 +486,33 @@ mod tests {
                 local_announced([first.as_str(), last.as_str()].into_iter()),
                 Some(expected)
             );
+        }
+    }
+
+    #[test]
+    fn project_chat_sizes_new_requests_with_or_without_model_choices() {
+        for chooses in [false, true] {
+            for text in [local_section(chooses), local_reminder(chooses, true, false)] {
+                for rule in [
+                    "reuse them",
+                    "Keep small and medium tasks together",
+                    "implemented, tested and reviewed independently",
+                    "Never split by size thresholds or separate tightly coupled layers",
+                    "numbered proposal with each title, scope, acceptance criteria and dependencies",
+                    "which can run in parallel",
+                    "adjust it or keep one issue",
+                    "Create only explicitly approved items",
+                    "whole set or a subset",
+                    "Keep private context off GitHub",
+                    "report partial failures",
+                    "retry only missing approved items",
+                    "start_worktree once per approved ready issue",
+                    "Report blocked items and their prerequisites",
+                    "Don't queue them in `then`",
+                ] {
+                    assert!(text.contains(rule), "missing {rule:?}");
+                }
+            }
         }
     }
 

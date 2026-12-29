@@ -313,14 +313,14 @@ pub fn spec(candidates: &[Candidate]) -> ToolSpec {
         name: TOOL.into(),
         description: format!(
             "\
-Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for the issue on a new branch and starts a chat there whose agent works on it, with `prompt` as its first message. Use it when the user asks to work on, implement or fix an issue (\"work on #12\"): code isn't changed in this chat, so the work is done there. When a change has no issue, propose filing one; once the user agrees, file it with `gh issue create` and hand it off here. Never make the worktree or branch yourself.
+Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for the issue on a new branch and starts a chat there whose agent works on it, with `prompt` as its first message. Use it when the user asks to work on, implement or fix an issue (\"work on #12\"): code isn't changed in this chat, so the work is done there. For new requests follow Project chat's issue proposal and approval rules. Hand off each approved ready issue separately. Leave blocked items pending. Never make the worktree or branch yourself.
 
 - Write `prompt` for an agent who can read the issue but cannot see this conversation. The app supplies the issue number. If the issue suffices, one line like \"Fix the login bug.\" is enough.
 - Ask what the agent might do differently given this conversation. Add only those details missing from the issue: current decisions and why, constraints, observed reproduction steps or acceptance checks. For example, \"Keep the old cookie name so existing sessions survive. Reproduced only after restart. Verify that a signed-in user stays signed in.\" Omit superseded ideas, secrets, chat logs and unrelated messages. Keep private details out of GitHub.
 - One agent per worktree: if the issue already has one, it is returned instead and the prompt isn't sent.
 - Fire and forget, except for `then`: you aren't told how that chat goes, so don't wait for it or report on its work. To change the task later, the user does it in that worktree's chat (the card here opens it), or asks here and you send it with follow_up_worktree, the one way to reach another chat.
-- The user stays in this chat. Once the call succeeds, tell them in one short sentence that you handed the issue off (its number and the worktree's branch), and that the card here opens that chat; then end your turn.
-- The user asking for the work is the go-ahead; don't ask for confirmation first.
+- The user stays in this chat. After all approved ready handoffs, briefly list issue numbers and branches and say the cards open those chats.
+- For an existing issue, asking for implementation is the go-ahead; don't ask for confirmation first.
 {after}
 {choice}"
         ),
@@ -511,17 +511,18 @@ pub fn summarize(input: &Value) -> String {
 /// with a note for the model. `continues`: the call said what comes after it.
 pub fn result_text(started: &Started, continues: bool) -> String {
     let note = if started.continuation.is_some() {
-        "The worktree chat started with the prompt. agentex resumes this chat with a message once its run ends well; if it fails or is stopped, nothing continues and the card says so. Tell the user in one short sentence that you handed the issue off (number and branch) and what you'll do after it, then end your turn: don't wait, poll or do that work now."
+        "The worktree chat started with the prompt. agentex resumes this chat with a message once its run ends well; if it fails or is stopped, nothing continues and the card says so. Tell the user in one short sentence that you handed the issue off (number and branch) and what you'll do after it. Don't wait, poll or do that work now."
     } else if continues && !started.existing {
-        "The worktree chat started with the prompt, but what comes after it couldn't be registered: this chat won't resume by itself. Tell the user in one or two short sentences that you handed the issue off (number and branch) and that they must ask here for the next step once it is done. Then end your turn."
+        "The worktree chat started with the prompt, but what comes after it couldn't be registered: this chat won't resume by itself. Tell the user in one or two short sentences that you handed the issue off (number and branch) and that they must ask here for the next step once it is done."
     } else if continues {
-        "The issue already had this worktree chat; nothing new was started, the prompt was not sent, and this chat won't resume by itself. If the user asked for something new on it, send that with follow_up_worktree (`task` is this session_id), with the same `then` and `authorization`. Otherwise tell them in one or two short sentences that the issue is already being worked on in that worktree, which the card here opens, and that they must ask here for the next step once it is done. Then end your turn."
+        "The issue already had this worktree chat; nothing new was started, the prompt was not sent, and this chat won't resume by itself. If the user asked for something new on it, send that with follow_up_worktree (`task` is this session_id), with the same `then` and `authorization`. Otherwise tell them in one or two short sentences that the issue is already being worked on in that worktree, which the card here opens, and that they must ask here for the next step once it is done."
     } else if started.existing {
-        "The issue already had this worktree chat; nothing new was started and the prompt was not sent. If the user asked for something new on it, send that with follow_up_worktree (`task` is this session_id). Otherwise tell them in one short sentence that the issue is already being worked on in that worktree, which the card here opens; then end your turn."
+        "The issue already had this worktree chat; nothing new was started and the prompt was not sent. If the user asked for something new on it, send that with follow_up_worktree (`task` is this session_id). Otherwise tell them in one short sentence that the issue is already being worked on in that worktree, which the card here opens."
     } else {
-        "The worktree chat started with the prompt. Tell the user in one short sentence that you handed the issue off to it (number and branch), and that the card here opens it; you don't follow up on it unless they ask. Then end your turn."
+        "The worktree chat started with the prompt. Tell the user in one short sentence that you handed the issue off to it (number and branch), and that the card here opens it; you don't follow up on it unless they ask."
     };
-    let mut note = note.to_string();
+    let mut note =
+        format!("{note} Finish any other approved ready handoffs before ending your turn.");
     if started.warning.is_some() {
         note.push_str(" Also tell the user what `warning` says, with the reset time.");
     }

@@ -6109,6 +6109,37 @@ async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
 }
 
 #[tokio::test]
+async fn project_chat_can_hand_off_two_ready_issues_in_one_turn() {
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    let mock = mock_calls(&[
+        ("start_worktree", r#"{"issue":12,"prompt":"Export CSV"}"#),
+        ("start_worktree", r#"{"issue":14,"prompt":"Print reports"}"#),
+    ])
+    .await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let (_, events) = run_turn(a, "Implement #12 and #14", no_permissions).await;
+    assert!(!asked(&events));
+    let starts: Vec<_> = events
+        .iter()
+        .filter(|e| e.starts_with("start_worktree:"))
+        .collect();
+    assert_eq!(starts.len(), 2, "{events:#?}");
+    for expected in [
+        "start_worktree:#12:Export CSV",
+        "start_worktree:#14:Print reports",
+    ] {
+        assert!(starts.iter().any(|e| **e == expected), "{events:#?}");
+    }
+    let sent = mock.requests()[1].text();
+    assert_eq!(
+        sent.matches("Finish any other approved ready handoffs")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn only_the_local_chat_reads_the_projects_status() {
     let dir = TempDir::new();
     main_checkout(dir.path());

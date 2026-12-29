@@ -177,9 +177,31 @@ worktree if it has one (never two agents in one worktree). The app records
 the project and issue number in the worktree's local Git metadata. Renaming
 the chat or mentioning a dependency like #13 leaves it linked to #12.
 
-Asked for a change
-with no issue, it proposes one, files it once the user agrees, and hands it
-off the same way. Of the strong models you have enabled (the newest Claude
+For new requests, Project chat checks for existing issues and proposes
+only the missing work. You can adjust the proposal or keep one issue.
+It files only the items you explicitly approve, subject to project rules.
+It keeps private chat context off GitHub. If filing partly succeeds, it
+reports the links and failures and checks for duplicates before retrying.
+
+**Medium request.** “Let me export filtered results as CSV” stays together.
+The button, filter handling and tests all deliver the same outcome.
+
+**Large request.** “Add CSV export, printable reports and scheduled CSV
+emails” could get this proposal. Items 1 and 2 can run in parallel.
+
+1. **Export CSV** — Download filtered results. The file must contain
+   exactly the matching rows. No dependencies.
+2. **Print reports** — Add a print view. Print preview must show the
+   report without navigation controls. No dependencies.
+3. **Schedule CSV emails** — Send a daily export. A test delivery must
+   attach the same CSV as a manual download. Requires item 1.
+
+**Partial approval.** “File and implement 1 and 3” leaves 2 untouched.
+Project chat hands off 1 with `start_worktree` and reports 3 as blocked
+until 1 is ready. Ask to start 3 when its prerequisite is met. Approving
+the proposal doesn't schedule future work or authorize a merge.
+
+Of the strong models you have enabled (the newest Claude
 Opus, GPT Astra and Gemini Neon), the agent picks the one that suits the task,
 and an effort, and the card says why. The effort is `medium` unless the task
 has a concrete risk, such as possible data loss or security. A model or effort
