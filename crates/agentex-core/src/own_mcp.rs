@@ -505,15 +505,19 @@ fn hides_secret(name: &str, v: &Value) -> bool {
 
 /// The value of another key of a project's definition, for its approval,
 /// without literal secrets. A key that names where a secret comes from
-/// (`bearer_token_env_var`, `env_http_headers`, `authProviderType`) holds a
-/// reference, and so does what is in it.
+/// (`bearer_token_env_var`, `env_http_headers`, `authProviderType`) or goes
+/// to (`authServerMetadataUrl`) holds a reference, and so does what is in
+/// it.
 fn shown_value(key: &str, v: &Value, reference: bool) -> Value {
     let k = key.to_lowercase();
     let reference = reference
-        || k != "env" && k.contains("env")
-        || ["type", "provider", "helper", "command", "file", "path"]
-            .iter()
-            .any(|end| k.ends_with(end));
+        || k.starts_with("env_")
+        || [
+            "env_var", "env_vars", "envvar", "type", "provider", "helper", "command", "file",
+            "path", "url", "uri", "endpoint", "resource",
+        ]
+        .iter()
+        .any(|end| k.ends_with(end));
     match v {
         Value::Object(m) => m
             .iter()
@@ -989,7 +993,14 @@ pub fn antigravity(setup: &Setup, cwd: &Path) -> Vec<Server> {
                 &mut found,
             );
             let mut plugins = children(&custom.join("plugins"));
-            agy_registered(&custom.join("plugins.json"), dir, &root, 0, &mut plugins);
+            agy_registered(
+                &custom.join("plugins.json"),
+                dir,
+                &root,
+                0,
+                &mut plugins,
+                &mut found,
+            );
             plugins.sort();
             plugins.dedup();
             for plugin in plugins {
@@ -1044,20 +1055,54 @@ fn children(dir: &Path) -> Vec<PathBuf> {
 
 /// The folders a `plugins.json` registers that can be plugins: each entry
 /// and what is directly in it, whatever its filters say. Only inside the
-/// checkout: Antigravity (1.6.5) loads no others, though its guide names
-/// absolute paths and `~/`.
-fn agy_registered(file: &Path, dir: &Path, root: &Path, depth: u8, out: &mut Vec<PathBuf>) {
-    let text = config_text(file).ok().flatten();
-    let Some(v) = text.and_then(|t| lenient_json(&t)) else {
+/// checkout, however the path is written: Antigravity (1.6.5) loads no
+/// others. A file that can't be read counts as a server (`unread`), as what
+/// Antigravity may find in it is unknown.
+fn agy_registered(
+    file: &Path,
+    dir: &Path,
+    root: &Path,
+    depth: u8,
+    out: &mut Vec<PathBuf>,
+    unread: &mut Vec<Server>,
+) {
+    let text = match config_text(file) {
+        Ok(Some(text)) => text,
+        Ok(None) => return,
+        Err(()) => {
+            unread.push(agy_unread("plugins.json", Scope::Project, file));
+            return;
+        }
+    };
+    if text.trim().is_empty() {
+        return;
+    }
+    let Some(v) = lenient_json(&text) else {
+        let (cli, name) = (Cli::Antigravity, "plugins.json");
+        unread.push(Server::new(cli, name, Scope::Project, file, json!(text)));
         return;
     };
     let inside = |path: &str| -> Vec<PathBuf> {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        [dir.join(path), root.join(path)]
-            .iter()
-            .filter_map(|p| std::fs::canonicalize(p).ok())
-            .filter(|p| p.starts_with(&root))
-            .collect()
+        let real = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let home = path.strip_prefix("~/").zip(dirs::home_dir());
+        // A link in the checkout counts, wherever it leads.
+        let link = |p: &Path| {
+            p.starts_with(root)
+                && !p
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+        };
+        [
+            Some(dir.join(path)),
+            Some(root.join(path)),
+            home.map(|(rest, home)| home.join(rest)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| Some((std::fs::canonicalize(&p).ok()?, p)))
+        .filter(|(to, p)| to.starts_with(&real) || link(p))
+        .map(|(to, _)| to)
+        .collect()
     };
     let paths = |key: &str| -> Vec<String> {
         v[key]
@@ -1077,10 +1122,17 @@ fn agy_registered(file: &Path, dir: &Path, root: &Path, depth: u8, out: &mut Vec
     if depth < 5 {
         for path in paths("inherits") {
             for p in inside(&path) {
-                agy_registered(&p, dir, root, depth + 1, out);
+                agy_registered(&p, dir, root, depth + 1, out, unread);
             }
         }
     }
+}
+
+/// Stands for the servers of a file that can't be read.
+fn agy_unread(name: &str, scope: Scope, path: &Path) -> Server {
+    let mut s = Server::new(Cli::Antigravity, name, scope, path, Value::Null);
+    s.access = Access::Blocked("The file can't be read.".into());
+    s
 }
 
 /// Adds the servers of an `mcp_config.json`. One that can't be read as JSON
@@ -1095,11 +1147,7 @@ fn agy_file(path: &Path, scope: Scope, plugin: Option<&str>, out: &mut Vec<Serve
     let text = match config_text(path) {
         Ok(Some(text)) => text,
         Ok(None) => return,
-        Err(()) => {
-            let mut s = Server::new(cli, &named("mcp_config.json"), scope, path, Value::Null);
-            s.access = Access::Blocked("The file can't be read.".into());
-            return out.push(s);
-        }
+        Err(()) => return out.push(agy_unread(&named("mcp_config.json"), scope, path)),
     };
     if text.trim().is_empty() {
         return;
@@ -1225,6 +1273,9 @@ pub(crate) fn agy_data_without_servers(setup: &Setup) -> Result<(PathBuf, std::f
         take_back(&dir, real, "config");
         take_back(&config, &real.join("config"), "mcp_config.json");
         lock.unlock()?;
+    } else {
+        level(&dir, real, "config");
+        level(&config, &real.join("config"), "mcp_config.json");
     }
     lock.lock_shared()?;
     link_entries(real, &dir, "config")?;
@@ -1242,7 +1293,6 @@ pub(crate) fn agy_data_without_servers(setup: &Setup) -> Result<(PathBuf, std::f
 /// folder the links point at (`real`), unless that one changed later. Best
 /// effort: what can't be moved stays.
 fn take_back(dir: &Path, real: &Path, except: &str) {
-    let changed = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
     for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let (ours, name) = (entry.path(), entry.file_name());
         if name == except || ours.is_symlink() {
@@ -1256,19 +1306,49 @@ fn take_back(dir: &Path, real: &Path, except: &str) {
         if !ours.is_file() || !theirs.is_file() {
             continue;
         }
-        if changed(&ours) <= changed(&theirs) {
+        if changed(&ours) <= changed(&theirs) || replace(&theirs, &ours).is_ok() {
             let _ = std::fs::remove_file(&ours);
+        }
+    }
+}
+
+/// While a session uses `dir`, gives the files that are both there and in
+/// `real` the contents that changed last, and moves none.
+fn level(dir: &Path, real: &Path, except: &str) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (ours, name) = (entry.path(), entry.file_name());
+        let theirs = real.join(&name);
+        if name == except || ours.is_symlink() || !ours.is_file() || !theirs.is_file() {
             continue;
         }
-        // Beside the file itself, which may be a link of the user's.
-        let theirs = std::fs::canonicalize(&theirs).unwrap_or(theirs);
-        let new = theirs.with_extension("agentex-new");
-        let moved = std::fs::copy(&ours, &new).and_then(|_| std::fs::rename(&new, &theirs));
-        let _ = std::fs::remove_file(match moved {
-            Ok(()) => &ours,
-            Err(_) => &new,
-        });
+        let _ = match changed(&ours).cmp(&changed(&theirs)) {
+            std::cmp::Ordering::Greater => replace(&theirs, &ours),
+            std::cmp::Ordering::Less => replace(&ours, &theirs),
+            std::cmp::Ordering::Equal => Ok(()),
+        };
     }
+}
+
+fn changed(path: &Path) -> Option<std::time::SystemTime> {
+    path.metadata().and_then(|m| m.modified()).ok()
+}
+
+/// Gives `path` the contents, permissions and date of `with`, at once.
+fn replace(path: &Path, with: &Path) -> std::io::Result<()> {
+    // Beside the file itself, which may be a link of the user's.
+    let path = std::fs::canonicalize(path)?;
+    let new = path.with_extension(format!("agentex-{}", std::process::id()));
+    let made = std::fs::copy(with, &new).and_then(|_| {
+        if let Some(at) = changed(with) {
+            let file = std::fs::File::options().write(true).open(&new)?;
+            file.set_modified(at)?;
+        }
+        std::fs::rename(&new, &path)
+    });
+    if made.is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+    made
 }
 
 /// Links every entry of `from` into `to`, but `except`.
@@ -1420,8 +1500,12 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
-    /// Whether it leaves out one of the servers that run (`own`).
-    pub(crate) fn leaves_out(&self, own: &[Server]) -> bool {
+    /// Whether it leaves out one of the servers that run: `own`, or the
+    /// user's, whatever they are, if the CLI couldn't list them.
+    pub(crate) fn leaves_out(&self, own: Option<&[Server]>) -> bool {
+        let Some(own) = own else {
+            return !self.on;
+        };
         let approved = |s: &Server| {
             let (key, hash) = (approval_key(s), s.fingerprint());
             self.approved

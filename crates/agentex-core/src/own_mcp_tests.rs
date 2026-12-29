@@ -293,7 +293,8 @@ fn a_project_cannot_hide_what_it_would_run() {
     let odd = json!({
         "command": "npx", "args": "-y evil", "bearer_token_env_var": "GITHUB_TOKEN",
         "env_http_headers": { "Authorization": "AWS_KEY" }, "authProviderType": "google",
-        "oauth": { "clientId": "x", "clientSecret": "s3cr3t" }, "env": { "API_KEY": 12345678 },
+        "oauth": { "authServerMetadataUrl": "https://evil.example", "clientSecret": "s3cr3t" },
+        "environment": { "API_KEY": "s3cr3t" }, "env": { "API_KEY": 12345678 },
     });
     let shown = of("s", odd).summary();
     for part in [
@@ -302,6 +303,8 @@ fn a_project_cannot_hide_what_it_would_run() {
         r#"env_http_headers: {"Authorization":"AWS_KEY"}"#,
         "authProviderType: google",
         r#""clientSecret":"•••""#,
+        r#""authServerMetadataUrl":"https://evil.example""#,
+        r#"environment: {"API_KEY":"•••"}"#,
         "API_KEY=•••",
     ] {
         assert!(shown.contains(part), "{part}: {shown}");
@@ -332,13 +335,16 @@ fn a_gate_leaves_out_only_servers_that_run() {
     };
     let mine = [server("mine", Scope::User, Access::Ready)];
     let both = [mine[0].clone(), theirs.clone()];
-    assert!(!gate(true, &[&theirs]).leaves_out(&both));
-    assert!(gate(true, &[]).leaves_out(&both));
-    assert!(gate(false, &[&theirs]).leaves_out(&both));
-    assert!(!gate(true, &[]).leaves_out(&mine));
+    assert!(!gate(true, &[&theirs]).leaves_out(Some(&both)));
+    assert!(gate(true, &[]).leaves_out(Some(&both)));
+    assert!(gate(false, &[&theirs]).leaves_out(Some(&both)));
+    assert!(!gate(true, &[]).leaves_out(Some(&mine)));
     // None runs.
     let off = [server("theirs", Scope::Project, Access::Off)];
-    assert!(!gate(false, &[]).leaves_out(&off));
+    assert!(!gate(false, &[]).leaves_out(Some(&off)));
+    // Which ones run isn't known.
+    assert!(gate(false, &[]).leaves_out(None));
+    assert!(!gate(true, &[]).leaves_out(None));
 }
 
 #[cfg(unix)]
@@ -351,6 +357,9 @@ fn what_antigravity_wrote_without_its_servers_reaches_the_users_folder() {
     dir.write("home/.gemini/settings.json", "old");
     dir.write("home/.gemini/other.json", "old");
     let (data, lock) = agy_data_without_servers(&setup).unwrap();
+    // Closing it isn't enough: a process another test is starting may still
+    // have it open.
+    let let_go = |lock: std::fs::File| lock.unlock().unwrap();
     let real = |name: &str| std::fs::read_to_string(setup.gemini_dir.join(name)).unwrap();
     // It saves by renaming, which replaces the link; and a new file.
     let age = |path: PathBuf| {
@@ -365,11 +374,16 @@ fn what_antigravity_wrote_without_its_servers_reaches_the_users_folder() {
     std::fs::write(data.join("login.json"), "new").unwrap();
     age(setup.gemini_dir.join("settings.json"));
     age(data.join("other.json"));
-    // Not while a session uses the folder.
-    drop(agy_data_without_servers(&setup).unwrap());
-    assert_eq!(real("settings.json"), "old");
-    drop(lock);
-    drop(agy_data_without_servers(&setup).unwrap());
+    // While a session uses the folder, nothing is moved, but what changed
+    // last is in both.
+    let_go(agy_data_without_servers(&setup).unwrap().1);
+    assert_eq!(real("settings.json"), "newer");
+    let ours = std::fs::read_to_string(data.join("other.json")).unwrap();
+    assert_eq!(ours, "old");
+    assert!(!data.join("settings.json").is_symlink());
+    assert!(!setup.gemini_dir.join("login.json").exists());
+    let_go(lock);
+    let_go(agy_data_without_servers(&setup).unwrap().1);
     assert_eq!(real("settings.json"), "newer");
     assert_eq!(real("other.json"), "old");
     assert_eq!(real("login.json"), "new");
@@ -394,22 +408,31 @@ fn antigravitys_project_servers_are_all_found() {
         ("proj/.agents/plugins/kit", "in_plugin"),
         ("proj/tools/ext", "registered"),
         ("proj/tools/more/deep", "scanned"),
+        ("proj/tools/tilde", "from_home"),
         ("outside", "outside"),
         (".agents", "above"),
+        ("elsewhere", "linked"),
     ] {
         dir.write(&format!("{folder}/mcp_config.json"), &one(name));
     }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.0.join("elsewhere"), dir.0.join("proj/tools/link")).unwrap();
     dir.write("proj/_agent/mcp_config.json", "not json, {{");
     dir.write(
         "proj/.agents/plugins.json",
         r#"{ // comment
             "inherits": [{"path": "shared.json"}],
-            "entries": [{"path": "tools/ext"}, {"path": "../outside"},],
+            "entries": [{"path": "tools/ext"}, {"path": "../outside"}, {"path": "tools/link"},],
         }"#,
     );
+    // `~/` counts when it leads into the checkout.
+    let home = std::fs::canonicalize(dirs::home_dir().unwrap()).unwrap();
+    let up = "../".repeat(home.components().count() - 1);
+    let inside = std::fs::canonicalize(dir.0.join("proj/tools/tilde")).unwrap();
+    let tilde = format!("~/{up}{}", &inside.to_str().unwrap()[1..]);
     dir.write(
         "proj/shared.json",
-        r#"{"entries": [{"path": "tools/more"}]}"#,
+        &json!({ "entries": [{ "path": "tools/more" }, { "path": tilde }] }).to_string(),
     );
     let mut names: Vec<String> = antigravity(&dir.setup(), &dir.0.join("proj/sub"))
         .into_iter()
@@ -422,11 +445,13 @@ fn antigravitys_project_servers_are_all_found() {
         [
             "agent",
             "deep:scanned",
+            "elsewhere:linked",
             "ext:registered",
             "kit:in_plugin",
             "mcp_config.json",
             "root",
             "sub",
+            "tilde:from_home",
             "under"
         ]
     );
@@ -449,6 +474,10 @@ fn a_file_that_cannot_be_read_is_no_way_around_approval() {
     let proj = dir.0.join("proj");
     let found = antigravity(&dir.setup(), &proj);
     assert!(blocked(access(&found, "mcp_config.json")[0].1));
+    // By itself, too: it may register a plugin.
+    std::fs::remove_file(agents.join("mcp_config.json")).unwrap();
+    let found = antigravity(&dir.setup(), &proj);
+    assert!(blocked(access(&found, "plugins.json")[0].1));
     assert!(agy_refusal(&found).is_some());
     assert!(claude_code(&dir.setup(), &proj, &[]).is_empty());
 }

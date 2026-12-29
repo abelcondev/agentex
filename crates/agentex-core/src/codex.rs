@@ -401,18 +401,16 @@ pub(crate) async fn read_config(base_url: &str, cwd: &Path) -> Result<Value> {
 }
 
 /// The MCP servers Codex has of its own for `cwd`. One that can't list them
-/// may still run when none is to be left off.
+/// (`None`) may still run when none is to be left off.
 async fn own_servers(
     client: &mut acp::Client,
     cwd: &Path,
     setup: &Setup,
     managed: &[String],
-) -> Result<Vec<Server>> {
+) -> Result<Option<Vec<Server>>> {
     match config_layers(client, cwd).await {
-        Ok(read) => Ok(crate::own_mcp::codex(setup, cwd, managed, &read)),
-        Err(_) if setup.inherit.codex && !crate::own_mcp::codex_project_files(cwd) => {
-            Ok(Vec::new())
-        }
+        Ok(read) => Ok(Some(crate::own_mcp::codex(setup, cwd, managed, &read))),
+        Err(_) if setup.inherit.codex && !crate::own_mcp::codex_project_files(cwd) => Ok(None),
         Err(e) => Err(e.context(
             "Codex wasn't started: agentex can't tell which MCP servers it would run. Update Codex",
         )),
@@ -656,6 +654,8 @@ pub struct Engine {
     /// The MCP servers of its own, and what decided which it may run: a
     /// change restarts the process.
     own: Vec<Server>,
+    /// It could list them.
+    own_known: bool,
     own_gate: crate::own_mcp::Gate,
     /// The names it knows agentex's servers by, when not theirs
     /// ([`mcp_config`]).
@@ -702,6 +702,8 @@ impl Engine {
 
         let (approval_policy, sandbox_mode) = thread_policy(mode, local_read_only);
         let own = own_servers(&mut client, cwd, setup, managed).await?;
+        let own_known = own.is_some();
+        let own = own.unwrap_or_default();
         let (config, renamed) = mcp_config(&mcp, bridge.as_deref(), &own);
         let mut base_params = json!({
             "cwd": cwd,
@@ -757,6 +759,7 @@ impl Engine {
                 mcp,
                 bridge,
                 own,
+                own_known,
                 own_gate,
                 renamed,
                 own_news: Vec::new(),
@@ -1313,7 +1316,7 @@ impl Agent {
             && e.own_gate != gate
         {
             let running = background.has_running_terminals(&e.thread);
-            regated = !running || gate.leaves_out(&e.own);
+            regated = !running || gate.leaves_out(e.own_known.then_some(&e.own));
             news = running.then_some(match regated {
                 true => {
                     "Codex restarted to leave out an MCP server; its background terminals ended."
@@ -2394,7 +2397,10 @@ impl Agent {
             // Kept by name, for the whole tool: only if no other has it.
             Verdict::Ask {
                 allow_always: true, ..
-            } if own_server && name == format!("mcp__{server}__{tool}") => {
+            } if own_server
+                && name == format!("mcp__{server}__{tool}")
+                && name.matches("__").count() == 2 =>
+            {
                 let rule = crate::permissions::suggest(&name, &json!({}), &self.cwd);
                 (true, rule)
             }
