@@ -1345,7 +1345,7 @@ async fn show_events(
                     println!("  {l}");
                 }
                 print!(
-                    "{CYAN}approve it and start? [y]es / [n]o, keep planning / or type what to change:{RESET} "
+                    "{CYAN}approve and exit plan mode? [y]es / [n]o, keep planning / or type what to change:{RESET} "
                 );
                 std::io::stdout().flush()?;
                 // End of input: nobody can approve, so it stays a plan.

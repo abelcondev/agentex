@@ -1436,8 +1436,7 @@ impl Agent {
     /// start_worktree yet.
     pub(crate) fn local_news(&self, fresh: bool, tool_waits: bool) -> Option<String> {
         let told = if fresh { None } else { self.local_told() };
-        // A chat from before follow_up_worktree was told never to reach
-        // another one.
+        // Refresh superseded rules once when resuming an older chat.
         let outdated = crate::prompt::local_outdated(self.user_texts());
         match (self.local_read_only(), told) {
             (true, Some(true)) if !self.retell_local && !outdated => None,
@@ -1687,7 +1686,11 @@ impl Agent {
     fn sync_mode_reminders(&mut self) {
         let plan = self.mode == Mode::Plan;
         if plan != crate::prompt::plan_announced(self.user_texts()) {
-            self.add_reminder(crate::prompt::plan_reminder(plan));
+            self.add_reminder(if self.local_read_only() {
+                crate::prompt::project_plan_reminder(plan)
+            } else {
+                crate::prompt::plan_reminder(plan)
+            });
         }
         if let Some(text) = self.full_access_news(false, None) {
             self.add_reminder(text);
@@ -1752,7 +1755,9 @@ impl Agent {
     ) -> bool {
         let mut stop_continuations = 0;
         self.begin_turn();
-        if self.local_read_only() {
+        let project = self.local_read_only();
+        crate::plan::configure_tools(&mut self.specs, project);
+        if project {
             let spec = self.worktree_spec();
             if let Some(s) = self.specs.iter_mut().find(|s| s.name == spec.name) {
                 *s = spec;
@@ -2255,6 +2260,11 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> anyhow::Result<String> {
         if self.mode != Mode::Plan {
+            if self.local_read_only() {
+                anyhow::bail!(
+                    "Project chat is outside plan mode. Plan approval alone does not authorize execution."
+                );
+            }
             anyhow::bail!(crate::plan::NOT_IN_PLAN_MODE);
         }
         let plan = crate::plan::parse(input)?;
@@ -2279,6 +2289,11 @@ impl Agent {
                 };
                 self.publish_mode();
                 let _ = tx.send(AgentEvent::ModeChanged(self.mode));
+                if self.local_read_only() {
+                    return Ok(format!(
+                        "Plan approved for discussion only. Wait for an explicit execution request before creating issues or delegating.\n\n## Approved Plan:\n{plan}"
+                    ));
+                }
                 Ok(crate::plan::approved(&plan))
             }
             PlanReply::KeepPlanning(feedback) => {
@@ -2643,7 +2658,11 @@ impl Agent {
             Ok(Some(mut c)) => {
                 self.usage.add(c.usage);
                 // As in ZCode: an approved plan outlives compaction.
-                if let Some(text) = crate::plan::reference(&self.cwd, &self.session_id) {
+                if let Some(text) = crate::plan::reference_for_chat(
+                    &self.cwd,
+                    &self.session_id,
+                    self.local_read_only(),
+                ) {
                     c.history[0].content.push(Block::Text { text });
                 }
                 if !session::is_compacted(&self.history) {

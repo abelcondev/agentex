@@ -169,17 +169,57 @@ agentex sends the note for the refused call in a prompt of its own, in the
 same turn, and the model carries on. Allowing edits in the local checkout (Settings) makes it
 a normal session.
 
-Asked to work on an issue ("work on #12"), Project chat's agent hands it
-off with its `start_worktree` tool: the app makes a worktree on the issue's
+### From discussion to execution
+
+Across projects and engines, Project chat starts with a brief plan for
+every idea, feature or fix, including an existing issue like #12. It checks
+the scope, describes what will change and how to verify the result, and
+identifies dependencies and work that can run in parallel. Ask for more
+technical detail when you want it.
+
+Refine the plan in conversation. “Use the filtered rows” updates the
+scope. “That design looks good” or approving the plan in Plan mode leaves
+execution pending. No issues are filed and no work is delegated yet.
+
+When ready, say what to execute in your own words, such as “Go ahead
+and send it” or “Start all three.” Project chat reuses matching issues
+and files only the agreed items, subject to project rules. It keeps
+private chat context off GitHub. If filing partly succeeds, it reports
+links and failures and checks for duplicates before retrying. Asking
+only to file issues leaves implementation pending.
+
+For each authorized, ready task, Project chat calls `start_worktree` and
+the app makes a worktree on the issue's
 branch and starts a chat there with the prompt the agent wrote, as the
 Issues pane's "Work on it in a worktree" does, or finds the issue's
 worktree if it has one (never two agents in one worktree). The app records
 the project and issue number in the worktree's local Git metadata. Renaming
 the chat or mentioning a dependency like #13 leaves it linked to #12.
 
-Asked for a change
-with no issue, it proposes one, files it once the user agrees, and hands it
-off the same way. Of the strong models you have enabled (the newest Claude
+You can adjust a proposed split or keep one issue.
+
+**Medium request.** “Let me export filtered results as CSV” stays together.
+The button, filter handling and tests all deliver the same outcome.
+
+**Large request.** “Add CSV export, printable reports and scheduled CSV
+emails” could get this proposal. Items 1 and 2 can run in parallel.
+
+1. **Export CSV** — Download filtered results. The file must contain
+   exactly the matching rows. No dependencies.
+2. **Print reports** — Add a print view. Print preview must show the
+   report without navigation controls. No dependencies.
+3. **Schedule CSV emails** — Send a daily export. A test delivery must
+   attach the same CSV as a manual download. Requires item 1.
+
+**Execute all.** “Go ahead with the whole plan” starts 1 and 2 in parallel.
+Project chat lists 3 as blocked on 1.
+
+**Partial execution.** “File and implement 1 and 3” leaves 2 untouched.
+Project chat hands off 1 with `start_worktree` and reports 3 as blocked
+until 1 is ready. Ask to start 3 when its prerequisite is met. Approving
+the proposal doesn't schedule future work or authorize a merge.
+
+Of the strong models you have enabled (the newest Claude
 Opus, GPT Astra and Gemini Neon), the agent picks the one that suits the task,
 and an effort, and the card says why. The effort is `medium` unless the task
 has a concrete risk, such as possible data loss or security. A model or effort
@@ -187,7 +227,7 @@ you name is used as is, and other models only when you name them. The worktree c
 background; a card in Project chat opens it. Project chat doesn't watch it
 afterwards.
 
-When you ask for work that comes after a task ("work on #12, then merge it once
+When you authorize a plan and request a later step ("start #12, then merge it once
 its checks pass"), the agent hands it off, or sends the follow-up described
 below, with that work and your exact words for it, and agentex resumes Project chat once the task is done. agentex checks
 that the words are in what you wrote in that chat, and starts nothing if they
@@ -215,8 +255,8 @@ tasks' chats or GitHub, and never sees another project. It runs in every
 mode without asking; a deny rule still refuses it. The CLI has no app to
 answer it, so it fails there.
 
-Asked to change a task already handed off ("tell #12 to resolve its conflicts
-with main"), Project chat's agent sends that one instruction to the task's
+When you explicitly ask to send an agreed change to a task already handed
+off, Project chat sends that one instruction to the task's
 chat with `follow_up_worktree`, offered the same way. The task is named by its
 id, issue or branch; if that fits none or several of the project's tasks,
 or one archived in History, nothing is sent. The chat gets the

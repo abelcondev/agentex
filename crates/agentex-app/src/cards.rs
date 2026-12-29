@@ -166,6 +166,20 @@ pub(crate) fn plan_confirm_approves(row: usize, typed: bool) -> bool {
     row == 0 && !typed
 }
 
+fn plan_approval_text(project_chat: bool) -> (&'static str, &'static str) {
+    if project_chat {
+        (
+            "Approve this plan?",
+            "Exit plan mode. Send a separate message to start work.",
+        )
+    } else {
+        (
+            "Approve this plan and start implementing?",
+            "Exit plan mode and start implementation.",
+        )
+    }
+}
+
 /// The card around permission, question and plan prompts.
 fn card(p: &Palette) -> Div {
     v_flex()
@@ -692,6 +706,7 @@ impl AgentexApp {
 
     pub(crate) fn render_plan(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let pending = self.conv().plan.as_ref()?;
+        let (question, action) = plan_approval_text(self.local_read_only());
         let p = style::palette(cx);
         let typed = pending
             .feedback
@@ -717,7 +732,7 @@ impl AgentexApp {
                             div()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("Approve this plan and start implementing?"),
+                                .child(question),
                         )
                         .child(
                             div()
@@ -736,19 +751,10 @@ impl AgentexApp {
                     v_flex()
                         .gap_0p5()
                         .child(
-                            option_row(
-                                "approve-plan",
-                                1,
-                                "Approve",
-                                "Exit plan mode and start implementation.",
-                                row == 0,
-                                &p,
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
+                            option_row("approve-plan", 1, "Approve", action, row == 0, &p)
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.answer_plan(true, window, cx)
-                                }),
-                            ),
+                                })),
                         )
                         .children(pending.feedback.as_ref().map(|f| {
                             h_flex()
@@ -961,6 +967,18 @@ mod tests {
         Decision, PendingPermission, PermissionReply, digit_row, oneshot, plan_confirm_approves,
         step,
     };
+
+    #[test]
+    fn project_plan_card_explains_the_separate_start_request() {
+        let (question, action) = super::plan_approval_text(true);
+        assert!(!question.contains("start implementing"));
+        assert!(action.contains("separate message"));
+        assert!(
+            super::plan_approval_text(false)
+                .1
+                .contains("start implementation")
+        );
+    }
 
     #[test]
     fn typed_plan_feedback_is_never_dropped_by_confirm() {

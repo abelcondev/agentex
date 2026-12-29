@@ -337,7 +337,10 @@ records them.
 
 Compare the same model and effort before and after a prompt change. In a
 fresh Project chat per case, supply the synthetic issue and discussion below,
-then ask to work on #12. Capture the first tool call with a stub that
+then ask to work on #12. Expect a short plan including verification.
+Refine a detail and say “I agree with the plan.” Check that no issue
+creation or handoff has occurred. Then say “Send it to a worktree.”
+Capture the first `start_worktree` call with a stub that
 returns a synthetic success so no real worktree or GitHub issue is needed.
 Judge the model's `prompt` by meaning. The automated tests use scripted
 calls and can only check instructions and delivery.
