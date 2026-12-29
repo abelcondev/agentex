@@ -34,6 +34,7 @@ mod status_card;
 mod streaming;
 mod style;
 mod subagents;
+mod task_time;
 mod task_worktree;
 mod terminal;
 mod titles;
@@ -237,8 +238,8 @@ fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// Where continuations are saved.
-fn continuations_dir() -> PathBuf {
+/// Where app state shared across chats is saved.
+fn app_state_dir() -> PathBuf {
     // Tests share a data directory, and one app at a time holds them.
     #[cfg(test)]
     return session::data_dir().join(session::new_id());
@@ -311,6 +312,7 @@ struct AgentexApp {
     side: side::SidePane,
     /// How the open Project chat's tasks are going, and the card that says it.
     activity_cache: project_activity::ActivityCache,
+    runs: task_time::Runs,
     worktrees_card: worktrees_card::WorktreesCard,
     /// The `/` or `@` popup over the composer.
     popup: Option<popup::Popup>,
@@ -449,7 +451,7 @@ impl AgentexApp {
             git_menu_pending: false,
             worktree_draft: None,
             issue_starts: Default::default(),
-            continuations: continuation::ContinuationState::open(&continuations_dir()),
+            continuations: continuation::ContinuationState::open(&app_state_dir()),
             follow_ups: follow_up::FollowUps::load(),
             ending: Default::default(),
             subagent_worktrees: Vec::new(),
@@ -461,6 +463,7 @@ impl AgentexApp {
             activity: Default::default(),
             side: Default::default(),
             activity_cache: Default::default(),
+            runs: task_time::Runs::load(app_state_dir()),
             worktrees_card: worktrees_card::WorktreesCard::new(cx),
             settings: None,
             status_card_id: 0,
@@ -496,6 +499,10 @@ impl AgentexApp {
                     }
                     for id in resolved {
                         this.note_status(&id, id == this.conv().session_id, false);
+                    }
+                    // Answers and stops can happen without a provider event.
+                    for c in this.conversations.values() {
+                        this.runs.sync(c, &this.workspace);
                     }
                     this.sync_composer_stack(cx);
                 }),
@@ -1423,6 +1430,7 @@ impl AgentexApp {
             let Some(conv) = self.conversations.get_mut(&token) else {
                 return false;
             };
+            self.runs.event(conv, &ev, &self.workspace);
             let mut live = transcript::Live {
                 running: conv.running,
                 failed: conv.turn_failed,
@@ -1778,6 +1786,9 @@ impl AgentexApp {
                 self.retry_main_sync_after_turn(token, cx);
             }
         }
+        if let Some(c) = self.conversations.get(&token) {
+            self.runs.sync(c, &self.workspace);
+        }
         if restate && let Some(id) = self.conversations.get(&token).map(|c| c.session_id.clone()) {
             self.note_status(&id, open, false);
         }
@@ -1785,7 +1796,7 @@ impl AgentexApp {
             self.turn_ended_unseen(token, cx);
             self.refresh_prs(cx);
         }
-        restate
+        restate || self.runs.changed
     }
 
     /// A turn ended: if the user didn't see it, it goes in the inbox and

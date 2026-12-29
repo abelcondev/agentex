@@ -237,7 +237,7 @@ fn the_card_and_the_tool_agree_and_stay_in_their_project(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn streaming_never_builds_or_draws_the_card(cx: &mut TestAppContext) {
+fn streaming_redraws_only_on_activity_changes(cx: &mut TestAppContext) {
     let (t, cx) = Fixture::open(cx);
     let a = Project::new(&t.home, &["login-12", "cache-13"]);
     t.list(&[&a], cx);
@@ -245,6 +245,17 @@ fn streaming_never_builds_or_draws_the_card(cx: &mut TestAppContext) {
     let task = t.turn(&a.tasks[1], cx);
     let open = t.turn(&a.local, cx);
     t.click("worktrees-header", cx);
+    // The first text changes the activity. Further text and usage only
+    // change what the tooltip will read on hover.
+    t.app.update(cx, |app, cx| {
+        for token in [parked, task] {
+            app.dispatch(token, AgentEvent::TextDelta("running tests".into()), cx);
+        }
+    });
+    t.draw(cx);
+    t.app.read_with(cx, |app, _| {
+        assert_eq!(app.runs.get(&a.tasks[0]).activity, Some("Responding"));
+    });
     let (checks, builds, renders) = t.work(cx);
     assert!(builds > 0 && renders > 0);
 
@@ -265,6 +276,22 @@ fn streaming_never_builds_or_draws_the_card(cx: &mut TestAppContext) {
     let after = t.work(cx);
     assert!(after.0 > checks, "the app was notified");
     assert_eq!((after.1, after.2), (builds, renders));
+
+    t.app.update(cx, |app, cx| {
+        let usage = Usage {
+            input_tokens: 55,
+            output_tokens: 50,
+            cache_read_tokens: 12,
+        };
+        for _ in 0..2 {
+            app.dispatch(task, AgentEvent::Usage(usage), cx);
+        }
+        assert!(
+            app.task_usage(&a.tasks[1])
+                .ends_with("55 input · 50 output · 12 cache reads")
+        );
+        assert!(app.task_usage(&a.tasks[0]).contains("49 output"));
+    });
 
     // A burst of events in one update is one build and one frame.
     let mut answers = Vec::new();
@@ -630,8 +657,10 @@ fn long_titles_leave_the_state_and_the_pr_in_their_columns(cx: &mut TestAppConte
     let a = Project::new(&t.home, &["long", "short"]);
     let mut saved = session::Session::load(&a.tasks[0]).unwrap();
     saved.title = "A title that goes on and on ".repeat(12);
+    saved.usage.output_tokens = 123;
     saved.save().unwrap();
     t.list(&[&a], cx);
+    t.turn(&a.tasks[0], cx);
     t.go(&a.local, cx);
     t.read_prs(
         &a.main,
@@ -640,6 +669,10 @@ fn long_titles_leave_the_state_and_the_pr_in_their_columns(cx: &mut TestAppConte
         cx,
     );
     t.click("worktrees-header", cx);
+    t.app.read_with(cx, |app, _| {
+        assert!(app.task_usage(&a.tasks[0]).contains("123 output"));
+        assert!(app.task_usage(&a.tasks[1]).contains("unavailable"));
+    });
     for (width, sidebar) in [(1180., true), (720., false), (720., true)] {
         cx.simulate_resize(size(px(width), px(780.)));
         t.app.update(cx, |app, cx| {
@@ -704,7 +737,7 @@ fn the_working_mark_turns_only_while_it_shows(cx: &mut TestAppContext) {
 
     // The time worked is written again without frames too.
     let before = drawn(cx);
-    cx.executor().advance_clock(Duration::from_secs(30));
+    cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
     let after = drawn(cx);
     assert!(after.0 > before.0 && after.1 == before.1);
