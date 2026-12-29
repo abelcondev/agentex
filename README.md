@@ -589,7 +589,7 @@ same at once either way.
 | ⌘N | New session |
 | ⇧⌘N | New task in its own worktree |
 | ⌘O | Open a folder |
-| ⌘J | Show or hide the side pane (Files, Terminal, Issues, Notifications, Usage) |
+| ⌘J | Show or hide the side pane (Files, Terminal, Issues, Notifications) |
 | 1–9 | On a permission, question or plan card: pick that option |
 | ↑ ↓ / Tab / Shift+Tab | On a card: move between options |
 | Enter | On a card: confirm the highlighted option (on a multiple-choice question: go on) |
@@ -632,18 +632,16 @@ expand it over the conversation):
 - **Issues**: the project's GitHub issues.
 - **Notifications**: what finished or started waiting on you while you
   weren't looking.
-- **Usage**: opened from the sidebar instead; see
-  [Subscription usage](#subscription-usage-app).
 
 ### Subscription usage (app)
 
 A row at the foot of the sidebar shows, for each subscription you are signed
 in to (Claude Code, Codex, Antigravity), the percentage **used** of its most
-constrained limit, with a small dot from 90% on. A click opens **Usage** in
-the side pane: every limit (5-hour, weekly, and those of a group of models)
-with its percentage used, when it resets and when it was read, and a button
-to read it again. When a read fails, or a limit started over since the last
-one, the last value stays, marked as out of date.
+constrained limit, with a small dot from 90% on. Click the row to see every
+limit in a popover above it. Hover over a reset countdown for the exact
+time. Refresh updates all providers. Click the row again, click outside
+or press Escape to close the popover. If a read fails or a limit resets before
+the next read, the last value stays visible and is marked as out of date.
 
 agentex asks the official CLIs only (`claude`'s `get_usage`, `codex
 app-server`'s `account/rateLimits/read`, `agy usage`): no prompt is sent, no

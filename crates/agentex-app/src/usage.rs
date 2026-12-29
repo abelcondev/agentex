@@ -1,12 +1,11 @@
 //! How much of each connected subscription (Claude Code, Codex, Antigravity)
 //! is used, from [`agentex_core::usage`]: a row at the sidebar's foot with
-//! the most constrained window of each, and the side pane's Usage view it
-//! opens, with every window.
+//! the most constrained window of each, and a popover with every window.
 //!
 //! Read when the app starts, when the view opens, when a turn ends and every
 //! few minutes while the window is active; running sessions also report
 //! changes to the shared [`Board`]. One read at a time per subscription, on
-//! the app's runtime. Times are fixed, so nothing redraws with the clock.
+//! the app's runtime. The open popover updates reset countdowns on each tick.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +18,7 @@ use agentex_core::usage::{
 use futures::future::BoxFuture;
 
 use super::*;
-use crate::side::SideTab;
+
 use crate::style::{Palette, TypeExt};
 
 /// How often what is shown is checked, while the window is active.
@@ -47,6 +46,7 @@ struct Read {
 }
 
 pub(crate) struct Usage {
+    open: bool,
     /// Shared with every agent.
     pub(crate) board: Board,
     /// The ones the config has, connected or not.
@@ -64,6 +64,7 @@ impl Default for Usage {
             Some(Arc::new(|sub| Box::pin(core::read(sub))))
         };
         Self {
+            open: false,
             board: Board::default(),
             subscriptions: Vec::new(),
             reads: Vec::new(),
@@ -101,13 +102,8 @@ impl Usage {
         self.reads.clear();
     }
 
-    #[cfg(test)]
     pub(crate) fn busy(&self) -> bool {
         self.reads.iter().any(|r| r.running)
-    }
-
-    fn reading(&self, sub: &Subscription) -> bool {
-        self.reads.iter().any(|r| r.of == *sub && r.running)
     }
 
     /// Takes the turn to read `sub`: not while it is being read, nor if the
@@ -237,6 +233,9 @@ impl AgentexApp {
         if !self.notifications.window_active() {
             return;
         }
+        if self.usage.open {
+            cx.notify();
+        }
         let now = core::now();
         for (sub, state) in self.usage.connected() {
             if state.windows.iter().any(|w| w.passed(now)) {
@@ -291,11 +290,6 @@ impl AgentexApp {
         }
     }
 
-    /// The Usage view opened.
-    pub(crate) fn usage_opened(&mut self, cx: &mut Context<Self>) {
-        self.refresh_usage(None, JUST_READ, cx);
-    }
-
     /// Reads `only` one subscription, or all the config has, unless their
     /// last read is younger than `min_age` or still runs.
     pub(crate) fn refresh_usage(
@@ -322,6 +316,9 @@ impl AgentexApp {
                         r.running = false;
                     }
                     this.usage.board.finish_read(&sub, result, core::now());
+                    if this.usage.open && this.usage.connected().is_empty() {
+                        this.usage.open = false;
+                    }
                     cx.notify();
                 });
             })
@@ -336,29 +333,26 @@ impl AgentexApp {
     pub(crate) fn render_usage_row(
         &self,
         p: &Palette,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<Stateful<Div>> {
+    ) -> Option<Popover> {
         let connected = self.usage.connected();
         if connected.is_empty() {
             return None;
         }
         let now = core::now();
-        let open = self.side.open && self.side.tab == SideTab::Usage && self.settings.is_none();
-        let entries = connected.into_iter().map(|(sub, state)| {
+        let entries = connected.iter().map(|(sub, state)| {
             let headline = state.headline(now);
             let stale = headline.is_none_or(|h| h.out_of_date);
             let dot = headline.and_then(|h| level_color(h.level, p));
-            let letters = crate::composer::provider_monogram(sub.name());
+
             h_flex()
                 .flex_none()
                 .gap(px(5.))
                 .child(
                     div()
                         .relative()
-                        .child(
-                            sidebar::provider_badge(sub.name(), px(18.), p)
-                                .debug_selector(move || format!("usage-row-monogram-{letters}")),
-                        )
+                        .child(sidebar::provider_badge(sub.name(), px(16.), p, "usage-row"))
                         .when_some(dot, |d, color| {
                             d.child(
                                 div()
@@ -386,137 +380,169 @@ impl AgentexApp {
                     )
                 })
         });
+        let trigger = Button::new("usage")
+            .ghost()
+            .w_full()
+            .h_auto()
+            .px_1()
+            .py_1()
+            .child(
+                h_flex()
+                    .debug_selector(|| "usage-row".into())
+                    .w_full()
+                    .min_h(px(22.))
+                    .gap_x_2()
+                    .gap_y_1()
+                    .flex_wrap()
+                    .children(entries),
+            );
         Some(
-            h_flex()
-                .id("usage")
-                .debug_selector(|| "usage-row".into())
-                .w_full()
-                .min_h(style::ROW_HEIGHT)
-                .py_1()
-                .px(px(8.))
-                .gap_x_2()
-                .gap_y_1()
-                .flex_wrap()
-                .rounded(style::RADIUS_SM)
-                .cursor_pointer()
-                .map(|d| match open {
-                    true => d.bg(p.selected),
-                    false => d.hover(|d| d.bg(p.hover)),
-                })
-                .children(entries)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.pick_side_tab(SideTab::Usage, window, cx)
-                })),
+            Popover::new("usage-popover")
+                .anchor(Anchor::BottomLeft)
+                .open(self.usage.open)
+                .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                    this.usage.open = *open;
+                    if *open {
+                        this.refresh_usage(None, JUST_READ, cx);
+                    }
+                    cx.notify();
+                }))
+                .trigger(trigger)
+                .p_0()
+                .bg(p.overlay)
+                .when(self.usage.open, |pop| {
+                    let viewport = window.viewport_size();
+                    pop.child(
+                        v_flex()
+                            .debug_selector(|| "usage-view".into())
+                            .w(px(360.).min((viewport.width - px(32.)).max(px(0.))))
+                            .child(
+                                h_flex()
+                                    .px_3()
+                                    .py_1()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .type_style(style::TITLE)
+                                            .text_color(p.ink)
+                                            .child("Usage"),
+                                    )
+                                    .child(
+                                        div().debug_selector(|| "usage-refresh".into()).child(
+                                            sidebar::icon_button(
+                                                "usage-refresh",
+                                                IconName::RefreshCw,
+                                                "Refresh usage",
+                                            )
+                                            .disabled(self.usage.busy())
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.refresh_usage(None, Duration::ZERO, cx)
+                                                }),
+                                            ),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("usage-limits")
+                                    .max_h((viewport.height - px(164.)).max(px(0.)))
+                                    .overflow_y_scroll()
+                                    .children(connected.iter().enumerate().map(
+                                        |(index, (sub, state))| {
+                                            self.render_subscription(sub, state, now, p)
+                                                .id(("usage-provider", index))
+                                        },
+                                    )),
+                            ),
+                    )
+                }),
         )
     }
 
-    /// The Usage view: every window of each connected subscription.
-    pub(crate) fn render_usage(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let connected = self.usage.connected();
-        let now = core::now();
-        let empty = connected.is_empty();
-        let cards: Vec<Div> = connected
-            .iter()
-            .enumerate()
-            .map(|(ix, (sub, state))| self.render_subscription(ix, sub, state, now, p, cx))
-            .collect();
-        div()
-            .id("usage-view")
-            .debug_selector(|| "usage-view".into())
-            .size_full()
-            .overflow_y_scroll()
-            .child(
-                v_flex()
-                    .p_3()
-                    .gap_3()
-                    .when(empty, |d| {
-                        d.child(
-                            div()
-                                .py_8()
-                                .text_center()
-                                .type_style(style::UI)
-                                .text_color(p.faint)
-                                .child("No subscription is signed in. Connect Claude Code, Codex or Antigravity in Settings › Models."),
-                        )
-                    })
-                    .children(cards),
-            )
-            .into_any_element()
-    }
-
-    fn render_subscription(
-        &self,
-        ix: usize,
-        sub: &Subscription,
-        state: &State,
-        now: u64,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn render_subscription(&self, sub: &Subscription, state: &State, now: u64, p: &Palette) -> Div {
         let twin = |s: &&Subscription| s.api == sub.api;
         let several = self.usage.subscriptions.iter().filter(twin).count() > 1;
         let name = match several {
             true => format!("{} ({})", sub.name(), sub.program),
             false => sub.name().to_string(),
         };
-        let again = sub.clone();
-        let groups = by_scope(&state.windows).into_iter().map(|(scope, group)| {
-            v_flex()
-                .gap_2()
-                .children(scope.map(|s| {
-                    div()
-                        .type_style(style::LABEL)
-                        .text_color(p.muted)
-                        .child(s.to_string())
-                }))
-                .children(group.into_iter().map(|w| render_limit(w, state, now, p)))
-        });
+
+        let groups = by_scope(&state.windows).into_iter().enumerate().map(
+            |(scope_index, (scope, group))| {
+                v_flex()
+                    .id(("scope", scope_index))
+                    .gap_2()
+                    .children(scope.map(|s| {
+                        div()
+                            .type_style(style::LABEL)
+                            .text_color(p.muted)
+                            .child(s.to_string())
+                    }))
+                    .children(
+                        group
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, w)| render_limit(w, state, now, p, index)),
+                    )
+            },
+        );
         v_flex()
-            .p_3()
-            .gap_3()
-            .rounded(style::RADIUS_LG)
-            .bg(p.raised)
-            .shadow(p.raised_shadow())
+            .px_3()
+            .py_2()
+            .gap_2()
+            .border_t_1()
+            .border_color(p.hairline)
             .child(
                 h_flex()
                     .gap_2()
-                    .child({
-                        let letters = crate::composer::provider_monogram(sub.name());
-                        sidebar::provider_badge(sub.name(), px(22.), p)
-                            .debug_selector(move || format!("usage-view-monogram-{letters}"))
-                    })
+                    .child(sidebar::provider_badge(
+                        sub.name(),
+                        px(18.),
+                        p,
+                        "usage-view",
+                    ))
                     .child(
-                        v_flex()
+                        div()
                             .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .type_style(style::TITLE)
-                                    .text_color(p.ink)
-                                    .child(name),
-                            )
-                            .child(
-                                div()
-                                    .type_style(style::CAPTION)
-                                    .text_color(p.faint)
-                                    .child(read_line(state)),
-                            ),
+                            .truncate()
+                            .type_style(style::LABEL)
+                            .text_color(p.ink)
+                            .child(name),
                     )
-                    .child(
-                        sidebar::icon_button(("usage-refresh", ix), IconName::RefreshCw, "Refresh")
-                            .disabled(self.usage.reading(sub))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.refresh_usage(Some(&again), Duration::ZERO, cx)
-                            })),
-                    ),
+                    .when(state.error.is_none(), |d| {
+                        d.child(
+                            div()
+                                .type_style(style::CAPTION)
+                                .text_color(p.faint)
+                                .child(read_line(state)),
+                        )
+                    }),
             )
+            .when(state.error.is_some(), |d| {
+                d.child(
+                    div()
+                        .type_style(style::CAPTION)
+                        .text_color(p.ember)
+                        .child(read_line(state)),
+                )
+            })
             .children(groups)
     }
 }
 
+fn brief_reset(at: u64, now: u64) -> String {
+    let minutes = at.saturating_sub(now).div_ceil(60);
+    match minutes {
+        0 => "Reset · stale".into(),
+        1..60 => format!("{minutes}m"),
+        60..1440 => format!("{}h {}m", minutes / 60, minutes % 60),
+        _ => format!("{}d {}h", minutes / 1440, minutes / 60 % 24),
+    }
+}
+
 /// One window: its name and percentage used, a bar, and when it resets.
-fn render_limit(w: &Limit, state: &State, now: u64, p: &Palette) -> Div {
+fn render_limit(w: &Limit, state: &State, now: u64, p: &Palette, index: usize) -> Div {
     let passed = w.passed(now);
     let stale = passed || state.error.is_some();
     let color = level_color(w.level(), p).filter(|_| !passed);
@@ -534,12 +560,22 @@ fn render_limit(w: &Limit, state: &State, now: u64, p: &Palette) -> Div {
                 .child(
                     div()
                         .text_color(if stale { p.faint } else { p.ink })
-                        .child(format!("{}% used", w.percent())),
-                ),
+                        .child(format!("{}%", w.percent())),
+                )
+                .children(w.resets_at.map(|at| {
+                    let exact = reset_line(w, now).unwrap();
+                    div()
+                        .id(("reset", index))
+                        .ml_2()
+                        .type_style(style::CAPTION)
+                        .text_color(if passed { p.ember } else { p.muted })
+                        .child(brief_reset(at, now))
+                        .tooltip(move |window, cx| Tooltip::new(exact.clone()).build(window, cx))
+                })),
         )
         .child(
             div()
-                .h(px(5.))
+                .h(px(3.))
                 .w_full()
                 .rounded_full()
                 .overflow_hidden()
@@ -552,12 +588,6 @@ fn render_limit(w: &Limit, state: &State, now: u64, p: &Palette) -> Div {
                         .bg(color.unwrap_or(if stale { p.faint } else { p.ink_2 })),
                 ),
         )
-        .children(reset_line(w, now).map(|line| {
-            div()
-                .type_style(style::CAPTION)
-                .text_color(p.faint)
-                .child(line)
-        }))
 }
 
 #[cfg(test)]
@@ -608,6 +638,18 @@ mod tests {
             .map(|s| s.program)
             .collect();
         assert_eq!(programs, ["claude", "/work/claude", "codex", "agy"]);
+    }
+
+    #[test]
+    fn reset_countdown_rounds_up_to_the_next_minute() {
+        for (seconds, label) in [
+            (0, "Reset · stale"),
+            (1, "1m"),
+            (3601, "1h 1m"),
+            (90000, "1d 1h"),
+        ] {
+            assert_eq!(super::brief_reset(NOW + seconds, NOW), label);
+        }
     }
 
     #[test]

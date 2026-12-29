@@ -1004,7 +1004,12 @@ impl AgentexApp {
         let viewport_width: f32 = window.viewport_size().width.into();
         let model_trigger = chip(Button::new("model"))
             .when(narrow, |b| {
-                icon_chip(b.child(chip_body(Lucide::Brain, None)))
+                icon_chip(b.child(sidebar::provider_badge(
+                    &self.conv().provider.name,
+                    px(16.),
+                    p,
+                    "selected",
+                )))
             })
             .when(!narrow, |b| {
                 // The model in ink, its effort a step quieter.
@@ -1012,6 +1017,12 @@ impl AgentexApp {
                     h_flex()
                         .min_w_0()
                         .gap_1()
+                        .child(sidebar::provider_badge(
+                            &self.conv().provider.name,
+                            px(16.),
+                            p,
+                            "selected",
+                        ))
                         .child(
                             div()
                                 .min_w_0()
@@ -1315,19 +1326,12 @@ impl AgentexApp {
                                                 };
                                             cx.notify();
                                         }))
-                                        .child({
-                                            let monogram = tab.monogram.clone();
-                                            div()
-                                                .debug_selector({
-                                                    let monogram = monogram.clone();
-                                                    move || {
-                                                        format!("picker-tab-monogram-{monogram}")
-                                                    }
-                                                })
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .child(monogram)
-                                        })
+                                        .child(sidebar::provider_badge(
+                                            &tab.id,
+                                            px(16.),
+                                            p,
+                                            "picker-tab",
+                                        ))
                                         .when(has_current && !is_selected, |d| {
                                             d.child(
                                                 div()
@@ -1407,7 +1411,7 @@ impl AgentexApp {
                             })
                             .children(filtered.into_iter().enumerate().map(|(ix, c)| {
                                 let target = c.target.clone();
-                                let monogram = provider_monogram(&c.provider);
+
                                 let tip =
                                     format!("{} · {}", c.model, provider_display_name(&c.provider));
                                 h_flex()
@@ -1427,26 +1431,12 @@ impl AgentexApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.switch_model(&target, cx);
                                     }))
-                                    .child(
-                                        div()
-                                            .debug_selector({
-                                                let monogram = monogram.clone();
-                                                move || format!("picker-monogram-{monogram}")
-                                            })
-                                            .size(px(18.))
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(style::RADIUS_XS)
-                                            .bg(p.sunken)
-                                            .border_1()
-                                            .border_color(p.hairline)
-                                            .text_size(px(9.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if c.current { p.ink } else { p.muted })
-                                            .child(monogram),
-                                    )
+                                    .child(sidebar::provider_badge(
+                                        &c.provider,
+                                        px(18.),
+                                        p,
+                                        "picker",
+                                    ))
                                     .child(
                                         div()
                                             .flex_1()
@@ -1665,7 +1655,6 @@ const REASONING_PANE_WIDTH: f32 = 192.;
 struct ProviderTab {
     id: String,
     label: String,
-    monogram: String,
     count: usize,
 }
 
@@ -1680,7 +1669,6 @@ fn provider_tabs(choices: &[ModelChoice]) -> Vec<ProviderTab> {
             tabs.push(ProviderTab {
                 id: c.provider.clone(),
                 label: provider_display_name(&c.provider),
-                monogram: provider_monogram(&c.provider),
                 count: 1,
             });
         }
@@ -2413,7 +2401,6 @@ mod tests {
         assert_eq!(tabs[1].id, "deepseek");
         assert_eq!(tabs[1].count, 1);
         assert_eq!(tabs[2].id, "claude-code");
-        assert_eq!(tabs[2].monogram, "CC");
 
         // Multi-word query across display name and provider.
         let hits = filter_model_choices(&choices, None, "claude opus");

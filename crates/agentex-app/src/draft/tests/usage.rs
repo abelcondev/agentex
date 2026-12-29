@@ -85,8 +85,19 @@ fn the_row_shows_connected_subscriptions_and_opens_the_view(cx: &mut TestAppCont
     let claude = |app: &crate::AgentexApp| Fixture::percent(app, ApiKind::ClaudeCode, "claude");
     t.wait_for("a read", |app| claude(app) == Some(42), cx);
     let before = reads.load(Ordering::SeqCst);
-    // In a narrow window with the narrowest sidebar too.
-    for (width, sidebar) in [(1180., 268.), (720., 200.)] {
+    use gpui_kit::component::theme::{Theme, ThemeMode};
+    t.app.update(cx, |app, _| {
+        app.side.open = true;
+        app.side.tab = SideTab::Notifications;
+    });
+    for (width, sidebar, mode) in [
+        (1180., 268., ThemeMode::Light),
+        (340., 200., ThemeMode::Dark),
+    ] {
+        cx.update(|window, cx| {
+            Theme::change(mode, Some(window), cx);
+            crate::style::apply_component_theme(cx);
+        });
         cx.simulate_resize(size(px(width), px(480.)));
         t.app.update(cx, |app, _| app.sidebar_width = px(sidebar));
         t.draw(cx);
@@ -95,19 +106,32 @@ fn the_row_shows_connected_subscriptions_and_opens_the_view(cx: &mut TestAppCont
             row.right() <= px(sidebar) && row.bottom() <= px(480.),
             "{row:?}"
         );
+        for close in ["trigger", "escape", "outside"] {
+            cx.simulate_click(row.center(), Modifiers::none());
+            t.draw(cx);
+            let view = cx.debug_bounds("usage-view").expect("open");
+            assert!(
+                view.size.width == px(360.).min(px(width - 32.))
+                    && view.size.height > px(80.)
+                    && view.left() >= px(0.)
+                    && view.right() <= px(width)
+                    && view.top() >= px(0.)
+                    && view.bottom() <= row.top(),
+                "{view:?} {row:?}"
+            );
+            match close {
+                "escape" => cx.simulate_keystrokes("escape"),
+                "outside" => cx.simulate_click(gpui_kit::point(px(2.), px(2.)), Modifiers::none()),
+                _ => cx.simulate_click(row.center(), Modifiers::none()),
+            }
+            t.draw(cx);
+            assert!(cx.debug_bounds("usage-view").is_none(), "{close}");
+            t.app.read_with(cx, |app, _| {
+                assert!(app.side.open && app.side.tab == SideTab::Notifications)
+            });
+        }
     }
-    let row = cx.debug_bounds("usage-row").unwrap();
-    cx.simulate_click(row.center(), Modifiers::none());
-    t.draw(cx);
-    assert!(cx.debug_bounds("usage-view").is_some());
-    t.app.read_with(cx, |app, _| {
-        assert!(app.side.open && app.side.tab == SideTab::Usage);
-    });
-    // Just read: opening it doesn't read again.
     assert_eq!(reads.load(Ordering::SeqCst), before);
-    cx.simulate_click(row.center(), Modifiers::none());
-    t.draw(cx);
-    t.app.read_with(cx, |app, _| assert!(!app.side.open));
 }
 
 #[gpui_kit::test]
@@ -245,9 +269,9 @@ fn signing_in_or_out_in_settings_reads_at_once(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn provider_initials_match_across_usage_settings_and_picker(cx: &mut TestAppContext) {
+fn provider_logos_match_across_usage_settings_and_picker(cx: &mut TestAppContext) {
     let (t, cx) = Fixture::open(cx);
-    t.reads(|_| used(25.), cx);
+    let reads = t.reads(|_| used(25.), cx);
     t.wait_for(
         "all three subscriptions read",
         |app| {
@@ -262,62 +286,73 @@ fn provider_initials_match_across_usage_settings_and_picker(cx: &mut TestAppCont
         cx,
     );
 
-    // Usage row in the sidebar uses CC, CX, AG (not CL, CO, AN).
-    for sel in [
-        "usage-row-monogram-CC",
-        "usage-row-monogram-CX",
-        "usage-row-monogram-AG",
-    ] {
-        assert!(cx.debug_bounds(sel).is_some(), "missing {sel}");
-    }
-    for sel in [
-        "usage-row-monogram-CL",
-        "usage-row-monogram-CO",
-        "usage-row-monogram-AN",
-    ] {
-        assert!(cx.debug_bounds(sel).is_none(), "unexpected {sel}");
-    }
-
-    // Usage view in the side panel uses the same initials.
+    let check = |selectors: [&'static str; 3], cx: &mut VisualTestContext| {
+        for selector in selectors {
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+    };
+    check(
+        [
+            "usage-row-logo-claude",
+            "usage-row-logo-codex",
+            "usage-row-logo-antigravity",
+        ],
+        cx,
+    );
     let row = cx.debug_bounds("usage-row").unwrap();
     cx.simulate_click(row.center(), Modifiers::none());
     t.draw(cx);
-    for sel in [
-        "usage-view-monogram-CC",
-        "usage-view-monogram-CX",
-        "usage-view-monogram-AG",
-    ] {
-        assert!(cx.debug_bounds(sel).is_some(), "missing {sel}");
-    }
-
-    // Model picker uses the same initials.
+    check(
+        [
+            "usage-view-logo-claude",
+            "usage-view-logo-codex",
+            "usage-view-logo-antigravity",
+        ],
+        cx,
+    );
+    let refresh = cx.debug_bounds("usage-refresh").unwrap();
+    cx.simulate_click(refresh.center(), Modifiers::none());
+    t.wait_for(
+        "manual refresh",
+        |app| !app.usage.busy() && reads.load(Ordering::SeqCst) == 2,
+        cx,
+    );
+    assert!(cx.debug_bounds("usage-view").is_some());
+    cx.simulate_keystrokes("escape");
     t.app.update(cx, |app, cx| {
+        app.conv_mut().provider.name = "codex".into();
         app.model_picker_open = true;
         cx.notify();
     });
     t.draw(cx);
-    for sel in [
-        "picker-monogram-CC",
-        "picker-monogram-CX",
-        "picker-monogram-AG",
-    ] {
-        assert!(cx.debug_bounds(sel).is_some(), "missing {sel}");
-    }
-
-    // Settings › Models uses the same initials.
+    assert!(cx.debug_bounds("selected-logo-codex").is_some());
+    check(
+        [
+            "picker-logo-claude",
+            "picker-logo-codex",
+            "picker-logo-antigravity",
+        ],
+        cx,
+    );
+    check(
+        [
+            "picker-tab-logo-claude",
+            "picker-tab-logo-codex",
+            "picker-tab-logo-antigravity",
+        ],
+        cx,
+    );
     t.app.update_in(cx, |app, window, cx| {
         app.model_picker_open = false;
         app.toggle_settings(window, cx);
     });
     t.draw(cx);
-    for sel in [
-        "provider-monogram-CC",
-        "provider-monogram-CX",
-        "provider-monogram-AG",
-    ] {
-        assert!(cx.debug_bounds(sel).is_some(), "missing {sel}");
-    }
-    for sel in ["provider-monogram-CL", "provider-monogram-CO"] {
-        assert!(cx.debug_bounds(sel).is_none(), "unexpected {sel}");
-    }
+    check(
+        [
+            "provider-logo-claude",
+            "provider-logo-codex",
+            "provider-logo-antigravity",
+        ],
+        cx,
+    );
 }

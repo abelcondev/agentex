@@ -46,9 +46,36 @@ pub(crate) fn monogram(name: &str, size: Pixels, p: &Palette) -> Div {
     monogram_tile(letters, size, p)
 }
 
-/// A provider avatar: its canonical monogram on a hairline tile.
-pub(crate) fn provider_badge(provider: &str, size: Pixels, p: &Palette) -> Div {
-    monogram_tile(crate::composer::provider_monogram(provider), size, p)
+/// SVG masks follow the palette. Render Antigravity as an image to keep its colors.
+pub(crate) fn provider_badge(
+    provider: &str,
+    size: Pixels,
+    p: &Palette,
+    location: &'static str,
+) -> Div {
+    let badge = div().size(size).flex_none();
+    match provider.to_ascii_lowercase().as_str() {
+        "claude-code" | "claude code" => badge
+            .debug_selector(move || format!("{location}-logo-claude"))
+            .child(
+                svg()
+                    .path("providers/claude.svg")
+                    .size(size)
+                    .text_color(rgb(0xd97757)),
+            ),
+        "codex" => badge
+            .debug_selector(move || format!("{location}-logo-codex"))
+            .child(
+                svg()
+                    .path("providers/codex.svg")
+                    .size(size)
+                    .text_color(p.ink),
+            ),
+        "antigravity" => badge
+            .debug_selector(move || format!("{location}-logo-antigravity"))
+            .child(img("providers/antigravity.svg").size(size)),
+        _ => monogram_tile(crate::composer::provider_monogram(provider), size, p),
+    }
 }
 
 fn monogram_tile(letters: String, size: Pixels, p: &Palette) -> Div {
@@ -1345,7 +1372,7 @@ impl AgentexApp {
                     .border_t_1()
                     .border_color(p.hairline)
                     .children(self.render_update_row(&p, cx))
-                    .children(self.render_usage_row(&p, cx))
+                    .children(self.render_usage_row(&p, window, cx))
                     .child(
                         nav_row("settings", IconName::Settings, "Settings", &p)
                             .text_color(p.muted)
