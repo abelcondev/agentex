@@ -342,7 +342,7 @@ pub struct Agent {
     /// [`AgentEvent::ContextWindow`]).
     pub context_window: Option<u64>,
     pub(crate) state: ToolState,
-    always_allow: HashSet<String>,
+    pub(crate) always_allow: HashSet<String>,
     /// Allow, deny and ask rules from the config files.
     pub(crate) permissions: Permissions,
     pub(crate) specs: Vec<ToolSpec>,
@@ -648,6 +648,20 @@ impl Agent {
         }
     }
 
+    /// Allows calls by `rules` from now on in this project.
+    pub(crate) fn allow_in_project(
+        &mut self,
+        rules: Vec<permissions::Rule>,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        if let Err(e) = permissions::save_project_rules(&self.cwd, &rules) {
+            let _ = tx.send(AgentEvent::Error(format!(
+                "could not save the permission rule: {e:#}"
+            )));
+        }
+        self.permissions.allow.extend(rules);
+    }
+
     /// Why tool `name` of one of Claude Code's own servers can't run where
     /// changes are not made: its server marks it as writing, or didn't say.
     /// Codex's say so with each call.
@@ -657,16 +671,25 @@ impl Agent {
         if self.own_mcp_writes.contains(short) {
             return Some(LOCAL_MCP_REFUSAL);
         }
-        let of = |s: &crate::own_mcp::Server| {
-            name.starts_with(&crate::mcp::tool_name(&s.name, ""))
-                && !self.own_mcp_marked.contains(&s.name)
-        };
         let unknown = self.claude.is_some()
             && self
-                .own_mcp_servers
-                .iter()
-                .any(|s| s.ready() && s.cli == crate::own_mcp::Cli::ClaudeCode && of(s));
+                .own_mcp_servers_of(name)
+                .any(|s| !self.own_mcp_marked.contains(&s.name));
         unknown.then_some(LOCAL_MCP_UNKNOWN)
+    }
+
+    /// The running CLI's own servers that tool `name` may be of.
+    fn own_mcp_servers_of(&self, name: &str) -> impl Iterator<Item = &crate::own_mcp::Server> {
+        let cli = crate::own_mcp::Cli::of(self.provider.api);
+        self.own_mcp_servers
+            .iter()
+            .filter(move |s| s.ready() && Some(s.cli) == cli)
+            .filter(move |s| name.starts_with(&crate::mcp::tool_name(&s.name, "")))
+    }
+
+    /// Whether tool `name` is of one of the CLI's own MCP servers.
+    fn own_mcp_tool(&self, name: &str) -> bool {
+        self.own_mcp_servers_of(name).next().is_some()
     }
 
     /// Sets the search API web_search uses when the provider has no native
@@ -2779,7 +2802,11 @@ impl Agent {
             return Verdict::Allow;
         }
         // Every MCP call asks, whatever the server's annotations say.
-        let mcp_destructive = self.mcp.as_ref().and_then(|m| m.destructive(name));
+        let mcp_destructive = self
+            .mcp
+            .as_ref()
+            .and_then(|m| m.destructive(name))
+            .or_else(|| self.own_mcp_tool(name).then_some(false));
         let kind = tools::kind(name);
         let ask = || Verdict::Ask {
             forced: false,
@@ -2917,12 +2944,7 @@ impl Agent {
             }
             Decision::AllowProject => {
                 if !project_rules.is_empty() {
-                    if let Err(e) = permissions::save_project_rules(&self.cwd, &project_rules) {
-                        let _ = tx.send(AgentEvent::Error(format!(
-                            "could not save the permission rule: {e:#}"
-                        )));
-                    }
-                    self.permissions.allow.extend(project_rules);
+                    self.allow_in_project(project_rules, tx);
                 }
                 None
             }

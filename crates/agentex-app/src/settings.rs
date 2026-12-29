@@ -430,10 +430,16 @@ impl SettingsView {
         };
         self.message = Some(match result {
             Ok(()) if on => (
-                format!("{} may run in this project and its worktrees.", server.name),
+                format!(
+                    "{} may run in this project and its worktrees.",
+                    server.label()
+                ),
                 false,
             ),
-            Ok(()) => (format!("{} needs your approval again.", server.name), false),
+            Ok(()) => (
+                format!("{} needs your approval again.", server.label()),
+                false,
+            ),
             Err(e) => (format!("{e:#}"), true),
         });
         self.look_up_own_mcp(cx);
@@ -1058,7 +1064,7 @@ impl SettingsView {
                         h_flex()
                             .gap_2()
                             .text_sm()
-                            .child(s.name.clone())
+                            .child(s.label())
                             .child(div().text_xs().text_color(p.faint).child(s.scope.label())),
                     )
                     .child(summary)

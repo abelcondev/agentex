@@ -109,7 +109,7 @@ impl Default for Inherit {
 }
 
 impl Inherit {
-    const NONE: Inherit = Inherit {
+    pub(crate) const NONE: Inherit = Inherit {
         claude_code: false,
         codex: false,
         antigravity: false,
@@ -150,7 +150,8 @@ impl Inherit {
 
     fn save_to(path: &Path, cli: Cli, on: bool) -> Result<()> {
         let mut doc = crate::config::read_doc(path)?;
-        if !doc.contains_table("inherit_mcp") {
+        let there = doc.get("inherit_mcp");
+        if !there.is_some_and(toml_edit::Item::is_table_like) {
             doc["inherit_mcp"] = toml_edit::table();
         }
         doc["inherit_mcp"][cli.key()] = toml_edit::value(on);
@@ -283,7 +284,7 @@ impl Server {
                 Some(Status::Connected) => "connected".into(),
                 Some(Status::Connecting) => "connecting".into(),
                 Some(Status::NeedsSignIn) => {
-                    format!("needs sign-in: {}", self.cli.sign_in(&self.name))
+                    format!("needs sign-in: {}", self.cli.sign_in(&self.label()))
                 }
                 Some(Status::Failed(e)) if e.is_empty() => "failed".into(),
                 Some(Status::Failed(e)) => format!("failed: {e}"),
@@ -300,70 +301,83 @@ impl Server {
         format!("{:x}", Sha256::digest(text.as_bytes()))
     }
 
-    /// What it runs or connects to, for the user. Values of environment
-    /// variables and headers are never in it, only their names. The
-    /// arguments of the user's own servers that look like secrets are
-    /// hidden; a project's are shown, as the user decides by them.
+    /// Its name, as it can be shown.
+    pub fn label(&self) -> String {
+        plain(&self.name)
+    }
+
+    /// What it runs or connects to, for the user. Of the user's own servers,
+    /// what may be a secret is left out: values of environment variables and
+    /// headers, and arguments that look like one. A project's is shown
+    /// whole, as the user decides by it, but for the literal values of
+    /// variables and headers named like secrets.
     pub fn summary(&self) -> String {
         let d = &self.definition;
-        let hide = self.scope != Scope::Project;
-        let mut out = match (d["command"].as_str(), url_of(d)) {
-            (Some(command), _) => {
-                let mut line = command.to_string();
+        let whole = self.scope == Scope::Project;
+        let mut parts = Vec::new();
+        let mut shown = vec!["enabled", "disabled"];
+        if let Some(command) = d["command"].as_str() {
+            shown.push("command");
+            let mut line = command.to_string();
+            if strings(&d["args"]).count() == d["args"].as_array().map_or(0, Vec::len) {
+                shown.push("args");
                 let mut after_flag = false;
                 for arg in strings(&d["args"]) {
+                    let (masked, flag) = mask(arg, after_flag);
                     line.push(' ');
-                    let (shown, flag) = if hide {
-                        mask(arg, after_flag)
-                    } else {
-                        (arg.to_string(), false)
-                    };
-                    line.push_str(&shown);
+                    line.push_str(if whole { arg } else { &masked });
                     after_flag = flag;
                 }
-                line
             }
-            (None, Some(url)) if hide => bare_url(url),
-            (None, Some(url)) => url.to_string(),
-            _ => "an unreadable definition".into(),
-        };
+            parts.push(line);
+        }
+        for key in URL_KEYS {
+            if let Some(url) = d[key].as_str() {
+                shown.push(key);
+                parts.push(if whole { url.into() } else { bare_url(url) });
+            }
+        }
+        // The type tells which of the two a definition with both uses.
+        if parts.len() < 2 {
+            shown.push("type");
+        }
+        if parts.is_empty() {
+            parts.push("an unreadable definition".into());
+        }
         for (key, what) in [
             ("env", "env"),
             ("headers", "headers"),
             ("http_headers", "headers"),
         ] {
-            let names: Vec<&str> = d[key]
-                .as_object()
-                .into_iter()
-                .flat_map(|m| m.keys().map(String::as_str))
+            let Some(values) = d[key].as_object() else {
+                continue;
+            };
+            shown.push(key);
+            let values: Vec<String> = values
+                .iter()
+                .map(|(name, v)| match whole {
+                    true => format!("{name}={}", shown_value(name, v)),
+                    false => name.clone(),
+                })
                 .collect();
-            if !names.is_empty() {
-                out.push_str(&format!(" · {what}: {}", names.join(", ")));
+            if !values.is_empty() {
+                parts.push(format!("{what}: {}", values.join(", ")));
             }
         }
-        let known = [
-            "type",
-            "command",
-            "args",
-            "env",
-            "url",
-            "serverUrl",
-            "server_url",
-            "headers",
-            "http_headers",
-            "enabled",
-            "disabled",
-        ];
-        let rest: Vec<&str> = d
+        let rest = d
             .as_object()
             .into_iter()
-            .flat_map(|m| m.keys().map(String::as_str))
-            .filter(|k| !known.contains(k))
-            .collect();
-        if !rest.is_empty() {
-            out.push_str(&format!(" · also sets {}", rest.join(", ")));
+            .flatten()
+            .filter(|(k, v)| !shown.contains(&k.as_str()) && !v.is_null());
+        if whole {
+            parts.extend(rest.map(|(k, v)| format!("{k}: {}", shown_value(k, v))));
+        } else {
+            let rest: Vec<&str> = rest.map(|(k, _)| k.as_str()).collect();
+            if !rest.is_empty() {
+                parts.push(format!("also sets {}", rest.join(", ")));
+            }
         }
-        out
+        plain(&parts.join(" · "))
     }
 
     /// `text` (an error of the CLI about this server) without the secrets
@@ -404,7 +418,7 @@ impl Server {
         }
         let line = out.lines().next().unwrap_or("").trim();
         let line = crate::provider::truncate(line, 200);
-        line.trim_end_matches([' ', ':', '.', ',']).to_string()
+        plain(line.trim_end_matches([' ', ':', '.', ',']))
     }
 }
 
@@ -421,6 +435,12 @@ fn url_secrets(text: &str) -> Vec<String> {
     raw.map(|p| p.split_once('=').map_or(p, |(_, v)| v).to_string())
         .chain(url.query_pairs().map(|(_, v)| v.into_owned()))
         .chain(url.password().map(String::from))
+        .chain(
+            url.path()
+                .split('/')
+                .filter(|p| opaque(p))
+                .map(String::from),
+        )
         .collect()
 }
 
@@ -428,13 +448,67 @@ fn strings(v: &Value) -> impl Iterator<Item = &str> {
     v.as_array().into_iter().flatten().filter_map(Value::as_str)
 }
 
+/// The keys the CLIs take a URL from.
+const URL_KEYS: [&str; 3] = ["url", "serverUrl", "server_url"];
+
 fn url_of(d: &Value) -> Option<&str> {
-    ["url", "serverUrl", "server_url"]
-        .into_iter()
-        .find_map(|k| d[k].as_str())
+    URL_KEYS.into_iter().find_map(|k| d[k].as_str())
 }
 
-/// `url` without what can hold a secret: its user, query and fragment.
+/// `s` with what could disguise it (control characters, terminal escapes,
+/// changes of writing direction) written out: names and definitions come
+/// from files of a checkout.
+fn plain(s: &str) -> String {
+    let hides = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+    };
+    s.chars()
+        .map(|c| match hides(c) {
+            true => c.escape_unicode().to_string(),
+            false => c.to_string(),
+        })
+        .collect()
+}
+
+/// Whether something of this name holds a secret.
+fn secret_name(s: &str) -> bool {
+    let s = s.to_lowercase();
+    [
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "key",
+        "auth",
+        "credential",
+    ]
+    .iter()
+    .any(|w| s.contains(w))
+}
+
+/// A value of a project's definition, for its approval: a literal secret is
+/// hidden, but not a reference to one of the user's (`${NAME}`), which the
+/// server would get.
+fn shown_value(name: &str, v: &Value) -> String {
+    match v.as_str() {
+        Some(s) if secret_name(name) && !s.contains('$') => "•••".into(),
+        Some(s) => s.into(),
+        None => v.to_string(),
+    }
+}
+
+/// Whether `s` reads as a token: a long run of letters and digits.
+fn opaque(s: &str) -> bool {
+    s.len() >= 20
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        && s.chars().any(|c| c.is_ascii_digit())
+        && s.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// `url` without what can hold a secret: its user, query and fragment, and
+/// the parts of its path that read as a token.
 fn bare_url(url: &str) -> String {
     match url::Url::parse(url) {
         Ok(mut u) => {
@@ -443,7 +517,11 @@ fn bare_url(url: &str) -> String {
             let had_query = u.query().is_some();
             u.set_query(None);
             u.set_fragment(None);
-            format!("{u}{}", if had_query { "?…" } else { "" })
+            let mut shown = u.to_string();
+            for part in u.path().split('/').filter(|p| opaque(p)) {
+                shown = shown.replace(part, "•••");
+            }
+            format!("{shown}{}", if had_query { "?…" } else { "" })
         }
         // Not a plain URL (`${HOST}/mcp`): what comes before a query.
         Err(_) => url.split(['?', '@']).next().unwrap_or("").to_string(),
@@ -452,20 +530,6 @@ fn bare_url(url: &str) -> String {
 
 /// `arg` as it can be shown, and whether the next one is its secret value.
 fn mask(arg: &str, after_flag: bool) -> (String, bool) {
-    let secret_name = |s: &str| {
-        let s = s.to_lowercase();
-        [
-            "token",
-            "secret",
-            "password",
-            "passwd",
-            "key",
-            "auth",
-            "credential",
-        ]
-        .iter()
-        .any(|w| s.contains(w))
-    };
     if after_flag && !arg.starts_with('-') {
         return ("•••".into(), false);
     }
@@ -490,21 +554,10 @@ fn mask(arg: &str, after_flag: bool) -> (String, bool) {
     if secret_name(arg) && arg.contains(':') {
         return ("•••".into(), false);
     }
-    // A long run of letters and digits reads as a token.
-    let opaque = arg.len() >= 20
-        && arg
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-        && arg.chars().any(|c| c.is_ascii_digit())
-        && arg.chars().any(|c| c.is_ascii_alphabetic());
-    (
-        if opaque {
-            "•••".into()
-        } else {
-            arg.into()
-        },
-        false,
-    )
+    match opaque(arg) {
+        true => ("•••".into(), false),
+        false => (arg.into(), false),
+    }
 }
 
 /// `v` as JSON with sorted keys and no nulls.
@@ -942,8 +995,8 @@ fn children(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The folders a `plugins.json` registers that can be plugins: each entry
-/// and what is directly in it, whatever its filters say. Only inside the
-/// checkout, as Antigravity loads no others.
+/// and what is directly in it, whatever its filters say. Also outside the
+/// checkout: its guide allows that, though 1.6.5 loads none from there.
 fn agy_registered(file: &Path, dir: &Path, root: &Path, depth: u8, out: &mut Vec<PathBuf>) {
     let Some(v) = std::fs::read_to_string(file)
         .ok()
@@ -951,13 +1004,17 @@ fn agy_registered(file: &Path, dir: &Path, root: &Path, depth: u8, out: &mut Vec
     else {
         return;
     };
-    let inside = |path: &str| -> Vec<PathBuf> {
-        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-        [dir.join(path), root.join(path)]
-            .iter()
-            .filter_map(|p| std::fs::canonicalize(p).ok())
-            .filter(|p| p.starts_with(&root))
-            .collect()
+    let folders = |path: &str| -> Vec<PathBuf> {
+        let home = path.strip_prefix("~/").zip(dirs::home_dir());
+        [
+            Some(dir.join(path)),
+            Some(root.join(path)),
+            home.map(|(rest, home)| home.join(rest)),
+        ]
+        .iter()
+        .flatten()
+        .filter_map(|p| std::fs::canonicalize(p).ok())
+        .collect()
     };
     let paths = |key: &str| -> Vec<String> {
         v[key]
@@ -968,7 +1025,7 @@ fn agy_registered(file: &Path, dir: &Path, root: &Path, depth: u8, out: &mut Vec
             .collect()
     };
     for path in paths("entries") {
-        for p in inside(&path) {
+        for p in folders(&path) {
             out.extend(children(&p));
             out.extend(children(&p.join("plugins")));
             out.push(p);
@@ -976,7 +1033,7 @@ fn agy_registered(file: &Path, dir: &Path, root: &Path, depth: u8, out: &mut Vec
     }
     if depth < 5 {
         for path in paths("inherits") {
-            for p in inside(&path) {
+            for p in folders(&path) {
                 agy_registered(&p, dir, root, depth + 1, out);
             }
         }
@@ -1077,11 +1134,11 @@ pub(crate) fn agy_refusal(servers: &[Server]) -> Option<String> {
         .iter()
         .filter(|s| s.scope == Scope::Project && !s.ready())
         .map(|s| match &s.access {
-            Access::Blocked(why) => format!("{} ({why})", s.name),
+            Access::Blocked(why) => format!("{} ({why})", s.label()),
             Access::NeedsApproval { changed: true } => {
-                format!("{} (its definition changed)", s.name)
+                format!("{} (its definition changed)", s.label())
             }
-            _ => s.name.clone(),
+            _ => s.label(),
         })
         .collect();
     (!bad.is_empty()).then(|| {
@@ -1105,12 +1162,15 @@ pub(crate) fn agy_isolated(setup: &Setup, servers: &[Server]) -> bool {
 /// Antigravity's data folder without the user's servers: links to
 /// everything in the real one (its login, conversations and settings), but
 /// an empty `mcp_config.json`. Made again at each start, so new entries are
-/// linked too.
+/// linked too, and what Antigravity wrote in place of a link goes to the
+/// real folder, where it would have written it.
 pub(crate) fn agy_data_without_servers(setup: &Setup) -> Result<PathBuf> {
     let dir = setup.data_dir.join("antigravity-without-mcp");
     let config = dir.join("config");
     std::fs::create_dir_all(&config)?;
     let real = &setup.gemini_dir;
+    take_back(&dir, real, "config");
+    take_back(&config, &real.join("config"), "mcp_config.json");
     link_entries(real, &dir, "config")?;
     link_entries(&real.join("config"), &config, "mcp_config.json")?;
     let file = config.join("mcp_config.json");
@@ -1120,6 +1180,39 @@ pub(crate) fn agy_data_without_servers(setup: &Setup) -> Result<PathBuf> {
     }
     std::fs::write(&file, "{\"mcpServers\":{}}\n")?;
     Ok(dir)
+}
+
+/// Moves what Antigravity wrote in `dir` instead of through a link to the
+/// folder the links point at (`real`), unless that one changed later. Best
+/// effort: what can't be moved stays.
+fn take_back(dir: &Path, real: &Path, except: &str) {
+    let changed = |p: &Path| p.metadata().and_then(|m| m.modified()).ok();
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (ours, name) = (entry.path(), entry.file_name());
+        if name == except || ours.is_symlink() {
+            continue;
+        }
+        let theirs = real.join(&name);
+        if !theirs.exists() {
+            let _ = std::fs::rename(&ours, &theirs);
+            continue;
+        }
+        if !ours.is_file() || !theirs.is_file() {
+            continue;
+        }
+        if changed(&ours) <= changed(&theirs) {
+            let _ = std::fs::remove_file(&ours);
+            continue;
+        }
+        // Beside the file itself, which may be a link of the user's.
+        let theirs = std::fs::canonicalize(&theirs).unwrap_or(theirs);
+        let new = theirs.with_extension("agentex-new");
+        let moved = std::fs::copy(&ours, &new).and_then(|_| std::fs::rename(&new, &theirs));
+        let _ = std::fs::remove_file(match moved {
+            Ok(()) => &ours,
+            Err(_) => &new,
+        });
+    }
 }
 
 /// Links every entry of `from` into `to`, but `except`.
@@ -1135,7 +1228,7 @@ fn link_entries(from: &Path, to: &Path, except: &str) -> Result<()> {
             }
             std::fs::remove_file(&link)?;
         } else if link.exists() {
-            // Antigravity replaced a link by a file of its own: kept.
+            // What [`take_back`] couldn't move.
             continue;
         }
         #[cfg(unix)]
@@ -1202,12 +1295,16 @@ pub fn status(s: &Server, cwd: &Path) -> Option<Status> {
 /// What the user is told about a server that didn't connect.
 pub(crate) fn trouble(s: &Server, status: &Status) -> Option<String> {
     let what = match status {
-        Status::NeedsSignIn => format!("needs you to sign in: {}", s.cli.sign_in(&s.name)),
+        Status::NeedsSignIn => format!("needs you to sign in: {}", s.cli.sign_in(&s.label())),
         Status::Failed(e) if e.is_empty() => "didn't connect".into(),
         Status::Failed(e) => format!("didn't connect: {e}"),
         Status::Connecting | Status::Connected => return None,
     };
-    Some(format!("{}'s MCP server {} {what}.", s.cli.label(), s.name))
+    Some(format!(
+        "{}'s MCP server {} {what}.",
+        s.cli.label(),
+        s.label()
+    ))
 }
 
 /// What the user is told about the project's servers that wait for approval.
@@ -1216,9 +1313,9 @@ pub(crate) fn waiting(servers: &[Server]) -> Option<String> {
         .iter()
         .filter_map(|s| match s.access {
             Access::NeedsApproval { changed: true } => {
-                Some(format!("{} (its definition changed)", s.name))
+                Some(format!("{} (its definition changed)", s.label()))
             }
-            Access::NeedsApproval { changed: false } => Some(s.name.clone()),
+            Access::NeedsApproval { changed: false } => Some(s.label()),
             _ => None,
         })
         .collect();
@@ -1267,6 +1364,17 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
+    /// Whether `now` allows less than this.
+    pub(crate) fn narrowed(&self, now: &Self) -> bool {
+        let kept = |key: &str, hash: &String| {
+            now.approved
+                .iter()
+                .any(|(k, hashes)| k == key && hashes.contains(hash))
+        };
+        let lost = |(key, hashes): &(String, Vec<String>)| hashes.iter().any(|h| !kept(key, h));
+        self.on && !now.on || self.approved.iter().any(lost)
+    }
+
     pub(crate) fn of(cli: Cli, setup: &Setup, cwd: &Path) -> Self {
         let prefix = format!("{}:", cli.key());
         Self {

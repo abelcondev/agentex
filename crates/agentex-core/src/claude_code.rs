@@ -52,6 +52,9 @@ const OWN_MCP_WAIT: Duration = Duration::from_secs(45);
 /// A server that takes longer than this to connect or fail is slow.
 const SLOW_OWN_MCP: Duration = Duration::from_secs(5);
 
+/// How long until a slow one that failed is tried again.
+const SLOW_OWN_MCP_REST: Duration = Duration::from_secs(600);
+
 /// Keeps the claude.ai account's connectors out of every session.
 const NO_CONNECTORS: (&str, &str) = ("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
 
@@ -426,10 +429,13 @@ pub struct Engine {
     /// The request that told it, until it answers: it reads no prompt
     /// before.
     own_pending: Option<String>,
-    /// When it was told, and whether a server took long to connect or fail:
-    /// those that failed aren't tried again then, as each try holds a prompt.
+    /// The requests to try a server again, with its name, and since when the
+    /// first of them runs.
+    own_tries: Vec<(String, String)>,
     own_since: std::time::Instant,
-    own_slow: bool,
+    /// The servers that took long to fail, and when: they aren't tried again
+    /// for a while, as each try holds a prompt.
+    own_slow: HashMap<String, std::time::Instant>,
     /// The tail of what the process wrote to stderr, for error messages.
     stderr: std::sync::Arc<std::sync::Mutex<String>>,
     /// What it was started with; a change starts it again.
@@ -704,7 +710,8 @@ impl Engine {
             own_set: json!({}),
             own_pending: None,
             own_since: std::time::Instant::now(),
-            own_slow: false,
+            own_tries: Vec::new(),
+            own_slow: HashMap::new(),
             stderr,
             options,
             mode,
@@ -1955,24 +1962,30 @@ impl Agent {
             let request = json!({ "subtype": "mcp_set_servers", "servers": set });
             engine.own_pending = Some(engine.request(request).await?);
             engine.own_set = set;
-            engine.own_since = std::time::Instant::now();
+            engine.own_slow.clear();
         } else if engine.own_pending.is_none() && set != json!({}) {
-            // The user may have signed in, or started it, meanwhile.
-            let retry = !engine.own_slow;
+            // The user may have signed in, or started it, meanwhile. One
+            // that doesn't answer would hold every prompt: seldom.
+            engine
+                .own_slow
+                .retain(|_, at| at.elapsed() < SLOW_OWN_MCP_REST);
+            let slow = &engine.own_slow;
             let down = self.own_mcp_servers.iter().filter(|s| {
                 use crate::own_mcp::Status::{Failed, NeedsSignIn};
-                retry
+                !slow.contains_key(&s.name)
                     && s.ready()
                     && matches!(
                         crate::own_mcp::status(s, &self.cwd),
                         Some(Failed(_) | NeedsSignIn)
                     )
             });
-            for s in down {
-                engine
-                    .request(json!({ "subtype": "mcp_reconnect", "serverName": s.name }))
-                    .await?;
+            let down: Vec<String> = down.map(|s| s.name.clone()).collect();
+            for name in down {
+                let request = json!({ "subtype": "mcp_reconnect", "serverName": name });
+                let id = engine.request(request).await?;
+                engine.own_tries.push((id, name));
             }
+            engine.own_since = std::time::Instant::now();
             // How they are doing now, for Settings and the notices.
             engine.request(json!({ "subtype": "mcp_status" })).await?;
         }
@@ -2017,7 +2030,6 @@ impl Agent {
         if engine.own_pending.is_some() && r["request_id"].as_str() == engine.own_pending.as_deref()
         {
             engine.own_pending = None;
-            engine.own_slow = engine.own_since.elapsed() > SLOW_OWN_MCP;
             if r["subtype"] == "error" {
                 self.tell_own_mcp(
                     Some(
@@ -2029,6 +2041,20 @@ impl Agent {
             } else {
                 engine.request(json!({ "subtype": "mcp_status" })).await?;
             }
+            return Ok(());
+        }
+        // They are tried one after the other.
+        let tried = engine
+            .own_tries
+            .iter()
+            .position(|(id, _)| r["request_id"] == id.as_str());
+        if let Some(at) = tried {
+            let (_, name) = engine.own_tries.remove(at);
+            let now = std::time::Instant::now();
+            if now - engine.own_since > SLOW_OWN_MCP {
+                engine.own_slow.insert(name, now);
+            }
+            engine.own_since = now;
             return Ok(());
         }
         let Some(list) = r["response"]["mcpServers"].as_array() else {
@@ -2051,6 +2077,12 @@ impl Agent {
                 "pending" => Status::Connecting,
                 _ => Status::Failed(s.redact(said["error"].as_str().unwrap_or(""))),
             };
+            if let (Status::Failed(e), Some(engine)) = (&status, self.claude.as_mut())
+                && e.contains("timed out")
+            {
+                let now = std::time::Instant::now();
+                engine.own_slow.entry(s.name.clone()).or_insert(now);
+            }
             if status == Status::Connected {
                 self.own_mcp_marked.insert(s.name.clone());
             }

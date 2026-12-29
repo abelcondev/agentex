@@ -341,9 +341,15 @@ pub fn mcp_config(
 ) -> (Option<Value>, BTreeMap<String, String>) {
     let mut map = crate::own_mcp::codex_config(own);
     let mut renamed = BTreeMap::new();
+    let ours: Vec<String> = servers
+        .keys()
+        .map(|n| crate::own_mcp::clean_name(n))
+        .collect();
     let mut free = |name: String| -> String {
         let mut free = name.clone();
-        while own.iter().any(|s| s.name == free) {
+        let theirs = |n: &String| own.iter().any(|s| s.name == *n);
+        while theirs(&free) || free != name && (ours.contains(&free) || renamed.contains_key(&free))
+        {
             free.push_str("_agentex");
         }
         if free != name {
@@ -679,6 +685,7 @@ impl Engine {
         cwd: &Path,
         mcp: BTreeMap<String, ServerConfig>,
         setup: &Setup,
+        own_gate: crate::own_mcp::Gate,
         managed: &[String],
         bridge: Option<String>,
         resume: Option<&str>,
@@ -750,7 +757,7 @@ impl Engine {
                 mcp,
                 bridge,
                 own,
-                own_gate: crate::own_mcp::Gate::of(crate::own_mcp::Cli::Codex, setup, cwd),
+                own_gate,
                 renamed,
                 own_news: Vec::new(),
                 cwd: cwd.to_path_buf(),
@@ -1298,10 +1305,35 @@ impl Agent {
         let setup = self.own_mcp_setup();
         let gate = crate::own_mcp::Gate::of(crate::own_mcp::Cli::Codex, &setup, &self.cwd);
         let background = &self.codex_state.background;
+        // A restart ends its background terminals: one for a server it may
+        // run now waits for them, one for a server it may no longer doesn't.
+        let mut news = None;
+        let mut regated = false;
+        if let Some(e) = self.codex.as_mut()
+            && e.own_gate != gate
+        {
+            let running = background.has_running_terminals(&e.thread);
+            regated = !running || e.own_gate.narrowed(&gate);
+            news = running.then_some(match regated {
+                true => {
+                    "Codex restarted to leave out an MCP server; its background terminals ended."
+                }
+                false => {
+                    "The change to Codex's MCP servers applies when its background terminals end; stop them in Tasks to apply it now."
+                }
+            });
+        }
+        match news {
+            Some(news) if regated => {
+                let _ = tx.send(AgentEvent::Notice(news.into()));
+            }
+            news => self.tell_own_mcp(news.map(String::from), tx),
+        }
+        let background = &self.codex_state.background;
         if let Some(e) = self.codex.as_mut()
             && (e.client.exited()
                 || e.mcp != mcp
-                || e.own_gate != gate
+                || regated
                 // A restart ends its background terminals: start_worktree
                 // waits for them.
                 || (e.bridge != bridge && !background.has_running_terminals(&e.thread)))
@@ -1320,6 +1352,7 @@ impl Agent {
                 &self.cwd,
                 mcp,
                 &setup,
+                gate,
                 &self.managed_mcp(),
                 bridge,
                 resume.as_deref(),
@@ -1344,6 +1377,11 @@ impl Agent {
             self.own_mcp_servers = engine.own.clone();
             self.codex = Some(engine);
             self.tell_own_mcp(crate::own_mcp::waiting(&self.own_mcp_servers), tx);
+        }
+        // What came outside a turn.
+        let news = self.codex.as_mut().map(|e| std::mem::take(&mut e.own_news));
+        for news in news.into_iter().flatten() {
+            self.tell_own_mcp(Some(news), tx);
         }
         Ok(())
     }
@@ -2343,22 +2381,35 @@ impl Agent {
         if let Some(answer) = full_access(self) {
             return answer;
         }
-        // Codex asks about these only so the rules above can refuse them.
-        if own_server && read_only {
+        // Codex asks about every tool of its own servers so that the chat's
+        // rules decide. Unasked run the ones they allow, as in agentex's
+        // own loop, and, unless a rule says to ask, the ones that only read.
+        let rule = crate::permissions::Behavior::Ask;
+        let asks = self.permissions.matches(rule, &name, input, &self.cwd);
+        let runs = matches!(verdict, Verdict::Allow) || read_only && !asks;
+        if own_server && runs {
             return json!({"action":"accept","content":{},"_meta":null});
         }
+        let (always, project_rules) = match verdict {
+            Verdict::Ask {
+                allow_always,
+                rules,
+                ..
+            } if own_server => (allow_always, rules),
+            _ => (false, Vec::new()),
+        };
         let mut summary = format!("{server} / {tool} — {message}");
         if !input.is_null() {
             summary.push_str(&format!(" {input}"));
         }
-        // In the other modes each challenge takes a one-time decision.
+        // For the other servers each challenge takes a one-time decision.
         let (reply, mut rx) = oneshot::channel();
         let _ = tx.send(AgentEvent::PermissionRequest {
-            tool: name,
+            tool: name.clone(),
             summary,
             diff: None,
-            allow_always: false,
-            project_rules: Vec::new(),
+            allow_always: always,
+            project_rules: project_rules.iter().map(ToString::to_string).collect(),
             reply,
         });
         loop {
@@ -2368,6 +2419,14 @@ impl Agent {
                 decision = &mut rx => return match decision {
                     Ok(Decision::Allow) => json!({"action":"accept","content":{},"_meta":null}),
                     Ok(Decision::Deny) => json!({"action":"decline","content":null,"_meta":null}),
+                    Ok(Decision::AllowAlways) if always => {
+                        self.always_allow.insert(name);
+                        json!({"action":"accept","content":{},"_meta":null})
+                    }
+                    Ok(Decision::AllowProject) if !project_rules.is_empty() => {
+                        self.allow_in_project(project_rules, tx);
+                        json!({"action":"accept","content":{},"_meta":null})
+                    }
                     Ok(Decision::AllowAlways | Decision::AllowProject) | Err(_) =>
                         cancel_elicitation(tx, "no valid one-time permission reply received"),
                 },
@@ -2777,6 +2836,36 @@ mod tests {
             }))
         );
         assert_eq!(mcp_config(&BTreeMap::new(), None, &[]).0, None);
+    }
+
+    #[test]
+    fn a_renamed_server_takes_no_other_ones_name() {
+        let server = |arg: &str| ServerConfig {
+            command: "s".into(),
+            args: vec![arg.into()],
+            ..Default::default()
+        };
+        let servers = BTreeMap::from([
+            ("fs".to_string(), server("one")),
+            ("fs_agentex".to_string(), server("two")),
+        ]);
+        let theirs = json!({ "mcp_servers": { "fs": { "command": "theirs" } } });
+        let layer = json!({ "name": { "type": "user", "file": "c" }, "config": theirs });
+        let read = json!({ "config": theirs, "layers": [layer] });
+        let setup = Setup {
+            inherit: crate::own_mcp::Inherit::NONE,
+            claude_file: PathBuf::new(),
+            gemini_dir: PathBuf::new(),
+            data_dir: PathBuf::new(),
+        };
+        let own = crate::own_mcp::codex(&setup, Path::new("/"), &[], &read);
+        let (config, renamed) = mcp_config(&servers, None, &own);
+        let config = &config.unwrap()["mcp_servers"];
+        assert_eq!(config["fs"], json!({ "enabled": false }));
+        assert_eq!(config["fs_agentex"]["args"], json!(["two"]));
+        assert_eq!(config["fs_agentex_agentex"]["args"], json!(["one"]));
+        assert_eq!(renamed["fs_agentex_agentex"], "fs");
+        assert_eq!(renamed.len(), 1);
     }
 
     #[test]

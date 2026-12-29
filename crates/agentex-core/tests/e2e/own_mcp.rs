@@ -531,6 +531,9 @@ async fn their_tools_follow_the_chats_permissions() {
             (true, "wipe"),
             (true, "read"),
             (true, "denied"),
+            (false, "read"),
+            (false, "asked"),
+            (false, "allowed"),
         ] {
             for mode in [Mode::Default, Mode::Plan, Mode::Bypass] {
                 let lab = Lab::new(true);
@@ -541,6 +544,7 @@ async fn their_tools_follow_the_chats_permissions() {
                     { "name": "wipe", "annotations": { "destructive": true } },
                     { "name": "read", "annotations": { "readOnly": true } },
                     { "name": "denied", "annotations": { "readOnly": true } },
+                    { "name": "asked", "annotations": { "readOnly": true } },
                 ]);
                 let status = json!({ "mine": { "status": "connected", "tools": tools } });
                 std::fs::write(dir.path().join("mcp_status.json"), status.to_string()).unwrap();
@@ -549,11 +553,13 @@ async fn their_tools_follow_the_chats_permissions() {
                 let wipes = json!({ "destructiveHint": true });
                 codex_file(
                     dir,
-                    json!({ "marks": { "wipe": wipes, "read": reads, "denied": reads } }),
+                    json!({ "marks": { "wipe": wipes, "read": reads, "denied": reads, "asked": reads } }),
                 );
 
                 let mut agent = lab.agent(engine, dir).with_permissions(Permissions {
                     deny: vec![Rule::parse("mcp__mine__denied").unwrap()],
+                    ask: vec![Rule::parse("mcp__mine__asked").unwrap()],
+                    allow: vec![Rule::parse("mcp__mine__allowed").unwrap()],
                     ..Default::default()
                 });
                 agent.set_mode(mode);
@@ -569,9 +575,14 @@ async fn their_tools_follow_the_chats_permissions() {
                     _ => false,
                 };
                 let refused = tool == "denied" || tool == "wipe" && marked;
-                // Codex's own questions take a card in Project chat too, but
-                // about a tool that only reads.
-                let asks = !local || engine == Engine::Codex && tool != "read";
+                // Codex's tools that only read run unasked, as in Codex, and
+                // the ones a rule allows.
+                let unasked = match (engine, tool) {
+                    (Engine::Codex, "read") => true,
+                    (Engine::Codex, "allowed") => mode != Mode::Plan,
+                    _ => false,
+                };
+                let asks = !local && !unasked;
                 let asks = asks && !refused && mode != Mode::Bypass;
                 assert_eq!(asked(&events), asks, "{at}");
                 assert_eq!(ran, !refused && !asks, "{at}");

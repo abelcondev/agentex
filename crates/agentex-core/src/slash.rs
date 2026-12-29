@@ -171,7 +171,7 @@ pub const COMMANDS: &[Entry] = &[
         summary: "Show the MCP servers and their status.",
         details: &[
             "Lists agentex's servers and, on Claude Code, Codex and Antigravity, the CLI's own.",
-            "approve NAME lets this project's server of that name run, with the definition it has now.",
+            "approve NAME shows what this project's server of that name runs, and asks whether it may.",
         ],
         only: Some(Client::Cli),
     },

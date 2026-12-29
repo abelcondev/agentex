@@ -848,7 +848,7 @@ change applies from the next message on.
 | Antigravity | `~/.gemini/config/mcp_config.json` | `mcp_config.json` in `.agents/`, and its plugins | `/mcp` in `agy` |
 
 **A project's servers wait for your approval**, in Settings › MCP servers or
-with `/mcp approve <name>` in the terminal, even if the CLI trusts the
+with `/mcp approve <name>` in the terminal (both show what it would run), even if the CLI trusts the
 folder: a checkout's files must not start commands or use credentials on
 their own. An approval is for that exact definition and CLI, and holds in
 all of the project's worktrees; if a branch changes the definition, that one
@@ -863,13 +863,16 @@ user's.
 Calls follow the chat's mode and [permission rules](#permission-rules) like
 those to agentex's servers, whatever the CLI's own settings approve
 beforehand (Codex's `approval_mode` included). Project chat refuses the
-tools their server marks as writing.
+tools their server marks as writing. The ones a Codex server marks
+`readOnlyHint` run without asking, unless a rule says otherwise.
 
 Settings and `/mcp` show the servers with their status. One that is down or
 needs you to sign in is reported once and doesn't stop the chat; Claude Code
-tries it again with each message, Codex when its process starts again. Secrets
-in definitions aren't shown, logged or passed in arguments, except that the
-arguments and URL of a project's server are shown whole, as you approve them.
+tries it again with each message (every 10 minutes one that doesn't answer),
+Codex when its process starts again. Secrets in definitions aren't logged or
+passed in arguments, and what looks like one isn't shown. A project's
+definition is shown whole for you to decide, but for literal values of
+variables and headers named like secrets.
 
 What each CLI doesn't allow:
 
@@ -884,7 +887,7 @@ What each CLI doesn't allow:
 - **Antigravity** can't leave out a project's servers. It doesn't start in a
   project that has one you haven't approved, and it runs the approved ones
   with the switch off too. Off, it uses a data folder that links to yours
-  with no servers of its own; the ones of its installed plugins still run. It
+  with no servers in it; the ones of its installed plugins still run. It
   also starts servers marked `disabled`, hiding their tools, and reports
   neither their status nor which tools write, so Project chat can't refuse
   those.
