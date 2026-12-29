@@ -688,9 +688,10 @@ it can't tell) and sends a failure back as the next message, 3 failing rounds
 at most.
 
 Claude Code starts clean: none of your Claude Code settings files are read
-(`--setting-sources ""`), so your Claude Code plugins, hooks, permission
-rules and MCP servers stay out; the only MCP servers it gets are agentex's
-(`[mcp_servers]` and the enabled plugins', with `--strict-mcp-config`). Your
+(`--setting-sources ""`), so your Claude Code plugins, hooks and permission
+rules stay out. The MCP servers it gets are agentex's (`[mcp_servers]` and
+the enabled plugins', with `--strict-mcp-config`) and, if you turn them on,
+[its own](#the-clis-own-mcp-servers); never claude.ai's connectors. Your
 login, its built-in tools and the project's CLAUDE.md still apply. Your
 Claude Code setup is untouched outside agentex.
 
@@ -724,7 +725,8 @@ listed and enabled in Settings. `base_url` is the executable (`agy`).
 Sessions resume Antigravity's conversation (`session/load`); one it no
 longer has starts afresh with the chat's history. Full access runs `agy` in
 its `default` mode so agentex answers every request, allowing them all;
-agentex's MCP servers are passed to it, `/compact`
+agentex's MCP servers are passed to it next to
+[its own](#the-clis-own-mcp-servers), `/compact`
 runs its own compaction, and the project's checks run as for Claude Code.
 Fork and rewind are not available. Settings › Models shows whether `agy` is
 installed and signed in, and how much of the account's 5-hour and weekly
@@ -820,6 +822,72 @@ call asks, whatever the server's annotations say:
 A server that fails to start is
 reported in the transcript and the session goes on without it. In the CLI,
 `/mcp` lists the servers and their tools. Config changes apply on restart.
+
+#### The CLIs' own MCP servers
+
+Claude Code, Codex and Antigravity can also use the MCP servers you set up
+in them (stdio and HTTP), next to agentex's, in Project chat and in
+worktrees. Each CLI only gets its own, connects to them itself and keeps
+their credentials: agentex has no sign-in or token storage for them. The
+other engines use agentex's servers only.
+
+```toml
+[inherit_mcp]          # also in Settings › MCP servers; these are the defaults
+claude_code = false
+codex = true
+antigravity = true
+```
+
+The defaults keep what each CLI could reach before this setting existed. A
+change applies from the next message on.
+
+| | Your servers | The project's servers | Sign in |
+|---|---|---|---|
+| Claude Code | `claude mcp add` (user and local scope) | `.mcp.json` | `claude mcp login <name>` |
+| Codex | `~/.codex/config.toml` | `.codex/config.toml`, if Codex trusts the project | `codex mcp login <name>` |
+| Antigravity | `~/.gemini/config/mcp_config.json` | `mcp_config.json` in `.agents/`, and its plugins | `/mcp` in `agy` |
+
+**A project's servers wait for your approval**, in Settings › MCP servers or
+with `/mcp approve <name>` in the terminal, even if the CLI trusts the
+folder: a checkout's files must not start commands or use credentials on
+their own. An approval is for that exact definition and CLI, and holds in
+all of the project's worktrees; if a branch changes the definition, that one
+waits again. It covers the definition, not the scripts it runs. Approvals are
+kept in `~/.local/share/agentex/mcp-approvals.json`.
+
+Servers disabled in the CLI stay off. agentex's servers win a name both
+have, and `agentex` and `claude-artifacts` are reserved. In Claude Code, a
+local server wins over the project's, and that one, once approved, over a
+user's.
+
+Calls follow the chat's mode and [permission rules](#permission-rules) like
+those to agentex's servers, whatever the CLI's own settings approve
+beforehand (Codex's `approval_mode` included). Project chat refuses the
+tools their server marks as writing.
+
+Settings and `/mcp` show the servers with their status. One that is down or
+needs you to sign in is reported once and doesn't stop the chat; Claude Code
+tries it again with each message, Codex when its process starts again. Secrets
+in definitions aren't shown, logged or passed in arguments, except that the
+arguments and URL of a project's server are shown whole, as you approve them.
+
+What each CLI doesn't allow:
+
+- **claude.ai connectors** are never loaded, and there is no setting for it.
+  Claude Code's artifact tools keep working.
+- **Claude Code** doesn't say when a tool has `readOnlyHint: false` alone, so
+  Project chat refuses only the ones marked `destructiveHint`. A server that
+  accepts the connection and never answers holds the first message for 30 s.
+- **Codex** servers that come from Codex's plugins are not covered by the
+  switch. A Codex too old to list its servers doesn't start if some must be
+  left out.
+- **Antigravity** can't leave out a project's servers. It doesn't start in a
+  project that has one you haven't approved, and it runs the approved ones
+  with the switch off too. Off, it uses a data folder that links to yours
+  with no servers of its own; the ones of its installed plugins still run. It
+  also starts servers marked `disabled`, hiding their tools, and reports
+  neither their status nor which tools write, so Project chat can't refuse
+  those.
 
 ### Permission rules
 

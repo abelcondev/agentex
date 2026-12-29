@@ -459,6 +459,20 @@ async fn a_server_that_is_down_is_told_once_and_does_not_stop_the_chat() {
     assert!(ok && said(&events, "update it"), "{events:#?}");
 }
 
+#[tokio::test]
+async fn a_claude_code_that_ends_at_once_says_why() {
+    for on in [true, false] {
+        let lab = Lab::new(on);
+        std::fs::write(lab.main.path().join("no-conversation"), "").unwrap();
+        let mut agent = lab.agent(Engine::Claude, &lab.main);
+        let (ok, events) = turn(&mut agent, "ls").await;
+        assert!(
+            !ok && said(&events, "No conversation found"),
+            "{on}: {events:#?}"
+        );
+    }
+}
+
 /// The prompt that has a fake CLI call `tool` of its server `mine`.
 fn call(engine: Engine, tool: &str) -> String {
     match engine {

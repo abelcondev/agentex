@@ -408,9 +408,9 @@ impl SettingsView {
         self.message = Some(match own_mcp::Inherit::save(cli, on) {
             Ok(()) => (
                 format!(
-                    "{} {} its own MCP servers from the next message on.",
+                    "{}'s own servers: {} from the next message.",
                     cli.label(),
-                    if on { "uses" } else { "leaves out" }
+                    if on { "on" } else { "off" }
                 ),
                 false,
             ),

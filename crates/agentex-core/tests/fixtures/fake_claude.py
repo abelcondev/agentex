@@ -18,7 +18,8 @@ the arguments of each start to `starts.log`, what turns artifacts on to
 `artifact_env.txt`, what keeps claude.ai's connectors out to
 `connectors_env.txt`, and the control requests about MCP servers to `mcp.log`.
 Their status is that of `mcp_status.json`, by name; an `old-cli` file makes it
-a CLI that can't be given servers. MCP tools of theirs ask.
+a CLI that can't be given servers, and a `no-conversation` file one that ends
+at once. MCP tools of theirs ask.
 """
 import json
 import os
@@ -38,6 +39,8 @@ with open("artifact_env.txt", "w") as f:
     f.write(os.environ.get("CLAUDE_CODE_ARTIFACT", ""))
 with open("connectors_env.txt", "w") as f:
     f.write(os.environ.get("ENABLE_CLAUDEAI_MCP_SERVERS", ""))
+if os.path.exists("no-conversation"):
+    sys.exit("No conversation found")
 own_servers = {}
 if "--resume" in args:
     with open("resumed.txt", "w") as f:

@@ -2163,7 +2163,10 @@ impl Agent {
         }
         self.ensure_bridge(tx).await;
         self.claude_engine().await?;
-        self.claude_own_servers(tx, cancel).await?;
+        // A process that can't open the conversation ends before the prompt.
+        if self.claude_own_servers(tx, cancel).await.is_err() {
+            return Err(self.claude_stopped().await);
+        }
         if cancel.is_cancelled() {
             return Ok(false);
         }
@@ -2220,7 +2223,10 @@ impl Agent {
             .chain(browser.clone())
             .collect::<Vec<_>>()
             .join("\n\n");
-        engine.write(&user_message(&sent, images, &uuid)).await?;
+        let message = user_message(&sent, images, &uuid);
+        if engine.write(&message).await.is_err() {
+            return Err(self.claude_stopped().await);
+        }
         if record {
             self.record_prompt(text, images);
             self.record_reminder(local);
@@ -2462,24 +2468,7 @@ impl Agent {
             };
             let line = match line {
                 Some(l) => l,
-                None => {
-                    let engine = self.claude.take().expect("started above");
-                    let mut engine = engine;
-                    self.claude_state.background.clear();
-                    let status = engine.child.0.wait().await.ok();
-                    let tail = engine.stderr_tail();
-                    let mut msg = "Claude Code stopped".to_string();
-                    if let Some(s) = status {
-                        msg.push_str(&format!(" ({s})"));
-                    }
-                    if !tail.is_empty() {
-                        msg.push_str(&format!(": {tail}"));
-                    }
-                    if tail.contains("login") || tail.contains("auth") {
-                        msg.push_str(&format!("\n{INSTALL_HINT}"));
-                    }
-                    return Err(anyhow!(msg));
-                }
+                None => return Err(self.claude_stopped().await),
             };
             if let Some(e) = self.claude.as_mut()
                 && e.ended.is_none()
@@ -2491,6 +2480,28 @@ impl Agent {
             };
             first = Some(msg);
         }
+    }
+
+    /// Drops the process, which ended, and says why it did.
+    async fn claude_stopped(&mut self) -> anyhow::Error {
+        self.claude_state.background.clear();
+        let mut msg = "Claude Code stopped".to_string();
+        let Some(mut engine) = self.claude.take() else {
+            return anyhow!(msg);
+        };
+        // It closed its input or output: it is ending, if it hasn't yet.
+        let ended = tokio::time::timeout(Duration::from_secs(5), engine.child.0.wait());
+        if let Ok(Ok(status)) = ended.await {
+            msg.push_str(&format!(" ({status})"));
+        }
+        let tail = engine.stderr_tail();
+        if !tail.is_empty() {
+            msg.push_str(&format!(": {tail}"));
+        }
+        if tail.contains("login") || tail.contains("auth") {
+            msg.push_str(&format!("\n{INSTALL_HINT}"));
+        }
+        anyhow!(msg)
     }
 
     /// Writes the guides waiting to Claude Code, as user messages: it takes
