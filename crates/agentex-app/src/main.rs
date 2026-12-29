@@ -34,6 +34,7 @@ mod status_card;
 mod streaming;
 mod style;
 mod subagents;
+mod task_clock;
 mod task_time;
 mod task_worktree;
 mod terminal;
@@ -308,6 +309,8 @@ struct AgentexApp {
     renaming: Option<(String, Entity<InputState>)>,
     /// A press on an empty part of a top row: moving now moves the window.
     window_drag: bool,
+    clock: task_clock::Clock,
+    activity_body: Entity<activity::ActivityBody>,
     activity: activity::Activity,
     side: side::SidePane,
     /// How the open Project chat's tasks are going, and the card that says it.
@@ -460,6 +463,8 @@ impl AgentexApp {
             sidebar_search: None,
             renaming: None,
             window_drag: false,
+            clock: task_clock::Clock::new(window.is_visible()),
+            activity_body: activity::ActivityBody::new(cx),
             activity: Default::default(),
             side: Default::default(),
             activity_cache: Default::default(),
@@ -489,6 +494,10 @@ impl AgentexApp {
                 subscription,
                 updater_sub,
                 activation,
+                cx.observe_window_visibility(window, |this, visibility, _, cx| {
+                    this.clock.visible = visibility.is_visible();
+                    this.sync_clock(true, cx);
+                }),
                 cx.observe_self(|this, cx| {
                     // Reply channels can close without another event in that chat.
                     let mut resolved = Vec::new();
@@ -505,6 +514,7 @@ impl AgentexApp {
                         this.runs.sync(c, &this.workspace);
                     }
                     this.sync_composer_stack(cx);
+                    this.sync_clock(false, cx);
                 }),
             ],
         };

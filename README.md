@@ -494,7 +494,12 @@ once. Activity follows engine events such as tool calls and streamed replies.
 After a restart only recorded intervals count. A missing clock means no
 interval is known, including for older chats.
 
-Hover over the title for reported input, output and cache-read tokens.
+Worktrees and Background tasks show seconds for the first minute, then whole
+minutes, then hours and minutes. Hover over a duration for hours, minutes
+and seconds. The shared clock sleeps until the next displayed value changes
+and pauses visual updates while the panel is closed or the window is hidden.
+
+Hover over the worktree title for reported input, output and cache-read tokens.
 Coverage is partial. Engines differ in when they report totals, how they
 classify cached input and whether they include subagents. The card uses the
 engine's session totals as reported and never adds separate agent counts

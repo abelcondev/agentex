@@ -394,7 +394,10 @@ impl AgentexApp {
                         }
                     })),
                 )
-                .when(open, |d| d.child(self.render_tasks(max, p, cx))),
+                .when(open, |d| {
+                    self.activity_body.update(cx, |body, _| body.height = max);
+                    d.child(self.activity_body.clone())
+                }),
         )
     }
 }

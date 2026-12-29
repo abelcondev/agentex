@@ -735,6 +735,11 @@ fn the_working_mark_turns_only_while_it_shows(cx: &mut TestAppContext) {
     t.click("worktrees-header", cx);
     assert_eq!(frames(cx), (true, 10, 0), "it turns");
 
+    cx.simulate_visibility_change(gpui_kit::WindowVisibility::Hidden);
+    assert!(t.app.read_with(cx, |app, _| app.clock.deadline().is_none()));
+    cx.simulate_visibility_change(gpui_kit::WindowVisibility::Visible);
+    cx.run_until_parked();
+    assert!(t.app.read_with(cx, |app, _| app.clock.deadline().is_some()));
     // The time worked is written again without frames too.
     let before = drawn(cx);
     cx.executor().advance_clock(Duration::from_secs(1));
@@ -756,6 +761,7 @@ fn the_working_mark_turns_only_while_it_shows(cx: &mut TestAppContext) {
     }
     bounds("worktrees-list", cx);
     assert_eq!(frames(cx), (false, 0, 0), "nothing works");
+    assert!(t.app.read_with(cx, |app, _| app.clock.deadline().is_none()));
 }
 
 #[gpui_kit::test]

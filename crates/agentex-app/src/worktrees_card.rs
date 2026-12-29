@@ -40,8 +40,6 @@ const PR_COLUMN: f32 = 40.;
 /// Width of the conversation from which the header has room for its title
 /// next to three counts.
 const TITLE_FROM: f32 = 400.;
-/// How often the time a task has worked for is written again.
-const CLOCK: Duration = Duration::from_secs(1);
 /// How long an issue whose title couldn't be read waits for another try.
 const TITLE_RETRY: Duration = Duration::from_secs(180);
 
@@ -225,10 +223,11 @@ impl CardModel {
         !self.rows.is_empty()
     }
 
-    fn works(&self) -> bool {
+    pub(super) fn running_times(&self, now: u64) -> impl Iterator<Item = u64> + '_ {
         self.rows
             .iter()
-            .any(|r| r.state == State::Working && r.run.ticking())
+            .filter(|r| r.state == State::Working && r.run.ticking())
+            .filter_map(move |r| r.run.elapsed(now))
     }
 
     /// The header's counts, those that aren't zero, and whether each is of
@@ -282,11 +281,13 @@ pub(crate) struct WorktreesCard {
     /// The titles of the issues listed, or when their last read started if
     /// it hasn't given one.
     titles: HashMap<IssueKey, Result<String, Instant>>,
-    /// Writes working times again, while one shows.
-    clock: Option<Task<()>>,
 }
 
 impl WorktreesCard {
+    pub(super) fn redraw_times(&self, cx: &mut App) {
+        self.panel.update(cx, |_, cx| cx.notify());
+    }
+
     pub(crate) fn new(cx: &mut Context<AgentexApp>) -> Self {
         let app = cx.entity().downgrade();
         let model = Arc::new(CardModel::default());
@@ -301,7 +302,6 @@ impl WorktreesCard {
             open: false,
             session: String::new(),
             titles: HashMap::new(),
-            clock: None,
         }
     }
 
@@ -367,20 +367,6 @@ impl AgentexApp {
         // Gone with its last task, it comes back closed.
         card.open &= model.shows();
         model.open = card.open;
-        if !(model.open && model.works()) {
-            card.clock = None;
-        } else if card.clock.is_none() {
-            card.clock = Some(card.panel.update(cx, |_, cx| {
-                cx.spawn(async move |panel, cx| {
-                    loop {
-                        cx.background_executor().timer(CLOCK).await;
-                        if panel.update(cx, |_, cx| cx.notify()).is_err() {
-                            break;
-                        }
-                    }
-                })
-            }));
-        }
         if *card.model == model {
             return;
         }
@@ -503,15 +489,6 @@ impl AgentexApp {
                 )
                 .into_any_element()
         })
-    }
-}
-
-fn worked(ms: u64) -> String {
-    let s = ms / 1000;
-    if s < 3600 {
-        format!("{}:{:02}", s / 60, s % 60)
-    } else {
-        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     }
 }
 
@@ -656,9 +633,10 @@ impl WorktreesPanel {
             r.state.label()
         };
         let how = match r.run.elapsed(session::now_ms()) {
-            Some(ms) => format!("{} · {activity}", worked(ms)),
+            Some(ms) => format!("{} · {activity}", task_clock::compact(ms)),
             None => activity.to_owned(),
         };
+        let run = r.run;
         let source = self.app.clone();
         let task = id.clone();
         // Whole, as the row cuts it.
@@ -735,6 +713,15 @@ impl WorktreesPanel {
                         let id = id.clone();
                         move || format!("worktree-state-{id}")
                     })
+                    .id("duration")
+                    .when(run.elapsed(session::now_ms()).is_some(), |d| {
+                        d.tooltip(move |window, cx| {
+                            Tooltip::new(task_clock::exact(
+                                run.elapsed(session::now_ms()).unwrap_or_default(),
+                            ))
+                            .build(window, cx)
+                        })
+                    })
                     // Gives way after the title, in the narrowest windows.
                     .min_w_0()
                     .truncate()
@@ -769,7 +756,7 @@ mod tests {
     // Not `*`: it would bring GPUI's own `test` attribute.
     use super::{
         Card, CardModel, GITHUB_FAILED, HEADER, PADDING, PR_COLUMN, ROW, Row, Signals, State,
-        Status, TUCK, TurnEnd, px, state, worked,
+        Status, TUCK, TurnEnd, px, state,
     };
     use crate::attention::{Pr, PrState};
 
@@ -981,13 +968,5 @@ mod tests {
         assert_eq!(m.pr_column(), px(PR_COLUMN));
         m.rows[0].pr = Some((123_456, String::new()));
         assert!(m.pr_column() > px(PR_COLUMN));
-    }
-
-    #[test]
-    fn working_time_keeps_seconds() {
-        assert_eq!(worked(999), "0:00");
-        assert_eq!(worked(59_999), "0:59");
-        assert_eq!(worked(725_000), "12:05");
-        assert_eq!(worked(3_901_000), "1:05:01");
     }
 }

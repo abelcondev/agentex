@@ -24,14 +24,31 @@ pub(super) struct Activity {
 
     _changes: Option<Task<()>>,
     _output: Option<Task<()>>,
-    _tick: Option<Task<()>>,
 }
-/// "45s", "3m", "2h 5m".
-fn span(secs: u64) -> String {
-    match secs {
-        0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m", secs / 60),
-        _ => format!("{}h {}m", secs / 3600, secs % 3600 / 60),
+
+/// A clock wake invalidates this list independently of the main view.
+pub(super) struct ActivityBody {
+    app: WeakEntity<AgentexApp>,
+    pub(super) height: Pixels,
+}
+
+impl ActivityBody {
+    pub(super) fn new(cx: &mut Context<AgentexApp>) -> Entity<Self> {
+        let app = cx.weak_entity();
+        cx.new(|_| Self {
+            app,
+            height: px(0.),
+        })
+    }
+}
+
+impl Render for ActivityBody {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.app
+            .update(cx, |app, cx| {
+                app.render_tasks(self.height, &style::palette(cx), cx)
+            })
+            .unwrap_or_else(|_| div().into_any_element())
     }
 }
 
@@ -40,9 +57,9 @@ fn span(secs: u64) -> String {
 fn task_time(t: &TaskInfo) -> String {
     let now = session::now_ms();
     if t.running {
-        span(now.saturating_sub(t.started_ms) / 1000)
+        task_clock::compact(now.saturating_sub(t.started_ms))
     } else if t.ended_ms >= t.started_ms && t.ended_ms > 0 {
-        span((t.ended_ms - t.started_ms) / 1000)
+        task_clock::compact(t.ended_ms - t.started_ms)
     } else {
         format!("{} ago", style::short_ago(t.started_ms))
     }
@@ -205,6 +222,27 @@ pub(super) fn can_stop(t: &TaskInfo) -> bool {
 }
 
 impl Activity {
+    fn detail_task(&self) -> Option<&TaskInfo> {
+        let target = self.target.as_ref()?;
+        Some(
+            self.tasks
+                .iter()
+                .find(|t| t.id == target.id)
+                .unwrap_or(target),
+        )
+    }
+
+    pub(super) fn running_times(&self, now: u64) -> impl Iterator<Item = u64> + '_ {
+        let shown = match self.detail_task() {
+            Some(task) => std::slice::from_ref(task),
+            None => self.tasks.as_slice(),
+        };
+        shown
+            .iter()
+            .filter(|t| t.running)
+            .map(move |t| now.saturating_sub(t.started_ms))
+    }
+
     pub(super) fn selected(&self, id: &str) -> bool {
         self.open && self.open_tasks.contains(id)
     }
@@ -259,7 +297,6 @@ impl AgentexApp {
         let mut output = self.conv().session.tasks_output_changes();
         self.refresh_task_models();
         self.refresh_task_outputs_quiet();
-        self.tick_tasks(cx);
         self.activity._output = Some(cx.spawn(async move |this, cx| {
             while output.changed().await.is_ok() {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
@@ -285,7 +322,6 @@ impl AgentexApp {
             self.name_task_models(&tasks);
         }
         self.activity.tasks = tasks;
-        self.tick_tasks(cx);
         if self.refresh_task_outputs_quiet() || changed {
             cx.notify();
         }
@@ -294,7 +330,7 @@ impl AgentexApp {
     /// Works out how the models of the list's tasks are named, again from
     /// scratch: the provider or the catalog they are named with may have
     /// changed since the list was read.
-    fn refresh_task_models(&mut self) {
+    pub(super) fn refresh_task_models(&mut self) {
         let tasks = std::mem::take(&mut self.activity.tasks);
         if self.activity.open {
             self.name_task_models(&tasks);
@@ -337,38 +373,6 @@ impl AgentexApp {
         changed
     }
 
-    /// While a task runs and the card is open, repaints each second so its
-    /// time moves; stops when none does.
-    fn tick_tasks(&mut self, cx: &mut Context<Self>) {
-        let shows = self.activity.open;
-        let running = self.activity.tasks.iter().any(|t| t.running);
-        if !(shows && running) {
-            self.activity._tick = None;
-            return;
-        }
-        if self.activity._tick.is_some() {
-            return;
-        }
-        self.activity._tick = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let go = this.update(cx, |this, cx| {
-                    // A provider or model catalog change renames what a row
-                    // shows, without the list itself changing.
-                    this.refresh_task_models();
-                    let go = this.activity.tasks.iter().any(|t| t.running);
-                    if go {
-                        cx.notify();
-                    }
-                    go
-                });
-                if !go.unwrap_or(false) {
-                    break;
-                }
-            }
-        }));
-    }
-
     pub(super) fn close_activity(&mut self, cx: &mut Context<Self>) {
         self.activity.open = false;
         self.activity.target = None;
@@ -376,19 +380,12 @@ impl AgentexApp {
         self.activity.open_tasks.clear();
         self.activity.task_outputs.clear();
         self.activity._output = None;
-        self.activity._tick = None;
         cx.notify();
     }
-    pub(super) fn render_tasks(
-        &self,
-        height: Pixels,
-        p: &Palette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_tasks(&self, height: Pixels, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let tasks = &self.activity.tasks;
 
-        if let Some(target) = &self.activity.target {
-            let t = tasks.iter().find(|t| t.id == target.id).unwrap_or(target);
+        if let Some(t) = self.activity.detail_task() {
             return div()
                 .id("task-detail")
                 .debug_selector(|| "activity-detail".into())
@@ -584,6 +581,7 @@ impl AgentexApp {
         } else {
             (task_time(t), p.faint)
         };
+        let (start, end, running) = (t.started_ms, t.ended_ms, t.running);
         let shell_title = t.kind == TaskKind::Shell && t.command.is_empty();
         let title = if t.title.is_empty() {
             t.kind.label().to_string()
@@ -641,7 +639,21 @@ impl AgentexApp {
                         )
                     }),
             )
-            .child(div().flex_none().text_xs().text_color(tone).child(label))
+            .child(
+                div()
+                    .id("duration")
+                    .flex_none()
+                    .text_xs()
+                    .text_color(tone)
+                    .child(label)
+                    .when(running || (end > 0 && end >= start), |d| {
+                        d.tooltip(move |window, cx| {
+                            let until = if running { session::now_ms() } else { end };
+                            Tooltip::new(task_clock::exact(until.saturating_sub(start)))
+                                .build(window, cx)
+                        })
+                    }),
+            )
             .when(can_stop(t), |row| {
                 row.child(
                     Button::new(("stop-task", ix))
