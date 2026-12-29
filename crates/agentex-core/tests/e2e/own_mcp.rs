@@ -32,7 +32,6 @@ impl Lab {
             inherit: Inherit {
                 claude_code: on,
                 codex: on,
-                antigravity: on,
             },
             claude_file: home.join(".claude.json"),
             gemini_dir: home.join(".gemini"),
@@ -163,21 +162,9 @@ fn runs(engine: Engine, dir: &TempDir, lab: &Lab) -> Vec<String> {
                 .collect()
         }
         _ => {
-            // It reads the files itself: of the data folder it was given,
-            // and always the project's.
-            let args = log_lines(dir, "starts.log").pop().unwrap();
-            let args: Vec<&str> = args
-                .as_array()
-                .unwrap()
-                .iter()
-                .flat_map(Value::as_str)
-                .collect();
-            let home = match args.iter().position(|a| *a == "--gemini-dir") {
-                Some(at) => PathBuf::from(args[at + 1]),
-                None => lab.setup.gemini_dir.clone(),
-            };
+            assert_eq!(log_lines(dir, "starts.log").pop().unwrap(), json!(["acp"]));
             [
-                home.join("config/mcp_config.json"),
+                lab.setup.gemini_dir.join("config/mcp_config.json"),
                 dir.path().join(".agents/mcp_config.json"),
             ]
             .iter()
@@ -207,7 +194,7 @@ fn said(events: &[String], what: &str) -> bool {
 }
 
 #[tokio::test]
-async fn each_engine_runs_the_users_servers_only_when_told_to() {
+async fn only_claude_and_codex_can_turn_off_the_users_servers() {
     for on in [true, false] {
         let lab = Lab::new(on);
         for engine in CLIS {
@@ -216,7 +203,11 @@ async fn each_engine_runs_the_users_servers_only_when_told_to() {
                 let at = format!("{engine:?}, on: {on}, {}", dir.path().display());
                 let (ok, events) = turn(&mut agent, "ls").await;
                 assert!(ok, "{at}: {events:#?}");
-                let want: &[&str] = if on { &["mine"] } else { &[] };
+                let want: &[&str] = if on || engine == Engine::Antigravity {
+                    &["mine"]
+                } else {
+                    &[]
+                };
                 assert_eq!(runs(engine, dir, &lab), want, "{at}");
                 // Its secret is in no argument and nothing the user sees.
                 for start in log_lines(dir, "starts.log") {
@@ -375,14 +366,23 @@ async fn agentexs_servers_win_their_names_and_stay_in_project_chat() {
     assert!(ran, "agentex's own tool runs");
     std::fs::remove_file(dir.path().join("calls.jsonl")).unwrap();
 
-    // One that passes for agentex's leaves out all of the user's.
+    // Antigravity cannot skip a reserved name or a connector.
     let mut agent = lab.agent(Engine::Antigravity, dir).with_mcp(managed(dir));
     let (ok, events) = turn(&mut agent, "ls").await;
-    assert!(
-        ok && said(&events, "without your own MCP servers"),
-        "{events:#?}"
-    );
-    assert!(runs(Engine::Antigravity, dir, &lab).is_empty());
+    assert!(!ok && said(&events, "reserved"), "{events:#?}");
+    let config = lab.setup.gemini_dir.join("config/mcp_config.json");
+    let write = |name: &str| {
+        std::fs::write(
+            &config,
+            json!({"mcpServers": {name: server("x")}}).to_string(),
+        )
+        .unwrap()
+    };
+    write("claude_ai_test");
+    let (ok, events) = turn(&mut agent, "ls").await;
+    assert!(!ok && said(&events, "claude.ai connectors"), "{events:#?}");
+    write("fs");
+    assert!(turn(&mut agent, "ls").await.0);
     let (_, new) = agy_calls(dir)
         .into_iter()
         .find(|(m, _)| m == "session/new")
@@ -397,24 +397,18 @@ async fn agentexs_servers_win_their_names_and_stay_in_project_chat() {
 }
 
 #[tokio::test]
-async fn antigravity_without_the_users_servers_keeps_the_rest_of_its_data() {
+async fn antigravity_uses_its_native_servers_even_with_both_switches_off() {
     let lab = Lab::new(false);
     let wt = lab.worktree();
     assert!(turn(&mut lab.agent(Engine::Antigravity, &wt), "ls").await.0);
-    let args = log_lines(&wt, "starts.log").pop().unwrap();
-    assert_eq!(args[1], "--gemini-dir");
-    let data = PathBuf::from(args[2].as_str().unwrap());
-    let link = std::fs::read_link(data.join("settings.json")).unwrap();
-    assert_eq!(link, lab.setup.gemini_dir.join("settings.json"));
-    // The user's own file is as it was.
-    let mine = lab.setup.gemini_dir.join("config/mcp_config.json");
-    assert!(std::fs::read_to_string(mine).unwrap().contains("mine"));
+    assert_eq!(runs(Engine::Antigravity, &wt, &lab), ["mine"]);
+    assert!(!lab.setup.data_dir.exists());
     // A server the project declares can't be left out: approval decides.
     lab.declare(Engine::Antigravity, &wt, "theirs", server("theirs"));
     assert!(!turn(&mut lab.agent(Engine::Antigravity, &wt), "ls").await.0);
     lab.approve(Engine::Antigravity, &wt).await;
     assert!(turn(&mut lab.agent(Engine::Antigravity, &wt), "ls").await.0);
-    assert_eq!(runs(Engine::Antigravity, &wt, &lab), ["theirs"]);
+    assert_eq!(runs(Engine::Antigravity, &wt, &lab), ["mine", "theirs"]);
 }
 
 #[tokio::test]

@@ -23,7 +23,6 @@ impl Dir {
             inherit: Inherit {
                 claude_code: true,
                 codex: true,
-                antigravity: true,
             },
             claude_file: self.0.join("home/.claude.json"),
             gemini_dir: self.0.join("home/.gemini"),
@@ -56,12 +55,12 @@ fn an_upgrade_keeps_what_each_cli_had() {
     let file = dir.0.join("config.toml");
     let was = Inherit::load_from(&file);
     assert_eq!(was, Inherit::default());
-    assert!(!was.claude_code && was.codex && was.antigravity);
+    assert!(!was.claude_code && was.codex && was.of(Cli::Antigravity));
     std::fs::write(&file, "memory = true\n").unwrap();
     Inherit::save_to(&file, Cli::ClaudeCode, true).unwrap();
     Inherit::save_to(&file, Cli::Codex, false).unwrap();
     let now = Inherit::load_from(&file);
-    assert!(now.claude_code && !now.codex && now.antigravity);
+    assert!(now.claude_code && !now.codex && now.of(Cli::Antigravity));
     assert!(
         std::fs::read_to_string(&file)
             .unwrap()
@@ -75,8 +74,9 @@ fn an_upgrade_keeps_what_each_cli_had() {
     .unwrap();
     Inherit::save_to(&file, Cli::ClaudeCode, true).unwrap();
     let now = Inherit::load_from(&file);
-    assert!(now.claude_code && !now.codex && !now.antigravity);
-    // A broken file turns none on.
+    assert!(now.claude_code && !now.codex && now.of(Cli::Antigravity));
+    assert!(Inherit::save_to(&file, Cli::Antigravity, false).is_err());
+    // A broken file turns both switches off.
     std::fs::write(&file, "inherit_mcp = [").unwrap();
     assert_eq!(Inherit::load_from(&file), Inherit::NONE);
 }
@@ -345,54 +345,6 @@ fn a_gate_leaves_out_only_servers_that_run() {
     // Which ones run isn't known.
     assert!(gate(false, &[]).leaves_out(None));
     assert!(!gate(true, &[]).leaves_out(None));
-}
-
-#[cfg(unix)]
-#[test]
-fn what_antigravity_wrote_without_its_servers_reaches_the_users_folder() {
-    let dir = Dir::new("agy-data");
-    let setup = dir.setup();
-    let mine = r#"{"mcpServers":{"mine":{}}}"#;
-    dir.write("home/.gemini/config/mcp_config.json", mine);
-    dir.write("home/.gemini/settings.json", "old");
-    dir.write("home/.gemini/other.json", "old");
-    let (data, lock) = agy_data_without_servers(&setup).unwrap();
-    // Closing it isn't enough: a process another test is starting may still
-    // have it open.
-    let let_go = |lock: std::fs::File| lock.unlock().unwrap();
-    let real = |name: &str| std::fs::read_to_string(setup.gemini_dir.join(name)).unwrap();
-    // It saves by renaming, which replaces the link; and a new file.
-    let age = |path: PathBuf| {
-        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
-        let file = std::fs::File::options().write(true).open(path).unwrap();
-        file.set_modified(at).unwrap();
-    };
-    for (name, text) in [("settings.json", "newer"), ("other.json", "older")] {
-        std::fs::remove_file(data.join(name)).unwrap();
-        std::fs::write(data.join(name), text).unwrap();
-    }
-    std::fs::write(data.join("login.json"), "new").unwrap();
-    age(setup.gemini_dir.join("settings.json"));
-    age(data.join("other.json"));
-    // While a session uses the folder, nothing is moved, but what changed
-    // last is in both.
-    let_go(agy_data_without_servers(&setup).unwrap().1);
-    assert_eq!(real("settings.json"), "newer");
-    let ours = std::fs::read_to_string(data.join("other.json")).unwrap();
-    assert_eq!(ours, "old");
-    assert!(!data.join("settings.json").is_symlink());
-    assert!(!setup.gemini_dir.join("login.json").exists());
-    let_go(lock);
-    let_go(agy_data_without_servers(&setup).unwrap().1);
-    assert_eq!(real("settings.json"), "newer");
-    assert_eq!(real("other.json"), "old");
-    assert_eq!(real("login.json"), "new");
-    for name in ["settings.json", "other.json", "login.json"] {
-        assert!(data.join(name).is_symlink(), "{name}");
-    }
-    assert_eq!(real("config/mcp_config.json"), mine);
-    let theirs = std::fs::read_to_string(data.join("config/mcp_config.json")).unwrap();
-    assert_eq!(theirs.trim(), r#"{"mcpServers":{}}"#);
 }
 
 #[test]

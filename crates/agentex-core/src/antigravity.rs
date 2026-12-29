@@ -551,9 +551,6 @@ pub struct Engine {
     /// The URL of agentex's own MCP server it was started with (see
     /// [`crate::bridge`]).
     bridge: Option<String>,
-    /// It runs without the user's own MCP servers: its hold on the data
-    /// folder it uses then ([`crate::own_mcp::agy_data_without_servers`]).
-    isolated: Option<std::fs::File>,
     /// The mode it runs in now.
     mode: Mode,
     /// Its model and thinking level now.
@@ -582,16 +579,11 @@ impl Engine {
         cwd: &Path,
         mcp: BTreeMap<String, ServerConfig>,
         bridge: Option<String>,
-        data_dir: Option<(PathBuf, std::fs::File)>,
         resume: Option<&str>,
         append_prompt: &str,
     ) -> Result<(Self, bool)> {
         let program = self::program(program);
-        let mut args = vec!["acp"];
-        let (data_dir, isolated) = data_dir.unzip();
-        let data_dir = data_dir.map(|d| d.to_string_lossy().into_owned());
-        args.extend(data_dir.iter().flat_map(|d| ["--gemini-dir", d]));
-        let mut client = acp::Client::spawn(program, &args, cwd, "Antigravity")
+        let mut client = acp::Client::spawn(program, &["acp"], cwd, "Antigravity")
             .with_context(|| INSTALL_HINT.to_string())?;
         client.initialize(START_TIMEOUT).await?;
         let mut params = json!({
@@ -636,7 +628,6 @@ impl Engine {
             session,
             mcp,
             bridge,
-            isolated,
             mode: config_value(options, "mode")
                 .as_deref()
                 .and_then(parse_mode)
@@ -836,21 +827,8 @@ impl Agent {
             self.agy = None;
             return Err(anyhow!(why));
         }
-        let isolated = crate::own_mcp::agy_isolated(&setup, &self.own_mcp_servers);
-        if isolated && setup.inherit.antigravity {
-            self.tell_own_mcp(
-                Some(
-                    "Antigravity runs without your own MCP servers, because one has a name agentex can't allow. See Settings › MCP servers."
-                        .into(),
-                ),
-                tx,
-            );
-        }
         if let Some(e) = self.agy.as_mut()
-            && (e.client.exited()
-                || e.mcp != mcp
-                || e.bridge != bridge
-                || e.isolated.is_some() != isolated)
+            && (e.client.exited() || e.mcp != mcp || e.bridge != bridge)
         {
             // agentex doesn't know its background commands, so it can't wait
             // for them as it does for Claude Code's.
@@ -869,10 +847,6 @@ impl Agent {
                 &self.cwd,
                 mcp,
                 bridge,
-                match isolated {
-                    true => Some(crate::own_mcp::agy_data_without_servers(&setup)?),
-                    false => None,
-                },
                 resume.as_deref(),
                 &crate::prompt::antigravity_prompt(),
             )

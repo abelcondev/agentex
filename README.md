@@ -835,11 +835,12 @@ other engines use agentex's servers only.
 [inherit_mcp]          # also in Settings › MCP servers; these are the defaults
 claude_code = false
 codex = true
-antigravity = true
 ```
 
-The defaults keep what each CLI could reach before this setting existed. A
-change applies from the next message on.
+These switches apply to Claude Code and Codex from the next message on.
+Antigravity always loads its own configuration and installed plugins.
+Manage those servers in Antigravity. agentex starts `agy acp` with its
+usual data directory and never links or synchronizes files in `~/.gemini`.
 
 | | Your servers | The project's servers | Sign in |
 |---|---|---|---|
@@ -855,7 +856,7 @@ all of the project's worktrees; if a branch changes the definition, that one
 waits again. It covers the definition, not the scripts it runs. Approvals are
 kept in `~/.local/share/agentex/mcp-approvals.json`.
 
-Servers disabled in the CLI stay off. agentex's servers win a name both
+Servers disabled in Claude Code or Codex stay off. agentex's servers win a name both
 have, and `agentex` and `claude-artifacts` are reserved. In Claude Code, a
 local server wins over the project's, and that one, once approved, over a
 user's.
@@ -884,11 +885,10 @@ What each CLI doesn't allow:
 - **Codex** servers that come from Codex's plugins are not covered by the
   switch. A Codex too old to list its servers doesn't start if some must be
   left out.
-- **Antigravity** can't leave out a project's servers. It doesn't start in a
-  project that has one you haven't approved, and it runs the approved ones
-  with the switch off too. Off, it uses a data folder that links to yours
-  with no servers in it; the ones of its installed plugins still run. It
-  also starts servers marked `disabled`, hiding their tools, and reports
+- **Antigravity** can't skip individual servers. agentex blocks startup until
+  you approve every project server and resolve any blocked entries, including
+  reserved names and claude.ai connectors. Antigravity also starts servers
+  marked `disabled`, hiding their tools, and reports
   neither their status nor which tools write, so Project chat can't refuse
   those.
 

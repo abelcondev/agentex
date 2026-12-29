@@ -954,7 +954,7 @@ impl SettingsView {
         }
     }
 
-    /// The MCP servers `cli` has of its own: its switch, and each server
+    /// The MCP servers `cli` has of its own: its switch if available, and each server
     /// with its state.
     fn render_own_mcp(&self, cli: Cli, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let note = match cli {
@@ -967,32 +967,36 @@ impl SettingsView {
                  Servers that Codex plugins bring are not covered by this switch."
             }
             Cli::Antigravity => {
-                "Servers in Antigravity's mcp_config.json. Antigravity can't leave out a project's \
-                 servers: it doesn't start until you approve them, and runs the approved ones even \
-                 with this off. Servers of installed plugins are not covered."
+                "Antigravity always loads its own servers and installed plugins. Manage them in Antigravity. \
+                 It can't skip individual servers, so agentex waits for project approvals and blocks startup \
+                 if a server uses a reserved name or a claude.ai connector."
             }
         };
-        let on = self.inherit_mcp.of(cli);
-        let switch = row(SharedString::from(format!("own-mcp-{}", cli.key())), 0, p)
+        let native = cli == Cli::Antigravity;
+        let header = row(SharedString::from(format!("own-mcp-{}", cli.key())), 0, p)
             .child(
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(
-                        div()
-                            .text_sm()
-                            .child(format!("Use {}'s own servers", cli.label())),
-                    )
+                    .when(!native, |col| {
+                        col.child(
+                            div()
+                                .text_sm()
+                                .child(format!("Use {}'s own servers", cli.label())),
+                        )
+                    })
                     .child(div().text_xs().text_color(p.muted).child(note)),
             )
-            .child(
-                Switch::new(SharedString::from(format!("own-mcp-switch-{}", cli.key())))
-                    .checked(on)
-                    .small()
-                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
-                        this.set_inherit_mcp(cli, *checked, cx)
-                    })),
-            );
+            .when(!native, |row| {
+                row.child(
+                    Switch::new(SharedString::from(format!("own-mcp-switch-{}", cli.key())))
+                        .checked(self.inherit_mcp.of(cli))
+                        .small()
+                        .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                            this.set_inherit_mcp(cli, *checked, cx)
+                        })),
+                )
+            });
         let found = self
             .own_mcp
             .as_ref()
@@ -1018,7 +1022,7 @@ impl SettingsView {
         v_flex()
             .gap_2()
             .child(subheading(cli.label(), None, p))
-            .child(card(p).child(switch).children(rows))
+            .child(card(p).child(header).children(rows))
             .into_any_element()
     }
 

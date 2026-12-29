@@ -4,7 +4,7 @@
 //! CLI connects to them, signs in and keeps the credentials. No server of
 //! one CLI reaches another.
 //!
-//! - The user's own servers follow a switch per CLI (`[inherit_mcp]`).
+//! - Claude Code and Codex have switches (`[inherit_mcp]`).
 //! - A project's servers come from files a checkout brings, so each waits
 //!   for the user's approval of that exact definition ([`Approvals`]),
 //!   shared by the project's worktrees: a branch that changes one needs a
@@ -14,8 +14,7 @@
 //! How each CLI is held to it differs: Claude Code reads none of its files
 //! and is told the allowed servers over stdin; Codex reads its own and is
 //! told which to leave off; Antigravity can't be told, so agentex doesn't
-//! start it with a project server that isn't approved, and points it at a
-//! data folder without the user's servers when they are off.
+//! start it with blocked servers or unapproved project servers.
 //!
 //! Definitions can hold secrets: they are never logged, shown or put in
 //! arguments ([`Server::summary`], [`Server::redact`]).
@@ -99,7 +98,6 @@ impl Cli {
 pub struct Inherit {
     pub claude_code: bool,
     pub codex: bool,
-    pub antigravity: bool,
 }
 
 impl Default for Inherit {
@@ -107,7 +105,6 @@ impl Default for Inherit {
         Self {
             claude_code: false,
             codex: true,
-            antigravity: true,
         }
     }
 }
@@ -116,7 +113,6 @@ impl Inherit {
     pub(crate) const NONE: Inherit = Inherit {
         claude_code: false,
         codex: false,
-        antigravity: false,
     };
 
     /// As the config file says now. None when it can't be read.
@@ -143,7 +139,7 @@ impl Inherit {
         match cli {
             Cli::ClaudeCode => self.claude_code,
             Cli::Codex => self.codex,
-            Cli::Antigravity => self.antigravity,
+            Cli::Antigravity => true,
         }
     }
 
@@ -153,6 +149,9 @@ impl Inherit {
     }
 
     fn save_to(path: &Path, cli: Cli, on: bool) -> Result<()> {
+        if cli == Cli::Antigravity {
+            bail!("Antigravity always loads its own MCP servers.");
+        }
         let mut doc = crate::config::read_doc(path)?;
         let there = doc.get("inherit_mcp");
         if !there.is_some_and(toml_edit::Item::is_table_like) {
@@ -171,8 +170,7 @@ pub struct Setup {
     pub claude_file: PathBuf,
     /// Antigravity's data folder, `~/.gemini`.
     pub gemini_dir: PathBuf,
-    /// Where the approvals are kept, and Antigravity's data folder without
-    /// the user's servers.
+    /// Where the approvals are kept.
     pub data_dir: PathBuf,
 }
 
@@ -970,7 +968,6 @@ pub(crate) fn codex_project_files(cwd: &Path) -> bool {
 /// Antigravity's servers for a session in `cwd`: of its data folder, and of
 /// the customization folders of the checkout, its plugins included.
 pub fn antigravity(setup: &Setup, cwd: &Path) -> Vec<Server> {
-    let cli = Cli::Antigravity;
     let mut found = Vec::new();
     agy_file(
         &setup.gemini_dir.join("config").join("mcp_config.json"),
@@ -1017,28 +1014,9 @@ pub fn antigravity(setup: &Setup, cwd: &Path) -> Vec<Server> {
         }
     }
     let approved = setup.approvals().project(cwd);
-    let on = setup.inherit.of(cli);
+    // Antigravity loads its own servers even when their tools are disabled.
     for s in &mut found {
-        // A project's can't be left out, so its approval alone decides.
-        // Even one marked disabled is started (only its tools are hidden).
-        let on = on || s.scope == Scope::Project;
-        // It gives agentex's server another name when theirs has it, so
-        // both work.
-        decide(s, &[], on, &approved);
-    }
-    // One server can't be left out: a name that would pass for agentex's
-    // leaves out all of the user's.
-    let clash = found
-        .iter()
-        .any(|s| s.scope == Scope::User && matches!(s.access, Access::Blocked(_)));
-    if clash {
-        for s in &mut found {
-            if s.scope == Scope::User && s.ready() {
-                s.access = Access::Blocked(
-                    "Left out with the server whose name is reserved. Rename that one.".into(),
-                );
-            }
-        }
+        decide(s, &[], true, &approved);
     }
     found
 }
@@ -1223,14 +1201,23 @@ fn lenient_json(text: &str) -> Option<Value> {
     serde_json::from_str(&out).ok()
 }
 
-/// Why Antigravity can't run in a folder with these servers: it starts a
-/// project's by itself, and has no way to leave one out.
+/// Antigravity loads both scopes itself and can't skip individual servers.
 pub(crate) fn agy_refusal(servers: &[Server]) -> Option<String> {
+    if let Some((server, why)) = servers.iter().find_map(|s| match &s.access {
+        Access::Blocked(why) => Some((s, why)),
+        _ => None,
+    }) {
+        return Some(format!(
+            "Antigravity wasn't started because it can't skip the blocked {} MCP server {}. {} See Settings › MCP servers.",
+            server.scope.label(),
+            server.label(),
+            why
+        ));
+    }
     let bad: Vec<String> = servers
         .iter()
         .filter(|s| s.scope == Scope::Project && !s.ready())
         .map(|s| match &s.access {
-            Access::Blocked(why) => format!("{} ({why})", s.label()),
             Access::NeedsApproval { changed: true } => {
                 format!("{} (its definition changed)", s.label())
             }
@@ -1245,138 +1232,6 @@ pub(crate) fn agy_refusal(servers: &[Server]) -> Option<String> {
             bad.join(", ")
         )
     })
-}
-
-/// Whether the user's servers must be kept from Antigravity.
-pub(crate) fn agy_isolated(setup: &Setup, servers: &[Server]) -> bool {
-    !setup.inherit.antigravity
-        || servers
-            .iter()
-            .any(|s| s.scope == Scope::User && matches!(s.access, Access::Blocked(_)))
-}
-
-/// Antigravity's data folder without the user's servers: links to
-/// everything in the real one (its login, conversations and settings), but
-/// an empty `mcp_config.json`. Made again at each start, so new entries are
-/// linked too, and what Antigravity wrote in place of a link goes to the
-/// real folder, where it would have written it.
-///
-/// Sessions share the folder: each holds the returned lock while it runs,
-/// and nothing is moved out from under one.
-pub(crate) fn agy_data_without_servers(setup: &Setup) -> Result<(PathBuf, std::fs::File)> {
-    let dir = setup.data_dir.join("antigravity-without-mcp");
-    let config = dir.join("config");
-    std::fs::create_dir_all(&config)?;
-    let real = &setup.gemini_dir;
-    let lock = std::fs::File::create(dir.with_extension("lock"))?;
-    if lock.try_lock().is_ok() {
-        take_back(&dir, real, "config");
-        take_back(&config, &real.join("config"), "mcp_config.json");
-        lock.unlock()?;
-    } else {
-        level(&dir, real, "config");
-        level(&config, &real.join("config"), "mcp_config.json");
-    }
-    lock.lock_shared()?;
-    link_entries(real, &dir, "config")?;
-    link_entries(&real.join("config"), &config, "mcp_config.json")?;
-    let file = config.join("mcp_config.json");
-    // Never through a link to the user's own.
-    if file.is_symlink() {
-        std::fs::remove_file(&file)?;
-    }
-    std::fs::write(&file, "{\"mcpServers\":{}}\n")?;
-    Ok((dir, lock))
-}
-
-/// Moves what Antigravity wrote in `dir` instead of through a link to the
-/// folder the links point at (`real`), unless that one changed later. Best
-/// effort: what can't be moved stays.
-fn take_back(dir: &Path, real: &Path, except: &str) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let (ours, name) = (entry.path(), entry.file_name());
-        if name == except || ours.is_symlink() {
-            continue;
-        }
-        let theirs = real.join(&name);
-        if !theirs.exists() {
-            let _ = std::fs::rename(&ours, &theirs);
-            continue;
-        }
-        if !ours.is_file() || !theirs.is_file() {
-            continue;
-        }
-        if changed(&ours) <= changed(&theirs) || replace(&theirs, &ours).is_ok() {
-            let _ = std::fs::remove_file(&ours);
-        }
-    }
-}
-
-/// While a session uses `dir`, gives the files that are both there and in
-/// `real` the contents that changed last, and moves none.
-fn level(dir: &Path, real: &Path, except: &str) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let (ours, name) = (entry.path(), entry.file_name());
-        let theirs = real.join(&name);
-        if name == except || ours.is_symlink() || !ours.is_file() || !theirs.is_file() {
-            continue;
-        }
-        let _ = match changed(&ours).cmp(&changed(&theirs)) {
-            std::cmp::Ordering::Greater => replace(&theirs, &ours),
-            std::cmp::Ordering::Less => replace(&ours, &theirs),
-            std::cmp::Ordering::Equal => Ok(()),
-        };
-    }
-}
-
-fn changed(path: &Path) -> Option<std::time::SystemTime> {
-    path.metadata().and_then(|m| m.modified()).ok()
-}
-
-/// Gives `path` the contents, permissions and date of `with`, at once.
-fn replace(path: &Path, with: &Path) -> std::io::Result<()> {
-    // Beside the file itself, which may be a link of the user's.
-    let path = std::fs::canonicalize(path)?;
-    let new = path.with_extension(format!("agentex-{}", std::process::id()));
-    let made = std::fs::copy(with, &new).and_then(|_| {
-        if let Some(at) = changed(with) {
-            let file = std::fs::File::options().write(true).open(&new)?;
-            file.set_modified(at)?;
-        }
-        std::fs::rename(&new, &path)
-    });
-    if made.is_err() {
-        let _ = std::fs::remove_file(&new);
-    }
-    made
-}
-
-/// Links every entry of `from` into `to`, but `except`.
-fn link_entries(from: &Path, to: &Path, except: &str) -> Result<()> {
-    for entry in std::fs::read_dir(from).into_iter().flatten().flatten() {
-        if entry.file_name() == except {
-            continue;
-        }
-        let link = to.join(entry.file_name());
-        if link.is_symlink() {
-            if std::fs::read_link(&link).is_ok_and(|t| t == entry.path()) {
-                continue;
-            }
-            std::fs::remove_file(&link)?;
-        } else if link.exists() {
-            // What [`take_back`] couldn't move.
-            continue;
-        }
-        #[cfg(unix)]
-        match std::os::unix::fs::symlink(entry.path(), &link) {
-            // Another session made it meanwhile.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            r => r.with_context(|| format!("linking {}", link.display()))?,
-        }
-        #[cfg(not(unix))]
-        bail!("leaving out Antigravity's servers isn't supported on this system");
-    }
-    Ok(())
 }
 
 /// The name agentex gave a server Antigravity shows as `shown`: when one of
