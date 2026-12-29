@@ -14,9 +14,10 @@ const WRITES: [&str; 4] = [
     r#"mcp__claude-artifacts__someday {}"#,
 ];
 /// Reads and writes of an artifact that change files in the checkout.
-const SAVES: [&str; 2] = [
+const SAVES: [&str; 3] = [
     r#"Artifact {"action": "read", "url": "https://claude.ai/artifact/x", "out_dir": "design"}"#,
     r#"Artifact {"file_path": "a.html", "edits": [{"old_str": "a", "new_str": "b"}]}"#,
+    r#"Artifact {"file_path": "a.html", "edits": [], "out_dir": "/tmp/x"}"#,
 ];
 
 fn deny_all(_: &str, _: &CancellationToken) -> Option<Decision> {

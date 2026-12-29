@@ -8,7 +8,12 @@ use serde_json::{Value, json};
 /// `CLAUDE_CODE_DISABLE_ARTIFACT` wins over it.
 pub const ENV: (&str, &str) = ("CLAUDE_CODE_ARTIFACT", "1");
 
-const TOOLS: [&str; 3] = ["Artifact", "ArtifactComments", "ArtifactData"];
+const TOOLS: [&str; 4] = [
+    "Artifact",
+    "ArtifactComments",
+    "ArtifactData",
+    "ArtifactCheck",
+];
 /// Claude Code's own MCP server for them. It connects a moment after the
 /// start, despite `--strict-mcp-config`, and takes the place of [`TOOLS`].
 const SERVER: &str = "mcp__claude-artifacts";
@@ -33,54 +38,58 @@ pub fn is_tool(name: &str) -> bool {
 pub fn reads(name: &str, input: &Value) -> bool {
     let action = input["action"].as_str().unwrap_or("");
     match name {
-        "Artifact" => matches!(action, "list" | "read"),
+        // It takes the server's names for its actions too.
+        "Artifact" => matches!(action, "list" | "read") || server_reads(action),
         "ArtifactComments" => action == "read",
         "ArtifactData" => matches!(action, "get" | "list" | "query" | "profiles"),
-        // The ones the server marks `readOnlyHint`.
-        _ => server_tool(name).is_some_and(|tool| {
-            matches!(
-                tool,
-                "db_get"
-                    | "db_list"
-                    | "db_profiles"
-                    | "db_query"
-                    | "db_rules_get"
-                    | "db_usage"
-                    | "db_whoami"
-                    | "describe_capabilities"
-                    | "describe_type"
-                    | "get_artifact"
-                    | "guide"
-                    | "list_artifacts"
-                    | "list_assets"
-                    | "list_files"
-                    | "list_types"
-                    | "read_all_comments"
-                    | "read_artifact"
-                    | "read_asset"
-                    | "read_comments"
-                    | "read_declaration"
-                    | "read_file"
-                    | "read_shared_artifact"
-            )
-        }),
+        _ => server_tool(name).is_some_and(server_reads),
     }
 }
 
-/// The local path a call writes to, when it names one: where a read saves
-/// its files (Claude Code's scratchpad otherwise), or the page `edits`
+/// The tools of [`SERVER`] it marks `readOnlyHint`.
+fn server_reads(tool: &str) -> bool {
+    matches!(
+        tool,
+        "db_get"
+            | "db_list"
+            | "db_profiles"
+            | "db_query"
+            | "db_rules_get"
+            | "db_usage"
+            | "db_whoami"
+            | "describe_capabilities"
+            | "describe_type"
+            | "get_artifact"
+            | "guide"
+            | "list_artifacts"
+            | "list_assets"
+            | "list_files"
+            | "list_types"
+            | "read_all_comments"
+            | "read_artifact"
+            | "read_asset"
+            | "read_comments"
+            | "read_declaration"
+            | "read_file"
+            | "read_shared_artifact"
+    )
+}
+
+/// The local paths a call writes to, when it names any: where a read saves
+/// its files (Claude Code's scratchpad otherwise), and the page `edits`
 /// change before it is published.
-pub fn saves_to<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
-    if !TOOLS.contains(&name) {
-        return None;
-    }
-    input["out_dir"]
-        .as_str()
-        .or_else(|| input.get("edits").and_then(|_| input["file_path"].as_str()))
+pub fn saves_to<'a>(name: &str, input: &'a Value) -> impl Iterator<Item = &'a str> {
+    let edited = input.get("edits").map(|_| &input["file_path"]);
+    [Some(&input["out_dir"]), edited]
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(move |_| is_tool(name))
 }
 
 /// "read https://claude.ai/artifact/… project/Main.dc.html": what a call
-/// does, and to what.
+/// does, and to what. One that writes shows the rest of its input too, as
+/// the user is asked to allow it.
 pub fn summarize(name: &str, input: &Value) -> String {
     let action = match server_tool(name) {
         Some(tool) => tool.replace('_', " "),
@@ -89,27 +98,31 @@ pub fn summarize(name: &str, input: &Value) -> String {
             match name {
                 "ArtifactComments" => format!("{action} comments"),
                 "ArtifactData" => format!("{action} data"),
-                _ => action.to_string(),
+                _ => action.replace('_', " "),
             }
         }
     };
-    let details = [
+    let mut line = action;
+    let mut rest = input.as_object().cloned().unwrap_or_default();
+    rest.remove("action");
+    for key in [
         "url",
         "slug",
         "path",
         "file_path",
         "collection",
         "doc_id",
-        "title",
-        "text",
         "out_dir",
-    ];
-    let details = details.iter().filter_map(|k| input[*k].as_str());
-    let line = std::iter::once(action.as_str())
-        .chain(details)
-        .collect::<Vec<_>>()
-        .join(" ");
-    crate::provider::truncate(&line, 200).to_string()
+    ] {
+        if let Some(Value::String(s)) = rest.get(key) {
+            line = format!("{line} {s}");
+            rest.remove(key);
+        }
+    }
+    if !reads(name, input) && !rest.is_empty() {
+        line = format!("{line} {}", Value::Object(rest));
+    }
+    crate::provider::truncate(&line, 300).to_string()
 }
 
 #[cfg(test)]
@@ -121,6 +134,9 @@ mod tests {
         for (name, action, expected) in [
             ("Artifact", "list", true),
             ("Artifact", "read", true),
+            ("Artifact", "list_files", true),
+            ("Artifact", "read_file", true),
+            ("Artifact", "publish_files", false),
             ("Artifact", "publish", false),
             ("Artifact", "delete", false),
             ("Artifact", "someday", false),
@@ -128,6 +144,7 @@ mod tests {
             ("ArtifactComments", "reply", false),
             ("ArtifactData", "query", true),
             ("ArtifactData", "set", false),
+            ("ArtifactCheck", "", false),
             ("mcp__claude-artifacts__read_file", "", true),
             ("mcp__claude-artifacts__publish_files", "", false),
             ("mcp__claude-artifacts__delete_artifact", "read", false),
@@ -160,7 +177,7 @@ mod tests {
             (
                 "ArtifactComments",
                 json!({ "action": "reply", "url": url, "text": "ok" }),
-                "reply comments https://claude.ai/artifact/abc ok",
+                r#"reply comments https://claude.ai/artifact/abc {"text":"ok"}"#,
             ),
             (
                 "mcp__claude-artifacts__delete_artifact",

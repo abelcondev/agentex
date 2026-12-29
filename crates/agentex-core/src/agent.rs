@@ -1501,9 +1501,7 @@ impl Agent {
                 .as_str()
                 .or(input["file_path"].as_str())
                 .is_some_and(|p| permissions::local_tmp_file(p, &self.cwd));
-        let saves = crate::artifacts::saves_to(name, input)
-            .is_some_and(|p| !permissions::local_tmp_file(p, &self.cwd));
-        if (EDIT_TOOLS.contains(&name) && !tmp) || saves {
+        if (EDIT_TOOLS.contains(&name) && !tmp) || self.artifact_saves(name, input) {
             return Some(Verdict::Deny(LOCAL_REFUSAL.into()));
         }
         if self
@@ -1551,9 +1549,12 @@ impl Agent {
     /// artifact, or saves files outside a temp dir.
     pub(crate) fn writes_artifact(&self, name: &str, input: &Value) -> bool {
         crate::artifacts::is_tool(name)
-            && (!crate::artifacts::reads(name, input)
-                || crate::artifacts::saves_to(name, input)
-                    .is_some_and(|p| !permissions::local_tmp_file(p, &self.cwd)))
+            && (!crate::artifacts::reads(name, input) || self.artifact_saves(name, input))
+    }
+
+    /// Whether an artifact call changes files outside a temp dir.
+    fn artifact_saves(&self, name: &str, input: &Value) -> bool {
+        crate::artifacts::saves_to(name, input).any(|p| !permissions::local_tmp_file(p, &self.cwd))
     }
 
     /// Adds a reminder to the conversation: to the last user message, or as
