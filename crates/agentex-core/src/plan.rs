@@ -21,7 +21,7 @@ const MAX_PLAN_CHARS: usize = 20_000;
 /// The user's answer to a plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlanReply {
-    /// Leave plan mode and implement it.
+    /// Leave plan mode. Project chat still needs an execution request.
     Approve,
     /// Stay in plan mode; the text (may be empty) says what to change.
     KeepPlanning(String),
@@ -51,6 +51,26 @@ pub fn specs() -> [ToolSpec; 2] {
             }),
         },
     ]
+}
+
+/// The same session can enter or leave Project chat between turns.
+pub(crate) fn configure_tools(specs: &mut [ToolSpec], project: bool) {
+    for spec in specs {
+        let description = match (spec.name.as_str(), project) {
+            (ENTER_TOOL, true) => {
+                "Switch to read-only plan mode for a decision that needs formal review. Project chat also plans ordinary changes conversationally."
+            }
+            (EXIT_TOOL, true) => {
+                "Present the plan for review in plan mode. Approval ends plan mode only. Wait for a separate execution request before creating issues or delegating."
+            }
+            (ENTER_TOOL, false) => ENTER_DESCRIPTION,
+            (EXIT_TOOL, false) => EXIT_DESCRIPTION,
+            _ => continue,
+        };
+        if spec.description != description {
+            spec.description = description.into();
+        }
+    }
 }
 
 /// enter_plan_mode's result for the model.
@@ -138,13 +158,22 @@ pub fn save(cwd: &Path, session_id: &str, plan: &str) -> Result<PathBuf> {
 /// The note added after compaction when the session has an approved plan,
 /// worded as ZCode's.
 pub fn reference(cwd: &Path, session_id: &str) -> Option<String> {
+    reference_for_chat(cwd, session_id, false)
+}
+
+pub(crate) fn reference_for_chat(cwd: &Path, session_id: &str, project: bool) -> Option<String> {
     let path = file(cwd, session_id);
     let plan = std::fs::read_to_string(&path).ok()?;
     if plan.trim().is_empty() {
         return None;
     }
+    let guidance = if project {
+        "Use this plan as context. Approval alone does not authorize execution."
+    } else {
+        "If this plan is relevant to the current work and not already complete, continue working on it."
+    };
     Some(format!(
-        "A plan file exists from plan mode at: {}\n\nPlan contents:\n\n{plan}\n\nIf this plan is relevant to the current work and not already complete, continue working on it.",
+        "A plan file exists from plan mode at: {}\n\nPlan contents:\n\n{plan}\n\n{guidance}",
         path.display()
     ))
 }
@@ -239,6 +268,10 @@ mod tests {
             path.display()
         )));
         assert!(note.contains("1. step"));
+        assert!(note.contains("continue working on it"));
+        let project = reference_for_chat(&dir, "s1", true).unwrap();
+        assert!(project.contains("Approval alone does not authorize execution"));
+        assert!(!project.contains("continue working on it"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

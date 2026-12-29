@@ -278,7 +278,7 @@ pub fn properties() -> [(&'static str, Value); 2] {
 
 /// How the tool's description explains them.
 pub const GUIDE: &str = "\
-- `then` and `authorization`: only when the user already asked for something after this task (\"fix #12, then merge it once checks pass\"). `then` is the work left, `authorization` their exact words. When the task's run ends well, agentex resumes this chat with a short message; until then, end your turn and don't wait or poll. Without such a request leave both out: never invent a next step. It grants nothing: merges, releases and destructive actions need the same approval as always.";
+- `then` and `authorization`: only when the user already asked for something after this task (\"fix #12, then merge it once checks pass\"). `then` is the work left, `authorization` their exact words. When the task's run ends well, agentex resumes this chat with a short message; finish other authorized ready handoffs and don't wait or poll. Without such a request leave both out: never invent a next step. It grants nothing: merges, releases and destructive actions need the same approval as always.";
 
 /// Whether `quote` is in one of the `messages` the user wrote: whitespace,
 /// case and the marks around it aside. A continuation's own message isn't

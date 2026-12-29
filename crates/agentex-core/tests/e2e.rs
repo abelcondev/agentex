@@ -6052,7 +6052,7 @@ async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
     )];
     let mock = mock_calls(&call).await;
     let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
-    let (_, events) = run_turn(a, "work on #12", no_permissions).await;
+    let (_, events) = run_turn(a, "Execute the plan for #12", no_permissions).await;
     let offered = |body: &Value| {
         body["tools"]
             .as_array()
@@ -6094,7 +6094,7 @@ async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
     let other = TempDir::new();
     let mock = mock_calls(&call).await;
     let a = agent(ApiKind::Openai, &mock.url, other.path(), Mode::Bypass);
-    let (_, events) = run_turn(a, "work on #12", no_permissions).await;
+    let (_, events) = run_turn(a, "Execute the plan for #12", no_permissions).await;
     assert!(!offered(&mock.requests()[0].body));
     assert!(
         !events.iter().any(|e| e.starts_with("start_worktree:")),
@@ -6109,6 +6109,84 @@ async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
 }
 
 #[tokio::test]
+async fn project_chat_distinguishes_plan_approval_from_executing_two_handoffs() {
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    // Script the model's decisions. Check what the engine tells it before
+    // and after plan approval, then exercise two calls in successive replies.
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[(
+            "p",
+            "exit_plan_mode",
+            r#"{"plan":"Export CSV and print reports independently"}"#,
+        )]),
+        o_reply_text("Plan recorded."),
+        o_reply_text("Updated the plan to use filtered results."),
+        o_reply_text("Design confirmed."),
+        o_reply_calls(&[(
+            "a",
+            "start_worktree",
+            r#"{"issue":12,"prompt":"Export filtered CSV"}"#,
+        )]),
+        o_reply_calls(&[(
+            "b",
+            "start_worktree",
+            r#"{"issue":14,"prompt":"Print reports"}"#,
+        )]),
+        o_reply_text("Both started."),
+    ])
+    .await;
+    let mut a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    a.set_mode(Mode::Plan);
+    let (a, events) = run_turn(a, "Discuss #12 and #14", |ev, _| {
+        ev.starts_with("plan:").then_some(Decision::Allow)
+    })
+    .await;
+    assert!(
+        events
+            .iter()
+            .any(|e| e.contains("Wait for an explicit execution request")),
+        "{events:?}"
+    );
+    let initial = mock.requests()[0].text();
+    assert!(initial.contains("Plan first, even for an existing issue"));
+    assert!(initial.contains("Approval ends plan mode but does not authorize execution"));
+    assert!(!initial.contains("start_worktree right away"));
+    assert!(!initial.contains("you can start implementing"));
+    assert!(initial.contains("Wait for a separate execution request"));
+    assert!(
+        !mock.requests()[1]
+            .text()
+            .contains("You can now start coding")
+    );
+    let (a, _) = run_turn(a, "Use filtered results", no_permissions).await;
+    let (a, _) = run_turn(a, "The design looks good", no_permissions).await;
+    let refined = mock.requests()[3].text();
+    assert!(refined.contains("Plan mode is off in Project chat"));
+    assert!(
+        refined.contains(
+            "Approving the plan, design or a single decision does not authorize execution"
+        )
+    );
+    let (_, events) = run_turn(a, "Start both now", no_permissions).await;
+    assert!(!asked(&events));
+    let starts: Vec<_> = events
+        .iter()
+        .filter(|e| e.starts_with("start_worktree:"))
+        .collect();
+    assert_eq!(starts.len(), 2, "{events:#?}");
+    for expected in [
+        "start_worktree:#12:Export filtered CSV",
+        "start_worktree:#14:Print reports",
+    ] {
+        assert!(starts.iter().any(|e| **e == expected), "{events:#?}");
+    }
+    let after_first = mock.requests()[5].text();
+    assert!(after_first.contains("Finish any other approved ready handoffs"));
+    assert!(!after_first.contains("Then end your turn."));
+}
+
+#[tokio::test]
 async fn project_chat_can_hand_off_two_ready_issues_in_one_turn() {
     let dir = TempDir::new();
     main_checkout(dir.path());
@@ -6118,7 +6196,7 @@ async fn project_chat_can_hand_off_two_ready_issues_in_one_turn() {
     ])
     .await;
     let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
-    let (_, events) = run_turn(a, "Implement #12 and #14", no_permissions).await;
+    let (_, events) = run_turn(a, "Execute the agreed plan for #12 and #14", no_permissions).await;
     assert!(!asked(&events));
     let starts: Vec<_> = events
         .iter()
@@ -6587,7 +6665,9 @@ async fn antigravity_tells_the_model_why_agentex_refused() {
     // The local chat's rules go with the first prompt.
     assert!(prompts[0].starts_with("edit it"), "{prompts:?}");
     for rule in [
-        "call start_worktree right away without asking for confirmation",
+        "even an existing issue",
+        "wait for an explicit execution instruction",
+        "do not create issues or delegate work",
         "models unavailable to your subagents",
         "Pass the `model` and `effort` the user named, if given, unchanged",
         "Choose what they left open yourself, without asking",

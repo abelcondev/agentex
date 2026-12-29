@@ -133,13 +133,13 @@ pub fn spec() -> ToolSpec {
     let mut spec = ToolSpec {
         name: TOOL.into(),
         description: format!("\
-Send one follow-up instruction to a worktree chat that already works on a task of this project, when the user asks for it here (\"tell #12 to resolve its conflicts with main\"), so they don't have to copy it over. If that chat is working, the instruction waits in its queue until the turn ends; if it is idle, it starts on it now. Its worktree, model, conversation and permissions stay as they are.
+Send one follow-up instruction to a worktree chat that already works on a task of this project, when the user asks for it here (\"tell #12 to resolve its conflicts with main\"), so they don't have to copy it over. For changes, follow the Project chat planning rules. Only send on an explicit execution request. Agreement on a design or decision is insufficient. If that chat is working, the instruction waits in its queue until the turn ends; if it is idle, it starts on it now. Its worktree, model, conversation and permissions stay as they are.
 
 - Name the task with `task` (the id project_status and start_worktree give), `issue` or `branch`. What you pass has to fit one task: if none or several do, nothing is sent and the error lists this project's tasks. Take the right one from what the user said, or ask them; don't guess.
 - Write `instruction` for an agent who cannot see this conversation: what the user wants done, and only the facts from here it needs for that. Omit secrets, chat logs and unrelated messages. Keep private details out of GitHub.
 - It carries no approval. Merges, releases and destructive actions still need the user's explicit approval, given to that chat, so don't write that something is approved. Nor does it answer a question, permission or plan that chat waits on: `waiting_on` says when there is one, and the user answers it there.
 - Send each request once. Repeating the same call for the same request is safe: it returns the first delivery. If the error says the user stopped that chat or removed the instruction, leave it until they ask again in a message here; an answer on a card doesn't count.
-- Without `then` you aren't told when that chat finishes; either way, don't wait for it or poll. Tell the user in one short sentence which task you sent it to and whether it is queued, then end your turn.
+- Without `then` you aren't told when that chat finishes; either way, don't wait for it or poll. Tell the user in one short sentence which task you sent it to and whether it is queued, then finish any other authorized ready handoffs.
 {}", continuation::GUIDE),
         schema: json!({
             "type": "object",
@@ -227,12 +227,13 @@ pub fn result_text(d: &Delivery, continues: bool) -> String {
         note.push_str(" It waits on the user (`waiting_on`), and this doesn't answer that: tell them to answer in that chat.");
     }
     note.push_str(if d.continuation.is_some() {
-        " agentex resumes this chat with a message once that chat's run ends well; if it fails or is stopped, nothing continues and the card says so. Tell the user in one short sentence what you sent and what you'll do after it. Then end your turn: don't wait, poll or do that work now."
+        " agentex resumes this chat with a message once that chat's run ends well; if it fails or is stopped, nothing continues and the card says so. Tell the user in one short sentence what you sent and what you'll do after it. Don't wait, poll or do that work now."
     } else if continues {
-        " What comes after it isn't registered: this chat won't resume by itself. Tell the user in one or two short sentences what you sent and that they must ask here for the next step once it is done. Then end your turn."
+        " What comes after it isn't registered: this chat won't resume by itself. Tell the user in one or two short sentences what you sent and that they must ask here for the next step once it is done."
     } else {
-        " Tell the user in one short sentence, and that the card here opens that chat; you won't hear when it finishes. Then end your turn."
+        " Tell the user in one short sentence, and that the card here opens that chat; you won't hear when it finishes."
     });
+    note.push_str(" Finish any other authorized ready handoffs before ending your turn.");
     let mut v = serde_json::to_value(d).unwrap_or_default();
     v["note"] = json!(note);
     serde_json::to_string_pretty(&v).unwrap_or_default()

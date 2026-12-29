@@ -313,14 +313,13 @@ pub fn spec(candidates: &[Candidate]) -> ToolSpec {
         name: TOOL.into(),
         description: format!(
             "\
-Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for the issue on a new branch and starts a chat there whose agent works on it, with `prompt` as its first message. Use it when the user asks to work on, implement or fix an issue (\"work on #12\"): code isn't changed in this chat, so the work is done there. For new requests follow Project chat's issue proposal and approval rules. Hand off each approved ready issue separately. Leave blocked items pending. Never make the worktree or branch yourself.
+Hand a GitHub issue to its own worktree chat: agentex makes a git worktree for the issue on a new branch and starts a chat there whose agent works on it, with `prompt` as its first message. Plan first, even for an existing issue. Use only after the user explicitly requests execution of the plan. Confirming a design or decision is insufficient. Launch all authorized independent issues in parallel, one call each in this turn. Leave blocked items pending. Never make the worktree or branch yourself.
 
 - Write `prompt` for an agent who can read the issue but cannot see this conversation. The app supplies the issue number. If the issue suffices, one line like \"Fix the login bug.\" is enough.
 - Ask what the agent might do differently given this conversation. Add only those details missing from the issue: current decisions and why, constraints, observed reproduction steps or acceptance checks. For example, \"Keep the old cookie name so existing sessions survive. Reproduced only after restart. Verify that a signed-in user stays signed in.\" Omit superseded ideas, secrets, chat logs and unrelated messages. Keep private details out of GitHub.
 - One agent per worktree: if the issue already has one, it is returned instead and the prompt isn't sent.
 - Fire and forget, except for `then`: you aren't told how that chat goes, so don't wait for it or report on its work. To change the task later, the user does it in that worktree's chat (the card here opens it), or asks here and you send it with follow_up_worktree, the one way to reach another chat.
 - The user stays in this chat. After all approved ready handoffs, briefly list issue numbers and branches and say the cards open those chats.
-- For an existing issue, asking for implementation is the go-ahead; don't ask for confirmation first.
 {after}
 {choice}"
         ),

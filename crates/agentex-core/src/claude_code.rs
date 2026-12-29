@@ -3212,9 +3212,9 @@ mod tests {
         local.engine_session = Some("cc-1".into());
         assert_eq!(local.local_news(false, false), None);
         // Refresh older handoff rules once, including chats that already
-        // know follow_up_worktree but still propose a single issue.
-        let sizing = "Keep small and medium tasks together";
-        for missing in ["follow_up_worktree", sizing] {
+        // know follow_up_worktree but still delegate existing issues immediately.
+        let workflow = "Discuss and plan before execution";
+        for missing in ["follow_up_worktree", workflow] {
             let mut old = Agent::new(local.provider.clone(), main_dir.clone());
             let rules = old.local_news(false, false).unwrap();
             old.record_prompt("go", &[]);

@@ -365,7 +365,13 @@ mod tests {
         assert_eq!(t["name"], "start_worktree");
         assert_eq!(t["description"], spec.description);
         assert_eq!(t["inputSchema"], spec.schema);
-        assert!(spec.description.contains("don't ask for confirmation"));
+        for rule in [
+            "Plan first, even for an existing issue",
+            "explicitly requests execution of the plan",
+            "Launch all authorized independent issues in parallel",
+        ] {
+            assert!(spec.description.contains(rule), "missing {rule:?}");
+        }
         for param in ["model", "effort"] {
             assert!(
                 t["inputSchema"]["properties"][param]["description"]
