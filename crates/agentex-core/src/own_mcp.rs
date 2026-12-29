@@ -323,7 +323,8 @@ impl Server {
                 }
                 line
             }
-            (None, Some(url)) => bare_url(url),
+            (None, Some(url)) if hide => bare_url(url),
+            (None, Some(url)) => url.to_string(),
             _ => "an unreadable definition".into(),
         };
         for (key, what) in [
@@ -386,11 +387,13 @@ impl Server {
             if shown != arg {
                 secrets.push(arg.into());
                 secrets.extend(arg.split_once('=').map(|(_, v)| v.to_string()));
+                secrets.extend(url_secrets(arg));
             }
             after_flag = flag;
         }
         if let Some(url) = url_of(d) {
             secrets.push(url.into());
+            secrets.extend(url_secrets(url));
         }
         secrets.retain(|s| s.len() >= 6);
         // The longest first, so none is cut by a shorter one inside it.
@@ -400,8 +403,25 @@ impl Server {
             out = out.replace(&s, "•••");
         }
         let line = out.lines().next().unwrap_or("").trim();
-        crate::provider::truncate(line, 200).to_string()
+        let line = crate::provider::truncate(line, 200);
+        line.trim_end_matches([' ', ':', '.', ',']).to_string()
     }
+}
+
+/// The password and the query's values of the URL in `text`.
+fn url_secrets(text: &str) -> Vec<String> {
+    let start = text
+        .find("://")
+        .map(|at| text[..at].rfind('=').map_or(0, |eq| eq + 1));
+    let Some(url) = start.and_then(|at| url::Url::parse(&text[at..]).ok()) else {
+        return Vec::new();
+    };
+    // As written, and decoded.
+    let raw = url.query().into_iter().flat_map(|q| q.split('&'));
+    raw.map(|p| p.split_once('=').map_or(p, |(_, v)| v).to_string())
+        .chain(url.query_pairs().map(|(_, v)| v.into_owned()))
+        .chain(url.password().map(String::from))
+        .collect()
 }
 
 fn strings(v: &Value) -> impl Iterator<Item = &str> {
@@ -810,7 +830,17 @@ pub fn codex(setup: &Setup, cwd: &Path, managed: &[String], read: &Value) -> Vec
             } else {
                 Scope::User
             };
-            let mut s = Server::new(Cli::Codex, name, scope, &source, merged.clone());
+            // Without the defaults Codex fills in: another version's would
+            // read as another definition.
+            let mut definition = merged.clone();
+            if let Some(d) = definition.as_object_mut() {
+                d.retain(|key, _| {
+                    in_layers
+                        .iter()
+                        .any(|l| !l["config"]["mcp_servers"][name][key].is_null())
+                });
+            }
+            let mut s = Server::new(Cli::Codex, name, scope, &source, definition);
             if merged["enabled"] == false {
                 s.access = Access::Disabled;
             }

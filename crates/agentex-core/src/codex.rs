@@ -780,11 +780,12 @@ impl Engine {
             "ready" => ServerStatus::Connected,
             "starting" => ServerStatus::Connecting,
             _ if params["failureReason"] == "reauthenticationRequired"
-                || error.contains("not logged in") =>
+                || error.contains("not logged in")
+                || error.contains("HTTP 401") =>
             {
                 ServerStatus::NeedsSignIn
             }
-            _ => ServerStatus::Failed(s.redact(error)),
+            _ => ServerStatus::Failed(s.redact(cause(error))),
         };
         self.own_news.extend(crate::own_mcp::trouble(s, &status));
         crate::own_mcp::note_status(s, &self.cwd, status);
@@ -939,6 +940,13 @@ impl Engine {
             }
         }
     }
+}
+
+/// What went wrong, in what Codex says of a server it couldn't start: that
+/// comes after the names of its own types.
+fn cause(error: &str) -> &str {
+    let error = error.split_once("] error: ").map_or(error, |(_, e)| e);
+    error.split(", when send ").next().unwrap_or(error)
 }
 
 /// Tracked metadata for an in-flight `fileChange` item so
@@ -2293,6 +2301,10 @@ impl Agent {
         if server != crate::bridge::SERVER && writes && self.local_read_only() {
             return cancel_elicitation(tx, crate::agent::LOCAL_MCP_REFUSAL);
         }
+        let destructive = meta["tool_annotations"]["destructiveHint"] == true;
+        if own_server && destructive && self.mode == Mode::Plan {
+            return cancel_elicitation(tx, crate::agent::PLAN_MCP_REFUSAL);
+        }
         if cancel.is_cancelled() {
             return cancel_elicitation(tx, "turn interrupted");
         }
@@ -2765,5 +2777,14 @@ mod tests {
             }))
         );
         assert_eq!(mcp_config(&BTreeMap::new(), None, &[]).0, None);
+    }
+
+    #[test]
+    fn a_servers_failure_is_told_without_codexs_types() {
+        let said = "MCP client for `x` failed to start: Send message error Transport \
+                    [codex_rmcp_client::A<B>] error: Client error: HTTP 500, when send \
+                    initialize request: Send message error Transport [A<B>] error: again";
+        assert_eq!(cause(said), "Client error: HTTP 500");
+        assert_eq!(cause("No such file"), "No such file");
     }
 }

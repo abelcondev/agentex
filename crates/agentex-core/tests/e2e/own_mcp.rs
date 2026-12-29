@@ -512,6 +512,7 @@ async fn their_tools_follow_the_chats_permissions() {
         // Antigravity, which doesn't say.
         for (local, tool) in [
             (false, "look"),
+            (false, "wipe"),
             (true, "look"),
             (true, "wipe"),
             (true, "read"),
@@ -547,7 +548,13 @@ async fn their_tools_follow_the_chats_permissions() {
                 let at = format!("{engine:?} {tool} local: {local} {mode:?}: {events:#?}");
                 let ran = events.iter().any(|e| e.starts_with("ok:"))
                     || codex_calls(dir).iter().any(|(m, _)| m == "simulated/run");
-                let refused = tool == "denied" || tool == "wipe" && engine != Engine::Antigravity;
+                // Claude Code asks in plan mode, as about agentex's servers.
+                let marked = match engine {
+                    Engine::Claude => local,
+                    Engine::Codex => local || mode == Mode::Plan,
+                    _ => false,
+                };
+                let refused = tool == "denied" || tool == "wipe" && marked;
                 // Codex's own questions take a card in Project chat too, but
                 // about a tool that only reads.
                 let asks = !local || engine == Engine::Codex && tool != "read";

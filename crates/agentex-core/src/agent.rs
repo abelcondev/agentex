@@ -484,6 +484,9 @@ pub const LOCAL_MCP_REFUSAL: &str = "Refused: this is Project chat, where change
      instead: start_worktree hands it an issue (file one first, once the user agrees, if there \
      is none).";
 
+pub(crate) const PLAN_MCP_REFUSAL: &str =
+    "Refused: plan mode does not allow MCP tools the server marks destructive.";
+
 /// Refusal of a tool whose server is still connecting.
 const LOCAL_MCP_UNKNOWN: &str = "Refused: this is Project chat, where changes are not made, and \
      this MCP tool's server hasn't said yet which of its tools write. It may be able to run \
@@ -2793,10 +2796,7 @@ impl Agent {
         };
         if self.mode == Mode::Plan {
             return match (mcp_destructive, kind) {
-                (Some(true), _) => Verdict::Deny(
-                    "Refused: plan mode does not allow MCP tools the server marks destructive."
-                        .into(),
-                ),
+                (Some(true), _) => Verdict::Deny(PLAN_MCP_REFUSAL.into()),
                 // Asked every time, even if allowed by a rule or for the session.
                 (Some(false), _) => forced,
                 (None, ToolKind::ReadOnly) => Verdict::Allow,

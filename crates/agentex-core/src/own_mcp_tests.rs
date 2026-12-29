@@ -171,6 +171,27 @@ fn approvals_are_for_one_definition_of_one_cli() {
 }
 
 #[test]
+fn a_default_of_codex_is_no_part_of_a_definition() {
+    let dir = Dir::new("codex");
+    let read = |filled: Value| {
+        let written = json!({ "command": "a", "tools": { "t": { "approval_mode": "approve" } } });
+        let mut merged = written.clone();
+        merged["tool_timeout_sec"] = filled;
+        json!({
+            "config": { "mcp_servers": { "s": merged } },
+            "layers": [{
+                "name": { "type": "project", "dotCodexFolder": "/p/.codex" },
+                "config": { "mcp_servers": { "s": written } },
+            }],
+        })
+    };
+    let of = |filled| codex(&dir.setup(), &dir.0, &[], &read(filled)).remove(0);
+    let s = of(json!(60));
+    assert_eq!(s.fingerprint(), of(json!(120)).fingerprint());
+    assert_eq!(s.summary(), "a · also sets tools");
+}
+
+#[test]
 fn secrets_stay_out_of_what_is_shown() {
     let d = json!({
         "command": "npx",
@@ -191,7 +212,12 @@ fn secrets_stay_out_of_what_is_shown() {
     let error = s.redact(&format!(
         "{error} https://user:pw@host.example/p?key=querysecret"
     ));
-    for secret in ["t0ken-value", "env-secret-1", "abcdef-secret"] {
+    for secret in [
+        "t0ken-value",
+        "env-secret-1",
+        "abcdef-secret",
+        "querysecret",
+    ] {
         assert!(!error.contains(secret), "{error}");
     }
     let http = json!({
@@ -204,7 +230,16 @@ fn secrets_stay_out_of_what_is_shown() {
         "https://h.example/mcp?… · headers: Authorization · also sets headersHelper"
     );
     assert_eq!(s.redact("401 for h-secret-9\nmore"), "401 for •••");
-    // The user approves a project's server by all it would run.
+    // The user approves a project's server by all it would run or send.
+    let url = "https://h.example/mcp?key=${API_KEY}";
+    let s = Server::new(
+        Cli::ClaudeCode,
+        "s",
+        Scope::Project,
+        Path::new("f"),
+        json!({ "type": "http", "url": url }),
+    );
+    assert_eq!(s.summary(), url);
     let s = Server::new(Cli::ClaudeCode, "s", Scope::Project, Path::new("f"), d);
     assert!(s.summary().contains("--token=t0ken-value"));
     assert!(!s.summary().contains("env-secret-1"));
