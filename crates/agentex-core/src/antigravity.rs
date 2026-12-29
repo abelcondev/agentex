@@ -551,8 +551,9 @@ pub struct Engine {
     /// The URL of agentex's own MCP server it was started with (see
     /// [`crate::bridge`]).
     bridge: Option<String>,
-    /// It runs without the user's own MCP servers.
-    isolated: bool,
+    /// It runs without the user's own MCP servers: its hold on the data
+    /// folder it uses then ([`crate::own_mcp::agy_data_without_servers`]).
+    isolated: Option<std::fs::File>,
     /// The mode it runs in now.
     mode: Mode,
     /// Its model and thinking level now.
@@ -581,13 +582,13 @@ impl Engine {
         cwd: &Path,
         mcp: BTreeMap<String, ServerConfig>,
         bridge: Option<String>,
-        data_dir: Option<PathBuf>,
+        data_dir: Option<(PathBuf, std::fs::File)>,
         resume: Option<&str>,
         append_prompt: &str,
     ) -> Result<(Self, bool)> {
         let program = self::program(program);
         let mut args = vec!["acp"];
-        let isolated = data_dir.is_some();
+        let (data_dir, isolated) = data_dir.unzip();
         let data_dir = data_dir.map(|d| d.to_string_lossy().into_owned());
         args.extend(data_dir.iter().flat_map(|d| ["--gemini-dir", d]));
         let mut client = acp::Client::spawn(program, &args, cwd, "Antigravity")
@@ -846,7 +847,10 @@ impl Agent {
             );
         }
         if let Some(e) = self.agy.as_mut()
-            && (e.client.exited() || e.mcp != mcp || e.bridge != bridge || e.isolated != isolated)
+            && (e.client.exited()
+                || e.mcp != mcp
+                || e.bridge != bridge
+                || e.isolated.is_some() != isolated)
         {
             // agentex doesn't know its background commands, so it can't wait
             // for them as it does for Claude Code's.

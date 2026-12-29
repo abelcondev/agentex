@@ -534,6 +534,7 @@ async fn their_tools_follow_the_chats_permissions() {
             (false, "read"),
             (false, "asked"),
             (false, "allowed"),
+            (true, "asked"),
         ] {
             for mode in [Mode::Default, Mode::Plan, Mode::Bypass] {
                 let lab = Lab::new(true);
@@ -582,7 +583,8 @@ async fn their_tools_follow_the_chats_permissions() {
                     (Engine::Codex, "allowed") => mode != Mode::Plan,
                     _ => false,
                 };
-                let asks = !local && !unasked;
+                let ruled = engine == Engine::Codex && tool == "asked";
+                let asks = !unasked && (!local || ruled);
                 let asks = asks && !refused && mode != Mode::Bypass;
                 assert_eq!(asked(&events), asks, "{at}");
                 assert_eq!(ran, !refused && !asks, "{at}");

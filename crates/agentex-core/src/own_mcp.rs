@@ -37,6 +37,10 @@ const RESERVED: [&str; 2] = [crate::bridge::SERVER, "claude-artifacts"];
 /// Where claude.ai serves the account's connectors, which agentex excludes.
 const CONNECTOR_HOST: &str = "mcp-proxy.anthropic.com";
 
+/// The largest configuration file that is read. Claude Code's own holds the
+/// history of every project.
+const MAX_CONFIG: u64 = 64 << 20;
+
 /// Folders in which Antigravity looks for a project's customizations.
 const AGY_ROOTS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
 
@@ -319,7 +323,8 @@ impl Server {
         if let Some(command) = d["command"].as_str() {
             shown.push("command");
             let mut line = command.to_string();
-            if strings(&d["args"]).count() == d["args"].as_array().map_or(0, Vec::len) {
+            let args = d["args"].as_array();
+            if d["args"].is_null() || args.is_some_and(|a| a.iter().all(Value::is_string)) {
                 shown.push("args");
                 let mut after_flag = false;
                 for arg in strings(&d["args"]) {
@@ -356,7 +361,8 @@ impl Server {
             let values: Vec<String> = values
                 .iter()
                 .map(|(name, v)| match whole {
-                    true => format!("{name}={}", shown_value(name, v)),
+                    true if hides_secret(name, v) => format!("{name}=•••"),
+                    true => format!("{name}={}", v.as_str().map_or(v.to_string(), String::from)),
                     false => name.clone(),
                 })
                 .collect();
@@ -370,7 +376,10 @@ impl Server {
             .flatten()
             .filter(|(k, v)| !shown.contains(&k.as_str()) && !v.is_null());
         if whole {
-            parts.extend(rest.map(|(k, v)| format!("{k}: {}", shown_value(k, v))));
+            parts.extend(rest.map(|(k, v)| match shown_value(k, v, false) {
+                Value::String(s) => format!("{k}: {s}"),
+                v => format!("{k}: {v}"),
+            }));
         } else {
             let rest: Vec<&str> = rest.map(|(k, _)| k.as_str()).collect();
             if !rest.is_empty() {
@@ -487,15 +496,54 @@ fn secret_name(s: &str) -> bool {
     .any(|w| s.contains(w))
 }
 
-/// A value of a project's definition, for its approval: a literal secret is
-/// hidden, but not a reference to one of the user's (`${NAME}`), which the
-/// server would get.
-fn shown_value(name: &str, v: &Value) -> String {
-    match v.as_str() {
-        Some(s) if secret_name(name) && !s.contains('$') => "•••".into(),
-        Some(s) => s.into(),
-        None => v.to_string(),
+/// Whether `v`, a value of a project's definition, is a literal secret by
+/// its name, and not a reference to one of the user's (`${NAME}`): that one
+/// is shown for the approval, as the server would get it.
+fn hides_secret(name: &str, v: &Value) -> bool {
+    secret_name(name) && !v.as_str().is_some_and(|s| s.contains('$'))
+}
+
+/// The value of another key of a project's definition, for its approval,
+/// without literal secrets. A key that names where a secret comes from
+/// (`bearer_token_env_var`, `env_http_headers`, `authProviderType`) holds a
+/// reference, and so does what is in it.
+fn shown_value(key: &str, v: &Value, reference: bool) -> Value {
+    let k = key.to_lowercase();
+    let reference = reference
+        || k != "env" && k.contains("env")
+        || ["type", "provider", "helper", "command", "file", "path"]
+            .iter()
+            .any(|end| k.ends_with(end));
+    match v {
+        Value::Object(m) => m
+            .iter()
+            .map(|(k, v)| (k.clone(), shown_value(k, v, reference)))
+            .collect::<Map<_, _>>()
+            .into(),
+        Value::Array(a) => a.iter().map(|v| shown_value(key, v, reference)).collect(),
+        Value::Null | Value::Bool(_) => v.clone(),
+        _ if !reference && hides_secret(key, v) => json!("•••"),
+        _ => v.clone(),
     }
+}
+
+/// The text of a configuration file, which may come from a checkout: only a
+/// regular file of a sane size, as a link can point at a device. `Err` if
+/// it is there but isn't one.
+fn config_text(path: &Path) -> std::result::Result<Option<String>, ()> {
+    use std::io::Read;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Ok(None);
+    };
+    if !meta.is_file() || meta.len() > MAX_CONFIG {
+        return Err(());
+    }
+    let mut bytes = Vec::new();
+    let file = std::fs::File::open(path).map_err(|_| ())?;
+    file.take(MAX_CONFIG)
+        .read_to_end(&mut bytes)
+        .map_err(|_| ())?;
+    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
 }
 
 /// Whether `s` reads as a token: a long run of letters and digits.
@@ -784,7 +832,7 @@ pub fn claude_code(setup: &Setup, cwd: &Path, managed: &[String]) -> Vec<Server>
     add(Scope::Local, &setup.claude_file, &project["mcpServers"]);
     for dir in folders(cwd) {
         let path = dir.join(".mcp.json");
-        if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Ok(Some(text)) = config_text(&path) {
             let v: Value = serde_json::from_str(&text).unwrap_or_default();
             add(Scope::Project, &path, &v["mcpServers"]);
         }
@@ -995,26 +1043,21 @@ fn children(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The folders a `plugins.json` registers that can be plugins: each entry
-/// and what is directly in it, whatever its filters say. Also outside the
-/// checkout: its guide allows that, though 1.6.5 loads none from there.
+/// and what is directly in it, whatever its filters say. Only inside the
+/// checkout: Antigravity (1.6.5) loads no others, though its guide names
+/// absolute paths and `~/`.
 fn agy_registered(file: &Path, dir: &Path, root: &Path, depth: u8, out: &mut Vec<PathBuf>) {
-    let Some(v) = std::fs::read_to_string(file)
-        .ok()
-        .and_then(|t| lenient_json(&t))
-    else {
+    let text = config_text(file).ok().flatten();
+    let Some(v) = text.and_then(|t| lenient_json(&t)) else {
         return;
     };
-    let folders = |path: &str| -> Vec<PathBuf> {
-        let home = path.strip_prefix("~/").zip(dirs::home_dir());
-        [
-            Some(dir.join(path)),
-            Some(root.join(path)),
-            home.map(|(rest, home)| home.join(rest)),
-        ]
-        .iter()
-        .flatten()
-        .filter_map(|p| std::fs::canonicalize(p).ok())
-        .collect()
+    let inside = |path: &str| -> Vec<PathBuf> {
+        let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        [dir.join(path), root.join(path)]
+            .iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .filter(|p| p.starts_with(&root))
+            .collect()
     };
     let paths = |key: &str| -> Vec<String> {
         v[key]
@@ -1025,7 +1068,7 @@ fn agy_registered(file: &Path, dir: &Path, root: &Path, depth: u8, out: &mut Vec
             .collect()
     };
     for path in paths("entries") {
-        for p in folders(&path) {
+        for p in inside(&path) {
             out.extend(children(&p));
             out.extend(children(&p.join("plugins")));
             out.push(p);
@@ -1033,7 +1076,7 @@ fn agy_registered(file: &Path, dir: &Path, root: &Path, depth: u8, out: &mut Vec
     }
     if depth < 5 {
         for path in paths("inherits") {
-            for p in folders(&path) {
+            for p in inside(&path) {
                 agy_registered(&p, dir, root, depth + 1, out);
             }
         }
@@ -1045,17 +1088,22 @@ fn agy_registered(file: &Path, dir: &Path, root: &Path, depth: u8, out: &mut Vec
 /// needs approval.
 fn agy_file(path: &Path, scope: Scope, plugin: Option<&str>, out: &mut Vec<Server>) {
     let cli = Cli::Antigravity;
-    let Ok(bytes) = std::fs::read(path) else {
-        return;
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    if text.trim().is_empty() {
-        return;
-    }
     let named = |name: &str| match plugin {
         Some(p) => format!("{p}:{name}"),
         None => name.to_string(),
     };
+    let text = match config_text(path) {
+        Ok(Some(text)) => text,
+        Ok(None) => return,
+        Err(()) => {
+            let mut s = Server::new(cli, &named("mcp_config.json"), scope, path, Value::Null);
+            s.access = Access::Blocked("The file can't be read.".into());
+            return out.push(s);
+        }
+    };
+    if text.trim().is_empty() {
+        return;
+    }
     let servers = lenient_json(&text).filter(Value::is_object);
     let Some(servers) = servers else {
         let mut s = Server::new(cli, &named("mcp_config.json"), scope, path, json!(text));
@@ -1164,13 +1212,21 @@ pub(crate) fn agy_isolated(setup: &Setup, servers: &[Server]) -> bool {
 /// an empty `mcp_config.json`. Made again at each start, so new entries are
 /// linked too, and what Antigravity wrote in place of a link goes to the
 /// real folder, where it would have written it.
-pub(crate) fn agy_data_without_servers(setup: &Setup) -> Result<PathBuf> {
+///
+/// Sessions share the folder: each holds the returned lock while it runs,
+/// and nothing is moved out from under one.
+pub(crate) fn agy_data_without_servers(setup: &Setup) -> Result<(PathBuf, std::fs::File)> {
     let dir = setup.data_dir.join("antigravity-without-mcp");
     let config = dir.join("config");
     std::fs::create_dir_all(&config)?;
     let real = &setup.gemini_dir;
-    take_back(&dir, real, "config");
-    take_back(&config, &real.join("config"), "mcp_config.json");
+    let lock = std::fs::File::create(dir.with_extension("lock"))?;
+    if lock.try_lock().is_ok() {
+        take_back(&dir, real, "config");
+        take_back(&config, &real.join("config"), "mcp_config.json");
+        lock.unlock()?;
+    }
+    lock.lock_shared()?;
     link_entries(real, &dir, "config")?;
     link_entries(&real.join("config"), &config, "mcp_config.json")?;
     let file = config.join("mcp_config.json");
@@ -1179,7 +1235,7 @@ pub(crate) fn agy_data_without_servers(setup: &Setup) -> Result<PathBuf> {
         std::fs::remove_file(&file)?;
     }
     std::fs::write(&file, "{\"mcpServers\":{}}\n")?;
-    Ok(dir)
+    Ok((dir, lock))
 }
 
 /// Moves what Antigravity wrote in `dir` instead of through a link to the
@@ -1364,15 +1420,17 @@ pub(crate) struct Gate {
 }
 
 impl Gate {
-    /// Whether `now` allows less than this.
-    pub(crate) fn narrowed(&self, now: &Self) -> bool {
-        let kept = |key: &str, hash: &String| {
-            now.approved
+    /// Whether it leaves out one of the servers that run (`own`).
+    pub(crate) fn leaves_out(&self, own: &[Server]) -> bool {
+        let approved = |s: &Server| {
+            let (key, hash) = (approval_key(s), s.fingerprint());
+            self.approved
                 .iter()
-                .any(|(k, hashes)| k == key && hashes.contains(hash))
+                .any(|(k, hashes)| *k == key && hashes.contains(&hash))
         };
-        let lost = |(key, hashes): &(String, Vec<String>)| hashes.iter().any(|h| !kept(key, h));
-        self.on && !now.on || self.approved.iter().any(lost)
+        own.iter()
+            .filter(|s| s.ready())
+            .any(|s| !self.on || s.scope == Scope::Project && !approved(s))
     }
 
     pub(crate) fn of(cli: Cli, setup: &Setup, cwd: &Path) -> Self {

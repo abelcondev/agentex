@@ -2084,6 +2084,9 @@ impl Agent {
                 engine.own_slow.entry(s.name.clone()).or_insert(now);
             }
             if status == Status::Connected {
+                if let Some(engine) = self.claude.as_mut() {
+                    engine.own_slow.remove(&s.name);
+                }
                 self.own_mcp_marked.insert(s.name.clone());
             }
             // It leaves out the hints that are false.

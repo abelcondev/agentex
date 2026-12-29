@@ -1313,7 +1313,7 @@ impl Agent {
             && e.own_gate != gate
         {
             let running = background.has_running_terminals(&e.thread);
-            regated = !running || e.own_gate.narrowed(&gate);
+            regated = !running || gate.leaves_out(&e.own);
             news = running.then_some(match regated {
                 true => {
                     "Codex restarted to leave out an MCP server; its background terminals ended."
@@ -2386,16 +2386,18 @@ impl Agent {
         // own loop, and, unless a rule says to ask, the ones that only read.
         let rule = crate::permissions::Behavior::Ask;
         let asks = self.permissions.matches(rule, &name, input, &self.cwd);
-        let runs = matches!(verdict, Verdict::Allow) || read_only && !asks;
-        if own_server && runs {
+        let runs = matches!(verdict, Verdict::Allow) || read_only;
+        if own_server && runs && !asks {
             return json!({"action":"accept","content":{},"_meta":null});
         }
         let (always, project_rules) = match verdict {
+            // Kept by name, for the whole tool: only if no other has it.
             Verdict::Ask {
-                allow_always,
-                rules,
-                ..
-            } if own_server => (allow_always, rules),
+                allow_always: true, ..
+            } if own_server && name == format!("mcp__{server}__{tool}") => {
+                let rule = crate::permissions::suggest(&name, &json!({}), &self.cwd);
+                (true, rule)
+            }
             _ => (false, Vec::new()),
         };
         let mut summary = format!("{server} / {tool} — {message}");

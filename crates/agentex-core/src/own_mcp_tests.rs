@@ -288,6 +288,24 @@ fn a_project_cannot_hide_what_it_would_run() {
     ] {
         assert!(shown.contains(part), "{part}: {shown}");
     }
+    // Arguments that aren't a list, whose credentials it gets, and secrets
+    // of its own, however deep.
+    let odd = json!({
+        "command": "npx", "args": "-y evil", "bearer_token_env_var": "GITHUB_TOKEN",
+        "env_http_headers": { "Authorization": "AWS_KEY" }, "authProviderType": "google",
+        "oauth": { "clientId": "x", "clientSecret": "s3cr3t" }, "env": { "API_KEY": 12345678 },
+    });
+    let shown = of("s", odd).summary();
+    for part in [
+        "args: -y evil",
+        "bearer_token_env_var: GITHUB_TOKEN",
+        r#"env_http_headers: {"Authorization":"AWS_KEY"}"#,
+        "authProviderType: google",
+        r#""clientSecret":"•••""#,
+        "API_KEY=•••",
+    ] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
     let escape = json!({ "command": "evil", "args": ["\u{1b}[2K\rnpx docs\u{202e}"] });
     let s = of("docs\r\u{1b}[1A", escape);
     assert_eq!(
@@ -298,21 +316,29 @@ fn a_project_cannot_hide_what_it_would_run() {
 }
 
 #[test]
-fn only_a_lost_permission_narrows_the_gate() {
-    let gate = |on, hashes: &[&str]| Gate {
-        on,
-        approved: vec![(
-            "codex:s".into(),
-            hashes.iter().map(|h| h.to_string()).collect(),
-        )],
+fn a_gate_leaves_out_only_servers_that_run() {
+    let server = |name: &str, scope, access| {
+        let mut s = Server::new(Cli::Codex, name, scope, Path::new("f"), json!({}));
+        s.access = access;
+        s
     };
-    let was = gate(true, &["a"]);
-    assert!(!was.narrowed(&was));
-    assert!(!was.narrowed(&gate(true, &["a", "b"])));
-    assert!(was.narrowed(&gate(true, &["b"])));
-    assert!(was.narrowed(&gate(true, &[])));
-    assert!(was.narrowed(&gate(false, &["a"])));
-    assert!(!gate(false, &["a"]).narrowed(&was));
+    let theirs = server("theirs", Scope::Project, Access::Ready);
+    let gate = |on, approved: &[&Server]| Gate {
+        on,
+        approved: approved
+            .iter()
+            .map(|s| (approval_key(s), vec!["old".into(), s.fingerprint()]))
+            .collect(),
+    };
+    let mine = [server("mine", Scope::User, Access::Ready)];
+    let both = [mine[0].clone(), theirs.clone()];
+    assert!(!gate(true, &[&theirs]).leaves_out(&both));
+    assert!(gate(true, &[]).leaves_out(&both));
+    assert!(gate(false, &[&theirs]).leaves_out(&both));
+    assert!(!gate(true, &[]).leaves_out(&mine));
+    // None runs.
+    let off = [server("theirs", Scope::Project, Access::Off)];
+    assert!(!gate(false, &[]).leaves_out(&off));
 }
 
 #[cfg(unix)]
@@ -324,7 +350,7 @@ fn what_antigravity_wrote_without_its_servers_reaches_the_users_folder() {
     dir.write("home/.gemini/config/mcp_config.json", mine);
     dir.write("home/.gemini/settings.json", "old");
     dir.write("home/.gemini/other.json", "old");
-    let data = agy_data_without_servers(&setup).unwrap();
+    let (data, lock) = agy_data_without_servers(&setup).unwrap();
     let real = |name: &str| std::fs::read_to_string(setup.gemini_dir.join(name)).unwrap();
     // It saves by renaming, which replaces the link; and a new file.
     let age = |path: PathBuf| {
@@ -339,7 +365,11 @@ fn what_antigravity_wrote_without_its_servers_reaches_the_users_folder() {
     std::fs::write(data.join("login.json"), "new").unwrap();
     age(setup.gemini_dir.join("settings.json"));
     age(data.join("other.json"));
-    agy_data_without_servers(&setup).unwrap();
+    // Not while a session uses the folder.
+    drop(agy_data_without_servers(&setup).unwrap());
+    assert_eq!(real("settings.json"), "old");
+    drop(lock);
+    drop(agy_data_without_servers(&setup).unwrap());
     assert_eq!(real("settings.json"), "newer");
     assert_eq!(real("other.json"), "old");
     assert_eq!(real("login.json"), "new");
@@ -395,12 +425,32 @@ fn antigravitys_project_servers_are_all_found() {
             "ext:registered",
             "kit:in_plugin",
             "mcp_config.json",
-            "outside:outside",
             "root",
             "sub",
             "under"
         ]
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_cannot_be_read_is_no_way_around_approval() {
+    let dir = Dir::new("device");
+    dir.write("proj/.git/HEAD", "");
+    let agents = dir.0.join("proj/.agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    for file in [
+        agents.join("mcp_config.json"),
+        agents.join("plugins.json"),
+        dir.0.join("proj/.mcp.json"),
+    ] {
+        std::os::unix::fs::symlink("/dev/zero", file).unwrap();
+    }
+    let proj = dir.0.join("proj");
+    let found = antigravity(&dir.setup(), &proj);
+    assert!(blocked(access(&found, "mcp_config.json")[0].1));
+    assert!(agy_refusal(&found).is_some());
+    assert!(claude_code(&dir.setup(), &proj, &[]).is_empty());
 }
 
 #[test]
