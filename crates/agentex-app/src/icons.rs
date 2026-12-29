@@ -134,6 +134,17 @@ const SVG_FONTS: [(&str, &[u8]); 2] = [
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        let logo: Option<&'static [u8]> = match path {
+            "providers/codex.svg" => Some(include_bytes!("../assets/providers/codex.svg")),
+            "providers/claude.svg" => Some(include_bytes!("../assets/providers/claude.svg")),
+            "providers/antigravity.svg" => {
+                Some(include_bytes!("../assets/providers/antigravity.svg"))
+            }
+            _ => None,
+        };
+        if let Some(bytes) = logo {
+            return Ok(Some(Cow::Borrowed(bytes)));
+        }
         if let Some((_, font)) = SVG_FONTS.iter().find(|(name, _)| *name == path) {
             return Ok(Some(Cow::Borrowed(font)));
         }
@@ -180,6 +191,19 @@ mod tests {
             let svg = AppAssets.load(&path).unwrap().expect(&path);
             let svg = String::from_utf8(svg.into_owned()).unwrap();
             assert!(svg.contains(r#"stroke-width="1.25""#), "{path}: {svg}");
+        }
+    }
+
+    #[test]
+    fn provider_assets_render_as_svg() {
+        let renderer = gpui_kit::SvgRenderer::new(std::sync::Arc::new(AppAssets));
+        for path in [
+            "providers/claude.svg",
+            "providers/codex.svg",
+            "providers/antigravity.svg",
+        ] {
+            let bytes = AppAssets.load(path).unwrap().expect(path);
+            renderer.render_single_frame(&bytes, 0.25).unwrap();
         }
     }
 }

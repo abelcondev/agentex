@@ -1380,12 +1380,8 @@ impl ProvidersPage {
     }
 }
 
-/// A provider's mark: a mono monogram, never a brand colour or logo.
 fn badge(name: &str, pal: &Palette) -> AnyElement {
-    let letters = crate::composer::provider_monogram(name);
-    crate::sidebar::provider_badge(name, px(22.), pal)
-        .debug_selector(move || format!("provider-monogram-{letters}"))
-        .into_any_element()
+    crate::sidebar::provider_badge(name, px(22.), pal, "provider").into_any_element()
 }
 
 fn plus_badge(pal: &Palette) -> AnyElement {
