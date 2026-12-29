@@ -32,6 +32,7 @@ use crate::claude_code::{Model, append};
 use crate::image::ImageSource;
 use crate::mcp::ServerConfig;
 use crate::message::{Block, Message, Role, Usage};
+use crate::own_mcp::{Server, Setup, Status as ServerStatus};
 use crate::tools::Todo;
 
 /// Fallback models offered for the engine until `model/list` discovers the
@@ -329,23 +330,35 @@ async fn check_account(client: &mut acp::Client) -> Result<()> {
 }
 
 /// Codex `config` overrides for agentex's MCP servers (including the local
-/// chat's [`crate::bridge`]).
-pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>, bridge: Option<&str>) -> Option<Value> {
-    if servers.is_empty() && bridge.is_none() {
-        return None;
-    }
-    let mut map = Map::new();
+/// chat's [`crate::bridge`]), and for the ones of its own (`own`): off if it
+/// may not run them, else asking about every call. Codex merges them into its configuration: a server of
+/// agentex's whose name it already has gets another, as the two definitions
+/// would be mixed. Also returns those names, with the ones they stand for.
+pub fn mcp_config(
+    servers: &BTreeMap<String, ServerConfig>,
+    bridge: Option<&str>,
+    own: &[Server],
+) -> (Option<Value>, BTreeMap<String, String>) {
+    let mut map = crate::own_mcp::codex_config(own);
+    let mut renamed = BTreeMap::new();
+    let ours: Vec<String> = servers
+        .keys()
+        .map(|n| crate::own_mcp::clean_name(n))
+        .collect();
+    let mut free = |name: String| -> String {
+        let mut free = name.clone();
+        let theirs = |n: &String| own.iter().any(|s| s.name == *n);
+        while theirs(&free) || free != name && (ours.contains(&free) || renamed.contains_key(&free))
+        {
+            free.push_str("_agentex");
+        }
+        if free != name {
+            renamed.insert(free.clone(), name);
+        }
+        free
+    };
     for (name, s) in servers {
-        let key: String = name
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
+        let key = free(crate::own_mcp::clean_name(name));
         let mut entry = json!({
             "command": s.command,
             "args": s.args,
@@ -356,9 +369,52 @@ pub fn mcp_config(servers: &BTreeMap<String, ServerConfig>, bridge: Option<&str>
         map.insert(key, entry);
     }
     if let Some(url) = bridge {
-        map.insert(crate::bridge::SERVER.into(), json!({ "url": url }));
+        map.insert(free(crate::bridge::SERVER.into()), json!({ "url": url }));
     }
-    Some(json!({ "mcp_servers": Value::Object(map) }))
+    let config = (!map.is_empty()).then(|| json!({ "mcp_servers": Value::Object(map) }));
+    (config, renamed)
+}
+
+/// Codex's configuration for `cwd`, by layer (`config/read`).
+async fn config_layers(client: &mut acp::Client, cwd: &Path) -> Result<Value> {
+    let params = json!({ "cwd": cwd, "includeLayers": true });
+    let read = client.call("config/read", params, START_TIMEOUT).await?;
+    if !read["layers"].is_array() {
+        return Err(anyhow!(
+            "this version doesn't say where its settings come from"
+        ));
+    }
+    Ok(read)
+}
+
+/// [`config_layers`] of a process of its own, which starts no MCP server.
+pub(crate) async fn read_config(base_url: &str, cwd: &Path) -> Result<Value> {
+    let mut client = acp::Client::spawn(program(base_url), &APP_SERVER_ARGS, cwd, "Codex")
+        .with_context(|| INSTALL_HINT.to_string())?;
+    let read = async {
+        handshake(&mut client, START_TIMEOUT).await?;
+        config_layers(&mut client, cwd).await
+    }
+    .await;
+    let _ = client.terminate().await;
+    read
+}
+
+/// The MCP servers Codex has of its own for `cwd`. One that can't list them
+/// (`None`) may still run when none is to be left off.
+async fn own_servers(
+    client: &mut acp::Client,
+    cwd: &Path,
+    setup: &Setup,
+    managed: &[String],
+) -> Result<Option<Vec<Server>>> {
+    match config_layers(client, cwd).await {
+        Ok(read) => Ok(Some(crate::own_mcp::codex(setup, cwd, managed, &read))),
+        Err(_) if setup.inherit.codex && !crate::own_mcp::codex_project_files(cwd) => Ok(None),
+        Err(e) => Err(e.context(
+            "Codex wasn't started: agentex can't tell which MCP servers it would run. Update Codex",
+        )),
+    }
 }
 
 /// Maps agentex's mode (and local read-only state) to Codex's `approvalPolicy`
@@ -595,6 +651,18 @@ pub struct Engine {
     mcp: BTreeMap<String, ServerConfig>,
     /// The URL of agentex's own MCP server it was started with.
     bridge: Option<String>,
+    /// The MCP servers of its own, and what decided which it may run: a
+    /// change restarts the process.
+    own: Vec<Server>,
+    /// It could list them.
+    own_known: bool,
+    own_gate: crate::own_mcp::Gate,
+    /// The names it knows agentex's servers by, when not theirs
+    /// ([`mcp_config`]).
+    renamed: BTreeMap<String, String>,
+    /// What to tell the user about them.
+    own_news: Vec<String>,
+    cwd: PathBuf,
     /// Codex's default model for this thread (from `thread/start` or `thread/resume`),
     /// needed when building `collaborationMode.settings.model`.
     default_model: Option<String>,
@@ -616,6 +684,9 @@ impl Engine {
         program: &str,
         cwd: &Path,
         mcp: BTreeMap<String, ServerConfig>,
+        setup: &Setup,
+        own_gate: crate::own_mcp::Gate,
+        managed: &[String],
         bridge: Option<String>,
         resume: Option<&str>,
         model: Option<&str>,
@@ -630,7 +701,10 @@ impl Engine {
         check_account(&mut client).await?;
 
         let (approval_policy, sandbox_mode) = thread_policy(mode, local_read_only);
-        let config = mcp_config(&mcp, bridge.as_deref());
+        let own = own_servers(&mut client, cwd, setup, managed).await?;
+        let own_known = own.is_some();
+        let own = own.unwrap_or_default();
+        let (config, renamed) = mcp_config(&mcp, bridge.as_deref(), &own);
         let mut base_params = json!({
             "cwd": cwd,
             "approvalPolicy": approval_policy,
@@ -684,6 +758,12 @@ impl Engine {
                 thread,
                 mcp,
                 bridge,
+                own,
+                own_known,
+                own_gate,
+                renamed,
+                own_news: Vec::new(),
+                cwd: cwd.to_path_buf(),
                 default_model,
                 in_plan_collab: mode == Mode::Plan,
                 last_total_usage: Usage::default(),
@@ -691,6 +771,34 @@ impl Engine {
             },
             resumed,
         ))
+    }
+
+    /// The name of the server Codex calls `name`: agentex's may have
+    /// another there ([`mcp_config`]).
+    fn server_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.renamed.get(name).map_or(name, String::as_str)
+    }
+
+    /// Takes in how one of its own MCP servers is doing.
+    fn own_server_status(&mut self, params: &Value) {
+        let name = params["name"].as_str().unwrap_or("");
+        let Some(s) = self.own.iter().find(|s| s.ready() && s.name == name) else {
+            return;
+        };
+        let error = params["error"].as_str().unwrap_or("");
+        let status = match params["status"].as_str().unwrap_or("") {
+            "ready" => ServerStatus::Connected,
+            "starting" => ServerStatus::Connecting,
+            _ if params["failureReason"] == "reauthenticationRequired"
+                || error.contains("not logged in")
+                || error.contains("HTTP 401") =>
+            {
+                ServerStatus::NeedsSignIn
+            }
+            _ => ServerStatus::Failed(s.redact(cause(error))),
+        };
+        self.own_news.extend(crate::own_mcp::trouble(s, &status));
+        crate::own_mcp::note_status(s, &self.cwd, status);
     }
 
     /// Sends a non-blocking `thread/backgroundTerminals/list` request if one is
@@ -825,6 +933,9 @@ impl Engine {
                 Incoming::Response { id, result } => {
                     self.handle_background_response(id, result, bg).await;
                 }
+                Incoming::Notification { method, params } if method == OWN_MCP_STATUS => {
+                    self.own_server_status(&params);
+                }
                 Incoming::Notification { method, params }
                     if method == "item/commandExecution/outputDelta"
                         && params["threadId"].as_str() == Some(self.thread.as_str()) =>
@@ -841,6 +952,13 @@ impl Engine {
     }
 }
 
+/// What went wrong, in what Codex says of a server it couldn't start: that
+/// comes after the names of its own types.
+fn cause(error: &str) -> &str {
+    let error = error.split_once("] error: ").map_or(error, |(_, e)| e);
+    error.split(", when send ").next().unwrap_or(error)
+}
+
 /// Tracked metadata for an in-flight `fileChange` item so
 /// `item/fileChange/requestApproval` can show its paths and unified diff.
 #[derive(Clone, Debug)]
@@ -852,6 +970,7 @@ struct FileChangeInfo {
 }
 
 const MCP_ELICITATION: &str = "mcpServer/elicitation/request";
+const OWN_MCP_STATUS: &str = "mcpServer/startupStatus/updated";
 
 // Codex treats JSON-RPC errors as declines and unqualified cancellations
 // as user cancellations. Preserve provenance when no decision was made.
@@ -969,6 +1088,7 @@ impl Agent {
                             return;
                         }
                         match method.as_str() {
+                            OWN_MCP_STATUS => engine.own_server_status(&params),
                             "item/commandExecution/outputDelta" => {
                                 if let (Some(id), Some(delta)) =
                                     (params["itemId"].as_str(), params["delta"].as_str())
@@ -1185,10 +1305,38 @@ impl Agent {
         self.sync_mode();
         let mcp = self.codex_mcp();
         let bridge = self.bridge_url();
+        let setup = self.own_mcp_setup();
+        let gate = crate::own_mcp::Gate::of(crate::own_mcp::Cli::Codex, &setup, &self.cwd);
+        let background = &self.codex_state.background;
+        // A restart ends its background terminals: one for a server it may
+        // run now waits for them, one for a server it may no longer doesn't.
+        let mut news = None;
+        let mut regated = false;
+        if let Some(e) = self.codex.as_mut()
+            && e.own_gate != gate
+        {
+            let running = background.has_running_terminals(&e.thread);
+            regated = !running || gate.leaves_out(e.own_known.then_some(&e.own));
+            news = running.then_some(match regated {
+                true => {
+                    "Codex restarted to leave out an MCP server; its background terminals ended."
+                }
+                false => {
+                    "The change to Codex's MCP servers applies when its background terminals end; stop them in Tasks to apply it now."
+                }
+            });
+        }
+        match news {
+            Some(news) if regated => {
+                let _ = tx.send(AgentEvent::Notice(news.into()));
+            }
+            news => self.tell_own_mcp(news.map(String::from), tx),
+        }
         let background = &self.codex_state.background;
         if let Some(e) = self.codex.as_mut()
             && (e.client.exited()
                 || e.mcp != mcp
+                || regated
                 // A restart ends its background terminals: start_worktree
                 // waits for them.
                 || (e.bridge != bridge && !background.has_running_terminals(&e.thread)))
@@ -1206,6 +1354,9 @@ impl Agent {
                 &self.provider.base_url,
                 &self.cwd,
                 mcp,
+                &setup,
+                gate,
+                &self.managed_mcp(),
                 bridge,
                 resume.as_deref(),
                 model,
@@ -1226,7 +1377,14 @@ impl Agent {
                     .flush_background_terminals(&self.codex_state.background)
                     .await;
             }
+            self.own_mcp_servers = engine.own.clone();
             self.codex = Some(engine);
+            self.tell_own_mcp(crate::own_mcp::waiting(&self.own_mcp_servers), tx);
+        }
+        // What came outside a turn.
+        let news = self.codex.as_mut().map(|e| std::mem::take(&mut e.own_news));
+        for news in news.into_iter().flatten() {
+            self.tell_own_mcp(Some(news), tx);
         }
         Ok(())
     }
@@ -1477,6 +1635,14 @@ impl Agent {
                     if let Some(tid) = params["threadId"].as_str()
                         && tid != thread
                     {
+                        continue;
+                    }
+                    if method == OWN_MCP_STATUS {
+                        let engine = self.codex.as_mut().expect("running");
+                        engine.own_server_status(&params);
+                        for news in std::mem::take(&mut engine.own_news) {
+                            self.tell_own_mcp(Some(news), tx);
+                        }
                         continue;
                     }
                     if matches!(method.as_str(), "item/started" | "item/completed")
@@ -1842,8 +2008,10 @@ impl Agent {
                 if !state.called.insert(id.clone()) {
                     return;
                 }
+                let server = item["server"].as_str().unwrap_or("");
+                let engine = self.codex.as_ref();
                 let raw_name = crate::mcp::tool_name(
-                    item["server"].as_str().unwrap_or(""),
+                    engine.map_or(server, |e| e.server_name(server)),
                     item["tool"].as_str().unwrap_or(""),
                 );
                 let name = crate::bridge::local_name(&raw_name).map_or(raw_name, String::from);
@@ -2122,7 +2290,8 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Value {
         use crate::agent::Verdict;
-        let thread = &self.codex.as_ref().expect("running").thread;
+        let engine = self.codex.as_ref().expect("running");
+        let thread = &engine.thread;
         // turnId is nullable when app-server cannot correlate an elicitation.
         if params["threadId"] != *thread
             || (!params["turnId"].is_null()
@@ -2132,7 +2301,9 @@ impl Agent {
         }
         let meta = &params["_meta"];
         let (Some(server), Some(tool), Some(message)) = (
-            params["serverName"].as_str(),
+            params["serverName"]
+                .as_str()
+                .map(|s| engine.server_name(s).to_string()),
             meta["tool_name"].as_str(),
             params["message"].as_str(),
         ) else {
@@ -2154,14 +2325,26 @@ impl Agent {
                 "unsupported elicitation; only empty tool approval forms are supported",
             );
         }
-        let name = crate::mcp::tool_name(server, tool);
+        let name = crate::mcp::tool_name(&server, tool);
         let input = &meta["tool_params"];
+        let own_server = engine
+            .own
+            .iter()
+            .any(|s| params["serverName"] == s.name.as_str());
+        let (read_only, writes) = crate::mcp::marks(&meta["tool_annotations"]);
         let mut modes = self.mode_cell.subscribe();
         self.sync_mode();
 
         let verdict = self.verdict(&name, input);
         if let Verdict::Deny(note) = verdict {
             return cancel_elicitation(tx, &note);
+        }
+        if server != crate::bridge::SERVER && writes && self.local_read_only() {
+            return cancel_elicitation(tx, crate::agent::LOCAL_MCP_REFUSAL);
+        }
+        let destructive = meta["tool_annotations"]["destructiveHint"] == true;
+        if own_server && destructive && self.mode == Mode::Plan {
+            return cancel_elicitation(tx, crate::agent::PLAN_MCP_REFUSAL);
         }
         if cancel.is_cancelled() {
             return cancel_elicitation(tx, "turn interrupted");
@@ -2201,18 +2384,40 @@ impl Agent {
         if let Some(answer) = full_access(self) {
             return answer;
         }
+        // Codex asks about every tool of its own servers so that the chat's
+        // rules decide. Unasked run the ones they allow, as in agentex's
+        // own loop, and, unless a rule says to ask, the ones that only read.
+        let rule = crate::permissions::Behavior::Ask;
+        let asks = self.permissions.matches(rule, &name, input, &self.cwd);
+        let runs = matches!(verdict, Verdict::Allow) || read_only;
+        if own_server && runs && !asks {
+            return json!({"action":"accept","content":{},"_meta":null});
+        }
+        let (always, project_rules) = match verdict {
+            // Kept by name, for the whole tool: only if no other has it.
+            Verdict::Ask {
+                allow_always: true, ..
+            } if own_server
+                && name == format!("mcp__{server}__{tool}")
+                && name.matches("__").count() == 2 =>
+            {
+                let rule = crate::permissions::suggest(&name, &json!({}), &self.cwd);
+                (true, rule)
+            }
+            _ => (false, Vec::new()),
+        };
         let mut summary = format!("{server} / {tool} — {message}");
         if !input.is_null() {
             summary.push_str(&format!(" {input}"));
         }
-        // In the other modes each challenge takes a one-time decision.
+        // For the other servers each challenge takes a one-time decision.
         let (reply, mut rx) = oneshot::channel();
         let _ = tx.send(AgentEvent::PermissionRequest {
-            tool: name,
+            tool: name.clone(),
             summary,
             diff: None,
-            allow_always: false,
-            project_rules: Vec::new(),
+            allow_always: always,
+            project_rules: project_rules.iter().map(ToString::to_string).collect(),
             reply,
         });
         loop {
@@ -2222,6 +2427,14 @@ impl Agent {
                 decision = &mut rx => return match decision {
                     Ok(Decision::Allow) => json!({"action":"accept","content":{},"_meta":null}),
                     Ok(Decision::Deny) => json!({"action":"decline","content":null,"_meta":null}),
+                    Ok(Decision::AllowAlways) if always => {
+                        self.always_allow.insert(name);
+                        json!({"action":"accept","content":{},"_meta":null})
+                    }
+                    Ok(Decision::AllowProject) if !project_rules.is_empty() => {
+                        self.allow_in_project(project_rules, tx);
+                        json!({"action":"accept","content":{},"_meta":null})
+                    }
                     Ok(Decision::AllowAlways | Decision::AllowProject) | Err(_) =>
                         cancel_elicitation(tx, "no valid one-time permission reply received"),
                 },
@@ -2618,7 +2831,7 @@ mod tests {
             },
         );
         assert_eq!(
-            mcp_config(&servers, Some("http://127.0.0.1:1/mcp/s")),
+            mcp_config(&servers, Some("http://127.0.0.1:1/mcp/s"), &[]).0,
             Some(json!({
                 "mcp_servers": {
                     "plugin_kit_db": {
@@ -2630,6 +2843,45 @@ mod tests {
                 }
             }))
         );
-        assert_eq!(mcp_config(&BTreeMap::new(), None), None);
+        assert_eq!(mcp_config(&BTreeMap::new(), None, &[]).0, None);
+    }
+
+    #[test]
+    fn a_renamed_server_takes_no_other_ones_name() {
+        let server = |arg: &str| ServerConfig {
+            command: "s".into(),
+            args: vec![arg.into()],
+            ..Default::default()
+        };
+        let servers = BTreeMap::from([
+            ("fs".to_string(), server("one")),
+            ("fs_agentex".to_string(), server("two")),
+        ]);
+        let theirs = json!({ "mcp_servers": { "fs": { "command": "theirs" } } });
+        let layer = json!({ "name": { "type": "user", "file": "c" }, "config": theirs });
+        let read = json!({ "config": theirs, "layers": [layer] });
+        let setup = Setup {
+            inherit: crate::own_mcp::Inherit::NONE,
+            claude_file: PathBuf::new(),
+            gemini_dir: PathBuf::new(),
+            data_dir: PathBuf::new(),
+        };
+        let own = crate::own_mcp::codex(&setup, Path::new("/"), &[], &read);
+        let (config, renamed) = mcp_config(&servers, None, &own);
+        let config = &config.unwrap()["mcp_servers"];
+        assert_eq!(config["fs"], json!({ "enabled": false }));
+        assert_eq!(config["fs_agentex"]["args"], json!(["two"]));
+        assert_eq!(config["fs_agentex_agentex"]["args"], json!(["one"]));
+        assert_eq!(renamed["fs_agentex_agentex"], "fs");
+        assert_eq!(renamed.len(), 1);
+    }
+
+    #[test]
+    fn a_servers_failure_is_told_without_codexs_types() {
+        let said = "MCP client for `x` failed to start: Send message error Transport \
+                    [codex_rmcp_client::A<B>] error: Client error: HTTP 500, when send \
+                    initialize request: Send message error Transport [A<B>] error: again";
+        assert_eq!(cause(said), "Client error: HTTP 500");
+        assert_eq!(cause("No such file"), "No such file");
     }
 }

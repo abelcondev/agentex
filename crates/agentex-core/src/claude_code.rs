@@ -44,6 +44,20 @@ pub const MODELS: [&str; 4] = ["default", "opus", "sonnet", "haiku"];
 /// as it may compact its context before it starts the prompt's turn.
 const SILENT_AFTER_RESULT: Duration = Duration::from_secs(30);
 
+/// How long a prompt waits for Claude Code to connect the user's own MCP
+/// servers. It reads nothing else meanwhile, and gives up on a server that
+/// doesn't answer after 30 s (its `MCP_TIMEOUT`).
+const OWN_MCP_WAIT: Duration = Duration::from_secs(45);
+
+/// A server that takes longer than this to connect or fail is slow.
+const SLOW_OWN_MCP: Duration = Duration::from_secs(5);
+
+/// How long until a slow one that failed is tried again.
+const SLOW_OWN_MCP_REST: Duration = Duration::from_secs(600);
+
+/// Keeps the claude.ai account's connectors out of every session.
+const NO_CONNECTORS: (&str, &str) = ("ENABLE_CLAUDEAI_MCP_SERVERS", "false");
+
 const SIGN_IN_HINT: &str =
     "Sign in to Claude Code in Settings › Providers, or run `claude auth login`.";
 
@@ -326,6 +340,7 @@ pub async fn list_models(base_url: &str) -> Result<Vec<Model>> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
     let mut child = tokio::process::Command::new(program)
         .args(args(&options, Mode::Default, None))
+        .env(NO_CONNECTORS.0, NO_CONNECTORS.1)
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -406,6 +421,21 @@ pub struct Engine {
     /// so it is also read between turns: Claude Code starts turns on its
     /// own (see [`Agent::claude_idle`]). Closed when the process ends.
     lines: mpsc::UnboundedReceiver<String>,
+    /// Lines read while waiting for something else, to be read first.
+    held: VecDeque<String>,
+    /// The user's own MCP servers it was told to run
+    /// ([`crate::own_mcp::claude_set`]).
+    own_set: Value,
+    /// The request that told it, until it answers: it reads no prompt
+    /// before.
+    own_pending: Option<String>,
+    /// The requests to try a server again, with its name, and since when the
+    /// first of them runs.
+    own_tries: Vec<(String, String)>,
+    own_since: std::time::Instant,
+    /// The servers that took long to fail, and when: they aren't tried again
+    /// for a while, as each try holds a prompt.
+    own_slow: HashMap<String, std::time::Instant>,
     /// The tail of what the process wrote to stderr, for error messages.
     stderr: std::sync::Arc<std::sync::Mutex<String>>,
     /// What it was started with; a change starts it again.
@@ -500,8 +530,8 @@ pub struct Options {
     pub effort: Option<String>,
     /// Added to Claude Code's system prompt (`--append-system-prompt`).
     pub append_prompt: Option<String>,
-    /// agentex's MCP servers (the config's and the plugins'), the only ones
-    /// it runs.
+    /// agentex's MCP servers (the config's and the plugins'). The user's own
+    /// go over stdin instead ([`crate::own_mcp`]).
     pub mcp_servers: BTreeMap<String, ServerConfig>,
     /// The URL of agentex's own MCP server ([`crate::bridge`]), in the
     /// project's local chat.
@@ -556,7 +586,7 @@ pub fn claude_tool(name: &str) -> Option<&'static str> {
 /// The command line `claude` is started with. Claude Code starts clean: no
 /// settings files (so none of the user's plugins, hooks, permission rules
 /// or MCP servers), only agentex's rules for artifacts, and only the MCP
-/// servers agentex passes. Its login and
+/// servers agentex passes, here or later over stdin. Its login and
 /// built-in tools stay, and so does the project's CLAUDE.md.
 pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = [
@@ -635,6 +665,7 @@ impl Engine {
             tokio::process::Command::new(program)
                 .args(args(&options, mode, resume))
                 .env(crate::artifacts::ENV.0, crate::artifacts::ENV.1)
+                .env(NO_CONNECTORS.0, NO_CONNECTORS.1)
                 .current_dir(cwd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -675,6 +706,12 @@ impl Engine {
             child,
             stdin,
             lines,
+            held: VecDeque::new(),
+            own_set: json!({}),
+            own_pending: None,
+            own_since: std::time::Instant::now(),
+            own_tries: Vec::new(),
+            own_slow: HashMap::new(),
             stderr,
             options,
             mode,
@@ -694,6 +731,14 @@ impl Engine {
         };
         engine.request(json!({ "subtype": "initialize" })).await?;
         Ok(engine)
+    }
+
+    /// The next line it wrote; `None` when it ended. Cancel safe.
+    async fn next_line(&mut self) -> Option<String> {
+        match self.held.pop_front() {
+            Some(line) => Some(line),
+            None => self.lines.recv().await,
+        }
     }
 
     async fn write(&mut self, msg: &Value) -> Result<()> {
@@ -1894,6 +1939,172 @@ impl Agent {
         Ok(self.claude.as_mut().expect("started above"))
     }
 
+    /// Has the process run the user's own MCP servers it may
+    /// ([`crate::own_mcp::claude_code`]), when they are not the ones it has,
+    /// and waits until it tried to connect them. Over stdin: their
+    /// definitions can hold secrets, which arguments would show to every
+    /// process.
+    async fn claude_own_servers(
+        &mut self,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let setup = self.own_mcp_setup();
+        let servers = match setup.inherit.claude_code {
+            true => crate::own_mcp::claude_code(&setup, &self.cwd, &self.managed_mcp()),
+            false => Vec::new(),
+        };
+        self.tell_own_mcp(crate::own_mcp::waiting(&servers), tx);
+        let set = crate::own_mcp::claude_set(&servers);
+        self.own_mcp_servers = servers;
+        let engine = self.claude.as_mut().expect("started");
+        if engine.own_set != set {
+            let request = json!({ "subtype": "mcp_set_servers", "servers": set });
+            engine.own_pending = Some(engine.request(request).await?);
+            engine.own_set = set;
+            engine.own_slow.clear();
+        } else if engine.own_pending.is_none() && set != json!({}) {
+            // The user may have signed in, or started it, meanwhile. One
+            // that doesn't answer would hold every prompt: seldom.
+            engine
+                .own_slow
+                .retain(|_, at| at.elapsed() < SLOW_OWN_MCP_REST);
+            let slow = &engine.own_slow;
+            let down = self.own_mcp_servers.iter().filter(|s| {
+                use crate::own_mcp::Status::{Failed, NeedsSignIn};
+                !slow.contains_key(&s.name)
+                    && s.ready()
+                    && matches!(
+                        crate::own_mcp::status(s, &self.cwd),
+                        Some(Failed(_) | NeedsSignIn)
+                    )
+            });
+            let down: Vec<String> = down.map(|s| s.name.clone()).collect();
+            for name in down {
+                let request = json!({ "subtype": "mcp_reconnect", "serverName": name });
+                let id = engine.request(request).await?;
+                engine.own_tries.push((id, name));
+            }
+            engine.own_since = std::time::Instant::now();
+            // How they are doing now, for Settings and the notices.
+            engine.request(json!({ "subtype": "mcp_status" })).await?;
+        }
+        let deadline = tokio::time::Instant::now() + OWN_MCP_WAIT;
+        let mut other = VecDeque::new();
+        while let Some(engine) = self.claude.as_mut()
+            && let Some(id) = engine.own_pending.clone()
+        {
+            let line = tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+                line = engine.next_line() => line,
+            };
+            // It ended: the prompt says why.
+            let Some(line) = line else { break };
+            match serde_json::from_str::<Value>(&line) {
+                Ok(msg) if msg["response"]["request_id"] == id.as_str() => {
+                    self.claude_own_answer(&msg["response"], tx).await?;
+                }
+                _ => other.push_back(line),
+            }
+        }
+        if let Some(engine) = self.claude.as_mut() {
+            // Before what it didn't get to read again.
+            other.append(&mut engine.held);
+            engine.held = other;
+        }
+        Ok(())
+    }
+
+    /// Takes in an answer about the user's own MCP servers: that they were
+    /// set, after which it asks how each is doing, or how they are.
+    async fn claude_own_answer(
+        &mut self,
+        r: &Value,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) -> Result<()> {
+        use crate::own_mcp::Status;
+        let Some(engine) = self.claude.as_mut() else {
+            return Ok(());
+        };
+        if engine.own_pending.is_some() && r["request_id"].as_str() == engine.own_pending.as_deref()
+        {
+            engine.own_pending = None;
+            if r["subtype"] == "error" {
+                self.tell_own_mcp(
+                    Some(
+                        "This version of Claude Code can't be given your own MCP servers: update it to use them."
+                            .into(),
+                    ),
+                    tx,
+                );
+            } else {
+                engine.request(json!({ "subtype": "mcp_status" })).await?;
+            }
+            return Ok(());
+        }
+        // They are tried one after the other.
+        let tried = engine
+            .own_tries
+            .iter()
+            .position(|(id, _)| r["request_id"] == id.as_str());
+        if let Some(at) = tried {
+            let (_, name) = engine.own_tries.remove(at);
+            let now = std::time::Instant::now();
+            if now - engine.own_since > SLOW_OWN_MCP {
+                engine.own_slow.insert(name, now);
+            }
+            engine.own_since = now;
+            return Ok(());
+        }
+        let Some(list) = r["response"]["mcpServers"].as_array() else {
+            return Ok(());
+        };
+        self.own_mcp_writes.clear();
+        self.own_mcp_marked.clear();
+        for said in list {
+            let Some(s) = self
+                .own_mcp_servers
+                .iter()
+                .find(|s| s.ready() && Some(s.name.as_str()) == said["name"].as_str())
+                .cloned()
+            else {
+                continue;
+            };
+            let status = match said["status"].as_str().unwrap_or("") {
+                "connected" => Status::Connected,
+                "needs-auth" => Status::NeedsSignIn,
+                "pending" => Status::Connecting,
+                _ => Status::Failed(s.redact(said["error"].as_str().unwrap_or(""))),
+            };
+            if let (Status::Failed(e), Some(engine)) = (&status, self.claude.as_mut())
+                && e.contains("timed out")
+            {
+                let now = std::time::Instant::now();
+                engine.own_slow.entry(s.name.clone()).or_insert(now);
+            }
+            if status == Status::Connected {
+                if let Some(engine) = self.claude.as_mut() {
+                    engine.own_slow.remove(&s.name);
+                }
+                self.own_mcp_marked.insert(s.name.clone());
+            }
+            // It leaves out the hints that are false.
+            for tool in said["tools"].as_array().into_iter().flatten() {
+                let hint = &tool["annotations"];
+                if hint["destructive"] == true && hint["readOnly"] != true {
+                    self.own_mcp_writes.insert(crate::mcp::tool_name(
+                        &s.name,
+                        tool["name"].as_str().unwrap_or(""),
+                    ));
+                }
+            }
+            self.tell_own_mcp(crate::own_mcp::trouble(&s, &status), tx);
+            crate::own_mcp::note_status(&s, &self.cwd, status);
+        }
+        Ok(())
+    }
+
     /// The mode Claude Code runs in for the session's: the same, except
     /// that Full access runs as `default`, and so does Accept edits in the
     /// project's local chat ([`Agent::local_read_only`]). In
@@ -1987,6 +2198,10 @@ impl Agent {
         }
         self.ensure_bridge(tx).await;
         self.claude_engine().await?;
+        // A process that can't open the conversation ends before the prompt.
+        if self.claude_own_servers(tx, cancel).await.is_err() {
+            return Err(self.claude_stopped().await);
+        }
         if cancel.is_cancelled() {
             return Ok(false);
         }
@@ -2043,7 +2258,10 @@ impl Agent {
             .chain(browser.clone())
             .collect::<Vec<_>>()
             .join("\n\n");
-        engine.write(&user_message(&sent, images, &uuid)).await?;
+        let message = user_message(&sent, images, &uuid);
+        if engine.write(&message).await.is_err() {
+            return Err(self.claude_stopped().await);
+        }
         if record {
             self.record_prompt(text, images);
             self.record_reminder(local);
@@ -2118,7 +2336,7 @@ impl Agent {
                         .request(json!({ "subtype": "stop_task", "task_id": id }))
                         .await;
                 }
-                line = engine.lines.recv() => {
+                line = engine.next_line() => {
                     if line.is_none() {
                         self.claude = None;
                         self.claude_state.background.clear();
@@ -2281,28 +2499,11 @@ impl Agent {
                     mode_changed = true;
                     continue;
                 }
-                line = engine.lines.recv() => line,
+                line = engine.next_line() => line,
             };
             let line = match line {
                 Some(l) => l,
-                None => {
-                    let engine = self.claude.take().expect("started above");
-                    let mut engine = engine;
-                    self.claude_state.background.clear();
-                    let status = engine.child.0.wait().await.ok();
-                    let tail = engine.stderr_tail();
-                    let mut msg = "Claude Code stopped".to_string();
-                    if let Some(s) = status {
-                        msg.push_str(&format!(" ({s})"));
-                    }
-                    if !tail.is_empty() {
-                        msg.push_str(&format!(": {tail}"));
-                    }
-                    if tail.contains("login") || tail.contains("auth") {
-                        msg.push_str(&format!("\n{INSTALL_HINT}"));
-                    }
-                    return Err(anyhow!(msg));
-                }
+                None => return Err(self.claude_stopped().await),
             };
             if let Some(e) = self.claude.as_mut()
                 && e.ended.is_none()
@@ -2314,6 +2515,28 @@ impl Agent {
             };
             first = Some(msg);
         }
+    }
+
+    /// Drops the process, which ended, and says why it did.
+    async fn claude_stopped(&mut self) -> anyhow::Error {
+        self.claude_state.background.clear();
+        let mut msg = "Claude Code stopped".to_string();
+        let Some(mut engine) = self.claude.take() else {
+            return anyhow!(msg);
+        };
+        // It closed its input or output: it is ending, if it hasn't yet.
+        let ended = tokio::time::timeout(Duration::from_secs(5), engine.child.0.wait());
+        if let Ok(Ok(status)) = ended.await {
+            msg.push_str(&format!(" ({status})"));
+        }
+        let tail = engine.stderr_tail();
+        if !tail.is_empty() {
+            msg.push_str(&format!(": {tail}"));
+        }
+        if tail.contains("login") || tail.contains("auth") {
+            msg.push_str(&format!("\n{INSTALL_HINT}"));
+        }
+        anyhow!(msg)
     }
 
     /// Writes the guides waiting to Claude Code, as user messages: it takes
@@ -2474,6 +2697,7 @@ impl Agent {
                 // The `initialize` answer lists the models, with the names
                 // Claude Code shows for them.
                 remember_models(&parse_models(&r["response"]["models"]));
+                self.claude_own_answer(r, tx).await?;
                 self.claude_queue_answer(r, tx).await?;
             }
             "system" if msg["subtype"] == "init" => {

@@ -7252,6 +7252,8 @@ mod engine_behavior;
 mod full_access;
 #[path = "e2e/guides.rs"]
 mod guides;
+#[path = "e2e/own_mcp.rs"]
+mod own_mcp;
 #[path = "e2e/processes.rs"]
 mod processes;
 

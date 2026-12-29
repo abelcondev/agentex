@@ -495,7 +495,13 @@ async fn run() -> Result<()> {
                         switch(l.trim(), &session).await;
                         continue;
                     }
-                    Some(l) if l.trim() == "/mcp" => {
+                    Some(l) if is_command(&l, "/mcp") => {
+                        if let Some(name) = l.trim()["/mcp".len()..].trim().strip_prefix("approve")
+                        {
+                            own_servers(&session, &mcp, &cwd, Some(name.trim()), &mut stdin)
+                                .await?;
+                            continue;
+                        }
                         match &mcp {
                             None => println!("{DIM}no MCP servers configured{RESET}"),
                             Some(m) => {
@@ -504,6 +510,7 @@ async fn run() -> Result<()> {
                                 }
                             }
                         }
+                        own_servers(&session, &mcp, &cwd, None, &mut stdin).await?;
                         continue;
                     }
                     Some(l) if is_command(&l, "/compact") => {
@@ -681,6 +688,76 @@ async fn resume_session(
     let provider = slash::resumed_provider(&config, &saved, &current);
     print_recap(&saved);
     equip(Agent::resume(saved, provider), &config, mcp)
+}
+
+/// `/mcp` on a CLI engine: lists its own MCP servers, or shows what the
+/// project's `approve` runs and asks whether it may.
+async fn own_servers(
+    session: &SessionHandle,
+    mcp: &Option<Arc<Mcp>>,
+    cwd: &std::path::Path,
+    approve: Option<&str>,
+    stdin: &mut Input,
+) -> Result<()> {
+    use agentex_core::own_mcp::{Access, Approvals, Cli, Scope, Setup, list, managed_names};
+    let (reply, rx) = tokio::sync::oneshot::channel();
+    session.send(Command::Current(reply));
+    let Some((cli, provider)) = rx.await.ok().and_then(|(_, p)| Some((Cli::of(p.api)?, p))) else {
+        if approve.is_some() {
+            println!("{DIM}this provider has no MCP servers of its own{RESET}");
+        }
+        return Ok(());
+    };
+    let setup = Setup::load();
+    let managed = managed_names(mcp.iter().flat_map(|m| m.configs().keys()));
+    let servers = match list(cli, &setup, &provider.base_url, cwd, &managed).await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{RED}{e:#}{RESET}");
+            return Ok(());
+        }
+    };
+    let Some(name) = approve else {
+        if !servers.is_empty() {
+            println!("{DIM}{}'s own:{RESET}", cli.label());
+        }
+        for s in &servers {
+            println!(
+                "{DIM}{} ({}): {} · {}{RESET}",
+                s.label(),
+                s.scope.label(),
+                s.state(cwd),
+                s.summary()
+            );
+        }
+        return Ok(());
+    };
+    let mut found = false;
+    for s in servers.iter().filter(|s| {
+        s.name == name
+            && s.scope == Scope::Project
+            && matches!(s.access, Access::NeedsApproval { .. })
+    }) {
+        found = true;
+        println!("{CYAN}? this project's {name}, from {:?}:{RESET}", s.source);
+        println!("  {}", s.summary());
+        print!("{CYAN}let {} run it? [y]es / [n]o:{RESET} ", cli.label());
+        std::io::stdout().flush()?;
+        // No input, or anything but yes: it stays off.
+        let answer = stdin.next_line().await?.unwrap_or_default();
+        if !matches!(answer.trim(), "y" | "yes") {
+            println!("{DIM}not approved{RESET}");
+            continue;
+        }
+        match Approvals::approve(&setup, cwd, s) {
+            Ok(()) => println!("{DIM}approved {name}{RESET}"),
+            Err(e) => eprintln!("{RED}{e:#}{RESET}"),
+        }
+    }
+    if !found {
+        println!("{DIM}no server of this project named '{name}' waits for approval{RESET}");
+    }
+    Ok(())
 }
 
 /// Whether `line` is `name`, alone or followed by arguments.

@@ -2,7 +2,7 @@
 """A stand-in for `agy acp` (the Agent Client Protocol over stdio), for tests.
 
 Every request and notification it gets is appended to `calls.jsonl` in its
-working directory. Sessions are `s1`, `s2`…; `session/load` of `gone` fails,
+working directory, and the arguments of each start to `starts.log`. Sessions are `s1`, `s2`…; `session/load` of `gone` fails,
 and a `signed-out` file makes `session/new` fail as the real CLI does when
 nobody ran `agy login`.
 
@@ -16,6 +16,7 @@ What a prompt does depends on its text:
 - `push`: a destructive `git push --force origin main`, asking first.
 - `run:<command>`: that command, asking first (nothing runs).
 - `edit`: an `edit_file` of `notes.txt`, asking first.
+- `mcp:<server> <tool>`: that tool of an MCP server, asking first.
 - `steps`: an `edit`, then, at each `<system-reminder>`, the next step: another
   `edit`, then `ls`. A refused call ends the prompt, as in the real CLI.
 - `stubborn`: an `edit`, and another at every `<system-reminder>`.
@@ -30,6 +31,10 @@ sessions = 0
 mode = "default"
 model = "gemini-4-neon"
 level = "high"
+
+
+with open("starts.log", "a") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
 
 
 def log(msg):
@@ -108,6 +113,17 @@ def edit(sid, n):
     update(sid, done)
 
 
+def mcp_call(sid, n, server, tool):
+    call = {"sessionUpdate": "tool_call", "toolCallId": "c%d" % n, "name": "call_mcp_tool",
+            "kind": "execute", "title": "MCP Tool " + tool, "status": "in_progress",
+            "rawInput": {"ServerName": server, "ToolName": tool, "Arguments": {}}}
+    update(sid, call)
+    ok = ask(sid, dict(call, status="pending"))
+    done = dict(call, sessionUpdate="tool_call_update", status="completed" if ok else "failed")
+    done["rawOutput"] = "ran" if ok else "user denied permission"
+    update(sid, done)
+
+
 def answer(rid, reason="end_turn"):
     send({"id": rid, "result": {"stopReason": reason, "usage": {
         "inputTokens": 10, "outputTokens": 5, "cachedReadTokens": 90, "cachedWriteTokens": 0}}})
@@ -177,6 +193,9 @@ while True:
             answer(rid)
         elif text.startswith("run:"):
             command(sid, turns, text.splitlines()[0][4:])
+            answer(rid)
+        elif text.startswith("mcp:"):
+            mcp_call(sid, turns, *text.splitlines()[0][4:].split(" "))
             answer(rid)
         elif text.startswith("push"):
             command(sid, turns, "git push --force origin main")

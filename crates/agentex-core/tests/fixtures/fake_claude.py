@@ -14,8 +14,12 @@ it (nothing runs). One that starts with "tool:" calls the tool named after it,
 with the JSON input that follows, and asks only if `--settings` has an ask rule
 for it. A message that comes during a call
 joins the turn after its result. The messages it gets go to `prompts.log`,
-the arguments of each start to `starts.log`, and what turns artifacts on to
-`artifact_env.txt`.
+the arguments of each start to `starts.log`, what turns artifacts on to
+`artifact_env.txt`, what keeps claude.ai's connectors out to
+`connectors_env.txt`, and the control requests about MCP servers to `mcp.log`.
+Their status is that of `mcp_status.json`, by name; an `old-cli` file makes it
+a CLI that can't be given servers, and a `no-conversation` file one that ends
+at once. MCP tools of theirs ask.
 """
 import json
 import os
@@ -33,6 +37,11 @@ with open("starts.log", "a") as f:
     f.write(json.dumps(args) + "\n")
 with open("artifact_env.txt", "w") as f:
     f.write(os.environ.get("CLAUDE_CODE_ARTIFACT", ""))
+with open("connectors_env.txt", "w") as f:
+    f.write(os.environ.get("ENABLE_CLAUDEAI_MCP_SERVERS", ""))
+if os.path.exists("no-conversation"):
+    sys.exit("No conversation found")
+own_servers = {}
 if "--resume" in args:
     with open("resumed.txt", "w") as f:
         f.write(args[args.index("--resume") + 1])
@@ -58,10 +67,35 @@ def control_response(request_id, response=None, error=None):
     send({"type": "control_response", "response": body})
 
 
+def on_mcp(req, rid):
+    global own_servers
+    with open("mcp.log", "a") as f:
+        f.write(json.dumps(req) + "\n")
+    if req["subtype"] == "mcp_set_servers":
+        if os.path.exists("old-cli"):
+            control_response(rid, error="Unsupported control request subtype: mcp_set_servers")
+            return
+        own_servers = req["servers"]
+        control_response(rid, {"added": list(own_servers), "removed": [], "errors": {}})
+    elif req["subtype"] == "mcp_status":
+        said = {}
+        if os.path.exists("mcp_status.json"):
+            with open("mcp_status.json") as f:
+                said = json.load(f)
+        control_response(rid, {"mcpServers": [
+            dict({"name": n, "status": "connected", "tools": []}, **said.get(n, {}))
+            for n in own_servers]})
+    else:
+        control_response(rid)
+
+
 def on_control(msg):
     global mode
     req = msg["request"]
     rid = msg["request_id"]
+    if req.get("subtype", "").startswith("mcp_"):
+        on_mcp(req, rid)
+        return
     if req.get("subtype") == "set_permission_mode":
         if req["mode"] == "bypassPermissions" and not bypass_ok:
             control_response(rid, error="Cannot set permission mode to bypassPermissions "
@@ -138,6 +172,7 @@ def named_call(key, name, tool_input):
     settings = json.loads(args[args.index("--settings") + 1]) if "--settings" in args else {}
     rules = settings.get("permissions", {}).get("ask", [])
     asks = any(name == r or name.startswith(r + "__") for r in rules)
+    asks = asks or any(name.startswith(f"mcp__{s}__") for s in own_servers)
     tool_call(key, name, tool_input, () if asks else (mode,))
 
 

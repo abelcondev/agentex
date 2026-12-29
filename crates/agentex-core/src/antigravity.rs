@@ -790,6 +790,21 @@ impl Agent {
         }
     }
 
+    /// [`translate`], with agentex's servers under their own names
+    /// ([`crate::own_mcp::agy_managed_name`]).
+    fn agy_call(&self, raw: &str, input: &Value) -> (String, Value) {
+        if let Some(shown) = input["ServerName"].as_str() {
+            let name =
+                crate::own_mcp::agy_managed_name(shown, &self.managed_mcp(), &self.own_mcp_servers);
+            if name != shown {
+                let mut input = input.clone();
+                input["ServerName"] = json!(name);
+                return translate(raw, &input);
+            }
+        }
+        translate(raw, input)
+    }
+
     /// agentex's MCP servers, the ones Antigravity gets.
     fn agy_mcp(&self) -> BTreeMap<String, ServerConfig> {
         self.mcp
@@ -805,6 +820,13 @@ impl Agent {
         self.sync_mode();
         let mcp = self.agy_mcp();
         let bridge = self.bridge_url();
+        // Before each prompt: it reads the project's files again.
+        let setup = self.own_mcp_setup();
+        self.own_mcp_servers = crate::own_mcp::antigravity(&setup, &self.cwd);
+        if let Some(why) = crate::own_mcp::agy_refusal(&self.own_mcp_servers) {
+            self.agy = None;
+            return Err(anyhow!(why));
+        }
         if let Some(e) = self.agy.as_mut()
             && (e.client.exited() || e.mcp != mcp || e.bridge != bridge)
         {
@@ -1119,7 +1141,7 @@ impl Agent {
                         return;
                     };
                     state.called.insert(id.clone());
-                    let (name, input) = translate(raw, &update["rawInput"]);
+                    let (name, input) = self.agy_call(raw, &update["rawInput"]);
                     let _ = tx.send(AgentEvent::ToolCall {
                         id: id.clone(),
                         summary: crate::tools::summarize_in(&name, &input, &self.cwd),
@@ -1247,7 +1269,7 @@ impl Agent {
             .as_str()
             .or_else(|| call["title"].as_str())
             .unwrap_or("tool");
-        let (name, input) = translate(raw, &call["rawInput"]);
+        let (name, input) = self.agy_call(raw, &call["rawInput"]);
         // Subscribed before the sync, so no switch falls in between.
         let mut modes = self.mode_cell.subscribe();
         self.sync_mode();
