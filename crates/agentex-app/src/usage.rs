@@ -159,14 +159,17 @@ fn reset_line(w: &Limit, now: u64) -> Option<String> {
     })
 }
 
-/// How fresh a subscription's figures are.
-fn read_line(state: &State) -> String {
-    let read = (!state.windows.is_empty()).then(|| local_time(state.read_at));
-    match (&state.error, read) {
-        (None, Some(at)) => format!("Read {at}"),
-        (None, None) => "Not read yet".into(),
-        (Some(e), Some(at)) => format!("Out of date, last read {at}: {}", one_line(e)),
-        (Some(e), None) => format!("Could not be read: {}", one_line(e)),
+/// Only missing or stale readings need a status line.
+fn read_notice(state: &State) -> Option<String> {
+    match (&state.error, state.windows.is_empty()) {
+        (None, false) => None,
+        (None, true) => Some("Not read yet".into()),
+        (Some(e), false) => Some(format!(
+            "Out of date, last read {}: {}",
+            local_time(state.read_at),
+            one_line(e)
+        )),
+        (Some(e), true) => Some(format!("Could not be read: {}", one_line(e))),
     }
 }
 
@@ -509,22 +512,18 @@ impl AgentexApp {
                             .type_style(style::LABEL)
                             .text_color(p.ink)
                             .child(name),
-                    )
-                    .when(state.error.is_none(), |d| {
-                        d.child(
-                            div()
-                                .type_style(style::CAPTION)
-                                .text_color(p.faint)
-                                .child(read_line(state)),
-                        )
-                    }),
+                    ),
             )
-            .when(state.error.is_some(), |d| {
+            .when_some(read_notice(state), |d, notice| {
                 d.child(
                     div()
                         .type_style(style::CAPTION)
-                        .text_color(p.ember)
-                        .child(read_line(state)),
+                        .text_color(if state.error.is_some() {
+                            p.ember
+                        } else {
+                            p.faint
+                        })
+                        .child(notice),
                 )
             })
             .children(groups)
@@ -594,7 +593,7 @@ fn render_limit(w: &Limit, state: &State, now: u64, p: &Palette, index: usize) -
 mod tests {
     use super::{
         ApiKind, Config, Duration, Instant, Limit, MAX_AGE, ProviderConfig, SOON, Span, State,
-        Subscription, Usage, by_scope, figure, local_time, read_line, reset_line, subscriptions,
+        Subscription, Usage, by_scope, figure, local_time, read_notice, reset_line, subscriptions,
     };
 
     const NOW: u64 = 1_800_000_000;
@@ -664,14 +663,21 @@ mod tests {
         assert_eq!(reset_line(&w(None, Span::Weekly, None), NOW), None);
 
         let mut state = State::default();
-        assert_eq!(read_line(&state), "Not read yet");
+        assert_eq!(read_notice(&state).as_deref(), Some("Not read yet"));
         state.error = Some("no\nnetwork".into());
-        assert_eq!(read_line(&state), "Could not be read: no network");
+        assert_eq!(
+            read_notice(&state).as_deref(),
+            Some("Could not be read: no network")
+        );
         state.windows = vec![soon];
         state.read_at = NOW;
-        assert!(read_line(&state).starts_with("Out of date, last read "));
+        assert!(
+            read_notice(&state)
+                .unwrap()
+                .starts_with("Out of date, last read ")
+        );
         state.error = None;
-        assert_eq!(read_line(&state), format!("Read {}", local_time(NOW)));
+        assert_eq!(read_notice(&state), None);
     }
 
     #[test]
