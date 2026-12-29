@@ -196,14 +196,15 @@ pub fn local_announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> O
 }
 
 /// Whether the local chat's rules, as last set in `texts` (oldest first),
-/// are from before follow_up_worktree: they ruled out what it does.
+/// predate follow_up_worktree or the issue sizing guidance.
 pub(crate) fn local_outdated<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> bool {
     texts
         .rev()
         .find(|t| local_announced(std::iter::once(*t)).is_some())
         .is_some_and(|t| {
             local_announced(std::iter::once(t)) == Some(true)
-                && !t.contains(crate::follow_up_worktree::TOOL)
+                && (!t.contains(crate::follow_up_worktree::TOOL)
+                    || !t.contains("Keep small and medium tasks together"))
         })
 }
 

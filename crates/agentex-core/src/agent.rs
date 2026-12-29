@@ -1337,8 +1337,7 @@ impl Agent {
     /// start_worktree yet.
     pub(crate) fn local_news(&self, fresh: bool, tool_waits: bool) -> Option<String> {
         let told = if fresh { None } else { self.local_told() };
-        // A chat from before follow_up_worktree was told never to reach
-        // another one.
+        // Refresh superseded rules once when resuming an older chat.
         let outdated = crate::prompt::local_outdated(self.user_texts());
         match (self.local_read_only(), told) {
             (true, Some(true)) if !self.retell_local && !outdated => None,

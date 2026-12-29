@@ -3211,16 +3211,19 @@ mod tests {
         local.record_reminder(Some(rules));
         local.engine_session = Some("cc-1".into());
         assert_eq!(local.local_news(false, false), None);
-        // A chat told the rules before follow_up_worktree, which ruled it
-        // out, hears today's once.
-        let mut old = Agent::new(local.provider.clone(), main_dir);
-        let rules = old.local_news(false, false).unwrap();
-        assert!(rules.contains("follow_up_worktree"), "{rules}");
-        old.record_prompt("go", &[]);
-        old.record_reminder(Some(rules.replace("follow_up_worktree", "another chat")));
-        let again = old.local_news(false, false).unwrap();
-        old.record_reminder(Some(again));
-        assert_eq!(old.local_news(false, false), None);
+        // Refresh older handoff rules once, including chats that already
+        // know follow_up_worktree but still propose a single issue.
+        let sizing = "Keep small and medium tasks together";
+        for missing in ["follow_up_worktree", sizing] {
+            let mut old = Agent::new(local.provider.clone(), main_dir.clone());
+            let rules = old.local_news(false, false).unwrap();
+            old.record_prompt("go", &[]);
+            old.record_reminder(Some(rules.replace(missing, "")));
+            let again = old.local_news(false, false).unwrap();
+            assert!(again.contains(missing));
+            old.record_reminder(Some(again));
+            assert_eq!(old.local_news(false, false), None);
+        }
         // Unless the engine may have lost it.
         local.retell_reminders();
         assert!(local.local_news(false, false).is_some());
