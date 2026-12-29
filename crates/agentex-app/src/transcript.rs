@@ -884,6 +884,7 @@ fn tool_verb(name: &str, done: bool) -> &str {
         "ask_user_question" => ("Asked", "Asking"),
         "enter_plan_mode" => ("Entered plan mode", "Entering plan mode"),
         "exit_plan_mode" => ("Proposed a plan", "Proposing a plan"),
+        other if agentex_core::artifacts::is_tool(other) => ("Artifact", "Artifact"),
         other => (other, other),
     };
     if done { past } else { now }
@@ -2183,6 +2184,8 @@ mod tests {
         assert_eq!(tool_verb("bash", true), "Ran");
         assert_eq!(tool_verb("bash", false), "Running");
         assert_eq!(tool_verb("mcp__x", false), "mcp__x");
+        let artifact = "mcp__claude-artifacts__read_file";
+        assert_eq!(tool_verb(artifact, true), "Artifact");
     }
 
     #[test]

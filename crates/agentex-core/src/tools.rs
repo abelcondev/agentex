@@ -392,6 +392,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
             }
             text
         }
+        _ if crate::artifacts::is_tool(name) => crate::artifacts::summarize(name, input),
         _ => truncate(&input.to_string(), 200).to_string(),
     }
 }

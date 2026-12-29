@@ -10,11 +10,15 @@ the prompt says "twice"): outside bypassPermissions it asks with a
 instead, asking first outside bypassPermissions and acceptEdits, as the
 real CLI does, and writes the file if allowed. One that says "force-push" asks
 to run a destructive command, and one that starts with "run:" the command after
-it (nothing runs). A message that comes during a call
+it (nothing runs). One that starts with "tool:" calls the tool named after it,
+with the JSON input that follows, and asks only if `--settings` has an ask rule
+for it. A message that comes during a call
 joins the turn after its result. The messages it gets go to `prompts.log`,
-and the arguments of each start to `starts.log`.
+the arguments of each start to `starts.log`, and what turns artifacts on to
+`artifact_env.txt`.
 """
 import json
+import os
 import sys
 
 args = sys.argv[1:]
@@ -27,6 +31,8 @@ calls = 0
 queued = []
 with open("starts.log", "a") as f:
     f.write(json.dumps(args) + "\n")
+with open("artifact_env.txt", "w") as f:
+    f.write(os.environ.get("CLAUDE_CODE_ARTIFACT", ""))
 if "--resume" in args:
     with open("resumed.txt", "w") as f:
         f.write(args[args.index("--resume") + 1])
@@ -128,6 +134,13 @@ def write_call(key):
               ("bypassPermissions", "acceptEdits"))
 
 
+def named_call(key, name, tool_input):
+    settings = json.loads(args[args.index("--settings") + 1]) if "--settings" in args else {}
+    rules = settings.get("permissions", {}).get("ask", [])
+    asks = any(name == r or name.startswith(r + "__") for r in rules)
+    tool_call(key, name, tool_input, () if asks else (mode,))
+
+
 def turn(msg):
     global calls
     calls += 1
@@ -160,6 +173,9 @@ def turn(msg):
     for n in range(2 if "twice" in text else 1):
         if text_of(msg).startswith("run:"):
             bash_call(f"{calls}_{n}", text_of(msg).splitlines()[0][4:])
+        elif text_of(msg).startswith("tool:"):
+            name, tool_input = text_of(msg).splitlines()[0][5:].split(" ", 1)
+            named_call(f"{calls}_{n}", name, json.loads(tool_input))
         elif "force-push" in text:
             bash_call(f"{calls}_{n}", "git push --force origin main")
         else:

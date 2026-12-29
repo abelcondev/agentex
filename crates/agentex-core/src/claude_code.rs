@@ -555,7 +555,8 @@ pub fn claude_tool(name: &str) -> Option<&'static str> {
 
 /// The command line `claude` is started with. Claude Code starts clean: no
 /// settings files (so none of the user's plugins, hooks, permission rules
-/// or MCP servers), and only the MCP servers agentex passes. Its login and
+/// or MCP servers), only agentex's rules for artifacts, and only the MCP
+/// servers agentex passes. Its login and
 /// built-in tools stay, and so does the project's CLAUDE.md.
 pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = [
@@ -581,10 +582,14 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
         "--setting-sources",
         "",
         "--strict-mcp-config",
-        "--mcp-config",
     ]
     .map(String::from)
     .into();
+    args.extend([
+        "--settings".into(),
+        crate::artifacts::settings().to_string(),
+        "--mcp-config".into(),
+    ]);
     args.push(mcp_config(&options.mcp_servers, options.bridge.as_deref()).to_string());
     if options.bridge.is_some() {
         args.extend([
@@ -629,6 +634,7 @@ impl Engine {
         let mut child = crate::acp::ProviderChild::spawn(
             tokio::process::Command::new(program)
                 .args(args(&options, mode, resume))
+                .env(crate::artifacts::ENV.0, crate::artifacts::ENV.1)
                 .current_dir(cwd)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -2927,13 +2933,15 @@ impl Agent {
     /// plain `gh pr create` from one that reads a file. Not in plan mode,
     /// and not when one of agentex's deny or ask rules matches it. In any
     /// chat and mode, reading the browser's guide
-    /// ([`crate::browser::only_prints`]) is allowed too.
+    /// ([`crate::browser::only_prints`]) or a claude.ai artifact
+    /// ([`Self::writes_artifact`]) is allowed too.
     pub(crate) fn task_allows(&self, name: &str, input: &Value) -> bool {
-        // Only the task's shell commands, as in agentex's own loop: other
-        // tools keep Claude Code's usual prompts.
-        let Some(cmd) = crate::agent::bash_command(name, input) else {
+        // Only artifact reads and the task's shell commands, as in agentex's
+        // own loop: other tools keep Claude Code's usual prompts.
+        let cmd = crate::agent::bash_command(name, input);
+        if cmd.is_none() && !crate::artifacts::is_tool(name) {
             return false;
-        };
+        }
         let user = &self.permissions;
         if [
             crate::permissions::Behavior::Deny,
@@ -2944,6 +2952,9 @@ impl Agent {
         {
             return false;
         }
+        let Some(cmd) = cmd else {
+            return !self.writes_artifact(name, input);
+        };
         if crate::browser::only_prints(cmd) {
             return true;
         }
@@ -3128,6 +3139,15 @@ mod tests {
         assert!(prompt.starts_with(crate::prompt::PARTNER));
         // Claude delegates with its own Agent tool: it is told when to.
         assert!(prompt.contains(crate::prompt::DELEGATING));
+        // Only it has tools for claude.ai artifacts.
+        assert!(prompt.contains(crate::prompt::ARTIFACTS));
+        for other in [
+            crate::prompt::codex_prompt(),
+            crate::prompt::antigravity_prompt(),
+            crate::prompt::system_prompt().to_string(),
+        ] {
+            assert!(!other.to_lowercase().contains("artifact"), "{other}");
+        }
         let a = args(&o, Mode::Default, None);
         assert!(
             !a.iter()
