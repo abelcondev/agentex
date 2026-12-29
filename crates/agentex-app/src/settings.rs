@@ -1,8 +1,9 @@
 //! The settings view, like ZCode's: a list of sections on the left and the
 //! chosen one on the right. Providers, permission rules, plugins, memory
-//! and appearance can be changed here; MCP servers, skills and hooks
-//! are listed, with a way to open the file that defines them. A chat's model
-//! is picked in the chat, not here.
+//! and appearance can be changed here, and which MCP servers of their own the
+//! CLIs may run; agentex's MCP servers, skills and hooks are listed, with a
+//! way to open the file that defines them. A chat's model is picked in the
+//! chat, not here.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +14,7 @@ use agentex_core::{
     hooks::{Hook, Hooks},
     mcp::{Mcp, ServerConfig, ServerState},
     memory,
+    own_mcp::{self, Access, Cli},
     permissions::{self, Behavior, Permissions, Rule, Saved},
     plugins::{self, Plugins},
     skills::{self, Catalog},
@@ -235,6 +237,9 @@ impl Data {
     }
 }
 
+/// A CLI's own MCP servers, or why they can't be told.
+type OwnServers = Result<Vec<own_mcp::Server>, String>;
+
 pub struct SettingsView {
     pub section: Section,
     cwd: PathBuf,
@@ -251,6 +256,13 @@ pub struct SettingsView {
     mcp: Option<Arc<Mcp>>,
     /// MCP servers of the config file, shown when none is running.
     mcp_config: Vec<(String, ServerConfig)>,
+    rt: tokio::runtime::Handle,
+    /// Which CLIs use their own MCP servers, and those servers; `None`
+    /// while they are looked up.
+    inherit_mcp: own_mcp::Inherit,
+    own_mcp: Option<Vec<(Cli, OwnServers)>>,
+    /// The last look-up, so an older one that ends later is dropped.
+    own_mcp_look: usize,
     providers: Entity<ProvidersPage>,
     updater: Entity<Updater>,
     rule_input: Entity<InputState>,
@@ -310,6 +322,10 @@ impl SettingsView {
             system_sounds: notify::system_sounds(),
             mcp,
             mcp_config,
+            rt,
+            inherit_mcp: own_mcp::Inherit::load(),
+            own_mcp: None,
+            own_mcp_look: 0,
             providers,
             updater,
             rule_input,
@@ -339,6 +355,88 @@ impl SettingsView {
         if section == Section::Browser {
             self.check_browser(cx);
         }
+        if section == Section::Mcp {
+            self.look_up_own_mcp(cx);
+        }
+        cx.notify();
+    }
+
+    /// Reads the CLIs' own MCP servers off the main thread: Codex is asked
+    /// for its.
+    fn look_up_own_mcp(&mut self, cx: &mut Context<Self>) {
+        self.own_mcp_look += 1;
+        let look = self.own_mcp_look;
+        self.inherit_mcp = own_mcp::Inherit::load();
+        let programs: Vec<(Cli, String)> =
+            Cli::ALL
+                .into_iter()
+                .map(|cli| {
+                    let provider =
+                        self.data.config.as_ref().ok().and_then(|c| {
+                            c.providers.values().find(|p| Cli::of(p.api) == Some(cli))
+                        });
+                    (
+                        cli,
+                        provider.map(|p| p.base_url.clone()).unwrap_or_default(),
+                    )
+                })
+                .collect();
+        let managed = own_mcp::managed_names(self.managed_servers().iter().map(|(n, ..)| n));
+        let cwd = self.cwd.clone();
+        let task = self.rt.spawn(async move {
+            let setup = own_mcp::Setup::load();
+            let mut out = Vec::new();
+            for (cli, program) in programs {
+                let found = own_mcp::list(cli, &setup, &program, &cwd, &managed).await;
+                out.push((cli, found.map_err(|e| format!("{e:#}"))));
+            }
+            out
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(found) = task.await else { return };
+            let _ = this.update(cx, |this, cx| {
+                if this.own_mcp_look == look {
+                    this.own_mcp = Some(found);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_inherit_mcp(&mut self, cli: Cli, on: bool, cx: &mut Context<Self>) {
+        self.message = Some(match own_mcp::Inherit::save(cli, on) {
+            Ok(()) => (
+                format!(
+                    "{} {} its own MCP servers from the next message on.",
+                    cli.label(),
+                    if on { "uses" } else { "leaves out" }
+                ),
+                false,
+            ),
+            Err(e) => (format!("{e:#}"), true),
+        });
+        self.look_up_own_mcp(cx);
+        cx.notify();
+    }
+
+    /// Approves a project's server as listed, or takes the approval back.
+    fn approve_mcp(&mut self, server: &own_mcp::Server, on: bool, cx: &mut Context<Self>) {
+        let setup = own_mcp::Setup::load();
+        let result = if on {
+            own_mcp::Approvals::approve(&setup, &self.cwd, server)
+        } else {
+            own_mcp::Approvals::revoke(&setup, &self.cwd, server)
+        };
+        self.message = Some(match result {
+            Ok(()) if on => (
+                format!("{} may run in this project and its worktrees.", server.name),
+                false,
+            ),
+            Ok(()) => (format!("{} needs your approval again.", server.name), false),
+            Err(e) => (format!("{e:#}"), true),
+        });
+        self.look_up_own_mcp(cx);
         cx.notify();
     }
 
@@ -834,8 +932,9 @@ impl SettingsView {
         self.rules_changed(result, ok.into(), cx);
     }
 
-    fn render_mcp(&self, p: &Palette) -> AnyElement {
-        let servers: Vec<(String, ServerConfig, Option<ServerState>)> = match &self.mcp {
+    /// agentex's own servers: the config file's and the plugins'.
+    fn managed_servers(&self) -> Vec<(String, ServerConfig, Option<ServerState>)> {
+        match &self.mcp {
             Some(m) if m.cwd() == self.cwd => m
                 .servers()
                 .into_iter()
@@ -846,7 +945,143 @@ impl SettingsView {
                 all.extend(plugins::mcp_servers(&self.cwd));
                 all.into_iter().map(|(n, c)| (n, c, None)).collect()
             }
+        }
+    }
+
+    /// The MCP servers `cli` has of its own: its switch, and each server
+    /// with its state.
+    fn render_own_mcp(&self, cli: Cli, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let note = match cli {
+            Cli::ClaudeCode => {
+                "Servers you added with `claude mcp add`, and the project's .mcp.json. \
+                 claude.ai connectors are never used."
+            }
+            Cli::Codex => {
+                "Servers in Codex's config.toml, yours and the project's. \
+                 Servers that Codex plugins bring are not covered by this switch."
+            }
+            Cli::Antigravity => {
+                "Servers in Antigravity's mcp_config.json. Antigravity can't leave out a project's \
+                 servers: it doesn't start until you approve them, and runs the approved ones even \
+                 with this off. Servers of installed plugins are not covered."
+            }
         };
+        let on = self.inherit_mcp.of(cli);
+        let switch = row(SharedString::from(format!("own-mcp-{}", cli.key())), 0, p)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .child(format!("Use {}'s own servers", cli.label())),
+                    )
+                    .child(div().text_xs().text_color(p.muted).child(note)),
+            )
+            .child(
+                Switch::new(SharedString::from(format!("own-mcp-switch-{}", cli.key())))
+                    .checked(on)
+                    .small()
+                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                        this.set_inherit_mcp(cli, *checked, cx)
+                    })),
+            );
+        let found = self
+            .own_mcp
+            .as_ref()
+            .and_then(|all| all.iter().find(|(c, _)| *c == cli))
+            .map(|(_, found)| found);
+        let note_row = |text: String, color| {
+            row(
+                SharedString::from(format!("own-mcp-note-{}", cli.key())),
+                1,
+                p,
+            )
+            .child(div().text_xs().text_color(color).child(text))
+        };
+        let rows: Vec<AnyElement> = match found {
+            None => vec![note_row("Looking for servers…".into(), p.muted).into_any_element()],
+            Some(Err(e)) => vec![note_row(first_line(e), p.danger).into_any_element()],
+            Some(Ok(servers)) => servers
+                .iter()
+                .enumerate()
+                .map(|(ix, s)| self.render_own_server(cli, ix, s, p, cx))
+                .collect(),
+        };
+        v_flex()
+            .gap_2()
+            .child(subheading(cli.label(), None, p))
+            .child(card(p).child(switch).children(rows))
+            .into_any_element()
+    }
+
+    fn render_own_server(
+        &self,
+        cli: Cli,
+        ix: usize,
+        s: &own_mcp::Server,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = |what: &str| SharedString::from(format!("own-mcp-{what}-{}-{ix}", cli.key()));
+        let dot = match (&s.access, own_mcp::status(s, &self.cwd)) {
+            (Access::NeedsApproval { .. }, _) => p.ember,
+            (Access::Ready, Some(own_mcp::Status::Connected)) => p.success,
+            (Access::Ready, Some(own_mcp::Status::NeedsSignIn)) => p.ember,
+            (Access::Ready, Some(own_mcp::Status::Failed(_))) => p.danger,
+            _ => p.faint,
+        };
+        let approval = match (&s.access, s.scope) {
+            (Access::NeedsApproval { .. }, _) => Some(true),
+            (Access::Ready, own_mcp::Scope::Project) => Some(false),
+            _ => None,
+        };
+        // What a project would run is read whole before it is approved.
+        let summary = if approval == Some(true) {
+            div()
+                .text_xs()
+                .font_family(self.mono.clone())
+                .text_color(p.muted)
+                .child(s.summary())
+                .into_any_element()
+        } else {
+            mono_line(s.summary(), p, &self.mono).into_any_element()
+        };
+        row(id("row"), ix + 1, p)
+            .child(div().size(px(8.)).flex_none().rounded_full().bg(dot))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .child(s.name.clone())
+                            .child(div().text_xs().text_color(p.faint).child(s.scope.label())),
+                    )
+                    .child(summary)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(s.state(&self.cwd)),
+                    ),
+            )
+            .children(approval.map(|on| {
+                let server = s.clone();
+                Button::new(id("approve"))
+                    .outline()
+                    .small()
+                    .label(if on { "Approve" } else { "Revoke" })
+                    .on_click(cx.listener(move |this, _, _, cx| this.approve_mcp(&server, on, cx)))
+            }))
+            .into_any_element()
+    }
+
+    fn render_mcp(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let servers = self.managed_servers();
         let list: AnyElement = if servers.is_empty() {
             empty(
                 "No MCP servers. Add one to the config file as [mcp_servers.<name>] with a command.",
@@ -897,9 +1132,14 @@ impl SettingsView {
                 .into_any_element()
         };
         v_flex()
-            .gap_2()
-            .child(subheading("Servers", Some(user_file()), p))
-            .child(list)
+            .gap_6()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(subheading("agentex", Some(user_file()), p))
+                    .child(list),
+            )
+            .children(Cli::ALL.map(|cli| self.render_own_mcp(cli, p, cx)))
             .into_any_element()
     }
 
@@ -1611,7 +1851,7 @@ impl Render for SettingsView {
         let body = match section {
             Section::Providers => self.providers.clone().into_any_element(),
             Section::Permissions => self.render_permissions(&p, cx),
-            Section::Mcp => self.render_mcp(&p),
+            Section::Mcp => self.render_mcp(&p, cx),
             Section::Plugins => self.render_plugins(&p, cx),
             Section::Skills => self.render_skills(&p),
             Section::Hooks => self.render_hooks(&p, cx),

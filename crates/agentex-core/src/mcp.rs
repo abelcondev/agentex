@@ -35,7 +35,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Stderr kept per server, for error messages.
 const STDERR_TAIL: usize = 2000;
 /// Tool names longer than this are rejected by some providers.
-const MAX_NAME: usize = 64;
+pub(crate) const MAX_NAME: usize = 64;
 
 /// One `[mcp_servers.<name>]` entry.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +71,16 @@ struct Tool {
     /// The server says it writes: `readOnlyHint` is false, or missing while
     /// `destructive`. A server that says nothing doesn't count.
     writes: bool,
+}
+
+/// Whether a tool's annotations say that it only reads, and that it writes:
+/// `readOnlyHint` is false, or missing while `destructiveHint`.
+pub(crate) fn marks(annotations: &Value) -> (bool, bool) {
+    let destructive = annotations["destructiveHint"] == true;
+    match annotations["readOnlyHint"].as_bool() {
+        Some(read_only) => (read_only, !read_only),
+        None => (false, destructive),
+    }
 }
 
 struct Ready {
@@ -314,19 +324,15 @@ async fn connect_all(configs: &BTreeMap<String, ServerConfig>, cwd: &Path) -> Re
                     if !schema.is_object() {
                         schema = json!({ "type": "object", "properties": {} });
                     }
-                    let hint = |key: &str| t["annotations"][key].as_bool();
-                    let destructive = hint("destructiveHint") == Some(true);
+                    let (_, writes) = marks(&t["annotations"]);
                     tools.push(Tool {
                         name: full,
                         server: index,
                         remote: remote.to_string(),
                         description: t["description"].as_str().unwrap_or("").to_string(),
                         schema,
-                        destructive,
-                        writes: match hint("readOnlyHint") {
-                            Some(read_only) => !read_only,
-                            None => destructive,
-                        },
+                        destructive: t["annotations"]["destructiveHint"] == true,
+                        writes,
                     });
                 }
                 servers.push((name, Ok(client)));

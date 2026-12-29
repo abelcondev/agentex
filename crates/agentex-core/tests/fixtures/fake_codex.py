@@ -5,6 +5,11 @@ Also handles `--version` and `login status` so `codex::status` can be tested.
 Every JSON-RPC message received is appended to `calls.jsonl` in the working
 directory. Threads are `th1`, `th2`...; `thread/resume` of `gone` fails, and
 a `signed-out` file makes `account/read` report no account.
+
+The MCP servers of its own are those of `codex_mcp.json`: `read` is the answer
+to `config/read`, `status` what each does when a thread starts it, `marks` the
+annotations of a tool, by its name. A `no-config-read` file makes it a CLI that
+doesn't know `config/read`.
 """
 import json
 import os
@@ -187,9 +192,34 @@ def handle_bg_rpc(method, rid, params):
     return False
 
 
+def own_mcp():
+    if not os.path.exists("codex_mcp.json"):
+        return {}
+    with open("codex_mcp.json") as f:
+        return json.load(f)
+
+
+def start_own_mcp(tid, config):
+    own = own_mcp()
+    servers = own.get("read", {}).get("config", {}).get("mcp_servers", {})
+    for name in servers:
+        if (config or {}).get("mcp_servers", {}).get(name, {}).get("enabled") is False:
+            continue
+        log({"method": "simulated/started", "params": {"server": name}})
+        notify("mcpServer/startupStatus/updated", dict(
+            {"threadId": tid, "name": name, "status": "ready", "error": None, "failureReason": None},
+            **own.get("status", {}).get(name, {})))
+
+
 while True:
     msg = read()
     method, rid, params = msg.get("method"), msg.get("id"), msg.get("params", {}) or {}
+    if method == "config/read":
+        if os.path.exists("no-config-read"):
+            send({"id": rid, "error": {"code": -32601, "message": "method not found"}})
+        else:
+            send({"id": rid, "result": own_mcp().get("read", {"config": {}, "layers": []})})
+        continue
     if handle_bg_rpc(method, rid, params):
         continue
     if method == "turn/steer":
@@ -267,6 +297,7 @@ while True:
             "approvalsReviewer": "user",
             "sandbox": {"type": "workspaceWrite"},
         }})
+        start_own_mcp(tid, params.get("config"))
     elif method == "thread/resume":
         tid = params["threadId"]
         if tid == "gone":
@@ -291,6 +322,7 @@ while True:
             "approvalsReviewer": "user",
             "sandbox": {"type": "workspaceWrite"},
         }})
+        start_own_mcp(tid, params.get("config"))
     elif method == "thread/compact/start":
         tid = params["threadId"]
         notify("thread/compacted", {"threadId": tid, "turnId": "compact-1"})
@@ -485,6 +517,8 @@ while True:
             server, tool, args = "agentex", "start_worktree", {"issue": 346, "prompt": "fix it"}
             if scenario == "external":
                 server, tool, args = "docs", "search", {"q": "codex"}
+            elif scenario.startswith("call "):
+                (_, server, tool), args = scenario.split(" "), {}
             elif scenario.startswith("follow_up"):
                 tool, args = "follow_up_worktree", {"issue": 346, "instruction": "merge main"}
             elif scenario.startswith("status"):
@@ -500,6 +534,9 @@ while True:
                 "_meta": {"codex_approval_kind": "mcp_tool_call", "tool_name": tool,
                           "tool_params": args, "persist": "session"},
             }
+            marks = own_mcp().get("marks", {}).get(tool)
+            if marks:
+                request["_meta"]["tool_annotations"] = marks
             if scenario == "uncorrelated":
                 request["turnId"] = None
             elif scenario == "url":

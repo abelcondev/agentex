@@ -349,6 +349,17 @@ pub struct Agent {
     /// web_search's API when the provider has no native search.
     search_api: Option<SearchApi>,
     pub(crate) mcp: Option<Arc<Mcp>>,
+    /// Which of its CLI's own MCP servers it may use; read again from the
+    /// user's files each turn unless set ([`Self::with_own_mcp`]).
+    own_mcp: Option<crate::own_mcp::Setup>,
+    /// Those servers, as of the last turn.
+    pub(crate) own_mcp_servers: Vec<crate::own_mcp::Server>,
+    /// Their tools their server marks as writing, by the name the model sees.
+    pub(crate) own_mcp_writes: HashSet<String>,
+    /// The ones that said which those are. A tool of another may write.
+    pub(crate) own_mcp_marked: HashSet<String>,
+    /// What the user was told about them, so it is told once.
+    own_mcp_told: HashSet<String>,
     pub(crate) hooks: Hooks,
     /// SessionStart's source for the next turn (startup, resume, clear);
     /// `None` once its hooks ran.
@@ -473,6 +484,11 @@ pub const LOCAL_MCP_REFUSAL: &str = "Refused: this is Project chat, where change
      instead: start_worktree hands it an issue (file one first, once the user agrees, if there \
      is none).";
 
+/// Refusal of a tool whose server is still connecting.
+const LOCAL_MCP_UNKNOWN: &str = "Refused: this is Project chat, where changes are not made, and \
+     this MCP tool's server hasn't said yet which of its tools write. It may be able to run \
+     after the user's next message.";
+
 /// What the permission rules and the mode say about a call.
 pub(crate) enum Verdict {
     Allow,
@@ -510,6 +526,11 @@ impl Agent {
             specs: tools::specs(),
             search_api: None,
             mcp: None,
+            own_mcp: None,
+            own_mcp_servers: Vec::new(),
+            own_mcp_writes: HashSet::new(),
+            own_mcp_marked: HashSet::new(),
+            own_mcp_told: HashSet::new(),
             hooks: Hooks::default(),
             session_start: Some("startup"),
             pending_context: Vec::new(),
@@ -591,6 +612,58 @@ impl Agent {
     pub fn with_mcp(mut self, mcp: Option<Arc<Mcp>>) -> Self {
         self.mcp = mcp;
         self
+    }
+
+    /// Reads its CLI's own MCP servers as `setup` says, instead of from the
+    /// user's files (see [`crate::own_mcp`]).
+    pub fn with_own_mcp(mut self, setup: crate::own_mcp::Setup) -> Self {
+        self.own_mcp = Some(setup);
+        self
+    }
+
+    pub(crate) fn own_mcp_setup(&self) -> crate::own_mcp::Setup {
+        self.own_mcp
+            .clone()
+            .unwrap_or_else(crate::own_mcp::Setup::load)
+    }
+
+    /// The names agentex's own MCP servers have in a CLI.
+    pub(crate) fn managed_mcp(&self) -> Vec<String> {
+        crate::own_mcp::managed_names(self.mcp.iter().flat_map(|m| m.configs().keys()))
+    }
+
+    /// Tells the user something about the CLI's own servers, once.
+    pub(crate) fn tell_own_mcp(
+        &mut self,
+        text: Option<String>,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        if let Some(text) = text
+            && self.own_mcp_told.insert(text.clone())
+        {
+            let _ = tx.send(AgentEvent::Notice(text));
+        }
+    }
+
+    /// Why tool `name` of one of Claude Code's own servers can't run where
+    /// changes are not made: its server marks it as writing, or didn't say.
+    /// Codex's say so with each call.
+    fn own_mcp_refusal(&self, name: &str) -> Option<&'static str> {
+        // Claude Code doesn't shorten long names, as `tool_name` does.
+        let short = name.get(..crate::mcp::MAX_NAME).unwrap_or(name);
+        if self.own_mcp_writes.contains(short) {
+            return Some(LOCAL_MCP_REFUSAL);
+        }
+        let of = |s: &crate::own_mcp::Server| {
+            name.starts_with(&crate::mcp::tool_name(&s.name, ""))
+                && !self.own_mcp_marked.contains(&s.name)
+        };
+        let unknown = self.claude.is_some()
+            && self
+                .own_mcp_servers
+                .iter()
+                .any(|s| s.ready() && s.cli == crate::own_mcp::Cli::ClaudeCode && of(s));
+        unknown.then_some(LOCAL_MCP_UNKNOWN)
     }
 
     /// Sets the search API web_search uses when the provider has no native
@@ -1514,6 +1587,9 @@ impl Agent {
         }
         if self.mcp.as_ref().is_some_and(|m| m.writes(name)) {
             return Some(Verdict::Deny(LOCAL_MCP_REFUSAL.into()));
+        }
+        if let Some(note) = self.own_mcp_refusal(name) {
+            return Some(Verdict::Deny(note.into()));
         }
         let asks = self.mode != Mode::Bypass && self.always_asks(name, input);
         Some(if asks {

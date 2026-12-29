@@ -167,9 +167,12 @@ pub const COMMANDS: &[Entry] = &[
     Entry {
         name: "mcp",
         aliases: &[],
-        usage: "/mcp",
+        usage: "/mcp [approve NAME]",
         summary: "Show the MCP servers and their status.",
-        details: &[],
+        details: &[
+            "Lists agentex's servers and, on Claude Code, Codex and Antigravity, the CLI's own.",
+            "approve NAME lets this project's server of that name run, with the definition it has now.",
+        ],
         only: Some(Client::Cli),
     },
     Entry {

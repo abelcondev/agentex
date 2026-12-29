@@ -551,6 +551,8 @@ pub struct Engine {
     /// The URL of agentex's own MCP server it was started with (see
     /// [`crate::bridge`]).
     bridge: Option<String>,
+    /// It runs without the user's own MCP servers.
+    isolated: bool,
     /// The mode it runs in now.
     mode: Mode,
     /// Its model and thinking level now.
@@ -579,11 +581,16 @@ impl Engine {
         cwd: &Path,
         mcp: BTreeMap<String, ServerConfig>,
         bridge: Option<String>,
+        data_dir: Option<PathBuf>,
         resume: Option<&str>,
         append_prompt: &str,
     ) -> Result<(Self, bool)> {
         let program = self::program(program);
-        let mut client = acp::Client::spawn(program, &["acp"], cwd, "Antigravity")
+        let mut args = vec!["acp"];
+        let isolated = data_dir.is_some();
+        let data_dir = data_dir.map(|d| d.to_string_lossy().into_owned());
+        args.extend(data_dir.iter().flat_map(|d| ["--gemini-dir", d]));
+        let mut client = acp::Client::spawn(program, &args, cwd, "Antigravity")
             .with_context(|| INSTALL_HINT.to_string())?;
         client.initialize(START_TIMEOUT).await?;
         let mut params = json!({
@@ -628,6 +635,7 @@ impl Engine {
             session,
             mcp,
             bridge,
+            isolated,
             mode: config_value(options, "mode")
                 .as_deref()
                 .and_then(parse_mode)
@@ -790,6 +798,21 @@ impl Agent {
         }
     }
 
+    /// [`translate`], with agentex's servers under their own names
+    /// ([`crate::own_mcp::agy_managed_name`]).
+    fn agy_call(&self, raw: &str, input: &Value) -> (String, Value) {
+        if let Some(shown) = input["ServerName"].as_str() {
+            let name =
+                crate::own_mcp::agy_managed_name(shown, &self.managed_mcp(), &self.own_mcp_servers);
+            if name != shown {
+                let mut input = input.clone();
+                input["ServerName"] = json!(name);
+                return translate(raw, &input);
+            }
+        }
+        translate(raw, input)
+    }
+
     /// agentex's MCP servers, the ones Antigravity gets.
     fn agy_mcp(&self) -> BTreeMap<String, ServerConfig> {
         self.mcp
@@ -805,8 +828,25 @@ impl Agent {
         self.sync_mode();
         let mcp = self.agy_mcp();
         let bridge = self.bridge_url();
+        // Before each prompt: it reads the project's files again.
+        let setup = self.own_mcp_setup();
+        self.own_mcp_servers = crate::own_mcp::antigravity(&setup, &self.cwd);
+        if let Some(why) = crate::own_mcp::agy_refusal(&self.own_mcp_servers) {
+            self.agy = None;
+            return Err(anyhow!(why));
+        }
+        let isolated = crate::own_mcp::agy_isolated(&setup, &self.own_mcp_servers);
+        if isolated && setup.inherit.antigravity {
+            self.tell_own_mcp(
+                Some(
+                    "Antigravity runs without your own MCP servers, because one has a name agentex can't allow. See Settings › MCP servers."
+                        .into(),
+                ),
+                tx,
+            );
+        }
         if let Some(e) = self.agy.as_mut()
-            && (e.client.exited() || e.mcp != mcp || e.bridge != bridge)
+            && (e.client.exited() || e.mcp != mcp || e.bridge != bridge || e.isolated != isolated)
         {
             // agentex doesn't know its background commands, so it can't wait
             // for them as it does for Claude Code's.
@@ -825,6 +865,10 @@ impl Agent {
                 &self.cwd,
                 mcp,
                 bridge,
+                match isolated {
+                    true => Some(crate::own_mcp::agy_data_without_servers(&setup)?),
+                    false => None,
+                },
                 resume.as_deref(),
                 &crate::prompt::antigravity_prompt(),
             )
@@ -1119,7 +1163,7 @@ impl Agent {
                         return;
                     };
                     state.called.insert(id.clone());
-                    let (name, input) = translate(raw, &update["rawInput"]);
+                    let (name, input) = self.agy_call(raw, &update["rawInput"]);
                     let _ = tx.send(AgentEvent::ToolCall {
                         id: id.clone(),
                         summary: crate::tools::summarize_in(&name, &input, &self.cwd),
@@ -1247,7 +1291,7 @@ impl Agent {
             .as_str()
             .or_else(|| call["title"].as_str())
             .unwrap_or("tool");
-        let (name, input) = translate(raw, &call["rawInput"]);
+        let (name, input) = self.agy_call(raw, &call["rawInput"]);
         // Subscribed before the sync, so no switch falls in between.
         let mut modes = self.mode_cell.subscribe();
         self.sync_mode();
