@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod agent;
 pub mod antigravity;
+pub mod artifacts;
 pub mod ask;
 pub mod breakdown;
 pub mod bridge;

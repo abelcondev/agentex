@@ -694,6 +694,16 @@ rules and MCP servers stay out; the only MCP servers it gets are agentex's
 login, its built-in tools and the project's CLAUDE.md still apply. Your
 Claude Code setup is untouched outside agentex.
 
+Given a `claude.ai/artifact/…` link, Claude reads the design's exact source
+with Claude Code's own artifact tools, in Project chat and in worktrees;
+the [browser](#browser) stays for web pages and for checking the app against
+the design. Reading and listing artifacts never asks. Anything else
+(publishing, editing, sharing, deleting, commenting) shows a permission card
+each time outside Full access, and Claude is told to do it only when you ask.
+Saving an artifact's files outside a temp dir asks too, and Project chat
+refuses it while its checkout is protected. The tools need a claude.ai login
+that has artifacts; `CLAUDE_CODE_DISABLE_ARTIFACT=1` turns them off.
+
 ```sh
 agentex --provider claude-code --model sonnet
 ```

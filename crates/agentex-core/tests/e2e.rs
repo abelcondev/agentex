@@ -7240,6 +7240,8 @@ async fn codex_signed_out_and_model_list() {
     );
 }
 
+#[path = "e2e/artifacts.rs"]
+mod artifacts;
 #[path = "e2e/becomes_local.rs"]
 mod becomes_local;
 #[path = "e2e/browser.rs"]

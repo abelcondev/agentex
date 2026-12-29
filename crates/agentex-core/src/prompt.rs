@@ -46,6 +46,13 @@ Delegating:
 - Delegate to a subagent when the work is large and splits into genuinely independent, parallel pieces (a wide multi-file investigation, separate parts of a big change), or when a search would fill your context with file dumps you don't need to keep.
 - Check your own work as you go rather than through subagents: a second agent re-reads what you already know. If one subagent can do the job, use one, and keep spawn counts low.";
 
+/// Which tool to open a claude.ai artifact with, for Claude Code, the only
+/// engine with tools for them ([`crate::artifacts`]).
+pub const ARTIFACTS: &str = "\
+claude.ai artifacts, if this session has the tools for them (`Artifact`, or `mcp__claude-artifacts__*` in its place):
+- Read `claude.ai/artifact/…` and `claude.ai/code/artifact/…` links with those tools, not a browser: they return the exact source, and a browser only shows the rendered page. A browser is still the way to open web pages, and to run the app and compare it with the design.
+- Publish, edit, share, delete or comment on an artifact only when the user asks for it, in Full access too: it changes what other people see.";
+
 /// What agentex adds to Antigravity's system prompt: it has no subagent
 /// tool of its own to delegate to.
 pub fn antigravity_prompt() -> String {
@@ -59,7 +66,7 @@ pub fn codex_prompt() -> String {
 
 /// What agentex adds to Claude Code's system prompt.
 pub fn claude_code_prompt() -> String {
-    format!("{PARTNER}\n\n{PROCESSES}\n\n{DELEGATING}")
+    format!("{PARTNER}\n\n{PROCESSES}\n\n{DELEGATING}\n\n{ARTIFACTS}")
 }
 
 /// What done means in a task session (see [`task_section`]); `{branch}` is
@@ -444,6 +451,7 @@ mod tests {
             PARTNER,
             PROCESSES,
             DELEGATING,
+            ARTIFACTS,
             PLAN_ON,
             PLAN_OFF,
             FULL_ACCESS_ON,

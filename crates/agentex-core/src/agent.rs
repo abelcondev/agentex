@@ -1501,7 +1501,9 @@ impl Agent {
                 .as_str()
                 .or(input["file_path"].as_str())
                 .is_some_and(|p| permissions::local_tmp_file(p, &self.cwd));
-        if EDIT_TOOLS.contains(&name) && !tmp {
+        let saves = crate::artifacts::saves_to(name, input)
+            .is_some_and(|p| !permissions::local_tmp_file(p, &self.cwd));
+        if (EDIT_TOOLS.contains(&name) && !tmp) || saves {
             return Some(Verdict::Deny(LOCAL_REFUSAL.into()));
         }
         if self
@@ -1536,11 +1538,22 @@ impl Agent {
 
     /// Whether a call is asked about every time, whatever the rules allow,
     /// in every mode but Full access: a destructive one
-    /// ([`Self::destructive`]), or a browser script
-    /// ([`crate::browser::runs_script`]).
+    /// ([`Self::destructive`]), a browser script
+    /// ([`crate::browser::runs_script`]), or one that changes a claude.ai
+    /// artifact ([`Self::writes_artifact`]).
     pub(crate) fn always_asks(&self, name: &str, input: &Value) -> bool {
         bash_command(name, input).is_some_and(crate::browser::runs_script)
             || self.destructive(name, input).is_some()
+            || self.writes_artifact(name, input)
+    }
+
+    /// Whether a claude.ai artifact call does more than read: changes the
+    /// artifact, or saves files outside a temp dir.
+    pub(crate) fn writes_artifact(&self, name: &str, input: &Value) -> bool {
+        crate::artifacts::is_tool(name)
+            && (!crate::artifacts::reads(name, input)
+                || crate::artifacts::saves_to(name, input)
+                    .is_some_and(|p| !permissions::local_tmp_file(p, &self.cwd)))
     }
 
     /// Adds a reminder to the conversation: to the last user message, or as
