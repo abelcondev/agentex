@@ -963,6 +963,7 @@ mod tests {
             title: "session task".into(),
             provider: String::new(),
             model: String::new(),
+            usage: Default::default(),
             created_at: 1,
             updated_at: 1,
         }

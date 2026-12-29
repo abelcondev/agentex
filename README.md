@@ -528,6 +528,23 @@ in the browser on its number. What is new comes first, then what works, then
 the rest, with what is ready to merge last. "Ready to merge" means open, no
 conflicts and every check green: merging is still yours to decide.
 
+The clock adds time across turns in the same chat. It pauses for permission,
+question and plan cards and stops between turns. Overlapping agents count
+once. Activity follows engine events such as tool calls and streamed replies.
+After a restart only recorded intervals count. A missing clock means no
+interval is known, including for older chats.
+
+Worktrees and Background tasks show seconds for the first minute, then whole
+minutes, then hours and minutes. Hover over a duration for hours, minutes
+and seconds. The shared clock sleeps until the next displayed value changes
+and pauses visual updates while the panel is closed or the window is hidden.
+
+Hover over the worktree title for reported input, output and cache-read tokens.
+Coverage is partial. Engines differ in when they report totals, how they
+classify cached input and whether they include subagents. The card uses the
+engine's session totals as reported and never adds separate agent counts
+whose inclusion is uncertain. Missing or all-zero reports show as unavailable.
+
 An ember dot marks what is new: a question, a plan, a permission request, a
 failure or a finished turn you haven't seen. It is the sidebar's unread mark,
 so opening the chat clears both. After that, a task waiting for your answer

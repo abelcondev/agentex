@@ -96,6 +96,12 @@ fn the_card_opens_in_the_stack_and_never_covers_the_arrow_or_scrolls(cx: &mut Te
     assert!(cx.debug_bounds("activity-list").is_some());
     disjoint(cx);
 
+    assert!(t.app.read_with(cx, |app, _| app.clock.deadline().is_some()));
+    cx.simulate_visibility_change(gpui_kit::WindowVisibility::Hidden);
+    assert!(t.app.read_with(cx, |app, _| app.clock.deadline().is_none()));
+    cx.simulate_visibility_change(gpui_kit::WindowVisibility::Visible);
+    assert!(t.app.read_with(cx, |app, _| app.clock.deadline().is_some()));
+
     // The last task ends while it is open: it stays open to be read.
     t.app.update(cx, |app, cx| {
         for task in &mut app.activity.tasks {
@@ -108,6 +114,7 @@ fn the_card_opens_in_the_stack_and_never_covers_the_arrow_or_scrolls(cx: &mut Te
     assert!(cx.debug_bounds("activity-list").is_some());
     disjoint(cx);
 
+    assert!(t.app.read_with(cx, |app, _| app.clock.deadline().is_none()));
     // Esc closes it, and with nothing running it goes.
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
@@ -219,4 +226,32 @@ fn narrow_window_with_permission_card_and_side_pane_keeps_controls_disjoint(
         let checkout = cx.debug_bounds("context-checkout").unwrap();
         assert!(checkout.right() <= strip.right() && checkout.left() >= strip.left());
     }
+}
+
+#[gpui_kit::test]
+fn activity_clock_follows_the_earliest_visible_boundary(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let now = crate::session::now_ms();
+    let mut a = running_task("a", TaskKind::Shell, "A");
+    let mut b = running_task("b", TaskKind::Shell, "B");
+    a.started_ms = now - 75_000;
+    b.started_ms = now - 95_000;
+    t.app.update(cx, |app, cx| {
+        app.activity.tasks = vec![a.clone(), b];
+        app.show_activity(None, cx);
+    });
+    t.draw(cx);
+    assert_eq!(
+        t.app.read_with(cx, |app, _| app.clock.deadline()),
+        Some(now + 25_000)
+    );
+    t.app.update(cx, |app, cx| app.show_activity(Some(a), cx));
+    t.draw(cx);
+    assert_eq!(
+        t.app.read_with(cx, |app, _| app.clock.deadline()),
+        Some(now + 45_000)
+    );
+    t.app.update(cx, |app, cx| app.close_activity(cx));
+    t.draw(cx);
+    assert_eq!(t.app.read_with(cx, |app, _| app.clock.deadline()), None);
 }

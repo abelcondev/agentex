@@ -532,6 +532,7 @@ impl AgentexApp {
                     title: title.split_whitespace().collect::<Vec<_>>().join(" "),
                     provider: c.provider.name.clone(),
                     model: c.provider.model.clone(),
+                    usage: c.usage,
                     created_at: now,
                     updated_at: now,
                 }
@@ -582,6 +583,7 @@ impl AgentexApp {
             title: String::new(),
             provider: self.conv().provider.name.clone(),
             model: self.conv().provider.model.clone(),
+            usage: Default::default(),
             created_at: session::now_ms(),
             updated_at: session::now_ms(),
         })
@@ -2259,6 +2261,7 @@ mod tests {
             title: title.into(),
             provider: "p".into(),
             model: "m".into(),
+            usage: Default::default(),
             created_at: 0,
             updated_at: 0,
         }

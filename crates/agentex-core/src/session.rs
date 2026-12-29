@@ -94,6 +94,8 @@ pub(crate) struct SessionRef<'a> {
 /// A session without its history, for listings.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct SessionMeta {
+    #[serde(default)]
+    pub usage: Usage,
     pub id: String,
     pub cwd: PathBuf,
     #[serde(default)]

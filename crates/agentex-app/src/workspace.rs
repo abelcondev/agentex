@@ -447,6 +447,7 @@ mod tests {
             title: id.into(),
             provider: "claude".into(),
             model: "sonnet".into(),
+            usage: Default::default(),
             created_at: updated_at,
             updated_at,
         }
