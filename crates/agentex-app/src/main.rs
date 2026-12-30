@@ -21,6 +21,7 @@ mod notify;
 mod perf;
 mod popup;
 mod project_activity;
+mod project_switcher;
 mod prose;
 mod providers;
 mod publish;
@@ -304,6 +305,8 @@ struct AgentexApp {
     side: side::SidePane,
     /// How the open Project chat's tasks are going, and the card that says it.
     activity_cache: project_activity::ActivityCache,
+    /// Ctrl+Tab project switcher state, MRU order, and per-project last chat.
+    project_switcher: project_switcher::ProjectSwitcher,
     runs: task_time::Runs,
     worktrees_card: worktrees_card::WorktreesCard,
     /// The `/` or `@` popup over the composer.
@@ -414,10 +417,12 @@ impl AgentexApp {
         };
         let updater_sub = cx.observe(&updater, |_, _, cx| cx.notify());
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            this.notifications
-                .set_window_active(window.is_window_active());
-            if this.notifications.window_active() {
+            let active = window.is_window_active();
+            this.notifications.set_window_active(active);
+            if active {
                 this.mark_open_read(cx);
+            } else {
+                this.cancel_project_switcher(cx);
             }
         });
         let mut items: Vec<Item> = rules_error
@@ -469,6 +474,7 @@ impl AgentexApp {
             activity: Default::default(),
             side: Default::default(),
             activity_cache: Default::default(),
+            project_switcher: Default::default(),
             runs: task_time::Runs::load(app_state_dir()),
             worktrees_card: worktrees_card::WorktreesCard::new(cx),
             settings: None,
@@ -529,6 +535,7 @@ impl AgentexApp {
         this._subscriptions.push(sub);
         this.model_search = Some(model_search);
         this.refresh_sessions(cx);
+        this.record_active_project();
         this.watch_subagents(cx);
         this.watch_activity(cx);
         this.watch_prs(cx);
@@ -938,6 +945,7 @@ impl AgentexApp {
             self.show_side_tab(self.side.tab, cx);
         }
         self.refresh_after_switch(cx);
+        self.record_active_project();
         // Start pinned, independent of the previous transcript's offset and
         // any pending scroll requests on its handle.
         self.reset_transcript_scroll();
@@ -2825,8 +2833,11 @@ impl Render for AgentexApp {
         let (sidebar, local_selected) = self.render_sidebar(window, cx);
 
         h_flex()
+            .relative()
             .track_focus(&self.root_focus)
             .key_context(APP_CONTEXT)
+            .capture_key_down(cx.listener(Self::capture_project_switcher_key))
+            .on_modifiers_changed(cx.listener(Self::on_project_switcher_modifiers_changed))
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop_or_fold(cx)))
             .on_action(
                 cx.listener(|this, _: &NewSession, window, cx| this.open_local_chat(window, cx)),
@@ -2938,6 +2949,7 @@ impl Render for AgentexApp {
                     ),
             )
             .child(self.render_rail(cx))
+            .children(self.render_project_switcher(window, cx))
     }
 }
 

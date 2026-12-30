@@ -146,6 +146,7 @@ pub(crate) mod tests {
     mod isolation;
     mod local_checkout;
     mod project_activity;
+    mod project_switcher;
     mod retention;
     mod scroll;
     mod usage;

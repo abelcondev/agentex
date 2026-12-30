@@ -217,6 +217,7 @@ impl AgentexApp {
             snapshot.hidden,
             live,
         );
+        self.record_active_project();
         if std::mem::take(&mut self.session_io.first_scan) {
             self.continue_after_launch(cx);
         }
