@@ -59,7 +59,7 @@ fn write_provider(dir: &Path, script: &Path, fake: &str) {
 /// Starts `agentex -p go` in `dir`.
 fn start(dir: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_agentex"))
-        .args(["--mode", "bypass", "-p", "go"])
+        .args(["-p", "go"])
         .current_dir(dir)
         .env("AGENTEX_CONFIG_DIR", dir.join("config"))
         .env("AGENTEX_DATA_DIR", dir.join("data"))

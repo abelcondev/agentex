@@ -25,12 +25,11 @@ use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::{Agent, AgentEvent, Decision, Mode};
+use crate::agent::{Agent, AgentEvent};
 use crate::ask::Answers;
 use crate::image::ImageSource;
 use crate::mcp::ServerConfig;
 use crate::message::{Block, Message, Role, Usage};
-use crate::plan::PlanReply;
 use crate::tasks::{MAX_TASK_OUTPUT, TaskInfo, TaskKind};
 use crate::tools::Todo;
 
@@ -339,7 +338,7 @@ pub async fn list_models(base_url: &str) -> Result<Vec<Model>> {
     // run in.
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
     let mut child = tokio::process::Command::new(program)
-        .args(args(&options, Mode::Default, None))
+        .args(args(&options, None))
         .env(NO_CONNECTORS.0, NO_CONNECTORS.1)
         .current_dir(&cwd)
         .stdin(Stdio::piped())
@@ -440,8 +439,6 @@ pub struct Engine {
     stderr: std::sync::Arc<std::sync::Mutex<String>>,
     /// What it was started with; a change starts it again.
     options: Options,
-    /// The permission mode it runs in now.
-    mode: Mode,
     next_request: u64,
     /// The last rate-limit status reported, so each change is told once.
     rate_status: String,
@@ -499,30 +496,8 @@ fn stop_notice(ending: &[TaskInfo]) -> String {
     format!("Stopping Claude Code also ends its {n} {what}: {names}.")
 }
 
-/// The `--permission-mode` value of a mode.
-fn mode_flag(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Default => "default",
-        Mode::AcceptEdits => "acceptEdits",
-        Mode::Plan => "plan",
-        Mode::Bypass => "bypassPermissions",
-    }
-}
-
-/// The mode of a `--permission-mode` value; `None` for Claude Code's own
-/// modes agentex has no match for.
-fn parse_mode(flag: &str) -> Option<Mode> {
-    Some(match flag {
-        "default" => Mode::Default,
-        "acceptEdits" => Mode::AcceptEdits,
-        "plan" => Mode::Plan,
-        "bypassPermissions" => Mode::Bypass,
-        _ => return None,
-    })
-}
-
-/// What a `claude` process is started with, besides its mode and the
-/// conversation it resumes. A change starts it again.
+/// What a `claude` process is started with, besides the conversation it
+/// resumes. A change starts it again.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Options {
     /// `default` (or empty) leaves Claude Code's own choice.
@@ -587,8 +562,13 @@ pub fn claude_tool(name: &str) -> Option<&'static str> {
 /// settings files (so none of the user's plugins, hooks, permission rules
 /// or MCP servers), only agentex's rules for artifacts, and only the MCP
 /// servers agentex passes, here or later over stdin. Its login and
-/// built-in tools stay, and so does the project's CLAUDE.md.
-pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> {
+/// built-in tools stay, except its plan-mode tools (`EnterPlanMode`,
+/// `ExitPlanMode`), and so does the project's CLAUDE.md.
+///
+/// Always launched with `--permission-mode default` so every edit and tool
+/// call still reaches agentex's `can_use_tool` handler: Project chat can
+/// enforce checkout protection and Full access allows permitted calls.
+pub fn args(options: &Options, resume: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -603,12 +583,10 @@ pub fn args(options: &Options, mode: Mode, resume: Option<&str>) -> Vec<String> 
         "--permission-prompt-tool",
         "stdio",
         "--permission-mode",
-        mode_flag(mode),
-        // Without it Claude Code refuses to switch to bypassPermissions
-        // mid-session (`bypass_not_launched`) and keeps asking, while the
-        // app says Full access. It only makes bypass available: the mode
-        // above still decides.
-        "--allow-dangerously-skip-permissions",
+        "default",
+        "--disallowedTools",
+        "EnterPlanMode",
+        "ExitPlanMode",
         "--setting-sources",
         "",
         "--strict-mcp-config",
@@ -657,13 +635,12 @@ impl Engine {
         program: &str,
         cwd: &Path,
         options: Options,
-        mode: Mode,
         resume: Option<&str>,
     ) -> Result<Self> {
         let program = self::program(program);
         let mut child = crate::acp::ProviderChild::spawn(
             tokio::process::Command::new(program)
-                .args(args(&options, mode, resume))
+                .args(args(&options, resume))
                 .env(crate::artifacts::ENV.0, crate::artifacts::ENV.1)
                 .env(NO_CONNECTORS.0, NO_CONNECTORS.1)
                 .current_dir(cwd)
@@ -714,7 +691,6 @@ impl Engine {
             own_slow: HashMap::new(),
             stderr,
             options,
-            mode,
             next_request: 0,
             rate_status: "allowed".into(),
             awaiting: None,
@@ -1593,8 +1569,8 @@ pub fn translate(name: &str, input: &Value) -> (String, Value) {
         "WebSearch" => crate::search::TOOL,
         "TodoWrite" => "todo_write",
         "AskUserQuestion" => crate::ask::TOOL,
-        "EnterPlanMode" => crate::plan::ENTER_TOOL,
-        "ExitPlanMode" => crate::plan::EXIT_TOOL,
+        "EnterPlanMode" => "enter_plan_mode",
+        "ExitPlanMode" => "exit_plan_mode",
         "Task" | "Agent" => {
             // Its `prompt` would show as the row's summary otherwise.
             crate::tools::AGENT_TOOL
@@ -1623,41 +1599,6 @@ fn result_text(content: &Value) -> String {
     }
 }
 
-/// The rules Claude Code would save, as `Tool(content)` strings.
-fn suggested_rules(suggestions: &Value) -> Vec<String> {
-    suggestions
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| s["type"] == "addRules" && s["behavior"] == "allow")
-        .flat_map(|s| s["rules"].as_array().cloned().unwrap_or_default())
-        .filter_map(|r| {
-            let tool = r["toolName"].as_str()?;
-            Some(match r["ruleContent"].as_str() {
-                Some(c) if !c.is_empty() => format!("{tool}({c})"),
-                _ => tool.to_string(),
-            })
-        })
-        .collect()
-}
-
-/// The suggested rules, saved to `destination` (`session`, or
-/// `localSettings` for the project).
-fn rule_updates(suggestions: &Value, destination: &str) -> Value {
-    let updates: Vec<Value> = suggestions
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|s| s["type"] == "addRules")
-        .map(|s| {
-            let mut s = s.clone();
-            s["destination"] = json!(destination);
-            s
-        })
-        .collect();
-    Value::Array(updates)
-}
-
 /// The `updatedInput` of an answered AskUserQuestion: its input with
 /// `answers`, keyed by question text. `None` when nothing was answered.
 fn answered_input(input: &Value, answers: &Answers) -> Option<Value> {
@@ -1680,22 +1621,6 @@ fn answered_input(input: &Value, answers: &Answers) -> Option<Value> {
     let mut input = input.clone();
     input["answers"] = Value::Object(given);
     Some(input)
-}
-
-/// What Claude Code is told when a plan is not approved.
-fn keep_planning(feedback: &str) -> String {
-    let feedback = feedback.trim();
-    let mut s = String::from(
-        "The user did not approve the plan, so you are still in plan mode. Do not write or edit any files.",
-    );
-    if feedback.is_empty() {
-        s.push_str(" Ask the user what they want changed, or revise the plan, then call ExitPlanMode again.");
-    } else {
-        s.push_str(&format!(
-            " Revise the plan with the user's feedback, then call ExitPlanMode again.\n\nUser feedback:\n{feedback}"
-        ));
-    }
-    s
 }
 
 /// A notice for a `rate_limit_event` whose status is not `allowed`.
@@ -1911,7 +1836,6 @@ impl Agent {
 
     /// Starts the process if needed, or again if the model or effort changed.
     async fn claude_engine(&mut self) -> Result<&mut Engine> {
-        self.sync_mode();
         let options = self.claude_options();
         // A restart ends its background tasks: it waits until they are done
         // (and the turn about them is over).
@@ -1926,7 +1850,6 @@ impl Agent {
                 &self.provider.base_url,
                 &self.cwd,
                 options,
-                self.claude_mode(),
                 self.engine_session.as_deref(),
             )
             .await?;
@@ -1935,7 +1858,6 @@ impl Agent {
             self.claude_state.generation += 1;
             self.claude = Some(engine);
         }
-        self.claude_push_mode().await?;
         Ok(self.claude.as_mut().expect("started above"))
     }
 
@@ -2105,40 +2027,6 @@ impl Agent {
         Ok(())
     }
 
-    /// The mode Claude Code runs in for the session's: the same, except
-    /// that Full access runs as `default`, and so does Accept edits in the
-    /// project's local chat ([`Agent::local_read_only`]). In
-    /// bypassPermissions Claude Code would run everything, and in
-    /// acceptEdits every edit, without a `can_use_tool` request, so agentex
-    /// could not refuse the local chat's edits, nor ask again as soon as
-    /// the user leaves Full access; in `default` every edit
-    /// and every command it doesn't know to be read-only comes to
-    /// [`Agent::claude_permission`], which answers as the session's own
-    /// mode would: in Full access, it allows them all.
-    pub(crate) fn claude_mode(&self) -> Mode {
-        match self.mode {
-            Mode::Bypass => Mode::Default,
-            Mode::AcceptEdits if self.local_read_only() => Mode::Default,
-            mode => mode,
-        }
-    }
-
-    /// Tells the process the session's mode if it runs in another one. Its
-    /// response is read with the other messages and ignored, so this is
-    /// safe in the middle of a turn.
-    async fn claude_push_mode(&mut self) -> Result<()> {
-        let mode = self.claude_mode();
-        if let Some(engine) = self.claude.as_mut()
-            && engine.mode != mode
-        {
-            engine
-                .request(json!({ "subtype": "set_permission_mode", "mode": mode_flag(mode) }))
-                .await?;
-            engine.mode = mode;
-        }
-        Ok(())
-    }
-
     /// Tells the engine (Claude Code, Antigravity) about the background
     /// shells that ended, in a turn of their own; see
     /// [`Agent::run_notifications`].
@@ -2282,7 +2170,7 @@ impl Agent {
         if self.history.iter().any(|m| m.role == Role::User) && !self.claude_lacks_history() {
             return None;
         }
-        let (branch, _) = self.task()?;
+        let branch = self.task()?;
         Some(format!(
             "{}{}\n</system-reminder>",
             crate::prompt::REMINDER_TAG,
@@ -2402,11 +2290,6 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> Result<bool> {
         let mut interrupted = false;
-        // The user may switch the mode while the turn runs: Claude Code is
-        // told at once, so its own checks (acceptEdits, plan, bypass) follow.
-        // Subscribed before the first sync, so no switch falls in between.
-        let mut modes = self.mode_cell.subscribe();
-        let mut mode_changed = true;
         let inbox = self.inbox.clone();
         loop {
             // A message the user sends meanwhile joins the turn: an
@@ -2414,16 +2297,7 @@ impl Agent {
             if !interrupted {
                 self.claude_send_guides().await?;
             }
-            // Also after a message is handled: a card the switch answered
-            // is followed by the new mode before anything else is read.
-            let switched =
-                std::mem::take(&mut mode_changed) || modes.has_changed().unwrap_or(false);
-            if switched {
-                modes.mark_unchanged();
-                self.sync_mode();
-                self.claude_push_mode().await?;
-            }
-            if converses && !interrupted && (switched || self.retell_full_access) {
+            if converses && !interrupted && self.retell_full_access {
                 self.claude_tell_full_access().await?;
             }
             if let Some(msg) = first.take() {
@@ -2495,10 +2369,6 @@ impl Agent {
                     engine.interrupt_id = Some(id);
                     continue;
                 }
-                Ok(()) = modes.changed() => {
-                    mode_changed = true;
-                    continue;
-                }
                 line = engine.next_line() => line,
             };
             let line = match line {
@@ -2568,17 +2438,17 @@ impl Agent {
         Ok(())
     }
 
-    /// Tells the model when Full access turned on or off during the turn, or
-    /// its conversation was compacted, as a guide would be: the user may
-    /// switch and leave, so the rest of the turn is what needs it.
+    /// Tells the model about Full access again if its conversation was
+    /// compacted mid-turn.
     async fn claude_tell_full_access(&mut self) -> Result<()> {
         let Some(engine) = self.claude.as_ref().filter(|e| e.ended.is_none()) else {
             return Ok(());
         };
-        let mut sent = engine.guides.iter().rev();
-        let sent = sent.find(|g| g.pending.is_reminder());
-        let sent = sent.map(|g| g.pending.prompt.text.as_str());
-        let Some(text) = self.full_access_news(false, sent) else {
+        if engine.guides.iter().any(|g| g.pending.is_reminder()) {
+            self.retell_full_access = false;
+            return Ok(());
+        }
+        let Some(text) = self.full_access_news(false) else {
             self.retell_full_access = false;
             return Ok(());
         };
@@ -2711,20 +2581,16 @@ impl Agent {
                     self.claude_state.model = model.to_string();
                 }
             }
-            // Claude Code changed its own mode (EnterPlanMode, an approved
-            // plan).
+            // Keep Claude Code on `default` so every call stays routed through
+            // `can_use_tool` and resumed/internal switches can never reactivate
+            // plan mode or acceptEdits.
             "system" if msg["subtype"] == "status" => {
-                // Its report of the mode agentex gave it for the session's
-                // (see `claude_mode`) is no change.
-                if let Some(mode) = msg["permissionMode"].as_str().and_then(parse_mode)
-                    && mode != self.mode
-                    && mode != self.claude_mode()
+                if let Some(mode) = msg["permissionMode"].as_str()
+                    && mode != "default"
+                    && let Some(e) = self.claude.as_mut()
                 {
-                    self.set_mode(mode);
-                    if let Some(e) = self.claude.as_mut() {
-                        e.mode = mode;
-                    }
-                    let _ = tx.send(AgentEvent::ModeChanged(mode));
+                    e.request(json!({ "subtype": "set_permission_mode", "mode": "default" }))
+                        .await?;
                 }
             }
             "system" if msg["subtype"] == "compact_boundary" => {
@@ -3051,7 +2917,9 @@ impl Agent {
         Ok(None)
     }
 
-    /// Asks the user about a `can_use_tool` request; the response to send.
+    /// Answers a `can_use_tool` request under Full access (preserving
+    /// AskUserQuestion and Project chat checkout protection, and refusing
+    /// plan-mode tools).
     async fn claude_permission(
         &mut self,
         req: &Value,
@@ -3062,136 +2930,21 @@ impl Agent {
         let id = req["tool_use_id"].as_str().unwrap_or("").to_string();
         match req["tool_name"].as_str().unwrap_or("") {
             "AskUserQuestion" => return self.claude_question(id, input, tx, cancel).await,
-            "ExitPlanMode" => return self.claude_plan(id, input, tx, cancel).await,
-            // Planning first is always fine.
-            "EnterPlanMode" => return json!({ "behavior": "allow", "updatedInput": input }),
+            "EnterPlanMode" | "ExitPlanMode" => {
+                return json!({
+                    "behavior": "deny",
+                    "message": "Plan mode is not available in agentex. Discuss and refine plans directly in conversation.",
+                });
+            }
             _ => {}
         }
         let (name, shown) = translate(req["tool_name"].as_str().unwrap_or(""), &input);
-        // Subscribed before the sync, so no switch falls in between.
-        let mut modes = self.mode_cell.subscribe();
-        self.sync_mode();
-        // The project's local chat first, whatever the mode: it refuses
-        // edits and runs the rest, but a destructive command outside Full
-        // access, asked about below.
-        match self.local_verdict(&name, &shown) {
-            Some(crate::agent::Verdict::Deny(reason)) => {
-                return json!({ "behavior": "deny", "message": reason });
-            }
-            Some(crate::agent::Verdict::Allow) => {
-                return json!({ "behavior": "allow", "updatedInput": input });
-            }
-            Some(crate::agent::Verdict::Ask { .. }) | None => {}
+        // Project chat refuses checkout edits, writing MCP tools, and matching
+        // deny rules. Everything else is allowed under Full access.
+        if let Some(crate::agent::Verdict::Deny(reason)) = self.local_verdict(&name, &shown) {
+            return json!({ "behavior": "deny", "message": reason });
         }
-        // Bypass never asks, as in agentex's own loop, even where Claude Code
-        // would (its own safety checks, a mode change it has not applied).
-        // In the other modes a destructive command is asked about, every
-        // time.
-        let bypass = self.mode == Mode::Bypass;
-        let always_asks = !bypass && self.always_asks(&name, &shown);
-        if bypass || (!always_asks && self.task_allows(&name, &shown)) {
-            return json!({ "behavior": "allow", "updatedInput": input });
-        }
-        let suggestions = &req["permission_suggestions"];
-        let rules = if always_asks {
-            Vec::new()
-        } else {
-            suggested_rules(suggestions)
-        };
-        let (reply, rx) = oneshot::channel();
-        let _ = tx.send(AgentEvent::PermissionRequest {
-            tool: name.clone(),
-            summary: crate::tools::summarize_in(&name, &shown, &self.cwd),
-            diff: crate::diff::for_call(&name, &shown, &self.cwd),
-            allow_always: !rules.is_empty(),
-            project_rules: rules,
-            reply,
-        });
-        let mut rx = rx;
-        let decision = loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break Decision::Deny,
-                d = &mut rx => break d.unwrap_or(Decision::Deny),
-                // The user switched the mode while the card is open: one
-                // that allows the call answers it. The turn's read loop
-                // tells Claude Code the new mode. Only Full access allows a
-                // destructive command.
-                Ok(()) = modes.changed() => {
-                    self.sync_mode();
-                    let edit = crate::tools::kind(&name) == crate::tools::ToolKind::Edit;
-                    if self.mode == Mode::Bypass
-                        || (self.mode == Mode::AcceptEdits && edit)
-                        || (!always_asks && self.task_allows(&name, &shown))
-                    {
-                        break Decision::Allow;
-                    }
-                }
-            }
-        };
-        match decision {
-            Decision::Allow => json!({ "behavior": "allow", "updatedInput": input }),
-            // Nothing is remembered for a destructive command.
-            Decision::AllowAlways | Decision::AllowProject if always_asks => {
-                json!({ "behavior": "allow", "updatedInput": input })
-            }
-            Decision::AllowAlways => json!({
-                "behavior": "allow",
-                "updatedInput": input,
-                "updatedPermissions": rule_updates(suggestions, "session"),
-            }),
-            Decision::AllowProject => json!({
-                "behavior": "allow",
-                "updatedInput": input,
-                "updatedPermissions": rule_updates(suggestions, "localSettings"),
-            }),
-            Decision::Deny => json!({
-                "behavior": "deny",
-                "message": "The user denied this tool call.",
-            }),
-        }
-    }
-
-    /// Whether a task's commands ([`crate::permissions::task_rules`]) allow
-    /// this call, Claude Code's tool translated to agentex's: answered with
-    /// agentex's matcher, since Claude Code's prefix rules can't tell a
-    /// plain `gh pr create` from one that reads a file. Not in plan mode,
-    /// and not when one of agentex's deny or ask rules matches it. In any
-    /// chat and mode, reading the browser's guide
-    /// ([`crate::browser::only_prints`]) or a claude.ai artifact
-    /// ([`Self::writes_artifact`]) is allowed too.
-    pub(crate) fn task_allows(&self, name: &str, input: &Value) -> bool {
-        // Only artifact reads and the task's shell commands, as in agentex's
-        // own loop: other tools keep Claude Code's usual prompts.
-        let cmd = crate::agent::bash_command(name, input);
-        if cmd.is_none() && !crate::artifacts::is_tool(name) {
-            return false;
-        }
-        let user = &self.permissions;
-        if [
-            crate::permissions::Behavior::Deny,
-            crate::permissions::Behavior::Ask,
-        ]
-        .into_iter()
-        .any(|b| user.matches(b, name, input, &self.cwd))
-        {
-            return false;
-        }
-        let Some(cmd) = cmd else {
-            return !self.writes_artifact(name, input);
-        };
-        if crate::browser::only_prints(cmd) {
-            return true;
-        }
-        let Some((_, task)) = self.task() else {
-            return false;
-        };
-        self.mode != Mode::Plan
-            && user.merged(task).matches(
-                crate::permissions::Behavior::Allow,
-                name,
-                input,
-                &self.cwd,
-            )
+        json!({ "behavior": "allow", "updatedInput": input })
     }
 
     /// AskUserQuestion: the question card; the answers go back in its input.
@@ -3224,53 +2977,6 @@ impl Agent {
                 "behavior": "deny",
                 "message": crate::ask::format_answers(&questions, &answers),
             }),
-        }
-    }
-
-    /// ExitPlanMode: the plan card. Approved, the session goes back to the
-    /// mode it was in before plan mode.
-    async fn claude_plan(
-        &mut self,
-        id: String,
-        input: Value,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-    ) -> Value {
-        let plan = input["plan"].as_str().unwrap_or("").to_string();
-        let (reply, rx) = oneshot::channel();
-        let _ = tx.send(AgentEvent::PlanApproval { id, plan, reply });
-        let reply = tokio::select! {
-            _ = cancel.cancelled() => {
-                return json!({ "behavior": "deny", "message": "Cancelled by user." });
-            }
-            r = rx => r.unwrap_or(PlanReply::KeepPlanning(String::new())),
-        };
-        match reply {
-            PlanReply::Approve => {
-                let back = match self.pre_plan_mode {
-                    Mode::Plan => Mode::Default,
-                    m => m,
-                };
-                // The session goes back to its mode, and Claude Code to the
-                // one it runs for it (`claude_mode`), never
-                // bypassPermissions.
-                self.set_mode(back);
-                let _ = tx.send(AgentEvent::ModeChanged(back));
-                let there = self.claude_mode();
-                if let Some(e) = self.claude.as_mut() {
-                    e.mode = there;
-                }
-                json!({
-                    "behavior": "allow",
-                    "updatedInput": input,
-                    "updatedPermissions": [
-                        { "type": "setMode", "mode": mode_flag(there), "destination": "session" }
-                    ],
-                })
-            }
-            PlanReply::KeepPlanning(feedback) => {
-                json!({ "behavior": "deny", "message": keep_planning(&feedback) })
-            }
         }
     }
 }
@@ -3372,11 +3078,12 @@ mod tests {
         ] {
             assert!(!other.to_lowercase().contains("artifact"), "{other}");
         }
-        let a = args(&o, Mode::Default, None);
+        let a = args(&o, None);
         assert!(
-            !a.iter()
-                .any(|x| x == "--disallowedTools" || x == "--allowedTools")
+            a.windows(3)
+                .any(|w| w == ["--disallowedTools", "EnterPlanMode", "ExitPlanMode"])
         );
+        assert!(!a.iter().any(|x| x == "--allowedTools"));
         assert_eq!(translate("Agent", &json!({})).0, crate::tools::AGENT_TOOL);
     }
 
@@ -3398,19 +3105,6 @@ mod tests {
         // The system prompt stays the one every session shares.
         let o = task.claude_options();
         assert_eq!(o.append_prompt, Some(crate::prompt::claude_code_prompt()));
-        // Its commands are answered with agentex's matcher.
-        let bash = |cmd: &str| json!({ "command": cmd });
-        assert!(task.task_allows("bash", &bash("git push -u origin t")));
-        assert!(!task.task_allows("edit", &json!({ "file_path": "src/a.rs" })));
-        assert!(task.task_allows("bash", &bash("gh pr create -t x -b 'y'")));
-        assert!(!task.task_allows("bash", &bash("gh pr create -F key")));
-        assert!(!task.task_allows("bash", &bash("git push origin main")));
-        task.permissions =
-            crate::permissions::Permissions::from_lists(&[], &[], &["bash(git push:*)"]).unwrap();
-        assert!(!task.task_allows("bash", &bash("git push -u origin t")));
-        task.permissions = Default::default();
-        task.set_mode(Mode::Plan);
-        assert!(!task.task_allows("bash", &bash("git push -u origin t")));
         task.record_prompt("go", &[]);
         // A chat switched from another provider: Claude Code's own
         // conversation has not heard either yet.
@@ -3462,24 +3156,25 @@ mod tests {
         normal.record_reminder(Some(off));
         assert_eq!(normal.local_news(false, false), None);
         assert_eq!(normal.local_news(true, false), None);
-        assert!(!normal.task_allows("bash", &bash("git push -u origin t")));
     }
 
     #[test]
-    fn args_follow_model_effort_mode_and_resume() {
+    fn args_follow_model_effort_and_resume() {
         let a = args(
             &Options {
                 model: "default".into(),
                 ..Options::default()
             },
-            Mode::Default,
             None,
         );
         assert!(!a.contains(&"--model".to_string()));
         assert!(!a.contains(&"--append-system-prompt".to_string()));
         assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
-        // So a switch to Full access mid-session takes.
-        assert!(a.contains(&"--allow-dangerously-skip-permissions".to_string()));
+        assert!(!a.contains(&"--allow-dangerously-skip-permissions".to_string()));
+        assert!(
+            a.windows(3)
+                .any(|w| w == ["--disallowedTools", "EnterPlanMode", "ExitPlanMode"])
+        );
         // Clean: no settings files, only agentex's MCP servers.
         assert!(a.windows(2).any(|w| w == ["--setting-sources", ""]));
         assert!(a.contains(&"--strict-mcp-config".to_string()));
@@ -3487,8 +3182,6 @@ mod tests {
             a.windows(2)
                 .any(|w| w == ["--mcp-config", r#"{"mcpServers":{}}"#])
         );
-        // Its own Agent tool stays on: it is how Claude delegates.
-        assert!(!a.contains(&"--disallowedTools".to_string()));
         let options = Options {
             model: "opus".into(),
             effort: Some("high".into()),
@@ -3503,7 +3196,7 @@ mod tests {
             )]),
             bridge: None,
         };
-        let a = args(&options, Mode::Bypass, Some("abc"));
+        let a = args(&options, Some("abc"));
         assert!(a.windows(2).any(|w| w == ["--model", "opus"]));
         assert!(a.windows(2).any(|w| w == ["--effort", "high"]));
         assert!(
@@ -3517,10 +3210,7 @@ mod tests {
             json!({ "type": "stdio", "command": "db-mcp", "args": ["--ro"], "env": {} })
         );
         assert_eq!(config["mcpServers"].as_object().unwrap().len(), 1);
-        assert!(
-            a.windows(2)
-                .any(|w| w == ["--permission-mode", "bypassPermissions"])
-        );
+        assert!(a.windows(2).any(|w| w == ["--permission-mode", "default"]));
         assert!(a.windows(2).any(|w| w == ["--resume", "abc"]));
         assert!(!a.contains(&"--allowedTools".to_string()));
         // The local chat gets agentex's own server, its tool allowed.
@@ -3528,7 +3218,7 @@ mod tests {
             bridge: Some("http://127.0.0.1:1/mcp/s".into()),
             ..options
         };
-        let a = args(&options, Mode::Default, None);
+        let a = args(&options, None);
         let at = a.iter().position(|x| x == "--mcp-config").unwrap();
         let config: Value = serde_json::from_str(&a[at + 1]).unwrap();
         assert_eq!(
@@ -3562,16 +3252,25 @@ mod tests {
             "tool_use_id": "t1",
             "input": { "issue": 1, "instruction": "Merge main" },
         });
-        for mode in [Mode::Default, Mode::Plan, Mode::Bypass] {
-            for (deny, answer) in [(&[][..], "allow"), (&["follow_up_worktree"][..], "deny")] {
-                local.set_mode(mode);
-                local.permissions =
-                    crate::permissions::Permissions::from_lists(&[], deny, &[]).unwrap();
-                let said = local
-                    .claude_permission(&req, &tx, &CancellationToken::new())
-                    .await;
-                assert_eq!(said["behavior"], answer, "{mode:?}: {said}");
-            }
+        for (deny, answer) in [(&[][..], "allow"), (&["follow_up_worktree"][..], "deny")] {
+            local.permissions =
+                crate::permissions::Permissions::from_lists(&[], deny, &[]).unwrap();
+            let said = local
+                .claude_permission(&req, &tx, &CancellationToken::new())
+                .await;
+            assert_eq!(said["behavior"], answer, "{said}");
+        }
+        // Plan mode tools are always denied.
+        for tool in ["EnterPlanMode", "ExitPlanMode"] {
+            let plan_req = json!({
+                "tool_name": tool,
+                "tool_use_id": "t2",
+                "input": {},
+            });
+            let said = local
+                .claude_permission(&plan_req, &tx, &CancellationToken::new())
+                .await;
+            assert_eq!(said["behavior"], "deny", "{tool}: {said}");
         }
         // No card in any of them.
         assert!(rx.try_recv().is_err());
@@ -3603,19 +3302,6 @@ mod tests {
             translate(crate::bridge::FOLLOW_UP_WORKTREE, &json!({ "issue": 1 })),
             ("follow_up_worktree".into(), json!({ "issue": 1 }))
         );
-    }
-
-    #[test]
-    fn suggestions_become_rules_and_updates() {
-        let s = json!([
-            { "type": "addRules", "rules": [{ "toolName": "Bash", "ruleContent": "git status:*" }],
-              "behavior": "allow", "destination": "localSettings" },
-            { "type": "addDirectories", "directories": ["/x"], "destination": "session" },
-        ]);
-        assert_eq!(suggested_rules(&s), vec!["Bash(git status:*)"]);
-        let u = rule_updates(&s, "session");
-        assert_eq!(u.as_array().unwrap().len(), 1);
-        assert_eq!(u[0]["destination"], "session");
     }
 
     #[test]
@@ -3683,40 +3369,8 @@ mod tests {
         assert!(!s.logged_in);
     }
 
-    #[test]
-    fn a_local_chat_never_runs_claude_code_where_it_skips_asking() {
-        let dir = std::env::temp_dir().join(format!("agentex-cc-local-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let (main_dir, wt) = crate::worktree::task_fixture(&dir);
-        let claude = crate::config::ProviderConfig::new(
-            "cc",
-            crate::config::ApiKind::ClaudeCode,
-            "",
-            "opus",
-        );
-        let mut local = Agent::new(claude.clone(), main_dir);
-        let mut task = Agent::new(claude, wt);
-        for (mode, local_there, task_there) in [
-            (Mode::Default, Mode::Default, Mode::Default),
-            (Mode::AcceptEdits, Mode::Default, Mode::AcceptEdits),
-            (Mode::Plan, Mode::Plan, Mode::Plan),
-            // Full access never runs as bypassPermissions, so every call
-            // still comes to agentex, which can ask once the user leaves it.
-            (Mode::Bypass, Mode::Default, Mode::Default),
-        ] {
-            local.set_mode(mode);
-            task.set_mode(mode);
-            assert_eq!(local.claude_mode(), local_there, "{mode:?}");
-            assert_eq!(task.claude_mode(), task_there, "{mode:?}");
-        }
-        local.permissions.local_edits = true;
-        local.set_mode(Mode::AcceptEdits);
-        assert_eq!(local.claude_mode(), Mode::AcceptEdits);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[tokio::test]
-    async fn only_full_access_allows_destructive_calls_and_the_local_chat_asks_nothing_else() {
+    async fn full_access_allows_commands_while_project_chat_refuses_edits() {
         let dir = std::env::temp_dir().join(format!("agentex-cc-destr-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (main_dir, wt) = crate::worktree::task_fixture(&dir);
@@ -3733,83 +3387,29 @@ mod tests {
         let cancel = CancellationToken::new();
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut task = Agent::new(claude.clone(), wt);
-        task.set_mode(Mode::Bypass);
         // Everything runs without a card.
         for cmd in ["cargo test", "git push --force origin main"] {
             let r = task.claude_permission(&bash(cmd), &tx, &cancel).await;
             assert_eq!(r["behavior"], "allow", "{cmd}");
         }
         assert!(rx.try_recv().is_err());
-        // In another mode a destructive command shows one, with no "always".
-        task.set_mode(Mode::Default);
-        let ask = tokio::spawn(async move {
-            let r = task
-                .claude_permission(&bash("git push --force origin main"), &tx, &cancel)
-                .await;
-            (task, tx, cancel, r)
-        });
-        match rx.recv().await {
-            Some(AgentEvent::PermissionRequest {
-                allow_always,
-                project_rules,
-                reply,
-                ..
-            }) => {
-                assert!(!allow_always && project_rules.is_empty());
-                reply.send(Decision::Deny).unwrap();
-            }
-            _ => panic!("expected a permission request"),
+        // Project chat runs commands and refuses edits, with no card.
+        let mut local = Agent::new(claude, main_dir);
+        for cmd in [
+            "ls -la 2>/dev/null",
+            "git show HEAD:a.txt | nl -ba | sed -n '1,5p'",
+            "cargo test",
+            "rm -rf src",
+        ] {
+            let r = local.claude_permission(&bash(cmd), &tx, &cancel).await;
+            assert_eq!(r["behavior"], "allow", "{cmd}");
         }
-        let (_, tx, cancel, r) = ask.await.unwrap();
+        let edit = json!({ "tool_name": "Edit", "tool_use_id": "t2",
+            "input": { "file_path": "a.txt", "old_string": "a", "new_string": "b" } });
+        let r = local.claude_permission(&edit, &tx, &cancel).await;
         assert_eq!(r["behavior"], "deny");
-        // The local chat runs commands and refuses edits, with no card, in
-        // every mode.
-        let mut local = Agent::new(claude, main_dir.clone());
-        for mode in Mode::ALL {
-            local.set_mode(mode);
-            for cmd in [
-                "ls -la 2>/dev/null",
-                "git show HEAD:a.txt | nl -ba | sed -n '1,5p'",
-                "cargo test",
-            ] {
-                let r = local.claude_permission(&bash(cmd), &tx, &cancel).await;
-                assert_eq!(r["behavior"], "allow", "{cmd} in {mode:?}");
-            }
-            let edit = json!({ "tool_name": "Edit", "tool_use_id": "t2",
-                "input": { "file_path": "a.txt", "old_string": "a", "new_string": "b" } });
-            let r = local.claude_permission(&edit, &tx, &cancel).await;
-            assert_eq!(r["behavior"], "deny", "{mode:?}");
-        }
         assert!(rx.try_recv().is_err());
-        // A destructive command asks there too, but in Full access.
-        local.set_mode(Mode::Bypass);
-        let r = local
-            .claude_permission(&bash("rm -rf src"), &tx, &cancel)
-            .await;
-        assert_eq!(r["behavior"], "allow");
-        assert!(rx.try_recv().is_err());
-        local.set_mode(Mode::Default);
-        let ask = tokio::spawn(async move {
-            local
-                .claude_permission(&bash("rm -rf src"), &tx, &cancel)
-                .await
-        });
-        match rx.recv().await {
-            Some(AgentEvent::PermissionRequest { reply, .. }) => {
-                reply.send(Decision::Allow).unwrap();
-            }
-            _ => panic!("expected a permission request"),
-        }
-        assert_eq!(ask.await.unwrap()["behavior"], "allow");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn modes_round_trip() {
-        for m in Mode::ALL {
-            assert_eq!(parse_mode(mode_flag(m)), Some(m));
-        }
-        assert_eq!(parse_mode("dontAsk"), None);
     }
 
     #[test]

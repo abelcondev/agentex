@@ -1,6 +1,6 @@
 //! Minimal terminal front end for agentex-core.
 //!
-//! agentex [--provider NAME] [--model ID] [--mode ask|edits|plan|bypass]
+//! agentex [--provider NAME] [--model ID]
 //!         [--continue | --resume [ID]] [-p PROMPT]
 //! agentex --task TEXT        (a new worktree and branch for the task)
 //! agentex --end-task [PATH] [--force]
@@ -17,11 +17,9 @@ use agentex_core::image::{self, ImageSource};
 use agentex_core::mcp::Mcp;
 use agentex_core::message::{Block, Role};
 use agentex_core::permissions::Permissions;
-use agentex_core::plan::PlanReply;
 use agentex_core::slash;
 use agentex_core::{
-    Agent, AgentEvent, Command, Config, Decision, Followup, Hooks, Mode, Session, SessionHandle,
-    session,
+    Agent, AgentEvent, Command, Config, Decision, Followup, Hooks, Session, SessionHandle, session,
 };
 use anyhow::{Result, bail};
 use tokio::io::{AsyncBufReadExt, BufReader, Lines, Stdin};
@@ -230,7 +228,6 @@ fn end_on_termination() {
 async fn run() -> Result<()> {
     let mut provider = None;
     let mut model = None;
-    let mut mode = None;
     let mut one_shot = None;
     let mut resume: Option<Resume> = None;
     let mut task: Option<String> = None;
@@ -249,11 +246,14 @@ async fn run() -> Result<()> {
             "--provider" => provider = args.next(),
             "--model" => model = args.next(),
             "--mode" => {
-                let name = args.next();
-                mode = Some(match name.as_deref().and_then(Mode::parse) {
-                    Some(m) => m,
-                    None => bail!("unknown mode {name:?}"),
-                })
+                bail!(
+                    "--mode was removed: Full access is now the only permission mode. Remove --mode only if Full access is intended."
+                );
+            }
+            flag if flag.starts_with("--mode=") => {
+                bail!(
+                    "--mode was removed: Full access is now the only permission mode. Remove --mode only if Full access is intended."
+                );
             }
             "-p" => one_shot = args.next(),
             "--task" => {
@@ -272,7 +272,7 @@ async fn run() -> Result<()> {
             "--force" => force = true,
             "-h" | "--help" => {
                 println!(
-                    "agentex [--provider NAME] [--model ID] [--mode ask|edits|plan|bypass]\n        \
+                    "agentex [--provider NAME] [--model ID]\n        \
                      [-c|--continue] [-r|--resume [ID]] [-p PROMPT]\n\
                      agentex --task TEXT | --end-task [PATH] [--force]\n\n\
                      --continue      resume the latest session in this folder\n\
@@ -287,7 +287,7 @@ async fn run() -> Result<()> {
                      commands: /help [command]  /status  /init [notes]  /new  /resume [ID|latest]\n          /continue  /fork [ID|latest]  /rewind  /compact [instructions]  /mcp  /exit\n          \
                      /skill [NAME [TASK]]\n          \
                      /model [list|provider|provider/model|model]  /effort [list|LEVEL]\n          \
-                     /mode [ask|edits|plan|bypass]  /plugins [list|enable|disable ID]"
+                     /plugins [list|enable|disable ID]"
                 );
                 return Ok(());
             }
@@ -305,6 +305,12 @@ async fn run() -> Result<()> {
         bail!("--task starts a new session: it can't go with -p, --continue or --resume");
     }
     let config = Config::load()?;
+    if let Some(notice) = config.migration_notice() {
+        eprintln!("{DIM}[{notice}]{RESET}");
+    }
+    if config.has_legacy_default_mode {
+        let _ = Config::clear_legacy_default_mode();
+    }
     let cwd = std::env::current_dir()?;
     let cwd = cwd.canonicalize().unwrap_or(cwd);
     // A task runs in its own worktree; its text is the first prompt.
@@ -377,15 +383,15 @@ async fn run() -> Result<()> {
     let agent = match saved {
         Some(s) => {
             print_recap(&s);
+            if let Some(notice) = s.migration_notice() {
+                eprintln!("{DIM}[{notice}]{RESET}");
+            }
             Agent::resume(s, cfg)
         }
         None => Agent::new(cfg, cwd),
     };
     let mut mcp = None;
-    let mut agent = equip(agent, &config, &mut mcp)?;
-    if let Some(m) = mode {
-        agent.set_mode(m);
-    }
+    let agent = equip(agent, &config, &mut mcp)?;
     print_banner(&agent);
     let mut cwd = agent.cwd.clone();
     let mut session_id = agent.session_id.clone();
@@ -487,8 +493,12 @@ async fn run() -> Result<()> {
                         continue;
                     }
                     Some(l) if l.trim() == "/exit" => break,
+                    Some(l) if slash::is_removed_mode(&l) => {
+                        println!("{DIM}{}{RESET}", slash::REMOVED_MODE_NOTICE);
+                        continue;
+                    }
                     Some(l)
-                        if ["/mode", "/model", "/effort", "/variant"]
+                        if ["/model", "/effort", "/variant"]
                             .iter()
                             .any(|c| is_command(&l, c)) =>
                     {
@@ -549,6 +559,13 @@ async fn run() -> Result<()> {
         }
         if let Some(args) = slash::plugins_args(&prompt) {
             println!("{DIM}{}{RESET}", agentex_core::plugins::command(args));
+            if one_shot_mode {
+                break;
+            }
+            continue;
+        }
+        if slash::is_removed_mode(&prompt) {
+            println!("{DIM}{}{RESET}", slash::REMOVED_MODE_NOTICE);
             if one_shot_mode {
                 break;
             }
@@ -656,7 +673,7 @@ fn equip(agent: Agent, config: &Config, mcp: &mut Option<Arc<Mcp>>) -> Result<Ag
 
 fn print_banner(agent: &Agent) {
     println!(
-        "{DIM}agentex · {} · {}{} · mode {} · session {}{RESET}",
+        "{DIM}agentex · {} · {}{} · session {}{RESET}",
         agent.provider.name,
         agent.provider.model,
         agent
@@ -665,7 +682,6 @@ fn print_banner(agent: &Agent) {
             .as_deref()
             .map(|e| format!(" · effort {e}"))
             .unwrap_or_default(),
-        agent.mode.label(),
         agent.session_id
     );
 }
@@ -682,11 +698,14 @@ async fn resume_session(
     let (reply, rx) = tokio::sync::oneshot::channel();
     session.send(Command::Current(reply));
     let current = match rx.await {
-        Ok((_, p)) => p,
+        Ok(p) => p,
         Err(_) => config.provider(None)?,
     };
     let provider = slash::resumed_provider(&config, &saved, &current);
     print_recap(&saved);
+    if let Some(notice) = saved.migration_notice() {
+        println!("{DIM}[{notice}]{RESET}");
+    }
     equip(Agent::resume(saved, provider), &config, mcp)
 }
 
@@ -702,7 +721,7 @@ async fn own_servers(
     use agentex_core::own_mcp::{Access, Approvals, Cli, Scope, Setup, list, managed_names};
     let (reply, rx) = tokio::sync::oneshot::channel();
     session.send(Command::Current(reply));
-    let Some((cli, provider)) = rx.await.ok().and_then(|(_, p)| Some((Cli::of(p.api)?, p))) else {
+    let Some((cli, provider)) = rx.await.ok().and_then(|p| Some((Cli::of(p.api)?, p))) else {
         if approve.is_some() {
             println!("{DIM}this provider has no MCP servers of its own{RESET}");
         }
@@ -766,11 +785,11 @@ fn is_command(line: &str, name: &str) -> bool {
     line == name || line.strip_prefix(name).is_some_and(|r| r.starts_with(' '))
 }
 
-/// `/mode [MODE]`, `/model [ARG]` and `/effort [LEVEL]`: shows or switches.
+/// `/model [ARG]` and `/effort [LEVEL]`: shows or switches.
 async fn switch(line: &str, session: &SessionHandle) {
     let (reply, rx) = tokio::sync::oneshot::channel();
     session.send(Command::Current(reply));
-    let Ok((mode, provider)) = rx.await else {
+    let Ok(provider) = rx.await else {
         return;
     };
     let effort = line
@@ -782,7 +801,7 @@ async fn switch(line: &str, session: &SessionHandle) {
             session.send(Command::SetProvider(p));
         }
         r.text
-    } else if let Some(args) = line.strip_prefix("/model") {
+    } else {
         let config = match Config::load() {
             Ok(c) => c,
             Err(e) => {
@@ -790,15 +809,13 @@ async fn switch(line: &str, session: &SessionHandle) {
                 return;
             }
         };
-        let r = slash::model(&config, &provider, args);
+        let r = slash::model(
+            &config,
+            &provider,
+            line.strip_prefix("/model").unwrap_or(""),
+        );
         if let Some(p) = r.switch {
             session.send(Command::SetProvider(p));
-        }
-        r.text
-    } else {
-        let r = slash::mode(mode, line.strip_prefix("/mode").unwrap_or(""));
-        if let Some(m) = r.switch {
-            session.send(Command::SetMode(m));
         }
         r.text
     };
@@ -1339,26 +1356,6 @@ async fn show_events(
                     "worktree chats are started from the agentex app, not the CLI; tell the user to work on the issue there".into(),
                 ));
             }
-            AgentEvent::PlanApproval { plan, reply, .. } => {
-                println!("{CYAN}? the model's plan:{RESET}");
-                for l in plan.lines() {
-                    println!("  {l}");
-                }
-                print!(
-                    "{CYAN}approve and exit plan mode? [y]es / [n]o, keep planning / or type what to change:{RESET} "
-                );
-                std::io::stdout().flush()?;
-                // End of input: nobody can approve, so it stays a plan.
-                let answer = stdin.next_line().await?.unwrap_or_else(|| "n".into());
-                interrupt(stdin, session, running);
-                let _ = reply.send(match answer.trim() {
-                    // Like a permission prompt, an empty line says yes.
-                    "y" | "yes" | "" => PlanReply::Approve,
-                    "n" | "no" => PlanReply::KeepPlanning(String::new()),
-                    feedback => PlanReply::KeepPlanning(feedback.into()),
-                });
-            }
-            AgentEvent::ModeChanged(m) => println!("\n{DIM}[mode: {}]{RESET}", m.label()),
             AgentEvent::HookReview { hooks, reply } => {
                 println!("{CYAN}? this project's .agentex/config.toml runs these hooks:{RESET}");
                 for h in &hooks {
@@ -1479,6 +1476,10 @@ fn send_followup(
         println!("\n{DIM}{}{RESET}", agentex_core::plugins::command(args));
         return None;
     }
+    if slash::is_removed_mode(line) {
+        println!("\n{DIM}{}{RESET}", slash::REMOVED_MODE_NOTICE);
+        return None;
+    }
     if [
         "/new",
         "/clear",
@@ -1487,7 +1488,6 @@ fn send_followup(
         "/mcp",
         "/compact",
         "/rewind",
-        "/mode",
         "/model",
         "/effort",
         "/variant",

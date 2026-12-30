@@ -185,16 +185,6 @@ mod tests {
     }
 
     #[test]
-    fn every_mode_icon_loads_at_the_lighter_stroke() {
-        for mode in crate::composer::MODE_MENU {
-            let path = crate::composer::mode_info(mode).2.path();
-            let svg = AppAssets.load(&path).unwrap().expect(&path);
-            let svg = String::from_utf8(svg.into_owned()).unwrap();
-            assert!(svg.contains(r#"stroke-width="1.25""#), "{path}: {svg}");
-        }
-    }
-
-    #[test]
     fn provider_assets_render_as_svg() {
         let renderer = gpui_kit::SvgRenderer::new(std::sync::Arc::new(AppAssets));
         for path in [

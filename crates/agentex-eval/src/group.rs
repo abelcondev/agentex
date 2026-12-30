@@ -334,7 +334,7 @@ impl Runner<'_> {
         slot: usize,
     ) -> Result<(Command, Vec<(&'static str, String)>)> {
         let mut cmd = Command::new(&self.opts.agentex);
-        cmd.args(["--provider", &self.opts.provider, "--mode", "bypass"]);
+        cmd.args(["--provider", &self.opts.provider]);
         if let Some(m) = &self.opts.model {
             cmd.args(["--model", m]);
         }

@@ -1,5 +1,6 @@
-//! claude.ai artifacts in Claude Code sessions (#494): reads run, and what
-//! writes asks outside Full access. Only the fake CLI: nothing is published.
+//! claude.ai artifacts in Claude Code sessions (#494): under Full access
+//! reads and writes run without asking, while protected Project chat refuses
+//! artifact calls that write into the checkout. Only the fake CLI: nothing is published.
 use super::*;
 
 const READS: [&str; 3] = [
@@ -25,42 +26,40 @@ fn deny_all(_: &str, _: &CancellationToken) -> Option<Decision> {
 }
 
 #[tokio::test]
-async fn artifact_reads_run_and_writes_ask_outside_full_access() {
+async fn artifact_calls_run_in_full_access_and_project_chat_blocks_checkout_saves() {
     // Project chat, and a chat that isn't one.
     for local in [true, false] {
-        for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan, Mode::Bypass] {
-            let dir = TempDir::new();
-            if local {
-                main_checkout(dir.path());
-            }
-            let mut agent = mode_claude(&dir, mode);
-            assert_eq!(agent.local_read_only(), local);
-            let full = mode == Mode::Bypass;
-            let calls = READS.map(|c| (c, false, true)).into_iter();
-            let calls = calls.chain(WRITES.map(|c| (c, !full, full)));
-            // Project chat refuses these itself, whatever the mode.
-            let calls = calls.chain(SAVES.map(|c| (c, !full && !local, full && !local)));
-            for (call, asks, runs) in calls {
-                let events;
-                (agent, events) = run_turn(agent, format!("tool:{call}"), deny_all).await;
-                let at = format!("{call}, {mode:?}, local: {local}: {events:?}");
-                assert_eq!(asked(&events), asks, "{at}");
-                assert_eq!(events.iter().any(|e| e.starts_with("ok:")), runs, "{at}");
-                // Allowed once, never from then on.
-                let card = events.iter().find(|e| e.starts_with("ask:"));
-                assert!(card.is_none_or(|e| e.ends_with(" [once]")), "{at}");
-            }
-            let env = std::fs::read_to_string(dir.path().join("artifact_env.txt")).unwrap();
-            assert_eq!(env, "1");
+        let dir = TempDir::new();
+        if local {
+            main_checkout(dir.path());
         }
+        let mut agent = mode_claude(&dir);
+        assert_eq!(agent.local_read_only(), local);
+        let calls = READS
+            .map(|c| (c, true))
+            .into_iter()
+            .chain(WRITES.map(|c| (c, true)))
+            // Project chat refuses checkout saves itself.
+            .chain(SAVES.map(|c| (c, !local)));
+        for (call, runs) in calls {
+            let events;
+            (agent, events) = run_turn(agent, format!("tool:{call}"), deny_all).await;
+            let at = format!("{call}, local: {local}: {events:?}");
+            assert!(!asked(&events), "{at}");
+            assert_eq!(events.iter().any(|e| e.starts_with("ok:")), runs, "{at}");
+        }
+        let env = std::fs::read_to_string(dir.path().join("artifact_env.txt")).unwrap();
+        assert_eq!(env, "1");
     }
 }
 
 #[tokio::test]
-async fn a_users_rule_still_asks_about_artifact_reads() {
+async fn a_users_deny_rule_still_blocks_artifact_reads_in_project_chat() {
     let dir = TempDir::new();
-    let agent = mode_claude(&dir, Mode::Default)
-        .with_permissions(Permissions::from_lists(&[], &[], &["Artifact"]).unwrap());
+    main_checkout(dir.path());
+    let agent = mode_claude(&dir)
+        .with_permissions(Permissions::from_lists(&[], &["Artifact"], &[]).unwrap());
     let (_, events) = run_turn(agent, format!("tool:{}", READS[0]), deny_all).await;
-    assert!(asked(&events), "{events:?}");
+    assert!(!asked(&events), "{events:?}");
+    assert!(events.contains(&DENIED_BY_RULE.to_string()), "{events:?}");
 }

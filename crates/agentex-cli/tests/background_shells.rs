@@ -109,7 +109,7 @@ fn ends_on(signal: &str, code: i32) {
     )
     .unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_agentex"))
-        .args(["--mode", "bypass", "-p", "go"])
+        .args(["-p", "go"])
         .current_dir(&dir)
         .env("AGENTEX_CONFIG_DIR", dir.join("config"))
         .env("AGENTEX_DATA_DIR", dir.join("data"))

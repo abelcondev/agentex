@@ -45,10 +45,9 @@ async fn each_engine_hears_the_browser_setting_once_and_when_it_changes() {
             worktree(&dir, &other);
             let mock = MockProvider::start((0..3).map(|_| o_reply_text("a")).collect()).await;
             let mut agent = match engine {
-                Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass),
+                Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path()),
                 _ => cli(engine, &dir),
             };
-            agent.set_mode(Mode::Bypass);
             // Switched in Settings before the last prompt.
             for on in [on, on, !on] {
                 agent = agent.with_browser(setup(on, ready));
@@ -91,21 +90,19 @@ async fn old_chats_resumed_or_forked_while_off_hear_the_rule() {
             let dir = TempDir::new();
             let mock = MockProvider::start((0..3).map(|_| o_reply_text("a")).collect()).await;
             let mut agent = match engine {
-                Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass),
+                Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path()),
                 _ => cli(engine, &dir),
             }
             .with_browser(Setup {
                 on: false,
                 state: State::NotInstalled,
             });
-            agent.set_mode(Mode::Bypass);
             (agent, _) = run_turn(agent, "ls", no_permissions).await;
             if fork {
                 agent.fork(None).unwrap();
             } else {
                 agent = Agent::resume(agent.to_session(), agent.provider.clone());
             }
-            agent.set_mode(Mode::Bypass);
             agent = agent.with_browser(setup(false, true));
             (agent, _) = run_turn(agent, "ls", no_permissions).await;
             run_turn(agent, "ls", no_permissions).await;
@@ -136,12 +133,11 @@ async fn project_chat_gets_browser_instructions_for_its_sandbox() {
             let dir = TempDir::new();
             main_checkout(dir.path());
             let mock = MockProvider::start(vec![o_reply_text("ok")]).await;
-            let mut agent = match engine {
-                Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass),
+            let agent = match engine {
+                Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path()),
                 _ => cli(engine, &dir),
             }
             .with_browser(setup(on, true));
-            agent.set_mode(Mode::Bypass);
             assert!(agent.local_read_only());
             run_turn(agent, "ls", no_permissions).await;
             let prompt = match engine {
@@ -174,44 +170,32 @@ async fn project_chat_gets_browser_instructions_for_its_sandbox() {
 }
 
 #[tokio::test]
-async fn scripts_ask_outside_full_access_and_the_guide_does_not() {
+async fn browser_scripts_and_guide_run_without_asking_in_full_access() {
     for engine in ENGINES {
         for protected in [false, true] {
-            for (command, mode, asks) in [
-                ("true || ego-browser nodejs -e 1", Mode::Default, true),
-                ("true || ego-browser nodejs -e 1", Mode::AcceptEdits, true),
-                ("true || ego-browser nodejs -e 1", Mode::Bypass, false),
-                ("ego-browser skill", Mode::Default, false),
-            ] {
-                let at = format!("{engine:?}, {mode:?}: {command}");
+            for command in ["true || ego-browser nodejs -e 1", "ego-browser skill"] {
+                let at = format!("{engine:?}: {command}");
                 let dir = TempDir::new();
                 if protected {
                     main_checkout(dir.path());
                 }
                 let call = json!({ "command": command }).to_string();
                 let mock = mock_calls(&[("bash", &call)]).await;
-                let mut agent = match engine {
-                    Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), mode),
+                let agent = match engine {
+                    Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path()),
                     _ => cli(engine, &dir),
                 };
-                agent.set_mode(mode);
                 let deny = |_: &str, _: &CancellationToken| Some(Decision::Deny);
                 // Never run the installed CLI in tests. Scripts short-circuit above.
                 if engine == Engine::Native && command == "ego-browser skill" {
                     continue;
                 }
                 let (_, events) = run_turn(agent, format!("run:{command}"), deny).await;
-                if !asks {
-                    assert!(
-                        !events.iter().any(|e| e.starts_with("error:")),
-                        "{at}: {events:?}"
-                    );
-                }
-                assert_eq!(
-                    asked(&events),
-                    asks,
-                    "{at}, protected={protected}: {events:#?}"
+                assert!(
+                    !events.iter().any(|e| e.starts_with("error:")),
+                    "{at}: {events:?}"
                 );
+                assert!(!asked(&events), "{at}, protected={protected}: {events:#?}");
             }
         }
     }
@@ -239,12 +223,11 @@ async fn the_browser_and_the_usage_are_told_together() {
         board.finish_read(&claude, Ok(Some(vec![window])), now());
         let mock = MockProvider::start((0..3).map(|_| o_reply_text("a")).collect()).await;
         let mut agent = match engine {
-            Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass),
+            Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path()),
             _ => cli(engine, &dir),
         }
         .with_usage(board)
         .with_browser(setup(true, true));
-        agent.set_mode(Mode::Bypass);
         for edits in [true, false, true] {
             agent = agent.with_permissions(editable(edits));
             (agent, _) = run_turn(agent, "ls", no_permissions).await;

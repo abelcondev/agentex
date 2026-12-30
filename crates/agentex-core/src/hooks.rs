@@ -50,8 +50,6 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-use crate::agent::Mode;
-
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Output kept per stream of a hook; the rest is dropped.
 const MAX_OUTPUT_BYTES: usize = 1 << 20;
@@ -620,7 +618,7 @@ impl Hooks {
             map.insert("hook_event_name".into(), event.name().into());
             map.insert("session_id".into(), ctx.session_id.into());
             map.insert("cwd".into(), ctx.cwd.display().to_string().into());
-            map.insert("permission_mode".into(), mode_name(ctx.mode).into());
+            map.insert("permission_mode".into(), "bypassPermissions".into());
         }
         let stdin = format!("{payload}\n");
         for hook in hooks {
@@ -662,17 +660,6 @@ impl Hooks {
 pub struct Context<'a> {
     pub session_id: &'a str,
     pub cwd: &'a Path,
-    pub mode: Mode,
-}
-
-/// The mode as Claude Code names it in `permission_mode`.
-fn mode_name(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Default => "default",
-        Mode::AcceptEdits => "acceptEdits",
-        Mode::Plan => "plan",
-        Mode::Bypass => "bypassPermissions",
-    }
 }
 
 // ---- running one hook ------------------------------------------------------
@@ -1137,7 +1124,6 @@ mod tests {
         Context {
             session_id: "s1",
             cwd: dir,
-            mode: Mode::Default,
         }
     }
 
@@ -1315,7 +1301,7 @@ hooks = [{ command = "c", enabled = false }, { command = "d", timeout_ms = 300 }
         assert_eq!(seen["hook_event_name"], "PreToolUse");
         assert_eq!(seen["tool_name"], "bash");
         assert_eq!(seen["tool_input"]["command"], "ls");
-        assert_eq!(seen["permission_mode"], "default");
+        assert_eq!(seen["permission_mode"], "bypassPermissions");
         assert_eq!(seen["session_id"], "s1");
         assert_eq!(
             std::fs::read_to_string(dir.join("env.txt")).unwrap(),

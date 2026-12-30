@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use agentex_core::follow_up_worktree::{self as follow, Delivery, Request, State, Target};
-use agentex_core::{Agent, AgentEvent, Command, Mode, SessionHandle, session};
+use agentex_core::{Agent, AgentEvent, Command, SessionHandle, session};
 use gpui_kit::{TestAppContext, VisualTestContext};
 use tokio::sync::oneshot;
 
@@ -813,7 +813,6 @@ fn a_pull_request_conflict_is_resolved_by_the_tasks_own_chat(cx: &mut TestAppCon
     let (t, cx) = Fixture::open(cx);
     let a = Project::new(&t.home, &["login-12"]);
     let mut task = session::Session::load(&a.tasks[0]).unwrap();
-    task.mode = Mode::Bypass;
     // Not the provider of the config file the tests share, which has no URL.
     task.provider = "scripted".into();
     task.model = "task-model".into();
@@ -898,15 +897,15 @@ fn a_pull_request_conflict_is_resolved_by_the_tasks_own_chat(cx: &mut TestAppCon
     assert_eq!(notes(&a.main), "theirs\n");
     git(&task.cwd, &["merge-base", "--is-ancestor", "main", "HEAD"]);
 
-    // The same session went on, with its model, effort, mode and context,
+    // The same session went on, with its model, effort and context,
     // and got the instruction alone.
     let conv = |app: &crate::AgentexApp| {
         let c = app.conversation(&a.tasks[0]).unwrap();
-        (c.mode, c.provider.effort.clone(), c.cwd.clone())
+        (c.provider.effort.clone(), c.cwd.clone())
     };
     assert_eq!(
         t.app.read_with(cx, |app, _| conv(app)),
-        (Mode::Bypass, Some("high".into()), task.cwd.clone())
+        (Some("high".into()), task.cwd.clone())
     );
     let first = requests
         .try_iter()

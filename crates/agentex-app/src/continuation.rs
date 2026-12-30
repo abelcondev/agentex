@@ -324,7 +324,7 @@ impl AgentexApp {
         match c.state {
             State::Waiting(Request::Queued(_)) => format!("Waits for {task} to take the request"),
             State::Waiting(Request::Running) => match self.status(&c.task) {
-                Some(Status::Question | Status::Plan) => {
+                Some(Status::Question) => {
                     format!("Waits for your answer in {task}")
                 }
                 Some(Status::Working) => format!("After {task}"),

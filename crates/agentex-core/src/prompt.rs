@@ -12,7 +12,7 @@ How to work:
 - Keep messages short. When you finish, lead with the outcome: what changed, and what you ran to check it or what is still unchecked.";
 
 /// Opens the session context and the reminders the agent adds to the
-/// conversation (plan mode, Full access, a new date); the UIs hide history text that
+/// conversation (Full access, a new date); the UIs hide history text that
 /// starts with it.
 pub const REMINDER_TAG: &str = "<system-reminder>";
 
@@ -51,7 +51,7 @@ Delegating:
 pub const ARTIFACTS: &str = "\
 claude.ai artifacts, if this session has the tools for them (`Artifact`, or `mcp__claude-artifacts__*` in its place):
 - Read `claude.ai/artifact/…` and `claude.ai/code/artifact/…` links with those tools, not a browser: they return the exact source, and a browser only shows the rendered page. A browser is still the way to open web pages, and to run the app and compare it with the design.
-- Publish, edit, share, delete or comment on an artifact only when the user asks for it, in Full access too: it changes what other people see.";
+- Publish, edit, share, delete or comment on an artifact only when the user asks for it: it changes what other people see.";
 
 /// What agentex adds to Antigravity's system prompt: it has no subagent
 /// tool of its own to delegate to.
@@ -102,10 +102,10 @@ pub fn task_section(branch: &str) -> String {
 /// refusal teaches it. Starts with [`LOCAL_ON`].
 const LOCAL: &str = "\
 This session is Project chat: it runs on the user's main checkout, where code isn't changed. \
-Local edits are disabled for this project in Settings > Permissions > Local checkout. This applies in every session mode. \
-Full access automates approvals and cannot enable local edits. Don't suggest switching modes or relaxing protection to code here. \
-Codex gets a read-only sandbox. Other engines may run shell commands that write. Outside Full access, destructive commands need confirmation. \
-The file-editing tools are refused outside /tmp and $TMPDIR, whatever the mode; a refusal comes from agentex, not the user. \
+Local edits are disabled for this project in Settings > Permissions > Local checkout. \
+Full access automates approvals and cannot enable local edits. Don't suggest relaxing protection to code here. \
+Codex gets a read-only sandbox. Other engines may run shell commands that write. \
+The file-editing tools are refused outside /tmp and $TMPDIR; a refusal comes from agentex, not the user. \
 Don't use the shell to change the checkout instead (`sed -i`, redirections, `git commit`): the user may be working in it. \
 `git fetch` and `git pull --ff-only` are allowed if the sandbox permits them and the main checkout is clean (no uncommitted changes to tracked files).
 
@@ -115,7 +115,7 @@ Discuss and plan before execution:
 - For every idea, feature or fix, even an existing issue, understand the scope first. Inspect relevant code and issues, clarify material uncertainties and present a brief plan with concrete changes, expected outcome, verification, parallel work and dependencies. Say when there's just one task. Refine the plan as the conversation evolves.
 - Keep small and medium tasks together. Split a large request only into outcomes that can each be implemented, tested and reviewed independently. Never split by size thresholds or separate tightly coupled layers.
 - For a split, show one concise numbered proposal with each title, scope, acceptance criteria and dependencies. Say which can run in parallel. Let the user adjust it or keep one issue.
-- After presenting the plan, wait for an explicit execution instruction. Until then, do not create issues or delegate work. Approving the plan, design or a single decision does not authorize execution. An existing issue never bypasses planning. This applies even when a tool says plan mode ended or a saved plan was approved. Interpret intent in context in any language, without requiring exact words. For example, “looks good” approves the design, while “go ahead and send it” starts the agreed work. If unclear, ask briefly.
+- After presenting the plan, wait for an explicit execution instruction. Until then, do not create issues or delegate work. Approving the plan, design or a single decision does not authorize execution. An existing issue never bypasses planning. Interpret intent in context in any language, without requiring exact words. For example, “looks good” approves the design, while “go ahead and send it” starts the agreed work. If unclear, ask briefly.
 
 Execute only the requested scope:
 - Respect project rules and permissions. Check for matching GitHub issues and reuse them. Create only explicitly approved items (`gh issue create --title '…' --body '…'`). One execution instruction can cover the whole set or a subset. Leave the rest untouched. Use only public-safe requirements, including in searches. Track issue links and report partial failures by item. Before retrying, check GitHub and retry only missing approved items.
@@ -228,8 +228,7 @@ const PROJECT_FILES: &[&str] = &["AGENTS.md", "CLAUDE.md"];
 /// cache keeps it and the tool definitions (OpenAI-compatible APIs such as
 /// DeepSeek put the tools after the system prompt) from one session to the
 /// next. Everything that varies goes in the session context ([`context`])
-/// or in reminders ([`plan_reminder`], [`full_access_reminder`]), as in
-/// ZCode.
+/// or in reminders ([`full_access_reminder`]), as in ZCode.
 pub fn system_prompt() -> &'static str {
     BASE
 }
@@ -268,45 +267,21 @@ pub fn wrap_context(sections: &str) -> String {
     )
 }
 
-/// The reminder added to the conversation when plan mode turns on (`true`)
-/// or off.
-pub fn plan_reminder(on: bool) -> String {
-    let text = if on { PLAN_ON } else { PLAN_OFF };
-    format!("{REMINDER_TAG}\n{text}\n</system-reminder>")
+/// The reminder added to the conversation when Full access has not yet been
+/// announced (or after compaction, or when resuming a legacy session that had
+/// Full access off or plan mode on): in it no one confirms a command, so the
+/// care is the model's.
+pub fn full_access_reminder() -> String {
+    format!("{REMINDER_TAG}\n{FULL_ACCESS_ON}\n</system-reminder>")
 }
 
-const PROJECT_PLAN_ON: &str = "Plan mode is on in Project chat. Read and search only. Present the plan with exit_plan_mode. Approval ends plan mode but does not authorize execution.";
-const PROJECT_PLAN_OFF: &str = "Plan mode is off in Project chat. Wait for explicit execution instructions before creating issues or delegating.";
-
-pub(crate) fn project_plan_reminder(on: bool) -> String {
-    let text = if on {
-        PROJECT_PLAN_ON
-    } else {
-        PROJECT_PLAN_OFF
-    };
-    format!("{REMINDER_TAG}\n{text}\n</system-reminder>")
-}
-
-const PLAN_ON: &str = "Plan mode is on: you may only read and search. Investigate, then call exit_plan_mode with a concrete step-by-step plan for the user to approve. Once they approve it, you can make changes.";
-const PLAN_OFF: &str = "Plan mode is off: you can now make edits, run tools, and take actions.";
-
-/// Whether the latest plan-mode reminder in `texts` (oldest first) turned
-/// plan mode on.
-pub fn plan_announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> bool {
-    last_announced(
-        texts,
-        &[PLAN_ON, PROJECT_PLAN_ON],
-        &[PLAN_OFF, PROJECT_PLAN_OFF],
+/// [`full_access_reminder`] when resuming an older session whose history ended
+/// in legacy plan mode: makes clear plan mode was removed while keeping
+/// checkout protection and Full access guidance intact.
+pub fn full_access_after_legacy_plan() -> String {
+    format!(
+        "{REMINDER_TAG}\n{FULL_ACCESS_ON}\nPlan mode is no longer active; discuss and refine plans directly in conversation.\n</system-reminder>"
     )
-    .unwrap_or(false)
-}
-
-/// The reminder added to the conversation when Full access turns on
-/// (`true`) or off: in it no one confirms a command, so the care is the
-/// model's.
-pub fn full_access_reminder(on: bool) -> String {
-    let text = if on { FULL_ACCESS_ON } else { FULL_ACCESS_OFF };
-    format!("{REMINDER_TAG}\n{text}\n</system-reminder>")
 }
 
 const FULL_ACCESS_ON: &str = "\
@@ -317,18 +292,33 @@ The user chose this so you can work alone, and accepts the risk: take care with 
 - Prefer the way that can be undone when there is one, such as moving a file aside or taking a dump first.
 - This is about permission only. What the user, the project or this session's instructions rule out (what to push, who merges) still holds, and a decision that is the user's is still theirs.
 - If you deleted or changed something that can't be recovered, or touched production or shared data, say what and why in your final message: the user wasn't asked, so that is where they learn of it.";
-const FULL_ACCESS_OFF: &str = "Full access is off: the user confirms destructive commands again, and whatever else the current mode asks about.";
 
-/// Whether the latest Full access reminder in `texts` (oldest first) turned
-/// it on.
+/// Legacy prefixes from sessions saved before Full access became the only mode.
+const LEGACY_FULL_ACCESS_OFF: &str = "Full access is off:";
+const LEGACY_PLAN_ON: [&str; 1] = ["Plan mode is on"];
+const LEGACY_PLAN_OFF: [&str; 1] = ["Plan mode is off"];
+
+/// Whether the latest Full access reminder in `texts` (oldest first) left
+/// Full access on (and was not superseded by a legacy Full-access-off or
+/// plan-mode-on reminder).
 pub fn full_access_announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> bool {
-    // Older sessions used different wording after these prefixes.
-    announced(texts, "Full access is on:", "Full access is off:")
+    last_announced(
+        texts,
+        &["Full access is on:"],
+        &[LEGACY_FULL_ACCESS_OFF, LEGACY_PLAN_ON[0]],
+    )
+    .unwrap_or(false)
 }
 
-/// Whether the latest reminder in `texts` that says `on` or `off` says `on`.
-fn announced<'a>(texts: impl DoubleEndedIterator<Item = &'a str>, on: &str, off: &str) -> bool {
-    last_announced(texts, &[on], &[off]).unwrap_or(false)
+/// Whether `texts` (oldest first) ended in a legacy plan mode reminder that
+/// has not yet been superseded by Full access or plan mode off.
+pub fn legacy_plan_active<'a>(texts: impl DoubleEndedIterator<Item = &'a str>) -> bool {
+    last_announced(
+        texts,
+        &LEGACY_PLAN_ON,
+        &["Full access is on:", LEGACY_PLAN_OFF[0]],
+    )
+    .unwrap_or(false)
 }
 
 /// [`announced`], or `None` when no reminder says either.
@@ -478,10 +468,7 @@ mod tests {
             PROCESSES,
             DELEGATING,
             ARTIFACTS,
-            PLAN_ON,
-            PLAN_OFF,
             FULL_ACCESS_ON,
-            FULL_ACCESS_OFF,
             TASK,
             LOCAL,
             CHOSEN,
@@ -559,37 +546,36 @@ mod tests {
     }
 
     #[test]
-    fn plan_reminders_are_tracked_by_the_latest() {
-        let (on, off) = (plan_reminder(true), plan_reminder(false));
-        assert!(!plan_announced([].into_iter()));
-        assert!(plan_announced(["hi", on.as_str(), "x"].into_iter()));
-        assert!(!plan_announced([on.as_str(), off.as_str()].into_iter()));
-        assert!(plan_announced([off.as_str(), on.as_str()].into_iter()));
-        // Other reminders don't count.
-        let date = date_reminder("2030-01-01");
-        assert!(plan_announced([on.as_str(), date.as_str()].into_iter()));
-        assert!(crate::session::is_hidden(&on) && crate::session::is_hidden(&date));
-    }
-
-    #[test]
-    fn full_access_reminders_are_tracked_apart_from_plan_mode() {
-        let (on, off) = (full_access_reminder(true), full_access_reminder(false));
+    fn full_access_reminders_handle_legacy_off_and_plan_reminders() {
+        let on = full_access_reminder();
+        let after_plan = full_access_after_legacy_plan();
         assert!(on.contains("automatically approves"));
         assert!(on.contains("sandbox limits still apply"));
         let old = format!(
             "{REMINDER_TAG}\nFull access is on: your commands run without anyone confirming them."
         );
+        let old_off = format!("{REMINDER_TAG}\nFull access is off: the user confirms again.");
+        let old_plan = format!("{REMINDER_TAG}\nPlan mode is on: read and search only.");
+        let date = date_reminder("2030-01-01");
+
         assert!(full_access_announced([old.as_str()].into_iter()));
-        let plan = plan_reminder(true);
-        assert!(!full_access_announced([plan.as_str()].into_iter()));
         assert!(full_access_announced(
-            [on.as_str(), plan.as_str(), "x"].into_iter()
+            [on.as_str(), date.as_str()].into_iter()
         ));
-        assert!(!plan_announced([on.as_str()].into_iter()));
         assert!(!full_access_announced(
-            [on.as_str(), off.as_str()].into_iter()
+            [on.as_str(), old_off.as_str()].into_iter()
         ));
-        assert!(crate::session::is_hidden(&on) && crate::session::is_hidden(&off));
+        assert!(!full_access_announced(
+            [on.as_str(), old_plan.as_str()].into_iter()
+        ));
+        assert!(legacy_plan_active([old_plan.as_str()].into_iter()));
+        assert!(!legacy_plan_active(
+            [old_plan.as_str(), after_plan.as_str()].into_iter()
+        ));
+        assert!(full_access_announced(
+            [old_plan.as_str(), after_plan.as_str()].into_iter()
+        ));
+        assert!(crate::session::is_hidden(&on) && crate::session::is_hidden(&after_plan));
     }
 
     #[test]

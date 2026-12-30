@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use agentex_core::continuation::{Ended, NOT_SAID, Outcome, Plan, Request, State, is_message};
 use agentex_core::follow_up_worktree::{self as follow, Delivery, Target};
 use agentex_core::message::Message;
-use agentex_core::{AgentEvent, Command, Mode, session};
+use agentex_core::{AgentEvent, Command, session};
 use gpui_kit::{TestAppContext, VisualTestContext, px, size};
 use serde_json::json;
 use tokio::sync::oneshot;
@@ -32,7 +32,6 @@ fn plan() -> Plan {
 fn say(id: &str, text: &str) {
     let mut saved = session::Session::load(id).unwrap();
     saved.history = vec![Message::user_text(text)];
-    saved.mode = Mode::Bypass;
     saved.save().unwrap();
 }
 
@@ -636,7 +635,6 @@ fn both_chats_run_on_their_own_until_project_chat_was_told(cx: &mut TestAppConte
     });
     t.app.read_with(cx, |app, _| {
         assert_eq!(app.conv().session_id, elsewhere);
-        assert_eq!(app.conversation(&p.local).unwrap().mode, Mode::Bypass);
     });
     assert_eq!(t.stands(&id, cx), State::Sent);
     assert_eq!(t.messages(&p.local, cx).len(), 1);
@@ -845,7 +843,6 @@ fn a_conflict_is_fixed_by_its_task_and_project_chat_goes_on(cx: &mut TestAppCont
     let (t, cx) = Fixture::open(cx);
     let p = Project::new(&t.home, &["login-12"]);
     let mut saved = session::Session::load(&p.tasks[0]).unwrap();
-    saved.mode = Mode::Bypass;
     // Not the provider of the config file the tests share, which has no URL.
     saved.provider = "scripted".into();
     saved.model = "task-model".into();

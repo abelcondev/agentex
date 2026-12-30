@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentex_core::{
-    Config, Mode, ProviderConfig, browser,
+    Config, ProviderConfig, browser,
     config::{self, ApiKind, Appearance, Sounds},
     hooks::{Hook, Hooks},
     mcp::{Mcp, ServerConfig, ServerState},
@@ -31,7 +31,6 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::composer::{MODE_MENU, mode_info};
 use crate::icons::Lucide;
 use crate::notify;
 use crate::providers::{ProvidersEvent, ProvidersPage};
@@ -159,7 +158,7 @@ impl Section {
     }
 
     /// Whether its selector goes in the shared page header. Hooks has room
-    /// there; Permissions puts it with the rules, after the default mode.
+    /// there; Permissions puts it with the rules, after the local checkout setting.
     fn scope_in_header(self) -> bool {
         self.supports_scope() && matches!(self, Section::Hooks)
     }
@@ -173,8 +172,6 @@ pub enum SettingsEvent {
         api: ApiKind,
         signed_in: bool,
     },
-    /// The mode new sessions start in was saved.
-    DefaultMode(Mode),
     /// The saved permission rules changed.
     Permissions(Permissions),
     Appearance(Appearance),
@@ -243,8 +240,6 @@ type OwnServers = Result<Vec<own_mcp::Server>, String>;
 pub struct SettingsView {
     pub section: Section,
     cwd: PathBuf,
-    /// The mode new sessions start in (`default_mode`).
-    default_mode: Mode,
     appearance: Appearance,
     memory_on: bool,
     browser_on: bool,
@@ -291,7 +286,6 @@ impl SettingsView {
     ) -> Self {
         let appearance = config.appearance;
         let memory_on = config.memory;
-        let default_mode = config.default_mode;
         let sounds = config.sounds.clone();
         let mcp_config = config
             .mcp_servers
@@ -313,7 +307,6 @@ impl SettingsView {
         Self {
             section: Section::Providers,
             cwd,
-            default_mode,
             appearance,
             memory_on,
             browser_on: browser::enabled(),
@@ -554,18 +547,6 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn set_default_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        match Config::save_default_mode(mode) {
-            Ok(()) => {
-                self.default_mode = mode;
-                self.message = Some(("Applies to new sessions.".into(), false));
-                cx.emit(SettingsEvent::DefaultMode(mode));
-            }
-            Err(e) => self.message = Some((format!("{e:#}"), true)),
-        }
-        cx.notify();
-    }
-
     fn set_sounds(&mut self, sounds: Sounds, cx: &mut Context<Self>) {
         match Config::save_sounds(&sounds) {
             Ok(()) => {
@@ -719,25 +700,6 @@ impl SettingsView {
 
     fn render_permissions(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let scope = self.scope;
-        let modes = card(p).children(MODE_MENU.into_iter().enumerate().map(|(ix, m)| {
-            let (title, text, icon) = mode_info(m);
-            let selected = m == self.default_mode;
-            row(("mode", ix), ix, p)
-                .cursor_pointer()
-                .hover(|d| d.bg(p.hover))
-                .child(Icon::new(icon).medium().text_color(p.muted))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().text_sm().child(title))
-                        .child(div().text_xs().text_color(p.muted).child(text)),
-                )
-                .when(selected, |r| {
-                    r.child(Icon::new(IconName::Check).medium().text_color(p.ink))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| this.set_default_mode(m, cx)))
-        }));
 
         let add_button = |behavior: Behavior| {
             Button::new(("add-rule", behavior as usize))
@@ -849,18 +811,6 @@ impl SettingsView {
 
         v_flex()
             .gap_6()
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(subheading("Default mode", None, p))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.faint)
-                            .child("New sessions start in it. The composer's mode menu changes only its own session."),
-                    )
-                    .child(modes),
-            )
             .child(self.render_local_edits(p, cx))
             .child(self.render_scope_selector(p, cx))
             .child(
@@ -910,7 +860,7 @@ impl SettingsView {
                                 .flex_1()
                                 .child(div().text_sm().child("Allow edits in this project's local checkout"))
                                 .child(div().text_xs().text_color(p.muted).child(
-                                    "This project setting applies to Project chat in every mode, including Full access. \
+                                    "This project setting applies to Project chat. \
                                      When off, Codex uses a read-only sandbox. agentex blocks checkout edits through file tools, \
                                      but other engines can still run shell commands that write. Use a worktree for code changes. \
                                      Worktrees and folders outside Git are unaffected.",
@@ -1513,8 +1463,8 @@ impl SettingsView {
                             .child(div().text_sm().child("Let agents use the browser"))
                             .child(div().text_xs().text_color(p.muted).child(
                                 "They work in an \"agentex\" profile without your accounts, unless you ask for another. \
-                                 Outside Full access, each script asks first. Project chat can inspect and test pages. \
-                                 Codex requires Full access and can't use ego in protected Project chat.",
+                                 Project chat can inspect and test pages. \
+                                 Codex can't use ego in protected Project chat.",
                             )),
                     )
                     .child(
@@ -1541,7 +1491,7 @@ impl SettingsView {
             (
                 notify::Cue::Attention,
                 "Needs your approval",
-                "A permission, question or plan waits for you.",
+                "A permission or question waits for you.",
             ),
             (
                 notify::Cue::Failed,

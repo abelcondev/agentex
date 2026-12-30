@@ -1,11 +1,10 @@
 //! Slash commands shared by the CLI and the app: `/help` (ZCode's
-//! `formatSlashCommandHelp`), `/model`, `/effort` and `/mode`
-//! (`handleModelCommand` / `handleEffortCommand` / `handleModeCommand`) and what `/resume` picks: the text to show, and what
-//! to switch to.
+//! `formatSlashCommandHelp`), `/model` and `/effort`
+//! (`handleModelCommand` / `handleEffortCommand`) and what `/resume` picks:
+//! the text to show, and what to switch to.
 
 use std::path::Path;
 
-use crate::agent::Mode;
 use crate::config::{Config, ProviderConfig};
 use crate::session::{self, Session};
 
@@ -124,18 +123,6 @@ pub const COMMANDS: &[Entry] = &[
             "Lists the plugins of ~/.config/agentex/plugins/ and of `[plugins] dirs` in the config file, with what each brings.",
             "Use enable or disable with a plugin id (or name) to persist the switch in the user config.",
             "Plugin changes apply to new sessions.",
-        ],
-        only: None,
-    },
-    Entry {
-        name: "mode",
-        aliases: &[],
-        usage: MODE_USAGE,
-        summary: "Show or switch the permission mode.",
-        details: &[
-            "Without arguments, shows the current mode and the available ones.",
-            "ZCode's names (build, guarded, edit, yolo) work too.",
-            "Runs while the agent works, too.",
         ],
         only: None,
     },
@@ -352,7 +339,20 @@ pub fn resumed_provider(
     }
 }
 
-/// What a `/model` or `/mode` command says, and the switch it asks for.
+/// Whether `line` is the removed `/mode` command (alone or with arguments).
+pub fn is_removed_mode(line: &str) -> bool {
+    let line = line.trim();
+    line == "/mode"
+        || line
+            .strip_prefix("/mode")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+/// Message shown when someone invokes the removed `/mode` command.
+pub const REMOVED_MODE_NOTICE: &str =
+    "The /mode command was removed: Full access is now the only permission mode.";
+
+/// What a `/model` or `/effort` command says, and the switch it asks for.
 #[derive(Debug)]
 pub struct Reply<T> {
     pub text: String,
@@ -366,32 +366,8 @@ impl<T> Reply<T> {
     }
 }
 
-pub const MODE_USAGE: &str = "/mode [ask|edits|plan|bypass]";
 pub const MODEL_USAGE: &str = "/model [list|provider|provider/model|model]";
 pub const EFFORT_USAGE: &str = "/effort [list|<level>]";
-
-/// `/mode [MODE]`: without arguments shows the current mode; with one,
-/// switches to it. ZCode's names (build, guarded, edit, yolo) work too.
-pub fn mode(current: Mode, args: &str) -> Reply<Mode> {
-    let available = Mode::ALL.map(Mode::id).join(", ");
-    let arg = args.trim();
-    if arg.is_empty() {
-        return Reply::show(format!(
-            "Current mode: {} ({}). Available modes: {available}.",
-            current.id(),
-            current.label()
-        ));
-    }
-    match Mode::parse(arg) {
-        Some(m) => Reply {
-            text: format!("Mode switched to {} ({}).", m.id(), m.label()),
-            switch: Some(m),
-        },
-        None => Reply::show(format!(
-            "Unsupported mode: {arg}. Available modes: {available}."
-        )),
-    }
-}
 
 /// `/model [list|provider|provider/model|model]`: without arguments (or
 /// `list`) shows the current model and the configured providers; otherwise
@@ -581,23 +557,20 @@ mod tests {
             appearance: Default::default(),
             check_updates: true,
             keep_tasks_current: true,
-            default_mode: Mode::Default,
+            has_legacy_default_mode: false,
+            migrated_default_mode: None,
             sounds: Default::default(),
         }
     }
 
     #[test]
-    fn mode_shows_switches_and_takes_zcode_names() {
-        let r = mode(Mode::Default, "");
-        assert!(r.switch.is_none());
-        assert!(r.text.starts_with("Current mode: ask"), "{}", r.text);
-        assert_eq!(mode(Mode::Default, "plan").switch, Some(Mode::Plan));
-        assert_eq!(mode(Mode::Default, " YOLO ").switch, Some(Mode::Bypass));
-        assert_eq!(mode(Mode::Plan, "edit").switch, Some(Mode::AcceptEdits));
-        assert_eq!(mode(Mode::Plan, "build").switch, Some(Mode::Default));
-        let bad = mode(Mode::Default, "nope");
-        assert!(bad.switch.is_none());
-        assert!(bad.text.starts_with("Unsupported mode: nope"));
+    fn mode_command_is_removed() {
+        assert!(find(Client::Cli, "mode").is_none());
+        assert!(find(Client::App, "mode").is_none());
+        assert!(is_removed_mode("/mode"));
+        assert!(is_removed_mode(" /mode plan "));
+        assert!(!is_removed_mode("/model"));
+        assert!(!is_removed_mode("/model deepseek"));
     }
 
     #[test]

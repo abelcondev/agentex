@@ -355,13 +355,10 @@ impl AgentexApp {
     }
 
     /// Where the keys go back to when what held them leaves: a waiting
-    /// permission, question or plan card first (its Enter/Esc/y/n answer
+    /// permission or question card first (its Enter/Esc/y/n answer
     /// it), else the composer.
     pub(crate) fn focus_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.conv().pending.is_empty()
-            || self.conv().questions.is_some()
-            || self.conv().plan.is_some()
-        {
+        if self.conv().has_card() {
             window.focus(&self.permission_focus, cx);
         } else {
             self.input.update(cx, |s, cx| s.focus(window, cx));

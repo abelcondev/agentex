@@ -44,12 +44,13 @@ impl SessionIo {
         self.wanted.is_some()
     }
 
-    pub(super) fn startup(prompt: Option<String>) -> Self {
+    pub(super) fn startup(prompt: Option<String>, notice: Option<String>) -> Self {
         Self {
             startup: true,
             first_scan: true,
             scanner: Some(Scanner::default()),
             prompt,
+            notice,
             ..Default::default()
         }
     }
@@ -226,6 +227,9 @@ impl AgentexApp {
                 && let Some(id) = self.chat_of(&info.key, false)
             {
                 self.request_history(&id, cx);
+            } else {
+                // Already shown in the initial conversation; don't leak it into a later open.
+                self.session_io.notice = None;
             }
         } else if let Some(target) = target {
             if let Some(id) = target {

@@ -16,7 +16,7 @@ use gpui_kit::component::{
 
 use super::*;
 use crate::icons::Lucide;
-use crate::style::{IconSize, Palette, TypeExt};
+use crate::style::{Palette, TypeExt};
 
 /// An image waiting in the composer to go with the next prompt.
 pub(crate) struct Attached {
@@ -527,62 +527,16 @@ impl AgentexApp {
     }
 }
 
-fn composer_mode_info(mode: Mode, protected: bool) -> (&'static str, &'static str, Lucide) {
-    let (title, description, icon) = mode_info(mode);
-    let description = match (protected, mode) {
-        (true, Mode::Bypass) => "Auto-approve even destructive commands.",
-        (true, Mode::Plan) => "Plan changes for a worktree.",
-        (true, _) => "Confirm destructive commands.",
-        _ => description,
-    };
-    (title, description, icon)
-}
-
-fn mode_tooltip(mode: Mode, protected: bool) -> String {
-    let (title, description, _) = composer_mode_info(mode, protected);
-    let mut tip = format!("{title} (Shift+Tab)\n{description}");
-    if protected {
-        tip.push_str("\nLocal checkout protected in every mode. Use a worktree for code changes.\nProject setting in Settings > Permissions > Local checkout");
-    }
-    tip
-}
-
-/// How ZCode names and describes each permission mode in its menu.
-pub(crate) fn mode_info(mode: Mode) -> (&'static str, &'static str, Lucide) {
-    match mode {
-        Mode::Plan => ("Plan mode", "Plan before editing.", Lucide::Lightbulb),
-        Mode::Default => (
-            "Ask before changes",
-            "Ask before file changes and commands.",
-            Lucide::Hand,
-        ),
-        Mode::AcceptEdits => (
-            "Accept edits",
-            "Edit files without asking; ask before commands.",
-            Lucide::ShieldCheck,
-        ),
-        Mode::Bypass => (
-            "Full access",
-            "Auto-approve permitted tool calls.",
-            Lucide::Shield,
-        ),
-    }
-}
-
-/// The order the mode menu lists them in, as ZCode does.
-/// The conversation's width from which the composer's mode and model show
-/// their labels; below it they are icons only.
+/// The conversation's width from which the composer's model shows its label;
+/// below it, it is icon only.
 pub(crate) const LABELS_FROM: f32 = 480.;
 /// The width from which the context's tokens and share show beside its ring:
 /// below it they would squeeze the project's and the branch's names.
 const CONTEXT_LABEL_FROM: f32 = LABELS_FROM + 80.;
-/// What the icons-only composer needs across: attach, mode, model and send,
+/// What the icons-only composer needs across: attach, model and send,
 /// under a strip with the project, its branch and two icons, with the card's
 /// and the column's padding.
 pub(crate) const ICONS_ONLY_MIN: f32 = 280.;
-
-pub(crate) const MODE_MENU: [Mode; 4] =
-    [Mode::Plan, Mode::Default, Mode::AcceptEdits, Mode::Bypass];
 
 /// Height of the home screen under its greeting, in the lowest window: the
 /// stack with both cards, one of them open on a row or so, and the header.
@@ -639,40 +593,6 @@ impl AgentexApp {
             }
         })
         .detach();
-    }
-
-    /// Switches the session's mode, at once even while a turn runs.
-    pub(crate) fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
-        self.switch_mode(mode);
-        cx.notify();
-    }
-
-    pub(crate) fn switch_mode(&mut self, mode: Mode) {
-        self.conv_mut().mode = mode;
-        self.conv().session.send(Command::SetMode(mode));
-        // Full access answers the tool calls waiting for the user: that is
-        // what switching to it means. (The session answers them too, and
-        // those another mode allows; see `drop_answered_cards`.)
-        if mode == Mode::Bypass {
-            let mut kept = std::collections::VecDeque::new();
-            for p in self.conv_mut().pending.drain(..) {
-                match p.reply {
-                    PermissionReply::Tool(reply) => {
-                        let _ = reply.send(Decision::Allow);
-                    }
-                    PermissionReply::HookTrust(_) => kept.push_back(p),
-                }
-            }
-            self.conv_mut().pending = kept;
-            self.conv_mut().card_row = 0;
-        }
-        self.drop_answered_cards();
-    }
-
-    /// Drops the permission cards nobody waits for any more: the session
-    /// answered them (a mode switch allowed the call) or stopped waiting.
-    pub(crate) fn drop_answered_cards(&mut self) {
-        self.conv_mut().drop_answered_cards();
     }
 
     /// Switches to another provider's model, as `/model <provider>` does.
@@ -952,52 +872,6 @@ impl AgentexApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let this = cx.entity().downgrade();
-        let mode = self.conv().mode;
-        let (title, _, icon) = mode_info(mode);
-        let protected = self.local_read_only();
-        let tooltip = mode_tooltip(mode, protected);
-        let mode_menu = chip(Button::new("mode"))
-            .child(chip_body(icon, (!narrow).then(|| title.into())))
-            .when(narrow, icon_chip)
-            .dropdown_caret(!narrow)
-            // Tool calls run without asking: keep that in sight.
-            .when(mode == Mode::Bypass, |b| b.text_color(p.ember))
-            .tooltip(tooltip)
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, {
-                let this = this.clone();
-                move |menu, _, cx| {
-                    let faint = style::palette(cx).muted;
-                    let mut menu = menu.check_side(Side::Right).min_w(px(300.));
-                    if protected {
-                        menu = menu.item(
-                            PopupMenuItem::new("Local checkout protected in every mode")
-                                .icon(Icon::new(Lucide::PencilOff).medium())
-                                .disabled(true),
-                        );
-                    }
-                    for m in MODE_MENU {
-                        let this = this.clone();
-                        let (title, description, icon) = composer_mode_info(m, protected);
-                        menu = menu.item(
-                            PopupMenuItem::element(move |_, _| {
-                                v_flex()
-                                    .w_full()
-                                    .py_0p5()
-                                    .child(div().text_sm().child(title))
-                                    .child(div().text_xs().text_color(faint).child(description))
-                            })
-                            .icon(Icon::new(icon).medium().text_color(faint))
-                            .checked(m == mode)
-                            .on_click(move |_, _, cx| {
-                                let _ = this.update(cx, |this, cx| this.set_mode(m, cx));
-                            }),
-                        );
-                    }
-                    menu
-                }
-            });
-        let mode_menu = shrink_button(mode_menu, narrow);
         let model_label = model_label(&self.conv().provider);
         let model_name = model_display_name(&self.conv().provider, &self.conv().provider.model);
         let effort = self.conv().provider.effort.as_deref().map(effort_label);
@@ -1138,7 +1012,6 @@ impl AgentexApp {
                     .rounded(style::RADIUS_SM)
                     .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
             )
-            .child(mode_menu)
             .child(div().flex_1().min_w_0())
             .child(model_menu)
             .children(stop)
@@ -2206,17 +2079,6 @@ mod tests {
     use agentex_core::tasks::TaskInfo;
     use gpui_kit::component::input::{InlineToken, InputContent};
     use gpui_kit::px;
-
-    #[test]
-    fn checkout_protection_is_independent_of_mode() {
-        for mode in super::MODE_MENU {
-            let tip = super::mode_tooltip(mode, true);
-            assert!(tip.contains("protected in every mode"));
-            assert!(tip.contains("worktree"));
-            assert!(!super::mode_tooltip(mode, false).contains("protected"));
-        }
-        assert!(super::mode_tooltip(super::Mode::Bypass, true).contains("Auto-approve"));
-    }
 
     #[test]
     fn image_token_index_parses_one_based_ids() {

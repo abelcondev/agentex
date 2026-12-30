@@ -1,5 +1,5 @@
 //! Runs tasks: a fresh worktree at the task's commit, a fresh copy of the
-//! data dir, `agentex -p` in bypass mode, then the task's check.
+//! data dir, `agentex -p` under Full access, then the task's check.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -441,7 +441,7 @@ impl<'a> Runner<'a> {
         let timeout = Duration::from_secs(task.timeout_secs.unwrap_or(self.file.timeout_secs));
 
         let mut cmd = Command::new(&self.opts.agentex);
-        cmd.args(["--provider", &self.opts.provider, "--mode", "bypass"]);
+        cmd.args(["--provider", &self.opts.provider]);
         if let Some(m) = &self.opts.model {
             cmd.args(["--model", m]);
         }

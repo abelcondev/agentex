@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::agent::Mode;
 use crate::followup::Followup;
 use crate::mcp::ServerConfig;
+use crate::session::LegacyMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -169,7 +169,8 @@ struct FileConfig {
     appearance: Appearance,
     check_updates: Option<bool>,
     keep_tasks_current: Option<bool>,
-    /// A mode name, as `/mode` takes it.
+    /// Legacy default mode from an older config file, kept only to migrate
+    /// visibly to Full access.
     default_mode: Option<String>,
     #[serde(default)]
     sounds: Sounds,
@@ -252,11 +253,10 @@ pub struct Config {
     /// (`keep_tasks_current = false` turns it off); see
     /// [`crate::keep_current`]. The CLI ignores it.
     pub keep_tasks_current: bool,
-    /// The mode the app's new sessions start in (`default_mode = "bypass"`,
-    /// any name `/mode` takes); Full access when unset or unknown:
-    /// everything runs without asking, destructive commands too. The CLI
-    /// ignores it: it takes `--mode`.
-    pub default_mode: Mode,
+    /// Whether the config file still had a legacy `default_mode` key.
+    pub has_legacy_default_mode: bool,
+    /// The restrictive legacy `default_mode` read from the config file, if any.
+    pub migrated_default_mode: Option<LegacyMode>,
     /// The app's notification sounds; the CLI ignores them.
     pub sounds: Sounds,
 }
@@ -569,14 +569,22 @@ impl Config {
             memory: file.memory.unwrap_or(true),
             check_updates: file.check_updates.unwrap_or(true),
             keep_tasks_current: file.keep_tasks_current.unwrap_or(true),
-            default_mode: file
-                .default_mode
-                .as_deref()
-                .and_then(Mode::parse)
-                .unwrap_or(Mode::Bypass),
+            has_legacy_default_mode: file.default_mode.is_some(),
+            migrated_default_mode: file.default_mode.as_deref().and_then(LegacyMode::parse),
             appearance: file.appearance,
             sounds: file.sounds,
         })
+    }
+
+    /// Notice shown when an older config file had a restrictive `default_mode`.
+    pub fn migration_notice(&self) -> Option<String> {
+        self.migrated_default_mode.map(LegacyMode::config_notice)
+    }
+
+    /// Removes the obsolete `default_mode` key from the user's config file,
+    /// keeping the rest of the file and its comments.
+    pub fn clear_legacy_default_mode() -> Result<()> {
+        clear_legacy_default_mode_in(&config_path())
     }
 
     /// Writes `followup = "<mode>"` to the config file, keeping the rest.
@@ -605,14 +613,6 @@ impl Config {
         let path = config_path();
         let mut doc = read_doc(&path)?;
         doc["check_updates"] = toml_edit::value(on);
-        write_doc(&path, &doc)
-    }
-
-    /// Writes `default_mode = "<mode>"` to the config file, keeping the rest.
-    pub fn save_default_mode(mode: Mode) -> Result<()> {
-        let path = config_path();
-        let mut doc = read_doc(&path)?;
-        doc["default_mode"] = toml_edit::value(mode.id());
         write_doc(&path, &doc)
     }
 
@@ -861,11 +861,27 @@ fn save_sounds_to(path: &Path, sounds: &Sounds) -> Result<()> {
     write_doc(path, &doc)
 }
 
-/// Tables older versions wrote that nothing reads any more: per-agent models
-/// (`[agents]`) and subagent caps (`[limits]`), from when agentex had its own
-/// subagents. A config that has them loads (they are ignored), and the next
-/// save drops them.
-const OBSOLETE: &[&str] = &["agents", "limits"];
+/// Keys and tables older versions wrote that nothing reads any more:
+/// per-agent models (`[agents]`), subagent caps (`[limits]`), and
+/// `default_mode` (Full access is now the only mode). A config that has them
+/// loads (they are ignored, and a restrictive `default_mode` surfaces a
+/// migration notice), and the next save drops them.
+const OBSOLETE: &[&str] = &["agents", "limits", "default_mode"];
+
+fn clear_legacy_default_mode_in(path: &Path) -> Result<()> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("parsing {}", path.display()))?;
+    if doc.remove("default_mode").is_some() {
+        write_doc(path, &doc)?;
+    }
+    Ok(())
+}
 
 fn save_effort_to(path: &Path, name: &str, effort: Option<&str>) -> Result<()> {
     let mut p = Config::load_from(path)?
@@ -1078,18 +1094,6 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "# mine\nmemory = true\n"
-        );
-    }
-
-    #[test]
-    fn new_sessions_start_in_full_access_unless_the_user_picked_a_mode() {
-        let path = tmp("default-mode");
-        std::fs::write(&path, "memory = false\n").unwrap();
-        assert_eq!(Config::load_from(&path).unwrap().default_mode, Mode::Bypass);
-        std::fs::write(&path, "default_mode = \"ask\"\n").unwrap();
-        assert_eq!(
-            Config::load_from(&path).unwrap().default_mode,
-            Mode::Default
         );
     }
 
@@ -1362,11 +1366,48 @@ mod tests {
             appearance: Default::default(),
             check_updates: true,
             keep_tasks_current: true,
-            default_mode: Mode::Default,
+            has_legacy_default_mode: false,
+            migrated_default_mode: None,
             sounds: Default::default(),
         };
         assert!(config("zai").has_default());
         assert!(!config("gone").has_default());
+    }
+
+    #[test]
+    fn legacy_default_mode_migrates_and_clears_cleanly() {
+        let path = tmp("legacy-default-mode");
+        std::fs::write(
+            &path,
+            "default_mode = \"ask\"\n# keep comment\nmemory = false\n",
+        )
+        .unwrap();
+        let loaded = Config::load_from(&path).unwrap();
+        assert!(loaded.has_legacy_default_mode);
+        assert_eq!(loaded.migrated_default_mode, Some(LegacyMode::Ask));
+        let notice = loaded.migration_notice().unwrap();
+        assert!(
+            notice.contains("Ask before changes") && notice.contains("Full access"),
+            "{notice}"
+        );
+
+        clear_legacy_default_mode_in(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep comment"), "{text}");
+        assert!(text.contains("memory = false"), "{text}");
+        assert!(!text.contains("default_mode"), "{text}");
+
+        let reloaded = Config::load_from(&path).unwrap();
+        assert!(!reloaded.has_legacy_default_mode);
+        assert_eq!(reloaded.migrated_default_mode, None);
+        assert!(reloaded.migration_notice().is_none());
+
+        // Bypass does not report an access expansion.
+        std::fs::write(&path, "default_mode = \"bypass\"\n").unwrap();
+        let bypass = Config::load_from(&path).unwrap();
+        assert!(bypass.has_legacy_default_mode);
+        assert_eq!(bypass.migrated_default_mode, None);
+        assert!(bypass.migration_notice().is_none());
     }
 
     #[test]

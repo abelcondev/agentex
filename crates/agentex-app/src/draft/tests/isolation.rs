@@ -1,6 +1,6 @@
 //! Drive the real window and session routing without submitting a prompt.
 use super::{Fixture, held};
-use crate::{AgentEvent, Command, Decision, Item, Mode, PlanReply, Question, Usage, session};
+use crate::{AgentEvent, Command, Decision, Item, Question, Usage, session};
 use gpui_kit::{TestAppContext, VisualTestContext};
 use tokio::sync::oneshot;
 
@@ -337,14 +337,12 @@ fn unsaved_chat_model_change_does_not_create_session_file_or_park_empty_chat(
 }
 
 #[gpui_kit::test]
-fn plan_usage_mode_and_identity_stay_isolated_across_switches(cx: &mut TestAppContext) {
+fn usage_and_identity_stay_isolated_across_switches(cx: &mut TestAppContext) {
     let (t, cx) = Fixture::open(cx);
     let (a, b) = (t.saved_chat(cx), t.saved_chat(cx));
     let ta = t.start(&a, cx);
     let tb = t.start(&b, cx);
 
-    let (plan_a_tx, mut plan_a_rx) = oneshot::channel();
-    let (plan_b_tx, mut plan_b_rx) = oneshot::channel();
     let usage_a = Usage {
         input_tokens: 1_200,
         output_tokens: 340,
@@ -360,30 +358,10 @@ fn plan_usage_mode_and_identity_stay_isolated_across_switches(cx: &mut TestAppCo
         app.dispatch(ta, AgentEvent::Usage(usage_a), cx);
         app.dispatch(ta, AgentEvent::ContextTokens(1_540), cx);
         app.dispatch(ta, AgentEvent::ContextWindow(Some(128_000)), cx);
-        app.dispatch(ta, AgentEvent::ModeChanged(Mode::Plan), cx);
-        app.dispatch(
-            ta,
-            AgentEvent::PlanApproval {
-                id: "plan-a".into(),
-                plan: "# Plan A".into(),
-                reply: plan_a_tx,
-            },
-            cx,
-        );
 
         app.dispatch(tb, AgentEvent::Usage(usage_b), cx);
         app.dispatch(tb, AgentEvent::ContextTokens(6_380), cx);
         app.dispatch(tb, AgentEvent::ContextWindow(Some(200_000)), cx);
-        app.dispatch(tb, AgentEvent::ModeChanged(Mode::AcceptEdits), cx);
-        app.dispatch(
-            tb,
-            AgentEvent::PlanApproval {
-                id: "plan-b".into(),
-                plan: "# Plan B".into(),
-                reply: plan_b_tx,
-            },
-            cx,
-        );
     });
     t.draw(cx);
 
@@ -394,8 +372,6 @@ fn plan_usage_mode_and_identity_stay_isolated_across_switches(cx: &mut TestAppCo
         assert_eq!(app.conv().usage.output_tokens, 780);
         assert_eq!(app.conv().context_tokens, 6_380);
         assert_eq!(app.conv().context_window, Some(200_000));
-        assert_eq!(app.conv().mode, Mode::AcceptEdits);
-        assert!(app.conv().plan.is_some());
 
         let parked = app.parked(&a).unwrap();
         assert_eq!(parked.session_id, a);
@@ -404,50 +380,27 @@ fn plan_usage_mode_and_identity_stay_isolated_across_switches(cx: &mut TestAppCo
         assert_eq!(parked.usage.output_tokens, 340);
         assert_eq!(parked.context_tokens, 1_540);
         assert_eq!(parked.context_window, Some(128_000));
-        assert_eq!(parked.mode, Mode::Plan);
-        assert!(parked.plan.is_some());
     });
 
     t.go(&a, cx);
-    t.app.update_in(cx, |app, window, cx| {
+    t.app.read_with(cx, |app, _| {
         assert_eq!(app.conv().session_id, a);
         assert_eq!(app.conv().token, ta);
         assert_eq!(app.conv().usage.input_tokens, 1_200);
         assert_eq!(app.conv().context_tokens, 1_540);
         assert_eq!(app.conv().context_window, Some(128_000));
-        assert_eq!(app.conv().mode, Mode::Plan);
-        assert!(app.render_plan(cx).is_some());
-        assert!(app.permission_focus.is_focused(window));
 
         let parked = app.parked(&b).unwrap();
         assert_eq!(parked.usage.input_tokens, 5_600);
         assert_eq!(parked.context_window, Some(200_000));
-        assert_eq!(parked.mode, Mode::AcceptEdits);
-        assert!(parked.plan.is_some());
-
-        app.answer_plan(true, window, cx);
     });
 
-    assert!(matches!(plan_a_rx.try_recv(), Ok(PlanReply::Approve)));
-    assert!(matches!(
-        plan_b_rx.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
-
     t.go(&b, cx);
-    t.app.update_in(cx, |app, window, cx| {
+    t.app.read_with(cx, |app, _| {
         assert_eq!(app.conv().session_id, b);
         assert_eq!(app.conv().token, tb);
         assert_eq!(app.conv().usage.input_tokens, 5_600);
-        assert_eq!(app.conv().mode, Mode::AcceptEdits);
-        assert!(app.render_plan(cx).is_some());
-        assert!(app.parked(&a).unwrap().plan.is_none());
-        app.answer_plan(false, window, cx);
     });
-    assert!(matches!(
-        plan_b_rx.try_recv(),
-        Ok(PlanReply::KeepPlanning(_))
-    ));
 }
 
 #[gpui_kit::test]
@@ -589,4 +542,123 @@ fn background_notifications_preserve_inbox_while_restricting_window_effects(
         );
     });
     assert_eq!(t.composer(cx), held("active draft", &[]));
+}
+
+#[gpui_kit::test]
+fn legacy_session_migration_surfaces_notice_and_preserves_history(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let dir = super::folder(&t.home);
+    let write_raw = |id: &str, mode: &str| {
+        let json = serde_json::json!({
+            "id": id,
+            "cwd": dir,
+            "title": "Legacy chat",
+            "provider": "mock",
+            "model": "mock-model",
+            "mode": mode,
+            "pre_plan_mode": "default",
+            "created_at": 1_750_000_000_000u64,
+            "updated_at": 1_750_000_000_001u64,
+            "history": [
+                { "role": "user", "content": [{ "type": "text", "text": "plan this" }] },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "t1", "name": "enter_plan_mode", "input": {} },
+                    { "type": "tool_use", "id": "t2", "name": "exit_plan_mode", "input": { "plan": "1. Ship" } }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "t1", "content": "Entered plan mode.", "is_error": false },
+                    { "type": "tool_result", "tool_use_id": "t2", "content": "Approved.", "is_error": false }
+                ]},
+                { "role": "assistant", "content": [{ "type": "text", "text": "All set." }] }
+            ]
+        });
+        let path = session::sessions_dir().join(format!("{id}.json"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, serde_json::to_string_pretty(&json).unwrap()).unwrap();
+    };
+
+    let legacy_plan = format!("legacy-plan-{}", session::new_id());
+    let legacy_bypass = format!("legacy-bypass-{}", session::new_id());
+    write_raw(&legacy_plan, "plan");
+    write_raw(&legacy_bypass, "bypass");
+    t.app.update(cx, |app, cx| app.refresh_sessions(cx));
+
+    t.go(&legacy_plan, cx);
+    t.app.read_with(cx, |app, _| {
+        assert!(
+            app.conv()
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::User { text, .. } if text == "plan this"))
+        );
+        assert!(
+            app.conv()
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Tool { name, .. } if name == "enter_plan_mode"))
+        );
+        assert!(
+            app.conv()
+                .items
+                .iter()
+                .any(|i| matches!(i, Item::Assistant { text, .. } if text == "All set."))
+        );
+        assert!(
+            app.conv().items.iter().any(|i| matches!(
+                i,
+                Item::Notice(n) if n.contains("Plan mode") && n.contains("Full access")
+            )),
+            "expected migration notice in {:?}",
+            app.conv().items.len()
+        );
+    });
+
+    t.go(&legacy_bypass, cx);
+    t.app.read_with(cx, |app, _| {
+        assert!(!app.conv().items.iter().any(|i| matches!(
+            i,
+            Item::Notice(n) if n.contains("migrated from")
+        )));
+    });
+}
+
+#[gpui_kit::test]
+fn legacy_config_default_mode_and_removed_mode_command_surface_notices(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    // Submitting `/mode` shows a local notice without starting a turn.
+    t.write("/mode ask", cx);
+    t.app
+        .update_in(cx, |app, window, cx| app.submit(window, cx));
+    t.app.read_with(cx, |app, _| {
+        assert!(!app.conv().running);
+        assert!(app.conv().items.iter().any(|i| matches!(
+            i,
+            Item::Notice(n) if n == agentex_core::slash::REMOVED_MODE_NOTICE
+        )));
+    });
+
+    // Launching with a legacy `default_mode` surfaces a migration notice without
+    // leaving a permanent composer indicator or touching other tests' shared config.
+    let mut legacy_config = agentex_core::Config::load().unwrap();
+    legacy_config.has_legacy_default_mode = true;
+    legacy_config.migrated_default_mode = Some(agentex_core::LegacyMode::Ask);
+    let fresh_dir = super::folder(&t.home);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let (app, cx2) = cx.add_window_view(|window, cx| {
+        crate::AgentexApp::with_config(
+            rt.handle().clone(),
+            legacy_config,
+            fresh_dir,
+            None,
+            window,
+            cx,
+        )
+    });
+    cx2.run_until_parked();
+    app.read_with(cx2, |app, _| {
+        assert!(app.conv().items.iter().any(|i| matches!(
+            i,
+            Item::Notice(n) if n.contains("default_mode") && n.contains("Ask before changes") && n.contains("Full access")
+        )));
+    });
 }

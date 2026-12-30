@@ -1,9 +1,7 @@
 //! The built-in tool set: bash (with bash_output/kill_shell for background
 //! shells), read, write, edit, glob, grep, todo_write, skill (see
-//! [`crate::skills`]), web_fetch, web_search, ask_user_question and the plan
-//! mode tools (run by the agent, see [`crate::web`], [`crate::search`],
-//! [`crate::ask`] and [`crate::plan`]), and agent (run by [`crate::agent`]
-//! itself, since it needs a whole agent loop).
+//! [`crate::skills`]), web_fetch, web_search and ask_user_question (run by
+//! the agent, see [`crate::web`], [`crate::search`] and [`crate::ask`]).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -305,9 +303,6 @@ pub fn specs() -> Vec<ToolSpec> {
         crate::project_status::spec(),
         crate::follow_up_worktree::spec(),
     ]
-    .into_iter()
-    .chain(crate::plan::specs())
-    .collect()
 }
 
 /// [`summarize`] for display in a session rooted at `cwd`: a path inside the
@@ -368,8 +363,8 @@ pub fn summarize(name: &str, input: &Value) -> String {
         crate::skills::TOOL => s("skill"),
         crate::start_worktree::TOOL => crate::start_worktree::summarize(input),
         crate::follow_up_worktree::TOOL => crate::follow_up_worktree::summarize(input),
-        crate::project_status::TOOL | crate::plan::ENTER_TOOL => String::new(),
-        crate::plan::EXIT_TOOL => input["plan"]
+        crate::project_status::TOOL | "enter_plan_mode" => String::new(),
+        "exit_plan_mode" => input["plan"]
             .as_str()
             .and_then(|p| p.lines().find(|l| !l.trim().is_empty()))
             .map(|l| truncate(l.trim(), 120).to_string())

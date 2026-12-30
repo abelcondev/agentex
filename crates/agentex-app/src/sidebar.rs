@@ -173,7 +173,7 @@ pub(crate) fn working_mark(p: &Palette) -> AnyElement {
 pub(crate) fn status_mark(status: Status, p: &Palette) -> AnyElement {
     match status {
         Status::Working => working_mark(p),
-        Status::Question | Status::Plan | Status::Done => needs_mark(p),
+        Status::Question | Status::Done => needs_mark(p),
         s => {
             let (icon, color) = s.icon(p);
             mark_box(Icon::new(icon).medium().text_color(color))
@@ -590,9 +590,7 @@ impl AgentexApp {
     /// yet and nothing listed for its session id.
     pub(crate) fn is_empty_new_task(&self) -> bool {
         !self.conv().running
-            && self.conv().pending.is_empty()
-            && self.conv().questions.is_none()
-            && self.conv().plan.is_none()
+            && !self.conv().has_card()
             && !self
                 .conv()
                 .items

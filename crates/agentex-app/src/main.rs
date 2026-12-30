@@ -51,7 +51,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agentex_core::{
-    Agent, AgentEvent, Command, Config, Decision, Followup, Mode, Prompt, ProviderConfig, Session,
+    Agent, AgentEvent, Command, Config, Decision, Followup, Prompt, ProviderConfig, Session,
     SessionHandle,
     ask::{Answers, Question},
     checkpoint::Scope,
@@ -63,7 +63,6 @@ use agentex_core::{
     mcp::Mcp,
     message::{Block, Message, Role, Usage},
     permissions::Permissions,
-    plan::PlanReply,
     session::{self, SessionMeta},
     slash, tools,
 };
@@ -89,7 +88,7 @@ use tokio::sync::oneshot;
 use crate::style::{IconSize, Palette, TypeExt};
 use crate::transcript::StatusItem;
 use agentex_core::status::StatusReport;
-use cards::{PendingPermission, PendingPlan, PendingQuestions, PermissionReply};
+use cards::{PendingPermission, PendingQuestions, PermissionReply};
 use composer::Attached;
 use conversation::Conversation;
 use settings::{SettingsEvent, SettingsView};
@@ -99,7 +98,6 @@ actions!(
     agentex,
     [
         Stop,
-        CycleMode,
         NewSession,
         NewWorktreeTask,
         OpenFolder,
@@ -107,7 +105,6 @@ actions!(
         CardPrev,
         Deny,
         SkipQuestions,
-        KeepPlanning,
         ToggleSidebar,
         ToggleSidePane,
         CloseSidePane,
@@ -156,8 +153,6 @@ const COMPOSER_CONTEXT: &str = "Composer";
 const PERMISSION_CONTEXT: &str = "Permission";
 /// The question card's, which has a text field for a typed answer.
 const QUESTION_CONTEXT: &str = "Question";
-/// The plan approval card's, which also has a text field.
-const PLAN_CONTEXT: &str = "Plan";
 /// Added to the composer's while its `/` or `@` popup shows.
 const POPUP_CONTEXT: &str = "Popup";
 
@@ -205,9 +200,6 @@ fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", Stop, Some(APP_CONTEXT)),
         KeyBinding::new("escape", Stop, Some("Composer > Input")),
-        KeyBinding::new("shift-tab", CycleMode, Some(APP_CONTEXT)),
-        // The composer's textarea outdents on shift-tab; this, bound later, wins.
-        KeyBinding::new("shift-tab", CycleMode, Some("Composer > Input")),
         KeyBinding::new("cmd-n", NewSession, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-shift-n", NewWorktreeTask, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-o", OpenFolder, Some(APP_CONTEXT)),
@@ -223,11 +215,8 @@ fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-tab", CardPrev, Some(PERMISSION_CONTEXT)),
         KeyBinding::new("tab", CardNext, Some(QUESTION_CONTEXT)),
         KeyBinding::new("shift-tab", CardPrev, Some(QUESTION_CONTEXT)),
-        KeyBinding::new("tab", CardNext, Some(PLAN_CONTEXT)),
-        KeyBinding::new("shift-tab", CardPrev, Some(PLAN_CONTEXT)),
         KeyBinding::new("escape", Deny, Some(PERMISSION_CONTEXT)),
         KeyBinding::new("escape", SkipQuestions, Some(QUESTION_CONTEXT)),
-        KeyBinding::new("escape", KeepPlanning, Some(PLAN_CONTEXT)),
         // The popup over the composer; Enter picks too (AgentexApp::new). Bound
         // after the textarea's own keys, so these win.
         KeyBinding::new("up", PopupUp, Some("Popup > Input")),
@@ -368,6 +357,21 @@ impl AgentexApp {
             eprintln!("config error: {e:#}");
             std::process::exit(1)
         });
+        if config.has_legacy_default_mode {
+            let _ = Config::clear_legacy_default_mode();
+        }
+        Self::with_config(rt, config, cwd, initial_prompt, window, cx)
+    }
+
+    fn with_config(
+        rt: tokio::runtime::Handle,
+        config: Config,
+        cwd: PathBuf,
+        initial_prompt: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let config_migration_notice = config.migration_notice();
         let provider = config.provider(None).expect("default provider");
         let hidden_folders = launch::hidden_folders();
         let input = cx.new(|cx| {
@@ -395,11 +399,7 @@ impl AgentexApp {
         let mcp = Mcp::start(&rt, &config.mcp_servers, &cwd);
         let (permissions, rules_error) = load_permissions(&cwd);
         let (hooks, hooks_error) = load_hooks(&cwd);
-        let mut agent = Agent::new(provider.clone(), cwd.clone());
-        // New sessions start in the mode Settings saved.
-        let mode = config.default_mode;
-        agent.set_mode(mode);
-        let agent = agent
+        let agent = Agent::new(provider.clone(), cwd.clone())
             .with_mcp(mcp.clone())
             .with_web_search(config.web_search.clone())
             .with_memory(config.memory)
@@ -420,21 +420,22 @@ impl AgentexApp {
                 this.mark_open_read(cx);
             }
         });
-        let items = rules_error
+        let mut items: Vec<Item> = rules_error
             .into_iter()
             .chain(hooks_error)
             .map(Item::Error)
             .collect();
-        let conv = Conversation::new(
-            1, session, events, session_id, provider, cwd, mcp, mode, items,
-        );
+        if let Some(notice) = &config_migration_notice {
+            items.push(Item::Notice(notice.clone()));
+        }
+        let conv = Conversation::new(1, session, events, session_id, provider, cwd, mcp, items);
         let mut this = Self {
             rt,
             config,
             conversations: std::collections::BTreeMap::from([(1, conv)]),
             active: 1,
             workspace: workspace::Workspace::new(sidebar::archived_sessions(), hidden_folders),
-            session_io: session_io::SessionIo::startup(initial_prompt),
+            session_io: session_io::SessionIo::startup(initial_prompt, config_migration_notice),
             sidebar_open: true,
             sidebar_width: style::SIDEBAR_WIDTH,
             history_open: false,
@@ -651,10 +652,7 @@ impl AgentexApp {
                 .and_then(|c| c.provider(None))
                 .unwrap_or_else(|_| self.conv().provider.clone())
         });
-        let mut agent = Agent::new(provider.clone(), cwd);
-        // The saved default: a mode picked in the composer was that
-        // conversation's only.
-        agent.set_mode(self.config.default_mode);
+        let agent = Agent::new(provider.clone(), cwd);
         self.install(agent, provider, mcp, cx);
     }
 
@@ -707,17 +705,20 @@ impl AgentexApp {
             .with_hooks(hooks);
         let mut items =
             items_from_history(&agent.history, &agent.checkpoint_marks(), &agent.cwd, cx);
+        if let Some(notice) = agent.migration_notice() {
+            items.push(Item::Notice(notice));
+        }
         items.extend(rules_error.into_iter().chain(hooks_error).map(Item::Error));
         self.next_token += 1;
         let token = self.next_token;
-        let (session_id, cwd, mode) = (agent.session_id.clone(), agent.cwd.clone(), agent.mode);
+        let (session_id, cwd) = (agent.session_id.clone(), agent.cwd.clone());
         // Opened, or made here: a folder removed from the list comes back.
         self.unhide_project(&cwd, cx);
         let (todos, usage, context_tokens) =
             (agent.todos().to_vec(), agent.usage, agent.context_tokens);
         let (session, events) = Self::start_session(&self.rt, agent, token, cx);
         let mut conv = Conversation::new(
-            token, session, events, session_id, provider, cwd, mcp, mode, items,
+            token, session, events, session_id, provider, cwd, mcp, items,
         );
         conv.todos = todos;
         conv.usage = usage;
@@ -1037,15 +1038,20 @@ impl AgentexApp {
             self.show_status(cx);
             return;
         }
-        // /mode, /model and /effort only change settings, so they run mid-turn too;
-        // /help, /plugins and /skill (without a name) only show or save text.
+        // /model and /effort only change settings, so they run mid-turn too;
+        // /help, /mode (removed), /plugins and /skill (without a name) only show or save text.
         let command = text.split_whitespace().next().unwrap_or("");
         let plugins = slash::plugins_args(&text).map(str::to_string);
         if self.conv().attachments.is_empty()
-            && (command == "/help" || slash::is_skill_list(&text) || plugins.is_some())
+            && (command == "/help"
+                || slash::is_removed_mode(&text)
+                || slash::is_skill_list(&text)
+                || plugins.is_some())
         {
             let reply = if command == "/help" {
                 slash::help(slash::Client::App, &text["/help".len()..], &self.conv().cwd)
+            } else if slash::is_removed_mode(&text) {
+                slash::REMOVED_MODE_NOTICE.into()
             } else if let Some(args) = &plugins {
                 agentex_core::plugins::command(args)
             } else {
@@ -1058,16 +1064,10 @@ impl AgentexApp {
             return;
         }
         if self.conv().attachments.is_empty()
-            && matches!(command, "/mode" | "/model" | "/effort" | "/variant")
+            && matches!(command, "/model" | "/effort" | "/variant")
         {
             let args = &text[command.len()..];
-            let reply = if command == "/mode" {
-                let r = slash::mode(self.conv().mode, args);
-                if let Some(m) = r.switch {
-                    self.switch_mode(m);
-                }
-                r.text
-            } else if command != "/model" {
+            let reply = if command != "/model" {
                 let r = slash::effort(&self.conv().provider, args);
                 if let Some(p) = r.switch {
                     if let Ok(c) = Config::load() {
@@ -1454,13 +1454,11 @@ impl AgentexApp {
                 AgentEvent::TextDelta(_) | AgentEvent::ThinkingDelta(_) => conv.answering = true,
                 AgentEvent::ToolCall { .. }
                 | AgentEvent::PermissionRequest { .. }
-                | AgentEvent::Question { .. }
-                | AgentEvent::PlanApproval { .. } => (conv.answering, conv.acted) = (true, true),
+                | AgentEvent::Question { .. } => (conv.answering, conv.acted) = (true, true),
                 // The request starts over: what it streamed is dropped.
                 AgentEvent::Retrying { .. } => conv.answering = conv.acted,
                 _ => {}
             }
-            // A mode switch may have answered a card: the call goes on.
             if conv.has_card() {
                 restate |= conv.drop_answered_cards();
             }
@@ -1694,35 +1692,6 @@ impl AgentexApp {
                     conv.focus_permission = open;
                 }
             }
-            AgentEvent::PlanApproval { plan, reply, .. } => {
-                let plan_view = cx.new(|cx| crate::prose::view(&plan, cx));
-                if let Some(conv) = self.conversations.get_mut(&token) {
-                    self.notifications.new_request(&conv.session_id);
-                    conv.plan = Some(PendingPlan {
-                        plan: plan_view,
-                        feedback: None,
-                        reply,
-                    });
-                    if conv.pending.is_empty() && conv.questions.is_none() {
-                        conv.card_row = 0;
-                    }
-                    conv.focus_permission = open;
-                }
-            }
-            AgentEvent::ModeChanged(m) => {
-                if let Some(conv) = self.conversations.get_mut(&token) {
-                    let was = std::mem::replace(&mut conv.mode, m);
-                    conv.items.push(Item::Notice(match m {
-                        Mode::Plan => {
-                            "Plan mode on: the model will plan before changing anything".into()
-                        }
-                        m if was == Mode::Plan => {
-                            format!("Plan approved; mode is back to {}", m.label())
-                        }
-                        m => format!("Mode is now {}", m.label()),
-                    }));
-                }
-            }
             AgentEvent::StartWorktree {
                 issue,
                 prompt,
@@ -1854,9 +1823,8 @@ impl AgentexApp {
     fn respond(&mut self, decision: Decision, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(p) = self.conv_mut().pending.pop_front() {
             self.conv_mut().card_row = 0;
-            self.conv_mut().focus_permission = !self.conv_mut().pending.is_empty()
-                || self.conv().questions.is_some()
-                || self.conv().plan.is_some();
+            self.conv_mut().focus_permission =
+                !self.conv_mut().pending.is_empty() || self.conv().questions.is_some();
             match p.reply {
                 PermissionReply::Tool(reply) => {
                     let _ = reply.send(decision);
@@ -1932,42 +1900,12 @@ impl AgentexApp {
     /// Focus goes to the next card, or back to the composer.
     fn after_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.conv_mut().card_row = 0;
-        if self.conv().pending.is_empty()
-            && self.conv().questions.is_none()
-            && self.conv().plan.is_none()
-        {
+        if self.conv().pending.is_empty() && self.conv().questions.is_none() {
             self.input.update(cx, |s, cx| s.focus(window, cx));
         } else {
             window.focus(&self.permission_focus, cx);
         }
         cx.notify();
-    }
-
-    /// Approves the plan, or keeps planning with the typed feedback.
-    fn answer_plan(&mut self, approve: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(p) = self.conv_mut().plan.take() {
-            let reply = if approve {
-                PlanReply::Approve
-            } else {
-                let feedback = p.feedback.map(|f| f.read(cx).value().trim().to_string());
-                PlanReply::KeepPlanning(feedback.unwrap_or_default())
-            };
-            let _ = p.reply.send(reply);
-        }
-        self.after_card(window, cx);
-    }
-
-    /// Enter or "Confirm" on the plan card: approves only with Approve
-    /// highlighted and no feedback typed; otherwise keeps planning with it.
-    fn confirm_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let typed = self
-            .conv()
-            .plan
-            .as_ref()
-            .and_then(|p| p.feedback.as_ref())
-            .is_some_and(|f| !f.read(cx).value().trim().is_empty());
-        let approve = cards::plan_confirm_approves(self.conv().card_row, typed);
-        self.answer_plan(approve, window, cx);
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
@@ -1979,10 +1917,6 @@ impl AgentexApp {
             self.follow_ups.hold(&id);
             cx.notify();
         }
-    }
-
-    fn cycle_mode(&mut self, cx: &mut Context<Self>) {
-        self.set_mode(self.conv().mode.next(), cx);
     }
 
     fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2010,7 +1944,6 @@ impl AgentexApp {
                     &SettingsEvent::EngineChecked { api, signed_in } => {
                         this.usage_login_checked(api, signed_in, cx)
                     }
-                    SettingsEvent::DefaultMode(m) => this.config.default_mode = *m,
                     SettingsEvent::Permissions(p) => {
                         this.local_edits.borrow_mut().clear();
                         this.conv().session.send(Command::SetPermissions(p.clone()))
@@ -2836,32 +2769,6 @@ impl Render for AgentexApp {
                 self._subscriptions.push(sub);
             }
         }
-        if self
-            .conv()
-            .plan
-            .as_ref()
-            .is_some_and(|p| p.feedback.is_none())
-        {
-            let feedback = cx.new(|cx| {
-                InputState::new(window, cx).placeholder("Tell the model what to change…")
-            });
-            let sub = cx.subscribe_in(&feedback, window, |this, _, ev: &InputEvent, window, cx| {
-                match ev {
-                    InputEvent::PressEnter { .. } => this.answer_plan(false, window, cx),
-                    // Clicking into the field picks its row, so the card's
-                    // highlight, Enter and Confirm agree on what is sent.
-                    InputEvent::Focus => {
-                        this.conv_mut().card_row = 1;
-                        cx.notify();
-                    }
-                    _ => {}
-                }
-            });
-            self._subscriptions.push(sub);
-            if let Some(p) = self.conv_mut().plan.as_mut() {
-                p.feedback = Some(feedback);
-            }
-        }
         if let Some(content) = self.conv_mut().restore_input.take() {
             self.set_composer(content, window, cx);
             // Unless a task's name is being typed.
@@ -2875,11 +2782,7 @@ impl Render for AgentexApp {
             self.close_side(window, cx);
             self.focus_home(window, cx);
         }
-        if std::mem::take(&mut self.conv_mut().focus_permission)
-            && (!self.conv().pending.is_empty()
-                || self.conv().questions.is_some()
-                || self.conv().plan.is_some())
-        {
+        if std::mem::take(&mut self.conv_mut().focus_permission) && self.conv().has_card() {
             // A card that takes the keys must be seen: a drawer over the
             // whole panel would hide it, so it closes.
             if self.drawer_fit(window) == Some(side::DrawerFit::Over) {
@@ -2925,7 +2828,6 @@ impl Render for AgentexApp {
             .track_focus(&self.root_focus)
             .key_context(APP_CONTEXT)
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop_or_fold(cx)))
-            .on_action(cx.listener(|this, _: &CycleMode, _, cx| this.cycle_mode(cx)))
             .on_action(
                 cx.listener(|this, _: &NewSession, window, cx| this.open_local_chat(window, cx)),
             )
@@ -2974,15 +2876,6 @@ impl Render for AgentexApp {
                     this.stop(cx)
                 } else if this.permission_focus.is_focused(window) {
                     this.answer_questions(false, window, cx)
-                } else {
-                    window.focus(&this.permission_focus, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &KeepPlanning, window, cx| {
-                if this.conv().turn_active() {
-                    this.stop(cx)
-                } else if this.permission_focus.is_focused(window) {
-                    this.answer_plan(false, window, cx)
                 } else {
                     window.focus(&this.permission_focus, cx);
                 }

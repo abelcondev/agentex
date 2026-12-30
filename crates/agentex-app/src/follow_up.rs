@@ -562,7 +562,7 @@ impl AgentexApp {
     fn delivery(&self, origin: &str, record: &Record, task: &Task, duplicate: bool) -> Delivery {
         let waiting_on = self
             .status_at(&task.id, Some(&task.cwd))
-            .filter(|s| matches!(s, Status::Question | Status::Plan))
+            .filter(|s| *s == Status::Question)
             .map(|s| self.status_detail(&task.id, s));
         Delivery {
             delivery_id: record.id.clone(),

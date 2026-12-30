@@ -22,63 +22,9 @@ use crate::image::ImageSource;
 use crate::mcp::Mcp;
 use crate::message::{Block, Message, Role, StopReason, Usage};
 use crate::permissions::{self, Behavior, Permissions, Rule};
-use crate::plan::PlanReply;
 use crate::provider::{self, Request, StreamEvent, ToolSpec};
-use crate::session::{self, Session};
-use crate::tools::{self, Todo, ToolKind, ToolState};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    /// Ask before edits and shell commands.
-    Default,
-    /// Apply edits without asking; ask before shell commands.
-    AcceptEdits,
-    /// Read-only: edits and shell commands are refused.
-    Plan,
-    /// Never ask.
-    Bypass,
-}
-
-impl Mode {
-    pub const ALL: [Mode; 4] = [Mode::Default, Mode::AcceptEdits, Mode::Plan, Mode::Bypass];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Mode::Default => "Ask",
-            Mode::AcceptEdits => "Accept edits",
-            Mode::Plan => "Plan",
-            Mode::Bypass => "Bypass",
-        }
-    }
-
-    /// The name `--mode` and `/mode` take.
-    pub fn id(self) -> &'static str {
-        match self {
-            Mode::Default => "ask",
-            Mode::AcceptEdits => "edits",
-            Mode::Plan => "plan",
-            Mode::Bypass => "bypass",
-        }
-    }
-
-    /// Reads a mode name: agentex's ([`Mode::id`]) or ZCode's (build and
-    /// guarded ask, edit accepts edits, yolo bypasses), any case.
-    pub fn parse(name: &str) -> Option<Mode> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "ask" | "default" | "build" | "guarded" => Some(Mode::Default),
-            "edits" | "edit" | "accept-edits" => Some(Mode::AcceptEdits),
-            "plan" => Some(Mode::Plan),
-            "bypass" | "yolo" => Some(Mode::Bypass),
-            _ => None,
-        }
-    }
-
-    pub fn next(self) -> Mode {
-        let i = Mode::ALL.iter().position(|m| *m == self).unwrap_or(0);
-        Mode::ALL[(i + 1) % Mode::ALL.len()]
-    }
-}
+use crate::session::{self, LegacyMode, Session};
+use crate::tools::{self, Todo, ToolState};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Decision {
@@ -170,14 +116,6 @@ pub enum AgentEvent {
         questions: Vec<Question>,
         reply: oneshot::Sender<Answers>,
     },
-    /// The model asks the user to approve its plan (exit_plan_mode). Dropping
-    /// `reply` keeps planning, without feedback.
-    PlanApproval {
-        id: String,
-        /// Markdown.
-        plan: String,
-        reply: oneshot::Sender<PlanReply>,
-    },
     /// The local chat hands an issue to a worktree chat (start_worktree):
     /// the UI makes the issue's worktree and starts its chat with `prompt`,
     /// or finds the one it has, and says where it is. Dropping `reply`
@@ -213,8 +151,6 @@ pub enum AgentEvent {
         request: crate::follow_up_worktree::Request,
         reply: oneshot::Sender<Result<crate::follow_up_worktree::Delivery, String>>,
     },
-    /// The agent changed its own mode (enter_plan_mode, or an approved plan).
-    ModeChanged(Mode),
     /// The project declares hooks the user has not trusted yet. Reply
     /// `true` to trust them (saved for later sessions); dropping `reply`
     /// leaves them off for this session.
@@ -331,9 +267,12 @@ pub struct Agent {
     created_at: u64,
     pub provider: ProviderConfig,
     pub cwd: PathBuf,
-    pub mode: Mode,
-    /// The mode an approved plan goes back to; set when plan mode starts.
-    pub(crate) pre_plan_mode: Mode,
+    /// Legacy restrictive permission mode when resumed from an older session
+    /// file; used once to show a migration notice in the UI/CLI.
+    pub migrated_from: Option<LegacyMode>,
+    /// Resumed from a legacy Plan mode session: send `collaborationMode: "default"`
+    /// once on Codex so a persisted plan-mode thread returns to default.
+    pub(crate) reset_codex_plan: bool,
     pub history: Vec<Message>,
     pub usage: Usage,
     /// Prompt size of the last request; drives compaction.
@@ -376,23 +315,13 @@ pub struct Agent {
     /// Held while a permission prompt is open, so parallel calls ask one at
     /// a time.
     ask_lock: Arc<tokio::sync::Mutex<()>>,
-    /// The mode as the UI last set it, shared with the [`SessionHandle`]:
-    /// [`SessionHandle::send`] updates it at once, so a running turn sees a
-    /// mode switch before its next permission check instead of after the
-    /// turn. The agent writes its own mode changes (plan mode, Claude
-    /// Code's) to it too.
-    pub(crate) mode_cell: tokio::sync::watch::Sender<Mode>,
-    /// What the agent has taken from [`Self::mode_cell`]; see
-    /// [`Self::sync_mode`].
-    mode_seen: tokio::sync::watch::Receiver<Mode>,
     /// The session context sent at the start of the first user message
     /// (see [`crate::prompt::context`]), and the date it gave. Made at the
     /// first request and kept, so the conversation's prefix stays cached.
     session_context: Option<(String, String)>,
-    /// The task's branch and the commands it runs without asking, when the
-    /// main agent works in a task worktree (see [`Agent::task`]); looked up
-    /// once, at first use.
-    task: std::sync::OnceLock<Option<(String, Permissions)>>,
+    /// The task's branch when the main agent works in a task worktree (see
+    /// [`Agent::task`]); looked up once, at first use.
+    task: std::sync::OnceLock<Option<String>>,
     /// Whether the session runs on a project's main checkout with history
     /// (see [`crate::worktree::is_local_checkout`]); looked up at first use,
     /// and again at each prompt until it does ([`Self::sync_checkout`]).
@@ -484,9 +413,6 @@ pub const LOCAL_MCP_REFUSAL: &str = "Refused: this is Project chat, where change
      instead: start_worktree hands it an issue (file one first, once the user agrees, if there \
      is none).";
 
-pub(crate) const PLAN_MCP_REFUSAL: &str =
-    "Refused: plan mode does not allow MCP tools the server marks destructive.";
-
 /// Refusal of a tool whose server is still connecting.
 const LOCAL_MCP_UNKNOWN: &str = "Refused: this is Project chat, where changes are not made, and \
      this MCP tool's server hasn't said yet which of its tools write. It may be able to run \
@@ -511,14 +437,13 @@ impl Agent {
     pub fn new(provider: ProviderConfig, cwd: PathBuf) -> Self {
         crate::tools::output::prune_old();
         let session_id = session::new_id();
-        let (mode_cell, mode_seen) = tokio::sync::watch::channel(Mode::Default);
         Self {
             title: None,
             created_at: session::now_ms(),
             provider,
             cwd,
-            mode: Mode::Default,
-            pre_plan_mode: Mode::Default,
+            migrated_from: None,
+            reset_codex_plan: false,
             history: Vec::new(),
             usage: Usage::default(),
             context_tokens: 0,
@@ -548,8 +473,6 @@ impl Agent {
                 .build()
                 .unwrap_or_default(),
             ask_lock: Arc::default(),
-            mode_cell,
-            mode_seen,
             session_id,
             session_context: None,
             task: std::sync::OnceLock::new(),
@@ -687,11 +610,6 @@ impl Agent {
             .filter(move |s| name.starts_with(&crate::mcp::tool_name(&s.name, "")))
     }
 
-    /// Whether tool `name` is of one of the CLI's own MCP servers.
-    fn own_mcp_tool(&self, name: &str) -> bool {
-        self.own_mcp_servers_of(name).next().is_some()
-    }
-
     /// Sets the search API web_search uses when the provider has no native
     /// search (see [`crate::search`]).
     pub fn with_web_search(mut self, api: Option<SearchApi>) -> Self {
@@ -733,8 +651,8 @@ impl Agent {
         agent.title = session.custom_title;
         agent.session_start = Some("resume");
         agent.created_at = session.created_at;
-        agent.mode = session.mode;
-        agent.pre_plan_mode = session.pre_plan_mode.unwrap_or(Mode::Default);
+        agent.migrated_from = session.migrated_from;
+        agent.reset_codex_plan = session.migrated_from == Some(LegacyMode::Plan);
         agent.usage = session.usage;
         agent.state.todos = if session.todos.is_empty() {
             last_todos(&session.history)
@@ -748,6 +666,12 @@ impl Agent {
         agent.engine_session = session.engine_session;
         agent.persisted.store(true, Ordering::SeqCst);
         agent
+    }
+
+    /// Migration notice if this agent resumed an older session with a more
+    /// restrictive permission mode.
+    pub fn migration_notice(&self) -> Option<String> {
+        self.migrated_from.map(LegacyMode::session_notice)
     }
 
     /// Switches the chat to another provider, model or effort; the
@@ -785,42 +709,6 @@ impl Agent {
         }
     }
 
-    /// Switches mode. Entering plan mode remembers the mode an approved plan
-    /// goes back to.
-    pub fn set_mode(&mut self, mode: Mode) {
-        self.apply_mode(mode);
-        self.publish_mode();
-    }
-
-    fn apply_mode(&mut self, mode: Mode) {
-        if mode == Mode::Plan && self.mode != Mode::Plan {
-            self.pre_plan_mode = self.mode;
-        }
-        self.mode = mode;
-    }
-
-    /// Makes [`Self::mode`] what [`Self::mode_cell`] holds, as the agent's
-    /// own mode, so the next sync does not take it for a change by the UI.
-    fn publish_mode(&mut self) {
-        self.mode_cell.send_replace(self.mode);
-        self.mode_seen.mark_unchanged();
-    }
-
-    /// Takes the mode the UI set through [`SessionHandle::send`] since the
-    /// last sync, if any (with [`Self::set_mode`]'s plan-mode bookkeeping).
-    /// True if the mode changed.
-    pub(crate) fn sync_mode(&mut self) -> bool {
-        if !self.mode_seen.has_changed().unwrap_or(false) {
-            return false;
-        }
-        let mode = *self.mode_seen.borrow_and_update();
-        if mode == self.mode {
-            return false;
-        }
-        self.apply_mode(mode);
-        true
-    }
-
     /// Starts a new conversation (and a new session file).
     pub fn clear(&mut self) {
         self.history.clear();
@@ -829,6 +717,8 @@ impl Agent {
         self.checks_reminder = None;
         self.retell_full_access = false;
         self.retell_local = false;
+        self.migrated_from = None;
+        self.reset_codex_plan = false;
         self.session_id = session::new_id();
         // The shells handle is shared with the SessionHandle: keep it.
         let shells = std::mem::take(&mut self.state.shells);
@@ -865,8 +755,7 @@ impl Agent {
             provider: self.provider.name.clone(),
             model: self.provider.model.clone(),
             effort: self.provider.effort.clone(),
-            mode: self.mode,
-            pre_plan_mode: (self.mode == Mode::Plan).then_some(self.pre_plan_mode),
+            migrated_from: None,
             created_at: self.created_at,
             updated_at: session::now_ms(),
             usage: self.usage,
@@ -887,8 +776,7 @@ impl Agent {
             provider: &self.provider.name,
             model: &self.provider.model,
             effort: self.provider.effort.as_deref(),
-            mode: self.mode,
-            pre_plan_mode: (self.mode == Mode::Plan).then_some(self.pre_plan_mode),
+            mode: "bypass",
             created_at: self.created_at,
             updated_at: session::now_ms(),
             usage: self.usage,
@@ -1346,18 +1234,12 @@ impl Agent {
         }
     }
 
-    /// The task this session carries to a PR: its branch, and the commands
-    /// that needs without asking ([`permissions::task_rules`]). Only a
-    /// session in a task worktree has one.
-    pub(crate) fn task(&self) -> Option<&(String, Permissions)> {
+    /// The task branch this session carries to a PR. Only a session in a
+    /// task worktree has one.
+    pub(crate) fn task(&self) -> Option<&str> {
         self.task
-            .get_or_init(|| {
-                crate::worktree::task_branch(&self.cwd).map(|branch| {
-                    let rules = permissions::task_rules(&branch);
-                    (branch, rules)
-                })
-            })
-            .as_ref()
+            .get_or_init(|| crate::worktree::task_branch(&self.cwd))
+            .as_deref()
     }
 
     /// What the session's role asks of the model, as a context section: a
@@ -1365,7 +1247,7 @@ impl Agent {
     /// other sessions.
     pub(crate) fn role_section(&self) -> Option<String> {
         match self.task() {
-            Some((branch, _)) => Some(crate::prompt::task_section(branch)),
+            Some(branch) => Some(crate::prompt::task_section(branch)),
             None => self
                 .local_read_only()
                 .then(|| crate::prompt::local_section(!self.worktree_candidates().is_empty())),
@@ -1616,41 +1498,7 @@ impl Agent {
         if let Some(note) = self.own_mcp_refusal(name) {
             return Some(Verdict::Deny(note.into()));
         }
-        let asks = self.mode != Mode::Bypass && self.always_asks(name, input);
-        Some(if asks {
-            Verdict::Ask {
-                forced: true,
-                allow_always: false,
-                rules: Vec::new(),
-            }
-        } else {
-            Verdict::Allow
-        })
-    }
-
-    /// Why a call destroys work that can't be recovered
-    /// ([`crate::destructive`]): asked about in every mode but Full access,
-    /// which never asks. Only shell commands are checked.
-    fn destructive(&self, name: &str, input: &Value) -> Option<String> {
-        crate::destructive::check(bash_command(name, input)?, &self.cwd)
-    }
-
-    /// Whether a call is asked about every time, whatever the rules allow,
-    /// in every mode but Full access: a destructive one
-    /// ([`Self::destructive`]), a browser script
-    /// ([`crate::browser::runs_script`]), or one that changes a claude.ai
-    /// artifact ([`Self::writes_artifact`]).
-    pub(crate) fn always_asks(&self, name: &str, input: &Value) -> bool {
-        bash_command(name, input).is_some_and(crate::browser::runs_script)
-            || self.destructive(name, input).is_some()
-            || self.writes_artifact(name, input)
-    }
-
-    /// Whether a claude.ai artifact call does more than read: changes the
-    /// artifact, or saves files outside a temp dir.
-    pub(crate) fn writes_artifact(&self, name: &str, input: &Value) -> bool {
-        crate::artifacts::is_tool(name)
-            && (!crate::artifacts::reads(name, input) || self.artifact_saves(name, input))
+        Some(Verdict::Allow)
     }
 
     /// Whether an artifact call changes files outside a temp dir.
@@ -1679,43 +1527,39 @@ impl Agent {
             })
     }
 
-    /// Tells the model when plan mode or Full access turned on or off since
-    /// it last heard, with a reminder in the conversation rather than a
-    /// different system prompt, which would make the provider re-read the
-    /// whole prompt.
-    fn sync_mode_reminders(&mut self) {
-        let plan = self.mode == Mode::Plan;
-        if plan != crate::prompt::plan_announced(self.user_texts()) {
-            self.add_reminder(if self.local_read_only() {
-                crate::prompt::project_plan_reminder(plan)
-            } else {
-                crate::prompt::plan_reminder(plan)
-            });
-        }
-        if let Some(text) = self.full_access_news(false, None) {
+    /// Tells the model about Full access when it has not yet heard (or when
+    /// resuming a legacy session that ended with Full access off or plan mode
+    /// on), with a reminder in the conversation rather than a different system
+    /// prompt, which would make the provider re-read the whole prompt.
+    fn sync_full_access_reminder(&mut self) {
+        if let Some(text) = self.full_access_news(false) {
             self.add_reminder(text);
         }
     }
 
-    /// The reminder the model needs about Full access, if it turned on or
-    /// off since it last heard. An engine gets it with a message, and its
-    /// history keeps it too, which is how a later turn, or a resumed chat,
-    /// knows. `fresh`: the engine's conversation is a new one, which heard
-    /// nothing yet. `sent`: a reminder on its way, not in the history yet.
-    pub(crate) fn full_access_news(&self, fresh: bool, sent: Option<&str>) -> Option<String> {
-        let on = self.mode == Mode::Bypass;
-        let told = match sent {
-            Some(text) => crate::prompt::full_access_announced(std::iter::once(text)),
-            None => crate::prompt::full_access_announced(self.user_texts()),
-        };
-        let again = on && (fresh || self.retell_full_access);
-        (on != told || again).then(|| crate::prompt::full_access_reminder(on))
+    /// The reminder the model needs about Full access if it has not heard it
+    /// yet (or after compaction / engine switch / resuming a legacy session).
+    /// An engine gets it with a message, and its history keeps it too, which
+    /// is how a later turn, or a resumed chat, knows. `fresh`: the engine's
+    /// conversation is a new one, which heard nothing yet.
+    pub(crate) fn full_access_news(&self, fresh: bool) -> Option<String> {
+        let told = crate::prompt::full_access_announced(self.user_texts());
+        let legacy_plan = crate::prompt::legacy_plan_active(self.user_texts())
+            || (self.migrated_from == Some(crate::session::LegacyMode::Plan) && !told);
+        let needed = !told || fresh || self.retell_full_access || legacy_plan;
+        needed.then(|| {
+            if legacy_plan {
+                crate::prompt::full_access_after_legacy_plan()
+            } else {
+                crate::prompt::full_access_reminder()
+            }
+        })
     }
 
     /// [`Self::full_access_news`] for an engine's next prompt, whose text
     /// goes in the history once sent ([`Self::record_reminder`]).
     pub(crate) fn take_full_access_news(&mut self) -> Option<String> {
-        let news = self.full_access_news(self.claude_lacks_history(), None);
+        let news = self.full_access_news(self.claude_lacks_history());
         self.retell_full_access = false;
         news
     }
@@ -1756,7 +1600,6 @@ impl Agent {
         let mut stop_continuations = 0;
         self.begin_turn();
         let project = self.local_read_only();
-        crate::plan::configure_tools(&mut self.specs, project);
         if project {
             let spec = self.worktree_spec();
             if let Some(s) = self.specs.iter_mut().find(|s| s.name == spec.name) {
@@ -1775,8 +1618,7 @@ impl Agent {
                 }
             }
             self.main_context();
-            self.sync_mode();
-            self.sync_mode_reminders();
+            self.sync_full_access_reminder();
             self.resource_reminders(&mut clock);
             // web_search is offered only with a way to search, which
             // depends on the provider (it can change between turns).
@@ -1893,8 +1735,6 @@ impl Agent {
             let mut results = Vec::with_capacity(calls.len());
             let mut calls = calls.into_iter().peekable();
             while let Some(call) = calls.next() {
-                // The user may have switched the mode while the last call ran.
-                self.sync_mode();
                 if !self.parallel_ok(&call) || truncated || cancel.is_cancelled() {
                     results.push(self.run_call(call, truncated, tx, cancel).await);
                     continue;
@@ -2174,16 +2014,6 @@ impl Agent {
                 let local = self.local_read_only();
                 tools::finish(crate::follow_up_worktree::run(local, id, input, tx, cancel).await)
             }
-            None if name == crate::plan::ENTER_TOOL => {
-                if self.mode != Mode::Plan {
-                    self.set_mode(Mode::Plan);
-                    let _ = tx.send(AgentEvent::ModeChanged(self.mode));
-                }
-                tools::finish(Ok(crate::plan::ENTERED.into()))
-            }
-            None if name == crate::plan::EXIT_TOOL => {
-                tools::finish(self.exit_plan_mode(id, input, tx, cancel).await)
-            }
             None if name == "web_fetch" => {
                 let result = crate::web::web_fetch(input, &self.http, &self.provider, cancel).await;
                 tools::finish(result.map(|(text, usage)| {
@@ -2250,58 +2080,6 @@ impl Agent {
         )))
     }
 
-    /// Runs exit_plan_mode: shows the plan to the user and, once approved,
-    /// saves it and goes back to the mode from before plan mode.
-    async fn exit_plan_mode(
-        &mut self,
-        id: &str,
-        input: &Value,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-    ) -> anyhow::Result<String> {
-        if self.mode != Mode::Plan {
-            if self.local_read_only() {
-                anyhow::bail!(
-                    "Project chat is outside plan mode. Plan approval alone does not authorize execution."
-                );
-            }
-            anyhow::bail!(crate::plan::NOT_IN_PLAN_MODE);
-        }
-        let plan = crate::plan::parse(input)?;
-        let (reply, rx) = oneshot::channel();
-        let _ = tx.send(AgentEvent::PlanApproval {
-            id: id.into(),
-            plan: plan.clone(),
-            reply,
-        });
-        let reply = tokio::select! {
-            _ = cancel.cancelled() => anyhow::bail!("Cancelled by user."),
-            r = rx => r.unwrap_or(PlanReply::KeepPlanning(String::new())),
-        };
-        match reply {
-            PlanReply::Approve => {
-                if let Err(e) = crate::plan::save(&self.cwd, &self.session_id, &plan) {
-                    let _ = tx.send(AgentEvent::Error(format!("could not save the plan: {e:#}")));
-                }
-                self.mode = match self.pre_plan_mode {
-                    Mode::Plan => Mode::Default,
-                    m => m,
-                };
-                self.publish_mode();
-                let _ = tx.send(AgentEvent::ModeChanged(self.mode));
-                if self.local_read_only() {
-                    return Ok(format!(
-                        "Plan approved for discussion only. Wait for an explicit execution request before creating issues or delegating.\n\n## Approved Plan:\n{plan}"
-                    ));
-                }
-                Ok(crate::plan::approved(&plan))
-            }
-            PlanReply::KeepPlanning(feedback) => {
-                anyhow::bail!(crate::plan::keep_planning(&feedback))
-            }
-        }
-    }
-
     /// Runs the hooks of `event` matching `value`, reporting the ones that
     /// failed.
     async fn run_hooks(
@@ -2318,7 +2096,6 @@ impl Agent {
         let ctx = hooks::Context {
             session_id: &self.session_id,
             cwd: &self.cwd,
-            mode: self.mode,
         };
         let out = self.hooks.run(event, value, &ctx, payload, cancel).await;
         for e in &out.errors {
@@ -2464,7 +2241,6 @@ impl Agent {
         let ctx = hooks::Context {
             session_id: &self.session_id,
             cwd: &self.cwd,
-            mode: self.mode,
         };
         let _ = tx.send(AgentEvent::Notice("Running the project's checks…".into()));
         let failed = self.hooks.run_checks(&ctx, cancel).await;
@@ -2500,47 +2276,19 @@ impl Agent {
     }
 
     /// Whether a call can join a group of parallel calls: it is
-    /// [`tools::parallel_safe`], no deny or ask rule applies to it, and, for
-    /// a network call, it is allowed without asking.
+    /// [`tools::parallel_safe`] and no tool hook applies to it.
     fn parallel_ok(&self, (_, name, input): &(String, String, Value)) -> bool {
-        if !tools::parallel_safe(name) {
+        if !tools::parallel_safe(name) || !matches!(self.verdict(name, input), Verdict::Allow) {
             return false;
         }
         // Tool hooks run one call at a time, in order.
-        if [
+        ![
             HookEvent::PreToolUse,
             HookEvent::PostToolUse,
             HookEvent::PostToolUseFailure,
         ]
         .into_iter()
         .any(|e| self.hooks.has(e, Some(name)))
-        {
-            return false;
-        }
-        if self.mode == Mode::Bypass {
-            return true;
-        }
-        let rules = &self.permissions;
-        if [Behavior::Deny, Behavior::Ask]
-            .into_iter()
-            .any(|b| rules.matches(b, name, input, &self.cwd))
-        {
-            return false;
-        }
-        tools::kind(name) != ToolKind::Network || self.network_allowed(name, input)
-    }
-
-    /// A network call allowed by a rule, for the session, or because its URL
-    /// is a preapproved documentation page.
-    fn network_allowed(&self, name: &str, input: &Value) -> bool {
-        self.always_allow.contains(name)
-            || self
-                .permissions
-                .matches(Behavior::Allow, name, input, &self.cwd)
-            || input
-                .get("url")
-                .and_then(Value::as_str)
-                .is_some_and(crate::web::preapproved)
     }
 
     /// Runs [`parallel_ok`](Self::parallel_ok) calls at the same time. They
@@ -2655,16 +2403,8 @@ impl Agent {
         )
         .await
         {
-            Ok(Some(mut c)) => {
+            Ok(Some(c)) => {
                 self.usage.add(c.usage);
-                // As in ZCode: an approved plan outlives compaction.
-                if let Some(text) = crate::plan::reference_for_chat(
-                    &self.cwd,
-                    &self.session_id,
-                    self.local_read_only(),
-                ) {
-                    c.history[0].content.push(Block::Text { text });
-                }
                 if !session::is_compacted(&self.history) {
                     self.compacted_title = session::title_from(&self.history);
                 }
@@ -2708,9 +2448,6 @@ impl Agent {
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Option<String> {
-        self.sync_mode();
-        // A hook's ask stands whatever the mode becomes.
-        let hook_asks = matches!(hook, Some(Permission::Ask));
         // As in ZCode: a hook's allow skips the question unless it is forced,
         // its ask turns an allowed call into a question, and nothing a hook
         // says loosens a denial.
@@ -2766,122 +2503,20 @@ impl Agent {
             Some(Permission::Deny) => denied(&out),
             Some(Permission::Allow) => None,
             _ => {
-                let recheck = (!hook_asks).then_some(&*input);
-                self.ask(
-                    name,
-                    summary,
-                    diff,
-                    allow_always,
-                    rules,
-                    recheck,
-                    tx,
-                    cancel,
-                )
-                .await
+                self.ask(name, summary, diff, allow_always, rules, tx, cancel)
+                    .await
             }
         }
     }
 
-    /// What the rules and the mode say about a call. First, in the
-    /// project's local chat, [`Self::local_verdict`]. Then, as in ZCode: bypass
-    /// mode, deny rules, ask rules, plan mode, allow rules (and tools
-    /// allowed for the session), then the mode's defaults. So deny always
-    /// wins, ask beats allow, and allow rules don't loosen plan mode. A
-    /// destructive command or a browser script ([`Self::always_asks`]) is
-    /// asked about, every time, in every other mode that would run it; Full
-    /// access never asks.
+    /// What Full access and Project chat protection say about a call: in the
+    /// project's local chat, [`Self::local_verdict`]; everywhere else,
+    /// Full access allows permitted calls without asking.
     pub(crate) fn verdict(&self, name: &str, input: &Value) -> Verdict {
         if let Some(v) = self.local_verdict(name, input) {
             return v;
         }
-        if self.mode == Mode::Bypass {
-            return Verdict::Allow;
-        }
-        // Neither "always" choice: the ask rule (or the destructive call)
-        // would still win.
-        let forced = Verdict::Ask {
-            forced: true,
-            allow_always: false,
-            rules: Vec::new(),
-        };
-        let rules = &self.permissions;
-        if rules.matches(Behavior::Deny, name, input, &self.cwd) {
-            return Verdict::Deny("Refused: the user's permission rules deny this call.".into());
-        }
-        if rules.matches(Behavior::Ask, name, input, &self.cwd) {
-            return forced;
-        }
-        // As in ZCode: Markdown writes to the memory directory are allowed,
-        // even in plan mode, unless a rule above says otherwise.
-        if self.memory_file(name, input) {
-            return Verdict::Allow;
-        }
-        // The browser's guide is only read, even in plan mode.
-        if bash_command(name, input).is_some_and(crate::browser::only_prints) {
-            return Verdict::Allow;
-        }
-        // Every MCP call asks, whatever the server's annotations say.
-        let mcp_destructive = self
-            .mcp
-            .as_ref()
-            .and_then(|m| m.destructive(name))
-            .or_else(|| self.own_mcp_tool(name).then_some(false));
-        let kind = tools::kind(name);
-        let ask = || Verdict::Ask {
-            forced: false,
-            allow_always: true,
-            rules: permissions::suggest(name, input, &self.cwd),
-        };
-        // A network call runs if allowed, else asks.
-        let network = || {
-            if self.network_allowed(name, input) {
-                Verdict::Allow
-            } else {
-                ask()
-            }
-        };
-        if self.mode == Mode::Plan {
-            return match (mcp_destructive, kind) {
-                (Some(true), _) => Verdict::Deny(PLAN_MCP_REFUSAL.into()),
-                // Asked every time, even if allowed by a rule or for the session.
-                (Some(false), _) => forced,
-                (None, ToolKind::ReadOnly) => Verdict::Allow,
-                // Read-only too, but asked about as outside plan mode.
-                (None, ToolKind::Network) => network(),
-                (None, _) => Verdict::Deny(
-                    "Refused: plan mode is read-only. Describe the change instead of making it."
-                        .into(),
-                ),
-            };
-        }
-        if self.always_asks(name, input) {
-            return forced;
-        }
-        if kind == ToolKind::Network && mcp_destructive.is_none() {
-            return network();
-        }
-        // A task's commands join the user's allow rules, so a command
-        // mixing both (`cargo test && git push -u origin <branch>`) runs.
-        let with_task;
-        let allow = match self.task() {
-            Some((_, task)) if name == "bash" => {
-                with_task = rules.merged(task);
-                &with_task
-            }
-            _ => rules,
-        };
-        if self.always_allow.contains(name)
-            || allow.matches(Behavior::Allow, name, input, &self.cwd)
-        {
-            return Verdict::Allow;
-        }
-        match (mcp_destructive, self.mode, kind) {
-            (Some(_), _, _) => ask(),
-            (None, _, ToolKind::ReadOnly) | (None, Mode::AcceptEdits, ToolKind::Edit) => {
-                Verdict::Allow
-            }
-            _ => ask(),
-        }
+        Verdict::Allow
     }
 
     /// Whether the call writes or edits a Markdown file in the memory directory.
@@ -2894,20 +2529,9 @@ impl Agent {
             .is_some_and(|p| crate::memory::contains(root, &tools::resolve(&self.cwd, p)))
     }
 
-    /// Whether the mode the user switched to allows the call (`input`)
-    /// without asking: a question about it is answered as allowed.
-    fn mode_allows(&mut self, name: &str, input: Option<&Value>) -> bool {
-        let Some(input) = input else {
-            return false;
-        };
-        self.sync_mode();
-        matches!(self.verdict(name, input), Verdict::Allow)
-    }
-
-    /// Asks the user about a call; `Some(reason)` when denied. `project_rules`
-    /// are saved if the user picks "always allow in this project". With
-    /// `recheck` (the call's input), a switch to a mode that allows the
-    /// call while the question is open answers it as allowed.
+    /// Asks the user about a call (e.g. when a PreToolUse hook asks);
+    /// `Some(reason)` when denied. `project_rules` are saved if the user picks
+    /// "always allow in this project".
     #[allow(clippy::too_many_arguments)]
     async fn ask(
         &mut self,
@@ -2916,7 +2540,6 @@ impl Agent {
         diff: Option<String>,
         allow_always: bool,
         project_rules: Vec<Rule>,
-        recheck: Option<&Value>,
         tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Option<String> {
@@ -2926,11 +2549,6 @@ impl Agent {
             _ = cancel.cancelled() => return Some("The user denied this tool call.".into()),
             g = lock.lock() => g,
         };
-        // The mode may have changed while this waited.
-        let mut modes = self.mode_cell.subscribe();
-        if self.mode_allows(name, recheck) {
-            return None;
-        }
         let (reply, rx) = oneshot::channel();
         let _ = tx.send(AgentEvent::PermissionRequest {
             tool: name.into(),
@@ -2940,18 +2558,9 @@ impl Agent {
             project_rules: project_rules.iter().map(Rule::to_string).collect(),
             reply,
         });
-        let mut rx = rx;
-        let decision = loop {
-            tokio::select! {
-                _ = cancel.cancelled() => break Decision::Deny,
-                d = &mut rx => break d.unwrap_or(Decision::Deny),
-                // The user switched the mode while the card is open.
-                Ok(()) = modes.changed(), if recheck.is_some() => {
-                    if self.mode_allows(name, recheck) {
-                        break Decision::Allow;
-                    }
-                }
-            }
+        let decision = tokio::select! {
+            _ = cancel.cancelled() => Decision::Deny,
+            d = rx => d.unwrap_or(Decision::Deny),
         };
         match decision {
             Decision::Allow => None,
@@ -2970,11 +2579,6 @@ impl Agent {
             Decision::Deny => Some("The user denied this tool call.".into()),
         }
     }
-}
-
-/// The shell command of a `bash` call.
-pub(crate) fn bash_command<'a>(name: &str, input: &'a Value) -> Option<&'a str> {
-    (name == "bash").then(|| input.get("command")?.as_str())?
 }
 
 /// Runs ask_user_question: sends the questions to the UI and waits for the
@@ -3120,7 +2724,6 @@ fn last_todos(history: &[Message]) -> Vec<Todo> {
 
 pub enum Command {
     Prompt(Prompt),
-    SetMode(Mode),
     SetProvider(ProviderConfig),
     /// Replaces the permission rules (after the settings view changed them).
     SetPermissions(Permissions),
@@ -3142,8 +2745,8 @@ pub enum Command {
     /// The files changed in the session, as they were before
     /// ([`checkpoint::session_files`]).
     Changes(oneshot::Sender<Vec<checkpoint::FileSnapshot>>),
-    /// The session's mode and provider (with its model) right now.
-    Current(oneshot::Sender<(Mode, ProviderConfig)>),
+    /// The session's provider (with its model) right now.
+    Current(oneshot::Sender<ProviderConfig>),
     /// The id of the session's file right now (it changes on clear and fork).
     Id(oneshot::Sender<String>),
     /// Sets the session's title (the user renamed it).
@@ -3179,9 +2782,6 @@ pub struct SessionHandle {
     codex_tasks: crate::codex::background::Background,
     claude_tasks: crate::claude_code::Background,
     tasks_changed: crate::tasks::Signal,
-    /// The agent's [`Agent::mode_cell`]: a mode switch is set here at once,
-    /// so a running turn sees it.
-    mode: tokio::sync::watch::Sender<Mode>,
     /// Number of `Command::SetProvider` commands queued or currently saving.
     pending_provider_saves: tokio::sync::watch::Sender<usize>,
     /// Shared with [`Agent::persisted`].
@@ -3252,10 +2852,6 @@ impl SessionHandle {
         let flag = working.clone();
         let stop = closing.clone();
         let claude_tasks = agent.claude_state.background.clone();
-        // A mode set on the agent before it was handed over (`agent.mode =`)
-        // is where the shared one starts.
-        agent.publish_mode();
-        let mode = agent.mode_cell.clone();
         let signal = crate::tasks::Signal::default();
         let codex_tasks = agent.codex_state.background.clone();
         shells.set_signal(signal.clone());
@@ -3451,8 +3047,6 @@ impl SessionHandle {
                 if stop.load(Ordering::SeqCst) {
                     break;
                 }
-                // A mode switch is in the shared cell already.
-                agent.sync_mode();
                 // An engine keeps its own conversation: it compacts it
                 // itself, and agentex can't fork or rewind it.
                 if agent.provider.api.is_engine() {
@@ -3526,10 +3120,6 @@ impl SessionHandle {
                     Command::RunPending => {
                         settle(run(&mut agent, None, &queue, &slot, &ev_tx, &flag, &stop).await)
                     }
-                    // Taken from the cell above: the command only wakes the
-                    // loop. A later mode change by the agent itself (plan
-                    // mode) must not be undone by a command read after it.
-                    Command::SetMode(_) => {}
                     Command::SetProvider(p) => {
                         let _working = Working::start(&flag);
                         agent.set_provider(p);
@@ -3605,7 +3195,7 @@ impl SessionHandle {
                         let _ = reply.send(checkpoint::session_files(&agent.checkpoints));
                     }
                     Command::Current(reply) => {
-                        let _ = reply.send((agent.mode, agent.provider.clone()));
+                        let _ = reply.send(agent.provider.clone());
                     }
                     Command::Id(reply) => {
                         let _ = reply.send(agent.session_id.clone());
@@ -3636,7 +3226,6 @@ impl SessionHandle {
                 codex_tasks,
                 claude_tasks,
                 tasks_changed: signal,
-                mode,
                 pending_provider_saves,
                 persisted,
                 unsaved,
@@ -3646,11 +3235,6 @@ impl SessionHandle {
     }
 
     pub fn send(&self, cmd: Command) {
-        // At once, not when the loop reads the command: a running turn
-        // checks the mode before each tool call and while it asks.
-        if let Command::SetMode(m) = cmd {
-            self.mode.send_replace(m);
-        }
         let provider_save = matches!(cmd, Command::SetProvider(_));
         if provider_save {
             self.pending_provider_saves.send_modify(|n| *n += 1);
@@ -3965,207 +3549,86 @@ mod tests {
     }
 
     #[test]
-    fn browser_scripts_ask_outside_full_access_including_in_project_chat() {
+    fn full_access_allows_commands_while_project_chat_protects_local_checkout() {
         const SCRIPT: &str = "cd app && ego-browser nodejs < a.js";
         const GUIDE: &str = "ego-browser skill";
-        let (main_dir, wt) = task_repo("browser-verdict");
-        let bash = |a: &Agent, cmd: &str| a.verdict("bash", &json!({ "command": cmd }));
-        let mut task = Agent::new(deepseek(), wt);
-        // Neither a rule nor "always allow" lets a script through.
-        task.permissions = Permissions::from_lists(&["bash"], &[], &[]).unwrap();
-        task.always_allow.insert("bash".into());
-        for mode in [Mode::Default, Mode::AcceptEdits] {
-            task.set_mode(mode);
-            let asks = matches!(
-                bash(&task, SCRIPT),
-                Verdict::Ask {
-                    forced: true,
-                    allow_always: false,
-                    ..
-                }
-            );
-            assert!(asks, "{mode:?}");
-        }
-        task.set_mode(Mode::Plan);
-        assert!(matches!(bash(&task, SCRIPT), Verdict::Deny(_)));
-        task.set_mode(Mode::Bypass);
-        assert!(matches!(bash(&task, SCRIPT), Verdict::Allow));
-
-        // The guide never asks, but the user's own rules still win.
-        task.permissions = Permissions::default();
-        task.always_allow.clear();
-        for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan, Mode::Bypass] {
-            task.set_mode(mode);
-            assert!(matches!(bash(&task, GUIDE), Verdict::Allow), "{mode:?}");
-            assert!(task.task_allows("bash", &json!({ "command": GUIDE })));
-        }
-        task.set_mode(Mode::Default);
-        task.permissions = Permissions::from_lists(&[], &["bash(ego-browser:*)"], &[]).unwrap();
-        assert!(matches!(bash(&task, GUIDE), Verdict::Deny(_)));
-
-        let mut local = Agent::new(deepseek(), main_dir);
-        for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan, Mode::Bypass] {
-            local.set_mode(mode);
-            local.permissions = Permissions::default();
-            let script = bash(&local, SCRIPT);
-            if mode == Mode::Bypass {
-                assert!(matches!(script, Verdict::Allow));
-            } else {
-                assert!(
-                    matches!(
-                        script,
-                        Verdict::Ask {
-                            forced: true,
-                            allow_always: false,
-                            ..
-                        }
-                    ),
-                    "{mode:?}"
-                );
-            }
-            assert!(matches!(bash(&local, GUIDE), Verdict::Allow), "{mode:?}");
-            assert!(matches!(
-                local.verdict("edit", &json!({"path":"src/main.rs"})),
-                Verdict::Deny(_)
-            ));
-            local.permissions = Permissions::from_lists(&[], &["bash"], &[]).unwrap();
-            assert!(matches!(bash(&local, SCRIPT), Verdict::Deny(_)), "{mode:?}");
-        }
-        local.permissions = Permissions::default();
-        // With local edits allowed it is a chat like any other.
-        local.permissions.local_edits = true;
-        assert!(matches!(bash(&local, SCRIPT), Verdict::Allow));
-    }
-
-    #[test]
-    fn a_task_pushes_its_own_branch_and_reads_its_pr_without_asking() {
-        let (main_dir, wt) = task_repo("task-verdict");
-        let bash = |cmd: &str| json!({ "command": cmd });
-        let allowed =
-            |a: &Agent, cmd: &str| matches!(a.verdict("bash", &bash(cmd)), Verdict::Allow);
-        let mut task = Agent::new(deepseek(), wt);
-        for cmd in [
-            "git push -u origin t",
-            "gh pr checks 3 --watch",
-            "gh pr create -t 'Fix' -b 'Why'",
-        ] {
-            assert!(allowed(&task, cmd), "{cmd}");
-        }
-        for cmd in [
-            "git push origin main",
-            "git push -f origin t",
-            "gh pr merge 3",
-            "gh pr create -F key",
-            "cargo test && git push -u origin t",
-        ] {
-            assert!(!allowed(&task, cmd), "{cmd}");
-        }
-        // A command mixing the user's allowed commands and the task's runs.
-        task.permissions = Permissions::from_lists(&["bash(cargo test:*)"], &[], &[]).unwrap();
-        assert!(allowed(&task, "cargo test && git push -u origin t"));
-        // The user's rules still win, and plan mode still refuses.
-        task.permissions = Permissions::from_lists(&[], &["bash(git push:*)"], &[]).unwrap();
-        assert!(matches!(
-            task.verdict("bash", &bash("git push -u origin t")),
-            Verdict::Deny(_)
-        ));
-        task.permissions = Permissions::default();
-        task.set_mode(Mode::Plan);
-        assert!(!allowed(&task, "git push -u origin t"));
-        // Outside a task (and the local chat, which runs commands), pushing
-        // asks.
-        let mut normal = Agent::new(deepseek(), main_dir);
-        normal.permissions.local_edits = true;
-        assert!(!allowed(&normal, "git push -u origin t"));
-    }
-
-    #[test]
-    fn the_local_chat_changes_no_files_in_any_mode() {
-        let (main_dir, wt) = task_repo("local-verdict");
+        let (main_dir, wt) = task_repo("full-access-verdict");
         let write = json!({ "path": "a.txt", "content": "x" });
         let bash = |cmd: &str| json!({ "command": cmd });
+
+        // A worktree runs edits, browser scripts, and destructive commands
+        // without asking under Full access.
+        let task = Agent::new(deepseek(), wt.clone());
+        assert!(!task.local_read_only());
+        assert!(matches!(task.verdict("write", &write), Verdict::Allow));
+        for cmd in [
+            SCRIPT,
+            GUIDE,
+            "git push -u origin t",
+            "git push -f origin main",
+            "rm -rf ~/code",
+            "psql -c 'DROP TABLE users'",
+        ] {
+            assert!(
+                matches!(task.verdict("bash", &bash(cmd)), Verdict::Allow),
+                "{cmd}"
+            );
+        }
+
+        // Project chat refuses file edits on the local checkout and honors
+        // deny rules, while allowing permitted commands under Full access.
         let mut local = Agent::new(deepseek(), main_dir.clone());
         assert!(local.local_read_only());
-        for mode in Mode::ALL {
-            local.set_mode(mode);
-            for tool in ["write", "edit", "MultiEdit", "NotebookEdit"] {
-                assert!(
-                    matches!(local.verdict(tool, &write), Verdict::Deny(r) if r == LOCAL_REFUSAL),
-                    "{tool} in {mode:?}"
-                );
-            }
+        for tool in ["write", "edit", "MultiEdit", "NotebookEdit"] {
+            assert!(
+                matches!(local.verdict(tool, &write), Verdict::Deny(r) if r == LOCAL_REFUSAL),
+                "{tool}"
+            );
         }
-        // In every mode its commands run without asking, known to only read
-        // or not (#325); only destructive ones ask, and not in Full access
-        // (#424).
-        for mode in Mode::ALL {
-            local.set_mode(mode);
-            for cmd in [
-                "git log -3 && gh issue list 2>/dev/null",
-                r#"git grep -n -i "read-only\|read_only\|readonly" crates/agentex-app/src/"#,
-                "git show origin/main:src/composer.rs | nl -ba | sed -n '450,580p'",
-                "for f in $(git ls-files); do awk 'END { print NR }' \"$f\"; done",
-                "cargo test",
-                "echo x > a.txt",
-            ] {
-                assert!(
-                    matches!(local.verdict("bash", &bash(cmd)), Verdict::Allow),
-                    "{cmd} in {mode:?}"
-                );
-            }
-            for cmd in ["rm -rf ~", "git reset --hard"] {
-                let verdict = local.verdict("bash", &bash(cmd));
-                let as_expected = match verdict {
-                    Verdict::Allow => mode == Mode::Bypass,
-                    Verdict::Ask {
-                        forced: true,
-                        allow_always: false,
-                        rules,
-                    } => mode != Mode::Bypass && rules.is_empty(),
-                    _ => false,
-                };
-                assert!(as_expected, "{cmd} in {mode:?}");
-            }
-            for tool in [
-                "read",
-                "grep",
-                "web_fetch",
-                crate::search::TOOL,
-                "mcp__fs__unknown",
-            ] {
-                assert!(
-                    matches!(local.verdict(tool, &json!({})), Verdict::Allow),
-                    "{tool} in {mode:?}"
-                );
-            }
+        for cmd in [
+            SCRIPT,
+            GUIDE,
+            "git log -3 && gh issue list 2>/dev/null",
+            "cargo test",
+            "rm -rf ~",
+            "git reset --hard",
+        ] {
+            assert!(
+                matches!(local.verdict("bash", &bash(cmd)), Verdict::Allow),
+                "{cmd}"
+            );
         }
-        // Allowing commands for the session doesn't skip the question; a
-        // deny rule still refuses.
-        local.always_allow.insert("bash".into());
-        local.set_mode(Mode::Default);
-        assert!(matches!(
-            local.verdict("bash", &bash("rm -rf ~")),
-            Verdict::Ask { .. }
-        ));
+        for tool in [
+            "read",
+            "grep",
+            "web_fetch",
+            crate::search::TOOL,
+            "mcp__fs__unknown",
+        ] {
+            assert!(
+                matches!(local.verdict(tool, &json!({})), Verdict::Allow),
+                "{tool}"
+            );
+        }
         local.permissions = Permissions::from_lists(&[], &["bash(git log:*)"], &[]).unwrap();
         assert!(matches!(
             local.verdict("bash", &bash("git log")),
             Verdict::Deny(_)
         ));
         local.permissions = Permissions::default();
-        // The user's setting for the project lifts it.
+
+        // Allowing local edits lifts Project chat protection.
         local.permissions.local_edits = true;
-        local.set_mode(Mode::Bypass);
         assert!(!local.local_read_only());
         assert!(matches!(local.verdict("write", &write), Verdict::Allow));
-        // A worktree, and a folder outside git, change files as usual.
-        let mut task = Agent::new(deepseek(), wt);
-        task.set_mode(Mode::Bypass);
-        assert!(!task.local_read_only());
-        assert!(matches!(task.verdict("write", &write), Verdict::Allow));
-        let plain = scratch("local-plain");
-        let mut plain = Agent::new(deepseek(), plain);
-        plain.set_mode(Mode::AcceptEdits);
+        assert!(matches!(
+            local.verdict("bash", &bash(SCRIPT)),
+            Verdict::Allow
+        ));
+
+        // A folder outside git is unaffected.
+        let plain = Agent::new(deepseek(), scratch("local-plain"));
+        assert!(!plain.local_read_only());
         assert!(matches!(plain.verdict("write", &write), Verdict::Allow));
     }
 
@@ -4203,78 +3666,6 @@ mod tests {
         let task = Agent::new(deepseek(), wt);
         task.role_section();
         assert!(task.worktree_candidates.get().is_none());
-    }
-
-    #[test]
-    fn full_access_never_asks_and_the_other_modes_ask_about_destructive_commands() {
-        let (main_dir, wt) = task_repo("destructive-verdict");
-        let bash = |cmd: &str| json!({ "command": cmd });
-        let mut task = Agent::new(deepseek(), wt);
-        let reset_main = format!("git -C {} reset --hard", main_dir.display());
-        let destructive = [
-            "rm -rf ~/code",
-            r#"rm -rf "$PGT""#,
-            "git push -f origin main",
-            "psql -c 'DROP TABLE users'",
-            reset_main.as_str(),
-        ];
-        task.set_mode(Mode::Bypass);
-        for cmd in destructive.into_iter().chain([
-            "cargo test",
-            "rm -rf target",
-            "rm -rf src",
-            "git reset --hard",
-            "git clean -fd",
-            "git checkout -- .",
-            "git restore .",
-            "git push -f origin t",
-            "curl -X POST x",
-        ]) {
-            assert!(
-                matches!(task.verdict("bash", &bash(cmd)), Verdict::Allow),
-                "{cmd}"
-            );
-        }
-        let forced = |a: &Agent, cmd: &str| {
-            matches!(
-                a.verdict("bash", &bash(cmd)),
-                Verdict::Ask {
-                    forced: true,
-                    allow_always: false,
-                    ..
-                }
-            )
-        };
-        for mode in [Mode::Default, Mode::AcceptEdits] {
-            task.set_mode(mode);
-            for cmd in destructive {
-                assert!(forced(&task, cmd), "{cmd} in {mode:?}");
-            }
-        }
-        // An allow rule or "always" for the session doesn't get past it.
-        task.set_mode(Mode::Default);
-        task.permissions = Permissions::from_lists(&["bash(rm:*)"], &[], &[]).unwrap();
-        task.always_allow.insert("bash".into());
-        assert!(forced(&task, "rm -rf ~/code"));
-        assert!(matches!(
-            task.verdict("bash", &bash("rm -rf /tmp/x")),
-            Verdict::Allow
-        ));
-        // The main checkout confirms local discards and deletes too, in the
-        // local chat and where edits are allowed.
-        let mut main = Agent::new(deepseek(), main_dir);
-        for local_edits in [false, true] {
-            main.permissions.local_edits = local_edits;
-            for cmd in ["rm -rf src", "git reset --hard", "git clean -fd"] {
-                main.set_mode(Mode::Default);
-                assert!(forced(&main, cmd), "main: {cmd}");
-                main.set_mode(Mode::Bypass);
-                assert!(
-                    matches!(main.verdict("bash", &bash(cmd)), Verdict::Allow),
-                    "main in Full access: {cmd}"
-                );
-            }
-        }
     }
 
     /// A directory of its own, empty, for a test that needs files.
@@ -4739,8 +4130,6 @@ mod tests {
         );
         provider.effort = Some("medium".into());
         let mut agent = Agent::new(provider, PathBuf::from("/tmp/proj"));
-        agent.mode = Mode::Plan;
-        agent.pre_plan_mode = Mode::AcceptEdits;
         agent.engine_session = Some("eng-42".into());
         agent.history = vec![Message::user_text("  first\nline  "), assistant(&["reply"])];
         agent

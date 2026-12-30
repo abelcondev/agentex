@@ -832,7 +832,8 @@ pub(crate) mod tests {
             appearance: Default::default(),
             check_updates: true,
             keep_tasks_current: true,
-            default_mode: crate::agent::Mode::Default,
+            has_legacy_default_mode: false,
+            migrated_default_mode: None,
             sounds: Default::default(),
         }
     }

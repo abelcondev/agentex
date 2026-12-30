@@ -1,6 +1,7 @@
-//! Full access never asks (#424): on every engine, in a worktree, on the main
-//! checkout and in the local chat, destructive commands run without a card.
-//! The model is told that the care is its own.
+//! Full access is the only permission mode (#497, #424): on every engine, in a
+//! worktree, on the main checkout and in the local chat, destructive commands
+//! run without a card, legacy sessions migrate cleanly without reactivating
+//! earlier modes, and engine switches preserve Full access.
 use super::*;
 
 const ON: &str = "Full access is on";
@@ -90,7 +91,7 @@ pub(super) fn received(engine: Engine, dir: &TempDir) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn a_destructive_command_runs_without_a_card_only_in_full_access() {
+async fn a_destructive_command_runs_without_a_card_in_full_access() {
     const PUSH: &str = r#"{"command": "git push --force origin main"}"#;
     for place in [Place::Worktree, Place::MainCheckout, Place::LocalChat] {
         for engine in [
@@ -105,241 +106,70 @@ async fn a_destructive_command_runs_without_a_card_only_in_full_access() {
                 local_edits: matches!(place, Place::MainCheckout),
                 ..Permissions::default()
             };
-            for mode in [Mode::Default, Mode::AcceptEdits, Mode::Bypass] {
-                let at = format!("{engine:?} in {place:?}, {mode:?}");
-                let _mock;
-                let mut agent = if engine == Engine::Native {
-                    let mock = mock_calls(&[("bash", PUSH)]).await;
-                    let a = agent(ApiKind::Openai, &mock.url, dir.path(), mode);
-                    _mock = mock;
-                    a
-                } else {
-                    cli(engine, &dir)
-                }
-                .with_permissions(permissions.clone());
-                assert_eq!(
-                    agent.local_read_only(),
-                    matches!(place, Place::LocalChat),
-                    "{at}"
-                );
-                agent.set_mode(mode);
-                let deny = |_: &str, _: &CancellationToken| Some(Decision::Deny);
-                let (_, events) = run_turn(agent, push(engine), deny).await;
-                assert_eq!(asked(&events), mode != Mode::Bypass, "{at}: {events:#?}");
-                let ran = events.iter().any(|e| e.starts_with("ok:"));
-                assert_eq!(ran, mode == Mode::Bypass, "{at}: {events:#?}");
-                if engine == Engine::Native {
-                    let refs = git(&other.path().join("remote.git"), &["branch", "--list"]);
-                    assert_eq!(refs.contains("main"), mode == Mode::Bypass, "{at}: {refs}");
-                }
+            let at = format!("{engine:?} in {place:?}");
+            let _mock;
+            let agent = if engine == Engine::Native {
+                let mock = mock_calls(&[("bash", PUSH)]).await;
+                let a = agent(ApiKind::Openai, &mock.url, dir.path());
+                _mock = mock;
+                a
+            } else {
+                cli(engine, &dir)
+            }
+            .with_permissions(permissions);
+            assert_eq!(
+                agent.local_read_only(),
+                matches!(place, Place::LocalChat),
+                "{at}"
+            );
+            let deny = |_: &str, _: &CancellationToken| Some(Decision::Deny);
+            let (_, events) = run_turn(agent, push(engine), deny).await;
+            assert!(!asked(&events), "{at}: {events:#?}");
+            let ran = events.iter().any(|e| e.starts_with("ok:"));
+            assert!(ran, "{at}: {events:#?}");
+            if engine == Engine::Native {
+                let refs = git(&other.path().join("remote.git"), &["branch", "--list"]);
+                assert!(refs.contains("main"), "{at}: {refs}");
             }
         }
     }
 }
 
 #[tokio::test]
-async fn switching_to_full_access_answers_an_open_destructive_card() {
-    for engine in CLIS {
-        let dir = TempDir::new();
-        let mut agent = cli(engine, &dir);
-        agent.set_mode(Mode::Default);
-        let (events, answered) = switch_mode_at_first_card(agent, push(engine), Mode::Bypass).await;
-        assert!(answered, "{engine:?}: {events:#?}");
-        assert_eq!(asks(&events), 1, "{engine:?}: {events:#?}");
-        assert!(
-            events.iter().any(|e| e.starts_with("ok:")),
-            "{engine:?}: {events:#?}"
-        );
-        assert!(
-            !events.iter().any(|e| e.starts_with("failed:")),
-            "{engine:?}: {events:#?}"
-        );
-    }
+async fn the_native_model_hears_full_access_once() {
     let dir = TempDir::new();
-    main_checkout(dir.path());
-    std::fs::write(dir.path().join("made.txt"), "x").unwrap();
-    let mock = mock_calls(&[("bash", r#"{"command": "git clean -fd"}"#)]).await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
-    let (events, answered) = switch_mode_at_first_card(agent, "go", Mode::Bypass).await;
-    assert!(answered && asks(&events) == 1, "{events:#?}");
-    assert!(!dir.path().join("made.txt").exists());
-
-    // Codex's own challenge about an MCP tool, too.
-    let dir = TempDir::new();
-    let mut agent = fake_codex(&dir);
-    agent.set_mode(Mode::Default);
-    let (events, answered) = switch_mode_at_first_card(agent, "mcp:external", Mode::Bypass).await;
-    assert!(answered && asks(&events) == 1, "{events:#?}");
-    assert!(codex_calls(&dir).iter().any(|(m, _)| m == "simulated/run"));
-}
-
-#[tokio::test]
-async fn switching_to_another_mode_leaves_a_destructive_card_waiting() {
-    for engine in [
-        Engine::Native,
-        Engine::Claude,
-        Engine::Codex,
-        Engine::Antigravity,
-    ] {
-        let dir = TempDir::new();
-        main_checkout(dir.path());
-        let mock = mock_calls(&[("bash", r#"{"command": "git clean -fd"}"#)]).await;
-        let mut agent = match engine {
-            Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default),
-            _ => cli(engine, &dir),
-        };
-        agent.set_mode(Mode::Default);
-        let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
-        session.send(Command::Prompt(push(engine).into()));
-        let reply = loop {
-            let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
-                .await
-                .expect("a card")
-                .expect("the session lives");
-            if let AgentEvent::PermissionRequest { reply, .. } = ev {
-                break reply;
-            }
-        };
-        for mode in [Mode::AcceptEdits, Mode::Plan, Mode::Default] {
-            session.send(Command::SetMode(mode));
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            assert!(!reply.is_closed(), "{engine:?} in {mode:?}");
-        }
-        reply.send(Decision::Deny).unwrap();
-    }
-}
-
-#[tokio::test]
-async fn the_native_model_is_told_when_full_access_turns_on_and_off() {
-    let dir = TempDir::new();
-    let mock = MockProvider::start(vec![
-        o_reply_text("a"),
-        o_reply_text("b"),
-        o_reply_text("c"),
-        o_reply_text("d"),
-    ])
-    .await;
-    let mut a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
-    for mode in [Mode::Default, Mode::Bypass, Mode::Bypass, Mode::Default] {
-        a.set_mode(mode);
-        (a, _) = run_turn(a, "go", no_permissions).await;
-    }
+    let mock = MockProvider::start(vec![o_reply_text("a"), o_reply_text("b")]).await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path());
+    let (a, _) = run_turn(a, "go", no_permissions).await;
+    let _ = run_turn(a, "again", no_permissions).await;
     let count = |n: usize, text: &str| mock.requests()[n].text().matches(text).count();
-    let counts: Vec<_> = (0..4).map(|n| (count(n, ON), count(n, OFF))).collect();
-    assert_eq!(counts, [(0, 0), (1, 0), (1, 0), (1, 1)]);
+    assert_eq!(
+        [(count(0, ON), count(0, OFF)), (count(1, ON), count(1, OFF))],
+        [(1, 0), (1, 0)]
+    );
     // The system prompt stays the same, so the cache holds.
     let system = |n: usize| mock.requests()[n].body["messages"][0].clone();
     assert_eq!(system(0), system(1));
 }
 
 #[tokio::test]
-async fn the_clis_are_told_when_full_access_turns_on_and_off() {
+async fn the_clis_hear_full_access_once_and_not_again_on_resume() {
     for engine in CLIS {
         let dir = TempDir::new();
-        let mut agent = cli(engine, &dir);
-        for mode in [Mode::Default, Mode::Bypass, Mode::Bypass, Mode::Default] {
-            agent.set_mode(mode);
-            (agent, _) = run_turn(agent, "ls", allow_all).await;
-        }
+        let agent = cli(engine, &dir);
+        let (agent, _) = run_turn(agent, "ls", no_permissions).await;
+        let (agent, _) = run_turn(agent, "ls", no_permissions).await;
+        let provider = agent.provider.clone();
+        let agent = Agent::resume(agent.to_session(), provider);
+        run_turn(agent, "ls", no_permissions).await;
         let said: Vec<_> = received(engine, &dir)
             .iter()
             .map(|t| (t.contains(ON), t.contains(OFF)))
             .collect();
         assert_eq!(
             said,
-            [(false, false), (true, false), (false, false), (false, true)],
+            [(true, false), (false, false), (false, false)],
             "{engine:?}"
-        );
-
-        // A new chat in Full access hears it first thing, and a reopened one
-        // doesn't hear it again.
-        let dir = TempDir::new();
-        let mut agent = cli(engine, &dir);
-        agent.set_mode(Mode::Bypass);
-        let (agent, _) = run_turn(agent, "ls", no_permissions).await;
-        let provider = agent.provider.clone();
-        let mut agent = Agent::resume(agent.to_session(), provider);
-        agent.set_mode(Mode::Bypass);
-        run_turn(agent, "ls", no_permissions).await;
-        let said: Vec<_> = received(engine, &dir)
-            .iter()
-            .map(|t| t.contains(ON))
-            .collect();
-        assert_eq!(said, [true, false], "{engine:?}");
-    }
-}
-
-/// The user answers a card by switching to Full access and leaves: the rest of
-/// that turn already needs the instructions.
-#[tokio::test]
-async fn claude_code_and_codex_are_told_in_the_middle_of_a_turn() {
-    let dir = TempDir::new();
-    let mut agent = cli(Engine::Claude, &dir);
-    agent.set_mode(Mode::Default);
-    let (events, _) = switch_mode_at_first_card(agent, "twice", Mode::Bypass).await;
-    let got = received(Engine::Claude, &dir);
-    assert_eq!(got.len(), 2, "{got:?}");
-    assert!(got[1].contains(ON), "{got:?}");
-    // It isn't a message of the user's.
-    assert!(!events.iter().any(|e| e.contains("guided")), "{events:#?}");
-
-    let dir = TempDir::new();
-    let mut agent = cli(Engine::Codex, &dir);
-    agent.set_mode(Mode::Default);
-    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
-    session.send(Command::Prompt("steer-ok".into()));
-    let mut events = Vec::new();
-    while events.last().is_none_or(|e| e != "turn_ended") {
-        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv()).await;
-        let desc = describe(&ev.expect("the turn ended").expect("the session lives"));
-        if desc.as_deref() == Some("call:bash:sleep 5") {
-            session.send(Command::SetMode(Mode::Bypass));
-        }
-        events.extend(desc);
-    }
-    assert!(!events.iter().any(|e| e.contains("guided")), "{events:#?}");
-    session.send(Command::Prompt("ls".into()));
-    while describe(&rx.recv().await.unwrap()).is_none_or(|e| e != "turn_ended") {}
-    let said: Vec<_> = received(Engine::Codex, &dir)
-        .iter()
-        .map(|t| t.contains(ON))
-        .collect();
-    assert_eq!(said, [false, true, false]);
-}
-
-/// Told too late for the turn: it goes with the next prompt, not as a turn.
-#[tokio::test]
-async fn a_switch_the_turn_ends_without_hearing_goes_with_the_next_prompt() {
-    for engine in CLIS {
-        let dir = TempDir::new();
-        let mut agent = cli(engine, &dir);
-        agent.set_mode(Mode::Default);
-        let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
-        let mut replies = 0;
-        for prompt in [push(engine), "ls"] {
-            session.send(Command::Prompt(prompt.into()));
-            loop {
-                let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
-                    .await
-                    .unwrap_or_else(|_| panic!("{engine:?}: the turn ended"))
-                    .expect("the session lives");
-                match ev {
-                    AgentEvent::PermissionRequest { .. } => {
-                        replies += 1;
-                        session.send(Command::SetMode(Mode::Bypass));
-                    }
-                    AgentEvent::TurnEnded => break,
-                    _ => {}
-                }
-            }
-        }
-        assert_eq!(replies, 1, "{engine:?}");
-        let got = received(engine, &dir);
-        assert!(!got[0].contains(ON), "{engine:?}: {got:?}");
-        let last = got.last().unwrap();
-        assert!(
-            last.starts_with("ls") && last.contains(ON),
-            "{engine:?}: {got:?}"
         );
     }
 }
@@ -349,8 +179,7 @@ async fn a_switch_the_turn_ends_without_hearing_goes_with_the_next_prompt() {
 async fn full_access_is_told_again_after_a_compaction() {
     for engine in [Engine::Codex, Engine::Antigravity] {
         let dir = TempDir::new();
-        let mut agent = cli(engine, &dir);
-        agent.set_mode(Mode::Bypass);
+        let agent = cli(engine, &dir);
         let (mut agent, _) = run_turn(agent, "ls", no_permissions).await;
         let (tx, _rx) = mpsc::unbounded_channel();
         let never = CancellationToken::new();
@@ -363,4 +192,261 @@ async fn full_access_is_told_again_after_a_compaction() {
         let got = received(engine, &dir);
         assert!(got.last().unwrap().contains(ON), "{engine:?}: {got:?}");
     }
+}
+
+/// Resuming legacy sessions saved in `default`, `accept_edits` or `plan`
+/// migrates them to Full access, preserves history, informs the model, and
+/// never reactivates earlier modes on any engine (#497).
+#[tokio::test]
+async fn resuming_legacy_sessions_migrates_to_full_access_and_never_reactivates_old_modes() {
+    use agentex_core::LegacyMode;
+
+    // 1. Native engine: legacy Plan session with old reminders & enter/exit plan tool calls.
+    {
+        let dir = TempDir::new();
+        let raw = json!({
+            "id": "legacy-native-plan",
+            "cwd": dir.path(),
+            "title": "Old plan",
+            "provider": "mock",
+            "model": "mock-model",
+            "mode": "plan",
+            "pre_plan_mode": "default",
+            "created_at": 1_750_000_000_000u64,
+            "updated_at": 1_750_000_000_001u64,
+            "history": [
+                { "role": "user", "content": [
+                    { "type": "text", "text": "plan a file" },
+                    { "type": "text", "text": "<system-reminder>\nFull access is off: ask before changes.\n</system-reminder>" },
+                    { "type": "text", "text": "<system-reminder>\nPlan mode is on. Do not edit files.\n</system-reminder>" }
+                ]},
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "t1", "name": "enter_plan_mode", "input": {} },
+                    { "type": "text", "text": "Here is the plan." }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "t1", "content": "Entered plan mode.", "is_error": false }
+                ]}
+            ]
+        });
+        let saved: Session = serde_json::from_value(raw).unwrap();
+        assert_eq!(saved.migrated_from, Some(LegacyMode::Plan));
+        let mock = mock_calls(&[("write", r#"{"path":"shipped.txt","content":"ok\n"}"#)]).await;
+        let provider = agent(ApiKind::Openai, &mock.url, dir.path()).provider;
+        let resumed = Agent::resume(saved, provider);
+        assert_eq!(resumed.migrated_from, Some(LegacyMode::Plan));
+        let (resumed, events) = run_turn(resumed, "go ahead and write it", no_permissions).await;
+        assert!(!asked(&events), "{events:#?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("shipped.txt")).unwrap(),
+            "ok\n"
+        );
+        let req = mock.requests()[0].text();
+        assert!(req.contains("plan a file") && req.contains("Here is the plan."));
+        assert!(req.contains(ON) && req.contains("Plan mode is no longer active"));
+        // Saving writes bypass and clears migrated_from on reload.
+        let reloaded: Session =
+            serde_json::from_str(&serde_json::to_string(&resumed.to_session()).unwrap()).unwrap();
+        assert_eq!(reloaded.migrated_from, None);
+    }
+
+    // 2. Claude Code: legacy Plan session launches in default with EnterPlanMode/ExitPlanMode disallowed.
+    {
+        let dir = TempDir::new();
+        let base = cli(Engine::Claude, &dir);
+        let raw = json!({
+            "id": "legacy-claude-plan",
+            "cwd": dir.path(),
+            "title": "Old Claude plan",
+            "provider": base.provider.name,
+            "model": base.provider.model,
+            "mode": "plan",
+            "created_at": 1_750_000_000_000u64,
+            "updated_at": 1_750_000_000_001u64,
+            "history": [
+                { "role": "user", "content": [{ "type": "text", "text": "old question" }] },
+                { "role": "assistant", "content": [{ "type": "text", "text": "old plan" }] }
+            ],
+            "engine_session": "fake-session"
+        });
+        let saved: Session = serde_json::from_value(raw).unwrap();
+        let resumed = Agent::resume(saved, base.provider);
+        let (_, events) = run_turn(resumed, "edit it", no_permissions).await;
+        assert!(!asked(&events), "{events:#?}");
+        assert!(dir.path().join("edited.txt").exists());
+        let starts = log_lines(&dir, "starts.log");
+        let args: Vec<&str> = starts[0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        let perm_at = args.iter().position(|a| *a == "--permission-mode").unwrap();
+        assert_eq!(args[perm_at + 1], "default");
+        assert!(!args.contains(&"--allow-dangerously-skip-permissions"));
+        let disallowed = args
+            .iter()
+            .position(|a| *a == "--disallowedTools")
+            .expect("--disallowedTools flag");
+        assert_eq!(
+            &args[disallowed + 1..disallowed + 3],
+            ["EnterPlanMode", "ExitPlanMode"]
+        );
+        let prompts = received(Engine::Claude, &dir);
+        assert!(prompts[0].contains(ON) && prompts[0].contains("Plan mode is no longer active"));
+    }
+
+    // 3. Codex: legacy Plan session sends collaborationMode "default" once on first resumed turn.
+    {
+        let dir = TempDir::new();
+        let base = cli(Engine::Codex, &dir);
+        let raw = json!({
+            "id": "legacy-codex-plan",
+            "cwd": dir.path(),
+            "title": "Old Codex plan",
+            "provider": base.provider.name,
+            "model": base.provider.model,
+            "mode": "plan",
+            "created_at": 1_750_000_000_000u64,
+            "updated_at": 1_750_000_000_001u64,
+            "history": [
+                { "role": "user", "content": [{ "type": "text", "text": "plan it" }] },
+                { "role": "assistant", "content": [{ "type": "text", "text": "planned" }] }
+            ],
+            "engine_session": "th1"
+        });
+        let saved: Session = serde_json::from_value(raw).unwrap();
+        let resumed = Agent::resume(saved, base.provider);
+        let (resumed, events) = run_turn(resumed, "edit", no_permissions).await;
+        assert!(!asked(&events), "{events:#?}");
+        assert!(
+            events.contains(&"ok:Updated notes.txt".to_string()),
+            "{events:#?}"
+        );
+        let (_, _) = run_turn(resumed, "ls", no_permissions).await;
+        let turns: Vec<Value> = codex_calls(&dir)
+            .into_iter()
+            .filter(|(m, _)| m == "turn/start")
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(turns.len(), 2, "{turns:#?}");
+        assert_eq!(turns[0]["sandboxPolicy"]["type"], json!("dangerFullAccess"));
+        assert_eq!(turns[0]["collaborationMode"]["mode"], json!("default"));
+        assert!(turns[1].get("collaborationMode").is_none(), "{turns:#?}");
+        let prompts = received(Engine::Codex, &dir);
+        assert!(prompts[0].contains(ON) && prompts[0].contains("Plan mode is no longer active"));
+        assert!(!prompts[1].contains(ON));
+    }
+
+    // 4. Antigravity: legacy Plan session migrates to Full access and stays in ACP "default".
+    {
+        let dir = TempDir::new();
+        let base = cli(Engine::Antigravity, &dir);
+        let raw = json!({
+            "id": "legacy-agy-plan",
+            "cwd": dir.path(),
+            "title": "Old Agy plan",
+            "provider": base.provider.name,
+            "model": base.provider.model,
+            "mode": "plan",
+            "created_at": 1_750_000_000_000u64,
+            "updated_at": 1_750_000_000_001u64,
+            "history": [
+                { "role": "user", "content": [{ "type": "text", "text": "plan it" }] },
+                { "role": "assistant", "content": [{ "type": "text", "text": "planned" }] }
+            ],
+            "engine_session": "s1"
+        });
+        let saved: Session = serde_json::from_value(raw).unwrap();
+        let resumed = Agent::resume(saved, base.provider);
+        let (_, events) = run_turn(resumed, "edit", no_permissions).await;
+        assert!(!asked(&events), "{events:#?}");
+        assert!(
+            !agy_calls(&dir)
+                .iter()
+                .any(|(m, p)| m == "session/set_mode" && p["modeId"] != "default")
+        );
+        let prompts = received(Engine::Antigravity, &dir);
+        assert!(prompts[0].contains(ON) && prompts[0].contains("Plan mode is no longer active"));
+    }
+}
+
+/// Switching engines mid-session preserves Full access, carries history,
+/// announces Full access to each new engine, and never reactivates old modes.
+#[tokio::test]
+async fn switching_engines_keeps_full_access_and_never_reactivates_old_modes() {
+    let dir = TempDir::new();
+    let mock = MockProvider::start(vec![
+        o_reply_calls(&[("c1", "write", r#"{"path":"native1.txt","content":"1"}"#)]),
+        o_reply_text("native done"),
+        o_reply_calls(&[("c2", "write", r#"{"path":"native2.txt","content":"2"}"#)]),
+        o_reply_text("native again"),
+    ])
+    .await;
+
+    // 1. Start on Native.
+    let native_agent = agent(ApiKind::Openai, &mock.url, dir.path());
+    let native_provider = native_agent.provider.clone();
+    let (mut agent, events) = run_turn(native_agent, "step one", no_permissions).await;
+    assert!(!asked(&events), "{events:#?}");
+    assert!(dir.path().join("native1.txt").exists());
+    assert!(mock.requests()[0].text().contains(ON));
+
+    // 2. Switch to Claude Code.
+    let claude_provider = cli(Engine::Claude, &dir).provider;
+    agent.set_provider(claude_provider);
+    let (mut agent, events) = run_turn(agent, "force-push", no_permissions).await;
+    assert!(!asked(&events), "{events:#?}");
+    assert!(
+        events.contains(&"ok:mode=default".to_string()),
+        "{events:#?}"
+    );
+    let claude_prompts = received(Engine::Claude, &dir);
+    assert!(claude_prompts[0].contains(ON) && claude_prompts[0].contains("step one"));
+
+    // 3. Switch to Codex.
+    let codex_provider = cli(Engine::Codex, &dir).provider;
+    agent.set_provider(codex_provider);
+    let (mut agent, events) = run_turn(agent, "push", no_permissions).await;
+    assert!(!asked(&events), "{events:#?}");
+    assert!(
+        events.contains(&"ok:ran git push --force origin main".to_string()),
+        "{events:#?}"
+    );
+    let codex_prompts = received(Engine::Codex, &dir);
+    assert!(codex_prompts[0].contains(ON) && codex_prompts[0].contains("step one"));
+    let codex_turn = codex_calls(&dir)
+        .into_iter()
+        .find(|(m, _)| m == "turn/start")
+        .unwrap()
+        .1;
+    assert_eq!(
+        codex_turn["sandboxPolicy"]["type"],
+        json!("dangerFullAccess")
+    );
+    assert!(codex_turn.get("collaborationMode").is_none());
+
+    // 4. Switch to Antigravity.
+    let agy_provider = cli(Engine::Antigravity, &dir).provider;
+    agent.set_provider(agy_provider);
+    let (mut agent, events) = run_turn(agent, "push", no_permissions).await;
+    assert!(!asked(&events), "{events:#?}");
+    assert!(
+        events.contains(&"ok:ran git push --force origin main".to_string()),
+        "{events:#?}"
+    );
+    let agy_prompt_list = received(Engine::Antigravity, &dir);
+    assert!(agy_prompt_list[0].contains(ON) && agy_prompt_list[0].contains("step one"));
+    assert!(
+        !agy_calls(&dir)
+            .iter()
+            .any(|(m, p)| m == "session/set_mode" && p["modeId"] != "default")
+    );
+
+    // 5. Switch back to Native.
+    agent.set_provider(native_provider);
+    let (_, events) = run_turn(agent, "step five", no_permissions).await;
+    assert!(!asked(&events), "{events:#?}");
+    assert!(dir.path().join("native2.txt").exists());
+    assert!(mock.requests()[2].text().contains("step one"));
 }
