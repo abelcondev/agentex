@@ -1236,6 +1236,7 @@ impl AgentexApp {
         self.conv_mut().turn_started = Some(std::time::Instant::now());
         self.conv_mut().rewind_menu = None;
         self.conv_mut().running = true;
+        self.record_active_project();
         self.conv().session.send(Command::Prompt(Prompt {
             text,
             images: attached.into_iter().map(|a| a.source).collect(),

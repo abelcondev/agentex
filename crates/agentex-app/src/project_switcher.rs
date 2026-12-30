@@ -439,8 +439,11 @@ impl AgentexApp {
             return;
         }
         // Make sure the currently open project and its chat are up to date
-        // before snapshotting, without mutating anything else.
-        self.record_active_project();
+        // before snapshotting, unless an async session switch is already in
+        // flight (in which case MRU was already updated for the pending target).
+        if !self.session_io.loading() {
+            self.record_active_project();
+        }
         let items = self.build_switcher_items();
         if items.is_empty() {
             return;
@@ -489,10 +492,15 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Save the outgoing project's current destination before leaving.
-        self.record_active_project();
+        // Save the outgoing project's current destination before leaving,
+        // unless an async switch is already in flight.
+        if !self.session_io.loading() {
+            self.record_active_project();
+        }
         let current_project_key = self.workspace.project_key(&self.conv().cwd);
         if item.project_key == current_project_key {
+            self.session_io.cancel_open();
+            self.project_switcher.touch_project(item.project_key);
             cx.notify();
             return;
         }
@@ -521,6 +529,7 @@ impl AgentexApp {
                 // Unlike `pick_project`, `open_project` never carries an empty
                 // NewWorktree draft over to the destination project.
                 self.open_project(item.project_cwd, window, cx);
+                self.focus_home(window, cx);
             }
         }
         cx.notify();
@@ -729,20 +738,23 @@ impl AgentexApp {
             );
 
         Some(
-            div()
-                .id("project-switcher-overlay")
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(backdrop_bg)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| this.cancel_project_switcher(cx)),
-                )
-                .child(panel)
-                .into_any_element(),
+            deferred(
+                div()
+                    .id("project-switcher-overlay")
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(backdrop_bg)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.cancel_project_switcher(cx)),
+                    )
+                    .child(panel),
+            )
+            .with_priority(10)
+            .into_any_element(),
         )
     }
 

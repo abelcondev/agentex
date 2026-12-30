@@ -502,3 +502,58 @@ fn shows_activity_and_attention_indicators_and_keeps_sidebar_navigation_working(
         assert_eq!(app.conv().session_id, chat_a);
     });
 }
+
+#[gpui_kit::test]
+fn rapid_ctrl_tab_during_inflight_async_load_cancels_pending_switch(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let cwd_a = folder(&t.home);
+    let cwd_b = folder(&t.home);
+    let chat_a = Fixture::save(cwd_a.clone());
+    let chat_b = Fixture::save(cwd_b.clone());
+
+    t.app.update(cx, |app, cx| app.refresh_sessions(cx));
+    t.draw(cx);
+    t.go(&chat_a, cx);
+    t.go(&chat_b, cx);
+
+    // Trigger two rapid Ctrl+Tab commits before background tasks drain:
+    // the first starts an async load of A, and the second immediately toggles
+    // back to B and cancels the pending load of A.
+    t.app.update_in(cx, |app, window, cx| {
+        app.trigger_project_switcher(false, cx);
+        app.commit_project_switcher(window, cx);
+        assert!(app.session_io.loading());
+        app.trigger_project_switcher(false, cx);
+        app.commit_project_switcher(window, cx);
+        assert!(!app.session_io.loading());
+    });
+    t.draw(cx);
+    t.app.read_with(cx, |app, _| {
+        assert!(!app.session_io.loading());
+        assert_eq!(app.conv().session_id, chat_b);
+    });
+}
+
+#[gpui_kit::test]
+fn enter_key_commits_selected_project(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let cwd_a = folder(&t.home);
+    let cwd_b = folder(&t.home);
+    let chat_a = Fixture::save(cwd_a.clone());
+    let chat_b = Fixture::save(cwd_b.clone());
+
+    t.app.update(cx, |app, cx| app.refresh_sessions(cx));
+    t.draw(cx);
+    t.go(&chat_a, cx);
+    t.go(&chat_b, cx);
+
+    cx.simulate_keystrokes("ctrl-tab");
+    cx.executor().advance_clock(HOLD_DELAY);
+    t.draw(cx);
+    cx.simulate_keystrokes("enter");
+    t.draw(cx);
+    t.app.read_with(cx, |app, _| {
+        assert!(!app.project_switcher.is_active());
+        assert_eq!(app.conv().session_id, chat_a);
+    });
+}
