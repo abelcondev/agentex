@@ -353,6 +353,7 @@ pub fn summarize(name: &str, input: &Value) -> String {
         "bash" if input["run_in_background"].as_bool() == Some(true) => {
             format!("{} (background)", s("command"))
         }
+        crate::codex::generated::TOOL => crate::codex::generated::summary(input),
         "bash" => s("command"),
         "bash_output" | "kill_shell" => s("shell_id"),
         "read" | "write" | "edit" => s("path"),
