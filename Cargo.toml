@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/agentex-core", "crates/agentex-cli", "crates/agentex-app", "crates/agentex-eval"]
+members = ["crates/agentex-core", "crates/agentex-cli", "crates/agentex-app", "crates/agentex-eval", "crates/agentex-voice-output"]
 
 [workspace.package]
 version = "0.8.8"
@@ -15,3 +15,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
+
+# Speech is unusable without optimizations, also in a debug build of the app.
+[profile.dev.package]
+ptts.opt-level = 3
+xn.opt-level = 3
+xn-gemm.opt-level = 3
+xn-gemm-common.opt-level = 3
+xn-gemm-f32.opt-level = 3

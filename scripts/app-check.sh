@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build, lint and test agentex-app in this worktree, then post the result to the
+# Build, lint and test agentex-app and the speech output crate, which plays
+# through CoreAudio, in this worktree, then post the result to the
 # PR head commit as the commit status `app (local)`. Stands in for the macOS CI
 # job on PRs while the hosted runner is a bottleneck (#238).
 #
@@ -69,9 +70,9 @@ run() { # name command...
 }
 
 run fmt    cargo fmt --all --check
-run build  cargo build -p agentex-app --all-targets --locked
-run clippy cargo clippy -p agentex-app --all-targets --locked -- -D warnings
-run test   cargo test -p agentex-app --locked
+run build  cargo build -p agentex-app -p agentex-voice-output --all-targets --locked
+run clippy cargo clippy -p agentex-app -p agentex-voice-output --all-targets --locked -- -D warnings
+run test   cargo test -p agentex-app -p agentex-voice-output --locked
 
 run stress scripts/perf.sh --smoke
 

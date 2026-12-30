@@ -10,6 +10,7 @@ agent, without the browser, emulator, document or presentation plugins.
 | `crates/agentex-core` | Agent loop, providers (Anthropic Messages and OpenAI-compatible Chat Completions, both streaming), tools and permissions. No UI. |
 | `crates/agentex-cli` | `agentex` binary: terminal REPL for using and testing the core. |
 | `crates/agentex-app` | `agentex-app` binary: desktop interface built with GPUI ([gpui-kit](https://github.com/longbridge/gpui-kit)). |
+| `crates/agentex-voice-output` | Spanish speech on this Mac with Pocket TTS, not wired into the app yet. [How to use it](crates/agentex-voice-output/README.md). |
 
 ### Tools
 

@@ -16,7 +16,8 @@ env:
 
 jobs:
   # agentex-core and agentex-cli don't depend on gpui, so they build and test on
-  # Linux, where runners are plentiful.
+  # Linux, where runners are plentiful. So does agentex-voice-output, all but
+  # its playback.
   core:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-latest
@@ -31,9 +32,9 @@ jobs:
         with:
           key: core-linux
       - name: Clippy
-        run: cargo clippy -p agentex-core -p agentex-cli -p agentex-eval --all-targets --locked -- -D warnings
+        run: cargo clippy -p agentex-core -p agentex-cli -p agentex-eval -p agentex-voice-output --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test -p agentex-core -p agentex-cli -p agentex-eval --all-targets --locked
+        run: cargo test -p agentex-core -p agentex-cli -p agentex-eval -p agentex-voice-output --all-targets --locked
 
   # macOS: gpui (agentex-app) needs Metal and the macOS SDK. Runs only on pushes
   # to main, as a non-blocking safety net: the hosted macOS runner is a
@@ -50,10 +51,10 @@ jobs:
         with:
           key: app-macos
       - name: Build
-        run: cargo build -p agentex-app --all-targets --locked
+        run: cargo build -p agentex-app -p agentex-voice-output --all-targets --locked
       - name: Clippy
-        run: cargo clippy -p agentex-app --all-targets --locked -- -D warnings
+        run: cargo clippy -p agentex-app -p agentex-voice-output --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test -p agentex-app --locked
+        run: cargo test -p agentex-app -p agentex-voice-output --locked
       - name: Multi-agent stress smoke
         run: scripts/perf.sh --smoke
