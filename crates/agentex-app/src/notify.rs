@@ -105,7 +105,7 @@ impl Inbox {
 pub(crate) enum Cue {
     Done,
     Failed,
-    /// A permission, question or plan waits.
+    /// A permission or question waits.
     Attention,
 }
 
@@ -365,7 +365,7 @@ impl Notifications {
         now_ms: u64,
     ) -> bool {
         let before = self.attention.insert(id.to_string(), now).flatten();
-        if now != before && matches!(before, Some(Status::Question | Status::Plan)) {
+        if now != before && before == Some(Status::Question) {
             // A request can be resolved without opening this conversation.
             self.mark_read(id);
         }

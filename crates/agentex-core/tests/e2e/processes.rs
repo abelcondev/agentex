@@ -14,11 +14,10 @@ async fn each_engine_is_told_to_stop_what_it_starts() {
     ] {
         let dir = TempDir::new();
         let mock = MockProvider::start(vec![o_reply_text("a")]).await;
-        let mut agent = match engine {
-            Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass),
+        let agent = match engine {
+            Engine::Native => agent(ApiKind::Openai, &mock.url, dir.path()),
             _ => cli(engine, &dir),
         };
-        agent.set_mode(Mode::Bypass);
         run_turn(agent, "ls", no_permissions).await;
         let param = |calls: Vec<(String, Value)>, method: &str, at: &str| {
             let (_, params) = calls.into_iter().find(|(m, _)| m == method).unwrap();
@@ -55,8 +54,7 @@ async fn an_engine_that_ends_takes_the_servers_under_it() {
          open('server.pid', 'w').write(str(server.pid))\n",
         1,
     );
-    let mut agent = fake_claude(&dir, &script);
-    agent.set_mode(Mode::Bypass);
+    let agent = fake_claude(&dir, &script);
     let (agent, _) = run_turn(agent, "ls", no_permissions).await;
     let pid = std::fs::read_to_string(dir.path().join("server.pid")).unwrap();
     let pid: i32 = pid.parse().unwrap();
@@ -92,7 +90,6 @@ async fn an_antigravity_restart_says_that_it_stopped_commands() {
             );
             std::fs::write(&path, script).unwrap();
         }
-        agent.set_mode(Mode::Bypass);
         let never = CancellationToken::new();
         let mut said = Vec::new();
         for edits in [true, false] {

@@ -317,7 +317,7 @@ impl AgentexApp {
                 } else {
                     "Protected checkout"
                 },
-                "Local checkout protected in every mode. Code in a worktree.".into(),
+                "Local checkout protected. Code in a worktree.".into(),
             );
         }
         let worktrees = self.workspace.worktrees();

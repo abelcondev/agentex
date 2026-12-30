@@ -323,7 +323,7 @@ impl AgentexApp {
             c.session_id.hash(&mut h);
             (c.running, c.turn_started).hash(&mut h);
             c.pending.front().map(|p| &p.tool).hash(&mut h);
-            (c.questions.is_some(), c.plan.is_some()).hash(&mut h);
+            c.questions.is_some().hash(&mut h);
             let p = &c.provider;
             (&p.name, &p.model, &p.effort).hash(&mut h);
         }

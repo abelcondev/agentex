@@ -22,7 +22,7 @@ read first.
 
 `ask_user_question` (ZCode's AskUserQuestion) lets the model ask 1-4
 multiple-choice questions; the answers go back as the tool result. It never
-needs permission and works in every mode, plan mode included. The app shows a
+needs permission. The app shows a
 card docked on the composer, one question at a time as ZCode does: numbered
 options (click, or a digit; a single-choice pick moves on to the next
 question), a last row to type your own answer, and Dismiss (Esc) to skip. The
@@ -79,21 +79,19 @@ available and does not change sandbox permissions.
   chats' spaces if ego lite is open.
 - For a login, CAPTCHA or two-factor step the agent hands you the space and ends
   its turn with a question.
-- Outside Full access, `ego-browser nodejs` asks every time, as its scripts can
-  read and write any file. `ego-browser skill`, `help` and `--version` don't ask.
 - With checkout protection on, Project chat can inspect pages and test apps.
   Code changes go to a worktree. Like other shell commands, scripts can write
   files, so keeping the checkout untouched relies on the agent following instructions.
-- Codex needs Full access and a writable sandbox. In protected Project chat
-  its sandbox stays read-only in every mode, even if you ask for ego by name.
+- Codex needs a writable sandbox. In protected Project chat
+  its sandbox stays read-only, even if you ask for ego by name.
   Use a worktree for browser tasks there.
 
 ### Web search
 
 `web_search` (ZCode's WebSearch) takes a query and optional
 `allowed_domains` or `blocked_domains`, and returns result links (with a
-summary or snippets) for the model to cite. It is read-only: it never asks
-and runs in plan mode, but deny and ask rules match its query, as in
+summary or snippets) for the model to cite. It is read-only and never asks;
+in protected Project chat, deny rules still match its query, as in
 `web_search(secret*)`. It needs a backend, else the tool is not offered:
 
 - **Native**, as ZCode does: one internal request to the Anthropic API with
@@ -111,52 +109,35 @@ and runs in plan mode, but deny and ask rules match its query, as in
   # api_key_env = ["MY_BRAVE_KEY"]    # default: BRAVE_API_KEY / TAVILY_API_KEY
   ```
 
-### Permission modes
+### Permissions and Full access
 
-| Mode | Edits | Bash |
-|---|---|---|
-| Ask (the CLI's default) | asks | asks |
-| Accept edits | automatic | asks |
-| Plan | refused (read-only) | refused |
-| Bypass / Full access (the app's default) | automatic | automatic, destructive commands too |
+**Full access is the only permission mode** in the app and CLI: permitted tool
+calls run automatically without per-call approval prompts, including destructive
+commands such as deleting files outside a worktree, force-pushing, or running
+`DROP`. The model is told that the care is its own: to check what a command
+will hit before destroying something, to prefer a way that can be undone, and
+to say in its final message if it deleted or changed something that can't be
+recovered, or touched production or shared data. A [hook](#hooks) of yours that
+asks still does.
 
-**Full access automatically approves permitted tool calls**, and the app's new sessions
-start in it: an agent can delete files outside its worktree, force-push or
-`DROP` a table, and you won't see a card first. To be asked, pick **Ask before
-changes** (edits and commands) or **Accept edits** (commands only) in the
-composer, or make one the default for new sessions (`default_mode` in the
-config file, or Settings). In Full access the model is told that the care is
-its own: to check what a command will hit before destroying something, to
-prefer a way that can be undone, and to say in its final message if it deleted
-or changed something that can't be recovered, or touched production or shared
-data. Switching to Full access also allows the call a card is open for. A
-[hook](#hooks) of yours that asks still does.
-
-In the other modes that run commands, a
-**destructive command** asks every time, without "always allow": `rm -r`,
-`rmdir` or `find -delete` outside build and cache dirs (`target/`,
-`node_modules/`, `dist/`, `build/`, `.cache/`…) and temp dirs (`/tmp`,
-`$TMPDIR`); `git push` that forces or deletes a branch other than the
-session's own; `git reset --hard`; `git clean -f`; `git checkout -- .` or
-`git restore .` over uncommitted changes; `git branch -D` and
-`git worktree remove` of another branch or worktree; `DROP`, `TRUNCATE` or
-`DELETE` without `WHERE` sent to a database client, `dropdb`,
-`docker volume rm|prune`, `docker system prune`; `gh repo delete` and
-`gh release delete`. So does a script for the [browser](#browser)
-(`ego-browser nodejs`). The same list applies on every engine. In Full access
-Claude Code and Antigravity run as `default`, so every call still reaches
-agentex, which allows it, and leaving Full access takes effect at once.
+Claude Code and Antigravity still run in their `default` permission mode under
+the hood so every call reaches agentex (allowing checkout protection and deny
+rules to apply). Legacy sessions and configs saved with an earlier mode
+(`Ask before changes`, `Accept edits`, or `Plan mode`) migrate cleanly to Full
+access with a one-time notice while preserving their history; `--mode` is
+rejected by the CLI so scripts do not widen permissions silently.
 
 **Project chat** runs on the project's local checkout, whatever the branch.
-Once the repository has a commit, Project chat doesn't edit files by default: whatever the mode, the file-editing tools are
+Once the repository has a commit, Project chat doesn't edit files by default:
+the file-editing tools are
 refused (but in a temp dir or the memory directory), and so are MCP tools their server marks as
 writing (`readOnlyHint: false` or `destructiveHint: true`). The model is
 told to propose a worktree for changes. Full access cannot override this project setting
-(Settings → Permissions → Local checkout). Codex receives a read-only sandbox
-in every mode. Other engines can still run shell commands, including
+(Settings → Permissions → Local checkout). Codex receives a read-only sandbox.
+Other engines can still run shell commands, including
 [browser](#browser) scripts, that write files. agentex
-instructs the model to leave the checkout alone, checks deny rules and asks
-about destructive commands outside Full access.
+instructs the model to leave the checkout alone and enforces deny rules in
+Project chat.
 The model hears these rules once, with its first prompt. A folder can also become
 a repository during the chat (`git init` and a first commit): the turn that does
 it finishes as it began, and the next prompt makes it Project chat, with the
@@ -178,7 +159,7 @@ identifies dependencies and work that can run in parallel. Ask for more
 technical detail when you want it.
 
 Refine the plan in conversation. “Use the filtered rows” updates the
-scope. “That design looks good” or approving the plan in Plan mode leaves
+scope. “That design looks good” leaves
 execution pending. No issues are filed and no work is delegated yet.
 
 When ready, say what to execute in your own words, such as “Go ahead
@@ -251,8 +232,8 @@ Asked how the tasks are going, Project chat's agent calls `project_status`,
 offered the same way. It returns every task of the project as a short text:
 what waits on you, what works and results, those the
 [Worktrees card](#tasks-in-their-own-worktree) no longer lists included. It only reads: it asks the app, not the
-tasks' chats or GitHub, and never sees another project. It runs in every
-mode without asking; a deny rule still refuses it. The CLI has no app to
+tasks' chats or GitHub, and never sees another project. It runs without asking;
+a deny rule in Project chat still refuses it. The CLI has no app to
 answer it, so it fails there.
 
 When you explicitly ask to send an agreed change to a task already handed
@@ -263,8 +244,8 @@ or one archived in History, nothing is sent. The chat gets the
 instruction, not Project chat's conversation, as a message marked "From
 Project chat". It keeps its own worktree, model, conversation and
 permissions. If it is working, the message waits in its queue; if it is idle,
-it starts on it. A follow-up approves nothing: a permission, question or
-plan the task waits on is still yours to answer there, and so are merges,
+it starts on it. A follow-up approves nothing: a permission or question
+the task waits on is still yours to answer there, and so are merges,
 releases and destructive actions. Both chats show whether it is queued, was
 delivered, or why it wasn't. "Delivered" means the task's agent took it, not that
 it finished: Project chat is told when it does only if you asked for work after
@@ -273,14 +254,8 @@ sent twice, and once you stop the task or remove the message from its queue, it
 isn't sent again unless you ask again. The queue doesn't outlive the app:
 what was still waiting when agentex closed is shown as not delivered.
 
-A prompt can also allow the tool for the rest of the session, or always
-allow matching calls in this project (which saves a rule, see
-[Permission rules](#permission-rules)).
-
-In the CLI, an empty line at a prompt allows the call; end of input (stdin
-closed or redirected, Ctrl+D) denies it, so a script running `agentex -p …`
-without a terminal never runs edits or commands unasked. Pass `--mode edits`
-or `--mode bypass` to run unattended on purpose.
+In the CLI, when a hook asks for permission, an empty line at the prompt allows
+the call; end of input (stdin closed or redirected, Ctrl+D) denies it.
 
 ## Usage
 
@@ -289,7 +264,7 @@ export DEEPSEEK_API_KEY=...       # DeepSeek, or
 export ZAI_API_KEY=...            # Z.ai (GLM), or
 export ANTHROPIC_API_KEY=...      # Anthropic (Claude)
 
-cargo run -p agentex-cli -- --mode edits          # REPL in the current directory
+cargo run -p agentex-cli                          # REPL in the current directory
 cargo run -p agentex-cli -- --provider deepseek --model deepseek-flash
 cargo run -p agentex-cli -- -p "explain src/main.rs"
 cargo run -p agentex-app -- /path/to/project      # desktop app
@@ -316,10 +291,10 @@ default and switches the session to it. A key typed there goes to the macOS
 Keychain (service `agentex`, account = the
 provider name), never to the config file.
 
-### /model, /effort and /mode
+### /model and /effort
 
-Like ZCode, both the CLI and the app switch model, reasoning effort and
-permission mode mid-session:
+Like ZCode, both the CLI and the app switch model and reasoning effort
+mid-session:
 
 - `/model` (or `/model list`) shows the current model and every configured
   provider with its model, marking those with no API key.
@@ -335,12 +310,9 @@ permission mode mid-session:
   on OpenAI-compatible APIs (`reasoning_effort`). `/effort LEVEL` switches it
   and saves it as the provider's `effort` for new sessions; nothing else
   changes the saved one.
-- `/mode` shows the mode; `/mode ask|edits|plan|bypass` switches it.
-  ZCode's names work too: `build` and `guarded` are ask, `edit` is edits,
-  `yolo` is bypass (`--mode` takes the same names).
 
-In the app they also work while a turn runs and take effect once it ends
-(like the mode button); in the CLI they wait for the turn to end.
+In the app they also work while a turn runs and take effect once it ends;
+in the CLI they wait for the turn to end.
 
 The model and effort belong to the chat: the composer's model picker,
 `/model` and `/effort` switch the open chat only, mid-session, and the
@@ -493,24 +465,13 @@ without force. This comes from a short definition of done the agent gets in
 its session context (with the first prompt, in Claude Code sessions), on
 either engine; normal sessions don't get it.
 
-So that it doesn't stop at every step, a task's agent runs these without
-asking, on either engine: `git push origin BRANCH`, with `-u` or
-`--set-upstream`, for its own branch exactly (no refspec, no force, no other
-remote); `git ls-remote --heads origin BRANCH`; `gh pr checks`, `gh pr view`
-and `gh run view`; and `gh pr create`, as long as it reads no file, opens no
-editor and targets no other repository or branch (no `-F`/`--body-file`,
-`--attach`, `-R`/`--repo`, `-H`/`--head`, `-e`/`--editor`, `--recover`,
-`-T`/`--template`). Your deny and ask [permission rules](#permission-rules)
-still win, plan mode still refuses them, and a compound command runs without
-asking only if every part is allowed, by your rules or these. Anything else
-(`gh pr comment`, a PR body built with `$(...)`) asks as usual. `gh` must be
-logged in for the PR steps. Before its first push the agent checks that no
-branch of the same name exists on `origin`; one created between that check
-and the push would still be fast-forwarded (never overwritten, since there
-is no force).
+`gh` must be logged in for the PR steps. Before its first push the agent checks
+that no branch of the same name exists on `origin`; one created between that
+check and the push would still be fast-forwarded (never overwritten, since
+there is no force).
 
 Each task's row shows its state: working, has a question (a permission or
-question card, or a last reply that asks you something), plan to approve,
+question card, or a last reply that asks you something),
 blocked (the last turn failed, or the PR's checks fail), PR ready to merge
 (open, no conflicts, every check green), or merged. The PR is read with your
 own `gh`, every few minutes and again after each turn (until that read lands,
@@ -528,8 +489,8 @@ in the browser on its number. What is new comes first, then what works, then
 the rest, with what is ready to merge last. "Ready to merge" means open, no
 conflicts and every check green: merging is still yours to decide.
 
-The clock adds time across turns in the same chat. It pauses for permission,
-question and plan cards and stops between turns. Overlapping agents count
+The clock adds time across turns in the same chat. It pauses for permission
+and question cards and stops between turns. Overlapping agents count
 once. Activity follows engine events such as tool calls and streamed replies.
 After a restart only recorded intervals count. A missing clock means no
 interval is known, including for older chats.
@@ -545,7 +506,7 @@ classify cached input and whether they include subagents. The card uses the
 engine's session totals as reported and never adds separate agent counts
 whose inclusion is uncertain. Missing or all-zero reports show as unavailable.
 
-An ember dot marks what is new: a question, a plan, a permission request, a
+An ember dot marks what is new: a question, a permission request, a
 failure or a finished turn you haven't seen. It is the sidebar's unread mark,
 so opening the chat clears both. After that, a task waiting for your answer
 stays listed until you give it, and one with an open PR until the PR is merged
@@ -585,16 +546,15 @@ same at once either way.
 | Keys | Action |
 |---|---|
 | Esc | Stop the running turn; with none, close the composer's open card |
-| Shift+Tab | Cycle the permission mode |
 | ⌘N | New session |
 | ⇧⌘N | New task in its own worktree |
 | ⌘O | Open a folder |
 | ⌘J | Show or hide the side pane (Files, Terminal, Issues, Notifications) |
-| 1–9 | On a permission, question or plan card: pick that option |
+| 1–9 | On a permission or question card: pick that option |
 | ↑ ↓ / Tab / Shift+Tab | On a card: move between options |
 | Enter | On a card: confirm the highlighted option (on a multiple-choice question: go on) |
 | Space | On a multiple-choice question: toggle the highlighted option |
-| Esc | On a card: deny / dismiss the questions / keep planning; in a card's text field, leave the field |
+| Esc | On a card: deny / dismiss the questions; in a card's text field, leave the field |
 
 ### Composer (app)
 
@@ -612,9 +572,9 @@ output, and Stop. Quitting agentex ends them. Agents are told to stop the local
 servers they start, and to say when they leave one on; a server a command
 detached with `&` isn't in the list, and quitting can't stop it. A click, or Tab and Enter, opens one at a time, upward; the
 prompt keeps its place and the keyboard. In a low window, the closed cards make way
-for a permission, question or plan until it is answered.
+for a permission or question card until it is answered.
 
-Permission, question and plan cards sit on top of the composer, numbered as
+Permission and question cards sit on top of the composer, numbered as
 in ZCode: a permission card offers Allow, Allow for session, Always allow in
 this project (when it applies) and Deny. A card takes focus when it appears,
 so its keys answer it; focus goes back to the message box afterwards.
@@ -731,9 +691,8 @@ credentials; it drives the CLI over its stream-json protocol, so Claude Code
 runs the agent loop and its own tools while agentex shows the transcript,
 diffs and permission cards. `model = "default"` keeps Claude Code's own
 choice; `base_url` is the executable (`claude`). Sessions resume Claude's
-conversation (`--resume`). Claude's questions and plans use agentex's
-question and plan cards (an approved plan goes back to the mode from before
-plan mode), Claude's own subagents (its `Agent` tool) run as in Claude Code
+conversation (`--resume`). Claude's questions use agentex's
+question card, Claude's own subagents (its `Agent` tool) run as in Claude Code
 with their tool calls under their row, `/compact` runs
 Claude Code's own compaction, and nearing a usage limit shows a notice. Fork
 and rewind are not available in these sessions; agentex's hooks, skills and
@@ -753,12 +712,10 @@ Claude Code setup is untouched outside agentex.
 Given a `claude.ai/artifact/…` link, Claude reads the design's exact source
 with Claude Code's own artifact tools, in Project chat and in worktrees;
 the [browser](#browser) stays for web pages and for checking the app against
-the design. Reading and listing artifacts never asks. Anything else
-(publishing, editing, sharing, deleting, commenting) shows a permission card
-each time outside Full access, and Claude is told to do it only when you ask.
-Saving an artifact's files outside a temp dir asks too, and Project chat
-refuses it while its checkout is protected. The tools need a claude.ai login
-that has artifacts; `CLAUDE_CODE_DISABLE_ARTIFACT=1` turns them off.
+the design. Claude is told to publish, edit, share, delete or comment on
+artifacts only when you ask. Project chat refuses saving an artifact's files
+outside a temp dir while its checkout is protected. The tools need a claude.ai
+login that has artifacts; `CLAUDE_CODE_DISABLE_ARTIFACT=1` turns them off.
 
 ```sh
 agentex --provider claude-code --model sonnet
@@ -835,7 +792,7 @@ to the next (OpenAI-compatible APIs such as DeepSeek put the tools after the
 system prompt, so any change to it would re-bill them). What varies goes in the
 **session context**, which opens the first user message and stays the same for
 the session: the working directory, platform and date, `AGENTS.md`, memory and
-the skills listing. Plan mode turning on or off, and a new date, are reminders
+the skills listing. A new date and Full access notices are reminders
 added to the conversation instead of changes to the prompt, so every request
 only extends the previous one. With DeepSeek a session reads 97-99% of each
 request's input from the cache.
@@ -865,15 +822,8 @@ Servers start in the background in the project folder when the CLI or app
 opens it (and again when the app opens another folder); the first turn waits
 for them, up to 60 s. The model sees each tool as `mcp__<server>__<tool>`.
 
-Permissions work as in ZCode: an MCP server runs outside agentex, so every MCP
-call asks, whatever the server's annotations say:
-
-| Mode | MCP tools |
-|---|---|
-| Ask, Accept edits | ask, unless a [permission rule](#permission-rules) allows them |
-| Plan | ask, without "always allow"; tools the server marks `destructiveHint` are refused |
-| Bypass | run without asking |
-
+Under Full access, MCP calls run without asking (except in protected Project
+chat, where tools marked as writing or matched by a deny rule are refused).
 A server that fails to start is
 reported in the transcript and the session goes on without it. In the CLI,
 `/mcp` lists the servers and their tools. Config changes apply on restart.
@@ -916,11 +866,10 @@ have, and `agentex` and `claude-artifacts` are reserved. In Claude Code, a
 local server wins over the project's, and that one, once approved, over a
 user's.
 
-Calls follow the chat's mode and [permission rules](#permission-rules) like
+Calls follow Full access and Project chat's deny rules like
 those to agentex's servers, whatever the CLI's own settings approve
 beforehand (Codex's `approval_mode` included). Project chat refuses the
-tools their server marks as writing. The ones a Codex server marks
-`readOnlyHint` run without asking, unless a rule says otherwise.
+tools their server marks as writing.
 
 Settings and `/mcp` show the servers with their status. One that is down or
 needs you to sign in is reported once and doesn't stop the chat; Claude Code
@@ -971,18 +920,11 @@ A shell command is split at `;`, `&&`, `||`, `|` and `&`: an allow rule must
 match every part, a deny or ask rule any part. Commands with redirections,
 `$`, backticks or subshells are allowed only by an exact rule.
 
-Order, as in ZCode: bypass mode, then deny rules, ask rules, plan mode,
-allow rules, and last the mode's defaults. So deny always wins, ask beats
-allow (and asks even in plan mode), and allow rules never loosen plan mode.
-Bypass mode ignores the rules.
-
-"Always allow in this project" in a prompt adds the call's rule to the
-project's `.agentex/config.toml`, keeping the rest of the file: for a command
-its prefix, such as `bash(git status:*)` or `bash(npm run build:*)`, when it
-has a clear one (never for shells, `rm`, `sudo` and the like), else the exact
-command; for other tools the exact path or argument. Rules are read when a
-session starts; a broken file is reported (the CLI stops, the app asks before
-every call until it is fixed).
+Because Full access is the only mode, outside protected Project chat rules are
+bypassed (matching existing Full access semantics). Inside protected Project
+chat, deny rules still refuse matching calls. Rules are read when a session
+starts; a broken file is reported (the CLI stops, the app asks before every
+call until it is fixed).
 
 ### Hooks
 
@@ -1023,8 +965,8 @@ use:
 - any other failure, a timeout included, is shown and ignored, unless a
   PreToolUse hook has `on_error = "deny"`.
 
-A hook's `allow` skips the permission prompt but never overrides a deny rule
-or plan mode; its `ask` makes an allowed call ask.
+A hook's `allow` skips a permission prompt but never overrides a deny rule;
+its `ask` makes an allowed call ask.
 
 Project hooks run only after a one-time trust prompt; the trust is kept in
 `~/.config/agentex/trusted_hooks.json` per project and per exact hook, so
@@ -1145,8 +1087,7 @@ user, feedback, project or reference) and a `MEMORY.md` index with one line
 per memory. The session context explains how to use it and carries the index
 (its first 200 lines and 25 KB), so what was saved in one session is known in
 the next. The agent saves memories with the ordinary write and edit tools;
-Markdown files in that directory are written without asking, even in plan
-mode, unless a deny or ask rule matches.
+Markdown files in that directory stay writable even in protected Project chat.
 
 `memory = false` in the config turns it off.
 

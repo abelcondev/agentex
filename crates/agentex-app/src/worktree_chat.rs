@@ -354,9 +354,7 @@ impl AgentexApp {
         notice: String,
         cx: &mut Context<Self>,
     ) -> String {
-        // As a new chat: the saved default mode.
-        let mut agent = Agent::new(provider.clone(), cwd.clone());
-        agent.set_mode(self.config.default_mode);
+        let agent = Agent::new(provider.clone(), cwd.clone());
         let session_id = agent.session_id.clone();
         self.unhide_project(&cwd, cx);
         let token = self.park(agent, provider, vec![Item::Notice(notice)], cx);
@@ -393,12 +391,12 @@ impl AgentexApp {
             .with_permissions(permissions)
             .with_hooks(hooks);
         items.extend(rules_error.into_iter().chain(hooks_error).map(Item::Error));
-        let (session_id, mode) = (agent.session_id.clone(), agent.mode);
+        let session_id = agent.session_id.clone();
         self.next_token += 1;
         let token = self.next_token;
         let (session, events) = Self::start_session(&self.rt, agent, token, cx);
         let conv = Conversation::new(
-            token, session, events, session_id, provider, cwd, mcp, mode, items,
+            token, session, events, session_id, provider, cwd, mcp, items,
         );
         self.conversations.insert(token, conv);
         token

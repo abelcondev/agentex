@@ -6,12 +6,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agentex_core::{
-    Mode, ProviderConfig, SessionHandle, breakdown::Breakdown, mcp::Mcp, message::Usage,
-    tools::Todo,
+    ProviderConfig, SessionHandle, breakdown::Breakdown, mcp::Mcp, message::Usage, tools::Todo,
 };
 use gpui_kit::{Task, component::input::InputContent};
 
-use crate::cards::{PendingPermission, PendingPlan, PendingQuestions};
+use crate::cards::{PendingPermission, PendingQuestions};
 use crate::composer::Attached;
 use crate::transcript::{Item, TranscriptCache};
 
@@ -34,7 +33,6 @@ pub(crate) struct Conversation {
     pub(crate) cwd: PathBuf,
     /// MCP servers, running in `cwd`; shared across conversations in the same folder.
     pub(crate) mcp: Option<Arc<Mcp>>,
-    pub(crate) mode: Mode,
     pub(crate) items: Vec<Item>,
     pub(crate) transcript: TranscriptCache,
     pub(crate) todos: Vec<Todo>,
@@ -82,7 +80,6 @@ pub(crate) struct Conversation {
     /// `FollowupSent`, `FollowupRemoved` or `FollowupsDropped` arrives.
     pub(crate) pending_attachments: Vec<(u64, crate::draft::Draft)>,
     pub(crate) questions: Option<PendingQuestions>,
-    pub(crate) plan: Option<PendingPlan>,
     /// The highlighted option of the card on top.
     pub(crate) card_row: usize,
     /// Set when a permission card arrives; render moves focus to it.
@@ -113,7 +110,6 @@ impl Conversation {
         provider: ProviderConfig,
         cwd: PathBuf,
         mcp: Option<Arc<Mcp>>,
-        mode: Mode,
         items: Vec<Item>,
     ) -> Self {
         Self {
@@ -124,7 +120,6 @@ impl Conversation {
             provider,
             cwd,
             mcp,
-            mode,
             items,
             transcript: TranscriptCache::default(),
             todos: Vec::new(),
@@ -148,7 +143,6 @@ impl Conversation {
             editing: None,
             recovered: Vec::new(),
             questions: None,
-            plan: None,
             card_row: 0,
             focus_permission: false,
             turn_failed: false,
@@ -175,9 +169,9 @@ impl Conversation {
         self.running || !self.pending_attachments.is_empty()
     }
 
-    /// Whether a permission, question or plan card is waiting for the user.
+    /// Whether a permission or question card is waiting for the user.
     pub(crate) fn has_card(&self) -> bool {
-        !self.pending.is_empty() || self.questions.is_some() || self.plan.is_some()
+        !self.pending.is_empty() || self.questions.is_some()
     }
 
     /// Whether leaving it would cut work short or leave a card unanswered.
@@ -189,15 +183,13 @@ impl Conversation {
             || self.session.background_busy()
     }
 
-    /// Drops the cards nobody waits for any more: the session
-    /// answered them (a mode switch allowed the call) or stopped waiting.
+    /// Drops the cards nobody waits for any more: the session stopped waiting.
     /// Returns whether any card was dropped.
     pub(crate) fn drop_answered_cards(&mut self) -> bool {
         let before = self.pending.len();
         self.pending.retain(|p| !p.reply.is_closed());
         let question = self.questions.take_if(|q| q.reply.is_closed());
-        let plan = self.plan.take_if(|p| p.reply.is_closed());
-        if self.pending.len() != before || question.is_some() || plan.is_some() {
+        if self.pending.len() != before || question.is_some() {
             self.card_row = 0;
             self.focus_permission = self.has_card();
             true

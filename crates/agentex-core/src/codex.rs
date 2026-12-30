@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::acp::{self, Incoming};
-use crate::agent::{Agent, AgentEvent, Decision, Mode};
+use crate::agent::{Agent, AgentEvent};
 use crate::ask::{Choice, Question};
 use crate::claude_code::{Model, append};
 use crate::image::ImageSource;
@@ -417,31 +417,24 @@ async fn own_servers(
     }
 }
 
-/// Maps agentex's mode (and local read-only state) to Codex's `approvalPolicy`
-/// and `SandboxMode` (for `thread/start` / `thread/resume`).
-fn thread_policy(mode: Mode, local_read_only: bool) -> (&'static str, &'static str) {
+/// Maps local read-only state to Codex's `approvalPolicy` and `SandboxMode`
+/// (for `thread/start` / `thread/resume`). Full access is the only mode;
+/// protected Project chat stays on Codex's `read-only` sandbox.
+fn thread_policy(local_read_only: bool) -> (&'static str, &'static str) {
     if local_read_only {
-        return ("untrusted", "read-only");
-    }
-    match mode {
-        Mode::Plan => ("on-request", "read-only"),
-        Mode::Default | Mode::AcceptEdits => ("untrusted", "workspace-write"),
-        // Full access still routes commands through agentex, which allows
-        // them, so leaving it in the middle of a turn asks again at once.
-        Mode::Bypass => ("untrusted", "danger-full-access"),
+        ("untrusted", "read-only")
+    } else {
+        ("untrusted", "danger-full-access")
     }
 }
 
-/// Maps agentex's mode (and local read-only state) to Codex's `approvalPolicy`
-/// and `SandboxPolicy` (for `turn/start`).
-fn turn_policy(mode: Mode, local_read_only: bool) -> (&'static str, Value) {
+/// Maps local read-only state to Codex's `approvalPolicy` and `SandboxPolicy`
+/// (for `turn/start`).
+fn turn_policy(local_read_only: bool) -> (&'static str, Value) {
     if local_read_only {
-        return ("untrusted", json!({ "type": "readOnly" }));
-    }
-    match mode {
-        Mode::Plan => ("on-request", json!({ "type": "readOnly" })),
-        Mode::Default | Mode::AcceptEdits => ("untrusted", json!({ "type": "workspaceWrite" })),
-        Mode::Bypass => ("untrusted", json!({ "type": "dangerFullAccess" })),
+        ("untrusted", json!({ "type": "readOnly" }))
+    } else {
+        ("untrusted", json!({ "type": "dangerFullAccess" }))
     }
 }
 
@@ -479,10 +472,6 @@ fn push_text(history: &mut Vec<Message>, text: &str, thinking: bool) {
     };
     append(history, Role::Assistant, block);
 }
-
-/// What the model is told when Codex tries to edit in plan mode.
-pub const PLAN_REFUSAL: &str = "Refused: the session is in plan mode, which changes nothing. \
-     Finish the plan and present it; the user leaves plan mode to carry it out.";
 
 /// An error that means the user is not signed in, with how to sign in.
 fn signed_in(e: anyhow::Error) -> anyhow::Error {
@@ -575,51 +564,6 @@ fn plan_step_status(status: &str) -> &'static str {
     }
 }
 
-/// Formats a `PermissionsRequestApprovalParams` into a short readable summary.
-fn summarize_permissions(params: &Value) -> String {
-    let mut parts = Vec::new();
-    let perms = &params["permissions"];
-    if let Some(fs) = perms.get("fileSystem").filter(|v| !v.is_null()) {
-        let mut paths = Vec::new();
-        for key in ["read", "write"] {
-            if let Some(arr) = fs[key].as_array() {
-                for p in arr.iter().filter_map(Value::as_str) {
-                    paths.push(format!("{key}:{p}"));
-                }
-            }
-        }
-        if let Some(entries) = fs["entries"].as_array() {
-            for e in entries {
-                let mode = e["access"].as_str().unwrap_or("access");
-                let target = e["path"]["path"]
-                    .as_str()
-                    .or_else(|| e["path"]["pattern"].as_str())
-                    .unwrap_or("*");
-                paths.push(format!("{mode}:{target}"));
-            }
-        }
-        if paths.is_empty() {
-            parts.push("filesystem access".to_string());
-        } else {
-            parts.push(format!("fs({})", paths.join(", ")));
-        }
-    }
-    if perms["network"]["enabled"].as_bool() == Some(true) {
-        parts.push("network access".to_string());
-    }
-    if let Some(reason) = params["reason"].as_str().filter(|r| !r.trim().is_empty()) {
-        if parts.is_empty() {
-            return reason.trim().to_string();
-        }
-        return format!("{} — {}", parts.join(", "), reason.trim());
-    }
-    if parts.is_empty() {
-        "additional permissions".into()
-    } else {
-        parts.join(", ")
-    }
-}
-
 /// How long we wait for an in-flight `thread/backgroundTerminals/list` at turn
 /// end or resume before moving on.
 const BG_LIST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -666,9 +610,9 @@ pub struct Engine {
     /// Codex's default model for this thread (from `thread/start` or `thread/resume`),
     /// needed when building `collaborationMode.settings.model`.
     default_model: Option<String>,
-    /// Whether the last turn was started in `plan` collaboration mode, so we
-    /// explicitly send `default` collaboration mode when leaving Plan mode.
-    in_plan_collab: bool,
+    /// Resumed threads send `collaborationMode: "default"` on their first
+    /// `turn/start` so a thread left in legacy plan mode returns to default.
+    reset_collaboration_mode: bool,
     /// Last cumulative thread token usage reported by `thread/tokenUsage/updated`,
     /// so we add only deltas to `Agent::usage`.
     last_total_usage: Usage,
@@ -690,7 +634,6 @@ impl Engine {
         bridge: Option<String>,
         resume: Option<&str>,
         model: Option<&str>,
-        mode: Mode,
         local_read_only: bool,
         developer_instructions: &str,
     ) -> Result<(Self, bool)> {
@@ -700,7 +643,7 @@ impl Engine {
         handshake(&mut client, START_TIMEOUT).await?;
         check_account(&mut client).await?;
 
-        let (approval_policy, sandbox_mode) = thread_policy(mode, local_read_only);
+        let (approval_policy, sandbox_mode) = thread_policy(local_read_only);
         let own = own_servers(&mut client, cwd, setup, managed).await?;
         let own_known = own.is_some();
         let own = own.unwrap_or_default();
@@ -765,7 +708,7 @@ impl Engine {
                 own_news: Vec::new(),
                 cwd: cwd.to_path_buf(),
                 default_model,
-                in_plan_collab: mode == Mode::Plan,
+                reset_collaboration_mode: resumed,
                 last_total_usage: Usage::default(),
                 bg_sync: BackgroundSync::default(),
             },
@@ -960,12 +903,11 @@ fn cause(error: &str) -> &str {
 }
 
 /// Tracked metadata for an in-flight `fileChange` item so
-/// `item/fileChange/requestApproval` can show its paths and unified diff.
+/// `item/fileChange/requestApproval` can check its paths against local checkout protection.
 #[derive(Clone, Debug)]
 struct FileChangeInfo {
     name: String,
     input: Value,
-    diff: Option<String>,
     paths: Vec<String>,
 }
 
@@ -1302,7 +1244,6 @@ impl Agent {
     /// Starts `codex app-server` if needed (or restarts if it exited or MCP
     /// servers changed).
     async fn codex_engine(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) -> Result<()> {
-        self.sync_mode();
         let mcp = self.codex_mcp();
         let bridge = self.bridge_url();
         let setup = self.own_mcp_setup();
@@ -1360,7 +1301,6 @@ impl Agent {
                 bridge,
                 resume.as_deref(),
                 model,
-                self.mode,
                 local_read_only,
                 &crate::prompt::codex_prompt(),
             )
@@ -1407,7 +1347,6 @@ impl Agent {
         if cancel.is_cancelled() {
             return Ok(false);
         }
-        self.sync_mode();
 
         let reminders: Vec<String> = if record {
             self.claude_carried_conversation()
@@ -1437,7 +1376,7 @@ impl Agent {
             .join("\n\n");
 
         let local_read_only = self.local_read_only();
-        let (approval_policy, sandbox_policy) = turn_policy(self.mode, local_read_only);
+        let (approval_policy, sandbox_policy) = turn_policy(local_read_only);
         let configured_model = match self.provider.model.trim() {
             "" | "default" => None,
             m => Some(m.to_string()),
@@ -1463,31 +1402,21 @@ impl Agent {
         if let Some(e) = &effort {
             params["effort"] = json!(e);
         }
-        if self.mode == Mode::Plan {
-            if let Some(m) = &effective_model {
-                params["collaborationMode"] = json!({
-                    "mode": "plan",
-                    "settings": {
-                        "model": m,
-                        "reasoning_effort": effort,
-                        "developer_instructions": Value::Null,
-                    },
-                });
-            }
-            engine.in_plan_collab = true;
-        } else if engine.in_plan_collab {
-            if let Some(m) = &effective_model {
-                params["collaborationMode"] = json!({
-                    "mode": "default",
-                    "settings": {
-                        "model": m,
-                        "reasoning_effort": effort,
-                        "developer_instructions": Value::Null,
-                    },
-                });
-            }
-            engine.in_plan_collab = false;
-        }
+        let sent_collaboration_reset = if engine.reset_collaboration_mode
+            && let Some(m) = &effective_model
+        {
+            params["collaborationMode"] = json!({
+                "mode": "default",
+                "settings": {
+                    "model": m,
+                    "reasoning_effort": effort,
+                    "developer_instructions": Value::Null,
+                },
+            });
+            true
+        } else {
+            false
+        };
 
         let start_req_id = engine.client.send_request("turn/start", params).await?;
         if record {
@@ -1507,10 +1436,6 @@ impl Agent {
         let mut saw_terminal_candidate = false;
         let mut interrupt_sent = false;
         let inbox = self.inbox.clone();
-        // The user may switch the mode while the turn runs: the model is
-        // told. A switch made since the prompt was put together counts.
-        let mut modes = self.mode_cell.subscribe();
-        let mut mode_changed = true;
 
         loop {
             if let Some((turn, _)) = &state.completed
@@ -1526,6 +1451,9 @@ impl Agent {
                         .flush_background_terminals(&self.codex_state.background)
                         .await;
                 }
+                if sent_collaboration_reset && let Some(e) = self.codex.as_mut() {
+                    e.reset_collaboration_mode = false;
+                }
                 return self.codex_finish_turn(&turn, interrupted, tx);
             }
             let steerable = !interrupted
@@ -1534,12 +1462,7 @@ impl Agent {
                 && state.turn_id.is_some();
             if steerable {
                 self.codex_steer(&thread, &mut state).await?;
-                if std::mem::take(&mut mode_changed)
-                    || modes.has_changed().unwrap_or(false)
-                    || self.retell_full_access
-                {
-                    modes.mark_unchanged();
-                    self.sync_mode();
+                if self.retell_full_access {
                     self.codex_tell_full_access(&thread, &mut state).await?;
                 }
             }
@@ -1551,10 +1474,6 @@ impl Agent {
                         None => std::future::pending().await,
                     }
                 }, if steerable => continue,
-                Ok(()) = modes.changed(), if steerable => {
-                    mode_changed = true;
-                    continue;
-                }
                 _ = async {
                     match &state.completed {
                         Some((_, deadline)) => tokio::time::sleep_until(*deadline).await,
@@ -1589,6 +1508,9 @@ impl Agent {
             match msg {
                 Incoming::Response { id, result } if id == start_req_id => {
                     let r = result.map_err(anyhow::Error::from).map_err(signed_in)?;
+                    if sent_collaboration_reset && let Some(e) = self.codex.as_mut() {
+                        e.reset_collaboration_mode = false;
+                    }
                     if let Some(tid) = r["turn"]["id"].as_str() {
                         state.turn_id = Some(tid.to_string());
                         if interrupted && !interrupt_sent {
@@ -1745,13 +1667,20 @@ impl Agent {
         Ok(())
     }
 
-    /// Tells the model when Full access turned on or off during the turn, or
-    /// its conversation was compacted, as a guide would be: the user may
-    /// switch and leave, so the rest of the turn is what needs it.
+    /// Tells the model about Full access again if its conversation was
+    /// compacted mid-turn.
     async fn codex_tell_full_access(&mut self, thread: &str, state: &mut TurnState) -> Result<()> {
-        let mut sent = state.steers.iter().map(|s| &s.pending).chain(&state.late);
-        let sent = sent.rfind(|p| p.is_reminder());
-        let news = self.full_access_news(false, sent.map(|p| p.prompt.text.as_str()));
+        if state
+            .steers
+            .iter()
+            .map(|s| &s.pending)
+            .chain(&state.late)
+            .any(|p| p.is_reminder())
+        {
+            self.retell_full_access = false;
+            return Ok(());
+        }
+        let news = self.full_access_news(false);
         self.retell_full_access = false;
         if let (Some(text), Some(engine)) = (news, self.codex.as_mut()) {
             let pending = crate::followup::Pending::reminder(text);
@@ -1979,7 +1908,6 @@ impl Agent {
                     FileChangeInfo {
                         name: name.clone(),
                         input: input.clone(),
-                        diff: diff.clone(),
                         paths: paths.clone(),
                     },
                 );
@@ -2327,13 +2255,7 @@ impl Agent {
         }
         let name = crate::mcp::tool_name(&server, tool);
         let input = &meta["tool_params"];
-        let own_server = engine
-            .own
-            .iter()
-            .any(|s| params["serverName"] == s.name.as_str());
-        let (read_only, writes) = crate::mcp::marks(&meta["tool_annotations"]);
-        let mut modes = self.mode_cell.subscribe();
-        self.sync_mode();
+        let (_, writes) = crate::mcp::marks(&meta["tool_annotations"]);
 
         let verdict = self.verdict(&name, input);
         if let Verdict::Deny(note) = verdict {
@@ -2342,111 +2264,21 @@ impl Agent {
         if server != crate::bridge::SERVER && writes && self.local_read_only() {
             return cancel_elicitation(tx, crate::agent::LOCAL_MCP_REFUSAL);
         }
-        let destructive = meta["tool_annotations"]["destructiveHint"] == true;
-        if own_server && destructive && self.mode == Mode::Plan {
-            return cancel_elicitation(tx, crate::agent::PLAN_MCP_REFUSAL);
-        }
         if cancel.is_cancelled() {
             return cancel_elicitation(tx, "turn interrupted");
         }
-        // Full access never asks, Codex's own challenges included. A deny
-        // rule may also name the bridge's tool as agentex's own loop does.
+        // Full access accepts valid empty tool approval forms unless a Project
+        // chat deny rule also matches the bridge tool's agentex name.
         let own = (server == crate::bridge::SERVER)
             .then(|| crate::bridge::local_name(&name))
             .flatten()
             .filter(|own| *own == tool);
-        let full_access = |agent: &Self| {
-            if agent.mode != Mode::Bypass {
-                return None;
-            }
-            if let Some(own) = own
-                && let Verdict::Deny(note) = agent.verdict(own, input)
-            {
-                return Some(cancel_elicitation(tx, &note));
-            }
-            Some(json!({"action":"accept","content":{},"_meta":null}))
-        };
-        // A rule against reaching other chats, by either name, comes before
-        // the card.
-        if own == Some(crate::follow_up_worktree::TOOL)
-            && let Verdict::Deny(note) = self.verdict(crate::follow_up_worktree::TOOL, input)
+        if let Some(own) = own
+            && let Verdict::Deny(note) = self.verdict(own, input)
         {
             return cancel_elicitation(tx, &note);
         }
-        // Reading the project's status changes nothing: it runs unasked in
-        // every mode, as in agentex's own loop, unless a rule denies it.
-        if own == Some(crate::project_status::TOOL) {
-            return match self.verdict(crate::project_status::TOOL, input) {
-                Verdict::Deny(note) => cancel_elicitation(tx, &note),
-                _ => json!({"action":"accept","content":{},"_meta":null}),
-            };
-        }
-        if let Some(answer) = full_access(self) {
-            return answer;
-        }
-        // Codex asks about every tool of its own servers so that the chat's
-        // rules decide. Unasked run the ones they allow, as in agentex's
-        // own loop, and, unless a rule says to ask, the ones that only read.
-        let rule = crate::permissions::Behavior::Ask;
-        let asks = self.permissions.matches(rule, &name, input, &self.cwd);
-        let runs = matches!(verdict, Verdict::Allow) || read_only;
-        if own_server && runs && !asks {
-            return json!({"action":"accept","content":{},"_meta":null});
-        }
-        let (always, project_rules) = match verdict {
-            // Kept by name, for the whole tool: only if no other has it.
-            Verdict::Ask {
-                allow_always: true, ..
-            } if own_server
-                && name == format!("mcp__{server}__{tool}")
-                && name.matches("__").count() == 2 =>
-            {
-                let rule = crate::permissions::suggest(&name, &json!({}), &self.cwd);
-                (true, rule)
-            }
-            _ => (false, Vec::new()),
-        };
-        let mut summary = format!("{server} / {tool} — {message}");
-        if !input.is_null() {
-            summary.push_str(&format!(" {input}"));
-        }
-        // For the other servers each challenge takes a one-time decision.
-        let (reply, mut rx) = oneshot::channel();
-        let _ = tx.send(AgentEvent::PermissionRequest {
-            tool: name.clone(),
-            summary,
-            diff: None,
-            allow_always: always,
-            project_rules: project_rules.iter().map(ToString::to_string).collect(),
-            reply,
-        });
-        loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return cancel_elicitation(tx, "turn interrupted"),
-                decision = &mut rx => return match decision {
-                    Ok(Decision::Allow) => json!({"action":"accept","content":{},"_meta":null}),
-                    Ok(Decision::Deny) => json!({"action":"decline","content":null,"_meta":null}),
-                    Ok(Decision::AllowAlways) if always => {
-                        self.always_allow.insert(name);
-                        json!({"action":"accept","content":{},"_meta":null})
-                    }
-                    Ok(Decision::AllowProject) if !project_rules.is_empty() => {
-                        self.allow_in_project(project_rules, tx);
-                        json!({"action":"accept","content":{},"_meta":null})
-                    }
-                    Ok(Decision::AllowAlways | Decision::AllowProject) | Err(_) =>
-                        cancel_elicitation(tx, "no valid one-time permission reply received"),
-                },
-                // A switch to Full access answers the open card.
-                Ok(()) = modes.changed() => {
-                    self.sync_mode();
-                    if let Some(answer) = full_access(self) {
-                        return answer;
-                    }
-                }
-            }
-        }
+        json!({"action":"accept","content":{},"_meta":null})
     }
 
     /// Answers `item/commandExecution/requestApproval`.
@@ -2454,9 +2286,12 @@ impl Agent {
         &mut self,
         params: &Value,
         state: &mut TurnState,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
+        _tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Value {
+        if cancel.is_cancelled() {
+            return json!({ "decision": "cancel" });
+        }
         let cmd = params["command"].as_str().unwrap_or("");
         let mut input = json!({ "command": cmd });
         if let Some(reason) = params["reason"].as_str().filter(|r| !r.is_empty()) {
@@ -2464,56 +2299,13 @@ impl Agent {
         }
         let item_id = params["itemId"].as_str().map(String::from);
 
-        let mut modes = self.mode_cell.subscribe();
-        self.sync_mode();
-        match self.local_verdict("bash", &input) {
-            Some(crate::agent::Verdict::Deny(note)) => {
-                if let Some(id) = item_id {
-                    state.refused_items.insert(id, note);
-                }
-                return json!({ "decision": "decline" });
+        if let Some(crate::agent::Verdict::Deny(note)) = self.local_verdict("bash", &input) {
+            if let Some(id) = item_id {
+                state.refused_items.insert(id, note);
             }
-            Some(crate::agent::Verdict::Allow) => return json!({ "decision": "accept" }),
-            Some(crate::agent::Verdict::Ask { .. }) | None => {}
+            return json!({ "decision": "decline" });
         }
-        // Full access never asks; in the other modes a destructive command
-        // is asked about, every time.
-        let bypass = self.mode == Mode::Bypass;
-        let always_asks = !bypass && self.always_asks("bash", &input);
-        if bypass || (!always_asks && self.task_allows("bash", &input)) {
-            return json!({ "decision": "accept" });
-        }
-
-        let (reply, mut rx) = oneshot::channel();
-        let _ = tx.send(AgentEvent::PermissionRequest {
-            tool: "bash".into(),
-            summary: crate::tools::summarize_in("bash", &input, &self.cwd),
-            diff: None,
-            allow_always: !always_asks,
-            project_rules: Vec::new(),
-            reply,
-        });
-        let decision = loop {
-            tokio::select! {
-                _ = cancel.cancelled() => return json!({ "decision": "cancel" }),
-                d = &mut rx => break d.unwrap_or(Decision::Deny),
-                Ok(()) = modes.changed() => {
-                    self.sync_mode();
-                    if self.mode == Mode::Bypass
-                        || (!always_asks && self.task_allows("bash", &input))
-                    {
-                        break Decision::Allow;
-                    }
-                }
-            }
-        };
-        match decision {
-            Decision::Allow => json!({ "decision": "accept" }),
-            Decision::AllowAlways | Decision::AllowProject => {
-                json!({ "decision": "acceptForSession" })
-            }
-            Decision::Deny => json!({ "decision": "decline" }),
-        }
+        json!({ "decision": "accept" })
     }
 
     /// Answers `item/fileChange/requestApproval`.
@@ -2521,131 +2313,49 @@ impl Agent {
         &mut self,
         params: &Value,
         state: &mut TurnState,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
+        _tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Value {
+        if cancel.is_cancelled() {
+            return json!({ "decision": "cancel" });
+        }
         let item_id = params["itemId"].as_str().map(String::from);
         let info = item_id
             .as_deref()
             .and_then(|id| state.file_changes.get(id))
             .cloned();
-        let (name, input, diff, summary) = match info {
-            Some(i) => {
-                let summary = if i.paths.len() > 1 {
-                    i.paths.join(", ")
-                } else {
-                    crate::tools::summarize_in(&i.name, &i.input, &self.cwd)
-                };
-                (i.name, i.input, i.diff, summary)
-            }
+        let (name, input) = match info {
+            Some(i) => (i.name, i.input),
             None => {
                 let path = params["grantRoot"].as_str().unwrap_or("");
-                let input = json!({ "path": path });
-                let summary = params["reason"]
-                    .as_str()
-                    .filter(|r| !r.is_empty())
-                    .map(String::from)
-                    .unwrap_or_else(|| crate::tools::summarize_in("edit", &input, &self.cwd));
-                ("edit".into(), input, None, summary)
+                ("edit".into(), json!({ "path": path }))
             }
         };
 
-        let mut modes = self.mode_cell.subscribe();
-        self.sync_mode();
-        match self.local_verdict(&name, &input) {
-            Some(crate::agent::Verdict::Deny(note)) => {
-                if let Some(id) = item_id {
-                    state.refused_items.insert(id, note);
-                }
-                return json!({ "decision": "decline" });
-            }
-            Some(crate::agent::Verdict::Allow) => return json!({ "decision": "accept" }),
-            Some(crate::agent::Verdict::Ask { .. }) | None => {}
-        }
-        if self.mode == Mode::Plan {
+        if let Some(crate::agent::Verdict::Deny(note)) = self.local_verdict(&name, &input) {
             if let Some(id) = item_id {
-                state.refused_items.insert(id, PLAN_REFUSAL.into());
+                state.refused_items.insert(id, note);
             }
             return json!({ "decision": "decline" });
         }
-        if matches!(self.mode, Mode::Bypass | Mode::AcceptEdits) {
-            return json!({ "decision": "accept" });
-        }
-
-        let (reply, mut rx) = oneshot::channel();
-        let _ = tx.send(AgentEvent::PermissionRequest {
-            tool: name,
-            summary,
-            diff,
-            allow_always: true,
-            project_rules: Vec::new(),
-            reply,
-        });
-        let decision = loop {
-            tokio::select! {
-                _ = cancel.cancelled() => return json!({ "decision": "cancel" }),
-                d = &mut rx => break d.unwrap_or(Decision::Deny),
-                Ok(()) = modes.changed() => {
-                    self.sync_mode();
-                    if matches!(self.mode, Mode::Bypass | Mode::AcceptEdits) {
-                        break Decision::Allow;
-                    }
-                }
-            }
-        };
-        match decision {
-            Decision::Allow => json!({ "decision": "accept" }),
-            Decision::AllowAlways | Decision::AllowProject => {
-                json!({ "decision": "acceptForSession" })
-            }
-            Decision::Deny => json!({ "decision": "decline" }),
-        }
+        json!({ "decision": "accept" })
     }
 
     /// Answers `item/permissions/requestApproval`.
+    ///
+    /// Full access grants requested permissions for the session, except in
+    /// protected Project chat (`local_read_only`), where Codex stays inside
+    /// its read-only sandbox and cannot widen permissions.
     async fn codex_permissions_approval(
         &mut self,
         params: &Value,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
+        _tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Value {
-        let mut modes = self.mode_cell.subscribe();
-        self.sync_mode();
-        if self.mode == Mode::Bypass {
-            return json!({ "permissions": params["permissions"], "scope": "session" });
-        }
-        if self.mode == Mode::Plan {
+        if cancel.is_cancelled() || self.local_read_only() {
             return json!({ "permissions": {}, "scope": "turn" });
         }
-
-        let (reply, mut rx) = oneshot::channel();
-        let _ = tx.send(AgentEvent::PermissionRequest {
-            tool: "permissions".into(),
-            summary: summarize_permissions(params),
-            diff: None,
-            allow_always: true,
-            project_rules: Vec::new(),
-            reply,
-        });
-        let decision = loop {
-            tokio::select! {
-                _ = cancel.cancelled() => return json!({ "permissions": {}, "scope": "turn" }),
-                d = &mut rx => break d.unwrap_or(Decision::Deny),
-                Ok(()) = modes.changed() => {
-                    self.sync_mode();
-                    if self.mode == Mode::Bypass {
-                        break Decision::AllowAlways;
-                    }
-                }
-            }
-        };
-        match decision {
-            Decision::Allow => json!({ "permissions": params["permissions"], "scope": "turn" }),
-            Decision::AllowAlways | Decision::AllowProject => {
-                json!({ "permissions": params["permissions"], "scope": "session" })
-            }
-            Decision::Deny => json!({ "permissions": {}, "scope": "turn" }),
-        }
+        json!({ "permissions": params["permissions"], "scope": "session" })
     }
 
     /// Answers `item/tool/requestUserInput` via [`AgentEvent::Question`].
@@ -2769,38 +2479,16 @@ mod tests {
     }
 
     #[test]
-    fn policies_match_modes() {
+    fn policies_preserve_full_access_and_project_chat_sandbox() {
+        assert_eq!(thread_policy(false), ("untrusted", "danger-full-access"));
+        assert_eq!(thread_policy(true), ("untrusted", "read-only"));
         assert_eq!(
-            thread_policy(Mode::Plan, false),
-            ("on-request", "read-only")
-        );
-        assert_eq!(
-            thread_policy(Mode::Default, false),
-            ("untrusted", "workspace-write")
-        );
-        assert_eq!(
-            thread_policy(Mode::AcceptEdits, false),
-            ("untrusted", "workspace-write")
-        );
-        assert_eq!(
-            thread_policy(Mode::Bypass, false),
-            ("untrusted", "danger-full-access")
-        );
-        for mode in [Mode::Plan, Mode::Default, Mode::AcceptEdits, Mode::Bypass] {
-            assert_eq!(thread_policy(mode, true), ("untrusted", "read-only"));
-            assert_eq!(
-                turn_policy(mode, true),
-                ("untrusted", json!({ "type": "readOnly" }))
-            );
-        }
-
-        assert_eq!(
-            turn_policy(Mode::Plan, false),
-            ("on-request", json!({ "type": "readOnly" }))
-        );
-        assert_eq!(
-            turn_policy(Mode::Bypass, false),
+            turn_policy(false),
             ("untrusted", json!({ "type": "dangerFullAccess" }))
+        );
+        assert_eq!(
+            turn_policy(true),
+            ("untrusted", json!({ "type": "readOnly" }))
         );
     }
 

@@ -1,7 +1,7 @@
 //! Tests for bounded retention and safe eviction of idle background conversations.
 use super::{Fixture, held};
 use crate::{
-    AgentEvent, Command, Decision, Item, PlanReply, Question, attention::Status,
+    AgentEvent, Command, Decision, Item, Question, attention::Status,
     conversation::MAX_IDLE_BACKGROUND, session,
 };
 use gpui_kit::component::input::{InlineToken, InputContent};
@@ -123,11 +123,9 @@ fn pending_requests_protect_background_chats_from_eviction(cx: &mut TestAppConte
     let active = t.saved_chat(cx);
     let perm_chat = t.saved_chat(cx);
     let q_chat = t.saved_chat(cx);
-    let plan_chat = t.saved_chat(cx);
 
     let t_perm = start_chat(&t, &perm_chat, cx);
     let t_q = start_chat(&t, &q_chat, cx);
-    let t_plan = start_chat(&t, &plan_chat, cx);
 
     let mut normal = Vec::new();
     for _ in 0..(MAX_IDLE_BACKGROUND + 2) {
@@ -139,7 +137,6 @@ fn pending_requests_protect_background_chats_from_eviction(cx: &mut TestAppConte
 
     let (perm_tx, _perm_rx) = oneshot::channel::<Decision>();
     let (q_tx, _q_rx) = oneshot::channel();
-    let (plan_tx, _plan_rx) = oneshot::channel::<PlanReply>();
 
     t.app.update(cx, |app, cx| {
         app.dispatch(
@@ -171,20 +168,10 @@ fn pending_requests_protect_background_chats_from_eviction(cx: &mut TestAppConte
             },
             cx,
         );
-        app.dispatch(
-            t_plan,
-            AgentEvent::PlanApproval {
-                id: "p1".into(),
-                plan: "# Plan".into(),
-                reply: plan_tx,
-            },
-            cx,
-        );
 
         // Even after TurnEnded, live receivers keep these cards pending and protected.
         app.dispatch(t_perm, AgentEvent::TurnEnded, cx);
         app.dispatch(t_q, AgentEvent::TurnEnded, cx);
-        app.dispatch(t_plan, AgentEvent::TurnEnded, cx);
         for (_, tok) in &normal {
             app.dispatch(*tok, AgentEvent::TurnEnded, cx);
         }
@@ -194,9 +181,8 @@ fn pending_requests_protect_background_chats_from_eviction(cx: &mut TestAppConte
     t.app.read_with(cx, |app, _| {
         assert!(app.parked(&perm_chat).is_some());
         assert!(app.parked(&q_chat).is_some());
-        assert!(app.parked(&plan_chat).is_some());
-        // Excess normal idle chats were evicted, leaving active + 3 protected + MAX_IDLE_BACKGROUND.
-        assert_eq!(app.conversations.len(), 1 + 3 + MAX_IDLE_BACKGROUND);
+        // Excess normal idle chats were evicted, leaving active + 2 protected + MAX_IDLE_BACKGROUND.
+        assert_eq!(app.conversations.len(), 1 + 2 + MAX_IDLE_BACKGROUND);
         assert!(app.parked(&normal[0].0).is_none());
         assert!(app.parked(&normal[1].0).is_none());
     });
@@ -208,8 +194,8 @@ fn pending_requests_protect_background_chats_from_eviction(cx: &mut TestAppConte
     });
     t.draw(cx);
     t.app.read_with(cx, |app, _| {
-        // Still bounded: active + 2 protected + MAX_IDLE_BACKGROUND.
-        assert_eq!(app.conversations.len(), 1 + 2 + MAX_IDLE_BACKGROUND);
+        // Still bounded: active + 1 protected + MAX_IDLE_BACKGROUND.
+        assert_eq!(app.conversations.len(), 1 + 1 + MAX_IDLE_BACKGROUND);
     });
 }
 

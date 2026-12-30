@@ -1,5 +1,5 @@
-//! What waits for the user on top of the composer: permission, question
-//! and plan cards, and the todo list.
+//! What waits for the user on top of the composer: permission and question
+//! cards, and the todo list.
 //!
 //! The cards look like ZCode's: a rounded card docked on the composer with
 //! numbered options (click, a digit, or arrows/Tab and Enter), a muted
@@ -136,15 +136,6 @@ impl PendingQuestions {
     }
 }
 
-/// A plan from exit_plan_mode waiting for approval.
-pub(crate) struct PendingPlan {
-    pub(crate) plan: Entity<TextViewState>,
-    /// What to change, for "Keep planning" (made in render, which has the
-    /// window).
-    pub(crate) feedback: Option<Entity<InputState>>,
-    pub(crate) reply: oneshot::Sender<PlanReply>,
-}
-
 /// Moves a highlighted row by `delta`, wrapping around `len` rows.
 pub(crate) fn step(row: usize, delta: isize, len: usize) -> usize {
     if len == 0 {
@@ -159,28 +150,7 @@ pub(crate) fn digit_row(key: &str, len: usize) -> Option<usize> {
     (n <= len).then(|| n - 1)
 }
 
-/// Whether Enter or "Confirm" on the plan card approves it: only with
-/// Approve highlighted and no feedback typed, so typed feedback is never
-/// dropped. "1" and clicking Approve still approve.
-pub(crate) fn plan_confirm_approves(row: usize, typed: bool) -> bool {
-    row == 0 && !typed
-}
-
-fn plan_approval_text(project_chat: bool) -> (&'static str, &'static str) {
-    if project_chat {
-        (
-            "Approve this plan?",
-            "Exit plan mode. Send a separate message to start work.",
-        )
-    } else {
-        (
-            "Approve this plan and start implementing?",
-            "Exit plan mode and start implementation.",
-        )
-    }
-}
-
-/// The card around permission, question and plan prompts.
+/// The card around permission and question prompts.
 fn card(p: &Palette) -> Div {
     v_flex()
         .w_full()
@@ -286,16 +256,13 @@ pub(crate) fn badge(text: &str, p: &Palette) -> Div {
 }
 
 impl AgentexApp {
-    /// The card on top: a permission request, else the questions, else the
-    /// plan. The others wait their turn.
+    /// The card on top: a permission request, else the questions. The others wait their turn.
     pub(crate) fn render_card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.conv().pending.is_empty() {
             self.render_permission(cx)
                 .map(IntoElement::into_any_element)
-        } else if self.conv().questions.is_some() {
-            self.render_questions(cx).map(IntoElement::into_any_element)
         } else {
-            self.render_plan(cx).map(IntoElement::into_any_element)
+            self.render_questions(cx).map(IntoElement::into_any_element)
         }
     }
 
@@ -343,9 +310,6 @@ impl AgentexApp {
         } else if let Some(q) = &self.conv().questions {
             // The options, then the typed answer.
             q.questions[q.page].options.len() + 1
-        } else if self.conv().plan.is_some() {
-            // Approve, then the feedback for "Keep planning".
-            2
         } else {
             0
         }
@@ -362,7 +326,7 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// The last row of a question or plan card is a text field: moving onto
+    /// The last row of a question card is a text field: moving onto
     /// it focuses it, moving off gives focus back to the card.
     fn focus_card_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let field = if !self.conv().pending.is_empty() {
@@ -370,10 +334,6 @@ impl AgentexApp {
         } else if let Some(q) = &self.conv().questions {
             (self.conv().card_row == q.questions[q.page].options.len())
                 .then(|| q.other.get(q.page).cloned())
-                .flatten()
-        } else if let Some(p) = &self.conv().plan {
-            (self.conv().card_row == 1)
-                .then(|| p.feedback.clone())
                 .flatten()
         } else {
             None
@@ -394,12 +354,6 @@ impl AgentexApp {
             // As in ZCode, Enter on a multiple-choice question moves on.
             return self.advance_questions(window, cx);
         }
-        if self.conv().pending.is_empty()
-            && self.conv().questions.is_none()
-            && self.conv().plan.is_some()
-        {
-            return self.confirm_plan(window, cx);
-        }
         self.activate_row(self.conv().card_row, window, cx);
     }
 
@@ -413,12 +367,6 @@ impl AgentexApp {
             let options = q.questions[q.page].options.len();
             if row < options {
                 self.pick(row, window, cx);
-            } else {
-                self.focus_card_row(window, cx);
-            }
-        } else if self.conv().plan.is_some() {
-            if row == 0 {
-                self.answer_plan(true, window, cx);
             } else {
                 self.focus_card_row(window, cx);
             }
@@ -704,115 +652,6 @@ impl AgentexApp {
         )
     }
 
-    pub(crate) fn render_plan(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let pending = self.conv().plan.as_ref()?;
-        let (question, action) = plan_approval_text(self.local_read_only());
-        let p = style::palette(cx);
-        let typed = pending
-            .feedback
-            .as_ref()
-            .is_some_and(|f| !f.read(cx).value().trim().is_empty());
-        // Typed feedback is what Enter and Confirm send, so it is the
-        // highlighted row.
-        let row = if plan_confirm_approves(self.conv().card_row, typed) {
-            0
-        } else {
-            1
-        };
-        Some(
-            card(&p)
-                .key_context(PLAN_CONTEXT)
-                .track_focus(&self.permission_focus)
-                .on_key_down(cx.listener(Self::card_key))
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(card_title("Plan ready", &p))
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(question),
-                        )
-                        .child(
-                            div()
-                                .id("plan")
-                                .max_h(px(280.))
-                                .overflow_y_scroll()
-                                .px_3()
-                                .rounded(px(10.))
-                                .bg(p.panel)
-                                .border_1()
-                                .border_color(p.hairline)
-                                .child(mermaid::text_view(&pending.plan).selectable(true)),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .gap_0p5()
-                        .child(
-                            option_row("approve-plan", 1, "Approve", action, row == 0, &p)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.answer_plan(true, window, cx)
-                                })),
-                        )
-                        .children(pending.feedback.as_ref().map(|f| {
-                            h_flex()
-                                .id("plan-feedback")
-                                .w_full()
-                                .gap_3()
-                                .px_3()
-                                .py_1()
-                                .rounded(px(12.))
-                                .text_sm()
-                                .map(|r| {
-                                    if row == 1 {
-                                        r.bg(p.selected)
-                                    } else {
-                                        r.hover(|r| r.bg(p.hover))
-                                    }
-                                })
-                                .child(number(2, row == 1, &p))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(Input::new(f).appearance(false).small()),
-                                )
-                        })),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .px_1()
-                        .child(hint(
-                            "1 approves; type what to change and press Enter to keep planning",
-                            &p,
-                        ))
-                        .child(
-                            Button::new("keep-planning")
-                                .outline()
-                                .small()
-                                .label("Keep planning")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.answer_plan(false, window, cx)
-                                })),
-                        )
-                        .child(
-                            Button::new("submit-plan")
-                                .primary()
-                                .small()
-                                .label("Confirm")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.confirm_plan(window, cx)
-                                    }),
-                                ),
-                        ),
-                ),
-        )
-    }
-
     /// ZCode's todo panel: one row with the current task and the count,
     /// opening to the whole list.
     pub(crate) fn render_todos(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -963,33 +802,7 @@ fn checkbox(checked: bool, p: &Palette, cx: &App) -> impl IntoElement + use<> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Decision, PendingPermission, PermissionReply, digit_row, oneshot, plan_confirm_approves,
-        step,
-    };
-
-    #[test]
-    fn project_plan_card_explains_the_separate_start_request() {
-        let (question, action) = super::plan_approval_text(true);
-        assert!(!question.contains("start implementing"));
-        assert!(action.contains("separate message"));
-        assert!(
-            super::plan_approval_text(false)
-                .1
-                .contains("start implementation")
-        );
-    }
-
-    #[test]
-    fn typed_plan_feedback_is_never_dropped_by_confirm() {
-        // Approve highlighted, nothing typed: Enter and Confirm approve.
-        assert!(plan_confirm_approves(0, false));
-        // Feedback typed (e.g. after clicking into the field): keep planning.
-        assert!(!plan_confirm_approves(0, true));
-        assert!(!plan_confirm_approves(1, true));
-        // The feedback row picked, even empty: keep planning.
-        assert!(!plan_confirm_approves(1, false));
-    }
+    use super::{Decision, PendingPermission, PermissionReply, digit_row, oneshot, step};
 
     fn permission(allow_always: bool, project_rules: &[&str]) -> PendingPermission {
         let (tx, _rx) = oneshot::channel();

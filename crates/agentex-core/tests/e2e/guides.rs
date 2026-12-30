@@ -324,11 +324,12 @@ async fn a_codex_guide_does_not_split_a_call_from_its_result() {
         .history
         .iter()
         .flat_map(|m| &m.content)
-        .map(|b| match b {
-            Block::ToolUse { .. } => "call",
-            Block::ToolResult { .. } => "result",
-            Block::Text { text } if text.contains("a new message") => "guide",
-            _ => "text",
+        .filter_map(|b| match b {
+            Block::ToolUse { .. } => Some("call"),
+            Block::ToolResult { .. } => Some("result"),
+            Block::Text { text } if agentex_core::session::is_hidden(text) => None,
+            Block::Text { text } if text.contains("a new message") => Some("guide"),
+            _ => Some("text"),
         })
         .collect();
     assert_eq!(blocks, ["text", "call", "result", "guide", "text"]);
@@ -399,7 +400,7 @@ async fn images_and_mentions_join_an_api_turn() {
     let dir = TempDir::new();
     std::fs::write(dir.path().join("notes.txt"), "remember the milk").unwrap();
     let mock = MockProvider::start(bash_call_then("Seen.")).await;
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let events = run_session(agent, "first", 1, |s| {
         let prompt = Prompt {
             text: "read @notes.txt".into(),
@@ -433,7 +434,7 @@ async fn images_and_mentions_join_an_api_turn() {
 async fn an_image_for_a_text_only_model_does_not_join_the_turn() {
     let dir = TempDir::new();
     let mock = MockProvider::start(bash_call_then("Done.")).await;
-    let mut agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let mut agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     agent.provider.images = Some(false);
     let events = run_session(agent, "first", 2, |s| {
         s.follow_up(look(), Followup::Guide);

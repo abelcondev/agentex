@@ -161,7 +161,7 @@ Measure the overlap between `prompt::local_section` and
    overrides are removed from the copy, so the subagents of harness
    revisions that still had them (before #272) run on the provider under
    test (`--keep-agent-models` keeps them).
-4. `agentex --provider P --mode bypass -p "<prefix> <prompt>"`, with a
+4. `agentex --provider P -p "<prefix> <prompt>"`, with a
    timeout. Pushing to `origin` and `gh` are disabled in its environment.
 5. The task's `check` in the worktree; exit 0 is success.
 6. One row in the database: task, kind, provider, engine, model, label,
@@ -258,7 +258,7 @@ A group run:
 2. Adds one worktree per ticket, on a branch named after the ticket and
    marked `branch.<ticket>.agentex-task=true`, as `agentex --task` does:
    each session is a real task session (with the TASK section).
-3. Runs one `agentex --provider P --mode bypass -p "<prefix> <prompt>"` per
+3. Runs one `agentex --provider P -p "<prefix> <prompt>"` per
    ticket, all at once, sharing one data dir copy (empty by default).
    Each ticket has its own
    cargo target dir (`<work>/cargo-target-slot<N>`, warmed once per commit

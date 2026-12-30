@@ -48,13 +48,12 @@ const TITLE_RETRY: Duration = Duration::from_secs(180);
 pub(crate) enum State {
     Question,
     Permission,
-    Plan,
     Failed,
     ConflictsWithMain,
     ChecksFail,
     Finished,
     Working,
-    /// A question, a plan or a permission the user has seen.
+    /// A question or a permission the user has seen.
     Waiting,
     /// Its pull request is open and not ready, and why.
     Open(&'static str),
@@ -66,7 +65,6 @@ impl State {
         match self {
             State::Question => "Asks a question",
             State::Permission => "Asks permission",
-            State::Plan => "Plan to approve",
             State::Failed => "Failed",
             State::ConflictsWithMain => "Conflicts with main",
             State::ChecksFail => "Checks fail",
@@ -125,7 +123,6 @@ fn state(s: Signals, pr: Option<&Pr>) -> Option<(State, bool)> {
         let new = match attention::derive(s) {
             Some(Status::Question) if s.card == Some(Card::Permission) => Some(State::Permission),
             Some(Status::Question) => Some(State::Question),
-            Some(Status::Plan) => Some(State::Plan),
             Some(Status::Blocked) => Some(blocked()),
             Some(Status::Done) => Some(State::Finished),
             // A turn that ended after its pull request was merged.
@@ -801,7 +798,6 @@ mod tests {
         for (which, status, new) in [
             (Card::Question, Status::Question, State::Question),
             (Card::Permission, Status::Question, State::Permission),
-            (Card::Plan, Status::Plan, State::Plan),
         ] {
             for pr in [None, Some(Ready), Some(Merged)] {
                 assert_eq!(says(card(which, Some(status)), pr), Some((new, true)));

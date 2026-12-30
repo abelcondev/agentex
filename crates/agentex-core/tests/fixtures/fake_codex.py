@@ -374,7 +374,8 @@ while True:
                 continue
 
         if text.startswith("bg-term"):
-            if text == "bg-term-exit":
+            first_line = text.splitlines()[0]
+            if first_line == "bg-term-exit":
                 bg_terminals[tid] = []
             else:
                 bg_terminals.setdefault(tid, [])
@@ -396,7 +397,7 @@ while True:
                     "cpuPercent": 0.2,
                     "rssKb": 4096,
                 }
-                bg_terminals[tid] = [term1, term2] if text == "bg-term-multi" else [term1]
+                bg_terminals[tid] = [term1, term2] if first_line == "bg-term-multi" else [term1]
                 # Foreground command with processId not in bg_terminals must not appear.
                 notify("item/completed", {
                     "threadId": tid, "turnId": turn_id, "completedAtMs": 2,

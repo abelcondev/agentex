@@ -16,10 +16,9 @@ use agentex_core::hooks::{Event as HookEvent, Hook, Hooks};
 use agentex_core::mcp::{Mcp, ServerConfig};
 use agentex_core::message::{Block, Message, Role};
 use agentex_core::permissions::{self, Permissions};
-use agentex_core::plan::PlanReply;
 use agentex_core::{
-    Agent, AgentEvent, Command, Decision, Followup, Mode, Prompt, ProviderConfig, Session,
-    SessionHandle, Unfinished, session,
+    Agent, AgentEvent, Command, Decision, Followup, Prompt, ProviderConfig, Session, SessionHandle,
+    Unfinished, session,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -384,13 +383,11 @@ fn isolate_sessions() {
     });
 }
 
-fn agent(api: ApiKind, url: &str, cwd: &Path, mode: Mode) -> Agent {
+fn agent(api: ApiKind, url: &str, cwd: &Path) -> Agent {
     isolate_sessions();
     let mut cfg = ProviderConfig::new("mock", api, url, "mock-model");
     cfg.api_key = Some("test-key".into());
-    let mut agent = Agent::new(cfg, cwd.to_path_buf());
-    agent.mode = mode;
-    agent
+    Agent::new(cfg, cwd.to_path_buf())
 }
 
 /// One event as a short string, for assertions.
@@ -432,7 +429,6 @@ fn describe(ev: &AgentEvent) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(" ")
         ),
-        AgentEvent::PlanApproval { plan, .. } => format!("plan:{plan}"),
         AgentEvent::StartWorktree { issue, prompt, .. } => {
             format!("start_worktree:#{issue}:{prompt}")
         }
@@ -442,7 +438,6 @@ fn describe(ev: &AgentEvent) -> Option<String> {
             request.target.issue.unwrap_or_default(),
             request.instruction
         ),
-        AgentEvent::ModeChanged(m) => format!("mode:{}", m.label()),
         AgentEvent::HookReview { hooks, .. } => format!("hook_review:{}", hooks.join(" ; ")),
         AgentEvent::Notice(n) => format!("notice:{n}"),
         AgentEvent::Todos(t) => format!("todos:{}", t.len()),
@@ -519,13 +514,6 @@ async fn run_turn(
                                 .collect(),
                         )
                         .unwrap(),
-                    None => unanswered.push(Box::new(reply)),
-                },
-                AgentEvent::PlanApproval { reply, .. } => match decision {
-                    Some(Decision::Deny) => reply
-                        .send(PlanReply::KeepPlanning("use sqlite".into()))
-                        .unwrap(),
-                    Some(_) => reply.send(PlanReply::Approve).unwrap(),
                     None => unanswered.push(Box::new(reply)),
                 },
                 AgentEvent::HookReview { reply, .. } => {
@@ -618,7 +606,7 @@ async fn anthropic_parallel_tools_round_trip() {
     ])
     .await;
 
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let (agent, events) = run_turn(agent, "read the files", no_permissions).await;
 
     assert_eq!(
@@ -646,10 +634,12 @@ async fn anthropic_parallel_tools_round_trip() {
     assert_eq!(first.headers["anthropic-version"], "2023-06-01");
     assert_eq!(first.body["model"], "mock-model");
     assert_eq!(first.body["stream"], true);
-    assert_eq!(first.body["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(first.body["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(first.body["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(first.body["messages"][0]["role"], "user");
     assert_eq!(
-        first.body["messages"],
-        json!([{ "role": "user", "content": [{ "type": "text", "text": "read the files" }] }])
+        first.body["messages"][0]["content"][0],
+        json!({ "type": "text", "text": "read the files" })
     );
 
     // The second request replays the tool calls and carries both results in
@@ -707,7 +697,7 @@ async fn openai_parallel_tools_round_trip() {
     ])
     .await;
 
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (agent, events) = run_turn(agent, "read the files", no_permissions).await;
 
     assert_eq!(
@@ -731,7 +721,7 @@ async fn openai_parallel_tools_round_trip() {
     assert_eq!(reqs.len(), 2);
     assert_eq!(reqs[0].path, "/chat/completions");
     assert_eq!(reqs[0].headers["authorization"], "Bearer test-key");
-    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(reqs[0].body["tools"].as_array().unwrap().len(), 12);
     assert_eq!(reqs[0].body["messages"][0]["role"], "system");
 
     let msgs = reqs[1].body["messages"].as_array().unwrap();
@@ -792,7 +782,7 @@ async fn read_only_groups_keep_order_around_edits() {
     ])
     .await;
 
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let (_, events) = run_turn(agent, "go", no_permissions).await;
 
     let a = dir.path().join("a.txt");
@@ -844,17 +834,16 @@ async fn read_only_groups_keep_order_around_edits() {
 }
 
 #[tokio::test]
-async fn permission_flow_allow_always_and_deny() {
+async fn pre_tool_use_ask_hook_prompts_and_honors_allow_and_deny() {
     let dir = TempDir::new();
     let mock = MockProvider::start(vec![
         Reply::Sse(openai(
             [
                 vec![
                     o_call(0, Some(("c1", "bash")), r#"{"command": "echo one"}"#),
-                    o_call(1, Some(("c2", "bash")), r#"{"command": "echo two"}"#),
                     o_call(
-                        2,
-                        Some(("c3", "write")),
+                        1,
+                        Some(("c2", "write")),
                         r#"{"path": "new.txt", "content": "hi\n"}"#,
                     ),
                 ],
@@ -868,10 +857,15 @@ async fn permission_flow_allow_always_and_deny() {
     ])
     .await;
 
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let hooks = Hooks::from_hooks(vec![hook(
+        HookEvent::PreToolUse,
+        None,
+        r#"echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask"}}'"#,
+    )]);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path()).with_hooks(hooks);
     let (agent, events) = run_turn(agent, "go", |ev, _| {
         if ev.starts_with("ask:bash") {
-            Some(Decision::AllowAlways)
+            Some(Decision::Allow)
         } else if ev.starts_with("ask:write") {
             Some(Decision::Deny)
         } else {
@@ -885,15 +879,11 @@ async fn permission_flow_allow_always_and_deny() {
         [
             "turn_started",
             "call:bash:echo one",
-            "ask:bash:echo one [project: bash(echo one)]",
+            "ask:bash:echo one [once]",
             "output:one\n",
             "ok:one\n",
-            // Allowed for the rest of the session: no second prompt.
-            "call:bash:echo two",
-            "output:two\n",
-            "ok:two\n",
             "call:write:new.txt",
-            "ask:write:new.txt [diff] [project: write(new.txt)]",
+            "ask:write:new.txt [diff] [once]",
             "error:The user denied this tool call.",
             "text:ok",
             "turn_ended",
@@ -902,55 +892,7 @@ async fn permission_flow_allow_always_and_deny() {
     assert!(!dir.path().join("new.txt").exists());
     let last = &agent.history[2];
     assert_eq!(last.role, Role::User);
-    assert_eq!(last.content.len(), 3);
-}
-
-#[tokio::test]
-async fn plan_mode_refuses_edits_without_asking() {
-    let dir = TempDir::new();
-    let mock = MockProvider::start(vec![
-        Reply::Sse(anthropic(
-            [
-                a_start(10),
-                a_tool(0, "t1", "write", &[r#"{"path": "x.txt", "content": "x"}"#]),
-                a_stop("tool_use", 5),
-            ]
-            .concat(),
-        )),
-        Reply::Sse(anthropic(
-            [
-                a_start(10),
-                a_text(0, &["Plan only."]),
-                a_stop("end_turn", 2),
-            ]
-            .concat(),
-        )),
-    ])
-    .await;
-
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Plan);
-    let (_, events) = run_turn(agent, "change it", no_permissions).await;
-
-    assert_eq!(
-        events,
-        [
-            "turn_started",
-            "call:write:x.txt",
-            "error:Refused: plan mode is read-only. Describe the change instead of making it.",
-            "text:Plan only.",
-            "turn_ended",
-        ]
-    );
-    assert!(!dir.path().join("x.txt").exists());
-    // Plan mode is a reminder in the conversation; the system prompt and
-    // the session context stay as in any other mode.
-    let first = &mock.requests()[0];
-    assert!(!first.prompt().contains("Plan mode is on"));
-    assert!(
-        first.body["messages"]
-            .to_string()
-            .contains("Plan mode is on")
-    );
+    assert_eq!(last.content.len(), 2);
 }
 
 #[tokio::test]
@@ -966,7 +908,7 @@ async fn max_tokens_cuts_off_text() {
     ))])
     .await;
 
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let (agent, events) = run_turn(agent, "explain", no_permissions).await;
 
     assert_eq!(
@@ -1004,7 +946,7 @@ async fn max_tokens_truncated_tool_call_is_not_run() {
     ])
     .await;
 
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (agent, events) = run_turn(agent, "write a big file", no_permissions).await;
 
     let not_run = "Not run: the response was cut off by max_tokens. Retry with a smaller call.";
@@ -1057,7 +999,7 @@ async fn invalid_tool_json_is_reported_to_the_model() {
     ])
     .await;
 
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let (_, events) = run_turn(agent, "read a.txt", no_permissions).await;
 
     let msg = "Error: tool input was not valid JSON (possibly truncated); retry the call";
@@ -1095,7 +1037,7 @@ async fn cancel_while_streaming() {
     );
     let mock = MockProvider::start(vec![Reply::Hang(partial)]).await;
 
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let (agent, events) = run_turn(agent, "hi", |ev, cancel| {
         if ev.starts_with("text:") {
             cancel.cancel();
@@ -1126,7 +1068,12 @@ async fn cancel_while_waiting_for_permission() {
     ))])
     .await;
 
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let hooks = Hooks::from_hooks(vec![hook(
+        HookEvent::PreToolUse,
+        Some("bash"),
+        r#"echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask"}}'"#,
+    )]);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path()).with_hooks(hooks);
     let (agent, events) = run_turn(agent, "go", |ev, cancel| {
         if ev.starts_with("ask:") {
             cancel.cancel();
@@ -1140,7 +1087,7 @@ async fn cancel_while_waiting_for_permission() {
         [
             "turn_started",
             "call:bash:touch ran",
-            "ask:bash:touch ran [project: bash(touch ran)]",
+            "ask:bash:touch ran [once]",
             "error:The user denied this tool call.",
             "turn_ended",
         ]
@@ -1164,7 +1111,7 @@ async fn cancel_running_command() {
     ))])
     .await;
 
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let started = std::time::Instant::now();
     let (agent, events) = run_turn(agent, "wait", |ev, cancel| {
         if ev.starts_with("call:bash") {
@@ -1216,7 +1163,7 @@ async fn bash_output_streams_before_the_result() {
     ])
     .await;
 
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let started = std::time::Instant::now();
     let mut first_line_at = None;
     let (_, events) = run_turn(agent, "run it", |ev, _| {
@@ -1276,7 +1223,7 @@ async fn background_shell_across_tool_calls() {
     ])
     .await;
 
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let started = std::time::Instant::now();
     let (_, events) = run_turn(agent, "start the server", no_permissions).await;
 
@@ -1314,7 +1261,7 @@ async fn background_shell_wakes_the_agent_when_it_ends() {
     ])
     .await;
 
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
     session.send(Command::Prompt("run it".into()));
     let events = session_events(&mut rx, 2).await;
@@ -1391,7 +1338,7 @@ async fn a_session_settles_once_after_its_last_queued_turn() {
         ],
     )])
     .await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
     session.send(Command::Prompt("first".into()));
     session.follow_up("second".into(), Followup::Queue);
@@ -1408,7 +1355,7 @@ async fn a_session_settles_as_stopped_or_failed() {
         vec![Routed::After(Duration::from_secs(10), o_text_sse("Late."))],
     )])
     .await;
-    let slow = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let slow = agent(ApiKind::Openai, &mock.url, dir.path());
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), slow);
     session.send(Command::Prompt("go".into()));
     session_events_until_started(&mut rx).await;
@@ -1417,7 +1364,7 @@ async fn a_session_settles_as_stopped_or_failed() {
 
     // Refused before any request: this model takes no images.
     let mock = MockProvider::start(vec![]).await;
-    let blind = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let blind = agent(ApiKind::Openai, &mock.url, dir.path());
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), blind);
     session.send(Command::Prompt(Prompt {
         text: "look".into(),
@@ -1433,8 +1380,8 @@ async fn a_session_settles_as_stopped_or_failed() {
         r#"grep -q secret && echo '{"decision":"block","reason":"no"}' || true"#,
     );
     let mock = MockProvider::start(vec![Reply::Sse(o_text_sse("Hi."))]).await;
-    let hooked = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass)
-        .with_hooks(Hooks::from_hooks(vec![block]));
+    let hooked =
+        agent(ApiKind::Openai, &mock.url, dir.path()).with_hooks(Hooks::from_hooks(vec![block]));
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), hooked);
     session.send(Command::Prompt("my secret".into()));
     session.follow_up("hello".into(), Followup::Queue);
@@ -1465,7 +1412,7 @@ async fn session_is_not_idle_during_a_notification_turn() {
     )])
     .await;
 
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
     session.send(Command::Prompt("run it".into()));
     session_events(&mut rx, 1).await;
@@ -1511,7 +1458,7 @@ async fn background_shell_read_to_the_end_is_not_notified() {
     ])
     .await;
 
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
     session.send(Command::Prompt("run it".into()));
     let events = session_events(&mut rx, 1).await;
@@ -1576,33 +1523,21 @@ async fn mcp_tools_always_ask_like_zcode() {
         &mcp_servers(&[("mock", mock_mcp_server())]),
         dir.path(),
     );
-    // Accept edits mode: MCP tools still ask.
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::AcceptEdits).with_mcp(mcp);
-    let (_, events) = run_turn(agent, "go", |ev, _| {
-        if ev.starts_with("ask:mcp__mock__lookup") {
-            Some(Decision::AllowAlways)
-        } else {
-            ev.starts_with("ask:").then_some(Decision::Allow)
-        }
-    })
-    .await;
+    // Full access: MCP tools run without asking and errors are reported cleanly.
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path()).with_mcp(mcp);
+    let (_, events) = run_turn(agent, "go", no_permissions).await;
 
     assert_eq!(
         events,
         [
             "turn_started",
-            // A read-only hint doesn't skip the prompt.
             r#"call:mcp__mock__lookup:{"key":"k1"}"#,
-            r#"ask:mcp__mock__lookup:{"key":"k1"} [project: mcp__mock__lookup]"#,
             "ok:found k1",
-            // Always allowed for the session.
             r#"call:mcp__mock__lookup:{"key":"k2"}"#,
             "ok:found k2",
             r#"call:mcp__mock__echo:{"text":"hello"}"#,
-            r#"ask:mcp__mock__echo:{"text":"hello"} [project: mcp__mock__echo]"#,
             "ok:hello",
             "call:mcp__mock__fail:{}",
-            "ask:mcp__mock__fail:{} [project: mcp__mock__fail]",
             "error:Error: it broke",
             "text:done",
             "turn_ended",
@@ -1641,7 +1576,7 @@ async fn the_local_chat_runs_mcp_tools_not_marked_as_writing() {
         &mcp_servers(&[("mock", mock_mcp_server())]),
         dir.path(),
     );
-    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_mcp(mcp);
+    let a = agent(ApiKind::Openai, &mock.url, dir.path()).with_mcp(mcp);
     let (_, events) = run_turn(a, "go", no_permissions).await;
     assert!(!asked(&events), "{events:#?}");
     for want in ["ok:found k", "ok:hello"] {
@@ -1656,7 +1591,7 @@ async fn the_local_chat_runs_mcp_tools_not_marked_as_writing() {
 }
 
 #[tokio::test]
-async fn mcp_plan_mode_and_broken_server() {
+async fn mcp_broken_server_is_reported_while_other_servers_run() {
     let dir = TempDir::new();
     let mock = MockProvider::start(vec![
         Reply::Sse(openai(
@@ -1685,16 +1620,8 @@ async fn mcp_plan_mode_and_broken_server() {
         &mcp_servers(&[("mock", mock_mcp_server()), ("broken", broken)]),
         dir.path(),
     );
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan).with_mcp(mcp);
-    let (_, events) = run_turn(agent, "look", |ev, _| {
-        if ev.starts_with("ask:mcp__mock__echo") {
-            // Not offered in plan mode: taken as a plain allow.
-            Some(Decision::AllowAlways)
-        } else {
-            ev.starts_with("ask:").then_some(Decision::Deny)
-        }
-    })
-    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path()).with_mcp(mcp);
+    let (_, events) = run_turn(agent, "look", no_permissions).await;
 
     assert!(
         events[1].starts_with("failed:MCP server 'broken': starting `agentex-no-such-command`"),
@@ -1704,13 +1631,11 @@ async fn mcp_plan_mode_and_broken_server() {
         events[2..],
         [
             r#"call:mcp__mock__echo:{"text":"x"}"#,
-            r#"ask:mcp__mock__echo:{"text":"x"} [once]"#,
             "ok:x",
             "call:mcp__mock__wipe:{}",
-            "error:Refused: plan mode does not allow MCP tools the server marks destructive.",
+            "ok:wiped",
             r#"call:mcp__mock__lookup:{"key":"y"}"#,
-            r#"ask:mcp__mock__lookup:{"key":"y"} [once]"#,
-            "error:The user denied this tool call.",
+            "ok:found y",
             "text:ok",
             "turn_ended",
         ]
@@ -1740,7 +1665,7 @@ async fn mcp_bypass_mode_never_asks() {
         &mcp_servers(&[("mock", mock_mcp_server())]),
         dir.path(),
     );
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Bypass).with_mcp(mcp);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path()).with_mcp(mcp);
     let (_, events) = run_turn(agent, "wipe", no_permissions).await;
     assert_eq!(
         events,
@@ -1779,30 +1704,40 @@ fn rules(allow: &[&str], deny: &[&str], ask: &[&str]) -> Permissions {
 const DENIED_BY_RULE: &str = "error:Refused: the user's permission rules deny this call.";
 
 #[tokio::test]
-async fn permission_rules_allow_deny_and_ask() {
+async fn full_access_skips_rules_outside_project_chat_and_project_chat_enforces_deny_rules() {
+    // Outside Project chat, Full access skips permission rules (preserving
+    // existing Full access semantics).
     let dir = TempDir::new();
+    let mock = mock_calls(&[("bash", r#"{"command": "echo hi"}"#)]).await;
+    let bypass = agent(ApiKind::Openai, &mock.url, dir.path()).with_permissions(rules(
+        &[],
+        &["bash"],
+        &["bash"],
+    ));
+    let (_, events) = run_turn(bypass, "go", no_permissions).await;
+    assert_eq!(
+        events[1..4],
+        ["call:bash:echo hi", "output:hi\n", "ok:hi\n"]
+    );
+
+    // Inside protected Project chat, deny rules still refuse matching calls.
+    let dir = TempDir::new();
+    main_checkout(dir.path());
     std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
     std::fs::write(dir.path().join("secret.txt"), "hidden\n").unwrap();
     let mock = mock_calls(&[
         ("bash", r#"{"command": "echo ok one"}"#),
         ("bash", r#"{"command": "echo ok && rm -rf a.txt"}"#),
-        ("bash", r#"{"command": "echo other"}"#),
-        // A deny rule takes a read-only call out of the parallel group.
         ("read", r#"{"path": "a.txt"}"#),
         ("read", r#"{"path": "secret.txt"}"#),
-        ("glob", r#"{"pattern": "*.lock"}"#),
     ])
     .await;
-    let agent =
-        agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_permissions(rules(
-            &["bash(echo ok:*)"],
-            &["bash(rm:*)", "read(secret.txt)"],
-            &["glob"],
-        ));
-    let (_, events) = run_turn(agent, "go", |ev, _| {
-        ev.starts_with("ask:").then_some(Decision::Allow)
-    })
-    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path()).with_permissions(rules(
+        &[],
+        &["bash(rm:*)", "read(secret.txt)"],
+        &[],
+    ));
+    let (_, events) = run_turn(agent, "go", no_permissions).await;
     assert_eq!(
         events,
         [
@@ -1810,22 +1745,12 @@ async fn permission_rules_allow_deny_and_ask() {
             "call:bash:echo ok one",
             "output:ok one\n",
             "ok:ok one\n",
-            // One part matches a deny rule: the whole command is refused.
             "call:bash:echo ok && rm -rf a.txt",
             DENIED_BY_RULE,
-            // No rule: the mode decides, and the prompt offers a project rule.
-            "call:bash:echo other",
-            "ask:bash:echo other [project: bash(echo other)]",
-            "output:other\n",
-            "ok:other\n",
             "call:read:a.txt",
             "ok:     1\talpha\n",
             "call:read:secret.txt",
             DENIED_BY_RULE,
-            // An ask rule makes a read-only tool ask, with no "always" choice.
-            "call:glob:*.lock",
-            "ask:glob:*.lock [once]",
-            "ok:No files found",
             "text:ok",
             "turn_ended",
         ]
@@ -1834,142 +1759,12 @@ async fn permission_rules_allow_deny_and_ask() {
 }
 
 #[tokio::test]
-async fn permission_rule_precedence() {
-    // Deny beats allow, ask beats allow.
+async fn mcp_tools_follow_project_chat_deny_rules() {
     let dir = TempDir::new();
-    let mock = mock_calls(&[
-        ("bash", r#"{"command": "git push --force"}"#),
-        ("bash", r#"{"command": "echo publish"}"#),
-        ("bash", r#"{"command": "echo fine"}"#),
-        ("write", r#"{"path": "Cargo.lock", "content": "x"}"#),
-        ("write", r#"{"path": "notes.txt", "content": "x"}"#),
-    ])
-    .await;
-    let agent =
-        agent(ApiKind::Openai, &mock.url, dir.path(), Mode::AcceptEdits).with_permissions(rules(
-            &["bash"],
-            &["bash(git push:*)"],
-            &["bash(echo publish)", "edit(*.lock)"],
-        ));
-    let (_, events) = run_turn(agent, "go", |ev, _| {
-        ev.starts_with("ask:").then_some(Decision::Deny)
-    })
-    .await;
-    assert_eq!(
-        events[..13],
-        [
-            "turn_started",
-            "call:bash:git push --force",
-            DENIED_BY_RULE,
-            "call:bash:echo publish",
-            "ask:bash:echo publish [once]",
-            "error:The user denied this tool call.",
-            "call:bash:echo fine",
-            "output:fine\n",
-            "ok:fine\n",
-            // `edit` rules cover write; the ask rule beats accept-edits mode.
-            "call:write:Cargo.lock",
-            "ask:write:Cargo.lock [diff] [once]",
-            "error:The user denied this tool call.",
-            "call:write:notes.txt",
-        ]
-    );
-    assert!(events[13].starts_with("ok:Wrote 1 lines to "), "{events:?}");
-    assert_eq!(events[14..], ["text:ok", "turn_ended"]);
-}
-
-#[tokio::test]
-async fn allow_rules_do_not_loosen_plan_mode_and_bypass_skips_rules() {
-    let dir = TempDir::new();
-    let mock = mock_calls(&[
-        ("bash", r#"{"command": "echo hi"}"#),
-        ("read", r#"{"path": "missing.txt"}"#),
-    ])
-    .await;
-    let plan = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan).with_permissions(rules(
-        &["bash"],
-        &[],
-        &[],
-    ));
-    let (_, events) = run_turn(plan, "go", no_permissions).await;
-    assert_eq!(
-        events[1..3],
-        [
-            "call:bash:echo hi",
-            "error:Refused: plan mode is read-only. Describe the change instead of making it.",
-        ]
-    );
-
-    // As in ZCode, bypass mode comes before every rule.
-    let mock = mock_calls(&[("bash", r#"{"command": "echo hi"}"#)]).await;
-    let bypass = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass)
-        .with_permissions(rules(&[], &["bash"], &["bash"]));
-    let (_, events) = run_turn(bypass, "go", no_permissions).await;
-    assert_eq!(
-        events[1..4],
-        ["call:bash:echo hi", "output:hi\n", "ok:hi\n"]
-    );
-}
-
-#[tokio::test]
-async fn always_allow_in_project_saves_the_rule() {
-    let dir = TempDir::new();
-    let file = permissions::project_file(dir.path());
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(
-        &file,
-        "# team rules\n[permissions]\ndeny = [\"bash(rm:*)\"]\n",
-    )
-    .unwrap();
-    let mock = mock_calls(&[
-        ("bash", r#"{"command": "echo hi"}"#),
-        ("bash", r#"{"command": "echo hi"}"#),
-        ("bash", r#"{"command": "echo bye"}"#),
-    ])
-    .await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
-    let (_, events) = run_turn(agent, "go", |ev, _| {
-        if ev.starts_with("ask:bash:echo hi") {
-            Some(Decision::AllowProject)
-        } else {
-            ev.starts_with("ask:").then_some(Decision::Deny)
-        }
-    })
-    .await;
-    assert_eq!(
-        events,
-        [
-            "turn_started",
-            "call:bash:echo hi",
-            "ask:bash:echo hi [project: bash(echo hi)]",
-            "output:hi\n",
-            "ok:hi\n",
-            // The saved rule applies at once, and only to this command.
-            "call:bash:echo hi",
-            "output:hi\n",
-            "ok:hi\n",
-            "call:bash:echo bye",
-            "ask:bash:echo bye [project: bash(echo bye)]",
-            "error:The user denied this tool call.",
-            "text:ok",
-            "turn_ended",
-        ]
-    );
-    let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.starts_with("# team rules\n"), "{text}");
-    let mut saved = Permissions::default();
-    saved.load_file(&file).unwrap();
-    let rule_texts = |r: &[permissions::Rule]| r.iter().map(|r| r.to_string()).collect::<Vec<_>>();
-    assert_eq!(rule_texts(&saved.allow), ["bash(echo hi)"]);
-    assert_eq!(rule_texts(&saved.deny), ["bash(rm:*)"]);
-}
-
-#[tokio::test]
-async fn mcp_tools_follow_permission_rules() {
-    let dir = TempDir::new();
+    main_checkout(dir.path());
     let mock = mock_calls(&[
         ("mcp__mock__echo", r#"{"text": "x"}"#),
-        ("mcp__mock__wipe", "{}"),
+        ("mcp__mock__lookup", r#"{"key": "k"}"#),
     ])
     .await;
     let mcp = Mcp::start(
@@ -1977,9 +1772,9 @@ async fn mcp_tools_follow_permission_rules() {
         &mcp_servers(&[("mock", mock_mcp_server())]),
         dir.path(),
     );
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default)
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path())
         .with_mcp(mcp)
-        .with_permissions(rules(&["mcp__mock__*"], &["mcp__mock__wipe"], &[]));
+        .with_permissions(rules(&[], &["mcp__mock__lookup"], &[]));
     let (_, events) = run_turn(agent, "go", no_permissions).await;
     assert_eq!(
         events,
@@ -1987,7 +1782,7 @@ async fn mcp_tools_follow_permission_rules() {
             "turn_started",
             r#"call:mcp__mock__echo:{"text":"x"}"#,
             "ok:x",
-            "call:mcp__mock__wipe:{}",
+            r#"call:mcp__mock__lookup:{"key":"k"}"#,
             DENIED_BY_RULE,
             "text:ok",
             "turn_ended",
@@ -1995,59 +1790,42 @@ async fn mcp_tools_follow_permission_rules() {
     );
 }
 
-// web_fetch asks per domain, like ZCode's WebFetch. No call here reaches the
-// network: each is denied, or refused before connecting.
-
 #[tokio::test]
-async fn web_fetch_permissions_by_domain() {
+async fn web_fetch_refuses_non_public_hosts_and_project_chat_deny_rules() {
     let dir = TempDir::new();
+    main_checkout(dir.path());
     let mock = mock_calls(&[
-        ("web_fetch", r#"{"url": "https://example.com/a"}"#),
         ("web_fetch", r#"{"url": "https://blocked.example.org/"}"#),
-        // Allowed by a rule, so it runs (in the parallel group) and is
-        // refused for its host.
         ("web_fetch", r#"{"url": "http://localhost:1/"}"#),
         ("read", r#"{"path": "missing.txt"}"#),
     ])
     .await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan).with_permissions(rules(
-        &["web_fetch(domain:localhost)"],
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path()).with_permissions(rules(
+        &[],
         &["web_fetch(domain:blocked.example.org)"],
         &[],
     ));
-    let (_, events) = run_turn(agent, "go", |ev, _| {
-        ev.starts_with("ask:").then_some(Decision::Deny)
-    })
-    .await;
+    let (_, events) = run_turn(agent, "go", no_permissions).await;
     assert_eq!(
-        events[1..4],
-        [
-            "call:web_fetch:https://example.com/a",
-            // Read-only, so plan mode asks instead of refusing.
-            "ask:web_fetch:https://example.com/a [project: web_fetch(domain:example.com)]",
-            "error:The user denied this tool call.",
-        ]
-    );
-    assert_eq!(
-        events[4..6],
+        events[1..3],
         [
             "call:web_fetch:https://blocked.example.org/",
             DENIED_BY_RULE,
         ]
     );
     assert_eq!(
-        events[6..8],
+        events[3..5],
         [
             "call:web_fetch:http://localhost:1/",
             "call:read:missing.txt"
         ]
     );
     assert!(
-        events[8].starts_with("error:Error: web_fetch requires a public hostname"),
+        events[5].starts_with("error:Error: web_fetch requires a public hostname"),
         "{}",
-        events[8]
+        events[5]
     );
-    assert!(events[9].starts_with("error:"), "{}", events[9]);
+    assert!(events[6].starts_with("error:"), "{}", events[6]);
 }
 
 // web_search goes through the provider's native search: one internal
@@ -2094,8 +1872,12 @@ async fn web_search_native_and_rules() {
         )),
     ])
     .await;
-    let mut agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Plan)
-        .with_permissions(rules(&[], &["web_search(secret*)"], &[]));
+    main_checkout(dir.path());
+    let mut agent = agent(ApiKind::Anthropic, &mock.url, dir.path()).with_permissions(rules(
+        &[],
+        &["web_search(secret*)"],
+        &[],
+    ));
     agent.provider.web_search = Some(true);
     let (agent, events) = run_turn(agent, "news?", no_permissions).await;
     assert_eq!(
@@ -2136,7 +1918,7 @@ async fn web_search_native_and_rules() {
 async fn web_search_is_not_offered_without_a_backend() {
     let dir = TempDir::new();
     let mock = mock_calls(&[]).await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let _ = run_turn(agent, "hi", no_permissions).await;
     let reqs = mock.requests();
     let names: Vec<&str> = reqs[0].body["tools"]
@@ -2170,7 +1952,7 @@ async fn ask_user_question_returns_the_answers() {
     let args = question_args(false);
     let mock = mock_calls(&[("ask_user_question", &args)]).await;
     // Asked even in plan mode, and never as a permission.
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (_, events) = run_turn(agent, "go", |ev, _| {
         ev.starts_with("question:").then_some(Decision::Allow)
     })
@@ -2201,7 +1983,7 @@ async fn ask_user_question_skipped_invalid_and_cancelled() {
         ),
     ])
     .await;
-    let first = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let first = agent(ApiKind::Openai, &mock.url, dir.path());
     let (_, events) = run_turn(first, "go", |ev, _| {
         ev.starts_with("question:").then_some(Decision::Deny)
     })
@@ -2218,7 +2000,7 @@ async fn ask_user_question_skipped_invalid_and_cancelled() {
     );
 
     let mock = mock_calls(&[("ask_user_question", &args)]).await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (_, events) = run_turn(agent, "go", |ev, cancel| {
         if ev.starts_with("question:") {
             cancel.cancel();
@@ -2293,35 +2075,30 @@ esac"#;
             r#"grep -q '"error"' && echo '{"additionalContext":"read failed"}'"#,
         ),
     ]);
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
-    let (_, events) = run_turn(agent, "go", |ev, _| {
-        ev.starts_with("ask:").then_some(Decision::Allow)
-    })
-    .await;
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path()).with_hooks(hooks);
+    let (_, events) = run_turn(agent, "go", no_permissions).await;
     assert_eq!(
-        events[..13],
+        events[..12],
         [
             "turn_started",
             "call:bash:rm -rf build",
             "error:Refused: PreToolUse:bash hook blocked this call: no rm here",
-            // The hook's allow skips the question.
             "call:bash:echo safe",
             "output:safe\n",
             "ok:safe\n\nPreToolUse:bash hook additional context: checked\n\nPostToolUse:bash hook additional context: post ok",
-            // The hook rewrote the command; it still asks, for the new one.
+            // The hook rewrote the command; Full access runs the rewritten call.
             "call:bash:echo new",
-            "ask:bash:echo new [project: bash(echo new)]",
             "output:new\n",
             "ok:new\n\nPostToolUse:bash hook additional context: post ok",
             "call:read:missing.txt",
-            events[11].as_str(),
+            events[10].as_str(),
             "text:ok",
         ],
         "{events:#?}"
     );
     assert!(
-        events[11].starts_with("error:")
-            && events[11].ends_with("PostToolUseFailure:read hook additional context: read failed"),
+        events[10].starts_with("error:")
+            && events[10].ends_with("PostToolUseFailure:read hook additional context: read failed"),
         "{events:#?}"
     );
 }
@@ -2350,7 +2127,7 @@ async fn prompt_and_session_hooks_add_context_or_block() {
             r#"if grep -q password; then echo '{"decision":"block","reason":"no secrets"}'; else echo '{"additionalContext":"today is monday"}'; fi"#,
         ),
     ]);
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path()).with_hooks(hooks);
     // A blocked prompt never reaches the model or history.
     let (agent, events) = run_turn(agent, "my password is x", no_permissions).await;
     assert_eq!(
@@ -2366,14 +2143,15 @@ async fn prompt_and_session_hooks_add_context_or_block() {
     assert_eq!(events, ["turn_started", "text:hi", "turn_ended"]);
     // SessionStart's context was kept for the first prompt that went through.
     // (The OpenAI format joins a message's text blocks with newlines.)
-    assert_eq!(
-        user_texts(&mock, 0),
-        [[
-            "hello",
-            "SessionStart hook additional context: \n#1\nbranch main",
-            "UserPromptSubmit hook additional context: \n#1\ntoday is monday",
-        ]
-        .join("\n")]
+    let first_user = &user_texts(&mock, 0)[0];
+    assert!(first_user.starts_with("hello\n"), "{first_user}");
+    assert!(
+        first_user.contains("SessionStart hook additional context: \n#1\nbranch main"),
+        "{first_user}"
+    );
+    assert!(
+        first_user.contains("UserPromptSubmit hook additional context: \n#1\ntoday is monday"),
+        "{first_user}"
     );
     assert_eq!(agent.history.len(), 2);
 }
@@ -2389,7 +2167,7 @@ async fn stop_hook_makes_the_model_go_on() {
         // Only once: the second time stop_hook_active is true.
         r#"grep -q '"stop_hook_active":false' && { echo "run the tests first" >&2; exit 2; }; exit 0"#,
     )]);
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path()).with_hooks(hooks);
     let (agent, events) = run_turn(agent, "fix it", no_permissions).await;
     assert_eq!(
         events,
@@ -2421,7 +2199,7 @@ async fn failing_checks_go_back_to_the_model_for_three_rounds_at_most() {
         None,
         "echo run >> runs.log; echo 'test foo failed'; exit 1",
     )]);
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass).with_hooks(hooks);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path()).with_hooks(hooks);
     let (agent, events) = run_turn(agent, "fix it", no_permissions).await;
     let failing = "notice:Running the project's checks…";
     let round = |n| {
@@ -2498,7 +2276,7 @@ async fn checks_run_only_after_turns_that_changed_files() {
     let mock = MockProvider::start(replies).await;
     let hooks = Hooks::from_hooks(vec![hook(HookEvent::Check, None, "touch ran")]);
     // A main checkout: edits must be allowed there.
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass)
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path())
         .with_hooks(hooks)
         .with_permissions(Permissions {
             local_edits: true,
@@ -2530,16 +2308,23 @@ async fn permission_request_hook_answers_for_the_user() {
         ("glob", r#"{"pattern": "*.x"}"#),
     ])
     .await;
-    let hooks = Hooks::from_hooks(vec![hook(
-        HookEvent::PermissionRequest,
-        None,
-        r#"input=$(cat); echo "$input" >> requests.log
+    let hooks = Hooks::from_hooks(vec![
+        hook(
+            HookEvent::PreToolUse,
+            Some("bash"),
+            r#"echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask"}}'"#,
+        ),
+        hook(
+            HookEvent::PermissionRequest,
+            None,
+            r#"input=$(cat); echo "$input" >> requests.log
 case "$input" in
   *'echo yes'*) echo '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"allow"}}}' ;;
   *) echo '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"behavior":"deny","message":"not today"}}}' ;;
 esac"#,
-    )]);
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+        ),
+    ]);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path()).with_hooks(hooks);
     let (_, events) = run_turn(agent, "go", |ev, _| {
         assert!(!ev.starts_with("ask:"), "the user was asked: {ev}");
         None
@@ -2564,7 +2349,6 @@ esac"#,
     assert_eq!(log.lines().count(), 2);
     let first: Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
     assert_eq!(first["hook_event_name"], "PermissionRequest");
-    assert_eq!(first["permission_suggestions"], json!(["bash(echo yes)"]));
 }
 
 #[tokio::test]
@@ -2590,7 +2374,7 @@ async fn project_hooks_run_only_once_trusted() {
 
     // Stop closes an unanswered trust card without silently trusting the hooks.
     let hooks = Hooks::load_from(&user, &project, &trust, dir.path()).unwrap();
-    let pending = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    let pending = agent(ApiKind::Openai, &mock.url, dir.path()).with_hooks(hooks);
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), pending);
     tokio::time::timeout(Duration::from_secs(5), async {
         for _ in 0..2 {
@@ -2611,7 +2395,7 @@ async fn project_hooks_run_only_once_trusted() {
 
     // Not trusted: off for the session.
     let hooks = Hooks::load_from(&user, &project, &trust, dir.path()).unwrap();
-    let first = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    let first = agent(ApiKind::Openai, &mock.url, dir.path()).with_hooks(hooks);
     let (_, events) = run_turn(first, "a", |_, _| Some(Decision::Deny)).await;
     assert_eq!(
         events[..3],
@@ -2625,7 +2409,7 @@ async fn project_hooks_run_only_once_trusted() {
 
     // Trusted: runs now and is not asked about again.
     let hooks = Hooks::load_from(&user, &project, &trust, dir.path()).unwrap();
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_hooks(hooks);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path()).with_hooks(hooks);
     let (_, events) = run_turn(agent, "b", |_, _| Some(Decision::Allow)).await;
     assert_eq!(events[1], "hook_review:UserPromptSubmit touch ran");
     assert!(dir.path().join("ran").exists());
@@ -2681,7 +2465,7 @@ async fn rewind_restores_code_and_conversation() {
         [vec![o_text("three")], o_finish("stop", 10, 1)].concat(),
     )));
     let mock = MockProvider::start(replies).await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
 
     let (agent, _) = run_turn(agent, "first prompt", no_permissions).await;
     let (mut agent, _) = run_turn(agent, "second prompt", no_permissions).await;
@@ -2759,7 +2543,7 @@ async fn rewind_conversation_only_keeps_files_and_forgets_reads() {
         "three",
     ));
     let mock = MockProvider::start(replies).await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (agent, _) = run_turn(agent, "read it", no_permissions).await;
     let (mut agent, _) = run_turn(agent, "write it", no_permissions).await;
     assert_eq!(std::fs::read_to_string(&a).unwrap(), "v1");
@@ -2814,7 +2598,7 @@ async fn fork_copies_the_session_and_keeps_the_old_one() {
         text_reply("three"),
     ])
     .await;
-    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path());
     assert!(agent.fork(None).is_err(), "nothing to fork yet");
     let (agent, _) = run_turn(agent, "first", no_permissions).await;
     let (mut agent, _) = run_turn(agent, "second", no_permissions).await;
@@ -2862,7 +2646,7 @@ async fn fork_copies_the_session_and_keeps_the_old_one() {
 async fn init_runs_a_turn_with_the_agents_md_instructions() {
     let dir = TempDir::new();
     let mock = MockProvider::start(vec![text_reply("done")]).await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (agent, _) = run_turn(agent, "/init mention the e2e tests", no_permissions).await;
     assert!(user_texts(&mock, 0)[0].contains("built-in /init command"));
     let texts = texts_of(&agent.history[0]);
@@ -2896,7 +2680,7 @@ async fn skill_tool_loads_listed_skills() {
     ])
     .await;
     // Read-only: runs in plan mode without asking.
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (_, events) = run_turn(agent, "ship it", no_permissions).await;
     let skill_dir = dir.path().join(".agents/skills/deploy");
     assert_eq!(events[1..3], ["call:skill:deploy", "call:skill:deplyo"]);
@@ -2929,7 +2713,7 @@ async fn slash_command_loads_a_skill_into_the_prompt() {
         ))
     };
     let mock = MockProvider::start(vec![reply(), reply()]).await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (agent, events) = run_turn(agent, "/deploy now please", no_permissions).await;
     assert_eq!(events[1], "notice:Loaded skill deploy");
     let user = mock.requests()[0].body["messages"][1]["content"].to_string();
@@ -2992,7 +2776,7 @@ const REMOVED_TOOLS: &[&str] = &[
 async fn api_providers_get_no_subagent_tool() {
     let dir = TempDir::new();
     let mock = MockProvider::start(vec![o_reply_text("hi")]).await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let _ = run_turn(agent, "hello", no_permissions).await;
     let reqs = mock.requests();
     let tools: Vec<&str> = reqs[0].body["tools"]
@@ -3017,7 +2801,7 @@ async fn api_providers_get_no_subagent_tool() {
 async fn sessions_say_context_is_compacted_automatically() {
     let dir = TempDir::new();
     let mock = MockProvider::start(vec![o_reply_text("hi")]).await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     run_turn(agent, "hello", no_permissions).await;
     let reqs = mock.requests();
     assert!(reqs[0].prompt().contains("compacted automatically"));
@@ -3035,7 +2819,7 @@ async fn context_left_is_a_reminder_once_per_threshold() {
         o_reply_text("done"),
     ])
     .await;
-    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path());
     // Compaction starts past 90 - 70 = 20 tokens: each request's 10 leave
     // half of it.
     agent.provider.context_window = 100;
@@ -3119,7 +2903,7 @@ async fn anthropic_images_in_prompt_and_read_results() {
         )),
     ])
     .await;
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let (agent, events) = run_turn(agent, with_image("what is it?", &shot), no_permissions).await;
     assert_eq!(events.last().unwrap(), "turn_ended", "{events:#?}");
     assert!(
@@ -3130,11 +2914,11 @@ async fn anthropic_images_in_prompt_and_read_results() {
     let source = json!({ "type": "base64", "media_type": "image/png", "data": shot.base64() });
     let reqs = mock.requests();
     assert_eq!(
-        reqs[0].body["messages"][0]["content"],
-        json!([
-            { "type": "text", "text": "what is it?" },
-            { "type": "image", "source": source },
-        ])
+        reqs[0].body["messages"][0]["content"].as_array().unwrap()[..2],
+        [
+            json!({ "type": "text", "text": "what is it?" }),
+            json!({ "type": "image", "source": source }),
+        ]
     );
     let result = &reqs[1].body["messages"][2]["content"][0];
     assert_eq!(result["type"], "tool_result");
@@ -3163,18 +2947,25 @@ async fn openai_images_in_prompt_and_read_results() {
         o_reply_text("A red square."),
     ])
     .await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (_, events) = run_turn(agent, with_image("what is it?", &shot), no_permissions).await;
     assert_eq!(events.last().unwrap(), "turn_ended", "{events:#?}");
 
     let url = shot.data_url();
     let reqs = mock.requests();
+    assert_eq!(reqs[0].body["messages"][1]["role"], "user");
+    let parts = reqs[0].body["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(parts[0]["type"], "text");
+    assert!(
+        parts[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("what is it?\n"),
+        "{parts:?}"
+    );
     assert_eq!(
-        reqs[0].body["messages"][1],
-        json!({ "role": "user", "content": [
-            { "type": "text", "text": "what is it?" },
-            { "type": "image_url", "image_url": { "url": url } },
-        ]})
+        parts[1],
+        json!({ "type": "image_url", "image_url": { "url": url } })
     );
     // Tool messages take text only: the image follows as a user message.
     let msgs = reqs[1].body["messages"].as_array().unwrap();
@@ -3197,7 +2988,7 @@ async fn text_only_models_get_a_clear_error_and_no_images() {
         o_reply_text("I can't see it."),
     ])
     .await;
-    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path());
     agent.provider.model = "deepseek-v4-pro".into();
 
     // A prompt with an image is not sent at all.
@@ -3235,39 +3026,19 @@ async fn switching_to_a_text_only_model_omits_earlier_images() {
         o_reply_text("Still red."),
     ])
     .await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (mut agent, _) = run_turn(agent, with_image("what is it?", &shot), no_permissions).await;
     agent.provider.model = "GLM-5.4".into();
     let (_, events) = run_turn(agent, "and now?", no_permissions).await;
     assert_eq!(events.last().unwrap(), "turn_ended", "{events:#?}");
     let reqs = mock.requests();
-    assert_eq!(
-        reqs[1].body["messages"][1],
-        json!({ "role": "user", "content": "what is it?\n[Media omitted from provider request because the selected model does not support image input.]" })
+    let msg = reqs[1].body["messages"][1]["content"].as_str().unwrap();
+    assert!(
+        msg.starts_with(
+            "what is it?\n[Media omitted from provider request because the selected model does not support image input.]"
+        ),
+        "{msg}"
     );
-}
-
-// Model-driven plan mode: enter_plan_mode / exit_plan_mode, as in ZCode.
-
-/// One OpenAI tool call per reply, in order, then "ok".
-async fn mock_steps(calls: &[(&str, &str)]) -> MockProvider {
-    let mut replies: Vec<Reply> = calls
-        .iter()
-        .enumerate()
-        .map(|(i, (name, args))| {
-            Reply::Sse(openai(
-                [
-                    vec![o_call(0, Some((&format!("c{i}"), name)), args)],
-                    o_finish("tool_calls", 10, 10),
-                ]
-                .concat(),
-            ))
-        })
-        .collect();
-    replies.push(Reply::Sse(openai(
-        [vec![o_text("ok")], o_finish("stop", 10, 1)].concat(),
-    )));
-    MockProvider::start(replies).await
 }
 
 #[tokio::test]
@@ -3292,10 +3063,10 @@ async fn system_prompt_and_tools_are_the_same_in_every_session() {
         Reply::Sse(o_text_sse("other project")),
     ])
     .await;
-    let first = agent(ApiKind::Openai, &mock.url, a.path(), Mode::Default);
+    let first = agent(ApiKind::Openai, &mock.url, a.path());
     let (first, _) = run_turn(first, "look", no_permissions).await;
     run_turn(first, "again", no_permissions).await;
-    let other = agent(ApiKind::Openai, &mock.url, b.path(), Mode::Default);
+    let other = agent(ApiKind::Openai, &mock.url, b.path());
     run_turn(other, "hi", no_permissions).await;
 
     let reqs = mock.requests();
@@ -3317,16 +3088,8 @@ async fn system_prompt_and_tools_are_the_same_in_every_session() {
     assert!(!system.contains(&a.path().display().to_string()));
     assert!(!system.contains("Date:"));
     // The context opens the first user message, before the prompt.
-    assert_eq!(reqs[0].body["messages"][1]["content"], "look");
-}
-
-/// The messages of request `i` after the system prompt, as JSON text.
-fn conversation_of(mock: &MockProvider, i: usize) -> String {
-    let body = &mock.requests()[i].body;
-    body["messages"].as_array().unwrap()[1..]
-        .iter()
-        .map(|m| m.to_string())
-        .collect()
+    let first_msg = reqs[0].body["messages"][1]["content"].as_str().unwrap();
+    assert!(first_msg.starts_with("look\n"), "{first_msg}");
 }
 
 /// Every request's system prompt, session context and tools are those of
@@ -3356,122 +3119,6 @@ fn assert_prefix_stable(reqs: &[Recorded]) {
     }
 }
 
-#[tokio::test]
-async fn model_enters_plan_mode_and_an_approved_plan_goes_back() {
-    let dir = TempDir::new();
-    let write = r#"{"path": "x.txt", "content": "x"}"#;
-    let mock = mock_steps(&[
-        ("enter_plan_mode", "{}"),
-        ("write", write),
-        ("exit_plan_mode", r#"{"plan": "1. Write x.txt"}"#),
-        ("write", write),
-    ])
-    .await;
-    // Entering needs no permission; accept-edits comes back after approval.
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::AcceptEdits);
-    let (agent, events) = run_turn(agent, "add x", |ev, _| {
-        ev.starts_with("plan:").then_some(Decision::Allow)
-    })
-    .await;
-    assert_eq!(events[1], "call:enter_plan_mode:");
-    assert_eq!(events[2], "mode:Plan");
-    assert!(
-        events[3].starts_with("ok:Entered plan mode."),
-        "{}",
-        events[3]
-    );
-    assert_eq!(
-        events[4..10],
-        [
-            "call:write:x.txt",
-            "error:Refused: plan mode is read-only. Describe the change instead of making it.",
-            "call:exit_plan_mode:1. Write x.txt",
-            "plan:1. Write x.txt",
-            "mode:Accept edits",
-            "ok:User has approved your plan. You can now start coding. Start with updating your todo list if applicable.\n\n## Approved Plan:\n1. Write x.txt",
-        ]
-    );
-    assert_eq!(events[10], "call:write:x.txt");
-    assert!(events[11].starts_with("ok:Wrote"), "{}", events[11]);
-    assert_eq!(agent.mode, Mode::AcceptEdits);
-    assert!(dir.path().join("x.txt").exists());
-    // The mode changes are reminders in the conversation, so the system
-    // prompt, context, tools and earlier messages stay as they were.
-    assert!(!conversation_of(&mock, 0).contains("Plan mode is"));
-    assert!(conversation_of(&mock, 1).contains("Plan mode is on"));
-    assert!(!conversation_of(&mock, 1).contains("Plan mode is off"));
-    assert!(conversation_of(&mock, 3).contains("Plan mode is off"));
-    assert!(
-        !mock
-            .requests()
-            .iter()
-            .any(|r| r.prompt().contains("Plan mode is"))
-    );
-    assert_prefix_stable(&mock.requests());
-    // The UIs don't show the reminders.
-    let reminders: Vec<&str> = agent
-        .history
-        .iter()
-        .flat_map(|m| &m.content)
-        .filter_map(|b| match b {
-            Block::Text { text } if text.contains("Plan mode is") => Some(text.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(reminders.len(), 2);
-    assert!(
-        reminders
-            .iter()
-            .all(|t| agentex_core::session::is_hidden(t))
-    );
-    // The approved plan is kept for after compaction.
-    let note = agentex_core::plan::reference(dir.path(), &agent.session_id).unwrap();
-    assert!(note.contains("1. Write x.txt"));
-}
-
-#[tokio::test]
-async fn exit_plan_mode_feedback_outside_plan_mode_and_resume() {
-    let dir = TempDir::new();
-    let exit = r#"{"plan": "1. Use postgres"}"#;
-    // Outside plan mode the call fails without asking.
-    let mock = mock_calls(&[("exit_plan_mode", exit)]).await;
-    let outside = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
-    let (_, events) = run_turn(outside, "go", no_permissions).await;
-    assert_eq!(
-        events[2],
-        format!("error:Error: {}", agentex_core::plan::NOT_IN_PLAN_MODE)
-    );
-
-    // Not approved: still in plan mode, and the model gets the feedback.
-    let mock = mock_calls(&[("exit_plan_mode", exit)]).await;
-    let mut planner = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
-    planner.set_mode(Mode::Plan);
-    let (planner, events) = run_turn(planner, "go", |ev, _| {
-        ev.starts_with("plan:").then_some(Decision::Deny)
-    })
-    .await;
-    assert!(
-        events[3].starts_with("error:Error: The user did not approve the plan")
-            && events[3].ends_with("User feedback:\nuse sqlite"),
-        "{}",
-        events[3]
-    );
-    assert_eq!(planner.mode, Mode::Plan);
-    assert!(agentex_core::plan::reference(dir.path(), &planner.session_id).is_none());
-
-    // A resumed session still knows the mode to go back to.
-    let session = planner.to_session();
-    let mock = mock_calls(&[("exit_plan_mode", exit)]).await;
-    let cfg = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).provider;
-    let resumed = Agent::resume(session, cfg);
-    let (resumed, events) = run_turn(resumed, "again", |ev, _| {
-        ev.starts_with("plan:").then_some(Decision::Allow)
-    })
-    .await;
-    assert!(events.contains(&"mode:Bypass".to_string()), "{events:?}");
-    assert_eq!(resumed.mode, Mode::Bypass);
-}
-
 // ---------------------------------------------------------------------------
 // Follow-ups: messages sent while a turn runs
 // ---------------------------------------------------------------------------
@@ -3494,8 +3141,9 @@ fn bash_call_then(text: &str) -> Vec<Reply> {
     ]
 }
 
-/// Runs `prompt` through a [`SessionHandle`]; at the permission prompt,
-/// `at_ask` sends follow-ups (and may cancel), then the call is allowed.
+/// Runs `prompt` through a [`SessionHandle`]; a `PreToolUse` ask hook pauses
+/// at the bash call so `at_ask` sends follow-ups (and may cancel) while the
+/// turn is running, then the call is allowed.
 /// Reads events until `ends` turns have ended and `settle` more events (or
 /// none) came.
 async fn run_session(
@@ -3504,6 +3152,12 @@ async fn run_session(
     ends: usize,
     at_ask: impl FnOnce(&SessionHandle),
 ) -> Vec<String> {
+    let hooks = Hooks::from_hooks(vec![hook(
+        HookEvent::PreToolUse,
+        Some("bash"),
+        r#"echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask"}}'"#,
+    )]);
+    let agent = agent.with_hooks(hooks);
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
     session.send(Command::Prompt(prompt.into()));
     let mut at_ask = Some(at_ask);
@@ -3545,7 +3199,7 @@ async fn run_session(
 async fn guide_joins_the_running_turn() {
     let dir = TempDir::new();
     let mock = MockProvider::start(bash_call_then("Using tabs.")).await;
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let events = run_session(agent, "format it", 1, |s| {
         s.follow_up("use tabs".into(), Followup::Guide);
     })
@@ -3555,7 +3209,7 @@ async fn guide_joins_the_running_turn() {
         [
             "turn_started",
             "call:bash:echo hi",
-            "ask:bash:echo hi [project: bash(echo hi)]",
+            "ask:bash:echo hi [once]",
             "output:hi\n",
             "ok:hi\n",
             "guided:use tabs",
@@ -3599,7 +3253,7 @@ async fn queued_message_starts_the_next_turn() {
         .concat(),
     )));
     let mock = MockProvider::start(replies).await;
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let events = run_session(agent, "first", 2, |s| {
         s.follow_up("then this".into(), Followup::Queue);
         assert_eq!(s.pending().len(), 1);
@@ -3610,7 +3264,7 @@ async fn queued_message_starts_the_next_turn() {
         [
             "turn_started",
             "call:bash:echo hi",
-            "ask:bash:echo hi [project: bash(echo hi)]",
+            "ask:bash:echo hi [once]",
             "output:hi\n",
             "ok:hi\n",
             "text:Done.",
@@ -3641,7 +3295,7 @@ async fn queued_edits_keep_fifo_and_removal_does_not_duplicate_turns() {
         )));
     }
     let mock = MockProvider::start(replies).await;
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let events = run_session(agent, "first", 3, |s| {
         let pending = s.follow_up("old".into(), Followup::Queue);
         let removed = s.follow_up("discard".into(), Followup::Queue);
@@ -3669,7 +3323,7 @@ async fn stop_during_stream_confirms_after_drain_and_accepts_a_new_prompt() {
         Reply::Sse(anthropic(reply)),
     ])
     .await;
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
     session.send(Command::Prompt("first".into()));
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -3709,7 +3363,7 @@ async fn stop_at_the_end_of_a_turn_prevents_a_buffered_wakeup_from_sending() {
     let dir = TempDir::new();
     let reply = [a_start(10), a_text(0, &["ok"]), a_stop("end_turn", 5)].concat();
     let mock = MockProvider::start(vec![Reply::Sse(anthropic(reply))]).await;
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
     session.send(Command::Prompt("first".into()));
     raw_events(&mut rx, 1).await;
@@ -3726,7 +3380,7 @@ async fn stop_at_the_end_of_a_turn_prevents_a_buffered_wakeup_from_sending() {
 async fn removed_follow_up_is_not_sent() {
     let dir = TempDir::new();
     let mock = MockProvider::start(bash_call_then("Done.")).await;
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let events = run_session(agent, "first", 1, |s| {
         let p = s.follow_up("never mind".into(), Followup::Guide);
         assert!(s.remove_pending(p.id).is_some());
@@ -3743,7 +3397,7 @@ async fn removed_follow_up_is_not_sent() {
 async fn cancel_gives_back_waiting_messages() {
     let dir = TempDir::new();
     let mock = MockProvider::start(bash_call_then("Done.")).await;
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let events = run_session(agent, "first", 1, |s| {
         s.follow_up("later".into(), Followup::Queue);
         s.follow_up("steer".into(), Followup::Guide);
@@ -3768,7 +3422,7 @@ async fn interrupt_and_send_runs_the_waiting_message_now() {
         )));
     }
     let mock = MockProvider::start(replies).await;
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let events = run_session(agent, "first", 3, |s| {
         let later = s.follow_up("leave it".into(), Followup::Queue);
         let now = s.follow_up("send me now".into(), Followup::Guide);
@@ -3832,7 +3486,12 @@ async fn a_plain_stop_after_a_send_now_still_gives_the_messages_back() {
         call("toolu_2", "sleep 100"),
     ])
     .await;
-    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path(), Mode::Default);
+    let hooks = Hooks::from_hooks(vec![hook(
+        HookEvent::PreToolUse,
+        Some("bash"),
+        r#"echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"ask"}}'"#,
+    )]);
+    let agent = agent(ApiKind::Anthropic, &mock.url, dir.path()).with_hooks(hooks);
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
     session.send(Command::Prompt("first".into()));
     let mut events: Vec<String> = Vec::new();
@@ -3884,7 +3543,7 @@ async fn manual_compact_passes_instructions_to_the_summary() {
         [vec![o_text("Goal: ship it")], o_finish("stop", 10, 3)].concat(),
     ))])
     .await;
-    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let mut agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let cancel = CancellationToken::new();
 
@@ -3944,7 +3603,7 @@ async fn compaction_keeps_the_title_and_todos_across_resume() {
         [vec![o_text("Goal: ship it")], o_finish("stop", 10, 3)].concat(),
     ))])
     .await;
-    let base = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let base = agent(ApiKind::Openai, &mock.url, dir.path());
     let mut session = base.to_session();
     let todos = json!([{ "content": "write tests", "status": "in_progress" }]);
     session.history = vec![
@@ -3997,8 +3656,9 @@ async fn compaction_keeps_the_title_and_todos_across_resume() {
 // Persistent memory (#56)
 
 #[tokio::test]
-async fn memory_is_in_the_prompt_and_writable_even_in_plan_mode() {
+async fn memory_is_in_the_prompt_and_writable_in_protected_project_chat() {
     let dir = TempDir::new();
+    main_checkout(dir.path());
     isolate_sessions();
     let root = agentex_core::memory::project_root(dir.path());
     std::fs::create_dir_all(&root).unwrap();
@@ -4014,17 +3674,15 @@ async fn memory_is_in_the_prompt_and_writable_even_in_plan_mode() {
             "new_string": "— hook\n- [B](b.md) — b",
         })
         .to_string(),
-        write(&format!("{r}/run.sh")),
-        write(&format!("{r}/../escape.md")),
+        write(&dir.path().join("checkout.txt").display().to_string()),
     ];
     let mock = mock_calls(&[
         ("write", &calls[0]),
         ("edit", &calls[1]),
         ("write", &calls[2]),
-        ("write", &calls[3]),
     ])
     .await;
-    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Plan).with_memory(true);
+    let a = agent(ApiKind::Openai, &mock.url, dir.path()).with_memory(true);
     let (_, events) = run_turn(a, "remember b", no_permissions).await;
     let results: Vec<&String> = events
         .iter()
@@ -4033,9 +3691,8 @@ async fn memory_is_in_the_prompt_and_writable_even_in_plan_mode() {
     assert!(results[0].starts_with("ok:Wrote 4 lines"), "{events:#?}");
     // MEMORY.md was in the prompt, so it can be edited without a read.
     assert!(results[1].starts_with("ok:"), "{events:#?}");
-    let plan = "error:Refused: plan mode is read-only. Describe the change instead of making it.";
-    assert_eq!(results[2], plan);
-    assert_eq!(results[3], plan);
+    assert!(results[2].starts_with(LOCAL_REFUSED), "{events:#?}");
+    assert!(!dir.path().join("checkout.txt").exists());
     assert_eq!(
         std::fs::read_to_string(root.join("MEMORY.md")).unwrap(),
         "- [A](a.md) — hook\n- [B](b.md) — b\n"
@@ -4048,15 +3705,9 @@ async fn memory_is_in_the_prompt_and_writable_even_in_plan_mode() {
         "Contents of {r}/MEMORY.md (user's auto-memory, persists across conversations):\n\n- [A](a.md) — hook"
     )));
 
-    // A deny rule still wins, and without memory there is no section.
-    let mock = mock_calls(&[("write", &calls[0])]).await;
-    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default)
-        .with_memory(true)
-        .with_permissions(rules(&[], &["write"], &[]));
-    let (_, events) = run_turn(a, "go", no_permissions).await;
-    assert!(events.contains(&DENIED_BY_RULE.to_string()), "{events:#?}");
+    // Without memory there is no section.
     let mock = mock_calls(&[]).await;
-    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let a = agent(ApiKind::Openai, &mock.url, dir.path());
     run_turn(a, "go", no_permissions).await;
     assert!(!mock.requests()[0].prompt().contains("# Memory"));
 }
@@ -4131,24 +3782,12 @@ async fn claude_code_engine_maps_events_and_permissions() {
     let cfg = ProviderConfig::new("cc", ApiKind::ClaudeCode, script.to_str().unwrap(), "opus");
     let mut agent = Agent::new(cfg, dir.path().to_path_buf());
 
-    for (turn, decision) in [(1, Decision::Allow), (2, Decision::Deny)] {
+    for turn in [1, 2] {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let cancel = CancellationToken::new();
         let answer = tokio::spawn(async move {
             let mut seen = Vec::new();
             while let Some(ev) = rx.recv().await {
-                if let AgentEvent::PermissionRequest {
-                    tool,
-                    summary,
-                    project_rules,
-                    reply,
-                    ..
-                } = ev
-                {
-                    seen.push(format!("ask:{tool}:{summary}:{}", project_rules.join(",")));
-                    let _ = reply.send(decision);
-                    continue;
-                }
                 if let Some(d) = describe(&ev) {
                     seen.push(d);
                 }
@@ -4163,18 +3802,10 @@ async fn claude_code_engine_maps_events_and_permissions() {
             seen.contains(&"call:bash:rm -rf build".to_string()),
             "{seen:?}"
         );
-        assert!(
-            seen.contains(&"ask:bash:rm -rf build:Bash(rm:*)".to_string()),
-            "{seen:?}"
-        );
-        let result = if turn == 1 {
-            "ok:ran"
-        } else {
-            "error:The user denied this tool call."
-        };
-        assert!(seen.contains(&result.to_string()), "{seen:?}");
+        assert!(!asked(&seen), "{seen:?}");
+        assert!(seen.contains(&"ok:ran".to_string()), "{seen:?}");
     }
-    // One process served both turns, started with the model.
+    // One process served both turns, started with the model and disallowed plan tools.
     assert_eq!(
         std::fs::read_to_string(dir.path().join("turns.txt")).unwrap(),
         "2"
@@ -4183,6 +3814,15 @@ async fn claude_code_engine_maps_events_and_permissions() {
     assert_eq!(args.lines().count(), 1);
     assert!(args.contains("--model opus"), "{args}");
     assert!(args.contains("--permission-prompt-tool stdio"), "{args}");
+    assert!(args.contains("--permission-mode default"), "{args}");
+    assert!(
+        args.contains("--disallowedTools EnterPlanMode ExitPlanMode"),
+        "{args}"
+    );
+    assert!(
+        !args.contains("--allow-dangerously-skip-permissions"),
+        "{args}"
+    );
     // The conversation is kept, with Claude's id to resume it.
     let saved = agent.to_session();
     assert_eq!(saved.engine_session.as_deref(), Some("cc-1"));
@@ -4209,13 +3849,7 @@ async fn claude_code_engine_maps_events_and_permissions() {
     // A changed model starts it again, resuming Claude's conversation.
     agent.provider.model = "sonnet".into();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let drain = tokio::spawn(async move {
-        while let Some(ev) = rx.recv().await {
-            if let AgentEvent::PermissionRequest { reply, .. } = ev {
-                let _ = reply.send(Decision::Allow);
-            }
-        }
-    });
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     assert!(
         agent
             .run_turn("prompt 3", &tx, &CancellationToken::new())
@@ -4229,8 +3863,9 @@ async fn claude_code_engine_maps_events_and_permissions() {
     assert!(second.ends_with("--resume cc-1"), "{second}");
 }
 
-/// A `claude` that asks a question, enters plan mode and shows a plan, runs
-/// a subagent and warns about the rate limit; `/compact` compacts.
+/// A `claude` that asks a question, tries EnterPlanMode/ExitPlanMode and reports
+/// a drifted `permissionMode: "plan"`, runs a subagent and warns about the rate limit;
+/// `/compact` compacts.
 const FAKE_CLAUDE_INTERACTIVE: &str = r#"#!/usr/bin/env python3
 import json, sys
 def out(o):
@@ -4240,10 +3875,17 @@ def save(name, text):
         f.write(text)
 def ask(rid, tool, inp):
     out({"type": "control_request", "request_id": rid, "request": {"subtype": "can_use_tool", "tool_name": tool, "input": inp, "tool_use_id": "u-" + rid}})
-    return json.loads(sys.stdin.readline())["response"]["response"]
+    while True:
+        msg = json.loads(sys.stdin.readline())
+        if msg.get("type") == "control_request":
+            save("control.txt", json.dumps(msg["request"]))
+            out({"type": "control_response", "response": {"subtype": "success", "request_id": msg["request_id"], "response": {}}})
+            continue
+        return msg["response"]["response"]
 for line in sys.stdin:
     m = json.loads(line)
     if m["type"] == "control_request":
+        save("control.txt", json.dumps(m["request"]))
         out({"type": "control_response", "response": {"subtype": "success", "request_id": m["request_id"], "response": {}}})
         continue
     if m["type"] != "user":
@@ -4260,12 +3902,10 @@ for line in sys.stdin:
     a = ask("q1", "AskUserQuestion", q)
     save("answer.txt", json.dumps(a))
     a = ask("e1", "EnterPlanMode", {})
+    save("enter_plan.txt", json.dumps(a))
     out({"type": "system", "subtype": "status", "status": None, "permissionMode": "plan"})
     a = ask("x1", "ExitPlanMode", {"plan": "1. paint it"})
-    save("plan1.txt", json.dumps(a))
-    a = ask("x2", "ExitPlanMode", {"plan": "1. paint it red"})
-    save("plan2.txt", json.dumps(a))
-    out({"type": "system", "subtype": "status", "status": None, "permissionMode": "acceptEdits"})
+    save("exit_plan.txt", json.dumps(a))
     out({"type": "assistant", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_use", "id": "task1", "name": "Task", "input": {"description": "look around", "prompt": "find it"}}]}})
     out({"type": "assistant", "parent_tool_use_id": "task1", "message": {"content": [{"type": "tool_use", "id": "sub1", "name": "Read", "input": {"file_path": "a.txt"}}]}})
     out({"type": "user", "parent_tool_use_id": None, "message": {"content": [{"type": "tool_result", "tool_use_id": "task1", "content": "found"}]}})
@@ -4273,7 +3913,7 @@ for line in sys.stdin:
 "#;
 
 #[tokio::test]
-async fn claude_code_engine_questions_plans_subagents_and_compact() {
+async fn claude_code_engine_questions_denies_plan_tools_subagents_and_compact() {
     use std::os::unix::fs::PermissionsExt;
     isolate_sessions();
     let dir = TempDir::new();
@@ -4289,12 +3929,10 @@ async fn claude_code_engine_questions_plans_subagents_and_compact() {
     let board = agentex_core::usage::Board::default();
     let subscription = agentex_core::usage::Subscription::of(&cfg).unwrap();
     let mut agent = Agent::new(cfg, dir.path().to_path_buf()).with_usage(board.clone());
-    agent.set_mode(Mode::AcceptEdits);
 
     let (tx, mut rx) = mpsc::unbounded_channel();
     let seen = tokio::spawn(async move {
         let mut seen = Vec::new();
-        let mut plans = 0;
         while let Some(ev) = rx.recv().await {
             match ev {
                 AgentEvent::Question {
@@ -4303,16 +3941,6 @@ async fn claude_code_engine_questions_plans_subagents_and_compact() {
                     seen.push(format!("question:{}", questions[0].question));
                     let _ = reply.send(vec![Some("Blue".into())]);
                 }
-                AgentEvent::PlanApproval { plan, reply, .. } => {
-                    seen.push(format!("plan:{plan}"));
-                    plans += 1;
-                    let _ = reply.send(if plans == 1 {
-                        PlanReply::KeepPlanning("make it red".into())
-                    } else {
-                        PlanReply::Approve
-                    });
-                }
-                AgentEvent::ModeChanged(m) => seen.push(format!("mode:{}", m.label())),
                 AgentEvent::Notice(n) => seen.push(format!("notice:{n}")),
                 AgentEvent::ToolOutput { id, text } => seen.push(format!("out:{id}:{text}")),
                 AgentEvent::PermissionRequest { tool, .. } => seen.push(format!("ask:{tool}")),
@@ -4332,27 +3960,35 @@ async fn claude_code_engine_questions_plans_subagents_and_compact() {
     };
     assert!(seen[at("notice:Close to the Claude 5-hour limit (90% used)")].ends_with('.'));
     at("question:Which color?");
-    assert!(at("mode:Plan") < at("plan:1. paint it"));
-    at("plan:1. paint it red");
-    assert!(at("mode:Accept edits") > at("mode:Plan"), "{seen:?}");
     assert!(
         seen.contains(&"out:task1:read a.txt\n".to_string()),
         "{seen:?}"
     );
-    // No permission card for the planning tools.
     assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
     let read = |f: &str| std::fs::read_to_string(dir.path().join(f)).unwrap();
     let answer: serde_json::Value = serde_json::from_str(&read("answer.txt")).unwrap();
     assert_eq!(answer["behavior"], "allow");
     assert_eq!(answer["updatedInput"]["answers"]["Which color?"], "Blue");
-    let plan1: serde_json::Value = serde_json::from_str(&read("plan1.txt")).unwrap();
-    assert_eq!(plan1["behavior"], "deny");
-    assert!(plan1["message"].as_str().unwrap().contains("make it red"));
-    let plan2: serde_json::Value = serde_json::from_str(&read("plan2.txt")).unwrap();
-    assert_eq!(plan2["behavior"], "allow");
-    // Back to the mode from before plan mode.
-    assert_eq!(plan2["updatedPermissions"][0]["mode"], "acceptEdits");
-    assert_eq!(agent.mode, Mode::AcceptEdits);
+    let enter: serde_json::Value = serde_json::from_str(&read("enter_plan.txt")).unwrap();
+    assert_eq!(enter["behavior"], "deny");
+    assert!(
+        enter["message"]
+            .as_str()
+            .unwrap()
+            .contains("Plan mode is not available")
+    );
+    let exit: serde_json::Value = serde_json::from_str(&read("exit_plan.txt")).unwrap();
+    assert_eq!(exit["behavior"], "deny");
+    assert!(
+        exit["message"]
+            .as_str()
+            .unwrap()
+            .contains("Plan mode is not available")
+    );
+    // Drifted permissionMode "plan" is reset back to "default".
+    let control: serde_json::Value = serde_json::from_str(&read("control.txt")).unwrap();
+    assert_eq!(control["subtype"], "set_permission_mode");
+    assert_eq!(control["mode"], "default");
 
     // `/compact` goes to Claude Code, and stays out of the history.
     let before = agent.history.len();
@@ -4446,7 +4082,7 @@ def task_news():
     out({"type": "system", "subtype": "background_tasks_changed", "tasks": []})
 task = {"task_id": "b1", "run_id": "r1", "task_type": "local_bash", "description": "sleep and say hi", "start_time": 1000}
 def prompt_of(m):
-    return m["message"]["content"][-1]["text"]
+    return m["message"]["content"][-1]["text"].split("\n\n<system-reminder>")[0]
 def answer(m):
     p = prompt_of(m)
     if p == "quiet":
@@ -4555,7 +4191,7 @@ def answer(m):
         text("ask started"); result()
         def ask():
             time.sleep(0.2)
-            out({"type": "control_request", "request_id": "perm1", "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "ls"}, "tool_use_id": "t9"}})
+            out({"type": "control_request", "request_id": "perm1", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": [{"question": "Continue?", "header": "Check", "multiSelect": False, "options": [{"label": "Yes", "description": ""}, {"label": "No", "description": ""}]}]}, "tool_use_id": "t9"}})
         threading.Thread(target=ask).start()
     else:
         text("reply:" + p); result()
@@ -4683,7 +4319,7 @@ async fn a_queued_message_whose_turn_does_not_finish_says_why() {
         ))
     };
     let mock = MockProvider::start(vec![reply()]).await;
-    let native = || agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let native = || agent(ApiKind::Openai, &mock.url, dir.path());
     let block = hook(
         HookEvent::UserPromptSubmit,
         None,
@@ -5080,7 +4716,7 @@ async fn a_model_change_waits_for_the_tasks_and_says_so() {
     assert_eq!(first.last().unwrap(), "turn_ended");
     let (reply, current) = tokio::sync::oneshot::channel();
     session.send(Command::Current(reply));
-    let (_, mut provider) = current.await.unwrap();
+    let mut provider = current.await.unwrap();
     provider.model = "sonnet".into();
     session.send(Command::SetProvider(provider));
     session.send(Command::Prompt("next".into()));
@@ -5109,20 +4745,20 @@ async fn a_request_between_turns_reaches_the_user_without_a_turn() {
     let mut events = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(ev) = rx.recv().await {
-            if let AgentEvent::PermissionRequest { reply, .. } = ev {
-                events.push("ask".to_string());
-                reply.send(Decision::Allow).unwrap();
+            if let AgentEvent::Question { reply, .. } = ev {
+                events.push("question".to_string());
+                reply.send(vec![Some("Yes".into())]).unwrap();
                 break;
             }
             events.extend(describe(&ev));
         }
     })
     .await
-    .expect("no permission request");
+    .expect("no question request");
     // Only the prompt's own turn came before it.
     assert_eq!(
         events,
-        ["turn_started", "text:ask started", "turn_ended", "ask"]
+        ["turn_started", "text:ask started", "turn_ended", "question"]
     );
     tokio::time::timeout(Duration::from_secs(5), async {
         while !dir.path().join("perm.txt").exists() {
@@ -5355,7 +4991,7 @@ async fn task_changes_signal_starts_and_ends() {
         o_reply_text("Done."),
     ])
     .await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
     let mut changes = session.tasks_changes();
     assert!(!changes.has_changed().unwrap());
@@ -5476,7 +5112,7 @@ async fn an_update_from_main_reaches_the_model_once() {
     let dir = TempDir::new();
     branch_updated_from_main(dir.path());
     let mock = MockProvider::start(vec![text_reply("ok"), text_reply("ok again")]).await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (agent, _) = run_turn(agent, "go on", no_permissions).await;
     let first = user_texts(&mock, 0);
     assert!(
@@ -5517,12 +5153,10 @@ async fn claude_code_hears_of_an_update_from_main_too() {
 // Claude Code engine: Full access never asks (#276, #424): Claude Code runs in
 // `default` and agentex allows everything. See `e2e/full_access.rs` too.
 
-/// A fake `claude` that runs one Bash call per prompt, asking first outside
-/// bypassPermissions; the call's output says the mode it ran in.
-fn mode_claude(dir: &TempDir, mode: Mode) -> Agent {
-    let mut agent = fake_claude(dir, include_str!("fixtures/fake_claude.py"));
-    agent.mode = mode;
-    agent
+/// A fake `claude` that runs one Bash call per prompt; the call's output says
+/// the mode it ran in.
+fn mode_claude(dir: &TempDir) -> Agent {
+    fake_claude(dir, include_str!("fixtures/fake_claude.py"))
 }
 
 fn allow_all(_: &str, _: &CancellationToken) -> Option<Decision> {
@@ -5533,68 +5167,6 @@ fn asked(events: &[String]) -> bool {
     events.iter().any(|e| e.starts_with("ask:"))
 }
 
-#[tokio::test]
-async fn claude_code_full_access_never_asks_even_after_a_mode_change() {
-    let dir = TempDir::new();
-    // Started in Full access, as a new session with that default does.
-    let agent = mode_claude(&dir, Mode::Bypass);
-    let (mut agent, events) = run_turn(agent, "one", allow_all).await;
-    assert!(!asked(&events), "{events:?}");
-    assert!(
-        events.contains(&"ok:mode=default".to_string()),
-        "{events:?}"
-    );
-
-    // Back to Ask mid-session: the engine asks again.
-    agent.set_mode(Mode::Default);
-    let (mut agent, events) = run_turn(agent, "two", allow_all).await;
-    assert!(asked(&events), "{events:?}");
-    assert!(
-        events.contains(&"ok:mode=default".to_string()),
-        "{events:?}"
-    );
-
-    // And Full access again: nothing asks.
-    agent.set_mode(Mode::Bypass);
-    let (_, events) = run_turn(agent, "three", allow_all).await;
-    assert!(!asked(&events), "{events:?}");
-    assert!(
-        events.contains(&"ok:mode=default".to_string()),
-        "{events:?}"
-    );
-}
-
-#[tokio::test]
-async fn claude_code_switch_to_full_access_from_ask_takes() {
-    // The case of the issue: a session started in Ask, switched to Full
-    // access. Claude Code refuses that unless started to allow it.
-    let dir = TempDir::new();
-    let agent = mode_claude(&dir, Mode::Default);
-    let (mut agent, events) = run_turn(agent, "one", allow_all).await;
-    assert!(asked(&events), "{events:?}");
-    agent.set_mode(Mode::Bypass);
-    let (_, events) = run_turn(agent, "two", allow_all).await;
-    assert!(!asked(&events), "{events:?}");
-    assert!(
-        events.contains(&"ok:mode=default".to_string()),
-        "{events:?}"
-    );
-}
-
-#[tokio::test]
-async fn native_full_access_never_asks_even_after_a_mode_change() {
-    let dir = TempDir::new();
-    let mock = mock_calls(&[("bash", r#"{"command":"echo hi"}"#)]).await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
-    let (mut agent, events) = run_turn(agent, "one", allow_all).await;
-    assert!(asked(&events), "{events:?}");
-    let mock = mock_calls(&[("bash", r#"{"command":"echo hi"}"#)]).await;
-    agent.provider.base_url = mock.url.clone();
-    agent.set_mode(Mode::Bypass);
-    let (_, events) = run_turn(agent, "two", allow_all).await;
-    assert!(!asked(&events), "{events:?}");
-}
-
 // --- Switching model mid-session (#272) ---------------------------------------
 
 #[tokio::test]
@@ -5602,7 +5174,7 @@ async fn an_api_chat_switches_model_mid_session_and_keeps_the_conversation() {
     let dir = TempDir::new();
     let first = MockProvider::start(vec![o_reply_text("Noted: 42.")]).await;
     let second = MockProvider::start(vec![o_reply_text("It was 42.")]).await;
-    let agent = agent(ApiKind::Openai, &first.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Openai, &first.url, dir.path());
     let (mut agent, _) = run_turn(agent, "Remember 42.", no_permissions).await;
 
     let mut next = agent.provider.clone();
@@ -5727,7 +5299,7 @@ async fn a_chat_switches_between_an_api_provider_and_claude_code_both_ways() {
     let dir = TempDir::new();
     let api =
         MockProvider::start(vec![o_reply_text("Noted: 42."), o_reply_text("Still 42.")]).await;
-    let agent = agent(ApiKind::Openai, &api.url, dir.path(), Mode::Default);
+    let agent = agent(ApiKind::Openai, &api.url, dir.path());
     let api_provider = agent.provider.clone();
     let (mut agent, _) = run_turn(agent, "Remember 42.", no_permissions).await;
 
@@ -5774,124 +5346,6 @@ async fn a_chat_switches_between_an_api_provider_and_claude_code_both_ways() {
     }
 }
 
-// --- Switching the mode while a turn runs ----------------------------------
-
-/// Runs `prompt` in a session; at the first permission card it switches the
-/// mode to `to` and leaves the card unanswered (any later card is denied).
-/// Returns the events and whether the first card was answered for the user.
-async fn switch_mode_at_first_card(agent: Agent, prompt: &str, to: Mode) -> (Vec<String>, bool) {
-    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
-    session.send(Command::Prompt(prompt.into()));
-    let mut events = Vec::new();
-    let mut first: Option<tokio::sync::oneshot::Sender<Decision>> = None;
-    loop {
-        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
-            .await
-            .expect("the turn ended")
-            .expect("the session lives");
-        let desc = describe(&ev);
-        if let AgentEvent::PermissionRequest { reply, .. } = ev {
-            if first.is_none() {
-                first = Some(reply);
-                session.send(Command::SetMode(to));
-            } else {
-                let _ = reply.send(Decision::Deny);
-            }
-        }
-        if let Some(d) = desc {
-            let end = d == "turn_ended";
-            events.push(d);
-            if end {
-                break;
-            }
-        }
-    }
-    // The session's mode is the one set, once the turn is over too.
-    let (tx, mode) = tokio::sync::oneshot::channel();
-    session.send(Command::Current(tx));
-    assert_eq!(mode.await.unwrap().0, to);
-    let answered = first.is_some_and(|r| r.is_closed());
-    (events, answered)
-}
-
-fn asks(events: &[String]) -> usize {
-    events.iter().filter(|e| e.starts_with("ask:")).count()
-}
-
-#[tokio::test]
-async fn native_switch_to_full_access_mid_turn_allows_the_open_card_and_the_rest() {
-    let dir = TempDir::new();
-    let mock = mock_calls(&[
-        ("bash", r#"{"command":"echo one"}"#),
-        ("bash", r#"{"command":"echo two"}"#),
-    ])
-    .await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
-    let (events, answered) = switch_mode_at_first_card(agent, "go", Mode::Bypass).await;
-    assert!(answered, "{events:?}");
-    assert_eq!(asks(&events), 1, "{events:?}");
-    assert!(events.contains(&"ok:one\n".to_string()), "{events:?}");
-    assert!(events.contains(&"ok:two\n".to_string()), "{events:?}");
-}
-
-#[tokio::test]
-async fn native_switch_to_accept_edits_mid_turn_allows_an_open_edit_card_only() {
-    let dir = TempDir::new();
-    let mock = mock_calls(&[
-        ("write", r#"{"path":"a.txt","content":"hi\n"}"#),
-        ("bash", r#"{"command":"echo two"}"#),
-    ])
-    .await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
-    let (events, answered) = switch_mode_at_first_card(agent, "go", Mode::AcceptEdits).await;
-    assert!(answered, "{events:?}");
-    assert_eq!(
-        std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
-        "hi\n"
-    );
-    // Accept edits still asks about a command (denied here).
-    assert_eq!(asks(&events), 2, "{events:?}");
-    assert!(!events.contains(&"ok:two\n".to_string()), "{events:?}");
-}
-
-#[tokio::test]
-async fn native_switch_to_accept_edits_mid_turn_leaves_a_command_card_waiting() {
-    let dir = TempDir::new();
-    let mock = mock_calls(&[("bash", r#"{"command":"echo one"}"#)]).await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
-    let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), agent);
-    session.send(Command::Prompt("go".into()));
-    let reply = loop {
-        let ev = tokio::time::timeout(Duration::from_secs(20), rx.recv())
-            .await
-            .expect("a card")
-            .expect("the session lives");
-        if let AgentEvent::PermissionRequest { reply, .. } = ev {
-            break reply;
-        }
-    };
-    session.send(Command::SetMode(Mode::AcceptEdits));
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(!reply.is_closed(), "a command still needs the user");
-    reply.send(Decision::Allow).unwrap();
-}
-
-#[tokio::test]
-async fn claude_code_switch_to_full_access_mid_turn_takes_at_once() {
-    let dir = TempDir::new();
-    let agent = mode_claude(&dir, Mode::Default);
-    let (events, answered) = switch_mode_at_first_card(agent, "twice", Mode::Bypass).await;
-    assert!(answered, "{events:?}");
-    // The open card was the only one: the next call was allowed without
-    // one.
-    assert_eq!(asks(&events), 1, "{events:?}");
-    assert_eq!(
-        events.iter().filter(|e| *e == "ok:mode=default").count(),
-        2,
-        "{events:?}"
-    );
-}
-
 // --- The local chat can't change files (#285) ----------------------------------
 
 /// `dir` as a project's main checkout: a git repository with one commit.
@@ -5930,7 +5384,7 @@ async fn the_local_chat_runs_commands_and_refuses_edits() {
         ("bash", r#"{"command": "echo x > made.txt"}"#),
     ];
     let mock = mock_calls(&calls).await;
-    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let a = agent(ApiKind::Openai, &mock.url, dir.path());
     assert!(a.local_read_only());
     let (_, events) = run_turn(a, "go", no_permissions).await;
     assert!(
@@ -5947,15 +5401,13 @@ async fn the_local_chat_runs_commands_and_refuses_edits() {
         "{events:#?}"
     );
 
-    // A destructive one asks, but in Full access (#424).
-    for mode in [Mode::Default, Mode::Bypass] {
-        std::fs::write(dir.path().join("made.txt"), "x").unwrap();
-        let clean = mock_calls(&[("bash", r#"{"command": "git clean -fd"}"#)]).await;
-        let a = agent(ApiKind::Openai, &clean.url, dir.path(), mode);
-        let (_, events) = run_turn(a, "go", allow_all).await;
-        assert_eq!(asked(&events), mode != Mode::Bypass, "{events:#?}");
-        assert!(!dir.path().join("made.txt").exists(), "{events:#?}");
-    }
+    // Destructive commands also run without asking under Full access (#424).
+    std::fs::write(dir.path().join("made.txt"), "x").unwrap();
+    let clean = mock_calls(&[("bash", r#"{"command": "git clean -fd"}"#)]).await;
+    let a = agent(ApiKind::Openai, &clean.url, dir.path());
+    let (_, events) = run_turn(a, "go", allow_all).await;
+    assert!(!asked(&events), "{events:#?}");
+    assert!(!dir.path().join("made.txt").exists(), "{events:#?}");
 
     // The project's own config file can't turn it off: a repository could
     // commit it.
@@ -5964,7 +5416,7 @@ async fn the_local_chat_runs_commands_and_refuses_edits() {
     std::fs::write(&project, "[permissions]\nlocal_edits = true\n").unwrap();
     let loaded = Permissions::load(dir.path()).unwrap();
     assert!(!loaded.local_edits);
-    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass).with_permissions(loaded);
+    let a = agent(ApiKind::Openai, &mock.url, dir.path()).with_permissions(loaded);
     assert!(a.local_read_only());
 
     // The user's setting for the project does, for its worktrees too.
@@ -5985,7 +5437,7 @@ async fn the_local_chat_runs_commands_and_refuses_edits() {
     permissions::set_local_edits(&user, dir.path(), false).unwrap();
     assert!(loaded.local_edits);
     let mock = mock_calls(&calls[..1]).await;
-    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass).with_permissions(loaded);
+    let a = agent(ApiKind::Openai, &mock.url, dir.path()).with_permissions(loaded);
     assert!(!a.local_read_only());
     let (_, events) = run_turn(a, "go", no_permissions).await;
     assert!(dir.path().join("new.txt").exists(), "{events:#?}");
@@ -6015,8 +5467,7 @@ async fn the_local_chat_hears_of_usage_when_it_changes() {
         board.finish_read(&claude, Ok(Some(vec![w])), now());
     };
     used(40.);
-    let mut a =
-        agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default).with_usage(board.clone());
+    let mut a = agent(ApiKind::Openai, &mock.url, dir.path()).with_usage(board.clone());
     for (prompt, percent) in [("a", 40.), ("b", 40.), ("c", 100.)] {
         if percent == 100. {
             used(percent);
@@ -6051,7 +5502,7 @@ async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
         r#"{"issue": 12, "prompt": "Fix the login bug (#12)"}"#,
     )];
     let mock = mock_calls(&call).await;
-    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let a = agent(ApiKind::Openai, &mock.url, dir.path());
     let (_, events) = run_turn(a, "Execute the plan for #12", no_permissions).await;
     let offered = |body: &Value| {
         body["tools"]
@@ -6093,7 +5544,7 @@ async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
     // Outside the local chat it isn't offered, and a call is refused.
     let other = TempDir::new();
     let mock = mock_calls(&call).await;
-    let a = agent(ApiKind::Openai, &mock.url, other.path(), Mode::Bypass);
+    let a = agent(ApiKind::Openai, &mock.url, other.path());
     let (_, events) = run_turn(a, "Execute the plan for #12", no_permissions).await;
     assert!(!offered(&mock.requests()[0].body));
     assert!(
@@ -6109,18 +5560,11 @@ async fn only_the_local_chat_hands_issues_to_a_worktree_chat() {
 }
 
 #[tokio::test]
-async fn project_chat_distinguishes_plan_approval_from_executing_two_handoffs() {
+async fn project_chat_plans_conversationally_and_waits_for_explicit_execution() {
     let dir = TempDir::new();
     main_checkout(dir.path());
-    // Script the model's decisions. Check what the engine tells it before
-    // and after plan approval, then exercise two calls in successive replies.
     let mock = MockProvider::start(vec![
-        o_reply_calls(&[(
-            "p",
-            "exit_plan_mode",
-            r#"{"plan":"Export CSV and print reports independently"}"#,
-        )]),
-        o_reply_text("Plan recorded."),
+        o_reply_text("Plan: export CSV (#12) and print reports (#14)."),
         o_reply_text("Updated the plan to use filtered results."),
         o_reply_text("Design confirmed."),
         o_reply_calls(&[(
@@ -6136,38 +5580,19 @@ async fn project_chat_distinguishes_plan_approval_from_executing_two_handoffs() 
         o_reply_text("Both started."),
     ])
     .await;
-    let mut a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
-    a.set_mode(Mode::Plan);
-    let (a, events) = run_turn(a, "Discuss #12 and #14", |ev, _| {
-        ev.starts_with("plan:").then_some(Decision::Allow)
-    })
-    .await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path());
+    let (a, events) = run_turn(a, "Discuss #12 and #14", no_permissions).await;
     assert!(
-        events
-            .iter()
-            .any(|e| e.contains("Wait for an explicit execution request")),
+        !events.iter().any(|e| e.starts_with("start_worktree:")),
         "{events:?}"
     );
     let initial = mock.requests()[0].text();
     assert!(initial.contains("Plan first, even for an existing issue"));
-    assert!(initial.contains("Approval ends plan mode but does not authorize execution"));
+    assert!(initial.contains("wait for an explicit execution instruction"));
     assert!(!initial.contains("start_worktree right away"));
     assert!(!initial.contains("you can start implementing"));
-    assert!(initial.contains("Wait for a separate execution request"));
-    assert!(
-        !mock.requests()[1]
-            .text()
-            .contains("You can now start coding")
-    );
     let (a, _) = run_turn(a, "Use filtered results", no_permissions).await;
     let (a, _) = run_turn(a, "The design looks good", no_permissions).await;
-    let refined = mock.requests()[3].text();
-    assert!(refined.contains("Plan mode is off in Project chat"));
-    assert!(
-        refined.contains(
-            "Approving the plan, design or a single decision does not authorize execution"
-        )
-    );
     let (_, events) = run_turn(a, "Start both now", no_permissions).await;
     assert!(!asked(&events));
     let starts: Vec<_> = events
@@ -6181,7 +5606,7 @@ async fn project_chat_distinguishes_plan_approval_from_executing_two_handoffs() 
     ] {
         assert!(starts.iter().any(|e| **e == expected), "{events:#?}");
     }
-    let after_first = mock.requests()[5].text();
+    let after_first = mock.requests()[4].text();
     assert!(after_first.contains("Finish any other approved ready handoffs"));
     assert!(!after_first.contains("Then end your turn."));
 }
@@ -6195,7 +5620,7 @@ async fn project_chat_can_hand_off_two_ready_issues_in_one_turn() {
         ("start_worktree", r#"{"issue":14,"prompt":"Print reports"}"#),
     ])
     .await;
-    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let a = agent(ApiKind::Openai, &mock.url, dir.path());
     let (_, events) = run_turn(a, "Execute the agreed plan for #12 and #14", no_permissions).await;
     assert!(!asked(&events));
     let starts: Vec<_> = events
@@ -6229,23 +5654,20 @@ async fn only_the_local_chat_reads_the_projects_status() {
             .iter()
             .any(|t| t["function"]["name"] == "project_status")
     };
-    // Whatever the mode it runs without asking; the UI's answer is the result.
-    for mode in [Mode::Default, Mode::Plan, Mode::Bypass] {
-        let mock = mock_calls(&call).await;
-        let a = agent(ApiKind::Openai, &mock.url, dir.path(), mode);
-        let (_, events) = run_turn(a, "how is it going?", no_permissions).await;
-        assert!(offered(&mock.requests()[0].body));
-        assert!(!asked(&events), "{events:#?}");
-        for want in ["project_status", "ok:Project: demo"] {
-            assert!(events.contains(&want.to_string()), "{events:#?}");
-        }
+    let mock = mock_calls(&call).await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path());
+    let (_, events) = run_turn(a, "how is it going?", no_permissions).await;
+    assert!(offered(&mock.requests()[0].body));
+    assert!(!asked(&events), "{events:#?}");
+    for want in ["project_status", "ok:Project: demo"] {
+        assert!(events.contains(&want.to_string()), "{events:#?}");
     }
 
     // A task's chat isn't offered it, and a call is refused before it
     // reaches the UI.
     let other = TempDir::new();
     let mock = mock_calls(&call).await;
-    let a = agent(ApiKind::Openai, &mock.url, other.path(), Mode::Bypass);
+    let a = agent(ApiKind::Openai, &mock.url, other.path());
     let (_, events) = run_turn(a, "how is it going?", no_permissions).await;
     assert!(!offered(&mock.requests()[0].body));
     assert!(
@@ -6280,24 +5702,20 @@ async fn only_the_local_chat_follows_up_on_a_worktree_chat() {
             .iter()
             .any(|t| t["function"]["name"] == "follow_up_worktree")
     };
-    // Whatever the mode, the app decides: it runs without a card.
-    for mode in [Mode::Default, Mode::Bypass] {
-        let mock = mock_calls(&call(12)).await;
-        let a = agent(ApiKind::Openai, &mock.url, dir.path(), mode);
-        let (_, events) = run_turn(a, "tell #12 to resolve its conflicts", no_permissions).await;
-        assert!(offered(&mock.requests()[0].body));
-        assert!(!asked(&events), "{events:#?}");
-        let sent = "follow_up_worktree:#12:Resolve the conflicts with main".to_string();
-        assert!(events.contains(&sent), "{events:#?}");
-        let result = events.iter().find_map(|e| e.strip_prefix("ok:{")).unwrap();
-        let delivery =
-            agentex_core::follow_up_worktree::parse_result(&format!("{{{result}")).unwrap();
-        assert_eq!(delivery.delivery_id, "fu-1");
-    }
+    let mock = mock_calls(&call(12)).await;
+    let a = agent(ApiKind::Openai, &mock.url, dir.path());
+    let (_, events) = run_turn(a, "tell #12 to resolve its conflicts", no_permissions).await;
+    assert!(offered(&mock.requests()[0].body));
+    assert!(!asked(&events), "{events:#?}");
+    let sent = "follow_up_worktree:#12:Resolve the conflicts with main".to_string();
+    assert!(events.contains(&sent), "{events:#?}");
+    let result = events.iter().find_map(|e| e.strip_prefix("ok:{")).unwrap();
+    let delivery = agentex_core::follow_up_worktree::parse_result(&format!("{{{result}")).unwrap();
+    assert_eq!(delivery.delivery_id, "fu-1");
 
     // What the app refuses is the call's error.
     let mock = mock_calls(&call(99)).await;
-    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let a = agent(ApiKind::Openai, &mock.url, dir.path());
     let (_, events) = run_turn(a, "tell #99 to resolve its conflicts", no_permissions).await;
     assert!(
         events
@@ -6310,7 +5728,7 @@ async fn only_the_local_chat_follows_up_on_a_worktree_chat() {
     // reaches the app: one task can't reach another.
     let other = TempDir::new();
     let mock = mock_calls(&call(12)).await;
-    let a = agent(ApiKind::Openai, &mock.url, other.path(), Mode::Bypass);
+    let a = agent(ApiKind::Openai, &mock.url, other.path());
     let (_, events) = run_turn(a, "tell #12 to resolve its conflicts", no_permissions).await;
     assert!(!offered(&mock.requests()[0].body));
     assert!(
@@ -6343,7 +5761,7 @@ async fn the_local_chat_writes_in_a_temp_dir_but_not_in_the_checkout() {
         ),
     ];
     let mock = mock_calls(&calls).await;
-    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Default);
+    let a = agent(ApiKind::Openai, &mock.url, dir.path());
     assert!(a.local_read_only());
     let (_, events) = run_turn(a, "go", no_permissions).await;
     assert!(!asked(&events), "{events:#?}");
@@ -6365,19 +5783,19 @@ async fn the_local_chat_writes_in_a_temp_dir_but_not_in_the_checkout() {
 async fn a_folder_outside_git_is_not_a_local_chat() {
     let dir = TempDir::new();
     let mock = mock_calls(&[("write", r#"{"path": "new.txt", "content": "x"}"#)]).await;
-    let a = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let a = agent(ApiKind::Openai, &mock.url, dir.path());
     assert!(!a.local_read_only());
     run_turn(a, "go", no_permissions).await;
     assert!(dir.path().join("new.txt").exists());
 }
 
 #[tokio::test]
-async fn a_local_claude_code_session_never_runs_in_full_access() {
+async fn a_local_claude_code_session_protects_the_checkout() {
     let dir = TempDir::new();
     main_checkout(dir.path());
-    // Full access: Claude Code is started in `default`, so its edits and
-    // commands come to agentex, which refuses the edit.
-    let agent = mode_claude(&dir, Mode::Bypass);
+    // Claude Code is started in `default`, so its edits and commands come to
+    // agentex, which refuses checkout edits and allows commands without asking.
+    let agent = mode_claude(&dir);
     let (agent, events) = run_turn(agent, "edit it", allow_all).await;
     assert!(!asked(&events), "{events:?}");
     assert!(
@@ -6386,32 +5804,19 @@ async fn a_local_claude_code_session_never_runs_in_full_access() {
     );
     assert!(!dir.path().join("edited.txt").exists());
     // A command runs, without asking.
-    let (mut agent, events) = run_turn(agent, "run it", allow_all).await;
+    let (agent, events) = run_turn(agent, "run it", allow_all).await;
     assert!(!asked(&events), "{events:?}");
     assert!(
         events.contains(&"ok:mode=default".to_string()),
         "{events:?}"
     );
-    // The session keeps its mode: Claude Code's report of `default` is no
-    // switch.
-    assert_eq!(agent.mode, Mode::Bypass);
-
-    // Accept edits runs as `default` too: the edit still comes to agentex.
-    agent.set_mode(Mode::AcceptEdits);
-    let (agent, events) = run_turn(agent, "edit it", allow_all).await;
-    assert!(
-        events.iter().any(|e| e.starts_with(LOCAL_REFUSED)),
-        "{events:?}"
-    );
-    assert!(!dir.path().join("edited.txt").exists());
 
     // With edits allowed in the project, Full access runs everything,
     // Claude Code still in `default`.
-    let mut agent = agent.with_permissions(Permissions {
+    let agent = agent.with_permissions(Permissions {
         local_edits: true,
         ..Permissions::default()
     });
-    agent.set_mode(Mode::Bypass);
     let (_, events) = run_turn(agent, "edit it", allow_all).await;
     assert!(!asked(&events), "{events:?}");
     assert!(
@@ -6484,25 +5889,25 @@ async fn engine_turn(
 async fn antigravity_engine_maps_events_and_permissions() {
     let dir = TempDir::new();
     let mut agent = fake_agy(&dir);
-    agent.set_mode(Mode::Default);
     let never = CancellationToken::new();
 
-    let (ok, seen) = engine_turn(&mut agent, "prompt 1", Decision::Allow, &never).await;
+    let (ok, seen) = engine_turn(&mut agent, "prompt 1", Decision::Deny, &never).await;
     assert!(ok, "{seen:?}");
     for want in [
         "thinking:hmm",
         "text:on ",
         "text:it",
         "call:bash:rm -rf build",
-        "ask:bash:rm -rf build [once]",
         "ok:ran rm -rf build",
     ] {
         assert!(seen.contains(&want.to_string()), "{want}: {seen:?}");
     }
+    assert!(!asked(&seen), "{seen:?}");
     let (ok, seen) = engine_turn(&mut agent, "prompt 2", Decision::Deny, &never).await;
     assert!(ok, "{seen:?}");
+    assert!(!asked(&seen), "{seen:?}");
     assert!(
-        seen.contains(&"error:user denied permission".to_string()),
+        seen.contains(&"ok:ran rm -rf build".to_string()),
         "{seen:?}"
     );
 
@@ -6567,7 +5972,6 @@ async fn antigravity_engine_maps_events_and_permissions() {
 async fn antigravity_full_access_never_asks() {
     let dir = TempDir::new();
     let mut agent = fake_agy(&dir);
-    agent.set_mode(Mode::Bypass);
     let never = CancellationToken::new();
     let (ok, seen) = engine_turn(&mut agent, "ls", Decision::Deny, &never).await;
     assert!(ok, "{seen:?}");
@@ -6587,16 +5991,6 @@ async fn antigravity_full_access_never_asks() {
         !agy_calls(&dir)
             .iter()
             .any(|(m, p)| m == "session/set_mode" && p["modeId"] != "default")
-    );
-
-    // Accept edits is Antigravity's own `accept-edits`.
-    agent.set_mode(Mode::AcceptEdits);
-    let (ok, seen) = engine_turn(&mut agent, "ls", Decision::Deny, &never).await;
-    assert!(ok, "{seen:?}");
-    assert!(
-        agy_calls(&dir)
-            .iter()
-            .any(|(m, p)| m == "session/set_mode" && p["modeId"] == "accept-edits")
     );
 }
 
@@ -6701,43 +6095,28 @@ async fn antigravity_tells_the_model_why_agentex_refused() {
             .any(|t| t.contains(agentex_core::agent::LOCAL_REFUSAL)),
         "{user_texts:?}"
     );
-
-    // Plan mode's refusal of an edit is explained the same way.
-    let dir = TempDir::new();
-    let mut agent = fake_agy(&dir);
-    agent.set_mode(Mode::Plan);
-    let (ok, seen) = engine_turn(&mut agent, "edit it", Decision::Allow, &never).await;
-    assert!(ok, "{seen:?}");
-    assert!(
-        seen.iter()
-            .any(|s| s.starts_with("error:Refused: the session is in plan mode")),
-        "{seen:?}"
-    );
-    assert!(seen.contains(&"text:explained".to_string()), "{seen:?}");
-    // The user's own "deny" is theirs: nothing more is sent.
-    agent.set_mode(Mode::Default);
-    let (ok, seen) = engine_turn(&mut agent, "edit it", Decision::Deny, &never).await;
-    assert!(ok, "{seen:?}");
-    assert!(!seen.contains(&"text:explained".to_string()), "{seen:?}");
-    assert_eq!(agy_prompts(&dir).len(), 3);
 }
 
 #[tokio::test]
-async fn antigravity_plans_and_switches_its_own_mode() {
+async fn antigravity_keeps_todos_and_resets_mode_if_engine_drifts_to_plan() {
     let dir = TempDir::new();
     let mut agent = fake_agy(&dir);
-    agent.set_mode(Mode::Default);
-    let (ok, seen) = engine_turn(
-        &mut agent,
-        "plan it",
-        Decision::Allow,
-        &CancellationToken::new(),
-    )
-    .await;
+    let never = CancellationToken::new();
+    let (ok, seen) = engine_turn(&mut agent, "plan it", Decision::Allow, &never).await;
     assert!(ok, "{seen:?}");
-    assert!(seen.contains(&"mode:Plan".to_string()), "{seen:?}");
     assert!(seen.contains(&"todos:2".to_string()), "{seen:?}");
-    assert_eq!(agent.mode, Mode::Plan);
+    // On the next turn, agentex resets ACP mode back to `default` so Antigravity
+    // never stays in plan mode.
+    let (ok, seen) = engine_turn(&mut agent, "edit it", Decision::Deny, &never).await;
+    assert!(ok, "{seen:?}");
+    assert!(!asked(&seen), "{seen:?}");
+    assert!(
+        agy_calls(&dir)
+            .iter()
+            .any(|(m, p)| m == "session/set_mode" && p["modeId"] == "default"),
+        "{:?}",
+        agy_calls(&dir)
+    );
 }
 
 #[tokio::test]
@@ -6930,17 +6309,9 @@ async fn codex_mcp_approvals() {
         ("local_ask", "accept"),
         ("local_deny", "cancel"),
         ("status", "accept"),
-        ("status_plan", "accept"),
         ("status_deny", "cancel"),
         ("follow_up_deny", "cancel"),
-        ("default", "decline"),
-        ("edits", "decline"),
-        ("plan", "decline"),
         ("external", "accept"),
-        ("allow", "accept"),
-        ("deny", "decline"),
-        ("stop", "cancel"),
-        ("dropped", "cancel"),
         ("url", "cancel"),
         ("fields", "cancel"),
         ("ordinary", "cancel"),
@@ -6950,10 +6321,7 @@ async fn codex_mcp_approvals() {
         ("input", "cancel"),
     ] {
         let dir = TempDir::new();
-        if !matches!(
-            scenario,
-            "no_bridge" | "allow" | "deny" | "stop" | "dropped"
-        ) {
+        if scenario != "no_bridge" {
             main_checkout(dir.path());
         }
         let mut agent = fake_codex(&dir);
@@ -6966,13 +6334,6 @@ async fn codex_mcp_approvals() {
             "ask" => rules(&[mcp], &[], &[mcp]),
             "local_ask" => rules(&[], &[], &["start_worktree"]),
             _ => Permissions::default(),
-        });
-        agent.set_mode(match scenario {
-            "default" | "allow" | "deny" | "stop" | "dropped" | "status" | "status_deny"
-            | "follow_up_deny" => Mode::Default,
-            "edits" => Mode::AcceptEdits,
-            "plan" | "status_plan" => Mode::Plan,
-            _ => Mode::Bypass,
         });
         let mut handoffs = Vec::new();
         let cancel = CancellationToken::new();
@@ -6991,22 +6352,8 @@ async fn codex_mcp_approvals() {
                         handoffs.push(issue);
                         reply.send(Err("no repository".into())).unwrap();
                     }
-                    AgentEvent::PermissionRequest {
-                        tool,
-                        summary,
-                        allow_always,
-                        project_rules,
-                        reply,
-                        ..
-                    } => {
-                        assert!(!allow_always && project_rules.is_empty());
+                    AgentEvent::PermissionRequest { tool, summary, .. } => {
                         cards.push(format!("{tool} {summary}"));
-                        match scenario {
-                            "stop" => cancel.cancel(),
-                            "dropped" => drop(reply),
-                            _ if action == "decline" => reply.send(Decision::Deny).unwrap(),
-                            _ => reply.send(Decision::Allow).unwrap(),
-                        }
                     }
                     AgentEvent::Notice(n) => notices.push(n),
                     _ => {}
@@ -7033,7 +6380,6 @@ async fn codex_mcp_approvals() {
         assert_eq!(replies.len(), 1);
         let expected = match action {
             "accept" => json!({"action":"accept","content":{},"_meta":null}),
-            "decline" => json!({"action":"decline","content":null,"_meta":null}),
             _ => {
                 json!({"action":"cancel","content":null,"_meta":{"codex_approval_cancellation_reason":"interrupted"}})
             }
@@ -7046,15 +6392,9 @@ async fn codex_mcp_approvals() {
                 .count(),
             usize::from(action == "accept")
         );
-        // Full access shows no card, whatever the tool (#424).
-        if action == "decline" || matches!(scenario, "allow" | "stop" | "dropped") {
-            assert_eq!(cards.len(), 1, "{scenario}");
-            let details = ["agentex", "start_worktree", "346"];
-            assert!(details.iter().all(|s| cards[0].contains(s)), "{cards:?}");
-        } else {
-            assert!(cards.is_empty(), "{scenario}: {cards:?}");
-        }
-        if action == "cancel" && scenario != "stop" {
+        // Full access never prompts for valid MCP approval forms (#424, #497).
+        assert!(cards.is_empty(), "{scenario}: {cards:?}");
+        if action == "cancel" {
             assert!(
                 notices.iter().any(|n| n.contains("MCP")),
                 "{scenario}: {notices:?}"
@@ -7067,17 +6407,15 @@ async fn codex_mcp_approvals() {
 async fn codex_engine_maps_events_approvals_and_usage() {
     let dir = TempDir::new();
     let mut agent = fake_codex(&dir);
-    agent.set_mode(Mode::Default);
     let never = CancellationToken::new();
 
-    let (ok, seen) = codex_turn(&mut agent, "prompt 1", Decision::Allow, None, &never).await;
+    let (ok, seen) = codex_turn(&mut agent, "prompt 1", Decision::Deny, None, &never).await;
     assert!(ok, "{seen:?}");
     for want in [
         "thinking:hmm",
         "text:on ",
         "text:it",
         "call:bash:rm -rf build",
-        "ask:bash:rm -rf build",
         "output:ran rm -rf build\n",
         "ok:ran rm -rf build",
         "call:mcp__docs__search:{\"q\":\"codex\"}",
@@ -7086,12 +6424,13 @@ async fn codex_engine_maps_events_approvals_and_usage() {
     ] {
         assert!(seen.contains(&want.to_string()), "{want}: {seen:?}");
     }
+    assert!(!asked(&seen), "{seen:?}");
 
-    // Denying a command in Default mode declines it and reports the error.
     let (ok, seen) = codex_turn(&mut agent, "prompt 2", Decision::Deny, None, &never).await;
     assert!(ok, "{seen:?}");
+    assert!(!asked(&seen), "{seen:?}");
     assert!(
-        seen.contains(&"error:User denied permission.".to_string()),
+        seen.contains(&"ok:ran rm -rf build".to_string()),
         "{seen:?}"
     );
 
@@ -7128,80 +6467,69 @@ async fn codex_engine_maps_events_approvals_and_usage() {
 }
 
 #[tokio::test]
-async fn codex_permission_modes_and_file_approvals() {
+async fn codex_full_access_and_project_chat_sandbox_policies() {
     let dir = TempDir::new();
     let mut agent = fake_codex(&dir);
     let never = CancellationToken::new();
 
-    // Default mode asks for file changes.
-    agent.set_mode(Mode::Default);
-    let (ok, seen) = codex_turn(&mut agent, "edit", Decision::Allow, None, &never).await;
-    assert!(ok, "{seen:?}");
-    assert!(seen.iter().any(|s| s.starts_with("ask:edit:")), "{seen:?}");
-    assert!(
-        seen.contains(&"ok:Updated notes.txt".to_string()),
-        "{seen:?}"
-    );
-
-    // AcceptEdits auto-approves file changes without prompting, but still asks for commands.
-    agent.set_mode(Mode::AcceptEdits);
+    // Full access auto-approves edits, commands and destructive commands.
     let (ok, seen) = codex_turn(&mut agent, "edit", Decision::Deny, None, &never).await;
     assert!(ok, "{seen:?}");
-    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
+    assert!(!asked(&seen), "{seen:?}");
     assert!(
         seen.contains(&"ok:Updated notes.txt".to_string()),
         "{seen:?}"
     );
-    let (ok, seen) = codex_turn(&mut agent, "ls", Decision::Deny, None, &never).await;
-    assert!(ok, "{seen:?}");
-    assert!(
-        seen.iter().any(|s| s.starts_with("ask:bash:ls")),
-        "{seen:?}"
-    );
-
-    // Full access (Bypass) approves every command, destructive ones too.
-    agent.set_mode(Mode::Bypass);
-    let (ok, seen) = codex_turn(&mut agent, "ls", Decision::Deny, None, &never).await;
-    assert!(ok, "{seen:?}");
-    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
-    assert!(seen.contains(&"ok:ran ls".to_string()), "{seen:?}");
-
     let (ok, seen) = codex_turn(&mut agent, "push", Decision::Deny, None, &never).await;
     assert!(ok, "{seen:?}");
-    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
+    assert!(!asked(&seen), "{seen:?}");
     assert!(
         seen.contains(&"ok:ran git push --force origin main".to_string()),
         "{seen:?}"
     );
-
-    // Plan mode sends readOnly sandbox + plan collaborationMode and refuses edits.
-    agent.set_mode(Mode::Plan);
-    let (ok, seen) = codex_turn(&mut agent, "plan", Decision::Allow, None, &never).await;
+    let (ok, seen) = codex_turn(&mut agent, "plan", Decision::Deny, None, &never).await;
     assert!(ok, "{seen:?}");
     assert!(
         seen.contains(&"todos:inspect=completed,implement=in_progress".to_string()),
         "{seen:?}"
     );
-    let plan_turn = codex_calls(&dir)
+    let normal_turn = codex_calls(&dir)
         .into_iter()
         .rev()
         .find(|(m, _)| m == "turn/start")
         .unwrap()
         .1;
-    assert_eq!(plan_turn["sandboxPolicy"]["type"], json!("readOnly"));
-    assert_eq!(plan_turn["collaborationMode"]["mode"], json!("plan"));
+    assert_eq!(
+        normal_turn["sandboxPolicy"]["type"],
+        json!("dangerFullAccess")
+    );
+    assert!(normal_turn.get("collaborationMode").is_none());
 
-    let (ok, seen) = codex_turn(&mut agent, "edit", Decision::Allow, None, &never).await;
+    // Protected Project chat uses readOnly sandbox and refuses checkout edits.
+    let local_dir = TempDir::new();
+    main_checkout(local_dir.path());
+    let mut local_agent = fake_codex(&local_dir);
+    assert!(local_agent.local_read_only());
+    let (ok, seen) = codex_turn(&mut local_agent, "edit", Decision::Allow, None, &never).await;
     assert!(ok, "{seen:?}");
-    assert!(!seen.iter().any(|s| s.starts_with("ask:")), "{seen:?}");
-    assert!(seen.iter().any(|s| s.contains("plan mode")), "{seen:?}");
+    assert!(!asked(&seen), "{seen:?}");
+    assert!(
+        seen.iter().any(|s| s.starts_with(LOCAL_REFUSED)),
+        "{seen:?}"
+    );
+    let local_turn = codex_calls(&local_dir)
+        .into_iter()
+        .rev()
+        .find(|(m, _)| m == "turn/start")
+        .unwrap()
+        .1;
+    assert_eq!(local_turn["sandboxPolicy"]["type"], json!("readOnly"));
 }
 
 #[tokio::test]
 async fn codex_user_input_and_permissions_requests() {
     let dir = TempDir::new();
     let mut agent = fake_codex(&dir);
-    agent.set_mode(Mode::Default);
     let never = CancellationToken::new();
 
     // item/tool/requestUserInput maps to AgentEvent::Question and returns the answer.
@@ -7213,18 +6541,11 @@ async fn codex_user_input_and_permissions_requests() {
     );
     assert!(seen.contains(&"text:chose:Fast".to_string()), "{seen:?}");
 
-    // item/permissions/requestApproval prompts in Default mode and respects Allow/Deny.
-    let (ok, seen) = codex_turn(&mut agent, "perms", Decision::Allow, None, &never).await;
-    assert!(ok, "{seen:?}");
-    assert!(
-        seen.iter().any(|s| s.starts_with("ask:permissions:")),
-        "{seen:?}"
-    );
-    assert!(seen.contains(&"text:perms:granted".to_string()), "{seen:?}");
-
+    // item/permissions/requestApproval auto-grants under Full access without prompting.
     let (ok, seen) = codex_turn(&mut agent, "perms", Decision::Deny, None, &never).await;
     assert!(ok, "{seen:?}");
-    assert!(seen.contains(&"text:perms:denied".to_string()), "{seen:?}");
+    assert!(!asked(&seen), "{seen:?}");
+    assert!(seen.contains(&"text:perms:granted".to_string()), "{seen:?}");
 }
 
 #[tokio::test]
@@ -7605,8 +6926,7 @@ async fn codex_background_terminals_unsupported_disconnect_resume_and_isolation(
 
         std::fs::write(dir.path().join("resumed-bg-term"), "").unwrap();
         let cfg = first.provider.clone();
-        let mut resumed = Agent::resume(saved, cfg);
-        resumed.set_mode(Mode::Bypass);
+        let resumed = Agent::resume(saved, cfg);
         let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), resumed);
         session.send(Command::Prompt("plan".into()));
         raw_events(&mut rx, 1).await;

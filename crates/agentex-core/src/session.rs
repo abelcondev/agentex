@@ -11,12 +11,80 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::agent::Mode;
 use crate::checkpoint::Checkpoint;
 use crate::message::{Block, Message, Role, Usage};
 use crate::tools::Todo;
+
+/// A restrictive permission mode from an older agentex release, kept only to
+/// surface a visible migration notice when reopening an old session or loading
+/// an old `default_mode` config.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LegacyMode {
+    Ask,
+    AcceptEdits,
+    Plan,
+}
+
+impl LegacyMode {
+    /// Parses a legacy mode name from either session JSON (`default`,
+    /// `accept_edits`, `plan`) or config `default_mode` (`ask`, `edits`,
+    /// `plan`, ZCode aliases). Returns `None` for `bypass`/`yolo` or unknown
+    /// values (no access expansion).
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "ask" | "default" | "build" | "guarded" => Some(Self::Ask),
+            "edits" | "edit" | "accept-edits" | "accept_edits" => Some(Self::AcceptEdits),
+            "plan" => Some(Self::Plan),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask before changes",
+            Self::AcceptEdits => "Accept edits",
+            Self::Plan => "Plan mode",
+        }
+    }
+
+    /// Notice shown when an old session migrates to Full access.
+    pub fn session_notice(self) -> String {
+        format!(
+            "Session migrated from {} to Full access: agentex now automatically approves permitted tool calls. Project checkout protection and provider sandbox limits still apply.",
+            self.label()
+        )
+    }
+
+    /// Notice shown when an old config `default_mode` migrates to Full access.
+    pub fn config_notice(self) -> String {
+        format!(
+            "Config default_mode ({}) migrated to Full access: agentex now automatically approves permitted tool calls. Project checkout protection and provider sandbox limits still apply.",
+            self.label()
+        )
+    }
+}
+
+fn deserialize_legacy_mode<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<LegacyMode>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw.as_deref().and_then(LegacyMode::parse))
+}
+
+fn serialize_full_access<S>(
+    _: &Option<LegacyMode>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str("bypass")
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
@@ -34,10 +102,15 @@ pub struct Session {
     /// before it was kept) takes the provider's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    pub mode: Mode,
-    /// In plan mode: the mode an approved plan goes back to.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pre_plan_mode: Option<Mode>,
+    /// Legacy restrictive mode read from an older session file; always
+    /// serialized back as `"bypass"` (Full access).
+    #[serde(
+        default,
+        rename = "mode",
+        deserialize_with = "deserialize_legacy_mode",
+        serialize_with = "serialize_full_access"
+    )]
+    pub migrated_from: Option<LegacyMode>,
     /// Unix milliseconds.
     pub created_at: u64,
     pub updated_at: u64,
@@ -75,9 +148,7 @@ pub(crate) struct SessionRef<'a> {
     pub model: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<&'a str>,
-    pub mode: Mode,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pre_plan_mode: Option<Mode>,
+    pub mode: &'static str,
     pub created_at: u64,
     pub updated_at: u64,
     pub usage: Usage,
@@ -275,6 +346,12 @@ impl SessionRef<'_> {
 }
 
 impl Session {
+    /// Migration notice when this session was loaded from a more restrictive
+    /// legacy permission mode.
+    pub fn migration_notice(&self) -> Option<String> {
+        self.migrated_from.map(LegacyMode::session_notice)
+    }
+
     pub(crate) fn as_ref(&self) -> SessionRef<'_> {
         SessionRef {
             id: &self.id,
@@ -284,8 +361,7 @@ impl Session {
             provider: &self.provider,
             model: &self.model,
             effort: self.effort.as_deref(),
-            mode: self.mode,
-            pre_plan_mode: self.pre_plan_mode,
+            mode: "bypass",
             created_at: self.created_at,
             updated_at: self.updated_at,
             usage: self.usage,
@@ -763,8 +839,7 @@ mod tests {
             provider: "anthropic".into(),
             model: "m".into(),
             effort: Some("high".into()),
-            mode: Mode::Plan,
-            pre_plan_mode: Some(Mode::AcceptEdits),
+            migrated_from: None,
             created_at: 1,
             updated_at: now_ms(),
             usage: Usage {
@@ -786,8 +861,7 @@ mod tests {
             serde_json::to_value(&back.history).unwrap(),
             serde_json::to_value(&s.history).unwrap()
         );
-        assert_eq!(back.mode, Mode::Plan);
-        assert_eq!(back.pre_plan_mode, Some(Mode::AcceptEdits));
+        assert_eq!(back.migrated_from, None);
         assert_eq!(back.usage.output_tokens, 7);
         assert_eq!(back.checkpoints[0].message_index, Some(0));
 
@@ -844,7 +918,13 @@ mod tests {
         assert_eq!(loaded.title, "");
         assert_eq!(loaded.custom_title, None);
         assert_eq!(loaded.effort, None);
-        assert_eq!(loaded.pre_plan_mode, None);
+        assert_eq!(loaded.migrated_from, Some(LegacyMode::Ask));
+        assert!(
+            loaded
+                .migration_notice()
+                .unwrap()
+                .contains("Ask before changes")
+        );
         assert_eq!(loaded.history.len(), 1);
         assert_eq!(loaded.checkpoints.len(), 1);
         assert!(loaded.checkpoints[0].files.is_empty());
@@ -852,10 +932,65 @@ mod tests {
 
         loaded.save().unwrap();
         let reloaded = Session::load(&id).unwrap();
+        assert_eq!(reloaded.migrated_from, None);
         assert_eq!(
             serde_json::to_value(&reloaded).unwrap(),
             serde_json::to_value(&loaded).unwrap()
         );
+    }
+
+    #[test]
+    fn legacy_modes_migrate_to_full_access_and_preserve_history() {
+        test_data_dir();
+        for (raw, expected) in [
+            ("default", Some(LegacyMode::Ask)),
+            ("accept_edits", Some(LegacyMode::AcceptEdits)),
+            ("plan", Some(LegacyMode::Plan)),
+            ("bypass", None),
+        ] {
+            let id = new_id();
+            let path = path_for(&id).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let payload = serde_json::json!({
+                "id": id,
+                "cwd": "/tmp/legacy-mode",
+                "provider": "anthropic",
+                "model": "claude",
+                "mode": raw,
+                "pre_plan_mode": "accept_edits",
+                "created_at": 1,
+                "updated_at": 2,
+                "history": [
+                    {"role": "user", "content": [{"type": "text", "text": "plan it"}]},
+                    {"role": "assistant", "content": [
+                        {"type": "tool_use", "id": "t1", "name": "enter_plan_mode", "input": {}},
+                        {"type": "tool_use", "id": "t2", "name": "exit_plan_mode", "input": {"plan": "1. step"}}
+                    ]}
+                ]
+            });
+            std::fs::write(&path, payload.to_string()).unwrap();
+
+            let loaded = Session::load(&id).unwrap();
+            assert_eq!(loaded.migrated_from, expected, "mode {raw}");
+            assert_eq!(loaded.history.len(), 2);
+            if let Some(old) = expected {
+                let notice = loaded.migration_notice().unwrap();
+                assert!(
+                    notice.contains(old.label()) && notice.contains("Full access"),
+                    "{notice}"
+                );
+            } else {
+                assert!(loaded.migration_notice().is_none());
+            }
+
+            loaded.save().unwrap();
+            let saved_text = std::fs::read_to_string(&path).unwrap();
+            assert!(!saved_text.contains("pre_plan_mode"), "{saved_text}");
+            assert!(saved_text.contains("\"mode\":\"bypass\""), "{saved_text}");
+            let reloaded = Session::load(&id).unwrap();
+            assert_eq!(reloaded.migrated_from, None);
+            assert_eq!(reloaded.history.len(), 2);
+        }
     }
 
     #[test]
@@ -886,8 +1021,7 @@ mod tests {
             provider: "anthropic".into(),
             model: "claude".into(),
             effort: Some("high".into()),
-            mode: Mode::Plan,
-            pre_plan_mode: Some(Mode::AcceptEdits),
+            migrated_from: Some(LegacyMode::Plan),
             created_at: 10,
             updated_at: 20,
             usage: Usage {
@@ -931,8 +1065,7 @@ mod tests {
             provider: "openai".into(),
             model: "gpt".into(),
             effort: None,
-            mode: Mode::Default,
-            pre_plan_mode: None,
+            migrated_from: None,
             created_at: 1,
             updated_at: 2,
             usage: Usage::default(),
@@ -1004,8 +1137,7 @@ mod tests {
             provider: "mock".into(),
             model: "m".into(),
             effort: None,
-            mode: Mode::Default,
-            pre_plan_mode: None,
+            migrated_from: None,
             created_at: 1,
             updated_at: 10,
             usage: Usage::default(),

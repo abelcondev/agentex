@@ -1,6 +1,6 @@
 //! Opt-in release measurements. See docs/performance.md.
 use super::{
-    AgentEvent, AgentexApp, Block, Item, Look, Message, Mode, Role, Session, session, transcript,
+    AgentEvent, AgentexApp, Block, Item, Look, Message, Role, Session, session, transcript,
 };
 use gpui_kit::{
     AppContext as _, ScrollDelta, ScrollEvent, TestAppContext, component::text::TextViewState,
@@ -35,8 +35,7 @@ fn save_sessions(ids: std::ops::Range<usize>, folders: &[PathBuf], pairs: usize)
         provider: "mock".into(),
         model: "m".into(),
         effort: None,
-        mode: Mode::Default,
-        pre_plan_mode: None,
+        migrated_from: None,
         created_at: 1_750_000_000_000,
         updated_at: 0,
         usage: Default::default(),

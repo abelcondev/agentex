@@ -21,11 +21,11 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::acp::{self, Incoming};
-use crate::agent::{Agent, AgentEvent, Decision, Mode};
+use crate::agent::{Agent, AgentEvent};
 use crate::claude_code::{Model, append};
 use crate::image::ImageSource;
 use crate::mcp::ServerConfig;
@@ -316,26 +316,6 @@ pub async fn list_models(base_url: &str) -> Result<Vec<Model>> {
     Ok(models)
 }
 
-/// The `mode` id of an agentex mode.
-fn mode_id(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Default | Mode::Bypass => "default",
-        Mode::AcceptEdits => "accept-edits",
-        Mode::Plan => "plan",
-    }
-}
-
-/// The agentex mode of an Antigravity mode id; `None` for its own modes
-/// agentex has no match for (`auto`).
-fn parse_mode(id: &str) -> Option<Mode> {
-    Some(match id {
-        "default" => Mode::Default,
-        "accept-edits" => Mode::AcceptEdits,
-        "plan" => Mode::Plan,
-        _ => return None,
-    })
-}
-
 /// The ACP `mcpServers` of agentex's servers. Names keep letters, digits,
 /// `-` and `_` (`plugin:kit:db` → `plugin_kit_db`).
 pub fn mcp_servers(servers: &BTreeMap<String, ServerConfig>, bridge: Option<&str>) -> Value {
@@ -499,10 +479,6 @@ fn deny(options: &Value) -> Value {
     choose(options, &["reject_once", "reject_always"])
 }
 
-/// What the model is told when Antigravity tries to edit in plan mode.
-pub const PLAN_REFUSAL: &str = "Refused: the session is in plan mode, which changes nothing. \
-     Finish the plan and present it; the user leaves plan mode to carry it out.";
-
 /// The longest a refused call is quoted in [`refusal_reminder`].
 const REFUSED_CALL_CHARS: usize = 200;
 
@@ -551,8 +527,9 @@ pub struct Engine {
     /// The URL of agentex's own MCP server it was started with (see
     /// [`crate::bridge`]).
     bridge: Option<String>,
-    /// The mode it runs in now.
-    mode: Mode,
+    /// The ACP mode id it runs in now (always kept on `"default"` so every
+    /// permission check reaches agentex).
+    mode: String,
     /// Its model and thinking level now.
     model: Option<String>,
     effort: Option<String>,
@@ -623,15 +600,23 @@ impl Engine {
         let options = &r["configOptions"];
         crate::claude_code::remember_models_at(&models_path(), &parse_config_models(options));
         let model = config_value(options, "model");
+        let reported_mode = config_value(options, "mode")
+            .or_else(|| r["modes"]["currentModeId"].as_str().map(String::from));
+        let mode = match reported_mode {
+            Some(m) => m,
+            // `session/load` replays notifications before returning, and
+            // `acp::Client::call` drops them; if the load response omits the
+            // active mode, treat it as unknown so `agy_engine` resets to
+            // `"default"`.
+            None if resumed => String::new(),
+            None => "default".into(),
+        };
         let engine = Self {
             client,
             session,
             mcp,
             bridge,
-            mode: config_value(options, "mode")
-                .as_deref()
-                .and_then(parse_mode)
-                .unwrap_or(Mode::Default),
+            mode,
             own_model: model.clone(),
             model,
             effort: config_value(options, "thought_level"),
@@ -655,13 +640,16 @@ impl Engine {
         Ok(r["configOptions"].clone())
     }
 
-    /// Notes the model and level a switch left it on.
+    /// Notes the model, level, and mode a switch or update left it on.
     fn take_options(&mut self, options: &Value) {
         if let Some(m) = config_value(options, "model") {
             self.model = Some(m);
         }
         if let Some(e) = config_value(options, "thought_level") {
             self.effort = Some(e);
+        }
+        if let Some(mode) = config_value(options, "mode") {
+            self.mode = mode;
         }
     }
 }
@@ -777,19 +765,6 @@ impl Agent {
         Ok(false)
     }
 
-    /// The mode Antigravity runs in for the session's: the same, except
-    /// that Full access runs as `default`, and so does Accept edits in the
-    /// project's local chat, so every edit and command comes to
-    /// [`Self::agy_permission`], which answers as the session's own mode
-    /// would.
-    pub(crate) fn agy_mode(&self) -> Mode {
-        match self.mode {
-            Mode::Bypass => Mode::Default,
-            Mode::AcceptEdits if self.local_read_only() => Mode::Default,
-            mode => mode,
-        }
-    }
-
     /// [`translate`], with agentex's servers under their own names
     /// ([`crate::own_mcp::agy_managed_name`]).
     fn agy_call(&self, raw: &str, input: &Value) -> (String, Value) {
@@ -815,9 +790,8 @@ impl Agent {
 
     /// Starts the process if needed (or again, if it ended or the MCP
     /// servers changed), then puts it on the session's model, effort and
-    /// mode.
+    /// ACP `default` mode.
     async fn agy_engine(&mut self, tx: &mpsc::UnboundedSender<AgentEvent>) -> Result<()> {
-        self.sync_mode();
         let mcp = self.agy_mcp();
         let bridge = self.bridge_url();
         // Before each prompt: it reads the project's files again.
@@ -842,7 +816,7 @@ impl Agent {
         }
         if self.agy.is_none() {
             let resume = self.engine_session.clone();
-            let (engine, resumed) = Engine::start(
+            let (mut engine, resumed) = Engine::start(
                 &self.provider.base_url,
                 &self.cwd,
                 mcp,
@@ -859,6 +833,10 @@ impl Agent {
                 // The history goes with the next prompt (see
                 // `claude_carried_conversation`).
                 self.engine_session = None;
+            } else if resumed && self.migrated_from.is_some() {
+                // Force a `session/set_mode("default")` on resumed migrated
+                // sessions even if the load response didn't report a drift.
+                engine.mode.clear();
             }
             self.agy = Some(engine);
         }
@@ -867,7 +845,6 @@ impl Agent {
             m => Some(m.to_string()),
         };
         let effort = self.provider.effort.clone();
-        let mode = self.agy_mode();
         let engine = self.agy.as_mut().expect("started above");
         let model = model.or_else(|| engine.own_model.clone());
         if let Some(m) = model
@@ -896,34 +873,33 @@ impl Agent {
                 }
             }
         }
-        if engine.mode != mode {
+        if engine.mode != "default" {
             engine
                 .client
                 .call(
                     "session/set_mode",
-                    json!({ "sessionId": engine.session, "modeId": mode_id(mode) }),
+                    json!({ "sessionId": engine.session, "modeId": "default" }),
                     CONFIG_TIMEOUT,
                 )
                 .await?;
-            engine.mode = mode;
+            engine.mode = "default".into();
         }
         Ok(())
     }
 
-    /// Tells the process the session's mode in the middle of a turn: its
-    /// answer is read with the turn's messages and ignored.
-    async fn agy_push_mode(&mut self) -> Result<()> {
-        let mode = self.agy_mode();
+    /// Resets Antigravity back to ACP `default` mode if it reported another
+    /// mode mid-turn, so no earlier mode can be reactivated.
+    async fn agy_keep_default_mode(&mut self) -> Result<()> {
         if let Some(e) = self.agy.as_mut()
-            && e.mode != mode
+            && e.mode != "default"
         {
             e.client
                 .send_request(
                     "session/set_mode",
-                    json!({ "sessionId": e.session, "modeId": mode_id(mode) }),
+                    json!({ "sessionId": e.session, "modeId": "default" }),
                 )
                 .await?;
-            e.mode = mode;
+            e.mode = "default".into();
         }
         Ok(())
     }
@@ -997,13 +973,6 @@ impl Agent {
         // agentex refused during it.
         let mut explained = 0;
         let mut interrupted = false;
-        // The user may switch the mode while the turn runs: Antigravity is
-        // told at once.
-        let mut modes = self.mode_cell.subscribe();
-        // A switch made before the subscription.
-        if self.sync_mode() {
-            self.agy_push_mode().await?;
-        }
         loop {
             let engine = self.agy.as_mut().expect("started above");
             let msg = tokio::select! {
@@ -1013,12 +982,6 @@ impl Agent {
                         .client
                         .notify("session/cancel", json!({ "sessionId": engine.session }))
                         .await?;
-                    continue;
-                }
-                Ok(()) = modes.changed() => {
-                    modes.mark_unchanged();
-                    self.sync_mode();
-                    self.agy_push_mode().await?;
                     continue;
                 }
                 msg = engine.client.next() => msg,
@@ -1079,11 +1042,12 @@ impl Agent {
                 Incoming::Notification { method, params } => {
                     if method == "session/update" && params["sessionId"] == json!(session) {
                         self.agy_update(&params["update"], &mut state, tx);
+                        self.agy_keep_default_mode().await?;
                     }
                 }
                 Incoming::Request { id, method, params } => {
                     if method == "session/request_permission" {
-                        let answer = self.agy_permission(&params, tx, cancel).await;
+                        let answer = self.agy_permission(&params, cancel).await;
                         let engine = self.agy.as_mut().expect("running");
                         engine.client.respond(&id, answer).await?;
                     } else {
@@ -1211,18 +1175,13 @@ impl Agent {
                 self.state.todos = todos.clone();
                 let _ = tx.send(AgentEvent::Todos(todos));
             }
-            // Antigravity changed its own mode. Its report of the mode
-            // agentex gave it for the session's (see `agy_mode`) is no
-            // change.
+            // Record Antigravity's reported mode so `agy_keep_default_mode`
+            // resets it back to `default` if it ever drifts.
             "current_mode_update" => {
-                if let Some(mode) = update["currentModeId"].as_str().and_then(parse_mode) {
-                    if let Some(e) = self.agy.as_mut() {
-                        e.mode = mode;
-                    }
-                    if mode != self.mode && mode != self.agy_mode() {
-                        self.set_mode(mode);
-                        let _ = tx.send(AgentEvent::ModeChanged(mode));
-                    }
+                if let Some(mode) = update["currentModeId"].as_str()
+                    && let Some(e) = self.agy.as_mut()
+                {
+                    e.mode = mode.to_string();
                 }
             }
             "config_option_update" => {
@@ -1255,81 +1214,24 @@ impl Agent {
             .then(|| refusal_reminder(&std::mem::take(&mut engine.refusals)))
     }
 
-    /// Answers a `session/request_permission` as the session's mode says,
-    /// asking the user when it does not.
-    async fn agy_permission(
-        &mut self,
-        params: &Value,
-        tx: &mpsc::UnboundedSender<AgentEvent>,
-        cancel: &CancellationToken,
-    ) -> Value {
+    /// Answers a `session/request_permission` under Full access, enforcing
+    /// Project chat checkout protection and deny rules.
+    async fn agy_permission(&mut self, params: &Value, cancel: &CancellationToken) -> Value {
         let options = &params["options"];
+        if cancel.is_cancelled() {
+            return choose(options, &[]);
+        }
         let call = &params["toolCall"];
         let raw = call["name"]
             .as_str()
             .or_else(|| call["title"].as_str())
             .unwrap_or("tool");
         let (name, input) = self.agy_call(raw, &call["rawInput"]);
-        // Subscribed before the sync, so no switch falls in between.
-        let mut modes = self.mode_cell.subscribe();
-        self.sync_mode();
-        // The project's local chat first, whatever the mode: it refuses
-        // edits and runs the rest, but a destructive command outside Full
-        // access, asked about below.
-        match self.local_verdict(&name, &input) {
-            Some(crate::agent::Verdict::Deny(note)) => {
-                self.agy_refuse(call, &name, &input, note);
-                return deny(options);
-            }
-            Some(crate::agent::Verdict::Allow) => return allow(options),
-            Some(crate::agent::Verdict::Ask { .. }) | None => {}
-        }
-        let edit =
-            call["kind"] == "edit" || crate::tools::kind(&name) == crate::tools::ToolKind::Edit;
-        // Plan mode edits nothing.
-        if self.mode == Mode::Plan && edit {
-            self.agy_refuse(call, &name, &input, PLAN_REFUSAL.into());
+        if let Some(crate::agent::Verdict::Deny(note)) = self.local_verdict(&name, &input) {
+            self.agy_refuse(call, &name, &input, note);
             return deny(options);
         }
-        // Full access never asks; in the other modes a destructive command
-        // is asked about, every time.
-        let bypass = self.mode == Mode::Bypass;
-        let always_asks = !bypass && self.always_asks(&name, &input);
-        if bypass || (!always_asks && self.task_allows(&name, &input)) {
-            return allow(options);
-        }
-        let (reply, rx) = oneshot::channel();
-        let _ = tx.send(AgentEvent::PermissionRequest {
-            tool: name.clone(),
-            summary: crate::tools::summarize_in(&name, &input, &self.cwd),
-            diff: crate::diff::for_call(&name, &input, &self.cwd),
-            allow_always: false,
-            project_rules: Vec::new(),
-            reply,
-        });
-        let mut rx = rx;
-        let decision = loop {
-            tokio::select! {
-                _ = cancel.cancelled() => return choose(options, &[]),
-                d = &mut rx => break d.unwrap_or(Decision::Deny),
-                // The user switched the mode while the card is open: one
-                // that allows the call answers it. Only Full access allows a
-                // destructive command.
-                Ok(()) = modes.changed() => {
-                    self.sync_mode();
-                    if self.mode == Mode::Bypass
-                        || (self.mode == Mode::AcceptEdits && edit)
-                        || (!always_asks && self.task_allows(&name, &input))
-                    {
-                        break Decision::Allow;
-                    }
-                }
-            }
-        };
-        match decision {
-            Decision::Deny => deny(options),
-            _ => allow(options),
-        }
+        allow(options)
     }
 }
 
@@ -1416,16 +1318,6 @@ mod tests {
             "Updated /a.txt"
         );
         assert_eq!(tool_result_text(&json!({"status": "failed"})), "Failed.");
-    }
-
-    #[test]
-    fn modes_round_trip() {
-        for mode in [Mode::Default, Mode::AcceptEdits, Mode::Plan] {
-            assert_eq!(parse_mode(mode_id(mode)), Some(mode));
-        }
-        // Full access runs as `default`: agentex answers every request.
-        assert_eq!(mode_id(Mode::Bypass), "default");
-        assert_eq!(parse_mode("auto"), None);
     }
 
     #[test]

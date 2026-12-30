@@ -75,8 +75,7 @@ async fn offers_tools(url: &str) -> bool {
 async fn a_cli_chat_becomes_the_local_chat_once_its_folder_has_history() {
     for engine in [Engine::Claude, Engine::Codex, Engine::Antigravity] {
         let (dir, github) = (TempDir::new(), TempDir::new());
-        let mut agent = cli(engine, &dir);
-        agent.set_mode(Mode::Bypass);
+        let agent = cli(engine, &dir);
         let at = |step: &str| format!("{engine:?}, {step}");
 
         // An empty folder, then a repository without commits: set up in
@@ -138,8 +137,7 @@ async fn a_cli_chat_becomes_the_local_chat_once_its_folder_has_history() {
         let session = agent.to_session();
         let provider = agent.provider.clone();
         drop(agent);
-        let mut agent = Agent::resume(session, provider);
-        agent.set_mode(Mode::Bypass);
+        let agent = Agent::resume(session, provider);
         let (mut agent, events) = run_turn(agent, "edit once more", allow_all).await;
         assert!(
             events.iter().any(|e| e.starts_with(LOCAL_REFUSED)),
@@ -209,7 +207,7 @@ async fn a_native_chat_becomes_the_local_chat_once_its_folder_has_history() {
         ("start_worktree", hand_off),
     ])
     .await;
-    let agent = agent(ApiKind::Openai, &mock.url, dir.path(), Mode::Bypass);
+    let agent = agent(ApiKind::Openai, &mock.url, dir.path());
     let (agent, _) = run_turn(agent, "start a project", no_permissions).await;
     assert!(dir.path().join("a.txt").exists());
     let (agent, _) = run_turn(agent, "put it in git", no_permissions).await;

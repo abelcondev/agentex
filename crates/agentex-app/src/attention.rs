@@ -1,5 +1,5 @@
 //! Which tasks need the user. Every task has one state, derived from what
-//! the app already knows about it: its cards (permission, question, plan),
+//! the app already knows about it: its cards (permission, question),
 //! whether it runs, how its last turn ended, and its branch's pull request,
 //! read through the user's own `gh` like the Issues tab.
 //!
@@ -39,8 +39,6 @@ pub(crate) enum Status {
     /// A permission or question card waits, or the last turn ended asking
     /// the user something.
     Question,
-    /// A plan waits for approval.
-    Plan,
     /// The last turn failed (an error, or the checks still failing after
     /// their last round), or the branch's pull request has failing checks.
     Blocked,
@@ -58,7 +56,6 @@ impl Status {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Status::Question => "Has a question",
-            Status::Plan => "Plan to approve",
             Status::Blocked => "Blocked",
             Status::PrReady => "PR ready to merge",
             Status::Working => "Working",
@@ -69,10 +66,7 @@ impl Status {
 
     /// Whether the task waits on the user.
     pub(crate) fn needs_user(self) -> bool {
-        matches!(
-            self,
-            Status::Question | Status::Plan | Status::Blocked | Status::PrReady
-        )
+        matches!(self, Status::Question | Status::Blocked | Status::PrReady)
     }
 
     /// The sound a notice for it plays.
@@ -85,12 +79,11 @@ impl Status {
     }
 
     /// Its icon and color. Ember is for what waits on the user; Working,
-    /// Question, Plan and Done have marks of their own in the sidebar (a
+    /// Question and Done have marks of their own in the sidebar (a
     /// loader, an ember dot); these icons are for the bell.
     pub(crate) fn icon(self, p: &Palette) -> (Lucide, Hsla) {
         match self {
             Status::Question => (Lucide::MessageCircleQuestionMark, p.ember),
-            Status::Plan => (Lucide::ClipboardList, p.ember),
             Status::Blocked => (Lucide::X, p.danger),
             Status::PrReady => (Lucide::GitPullRequest, p.success),
             Status::Working => (Lucide::LoaderCircle, p.muted),
@@ -105,7 +98,6 @@ impl Status {
 pub(crate) enum Card {
     Permission,
     Question,
-    Plan,
 }
 
 /// How a task's last turn ended, kept until its next turn starts.
@@ -133,10 +125,8 @@ pub(crate) struct Signals {
 
 /// The task's state; `None` is idle.
 pub(crate) fn derive(s: Signals) -> Option<Status> {
-    match s.card {
-        Some(Card::Permission | Card::Question) => return Some(Status::Question),
-        Some(Card::Plan) => return Some(Status::Plan),
-        None => {}
+    if matches!(s.card, Some(Card::Permission | Card::Question)) {
+        return Some(Status::Question);
     }
     if s.running {
         return Some(Status::Working);
@@ -530,10 +520,8 @@ impl AgentexApp {
         };
         let card = if !c.pending.is_empty() {
             Some(Card::Permission)
-        } else if c.questions.is_some() {
-            Some(Card::Question)
         } else {
-            c.plan.is_some().then_some(Card::Plan)
+            c.questions.is_some().then_some(Card::Question)
         };
         (c.running, card)
     }
@@ -569,7 +557,7 @@ impl AgentexApp {
     pub(crate) fn status_detail(&self, id: &str, status: Status) -> String {
         let pr = || self.cwd_of(id).and_then(|c| self.pr_for(c));
         match status {
-            Status::Question | Status::Plan => self
+            Status::Question => self
                 .waiting_on(id)
                 .unwrap_or_else(|| "Asks you a question".into()),
             Status::Blocked => match self.notifications.turn_end(id) {
@@ -599,12 +587,7 @@ impl AgentexApp {
             let tool = if p.tool.is_empty() { "a tool" } else { &p.tool };
             return Some(format!("Permission to use {tool}"));
         }
-        if c.questions.is_some() {
-            return Some("Asks you a question".into());
-        }
-        c.plan
-            .is_some()
-            .then(|| "Plan ready for your approval".into())
+        c.questions.is_some().then(|| "Asks you a question".into())
     }
 
     /// Every task the app knows, saved or live, once.
@@ -854,7 +837,6 @@ mod tests {
         };
         assert_eq!(derive(s(Some(Card::Permission))), Some(Status::Question));
         assert_eq!(derive(s(Some(Card::Question))), Some(Status::Question));
-        assert_eq!(derive(s(Some(Card::Plan))), Some(Status::Plan));
         assert_eq!(derive(s(None)), Some(Status::Working));
     }
 
@@ -874,9 +856,9 @@ mod tests {
         assert_eq!(sidebar_mark(s), Some(Status::Blocked));
         s.running = true;
         assert_eq!(sidebar_mark(s), Some(Status::Working));
-        s.card = Some(Card::Plan);
+        s.card = Some(Card::Question);
         assert_eq!(sidebar_mark(s), Some(Status::Blocked));
-        assert_eq!(derive(s), Some(Status::Plan));
+        assert_eq!(derive(s), Some(Status::Question));
     }
 
     #[test]
@@ -943,10 +925,9 @@ mod tests {
     }
 
     #[test]
-    fn needing_the_user_is_the_four_waiting_states() {
+    fn needing_the_user_is_the_three_waiting_states() {
         let needs: Vec<Status> = [
             Status::Question,
-            Status::Plan,
             Status::Blocked,
             Status::PrReady,
             Status::Working,
@@ -956,15 +937,7 @@ mod tests {
         .into_iter()
         .filter(|s| s.needs_user())
         .collect();
-        assert_eq!(
-            needs,
-            [
-                Status::Question,
-                Status::Plan,
-                Status::Blocked,
-                Status::PrReady
-            ]
-        );
+        assert_eq!(needs, [Status::Question, Status::Blocked, Status::PrReady]);
         assert!(Status::Question < Status::PrReady && Status::PrReady < Status::Working);
     }
 

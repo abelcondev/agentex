@@ -482,7 +482,6 @@ async fn project_chat_waits_to_know_which_tools_of_claude_code_write() {
     let status = json!({ "mine": { "status": "pending" } });
     std::fs::write(lab.main.path().join("mcp_status.json"), status.to_string()).unwrap();
     let mut agent = lab.agent(Engine::Claude, &lab.main);
-    agent.set_mode(Mode::Bypass);
     let look = call(Engine::Claude, "look");
     let ran = |events: &[String]| events.iter().any(|e| e.starts_with("ok:"));
     let (_, events) = turn(&mut agent, &look).await;
@@ -530,59 +529,41 @@ async fn their_tools_follow_the_chats_permissions() {
             (false, "allowed"),
             (true, "asked"),
         ] {
-            for mode in [Mode::Default, Mode::Plan, Mode::Bypass] {
-                let lab = Lab::new(true);
-                let wt = lab.worktree();
-                let dir = if local { &lab.main } else { &wt };
-                let tools = json!([
-                    { "name": "look", "annotations": {} },
-                    { "name": "wipe", "annotations": { "destructive": true } },
-                    { "name": "read", "annotations": { "readOnly": true } },
-                    { "name": "denied", "annotations": { "readOnly": true } },
-                    { "name": "asked", "annotations": { "readOnly": true } },
-                ]);
-                let status = json!({ "mine": { "status": "connected", "tools": tools } });
-                std::fs::write(dir.path().join("mcp_status.json"), status.to_string()).unwrap();
-                codex_has(dir, &[("mine", "user", server("mine"))]);
-                let reads = json!({ "readOnlyHint": true });
-                let wipes = json!({ "destructiveHint": true });
-                codex_file(
-                    dir,
-                    json!({ "marks": { "wipe": wipes, "read": reads, "denied": reads, "asked": reads } }),
-                );
+            let lab = Lab::new(true);
+            let wt = lab.worktree();
+            let dir = if local { &lab.main } else { &wt };
+            let tools = json!([
+                { "name": "look", "annotations": {} },
+                { "name": "wipe", "annotations": { "destructive": true } },
+                { "name": "read", "annotations": { "readOnly": true } },
+                { "name": "denied", "annotations": { "readOnly": true } },
+                { "name": "asked", "annotations": { "readOnly": true } },
+            ]);
+            let status = json!({ "mine": { "status": "connected", "tools": tools } });
+            std::fs::write(dir.path().join("mcp_status.json"), status.to_string()).unwrap();
+            codex_has(dir, &[("mine", "user", server("mine"))]);
+            let reads = json!({ "readOnlyHint": true });
+            let wipes = json!({ "destructiveHint": true });
+            codex_file(
+                dir,
+                json!({ "marks": { "wipe": wipes, "read": reads, "denied": reads, "asked": reads } }),
+            );
 
-                let mut agent = lab.agent(engine, dir).with_permissions(Permissions {
-                    deny: vec![Rule::parse("mcp__mine__denied").unwrap()],
-                    ask: vec![Rule::parse("mcp__mine__asked").unwrap()],
-                    allow: vec![Rule::parse("mcp__mine__allowed").unwrap()],
-                    ..Default::default()
-                });
-                agent.set_mode(mode);
-                assert_eq!(agent.local_read_only(), local);
-                let (_, events) = turn(&mut agent, &call(engine, tool)).await;
-                let at = format!("{engine:?} {tool} local: {local} {mode:?}: {events:#?}");
-                let ran = events.iter().any(|e| e.starts_with("ok:"))
-                    || codex_calls(dir).iter().any(|(m, _)| m == "simulated/run");
-                // Claude Code asks in plan mode, as about agentex's servers.
-                let marked = match engine {
-                    Engine::Claude => local,
-                    Engine::Codex => local || mode == Mode::Plan,
-                    _ => false,
-                };
-                let refused = tool == "denied" || tool == "wipe" && marked;
-                // Codex's tools that only read run unasked, as in Codex, and
-                // the ones a rule allows.
-                let unasked = match (engine, tool) {
-                    (Engine::Codex, "read") => true,
-                    (Engine::Codex, "allowed") => mode != Mode::Plan,
-                    _ => false,
-                };
-                let ruled = engine == Engine::Codex && tool == "asked";
-                let asks = !unasked && (!local || ruled);
-                let asks = asks && !refused && mode != Mode::Bypass;
-                assert_eq!(asked(&events), asks, "{at}");
-                assert_eq!(ran, !refused && !asks, "{at}");
-            }
+            let mut agent = lab.agent(engine, dir).with_permissions(Permissions {
+                deny: vec![Rule::parse("mcp__mine__denied").unwrap()],
+                ask: vec![Rule::parse("mcp__mine__asked").unwrap()],
+                allow: vec![Rule::parse("mcp__mine__allowed").unwrap()],
+                ..Default::default()
+            });
+            assert_eq!(agent.local_read_only(), local);
+            let (_, events) = turn(&mut agent, &call(engine, tool)).await;
+            let at = format!("{engine:?} {tool} local: {local}: {events:#?}");
+            let ran = events.iter().any(|e| e.starts_with("ok:"))
+                || codex_calls(dir).iter().any(|(m, _)| m == "simulated/run");
+            let marked = matches!(engine, Engine::Claude | Engine::Codex) && local;
+            let refused = tool == "denied" || tool == "wipe" && marked;
+            assert!(!asked(&events), "{at}");
+            assert_eq!(ran, !refused, "{at}");
         }
     }
 }

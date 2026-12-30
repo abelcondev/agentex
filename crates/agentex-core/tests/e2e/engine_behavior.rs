@@ -16,7 +16,7 @@ use super::*;
 #[tokio::test]
 async fn claude_code() {
     let dir = TempDir::new();
-    suite(mode_claude(&dir, Mode::Default), |id| {
+    suite(mode_claude(&dir), |id| {
         assert_eq!(
             std::fs::read_to_string(dir.path().join("resumed.txt")).unwrap(),
             id
@@ -83,21 +83,7 @@ async fn turn(
 }
 
 async fn suite(mut agent: Agent, check_resume: impl FnOnce(&str)) {
-    agent.set_mode(Mode::Default);
-    let allowed = &[
-        "turn_started",
-        "call:bash:",
-        "ask:bash:",
-        "ok:",
-        "turn_ended",
-    ];
-    let denied = &[
-        "turn_started",
-        "call:bash:",
-        "ask:bash:",
-        "error:",
-        "turn_ended",
-    ];
+    let allowed = &["turn_started", "call:bash:", "ok:", "turn_ended"];
 
     turn(&mut agent, "ls", Decision::Allow, true, allowed).await;
     let saved = agent.to_session();
@@ -105,7 +91,7 @@ async fn suite(mut agent: Agent, check_resume: impl FnOnce(&str)) {
     drop(agent);
     let id = saved.engine_session.clone().unwrap();
     let mut agent = Agent::resume(saved, provider);
-    turn(&mut agent, "ls", Decision::Deny, true, denied).await;
+    turn(&mut agent, "ls", Decision::Deny, true, allowed).await;
     check_resume(&id);
     assert_eq!(agent.to_session().engine_session.as_ref(), Some(&id));
     turn(
@@ -136,19 +122,13 @@ async fn suite(mut agent: Agent, check_resume: impl FnOnce(&str)) {
 #[tokio::test]
 async fn unresponsive_cli_and_tool_are_stopped_then_the_session_can_resume() {
     use tokio::io::AsyncReadExt;
-    let allowed = &[
-        "turn_started",
-        "call:bash:",
-        "ask:bash:",
-        "ok:",
-        "turn_ended",
-    ];
+    let allowed = &["turn_started", "call:bash:", "ok:", "turn_ended"];
     let other_dir = TempDir::new();
-    let mut other = mode_claude(&other_dir, Mode::Default);
+    let mut other = mode_claude(&other_dir);
     turn(&mut other, "ls", Decision::Allow, true, allowed).await;
     let dir = TempDir::new();
     let listener = tokio::net::UnixListener::bind(dir.path().join("tool.sock")).unwrap();
-    let mut agent = mode_claude(&dir, Mode::Default);
+    let mut agent = mode_claude(&dir);
     let cancel = CancellationToken::new();
     let (ok, seen) = tokio::time::timeout(
         Duration::from_secs(5),
