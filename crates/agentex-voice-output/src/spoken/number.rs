@@ -59,44 +59,59 @@ const UNITS: &[(&str, &str, &str)] = &[
     ("€", "un euro", "euros"),
 ];
 
-/// The unit written on its own after a number: the "ms" of "33 ms".
-pub fn unit(word: &str) -> Option<&'static str> {
-    // "x" and "k" alone are more likely variables.
-    let (_, _, many) = UNITS
-        .iter()
-        .find(|(unit, ..)| *unit == word && !["x", "k", "K"].contains(unit))?;
-    Some(many)
+/// Whether `word`, on its own after a number, is its unit: the "ms" of
+/// "33 ms". "x" and "k" are more likely variables.
+pub fn is_unit(word: &str) -> bool {
+    !["x", "k", "K"].contains(&word) && UNITS.iter().any(|(unit, ..)| *unit == word)
 }
 
-/// `word` in words when it is a number, a version, a time, a date, a share or
-/// an amount.
+/// `word` in words when it is a number or something made of numbers: a
+/// version, a time, a date, a range, a share, an amount.
 pub fn say(word: &str, form: Form) -> Option<String> {
-    let word = word.strip_prefix('#').unwrap_or(word);
-    if let Some(rest) = word.strip_prefix(['-', '−']) {
-        return number(rest, form).map(|said| format!("menos {said}"));
+    if let Some(reference) = word.strip_prefix('#') {
+        return number(reference, Form::Alone);
+    }
+    if let Some(version) = word.strip_prefix(['v', 'V']) {
+        return Some(format!("uve {}", parts_of(version, '.')?.join(" punto ")));
+    }
+    if let Some(rest) = word.strip_prefix(['-', '−', '+']) {
+        let sign = if word.starts_with('+') {
+            "más"
+        } else {
+            "menos"
+        };
+        return starts_with_digit(rest)
+            .then(|| say(rest, form))?
+            .map(|said| format!("{sign} {said}"));
     }
     if let Some(amount) = word.strip_prefix(['$', '€']) {
-        let currency = &word[..word.len() - amount.len()];
-        return say(&format!("{amount}{currency}"), form);
+        return starts_with_digit(amount).then(|| price(amount, word.starts_with('$')))?;
     }
-    if let Some(version) = word.strip_prefix(['v', 'V'])
-        && let Some(said) = number(version, Form::Alone)
-    {
-        return Some(format!("uve {said}"));
+    if !starts_with_digit(word) {
+        return None;
     }
-    if let Some(said) = number(word, form)
+    number(word, form)
         .or_else(|| time(word))
         .or_else(|| date(word))
-    {
-        return Some(said);
-    }
-    if let Some((done, all)) = word.split_once('/') {
-        return Some(format!(
-            "{} de {}",
-            number(done, Form::Alone)?,
-            number(all, form)?
-        ));
-    }
+        .or_else(|| between(word, '/', "de", form))
+        .or_else(|| between(word, '-', "a", form))
+        .or_else(|| between(word, '–', "a", form))
+        .or_else(|| quantity(word))
+}
+
+fn starts_with_digit(word: &str) -> bool {
+    word.starts_with(|c: char| c.is_ascii_digit())
+}
+
+/// "12/12", "3-5", "10-20%".
+fn between(word: &str, separator: char, said: &str, form: Form) -> Option<String> {
+    let (from, to) = word.split_once(separator)?;
+    let to = number(to, form).or_else(|| quantity(to))?;
+    Some(format!("{} {said} {to}", number(from, Form::Alone)?))
+}
+
+/// "33ms", "21%", "5€".
+fn quantity(word: &str) -> Option<String> {
     let digits = word.trim_end_matches(|c: char| !c.is_ascii_digit());
     let (_, one, many) = UNITS
         .iter()
@@ -104,17 +119,29 @@ pub fn say(word: &str, form: Form) -> Option<String> {
     if digits == "1" {
         return Some(one.to_string());
     }
-    let form = if ["veces", "horas"].contains(many) {
-        Form::Feminine
-    } else {
-        Form::Masculine
-    };
-    let form = if *many == "por ciento" {
-        Form::Alone
-    } else {
-        form
+    let form = match *many {
+        "veces" | "horas" => Form::Feminine,
+        "por ciento" => Form::Alone,
+        _ => Form::Masculine,
     };
     Some(format!("{} {many}", number(digits, form)?))
+}
+
+/// What follows a currency sign: "5", "1.50", "200k", "2M".
+fn price(amount: &str, dollars: bool) -> Option<String> {
+    let said = number(amount, Form::Masculine).or_else(|| quantity(amount))?;
+    let currency = match (dollars, amount) {
+        (true, "1") => "dólar",
+        (true, _) => "dólares",
+        (false, "1") => "euro",
+        (false, _) => "euros",
+    };
+    let of = if said.ends_with("millón") || said.ends_with("millones") {
+        "de "
+    } else {
+        ""
+    };
+    Some(format!("{said} {of}{currency}"))
 }
 
 fn time(word: &str) -> Option<String> {
@@ -149,11 +176,17 @@ fn date(word: &str) -> Option<String> {
         "noviembre",
         "diciembre",
     ];
-    let parts: Vec<&str> = word.split('-').collect();
-    let [year, month, day] = parts[..] else {
+    let parts: Vec<&str> = word.split(['-', '/']).collect();
+    let [first, month, last] = parts[..] else {
         return None;
     };
-    if (year.len(), month.len(), day.len()) != (4, 2, 2) {
+    // "2026-12-30", or as it is written in Spanish, "30/12/2026".
+    let (year, day) = if first.len() == 4 {
+        (first, last)
+    } else {
+        (last, first)
+    };
+    if year.len() != 4 || month.len() > 2 || day.len() > 2 {
         return None;
     }
     let month = MONTHS.get(month.parse::<usize>().ok()?.checked_sub(1)?)?;
@@ -166,26 +199,38 @@ fn date(word: &str) -> Option<String> {
 
 /// Digits with their points and commas: an amount, a decimal or a version.
 fn number(word: &str, form: Form) -> Option<String> {
-    let parts: Vec<&str> = word.split(['.', ',']).collect();
-    if parts
-        .iter()
-        .any(|p| p.is_empty() || !p.chars().all(|c| c.is_ascii_digit()))
+    // With both, the last is the decimal mark: "1.234,56", "1,234.56".
+    if let Some(mark) = word.rfind(['.', ','])
+        && let Some(other) = [',', '.']
+            .into_iter()
+            .find(|c| !word[mark..].starts_with(*c))
+        && word[..mark].contains(other)
     {
-        return None;
+        let groups = parts_of(&word[..mark], other).map(|_| word[..mark].replace(other, ""))?;
+        return number(&format!("{groups}{}", &word[mark..]), form);
     }
+    let separator = if word.contains(',') { ',' } else { '.' };
+    let said = parts_of(word, separator)?;
+    let parts: Vec<&str> = word.split(separator).collect();
     let grouped = parts[0].len() <= 3
         && !parts[0].starts_with('0')
         && parts[1..].iter().all(|p| p.len() == 3);
     if parts.len() == 1 || grouped {
         return Some(whole(&parts.concat(), form));
     }
-    let separator = if word.contains(',') {
+    Some(said.join(if separator == ',' {
         " coma "
     } else {
         " punto "
-    };
-    let said: Vec<String> = parts.iter().map(|p| whole(p, Form::Alone)).collect();
-    Some(said.join(separator))
+    }))
+}
+
+/// Each run of digits between separators, in words.
+fn parts_of(word: &str, separator: char) -> Option<Vec<String>> {
+    let digits = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+    word.split(separator)
+        .map(|p| digits(p).then(|| whole(p, Form::Alone)))
+        .collect()
 }
 
 fn whole(digits: &str, form: Form) -> String {
@@ -324,6 +369,23 @@ mod tests {
             ("10x", "diez veces"),
             ("21%", "veintiuno por ciento"),
             ("$5", "cinco dólares"),
+            ("$1", "un dólar"),
+            ("$200k", "doscientos mil dólares"),
+            ("€2M", "dos millones de euros"),
+            ("5€", "cinco euros"),
+            ("-5%", "menos cinco por ciento"),
+            ("-10ms", "menos diez milisegundos"),
+            (
+                "1.234,56",
+                "mil doscientos treinta y cuatro coma cincuenta y seis",
+            ),
+            (
+                "1,234,567.8",
+                "un millón doscientos treinta y cuatro mil quinientos sesenta y siete punto ocho",
+            ),
+            ("v1.100", "uve uno punto cien"),
+            ("3-5", "tres a cinco"),
+            ("10-20%", "diez a veinte por ciento"),
             ("12/12", "doce de doce"),
         ]);
     }

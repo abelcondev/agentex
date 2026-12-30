@@ -42,10 +42,11 @@ const TERMS: &[(&str, &str)] = &[
     ("yaml", "yámel"),
     ("yml", "yámel"),
     // Spanish words that look like acronyms when shouted.
-    ("al", "al"), ("de", "de"), ("el", "el"), ("en", "en"), ("es", "es"),
-    ("la", "la"), ("lo", "lo"), ("mi", "mi"), ("no", "no"), ("se", "se"),
-    ("si", "si"), ("sí", "sí"), ("su", "su"), ("tu", "tu"), ("un", "un"),
-    ("ya", "ya"), ("yo", "yo"),
+    ("al", "al"), ("da", "da"), ("de", "de"), ("el", "el"), ("en", "en"),
+    ("es", "es"), ("ha", "ha"), ("he", "he"), ("la", "la"), ("le", "le"),
+    ("lo", "lo"), ("me", "me"), ("mi", "mi"), ("ni", "ni"), ("no", "no"),
+    ("se", "se"), ("si", "si"), ("sí", "sí"), ("su", "su"), ("te", "te"),
+    ("tu", "tu"), ("un", "un"), ("va", "va"), ("ya", "ya"), ("yo", "yo"),
 ];
 
 pub fn lookup(word: &str) -> Option<String> {
@@ -74,7 +75,6 @@ const ABBREVIATIONS: &[(&str, &str)] = &[
     ("ej", "ejemplo"),
     ("i.e", "es decir"),
     ("núm", "número"),
-    ("p", "por"),
     ("pág", "página"),
     ("sr", "señor"),
     ("sra", "señora"),
@@ -97,6 +97,10 @@ pub fn symbol(word: &str) -> Option<&'static str> {
         "->" | "=>" | "-" | "→" | "—" | "–" | "·" | "•" => ",",
         "=" | "==" | "===" => "igual a",
         "!=" | "!==" => "distinto de",
+        "<" => "menor que",
+        ">" => "mayor que",
+        "<=" | "≤" => "menor o igual que",
+        ">=" | "≥" => "mayor o igual que",
         "+" => "más",
         "&" | "&&" => "y",
         "||" => "o",

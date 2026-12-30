@@ -78,12 +78,17 @@ fn sentence_end(text: &str) -> Option<usize> {
                 .is_some()
             {}
             let &(end, next) = chars.peek()?;
-            if next.is_whitespace() && !(c == '.' && inner_period(&text[..i])) {
+            if next.is_whitespace() && (c != '.' || ends_after(&text[..i], &text[end..])?) {
                 return Some(end);
             }
         }
         if seen > RUN_ON {
-            let cut = text[..i].rfind([',', ';', ':']).map(|c| c + 1);
+            // A comma inside "3,5" or a colon inside a URL is no place to cut.
+            let after_mark = |&space: &usize| text[..space].ends_with([',', ';', ':']);
+            let cut = text[..i]
+                .rmatch_indices(' ')
+                .map(|(space, _)| space)
+                .find(after_mark);
             return cut
                 .or_else(|| text[..i].rfind(' '))
                 .filter(|&c| c > 0)
@@ -93,15 +98,27 @@ fn sentence_end(text: &str) -> Option<usize> {
     None
 }
 
-/// Whether a period after `before` belongs to an abbreviation or to the number
-/// of a list item.
-fn inner_period(before: &str) -> bool {
+/// Whether a period between `before` and `after` ends the sentence, rather than
+/// an abbreviation or the number of a list item. `None` if what follows, still
+/// to come, decides it.
+fn ends_after(before: &str, after: &str) -> Option<bool> {
     let line = before.rsplit('\n').next().unwrap_or(before).trim_start();
     if !line.is_empty() && line.chars().all(|c| c.is_ascii_digit()) {
-        return true;
+        return Some(false);
     }
     let word = line.rsplit([' ', '(']).next().unwrap_or(line);
-    abbreviation(word).is_some()
+    if word != "p" && abbreviation(word).is_none() {
+        return Some(true);
+    }
+    let next = after.trim_start();
+    if word == "p" {
+        return (next.len() > 1).then(|| !next.to_lowercase().starts_with("ej"));
+    }
+    // These can close a sentence; the rest come before a name.
+    if ["uu", "aprox"].contains(&word.to_lowercase().as_str()) {
+        return next.chars().next().map(char::is_uppercase);
+    }
+    Some(false)
 }
 
 /// Splits a sentence of more than `max` tokens at its commas, then between
@@ -182,6 +199,64 @@ mod tests {
                 "Dos. Fusionar la rama."
             ]
         );
+    }
+
+    #[test]
+    fn an_abbreviation_can_close_a_sentence() {
+        let mut sentences = Sentences::default();
+        assert!(
+            sentences
+                .push("Los servidores están en EE. UU. ")
+                .is_empty()
+        );
+        assert_eq!(
+            sentences.push("Luego seguimos con la opción P. Ahora no."),
+            [
+                "Los servidores están en estados unidos.",
+                "Luego seguimos con la opción P."
+            ]
+        );
+        assert_eq!(sentences.finish(""), ["Ahora no."]);
+        assert_eq!(
+            sentences.finish("Usa otro, p. ej. este mismo."),
+            ["Usa otro, por ejemplo este mismo."]
+        );
+    }
+
+    #[test]
+    fn a_run_on_text_is_not_cut_inside_a_number_or_a_link() {
+        let filler = "palabra ".repeat(45);
+        for whole in ["tres coma cinco segundos", "ejemplo punto com"] {
+            let written = whole
+                .replace("tres coma cinco", "3,5")
+                .replace("ejemplo punto com", "https://ejemplo.com/una");
+            let text = format!("{filler}{written} {filler}");
+            let out = Sentences::default().finish(&text);
+            assert!(out.len() > 1);
+            assert!(out.join(" ").contains(whole), "{out:?}");
+        }
+    }
+
+    /// Whatever arrives, in whatever pieces, is taken without a panic (which
+    /// a cut inside a letter would be) and without hanging.
+    #[test]
+    fn nothing_written_breaks_it() {
+        let parts = [
+            "$", "€5", "#", "-", "--", "1", "0", ".", ",", ":", "/", "%", "ñ", "É", "🎉", "`", "<",
+            ">=", "=", " ", " ", "\n", "p.", "UU.", "v1", "Ab", "](", "http://", "ms", "x", "…",
+            "¿", "_",
+        ];
+        let mut seed = 7u64;
+        for _ in 0..20_000 {
+            let mut sentences = Sentences::default();
+            for _ in 0..12 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                sentences.push(parts[(seed >> 33) as usize % parts.len()]);
+            }
+            sentences.finish("");
+        }
     }
 
     #[test]

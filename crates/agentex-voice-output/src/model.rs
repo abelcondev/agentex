@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Kyutai's repository without the voice cloning encoder: public, with no
 /// account or terms gate. Pinned, so an install is reproducible.
@@ -15,6 +16,9 @@ const SOURCE: &str = "https://huggingface.co/kyutai/pocket-tts-without-voice-clo
 /// model is offered or configured.
 pub const ATTRIBUTION: &str =
     "Pocket TTS by Kyutai, CC BY 4.0. Voice: Lola, from Mozilla Common Voice (CC0).";
+
+/// Untouched for this long, a partial file has nobody writing it.
+const LEFTOVER: Duration = Duration::from_secs(10 * 60);
 
 struct File {
     /// Its path in the repository.
@@ -87,10 +91,11 @@ impl Model {
         progress: impl Fn(u64),
     ) -> Result<()> {
         std::fs::create_dir_all(&self.dir).map_err(failed)?;
+        remove_leftovers(&self.dir);
         let client = reqwest::Client::builder()
             .user_agent("agentex")
-            .connect_timeout(std::time::Duration::from_secs(20))
-            .read_timeout(std::time::Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(20))
+            .read_timeout(Duration::from_secs(60))
             .build()
             .map_err(failed)?;
         let mut done = 0;
@@ -176,6 +181,23 @@ impl Part {
 impl Drop for Part {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Removes the partial files of an app that was killed while downloading. One
+/// still being written is never this old: the download gives up long before.
+fn remove_leftovers(dir: &Path) {
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let age = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok());
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') && name.ends_with(".part") && age.is_some_and(|a| a > LEFTOVER) {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 
@@ -302,6 +324,22 @@ mod tests {
             assert!(names(model.dir()).is_empty());
             std::fs::remove_dir_all(model.dir()).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn only_abandoned_partial_files_are_removed() {
+        let (url, _) = serve("hello").await;
+        let model = Model::new(temp("leftovers"));
+        std::fs::create_dir_all(model.dir()).unwrap();
+        let old = std::fs::File::create(model.dir().join(".hello.txt.1-0.part")).unwrap();
+        old.set_modified(std::time::SystemTime::now() - 2 * LEFTOVER)
+            .unwrap();
+        std::fs::write(model.dir().join(".hello.txt.2-0.part"), "hel").unwrap();
+        model.install_from(&url, &[&HELLO], |_| {}).await.unwrap();
+        let mut left = names(model.dir());
+        left.sort();
+        assert_eq!(left, [".hello.txt.2-0.part", "hello.txt"]);
+        std::fs::remove_dir_all(model.dir()).unwrap();
     }
 
     #[test]

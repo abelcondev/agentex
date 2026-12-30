@@ -372,6 +372,13 @@ impl Shared {
         self.emit(Event::Failed { turn, error });
     }
 
+    /// As [`fail`](Self::fail), unless turn `number` is already over.
+    fn fail_turn(&mut self, number: Option<u64>, error: Error) {
+        if number.is_some() && self.number() == number {
+            self.fail(error);
+        }
+    }
+
     /// Closes the open turn once its last sample has been taken.
     fn end_if_played(&mut self) {
         if self.samples.is_empty()
@@ -424,18 +431,21 @@ impl Worker {
                         turn = number;
                         sentences = Sentences::default();
                     }
-                    let ready = if last {
-                        sentences.finish(&text)
-                    } else {
-                        sentences.push(&text)
-                    };
+                    let ready = guarded(|| {
+                        Ok(if last {
+                            sentences.finish(&text)
+                        } else {
+                            sentences.push(&text)
+                        })
+                    });
+                    let ready = ready.unwrap_or_else(|error| {
+                        self.sound.lock().fail_turn(Some(number), error);
+                        vec![]
+                    });
                     for sentence in ready {
                         let play = &mut |audio: &[f32]| self.play(number, audio);
                         if let Err(error) = guarded(|| voice.speak(&sentence, play)) {
-                            let mut state = self.sound.lock();
-                            if state.number() == Some(number) {
-                                state.fail(error);
-                            }
+                            self.sound.lock().fail_turn(Some(number), error);
                         }
                         if self.sound.lock().number() != Some(number) {
                             break;
@@ -511,13 +521,16 @@ impl Worker {
     ) -> MutexGuard<'a, Shared> {
         // Not while the agent works in silence: that can take minutes.
         let needed = !state.samples.is_empty() && !state.paused;
+        // An error of the output is of the turn that needed it, not of one that
+        // began while the lock was released.
+        let number = state.number();
         if needed && !self.playing {
             drop(state);
             let started = self.output.start();
             state = sound.lock();
             match started {
                 Ok(()) => self.playing = true,
-                Err(error) => state.fail(error),
+                Err(error) => state.fail_turn(number, error),
             }
             (self.since, self.renders) = (Instant::now(), state.renders);
             return state;
@@ -536,7 +549,10 @@ impl Worker {
                 sound.level.store(0, Ordering::Relaxed);
                 state = sound.lock();
                 if needed {
-                    state.fail(Error::Output("the sound output stopped responding".into()));
+                    state.fail_turn(
+                        number,
+                        Error::Output("the sound output stopped responding".into()),
+                    );
                 }
                 return state;
             }
@@ -560,7 +576,7 @@ impl Worker {
 /// outlive it, or the speaker would go quiet for good.
 fn guarded<T>(run: impl FnOnce() -> Result<T>) -> Result<T> {
     catch_unwind(AssertUnwindSafe(run))
-        .unwrap_or_else(|_| Err(Error::Synthesis("the speech model crashed".into())))
+        .unwrap_or_else(|_| Err(Error::Synthesis("the speech engine crashed".into())))
 }
 
 #[cfg(test)]

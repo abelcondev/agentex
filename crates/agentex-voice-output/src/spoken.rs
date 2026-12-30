@@ -20,34 +20,87 @@ const PAUSES: &str = ".,;:!?…";
 /// One sentence as it is said, with its capital and final mark; empty when
 /// there is nothing to say in it.
 pub fn spoken(sentence: &str) -> String {
-    let sentence = without_link_targets(sentence);
+    let mut sentence = without_link_targets(sentence);
+    if is_shouted(&sentence) {
+        sentence = sentence.to_lowercase();
+    }
+    let sentence = sentence.trim_start().trim_start_matches(['>', '#']);
     let words: Vec<&str> = sentence.split_whitespace().collect();
     let mut out = String::new();
-    let mut after_number = false;
-    for (i, raw) in words.iter().enumerate() {
-        let (core, pause) = trim(raw);
-        if pause == Some('.')
-            && let Some(whole) = abbreviation(core)
-        {
-            // Its period is not a pause.
-            push(&mut out, whole, None);
+    let mut i = 0;
+    while let Some(raw) = words.get(i) {
+        i += 1;
+        // Before trimming, which takes "<" for a bracket.
+        if let Some(symbol) = lexicon::symbol(raw) {
+            push(&mut out, symbol, None);
             continue;
         }
-        let next = words.get(i + 1).map_or("", |w| trim(w).0);
+        let (core, pause) = trim(raw);
+        let (next, next_pause) = words.get(i).map_or(("", None), |w| trim(w));
+        if pause == Some('.') {
+            // Its period is not a pause.
+            let whole = if core == "p" && next.eq_ignore_ascii_case("ej") {
+                Some("por")
+            } else {
+                abbreviation(core)
+            };
+            if let Some(whole) = whole {
+                push(&mut out, whole, None);
+                continue;
+            }
+        }
+        if let Some(bound) = bound(raw, core) {
+            push(&mut out, bound, None);
+        }
+        // "1 MB" is one amount: "un mega".
+        if pause.is_none()
+            && number::is_unit(next)
+            && let Some(said) = number::say(&format!("{core}{next}"), Form::Alone)
+        {
+            push(&mut out, &said, next_pause);
+            i += 1;
+            continue;
+        }
         // "3 commits": what comes next decides between "uno", "un" and "una".
         let form = if pause.is_some() {
             Form::Alone
         } else {
             Form::before(next)
         };
-        let said = match after_number.then(|| number::unit(core)).flatten() {
-            Some(unit) => unit.to_string(),
-            None => word(core, form),
-        };
-        after_number = core.ends_with(|c: char| c.is_ascii_digit()) && pause.is_none();
-        push(&mut out, &said, pause);
+        push(&mut out, &word(core, form), pause);
     }
     finish(&out)
+}
+
+/// Whether it is written in capitals, so that they don't mean acronyms.
+fn is_shouted(sentence: &str) -> bool {
+    let words = sentence.split_whitespace().map(|w| trim(w).0);
+    let words: Vec<&str> = words
+        .filter(|w| w.chars().count() > 1 && w.chars().all(char::is_alphabetic))
+        .collect();
+    let capitals = words
+        .iter()
+        .filter(|w| w.chars().all(char::is_uppercase))
+        .count();
+    capitals > 2 && capitals * 3 > words.len() * 2
+}
+
+/// What "<", ">" or "~" says of the number after it.
+fn bound(raw: &str, core: &str) -> Option<&'static str> {
+    if !core.starts_with(|c: char| c.is_ascii_digit() || c == '=') {
+        return None;
+    }
+    let mark = raw.trim_start_matches(['`', '*', '(', '"']);
+    [
+        ("<=", "como mucho"),
+        (">=", "al menos"),
+        ("<", "menos de"),
+        (">", "más de"),
+        ("~", "unos"),
+    ]
+    .iter()
+    .find(|(sign, _)| mark.starts_with(sign))
+    .map(|(_, said)| *said)
 }
 
 /// The word inside its quotes and marks, and the pause written after it.
@@ -108,13 +161,15 @@ fn without_link_targets(text: &str) -> String {
 }
 
 fn word(core: &str, form: Form) -> String {
-    if let Some(symbol) = lexicon::symbol(core) {
-        return symbol.to_string();
-    }
     if let Some(known) = lookup(core) {
         return known;
     }
     if let Some(number) = number::say(core, form) {
+        return number;
+    }
+    if let Some(rest) = core.strip_prefix('=')
+        && let Some(number) = number::say(rest, form)
+    {
         return number;
     }
     if core.chars().all(char::is_alphabetic) && !is_code(core) {
@@ -142,7 +197,6 @@ fn path(core: &str) -> String {
     let parts: Vec<&str> = core.split('/').filter(|p| !p.is_empty()).collect();
     let is_path = core.starts_with(['/', '~', '.', '@'])
         || core.ends_with('/')
-        || parts.len() > 2
         || parts.last().is_some_and(|p| p.contains('.'));
     if is_path {
         return parts.last().map_or(String::new(), |p| dotted(p));
@@ -151,22 +205,49 @@ fn path(core: &str) -> String {
     said.join(" ")
 }
 
-/// File names, hosts and method calls: their periods are said.
+/// File names, hosts and method calls: their periods are said, and what the
+/// numbers after a colon are.
 fn dotted(core: &str) -> String {
-    let (name, line) = match core.rsplit_once(':') {
-        Some((name, line)) if !name.is_empty() && line.parse::<u32>().is_ok() => (name, Some(line)),
-        _ => (core, None),
-    };
+    let mut fields = core.split(':').collect::<Vec<_>>();
+    let mut numbers = vec![];
+    while fields.len() > 1
+        && let Some(said) = fields
+            .last()
+            .filter(|f| f.chars().all(|c| c.is_ascii_digit()))
+            .and_then(|f| number::say(f, Form::Alone))
+    {
+        numbers.push(said);
+        fields.pop();
+    }
+    let name = fields.join(":");
     let parts: Vec<String> = name.split('.').map(identifier).collect();
     let mut said = parts.join(" punto ");
-    if let Some(line) = line.and_then(|l| number::say(l, Form::Alone)) {
-        said.push_str(&format!(", línea {line}"));
+    // In "main.rs:42:10" the line is the first, and the column is left out.
+    if let Some(number) = numbers.last() {
+        let end = name.rsplit('.').next().unwrap_or("");
+        let is_host = name == "localhost"
+            || end.chars().all(|c| c.is_ascii_digit())
+            || ["app", "com", "dev", "io", "local", "net", "org"].contains(&end);
+        let what = match () {
+            () if is_host => ", puerto",
+            () if name.contains('.') => ", línea",
+            () => "",
+        };
+        said.push_str(&format!("{what} {number}"));
     }
     said
 }
 
 /// `follow_up`, `--dry-run`, `AgentHandle::new`, `Vec<String>`, `v2`: its words.
 fn identifier(core: &str) -> String {
+    // "APIs", "URLs": a capital before a small letter doesn't start a word here.
+    if let Some(acronym) = core.strip_suffix('s')
+        && acronym.len() > 1
+        && acronym.chars().all(char::is_uppercase)
+        && lookup(core).is_none()
+    {
+        return format!("{}s", piece(acronym));
+    }
     let mut words: Vec<String> = vec![];
     let mut current = String::new();
     let mut take = |current: &mut String| {
@@ -293,6 +374,19 @@ mod tests {
             ("De cliente/servidor", "De cliente servidor."),
             ("Un HTTPServer nuevo", "Un hache te te pe Server nuevo."),
             ("a -> b", "A, b."),
+            (
+                "Falla en src/main.rs:42:10",
+                "Falla en mein punto erre ese, línea cuarenta y dos.",
+            ),
+            (
+                "Abre http://localhost:3000/login",
+                "Abre localhost, puerto tres mil.",
+            ),
+            (
+                "Soporta macOS/Linux/Windows",
+                "Soporta mac o ese Linux Windows.",
+            ),
+            ("Ejecuta `$ cargo test`", "Ejecuta cargo test."),
         ]);
     }
 
@@ -302,6 +396,8 @@ mod tests {
             ("La PR y la CI", "La pe erre y la ce i."),
             ("La API por HTTP", "La api por hache te te pe."),
             ("La CPU y el SDK", "La ce pe u y el ese de ka."),
+            ("Las APIs y las URLs", "Las apis y las u erre eles."),
+            ("NO SE HA GUARDADO EL PLAN", "No se ha guardado el plan."),
         ]);
     }
 
@@ -315,6 +411,28 @@ mod tests {
     }
 
     #[test]
+    fn comparisons_keep_their_meaning() {
+        check(&[
+            (
+                "Necesitas Node >= 20",
+                "Necesitas nóud mayor o igual que veinte.",
+            ),
+            (
+                "Si x <= 5 || y != 3",
+                "Si x menor o igual que cinco o y distinto de tres.",
+            ),
+            ("Tarda <10 ms", "Tarda menos de diez milisegundos."),
+            ("Con Node >=20 basta", "Con nóud al menos veinte basta."),
+            ("> Una cita", "Una cita."),
+        ]);
+    }
+
+    #[test]
+    fn abbreviations_are_said_whole() {
+        check(&[("Usa otro, p. ej. este", "Usa otro, por ejemplo este.")]);
+    }
+
+    #[test]
     fn numbers_agree_with_what_follows() {
         check(&[
             ("1 test, 21 líneas y 1", "Un test, veintiuna líneas y uno."),
@@ -322,7 +440,18 @@ mod tests {
                 "Tarda 33 ms, un 45% menos",
                 "Tarda treinta y tres milisegundos, un cuarenta y cinco por ciento menos.",
             ),
-            ("La PR #514", "La pe erre quinientos catorce."),
+            (
+                "La PR #514 arregla el fallo",
+                "La pe erre quinientos catorce arregla el fallo.",
+            ),
+            (
+                "Ocupa 1 MB y tarda 21 h.",
+                "Ocupa un mega y tarda veintiuna horas.",
+            ),
+            (
+                "Un -5% en 3-5 días",
+                "Un menos cinco por ciento en tres a cinco días.",
+            ),
         ]);
     }
 }

@@ -68,6 +68,7 @@ The model reads Spanish prose. Digits, acronyms, paths and identifiers come out 
 | `src/speaker.rs:42` | speaker punto erre ese, línea cuarenta y dos |
 | `get_user_name()` | get iúser néim |
 | JSON por HTTPS | yeison por hache te te pe ese |
+| Node >= 20 | nóud mayor o igual que veinte |
 
 English coding terms the voice gets wrong are respelled in `src/spoken/lexicon.rs`. To add one, compare both spellings with the `wav` command below.
 
