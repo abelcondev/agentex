@@ -688,6 +688,7 @@ impl AgentexApp {
                     self.notifications.mark_open_read(&cur, false);
                 }
                 self.unhide_project(&cwd, cx);
+                self.record_active_project();
                 self.input.update(cx, |s, cx| s.focus(window, cx));
                 cx.notify();
             }
@@ -1093,6 +1094,7 @@ impl AgentexApp {
         self.session_io.forget(id);
         self.end_continuations(id);
         self.workspace.forget_task(id);
+        self.project_switcher.forget_session(id);
         self.notifications.forget(id);
         self.follow_ups.forget_task(id);
         self.drafts.remove(&DraftKey::Chat(id.to_string()));

@@ -115,6 +115,7 @@ impl AgentexApp {
         self.session_io.cancel_open();
         if !on {
             self.worktree_draft = None;
+            self.record_active_project();
             cx.notify();
             return;
         }
@@ -131,6 +132,7 @@ impl AgentexApp {
             error: None,
             issue: None,
         });
+        self.record_active_project();
         // Said in the strip: no claim of origin/main where it falls back.
         let session = self.conv().session_id.clone();
         let base = cx
