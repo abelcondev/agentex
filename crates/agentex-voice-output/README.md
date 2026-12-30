@@ -1,6 +1,6 @@
 # agentex-voice-output
 
-Spanish speech for the desktop app: text goes in as the assistant writes it, Lola's voice comes out of the default sound output. Everything runs in this process on the CPU. There is no Python and no speech service, and the network is only used to download the model once.
+Local speech for the desktop app uses Lola in Spanish and Alba in English. Everything runs in this process on the CPU. There is no Python and no speech service, and the network is only used to download the model once.
 
 It knows nothing about GPUI, chats or the microphone. The app reads replies aloud with it in a voice conversation: `crates/agentex-app/src/voice.rs`.
 
@@ -60,7 +60,7 @@ No method of `Speaker` or `Turn` blocks, so call them from the UI thread. Read `
 
 A sentence is said when it is complete, or at the end of its line: half a sentence comes out with the wrong intonation. So the first audio waits for the first sentence, and an assistant that opens with a short one is heard sooner.
 
-The model reads Spanish prose. Digits, acronyms, paths and identifiers come out as noise if they reach it raw, so `src/spoken.rs` writes them the way they are read aloud:
+The English model uses native spelling and strips Markdown link targets. The Spanish model reads Spanish prose. Digits, acronyms, paths and identifiers come out as noise if they reach it raw, so `src/spoken.rs` writes them the way they are read aloud:
 
 | Written | Said |
 |---|---|
@@ -103,7 +103,7 @@ Quality was checked by transcribing the audio back with Whisper (small). Spanish
 
   Respelling only changes what is said, never the text on screen.
 - Sentences of one or two words are a little less steady. They are said together with the next one when it has already arrived.
-- There is one voice and one speed. Kyutai also has a 24-layer Spanish model, of higher quality by their account and three times bigger; it is not supported.
+- Each language has one native voice and one speed. Kyutai also has a 24-layer Spanish model, of higher quality by their account and three times bigger; it is not supported.
 - Numbers guess the gender of what they count from its ending.
 
 ### Hardware
@@ -113,7 +113,8 @@ Built for Apple Silicon. Synthesis uses four threads, only while there is someth
 ## Terms
 
 - **Model**: [Pocket TTS](https://huggingface.co/kyutai/pocket-tts-without-voice-cloning) by Kyutai, CC BY 4.0: commercial use and redistribution are allowed, with credit. It is the public variant without the voice cloning encoder, so it needs no account. agentex doesn't redistribute it: each user downloads it from Kyutai's repository, at a pinned revision. The model card forbids impersonation, deception and other harmful uses.
-- **Voice**: Lola is one of the voices Kyutai publishes with the model, under the same license. It was made from a Mozilla Common Voice recording (`common_voice_es_19762977`); Common Voice is CC0. Kyutai's page of voice licenses doesn't list Lola, so this comes from the name of the source file.
+- **English voice** is [Alba](https://huggingface.co/kyutai/tts-voices/tree/main/alba-mackenna), bundled by Kyutai with the English model. Use `Model::english(dir)` with a separate folder or pass `--english` before the folder in the example below.
+- **Spanish voice**: Lola is one of the voices Kyutai publishes with the model, under the same license. It was made from a Mozilla Common Voice recording (`common_voice_es_19762977`); Common Voice is CC0. Kyutai's page of voice licenses doesn't list Lola, so this comes from the name of the source file.
 - **Runtime**: [`ptts`](https://crates.io/crates/ptts) (MIT or Apache 2.0), which Kyutai's own standalone binary is built on. `src/pocket.rs` follows that binary's source, which is MIT.
 
 ## Trying it

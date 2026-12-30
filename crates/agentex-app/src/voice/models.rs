@@ -1,4 +1,4 @@
-//! The two voice models on this Mac: whether they are here, and downloading
+//! The voice models on this Mac: whether they are here, and downloading
 //! and removing them. Settings › Voice shows it; only a click there uses the
 //! network.
 
@@ -12,13 +12,14 @@ use agentex_voice_output::{ATTRIBUTION, DOWNLOAD_BYTES, Model};
 use futures::StreamExt as _;
 use gpui_kit::{Context, SharedString, Task};
 
-/// Which of the two.
+/// Each download has its own slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Which {
     /// What hears the user: Parakeet.
     Hearing,
     /// What reads replies aloud: Pocket TTS, with the voice Lola.
     Speech,
+    English,
 }
 
 /// Where a model is.
@@ -55,7 +56,8 @@ pub(crate) struct Models {
     rt: tokio::runtime::Handle,
     pub(crate) hearing: ModelStore,
     pub(crate) speech: Model,
-    slots: [Slot; 2],
+    pub(crate) english: Model,
+    slots: [Slot; 3],
 }
 
 impl Models {
@@ -64,6 +66,7 @@ impl Models {
             rt,
             hearing: ModelStore::new(data.join("models")),
             speech: Model::new(data.join("voice/pocket-tts-es")),
+            english: Model::english(data.join("voice/pocket-tts-en")),
             slots: Default::default(),
         }
     }
@@ -84,7 +87,8 @@ impl Models {
                 ModelStatus::Missing { downloaded } => downloaded,
             },
             Which::Speech if self.speech.is_installed() => return State::Ready,
-            Which::Speech => 0,
+            Which::English if self.english.is_installed() => return State::Ready,
+            Which::English | Which::Speech => 0,
         };
         State::Missing { kept }
     }
@@ -101,6 +105,7 @@ impl Models {
         match which {
             Which::Hearing => self.hearing.spec().bytes,
             Which::Speech => DOWNLOAD_BYTES,
+            Which::English => agentex_voice_output::EN_DOWNLOAD_BYTES,
         }
     }
 
@@ -109,6 +114,7 @@ impl Models {
         match which {
             Which::Hearing => self.hearing.spec().credit,
             Which::Speech => ATTRIBUTION,
+            Which::English => agentex_voice_output::EN_ATTRIBUTION,
         }
     }
 
@@ -144,8 +150,13 @@ impl Models {
                     }
                 })
             }
-            Which::Speech => {
-                let (model, got) = (self.speech.clone(), done.clone());
+            Which::Speech | Which::English => {
+                let got = done.clone();
+                let model = if which == Which::English {
+                    self.english.clone()
+                } else {
+                    self.speech.clone()
+                };
                 let job = Abort(self.rt.spawn(async move {
                     model
                         .install(|bytes| got.store(bytes, Ordering::Relaxed))
@@ -207,10 +218,16 @@ impl Models {
     pub(crate) fn remove(&mut self, which: Which, cx: &mut Context<Self>) {
         let removed = match which {
             Which::Hearing => self.hearing.remove(),
-            Which::Speech => match std::fs::remove_dir_all(self.speech.dir()) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            },
+            Which::Speech | Which::English => {
+                match std::fs::remove_dir_all(if which == Which::English {
+                    self.english.dir()
+                } else {
+                    self.speech.dir()
+                }) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    other => other,
+                }
+            }
         };
         self.slots[which as usize].error = removed
             .err()

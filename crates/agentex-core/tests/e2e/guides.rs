@@ -64,6 +64,7 @@ fn picture() -> ImageSource {
 
 fn look() -> Prompt {
     Prompt {
+        reply_language: None,
         text: "look".into(),
         images: vec![picture()],
     }
@@ -406,6 +407,7 @@ async fn images_and_mentions_join_an_api_turn() {
     let agent = agent(ApiKind::Anthropic, &mock.url, dir.path());
     let events = run_session(agent, "first", 1, |s| {
         let prompt = Prompt {
+            reply_language: None,
             text: "read @notes.txt".into(),
             images: vec![picture()],
         };

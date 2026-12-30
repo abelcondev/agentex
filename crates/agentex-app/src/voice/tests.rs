@@ -90,7 +90,7 @@ impl Rig {
                 input: Box::new(move |_| {
                     super::VoiceInput::with_parts(Arc::new(hears.clone()), Arc::new(Deaf))
                 }),
-                speaker: Box::new(move |_| {
+                speaker: Box::new(move |_, _| {
                     let says = says.clone();
                     super::Speaker::with_parts(
                         move || Ok(Box::new(says.clone()) as Box<dyn Synth>),
@@ -342,6 +342,7 @@ fn talking_over_lola_quiets_her_until_the_next_reply(cx: &mut TestAppContext) {
     r.hear(finally("Espera, primero el README."), cx);
     r.agent(
         AgentEvent::FollowupSent {
+            reply_language: None,
             id: 0,
             text: "Espera, primero el README.".into(),
             guided: true,
@@ -674,4 +675,149 @@ fn only_long_repetitions_count_as_echo() {
         "no toques autenticación, encontré otra cosa",
         said
     ));
+}
+
+#[gpui_kit::test]
+fn spoken_turns_switch_voices_and_notices_in_the_same_chat(cx: &mut TestAppContext) {
+    use super::{
+        Language::{English, Spanish},
+        Mode,
+    };
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    let run = r.run(cx);
+    r.hear(finally("Revisa el build de hoy."), cx);
+    r.speaking(cx);
+    r.hear(Heard::SpeechStarted, cx);
+    r.hear(finally("Wait, please show me the code first."), cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert_eq!(talk(app).language, English);
+        assert!(!talk(app).speaking());
+    });
+    r.agent(
+        AgentEvent::FollowupSent {
+            reply_language: None,
+            id: 0,
+            text: "Wait, please show me the code first.".into(),
+            guided: true,
+        },
+        cx,
+    );
+    r.agent(delta("```rust\nfn main() {}\n```\n"), cx);
+    r.agent(AgentEvent::Error("failure".into()), cx);
+    r.until("English notices", cx, |app| {
+        talk(app).reply.text.contains("Something went wrong")
+    });
+    r.t.app.read_with(cx, |app, _| {
+        assert!(talk(app).reply.text.contains("on screen"))
+    });
+    r.hear(finally("Ahora dime por qué falla el login."), cx);
+    assert_eq!(r.run(cx), run);
+    r.t.app
+        .read_with(cx, |app, _| assert_eq!(talk(app).language, Spanish));
+    for (mode, text, expected) in [
+        (Mode::English, "Revisa el código.", English),
+        (Mode::Spanish, "Please check the code.", Spanish),
+    ] {
+        r.t.app.update(cx, |app, cx| {
+            app.set_voice(
+                agentex_core::config::Voice {
+                    language: mode,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+        r.until("listening", cx, listening);
+        r.hear(finally(text), cx);
+        r.t.app.read_with(cx, |app, _| {
+            assert_eq!(talk(app).language, expected);
+            assert_eq!(prompts(app, &a).last().unwrap(), text);
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn english_notices_and_original_spanish_dictation(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.t.app.update(cx, |app, _| {
+        app.config.voice.language = super::Mode::English
+    });
+    r.talk(&a, cx);
+    r.t.app.update_in(cx, |app, window, cx| {
+        let token = app.conv().token;
+        app.voice_event(
+            token,
+            &AgentEvent::Question {
+                id: "test".into(),
+                questions: vec![],
+                reply: oneshot::channel().0,
+            },
+            cx,
+        );
+        app.voice_event(
+            token,
+            &AgentEvent::PermissionRequest {
+                tool: "bash".into(),
+                summary: "test".into(),
+                diff: None,
+                allow_always: false,
+                project_rules: vec![],
+                reply: oneshot::channel().0,
+            },
+            cx,
+        );
+        let spoken = &talk(app).reply.text;
+        assert!(spoken.contains("question") && spoken.contains("permission"));
+        app.end_talk(cx);
+        app.start_dictation(window, cx);
+    });
+    r.dictated(finally("Revisa el código."), cx);
+    assert_eq!(r.composer(cx), "Revisa el código.");
+}
+
+#[gpui_kit::test]
+fn queued_replies_keep_their_language_and_a_missing_voice_stops_capture(cx: &mut TestAppContext) {
+    use super::{
+        Language::{English, Spanish},
+        Mode, Which,
+    };
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    r.speaking(cx);
+    r.hear(finally("Please check the server."), cx);
+    r.hear(finally("Ahora revisa los permisos."), cx);
+    for (id, language) in [(1, English), (2, Spanish)] {
+        r.agent(
+            AgentEvent::FollowupSent {
+                id,
+                text: "queued".into(),
+                guided: false,
+                reply_language: Some(language),
+            },
+            cx,
+        );
+        r.t.app.read_with(cx, |app, _| {
+            assert_eq!(talk(app).language, language);
+            assert_eq!(talk(app).last_input, Spanish);
+            assert!(talk(app).loud.is_some());
+        });
+    }
+    r.t.app.update(cx, |app, cx| {
+        app.voice.parts.ready = Box::new(|_, which| which != Which::English);
+        app.set_voice(
+            agentex_core::config::Voice {
+                language: Mode::Spanish,
+                ..Default::default()
+            },
+            cx,
+        );
+        assert!(app.voice.talk.is_some());
+        app.set_voice(Default::default(), cx);
+        assert!(app.voice.talk.is_none());
+        assert!(app.models_ready(false, cx));
+    });
 }

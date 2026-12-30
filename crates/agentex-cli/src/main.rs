@@ -585,6 +585,7 @@ async fn run() -> Result<()> {
             continue;
         };
         session.send(Command::Prompt(Prompt {
+            reply_language: None,
             text: prompt,
             images,
         }));
@@ -1182,7 +1183,9 @@ async fn show_events(
         match ev {
             AgentEvent::CancelConfirmed | AgentEvent::Settled(_) => {}
             AgentEvent::TurnStarted => running = true,
-            AgentEvent::FollowupSent { id, text, guided } => {
+            AgentEvent::FollowupSent {
+                id, text, guided, ..
+            } => {
                 waiting.remove(&id);
                 let how = if guided { " [guide]" } else { "" };
                 println!("\n{CYAN}›{RESET} {text}{DIM}{how}{RESET}");
@@ -1504,6 +1507,7 @@ fn send_followup(
     let images = attach_images(line, cwd)?;
     let p = session.follow_up(
         Prompt {
+            reply_language: None,
             text: line.to_string(),
             images,
         },

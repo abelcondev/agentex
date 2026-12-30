@@ -1662,6 +1662,14 @@ impl SettingsView {
                 "The Spanish voice that reads replies aloud.",
                 p,
                 cx,
+            ))
+            .child(self.render_voice_model(
+                Which::English,
+                2,
+                "Alba",
+                "The English voice that reads replies aloud.",
+                p,
+                cx,
             ));
         let current = self.voice.end_silence().as_millis() as u64;
         let label = SILENCES
@@ -1669,9 +1677,60 @@ impl SettingsView {
             .find(|(ms, _)| *ms == current)
             .map_or_else(|| format!("{current} ms"), |(_, label)| label.to_string());
         let this = cx.entity().downgrade();
+        use config::VoiceLanguage::{Auto, English, Spanish};
+        let languages = [
+            (Auto, "Automático"),
+            (Spanish, "Español"),
+            (English, "Inglés"),
+        ];
+        let selected = self.voice.language;
+        let owner = this.clone();
+        let language_menu = Button::new("voice-language")
+            .outline()
+            .small()
+            .w(px(148.))
+            .label(
+                languages
+                    .iter()
+                    .find(|(lang, _)| *lang == selected)
+                    .unwrap()
+                    .1,
+            )
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu.min_w(px(180.));
+                for (language, label) in languages {
+                    let owner = owner.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(language == selected)
+                            .on_click(move |_, _, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    this.set_voice(
+                                        config::Voice {
+                                            language,
+                                            ..this.voice.clone()
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
         let options = card(p)
             .child(
-                row("voice-speak-row", 0, p)
+                row("voice-language-row", 0, p)
+                    .child(setting(
+                        "Conversation language",
+                        "Automatic follows each spoken turn and needs both voices for playback. Dictation keeps your words.",
+                        p,
+                    ))
+                    .child(language_menu),
+            )
+            .child(
+                row("voice-speak-row", 1, p)
                     .child(setting(
                         "Read replies aloud",
                         "In a conversation. Code, diffs and logs stay on screen.",
@@ -1691,7 +1750,7 @@ impl SettingsView {
                     ),
             )
             .child(
-                row("voice-silence-row", 1, p)
+                row("voice-silence-row", 2, p)
                     .child(setting(
                         "Silence that sends",
                         "How long you stop talking before what you said goes to the agent.",

@@ -90,7 +90,8 @@ pub struct Speaker {
 impl Speaker {
     /// Costs nothing until it is used: the model may even be installed later.
     pub fn new(model: Model) -> (Self, Events) {
-        Self::with_parts(
+        Self::open(
+            model.english,
             move || Pocket::load(&model).map(|pocket| Box::new(pocket) as Box<dyn Voice>),
             |sound| Box::new(DefaultOutput::new(sound)),
         )
@@ -98,6 +99,14 @@ impl Speaker {
 
     #[doc(hidden)]
     pub fn with_parts(
+        load: impl Fn() -> Result<Box<dyn Voice>> + Send + 'static,
+        output: impl FnOnce(Arc<Sound>) -> Box<dyn Output> + Send + 'static,
+    ) -> (Self, Events) {
+        Self::open(false, load, output)
+    }
+
+    fn open(
+        english: bool,
         load: impl Fn() -> Result<Box<dyn Voice>> + Send + 'static,
         output: impl FnOnce(Arc<Sound>) -> Box<dyn Output> + Send + 'static,
     ) -> (Self, Events) {
@@ -116,7 +125,7 @@ impl Speaker {
                     since: Instant::now(),
                     renders: 0,
                 }
-                .run(load);
+                .run(load, english);
             })
             .expect("could not start the speech thread");
         (Self { sound }, received)
@@ -432,9 +441,9 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, load: impl Fn() -> Result<Box<dyn Voice>>) {
+    fn run(mut self, load: impl Fn() -> Result<Box<dyn Voice>>, english: bool) {
         let mut voice: Option<Box<dyn Voice>> = None;
-        let mut sentences = Sentences::default();
+        let mut sentences = Sentences::new(english);
         let mut turn = 0;
         while let Some(job) = self.next(voice.is_some()) {
             match job {
@@ -450,7 +459,7 @@ impl Worker {
                     let Some(voice) = &mut voice else { continue };
                     if turn != number {
                         turn = number;
-                        sentences = Sentences::default();
+                        sentences = Sentences::new(english);
                     }
                     let ready = guarded(|| {
                         Ok(if last {

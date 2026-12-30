@@ -25,16 +25,25 @@ const ROUNDS: usize = 5;
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let [dir, command, rest @ ..] = &args[..] else {
-        bail!("usage: speak MODEL_DIR install | say TEXT… | wav PREFIX TEXT… | bench");
+    let english = args.first() == Some(&"--english");
+    let [dir, command, rest @ ..] = &args[usize::from(english)..] else {
+        bail!("usage: speak [--english] MODEL_DIR install | say TEXT… | wav PREFIX TEXT… | bench");
     };
-    let model = Model::new(dir);
+    let (model, credit, bytes) = if english {
+        (
+            Model::english(dir),
+            agentex_voice_output::EN_ATTRIBUTION,
+            agentex_voice_output::EN_DOWNLOAD_BYTES,
+        )
+    } else {
+        (Model::new(dir), ATTRIBUTION, DOWNLOAD_BYTES)
+    };
     match *command {
         "install" => {
-            println!("{ATTRIBUTION}");
+            println!("{credit}");
             let shown = std::cell::Cell::new(0);
             let progress = |done: u64| {
-                let percent = done * 100 / DOWNLOAD_BYTES;
+                let percent = done * 100 / bytes;
                 if percent >= shown.get() + 10 {
                     shown.set(percent);
                     println!("{percent}%");

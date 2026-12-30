@@ -190,7 +190,7 @@ fn finish(out: &str) -> String {
 }
 
 /// `[text](target)` without its target.
-fn without_link_targets(text: &str) -> String {
+pub(crate) fn without_link_targets(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(at) = rest.find("](") {

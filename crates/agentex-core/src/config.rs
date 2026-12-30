@@ -207,10 +207,30 @@ impl Default for Sounds {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceLanguage {
+    #[default]
+    Auto,
+    Spanish,
+    English,
+}
+
+impl VoiceLanguage {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Spanish => "spanish",
+            Self::English => "english",
+        }
+    }
+}
+
 /// The app's voice mode (`[voice]` in the config file); the CLI ignores it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Voice {
+    pub language: VoiceLanguage,
     /// Whether replies are read aloud in a voice conversation.
     pub speak: bool,
     /// The silence, in milliseconds, that ends what the user is saying and
@@ -234,6 +254,7 @@ impl Voice {
 impl Default for Voice {
     fn default() -> Self {
         Self {
+            language: VoiceLanguage::Auto,
             speak: true,
             end_silence_ms: 1000,
         }
@@ -911,6 +932,7 @@ fn save_voice_to(path: &Path, voice: &Voice) -> Result<()> {
     }
     let t = &mut doc["voice"];
     t["speak"] = toml_edit::value(voice.speak);
+    t["language"] = toml_edit::value(voice.language.key());
     t["end_silence_ms"] = toml_edit::value(voice.end_silence_ms as i64);
     write_doc(path, &doc)
 }
@@ -1186,6 +1208,7 @@ mod tests {
         let path = tmp("voice");
         std::fs::write(&path, "# mine\nmemory = false\n").unwrap();
         let voice = Voice {
+            language: VoiceLanguage::English,
             speak: false,
             end_silence_ms: 1500,
         };

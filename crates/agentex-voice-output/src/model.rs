@@ -10,7 +10,7 @@ use std::time::Duration;
 
 /// Kyutai's repository without the voice cloning encoder: public, with no
 /// account or terms gate. Pinned, so an install is reproducible.
-const SOURCE: &str = "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/languages/spanish";
+const SOURCE: &str = "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/languages";
 
 /// The credit the model's license (CC BY 4.0) asks for. Show it wherever the
 /// model is offered or configured.
@@ -51,16 +51,56 @@ const FILES: [&File; 3] = [&WEIGHTS, &TOKENIZER, &VOICE];
 /// Bytes [`Model::install`] downloads into an empty folder.
 pub const DOWNLOAD_BYTES: u64 = WEIGHTS.size + TOKENIZER.size + VOICE.size;
 
-/// Pocket TTS in Spanish with the voice Lola, in a folder of its own.
+const EN_WEIGHTS: File = File {
+    source: "model.safetensors",
+    name: "model.safetensors",
+    size: 219_029_196,
+    sha256: "4c56cbd171c63e8a26ea61f5d48b8a0cd8f3c51f4652c0ab9a19bfcced8c931d",
+};
+const EN_TOKENIZER: File = File {
+    source: "tokenizer.json",
+    name: "tokenizer.json",
+    size: 245_020,
+    sha256: "f498428e1eafee50492f7be13dc9bfafcfc12e508cd0eb1b01c92ecd5d8c6687",
+};
+const EN_VOICE: File = File {
+    source: "embeddings/alba.safetensors",
+    name: "alba.safetensors",
+    size: 6_244_152,
+    sha256: "5850f417028fb2bf6de31e5e395e56ee7a21ac0e52ef31aebd4a6a2847d72e9c",
+};
+const EN_FILES: [&File; 3] = [&EN_WEIGHTS, &EN_TOKENIZER, &EN_VOICE];
+
+/// Bytes [`Model::install`] downloads into an empty folder.
+pub const EN_DOWNLOAD_BYTES: u64 = EN_WEIGHTS.size + EN_TOKENIZER.size + EN_VOICE.size;
+
+pub const EN_ATTRIBUTION: &str = "Pocket TTS by Kyutai, CC BY 4.0. Voice: Alba MacKenna.";
+
+/// One native model and its matching voice.
 #[derive(Debug, Clone)]
 pub struct Model {
     dir: PathBuf,
+    pub(crate) english: bool,
 }
 
 impl Model {
     /// The model in `dir`, which doesn't need to exist yet.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            english: false,
+        }
+    }
+
+    pub fn english(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            english: true,
+        }
+    }
+
+    fn files(&self) -> [&'static File; 3] {
+        if self.english { EN_FILES } else { FILES }
     }
 
     pub fn dir(&self) -> &Path {
@@ -70,7 +110,7 @@ impl Model {
     /// Whether every file is here, by size: cheap enough to ask while drawing.
     /// [`install`](Self::install) is what checks their contents.
     pub fn is_installed(&self) -> bool {
-        FILES
+        self.files()
             .iter()
             .all(|f| has_size(&self.dir.join(f.name), f.size))
     }
@@ -81,7 +121,9 @@ impl Model {
     /// Each file only takes its place once its SHA-256 matches, so dropping
     /// the future cancels cleanly.
     pub async fn install(&self, progress: impl Fn(u64)) -> Result<()> {
-        self.install_from(SOURCE, &FILES, progress).await
+        let language = if self.english { "english" } else { "spanish" };
+        self.install_from(&format!("{SOURCE}/{language}"), &self.files(), progress)
+            .await
     }
 
     async fn install_from(
@@ -162,7 +204,7 @@ impl Model {
     }
 
     pub(crate) fn voice(&self) -> PathBuf {
-        self.dir.join(VOICE.name)
+        self.dir.join(self.files()[2].name)
     }
 }
 

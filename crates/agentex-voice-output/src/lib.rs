@@ -1,4 +1,4 @@
-//! Spanish speech for the desktop app: text in, sound out, all on this Mac.
+//! Spanish and English speech for the desktop app: text in, sound out, all on this Mac.
 //!
 //! [`Model`] downloads Pocket TTS once; [`Speaker`] then says text as it
 //! arrives, without the network. See the crate's `README.md` for how to use it
@@ -13,7 +13,7 @@ mod spoken;
 mod text;
 
 pub use error::{Error, Result};
-pub use model::{ATTRIBUTION, DOWNLOAD_BYTES, Model};
+pub use model::{ATTRIBUTION, DOWNLOAD_BYTES, EN_ATTRIBUTION, EN_DOWNLOAD_BYTES, Model};
 pub use pocket::SAMPLE_RATE;
 pub use speaker::{Event, Events, Speaker, State, Turn, TurnId};
 
@@ -33,7 +33,7 @@ pub fn render(model: &Model, texts: &[&str], mut audio: impl FnMut(usize, &[f32]
     output::hurry();
     let mut voice = pocket::Pocket::load(model)?;
     for (i, text) in texts.iter().enumerate() {
-        for sentence in text::Sentences::default().finish(text) {
+        for sentence in text::Sentences::new(model.english).finish(text) {
             voice.speak(&sentence, &mut |samples| {
                 audio(i, samples);
                 true

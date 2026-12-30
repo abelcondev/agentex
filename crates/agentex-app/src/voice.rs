@@ -13,6 +13,8 @@
 //! microphone opens ([`LEARNING`]); until then the app doesn't listen while
 //! she speaks.
 
+mod language;
+use agentex_core::{agent::ReplyLanguage as Language, config::VoiceLanguage as Mode};
 mod models;
 mod orb;
 mod prose;
@@ -51,7 +53,7 @@ const REST: Duration = Duration::from_secs(120);
 /// A press shorter than this wasn't meant to hold.
 const TAP: Duration = Duration::from_millis(300);
 
-/// Said when the agent waits for the user. Lola speaks Spanish.
+/// Lola's spoken notices.
 const NEEDS_PERMISSION: &str = "\nNecesito tu permiso para seguir. Está en pantalla.\n";
 const HAS_QUESTION: &str = "\nTengo una pregunta. Está en pantalla.\n";
 const HAD_ERROR: &str = "\nHubo un error. Está en pantalla.\n";
@@ -65,7 +67,7 @@ struct Parts {
 }
 
 type Ready = Box<dyn Fn(&Models, Which) -> bool>;
-type OpenSpeaker = Box<dyn Fn(&Models) -> (Speaker, agentex_voice_output::Events)>;
+type OpenSpeaker = Box<dyn Fn(&Models, Language) -> (Speaker, agentex_voice_output::Events)>;
 
 impl Default for Parts {
     fn default() -> Self {
@@ -77,7 +79,12 @@ impl Default for Parts {
                     Arc::new(models.hearing.clone()),
                 )
             }),
-            speaker: Box::new(|models| Speaker::new(models.speech.clone())),
+            speaker: Box::new(|models, language| {
+                Speaker::new(match language {
+                    Language::English => models.english.clone(),
+                    Language::Spanish => models.speech.clone(),
+                })
+            }),
         }
     }
 }
@@ -100,6 +107,10 @@ pub(crate) struct Voice {
 
 /// A hands-free conversation with one chat.
 struct Talk {
+    /// The voice of the reply being played.
+    language: Language,
+    /// An ambiguous utterance follows the most recent input, even if queued.
+    last_input: Language,
     /// The session id of the chat it belongs to.
     chat: String,
     /// None while another chat is open.
@@ -233,6 +244,14 @@ impl Voice {
 }
 
 impl Talk {
+    fn select_language(&mut self, language: Language) {
+        if self.language != language {
+            self.hush(Silence::Interrupted);
+            self.loud = None;
+            self.language = language;
+        }
+    }
+
     /// Lola says nothing more of this reply.
     fn hush(&mut self, why: Silence) {
         self.reply.turn = None;
@@ -378,6 +397,8 @@ impl AgentexApp {
             ..Reply::default()
         };
         self.voice.talk = Some(Talk {
+            language: language::resolve(self.config.voice.language, "", Language::Spanish),
+            last_input: language::resolve(self.config.voice.language, "", Language::Spanish),
             chat: conv.session_id.clone(),
             mic: None,
             loud: None,
@@ -402,11 +423,21 @@ impl AgentexApp {
         cx.notify();
     }
 
+    fn models_ready(&self, speak: bool, cx: &Context<Self>) -> bool {
+        let models = self.voice.models.read(cx);
+        let installed = |which| (self.voice.parts.ready)(models, which);
+        installed(Which::Hearing)
+            && (!speak
+                || match self.config.voice.language {
+                    Mode::Auto => installed(Which::Speech) && installed(Which::English),
+                    Mode::Spanish => installed(Which::Speech),
+                    Mode::English => installed(Which::English),
+                })
+    }
+
     /// Whether the models are here; opens Settings › Voice when they aren't.
     fn voice_ready(&mut self, speak: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let models = self.voice.models.read(cx);
-        let ready = (self.voice.parts.ready)(models, Which::Hearing)
-            && (!speak || (self.voice.parts.ready)(models, Which::Speech));
+        let ready = self.models_ready(speak, cx);
         if !ready {
             self.toggle_settings(window, cx);
             if let Some(view) = &self.settings {
@@ -468,7 +499,14 @@ impl AgentexApp {
     /// Settings › Voice changed.
     pub(crate) fn set_voice(&mut self, voice: agentex_core::config::Voice, cx: &mut Context<Self>) {
         self.config.voice = voice;
+        if self.voice.talk.is_some() && !self.models_ready(self.config.voice.speak, cx) {
+            self.end_talk(cx);
+            self.voice_note("Conversation ended. Download the selected voices in Settings › Voice to start again.",cx);
+            return;
+        }
         if let Some(talk) = &mut self.voice.talk {
+            talk.last_input = language::resolve(self.config.voice.language, "", talk.last_input);
+            talk.select_language(talk.last_input);
             // The next one opens with the new silence.
             talk.mic = None;
             talk.hearing = None;
@@ -608,7 +646,9 @@ impl AgentexApp {
     }
 
     fn open_speaker(&mut self, cx: &mut Context<Self>) {
-        let (speaker, mut events) = (self.voice.parts.speaker)(self.voice.models.read(cx));
+        let Some(talk) = &self.voice.talk else { return };
+        let (speaker, mut events) =
+            (self.voice.parts.speaker)(self.voice.models.read(cx), talk.language);
         speaker.prepare();
         let task = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -765,10 +805,19 @@ impl AgentexApp {
                 .update(cx, |s, cx| s.set_selected_range(end..end, cx));
             self.write_words(end..end, &text, window, cx);
             self.voice_note(why, cx);
-        } else if self.conv().turn_active() {
-            self.send_guide(text.clone(), text.into(), Vec::new(), cx);
+            return;
+        }
+        let Some(talk) = &mut self.voice.talk else {
+            return;
+        };
+        let language = language::resolve(self.config.voice.language, &text, talk.last_input);
+        talk.last_input = language;
+        talk.select_language(language);
+        self.sync_voice(cx);
+        if self.conv().turn_active() {
+            self.send_guide(text.clone(), text.into(), Vec::new(), Some(language), cx);
         } else {
-            self.send_prompt(text, Vec::new(), cx);
+            self.send_prompt(text, Vec::new(), Some(language), cx);
         }
     }
 
@@ -786,6 +835,22 @@ impl AgentexApp {
         else {
             return;
         };
+        if let AgentEvent::FollowupSent {
+            reply_language: Some(language),
+            ..
+        } = ev
+        {
+            let selected = language::resolve(self.config.voice.language, "", *language);
+            talk.select_language(selected);
+            talk.next_reply();
+            if self.config.voice.speak && talk.loud.is_none() {
+                self.open_speaker(cx);
+            }
+            self.settle_voice(cx);
+            return;
+        }
+        let english = talk.language == Language::English;
+        talk.reply.prose.english = english;
         match ev {
             AgentEvent::TurnStarted | AgentEvent::FollowupSent { .. } => talk.next_reply(),
             AgentEvent::TextDelta(text) if talk.reply.silence.is_none() => {
@@ -812,10 +877,22 @@ impl AgentexApp {
                 }
             }
             AgentEvent::PermissionRequest { .. } | AgentEvent::HookReview { .. } => {
-                talk.say(NEEDS_PERMISSION)
+                talk.say(if english {
+                    "\nI need your permission to continue. Check the screen.\n"
+                } else {
+                    NEEDS_PERMISSION
+                })
             }
-            AgentEvent::Question { .. } => talk.say(HAS_QUESTION),
-            AgentEvent::Error(_) => talk.say(HAD_ERROR),
+            AgentEvent::Question { .. } => talk.say(if english {
+                "\nI have a question. Check the screen.\n"
+            } else {
+                HAS_QUESTION
+            }),
+            AgentEvent::Error(_) => talk.say(if english {
+                "\nSomething went wrong. Check the screen.\n"
+            } else {
+                HAD_ERROR
+            }),
             AgentEvent::TurnEnded => {
                 if talk.reply.silence.is_none() {
                     let said = talk.reply.prose.finish();

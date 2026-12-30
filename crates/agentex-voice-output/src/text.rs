@@ -17,19 +17,27 @@ const CLOSERS: &str = "\"'”’»)]*_`";
 #[derive(Default)]
 pub struct Sentences {
     pending: String,
+    english: bool,
 }
 
 impl Sentences {
+    pub fn new(english: bool) -> Self {
+        Self {
+            english,
+            ..Self::default()
+        }
+    }
+
     /// Adds `text` and returns the sentences it completes, ready to be said.
     pub fn push(&mut self, text: &str) -> Vec<String> {
-        say(self.take_whole(text))
+        say(self.take_whole(text), self.english)
     }
 
     /// As [`push`](Self::push), taking what is left as the last sentence.
     pub fn finish(&mut self, text: &str) -> Vec<String> {
         let mut done = self.take_whole(text);
         done.push(std::mem::take(&mut self.pending));
-        say(done)
+        say(done, self.english)
     }
 
     fn take_whole(&mut self, text: &str) -> Vec<String> {
@@ -44,12 +52,21 @@ impl Sentences {
 
 /// Writes the sentences as they are read aloud, joining the very short ones to
 /// the next.
-fn say(sentences: Vec<String>) -> Vec<String> {
+fn say(sentences: Vec<String>, english: bool) -> Vec<String> {
     let mut out: Vec<String> = vec![];
     let mut join = false;
     for sentence in sentences
         .iter()
-        .map(|s| spoken(s))
+        .map(|s| {
+            if english {
+                crate::spoken::without_link_targets(s)
+                    .trim()
+                    .trim_start_matches(['#', '>', ' '])
+                    .replace(['*', '`', '[', ']'], "")
+            } else {
+                spoken(s)
+            }
+        })
         .filter(|s| !s.is_empty())
     {
         let short = sentence.split_whitespace().count() < FEW_WORDS;
@@ -155,6 +172,14 @@ pub fn split_long(text: &str, max: usize, tokens: &dyn Fn(&str) -> usize) -> Vec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn english_keeps_native_spelling_and_drops_link_targets() {
+        assert_eq!(
+            Sentences::new(true).finish("Check the [build](https://example.com) and issue 42."),
+            ["Check the build and issue 42."]
+        );
+    }
 
     #[test]
     fn sentences_come_out_whole_whatever_the_pieces() {

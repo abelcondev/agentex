@@ -10,6 +10,7 @@ const SHOWN: &str = "Te lo dejo en pantalla.";
 /// of code; a line that is plainly prose is let through as it grows.
 #[derive(Default)]
 pub(crate) struct Prose {
+    pub(super) english: bool,
     /// The open line, not yet known to be prose.
     line: String,
     /// The open line is prose: the rest of it goes straight through.
@@ -100,7 +101,11 @@ impl Prose {
                     self.fence = Some((mark, length));
                 }
                 if !std::mem::replace(&mut self.leaving_out, true) {
-                    out.push_str(SHOWN);
+                    out.push_str(if self.english {
+                        "You can see it on screen."
+                    } else {
+                        SHOWN
+                    });
                     out.push('\n');
                 }
             }

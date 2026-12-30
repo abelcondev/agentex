@@ -11,7 +11,7 @@ agent, without the browser, emulator, document or presentation plugins.
 | `crates/agentex-cli` | `agentex` binary: terminal REPL for using and testing the core. |
 | `crates/agentex-app` | `agentex-app` binary: desktop interface built with GPUI ([gpui-kit](https://github.com/longbridge/gpui-kit)). |
 | `crates/agentex-voice-input` | Local speech recognition for the desktop app. [How to use it](crates/agentex-voice-input/README.md). Building it needs CMake. |
-| `crates/agentex-voice-output` | Spanish speech on this Mac with Pocket TTS, for the desktop app. [How to use it](crates/agentex-voice-output/README.md). |
+| `crates/agentex-voice-output` | Spanish and English speech on this Mac with Pocket TTS, for the desktop app. [How to use it](crates/agentex-voice-output/README.md). |
 
 ### Tools
 
@@ -585,16 +585,24 @@ so its keys answer it; focus goes back to the message box afterwards.
 
 ### Voice (app)
 
-Two ways to use your voice, in the open chat only. Everything runs on this Mac:
-the network is used once, to download the models in Settings › Voice (740 MB to
-recognize speech, 225 MB to speak), and audio is never saved.
+Settings › Voice downloads Parakeet for recognition (740 MB) and each Pocket TTS
+voice separately (about 225 MB each). Recognition, language detection and speech
+run locally after download. Audio is never saved. The chat provider receives
+the text as usual and may require a connection.
+
+**Automático** follows the language of each spoken turn. Download both voices
+for automatic playback. Common technical terms are ignored during detection.
+An ambiguous turn such as “GitHub” keeps the previous language, initially Spanish.
+**Español** always requests a Spanish reply and uses Lola. **Inglés** always
+requests English and uses Alba. Each manual mode only needs its own playback
+model. Dictation keeps the original wording in all three modes.
 
 - **Dictate**: hold the microphone button, or ⌃⇧D, and the words appear at the
   cursor as you say them. Nothing is sent: edit it and press Enter.
 - **Talk**: the button beside it, or ⌃⇧V, starts a conversation with the open
   chat, shown as an orb above the composer. When you stop talking, what you said
   is sent, as if you had typed it; a draft in the box stays there. Replies are
-  read aloud in Spanish as they are written, except for code, tables, diffs and
+  read aloud as they are written, except for code, tables, diffs and
   logs, which stay on screen. Hover over the orb to pause, minimize or end the
   conversation.
 
@@ -610,6 +618,7 @@ is told apart from the echo only while nothing is being read.
 
 ```toml
 [voice]
+language = "auto"      # auto, spanish or english
 speak = true           # read replies aloud in a conversation
 end_silence_ms = 1000  # the silence that ends what you say, 300 to 5000
 ```

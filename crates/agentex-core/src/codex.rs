@@ -981,7 +981,7 @@ impl Engine {
             "threadId": thread,
             "expectedTurnId": state.turn_id,
             "clientUserMessageId": steer_id(&pending),
-            "input": turn_input(&pending.prompt.text, &pending.prompt.images),
+            "input": turn_input(&pending.prompt.guide_text(), &pending.prompt.images),
         });
         let request = self.client.send_request("turn/steer", params).await?;
         state.steers.push(Steer {
@@ -1360,6 +1360,7 @@ impl Agent {
                 .chain(self.claude_task_reminder())
                 .chain(self.checks_reminder.take())
                 .chain(self.update_reminder.take())
+                .chain(self.voice_reminder.take())
                 .collect()
         } else {
             Vec::new()

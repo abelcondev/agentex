@@ -631,6 +631,7 @@ pub(crate) mod tests {
 
             app.dispatch(token, AgentEvent::FollowupRemoved { id: 2 }, cx);
             let sent = AgentEvent::FollowupSent {
+                reply_language: None,
                 id: 1,
                 text: "look".into(),
                 guided: true,

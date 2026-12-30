@@ -205,6 +205,8 @@ dependencies = [
  "libc",
  "markdown",
  "merman",
+ "objc2-foundation 0.3.2",
+ "objc2-natural-language",
  "reqwest",
  "serde",
  "serde_json",
@@ -6173,6 +6175,16 @@ dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
  "dispatch2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-natural-language"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43f3395c4eda23486f1ca42da8256021a99cf94ebe3cf189bfafeb7e197f8a6d"
+dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
 ]

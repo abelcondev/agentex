@@ -1144,7 +1144,7 @@ impl AgentexApp {
             let content = self.input.read(cx).content();
             self.set_composer("", window, cx);
             let attachments = std::mem::take(&mut self.conv_mut().attachments);
-            self.send_guide(text, content, attachments, cx);
+            self.send_guide(text, content, attachments, None, cx);
             return;
         }
         if self.conv().attachments.is_empty() {
@@ -1224,7 +1224,7 @@ impl AgentexApp {
             return;
         }
         let attached = std::mem::take(&mut self.conv_mut().attachments);
-        self.send_prompt(text, attached, cx);
+        self.send_prompt(text, attached, None, cx);
     }
 
     /// Hands a message to the open chat's agent while it works: it takes it at
@@ -1234,12 +1234,14 @@ impl AgentexApp {
         text: String,
         content: gpui_kit::component::input::InputContent,
         attachments: Vec<Attached>,
+        reply_language: Option<agentex_core::agent::ReplyLanguage>,
         cx: &mut Context<Self>,
     ) {
         let cwd = self.conv().cwd.clone();
         self.unhide_project(&cwd, cx);
         let pending = self.conv().session.follow_up(
             Prompt {
+                reply_language,
                 text,
                 images: attachments.iter().map(|a| a.source.clone()).collect(),
             },
@@ -1254,7 +1256,13 @@ impl AgentexApp {
     }
 
     /// Starts a turn of the open chat with a prompt.
-    fn send_prompt(&mut self, text: String, attached: Vec<Attached>, cx: &mut Context<Self>) {
+    fn send_prompt(
+        &mut self,
+        text: String,
+        attached: Vec<Attached>,
+        reply_language: Option<agentex_core::agent::ReplyLanguage>,
+        cx: &mut Context<Self>,
+    ) {
         self.note_asked(None);
         // A task made in this folder: it comes back to the list if it was
         // removed from it.
@@ -1272,6 +1280,7 @@ impl AgentexApp {
         self.conv_mut().running = true;
         self.record_active_project();
         self.conv().session.send(Command::Prompt(Prompt {
+            reply_language,
             text,
             images: attached.into_iter().map(|a| a.source).collect(),
         }));
@@ -1528,7 +1537,9 @@ impl AgentexApp {
                     self.refresh_git_header(cx);
                 }
             }
-            AgentEvent::FollowupSent { id, text, guided } => {
+            AgentEvent::FollowupSent {
+                id, text, guided, ..
+            } => {
                 self.follow_up_sent(&text);
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     self.continuations.store.taken(&conv.session_id, id);

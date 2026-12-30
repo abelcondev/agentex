@@ -2112,6 +2112,7 @@ impl Agent {
                 .chain(self.claude_task_reminder())
                 .chain(self.checks_reminder.take())
                 .chain(self.update_reminder.take())
+                .chain(self.voice_reminder.take())
                 .collect()
         } else {
             Vec::new()
@@ -2427,7 +2428,7 @@ impl Agent {
         for pending in inbox.lend() {
             let uuid = engine.new_uuid();
             let prompt = &pending.prompt;
-            let msg = user_message(&prompt.text, &prompt.images, &uuid);
+            let msg = user_message(&prompt.guide_text(), &prompt.images, &uuid);
             engine.guides.push(Guide {
                 uuid,
                 pending,

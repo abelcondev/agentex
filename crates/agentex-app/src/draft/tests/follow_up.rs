@@ -239,6 +239,7 @@ fn a_busy_chat_queues_it_and_what_it_waits_on_stays(cx: &mut TestAppContext) {
     t.app.update(cx, |app, cx| {
         let id = app.conv().pending_attachments[0].0;
         let ev = AgentEvent::FollowupSent {
+            reply_language: None,
             id,
             text: text.clone(),
             guided: false,
@@ -347,6 +348,7 @@ fn only_a_newer_word_in_the_project_chat_undoes_a_stop(cx: &mut TestAppContext) 
             let p = app.conversations[&token].session.pending();
             let p = p.last().unwrap();
             let ev = AgentEvent::FollowupSent {
+                reply_language: None,
                 id: p.id,
                 text: p.prompt.text.clone(),
                 guided: true,
@@ -379,6 +381,7 @@ fn only_a_newer_word_in_the_project_chat_undoes_a_stop(cx: &mut TestAppContext) 
     // Delivered, then stopped.
     t.app.update(cx, |app, cx| {
         let ev = AgentEvent::FollowupSent {
+            reply_language: None,
             id: app.conversations[&task].pending_attachments[0].0,
             text: follow::message(&sent.delivery_id, "Merge main"),
             guided: false,
@@ -462,6 +465,7 @@ fn a_message_edited_or_sent_since_the_stop_asks_again(cx: &mut TestAppContext) {
         app.conversations[&task].session.remove_pending(p.id);
         let text = p.prompt.text;
         let taken = AgentEvent::FollowupSent {
+            reply_language: None,
             id: p.id,
             text: text.clone(),
             guided: false,
@@ -488,6 +492,7 @@ fn a_message_edited_or_sent_since_the_stop_asks_again(cx: &mut TestAppContext) {
             app.conversations[&task].session.remove_pending(p.id);
             let text = p.prompt.text;
             let taken = AgentEvent::FollowupSent {
+                reply_language: None,
                 id: p.id,
                 text: text.clone(),
                 guided: false,
@@ -515,6 +520,7 @@ fn a_message_edited_or_sent_since_the_stop_asks_again(cx: &mut TestAppContext) {
         some(),
         // The user's own word joins that turn.
         AgentEvent::FollowupSent {
+            reply_language: None,
             id: 999,
             text: "Use tabs".into(),
             guided: true,
@@ -556,6 +562,7 @@ fn a_message_edited_or_sent_since_the_stop_asks_again(cx: &mut TestAppContext) {
         app.save_queued(cx);
         for id in [first, second] {
             let ev = AgentEvent::FollowupSent {
+                reply_language: None,
                 id,
                 text: "Send it to #12 again".into(),
                 guided: true,
