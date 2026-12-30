@@ -413,6 +413,31 @@ fn a_muted_session_drops_the_turn_and_keeps_the_microphone() {
 }
 
 #[test]
+fn it_takes_a_clearer_voice_while_the_app_speaks() {
+    let (mic, voice) = voice(Mic::default(), Engine::default());
+    let options = Options {
+        // 0.3 is -10 dBFS and 0.5 is -6.
+        least_level: -12.0,
+        ..Options::conversation()
+    };
+    let (session, mut events) = voice.start("a", options).unwrap();
+    assert_eq!(next(&mut events), Some(Event::State(State::Listening)));
+    let turn = |value: f32| {
+        mic.speak(value, 0.5);
+        mic.speak(0.0, 1.0);
+    };
+    turn(0.2);
+    turn(0.3);
+    session.over_playback(true);
+    turn(0.4);
+    turn(0.7);
+    session.over_playback(false);
+    turn(0.5);
+    session.finish();
+    assert_eq!(finals(&all(events)), ["3", "7", "5"]);
+}
+
+#[test]
 fn problems_are_reported_and_a_new_session_can_start() {
     let missing = Engine {
         missing: true,

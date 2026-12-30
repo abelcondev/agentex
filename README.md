@@ -10,8 +10,8 @@ agent, without the browser, emulator, document or presentation plugins.
 | `crates/agentex-core` | Agent loop, providers (Anthropic Messages and OpenAI-compatible Chat Completions, both streaming), tools and permissions. No UI. |
 | `crates/agentex-cli` | `agentex` binary: terminal REPL for using and testing the core. |
 | `crates/agentex-app` | `agentex-app` binary: desktop interface built with GPUI ([gpui-kit](https://github.com/longbridge/gpui-kit)). |
-| `crates/agentex-voice-input` | Local speech recognition for the desktop app, [not wired in yet](crates/agentex-voice-input/README.md). Building it needs CMake. |
-| `crates/agentex-voice-output` | Spanish speech on this Mac with Pocket TTS, not wired into the app yet. [How to use it](crates/agentex-voice-output/README.md). |
+| `crates/agentex-voice-input` | Local speech recognition for the desktop app. [How to use it](crates/agentex-voice-input/README.md). Building it needs CMake. |
+| `crates/agentex-voice-output` | Spanish speech on this Mac with Pocket TTS, for the desktop app. [How to use it](crates/agentex-voice-output/README.md). |
 
 ### Tools
 
@@ -552,6 +552,8 @@ same at once either way.
 | ⇧⌘N | New task in its own worktree |
 | ⌘O | Open a folder |
 | ⌘J | Show or hide the side pane (Files, Terminal, Issues, Notifications) |
+| ⌃⇧V | Start or end a voice conversation with the open chat |
+| ⌃⇧D | Dictate while it is held |
 | 1–9 | On a permission or question card: pick that option |
 | ↑ ↓ / Tab / Shift+Tab | On a card: move between options |
 | Enter | On a card: confirm the highlighted option (on a multiple-choice question: go on) |
@@ -580,6 +582,37 @@ Permission and question cards sit on top of the composer, numbered as
 in ZCode: a permission card offers Allow, Allow for session, Always allow in
 this project (when it applies) and Deny. A card takes focus when it appears,
 so its keys answer it; focus goes back to the message box afterwards.
+
+### Voice (app)
+
+Two ways to use your voice, in the open chat only. Everything runs on this Mac:
+the network is used once, to download the models in Settings › Voice (740 MB to
+recognize speech, 225 MB to speak), and audio is never saved.
+
+- **Dictate**: hold the microphone button, or ⌃⇧D, and the words appear at the
+  cursor as you say them. Nothing is sent: edit it and press Enter.
+- **Talk**: the button beside it, or ⌃⇧V, starts a conversation with the open
+  chat, shown as an orb above the composer. When you stop talking, what you said
+  is sent, as if you had typed it; a draft in the box stays there. Replies are
+  read aloud in Spanish as they are written, except for code, tables, diffs and
+  logs, which stay on screen. Hover over the orb to pause, minimize or end the
+  conversation.
+
+Talk over a reply, or click the orb, to interrupt it. Listening stops while
+agentex is not in front or another chat is open, and what you say never goes to
+a chat other than the one the conversation started with. Permissions are asked
+for as always, and are not answered by voice.
+
+Through speakers, the app's own voice is taken out of what the microphone hears.
+Learning it takes some 3 seconds of speech each time the microphone opens, when
+only a click on the orb interrupts. After that it takes a clear voice: a soft one
+is told apart from the echo only while nothing is being read.
+
+```toml
+[voice]
+speak = true           # read replies aloud in a conversation
+end_silence_ms = 1000  # the silence that ends what you say, 300 to 5000
+```
 
 ### Side pane (app)
 

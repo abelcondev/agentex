@@ -59,10 +59,13 @@ const HAD_ERROR: &str = "\nHubo un error. Está en pantalla.\n";
 /// Where the microphone, the recognizer and the voice come from: the real
 /// ones, or a test's.
 struct Parts {
-    ready: Box<dyn Fn(&Models, Which) -> bool>,
+    ready: Ready,
     input: Box<dyn Fn(&Models) -> VoiceInput>,
-    speaker: Box<dyn Fn(&Models) -> (Speaker, agentex_voice_output::Events)>,
+    speaker: OpenSpeaker,
 }
+
+type Ready = Box<dyn Fn(&Models, Which) -> bool>;
+type OpenSpeaker = Box<dyn Fn(&Models) -> (Speaker, agentex_voice_output::Events)>;
 
 impl Default for Parts {
     fn default() -> Self {
@@ -125,6 +128,8 @@ struct Mic {
     on: bool,
     listening: bool,
     muted: bool,
+    /// Whether it was told that Lola can be heard.
+    over_lola: bool,
     /// How much of Lola it has heard since it was last turned on.
     learned: Duration,
     _events: Task<()>,
@@ -301,6 +306,9 @@ impl Talk {
             let muted = audible && mic.learned < LEARNING;
             if std::mem::replace(&mut mic.muted, muted) != muted {
                 mic.session.mute(muted);
+            }
+            if std::mem::replace(&mut mic.over_lola, audible) != audible {
+                mic.session.over_playback(audible);
             }
         }
     }
@@ -642,6 +650,7 @@ impl AgentexApp {
                     on: true,
                     listening: false,
                     muted: false,
+                    over_lola: false,
                     learned: Duration::ZERO,
                     _events: events,
                 })

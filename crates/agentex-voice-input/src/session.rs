@@ -2,7 +2,7 @@
 
 use crate::audio::{Microphone, Sink, SystemMicrophone};
 use crate::resample::Resampler;
-use crate::segment::{Detector, FRAME, ONSET, Segmenter, Step};
+use crate::segment::{Detector, FRAME, ONSET, Segmenter, Step, decibels};
 use crate::turns::{Turn, join};
 use crate::worker::{self, Job, Ran, Reply};
 use crate::{Engine, Error, ModelStore};
@@ -17,6 +17,13 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+/// Through speakers, with nobody talking, the echo left of the app's voice was
+/// at -62 dBFS (median of the frames that sound like a voice).
+const LEAST_LEVEL: f32 = -45.0;
+/// While that voice plays, moments of its echo reach -41 dBFS. Whoever talks
+/// over someone else raises their voice.
+const OVER_PLAYBACK: f32 = 8.0;
+
 /// How turns end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -26,11 +33,15 @@ pub enum Mode {
     Conversation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Options {
     pub mode: Mode,
     /// The silence that counts as having stopped speaking.
     pub end_silence: Duration,
+    /// The quietest voice that starts a turn, in dBFS. What an [echo
+    /// canceller](crate::EchoCancellingMicrophone) leaves of the app's own
+    /// voice still sounds like one, only fainter than anybody's.
+    pub least_level: f32,
 }
 
 impl Options {
@@ -38,6 +49,8 @@ impl Options {
         Self {
             mode: Mode::Dictation,
             end_silence: Duration::from_millis(500),
+            // The user is holding a button: even a whisper counts.
+            least_level: -100.0,
         }
     }
 
@@ -45,6 +58,7 @@ impl Options {
         Self {
             mode: Mode::Conversation,
             end_silence: Duration::from_millis(800),
+            least_level: LEAST_LEVEL,
         }
     }
 }
@@ -171,7 +185,11 @@ impl VoiceInput {
             captures: 0,
             resampler: None,
             pending: Vec::new(),
-            segmenter: Segmenter::new((self.inner.detector)(), options.end_silence),
+            segmenter: Segmenter::new(
+                (self.inner.detector)(),
+                options.end_silence,
+                options.least_level,
+            ),
             turn: None,
             turns: 0,
             dropped: 0,
@@ -244,6 +262,12 @@ impl Session {
     /// until then what it lets through is not the user.
     pub fn mute(&self, muted: bool) {
         self.handle.send(Msg::Mute(muted));
+    }
+
+    /// Tells whether the app is playing speech. Meanwhile, it takes a clearer
+    /// voice to start a turn: part of what is heard may be its echo.
+    pub fn over_playback(&self, playing: bool) {
+        self.handle.send(Msg::OverPlayback(playing));
     }
 
     /// Releases the microphone, delivers the text of what was said and ends
@@ -334,6 +358,7 @@ pub(crate) enum Msg {
     Pause,
     Resume,
     Mute(bool),
+    OverPlayback(bool),
     Finish,
     Cancel,
 }
@@ -466,6 +491,10 @@ impl Run {
                     self.drop_turn();
                 }
                 self.muted = muted;
+            }
+            Msg::OverPlayback(playing) => {
+                self.segmenter
+                    .raise(if playing { OVER_PLAYBACK } else { 0.0 })
             }
             Msg::Finish => self.finish(),
             Msg::Cancel => return Err(Over(None)),
@@ -690,12 +719,7 @@ impl Run {
 
 /// How loud `samples` are, from 0 (a quiet room) to 1 (speaking up close).
 fn loudness(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let power = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
-    let db = 10.0 * power.max(1e-10).log10();
-    ((db + 55.0) / 45.0).clamp(0.0, 1.0)
+    ((decibels(samples) + 55.0) / 45.0).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]

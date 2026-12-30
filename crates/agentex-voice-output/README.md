@@ -2,7 +2,7 @@
 
 Spanish speech for the desktop app: text goes in as the assistant writes it, Lola's voice comes out of the default sound output. Everything runs in this process on the CPU. There is no Python and no speech service, and the network is only used to download the model once.
 
-It knows nothing about GPUI, chats or the microphone. The app doesn't depend on it yet: wiring it into the active chat is #515.
+It knows nothing about GPUI, chats or the microphone. The app reads replies aloud with it in a voice conversation: `crates/agentex-app/src/voice.rs`.
 
 ## Using it
 
@@ -32,6 +32,7 @@ No method of `Speaker` or `Turn` blocks, so call them from the UI thread. Read `
 | `Turn::finish()`, or dropping it | No more text: says what is left and ends. |
 | `Turn::stop()` / `Speaker::stop()` | Interrupts this turn / whichever is open. |
 | `Speaker::pause()` / `resume()` | Holds playback and goes on from the same sample. A pause also holds turns begun during it, until `resume()`. |
+| `Speaker::duck(bool)` | Goes on in a low voice, or back to normal: for when someone may have started to talk. |
 | `Speaker::state()` | `Idle`, `Waiting` (a turn is open with nothing to play yet), `Speaking` or `Paused`. |
 | `Speaker::level()` | RMS of what is playing right now, 0 in silence and mostly 0.02 to 0.2 in speech. An atomic read: call it on every frame of the orb. |
 | `Speaker::current()` | The `TurnId` being said. |
@@ -52,7 +53,7 @@ No method of `Speaker` or `Turn` blocks, so call them from the UI thread. Read `
 
 - **Code blocks, diffs and logs**: `push` says everything it is given, so leave them out. Inline Markdown (`**`, backticks, links, headings) is fine.
 - **Focus and chat changes**: call `pause()` when the app loses focus, and `stop()` when the chat changes.
-- **Self-triggering**: `Finished` means that the output took the last sample. The device still has its own buffer to play, tens of milliseconds, or a few hundred over Bluetooth. Echo cancellation is not done here.
+- **Self-triggering**: `Finished` means that the output took the last sample. The device still has its own buffer to play, tens of milliseconds, or a few hundred over Bluetooth. Echo cancellation is not done here: `agentex-voice-input` has it.
 - **Credit**: show `ATTRIBUTION` in Settings, next to the download.
 
 ## What it says
@@ -91,7 +92,16 @@ The speech threads run at user-interactive priority, because agents build while 
 
 Quality was checked by transcribing the audio back with Whisper (small). Spanish prose came back right, including sentences of up to 50 tokens and paragraphs of 25 s, and there was no clipping. Known limits:
 
-- Some English terms keep a strong Spanish accent, and were not always recognized: "merge", "squash", "build", "issue". No respelling did better.
+- Some English terms keep a strong Spanish accent. Each was said 15 times in sentences and transcribed back with Parakeet:
+
+  | Term | As written | Respelled |
+  |---|---|---|
+  | merge | 15 | not needed |
+  | squash | 13 | 13 at best, so it is left as written |
+  | build | 10 | 15 as "bild" |
+  | issue | 0 | 9 as "íschuu", and several of the misses were heard as "ischu" |
+
+  Respelling only changes what is said, never the text on screen.
 - Sentences of one or two words are a little less steady. They are said together with the next one when it has already arrived.
 - There is one voice and one speed. Kyutai also has a 24-layer Spanish model, of higher quality by their account and three times bigger; it is not supported.
 - Numbers guess the gender of what they count from its ending.

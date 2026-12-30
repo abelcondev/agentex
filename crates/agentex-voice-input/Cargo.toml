@@ -20,6 +20,9 @@ transcribe-cpp = "0.6"
 block2 = "0.6"
 coreaudio-rs = { version = "0.14", default-features = false, features = ["audio_toolbox"] }
 objc2 = "0.6"
+# The versions coreaudio-rs is built on, for the one callback it gets wrong here.
+objc2-audio-toolbox = { version = "0.3", default-features = false, features = ["std", "bitflags", "libc", "objc2-core-audio", "objc2-core-audio-types", "AUComponent", "AudioComponent", "AudioOutputUnit", "AudioUnitProperties"] }
+objc2-core-audio-types = { version = "0.3", default-features = false, features = ["std", "bitflags", "CoreAudioBaseTypes"] }
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
 
 [dev-dependencies]

@@ -114,13 +114,15 @@ impl Rig {
         panic!("never happened: {what}");
     }
 
-    /// Opens `chat` and starts talking to it.
+    /// Opens `chat` and starts talking to it. What its agent does is up to
+    /// the test: sending a prompt would start the real one.
     fn talk(&self, chat: &str, cx: &mut VisualTestContext) {
         self.t.go(chat, cx);
+        self.t.app.update(cx, |app, _| app.conv_mut().unplug());
         self.t
             .app
             .update_in(cx, |app, window, cx| app.toggle_talk(window, cx));
-        self.until("listening", cx, |app| listening(app));
+        self.until("listening", cx, listening);
     }
 
     fn run(&self, cx: &mut VisualTestContext) -> u64 {
@@ -363,6 +365,8 @@ fn it_does_not_listen_while_the_canceller_learns(cx: &mut TestAppContext) {
         assert!(muted(app));
         app.voice_passes(LEARNING / 2, cx);
         assert!(!muted(app));
+        // From then on, only a clear voice interrupts her.
+        assert!(talk(app).mic.as_ref().unwrap().over_lola);
         // Opening the microphone again starts over.
         app.voice.window_active = false;
         app.sync_voice(cx);

@@ -193,10 +193,10 @@ impl AgentexApp {
             (None, _) => (Lucide::AudioLines, "Talk to this chat (⌃⇧V)".into()),
         };
         let expand = minimized.is_some();
+        let icon = Icon::new(icon).when(here, |icon| icon.text_color(p.ember));
         let conversation = sidebar::icon_button("talk", icon, tip)
             .size(style::BUTTON_SM_HEIGHT)
             .rounded(style::RADIUS_SM)
-            .when(here, |b| b.text_color(p.ember))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if expand {
                     this.minimize_talk(false, cx)
