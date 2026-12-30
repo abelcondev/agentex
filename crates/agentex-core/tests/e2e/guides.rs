@@ -313,7 +313,7 @@ async fn guides_join_a_codex_turn_with_their_images() {
 async fn a_codex_guide_does_not_split_a_call_from_its_result() {
     use agentex_core::message::Block;
     let dir = TempDir::new();
-    let (session, mut rx) = start(fake_codex(&dir), "steer-ok");
+    let (session, mut rx) = start(fake_codex(&dir), "steer-after-image");
     until(&mut rx, "call:bash:sleep 5").await;
     session.follow_up("a".into(), Followup::Guide);
     until(&mut rx, "turn_ended").await;
@@ -332,7 +332,10 @@ async fn a_codex_guide_does_not_split_a_call_from_its_result() {
             _ => Some("text"),
         })
         .collect();
-    assert_eq!(blocks, ["text", "call", "result", "guide", "text"]);
+    assert_eq!(
+        blocks,
+        ["text", "call", "result", "call", "result", "guide", "text"]
+    );
 }
 
 /// The turn ended before the steer got there: the message is the next prompt.

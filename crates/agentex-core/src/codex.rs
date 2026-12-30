@@ -13,6 +13,7 @@
 //! A message the user sends meanwhile joins the running turn with `turn/steer`.
 
 pub(crate) mod background;
+pub mod generated;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -591,6 +592,7 @@ pub struct Engine {
     client: acp::Client,
     /// The Codex thread id it serves.
     thread: String,
+    rollout: Option<PathBuf>,
     /// The MCP servers it was started with; a change restarts the process.
     mcp: BTreeMap<String, ServerConfig>,
     /// The URL of agentex's own MCP server it was started with.
@@ -699,6 +701,7 @@ impl Engine {
             Self {
                 client,
                 thread,
+                rollout: resp["thread"]["path"].as_str().map(PathBuf::from),
                 mcp,
                 bridge,
                 own,
@@ -931,6 +934,9 @@ struct TurnState {
     called: HashSet<String>,
     /// Tool items completed via `AgentEvent::ToolResult`.
     finished: HashSet<String>,
+    /// Image completions can arrive both live and in the rollout. They
+    /// never leave an outstanding tool call for a guide to wait on.
+    generated_images: HashSet<String>,
     /// Agent/plan items that already streamed deltas.
     streamed_items: HashSet<String>,
     /// File change metadata keyed by `itemId`.
@@ -1418,6 +1424,7 @@ impl Agent {
             false
         };
 
+        let rollout = generated::Rollout::start(engine.rollout.as_deref(), &thread);
         let start_req_id = engine.client.send_request("turn/start", params).await?;
         if record {
             self.record_prompt(text, images);
@@ -1453,6 +1460,16 @@ impl Agent {
                 }
                 if sent_collaboration_reset && let Some(e) = self.codex.as_mut() {
                     e.reset_collaboration_mode = false;
+                }
+                if let (Some(rollout), Some(tid)) = (rollout, state.turn_id.clone()) {
+                    let owner = thread.clone();
+                    if let Ok(Some(images)) =
+                        tokio::task::spawn_blocking(move || rollout.images(&owner, &tid)).await
+                    {
+                        for image in images {
+                            self.codex_image(&thread, image, &mut state, tx);
+                        }
+                    }
                 }
                 return self.codex_finish_turn(&turn, interrupted, tx);
             }
@@ -1640,6 +1657,15 @@ impl Agent {
                         "turn/completed" => {
                             let deadline = tokio::time::Instant::now() + STEER_TIMEOUT;
                             state.completed = Some((params["turn"].clone(), deadline));
+                        }
+                        "item/completed" if params["item"]["type"] == "imageGeneration" => {
+                            if params["threadId"] == thread
+                                && let Some(turn) = state.turn_id.as_deref()
+                                && params["turnId"] == turn
+                                && let Ok(image) = serde::Deserialize::deserialize(&params["item"])
+                            {
+                                self.codex_image(&thread, image, &mut state, tx);
+                            }
                         }
                         _ => {
                             self.codex_notification(&method, &params, &mut state, tx);
@@ -2083,6 +2109,41 @@ impl Agent {
             }
             _ => {}
         }
+    }
+
+    fn codex_image(
+        &mut self,
+        thread: &str,
+        image: generated::Image,
+        state: &mut TurnState,
+        tx: &mpsc::UnboundedSender<AgentEvent>,
+    ) {
+        if !image.valid(thread) || !state.generated_images.insert(image.id.clone()) {
+            return;
+        }
+        // Reuse the paired transcript blocks so the UI can rebuild the row
+        // without retaining the result bytes or replaying a user attachment.
+        let id = image.id;
+        let name = generated::TOOL.to_owned();
+        let input = json!({"thread":thread, "image":id, "turn":state.turn_id});
+        let summary = generated::summary(&input);
+        let _ = tx.send(AgentEvent::ToolCall {
+            id: id.clone(),
+            name: name.clone(),
+            summary,
+            input: input.clone(),
+            diff: None,
+        });
+        append(
+            &mut self.history,
+            Role::Assistant,
+            Block::ToolUse {
+                id: id.clone(),
+                name,
+                input,
+            },
+        );
+        self.emit_tool_result(id, "Image generated.".into(), false, tx);
     }
 
     fn emit_tool_result(

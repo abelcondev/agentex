@@ -288,8 +288,12 @@ while True:
         bridge = params.get("config", {}).get("mcp_servers", {}).get("agentex", {}).get("url")
         threads += 1
         tid = f"th{threads}"
+        rollout = None
+        if os.path.exists("rollout-path"):
+            with open("rollout-path") as f:
+                rollout = f.read()
         send({"id": rid, "result": {
-            "thread": {"id": tid},
+            "thread": {"id": tid, "path": rollout},
             "model": params.get("model") or "gpt-5.4",
             "modelProvider": "openai",
             "cwd": params.get("cwd") or os.getcwd(),
@@ -338,6 +342,34 @@ while True:
             continue
         send({"id": rid, "result": {"turn": {"id": turn_id, "items": [], "status": "inProgress"}}})
         notify("turn/started", {"threadId": tid, "turn": {"id": turn_id, "items": [], "status": "inProgress"}})
+
+        if text.startswith("generate-images"):
+            def image(item_id, owner=tid, turn=turn_id, **fields):
+                item = dict(type="imageGeneration", id=item_id, status="completed",
+                            result="omitted", revisedPrompt="omitted")
+                item.update(fields)
+                notify("item/completed", {"threadId": owner, "turnId": turn, "item": item})
+
+            image("foreign", owner="other")
+            image("late", turn="old")
+            image("unsafe", savedPath="/tmp/unrelated.png")
+            image("../escape")
+            image("failed", status="failed")
+            for suffix in ("a", "a"):
+                key = f"exec-{turns}-{suffix}"
+                home = os.environ["CODEX_HOME"]
+                image(key, savedPath=os.path.join(home, "generated_images", tid, key + ".png"))
+            with open(rollout, "a") as f:
+                for suffix in ("a", "b"):
+                    key = f"exec-{turns}-{suffix}"
+                    item = dict(type="Extension", kind="image_gen.generation", id=key,
+                                status="completed", result="omitted",
+                                savedPath=os.path.join(home, "generated_images", tid, key + ".png"))
+                    payload = dict(type="item_completed", thread_id=tid, turn_id=turn_id, item=item)
+                    print(json.dumps(dict(type="event_msg", payload=payload)), file=f)
+            notify("turn/completed", {"threadId": tid, "turn": {"id": turn_id,
+                                      "items": [], "status": "completed"}})
+            continue
 
         if text.startswith("limits"):
             notify("account/rateLimits/updated", {"rateLimits": {
@@ -452,6 +484,9 @@ while True:
         # Works until it is steered; what follows "steer-" is how that goes.
         if text.startswith("steer-"):
             how = text.splitlines()[0]
+            if how == "steer-after-image":
+                notify("item/completed", {"threadId": tid, "turnId": turn_id,
+                                          "item": dict(type="imageGeneration", id="exec-1", status="completed")})
             command = {"id": f"cmd{turns}", "type": "commandExecution", "command": "sleep 5",
                        "status": "inProgress"}
             notify("item/started", {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": command})

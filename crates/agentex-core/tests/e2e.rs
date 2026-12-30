@@ -375,6 +375,7 @@ fn isolate_sessions() {
         // SAFETY: runs once, first thing in every test, before any test reads
         // the environment.
         unsafe {
+            std::env::set_var("CODEX_HOME", dir.join("codex"));
             std::env::set_var("AGENTEX_DATA_DIR", dir);
             std::env::set_var("AGENTEX_CONFIG_DIR", config);
             // Nor the user's browser.
@@ -6222,6 +6223,67 @@ fn fake_codex(dir: &TempDir) -> Agent {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     let cfg = ProviderConfig::new("codex", ApiKind::Codex, path.to_str().unwrap(), "default");
     Agent::new(cfg, dir.path().to_path_buf())
+}
+
+#[tokio::test]
+async fn codex_generated_images_stay_in_their_turn_on_disk_and_live() {
+    use agentex_core::codex::generated;
+    let dir = TempDir::new();
+    let mut agent = fake_codex(&dir);
+    let home = PathBuf::from(std::env::var_os("CODEX_HOME").unwrap());
+    let sessions = home.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let images = home.join("generated_images/th1");
+    std::fs::create_dir_all(&images).unwrap();
+    let unrelated = dir.path().join("unrelated.png");
+    std::fs::write(&unrelated, b"unrelated").unwrap();
+    let link = images.join("exec-1-a.png");
+    std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+    assert!(!generated::safe_to_preview(&link));
+    let regular = images.join("exec-1-b.png");
+    std::fs::write(&regular, b"output").unwrap();
+    assert!(generated::safe_to_preview(&regular));
+    let rollout = sessions.join("rollout-test-th1.jsonl");
+    std::fs::write(dir.path().join("rollout-path"), rollout.to_str().unwrap()).unwrap();
+    let mut live = Vec::new();
+    for turn in 1..=2 {
+        let (ok, seen) = codex_turn(
+            &mut agent,
+            "generate-images",
+            Decision::Allow,
+            None,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(ok);
+        let rows: Vec<_> = seen
+            .into_iter()
+            .filter(|s| s.starts_with("call:codex_generated_image:"))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        for (row, suffix) in rows.iter().zip(["a", "b"]) {
+            assert!(row.ends_with(&format!("/generated_images/th1/exec-{turn}-{suffix}.png")));
+        }
+        live.extend(rows);
+    }
+    let saved = Session::load(&agent.session_id).unwrap();
+    let mut restored = Vec::new();
+    let mut turn = 0;
+    for block in saved.history.iter().flat_map(|m| &m.content) {
+        match block {
+            Block::Text { text } if text == "generate-images" => turn += 1,
+            Block::ToolUse { name, input, .. } if name == generated::TOOL => {
+                assert_eq!(input["turn"], format!("turn-{turn}"));
+                assert_eq!(input.as_object().unwrap().len(), 3);
+                restored.push(format!(
+                    "call:{name}:{}",
+                    agentex_core::tools::summarize_in(name, input, dir.path())
+                ));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(restored, live);
 }
 
 #[tokio::test]

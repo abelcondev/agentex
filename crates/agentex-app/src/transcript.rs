@@ -1,5 +1,6 @@
 //! The conversation: its items and how each one renders.
 
+use agentex_core::codex::generated;
 use std::ops::Range;
 use std::time::Duration;
 
@@ -364,6 +365,7 @@ pub(crate) enum Kind {
     User,
     Assistant,
     Thinking,
+    Generated,
     Tool,
     Error,
     Notice,
@@ -375,6 +377,7 @@ impl Item {
             Item::User { .. } => Kind::User,
             Item::Assistant { .. } => Kind::Assistant,
             Item::Thinking { .. } => Kind::Thinking,
+            Item::Tool { name, .. } if name == generated::TOOL => Kind::Generated,
             Item::Tool { .. } => Kind::Tool,
             Item::Error(_) => Kind::Error,
             Item::Notice(_) => Kind::Notice,
@@ -705,15 +708,16 @@ fn build_turns(
             while answer > body.start
                 && matches!(
                     kinds[answer - 1],
-                    Kind::Assistant | Kind::Error | Kind::Notice
+                    Kind::Assistant | Kind::Error | Kind::Notice | Kind::Generated
                 )
             {
                 answer -= 1;
             }
             let work = body.start..answer;
-            if kinds[work.clone()]
-                .iter()
-                .any(|k| matches!(k, Kind::Tool | Kind::Thinking))
+            if !kinds[work.clone()].contains(&Kind::Generated)
+                && kinds[work.clone()]
+                    .iter()
+                    .any(|k| matches!(k, Kind::Tool | Kind::Thinking))
             {
                 out.push(DisplayRow::Row(Row::Work { user, range: work }));
             } else {
@@ -773,15 +777,16 @@ pub(crate) fn layout(kinds: &[Kind], running: bool) -> Vec<Row> {
             while answer > body.start
                 && matches!(
                     kinds[answer - 1],
-                    Kind::Assistant | Kind::Error | Kind::Notice
+                    Kind::Assistant | Kind::Error | Kind::Notice | Kind::Generated
                 )
             {
                 answer -= 1;
             }
             let work = body.start..answer;
-            if kinds[work.clone()]
-                .iter()
-                .any(|k| matches!(k, Kind::Tool | Kind::Thinking))
+            if !kinds[work.clone()].contains(&Kind::Generated)
+                && kinds[work.clone()]
+                    .iter()
+                    .any(|k| matches!(k, Kind::Tool | Kind::Thinking))
             {
                 rows.push(Row::Work { user, range: work });
             } else {
@@ -867,6 +872,7 @@ pub(crate) fn duration_label(d: Duration) -> String {
 /// How a tool call reads in its row: the verb ZCode puts before it.
 fn tool_verb(name: &str, done: bool) -> &str {
     let (past, now) = match name {
+        generated::TOOL => ("Generated image", "Generating image"),
         "read" => ("Read", "Reading"),
         "write" => ("Wrote", "Writing"),
         "edit" => ("Edited", "Editing"),
@@ -1376,6 +1382,7 @@ impl AgentexApp {
                     col = col.children(self.file_thumbnail(
                         ix,
                         self.conv().cwd.join(path),
+                        name == generated::TOOL,
                         window,
                         cx,
                     ));
@@ -1956,7 +1963,7 @@ pub(crate) fn last_lines(s: &str, n: usize) -> String {
 }
 
 fn file_tool(name: &str) -> bool {
-    matches!(name, "read" | "write" | "edit")
+    matches!(name, "read" | "write" | "edit" | generated::TOOL)
 }
 
 pub(crate) fn image_path(item: &Item) -> Option<&std::path::Path> {
@@ -1974,7 +1981,7 @@ pub(crate) fn file_image(
     width: u32,
     height: u32,
 ) -> Option<Arc<RenderImage>> {
-    if !path.is_file() {
+    if !generated::safe_to_preview(path) || !path.is_file() {
         return None;
     }
     let reader = image::ImageReader::open(path)
@@ -2025,6 +2032,7 @@ impl AgentexApp {
         &self,
         ix: usize,
         path: PathBuf,
+        generated: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -2036,6 +2044,15 @@ impl AgentexApp {
             .h(px(80.));
         // Reserve the final size while loading. Failed reads leave no slot.
         let slot = match window.use_asset::<Thumbnail>(&path, cx) {
+            Some(None) if generated => {
+                return Some(
+                    div()
+                        .text_sm()
+                        .text_color(p.muted)
+                        .child("Image preview unavailable")
+                        .into_any_element(),
+                );
+            }
             Some(None) => return None,
             None => slot,
             Some(Some((image, _))) => slot
@@ -2228,6 +2245,40 @@ mod tests {
             live: String::new(),
             expanded: false,
         }
+    }
+
+    #[gpui_kit::test]
+    fn generated_images_survive_history_and_work_folding(cx: &mut gpui_kit::TestAppContext) {
+        use agentex_core::{
+            codex::generated,
+            message::{Block, Message, Role},
+        };
+        let (fixture, cx) = crate::draft::tests::Fixture::open(cx);
+        fixture.app.update_in(cx, |app, _, cx| {
+            let input = serde_json::json!({"thread":"test-thread","turn":"t","image":"exec-test"});
+            let history = [
+                Message::user_text("generate"),
+                Message {
+                    role: Role::Assistant,
+                    content: vec![Block::ToolUse {
+                        id: "exec-test".into(),
+                        name: generated::TOOL.into(),
+                        input,
+                    }],
+                },
+            ];
+            let mut items = super::items_from_history(&history, &[], &app.conv().cwd, cx);
+            let path = super::image_path(&items[1]).unwrap();
+            assert!(path.ends_with("generated_images/test-thread/exec-test.png"));
+            assert!(super::file_image(path, 120, 80).is_none());
+            items.push(make_tool("after", "bash", Some(("ok", false))));
+            for running in [true, false] {
+                assert!(
+                    full_display_rows(&items, running)
+                        .contains(&super::DisplayRow::Row(Row::Item(1)))
+                );
+            }
+        });
     }
 
     #[test]
