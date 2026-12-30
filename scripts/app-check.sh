@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Build, lint and test agentex-app in this worktree, then post the result to the
-# PR head commit as the commit status `app (local)`. Stands in for the macOS CI
-# job on PRs while the hosted runner is a bottleneck (#238).
+# Build, lint and test agentex-app and agentex-voice-input in this worktree, then
+# post the result to the PR head commit as the commit status `app (local)`. Stands
+# in for the macOS CI job on PRs while the hosted runner is a bottleneck (#238).
 #
 # Usage: scripts/app-check.sh [--dry-run]   (--dry-run: run the checks, post nothing)
 set -euo pipefail
@@ -56,7 +56,12 @@ if [ "$dry_run" = 0 ]; then
   echo "app-check: PR #${pr%% *} at $sha"
 fi
 
-post pending "Running fmt, build, clippy, test for agentex-app"
+if ! command -v cmake >/dev/null; then
+  echo "app-check: cmake is missing (agentex-voice-input builds transcribe.cpp); brew install cmake" >&2
+  exit 1
+fi
+
+post pending "Running fmt, build, clippy, test for the macOS crates"
 
 run() { # name command...
   local name=$1; shift
@@ -69,11 +74,11 @@ run() { # name command...
 }
 
 run fmt    cargo fmt --all --check
-run build  cargo build -p agentex-app --all-targets --locked
-run clippy cargo clippy -p agentex-app --all-targets --locked -- -D warnings
-run test   cargo test -p agentex-app --locked
+run build  cargo build -p agentex-app -p agentex-voice-input --all-targets --locked
+run clippy cargo clippy -p agentex-app -p agentex-voice-input --all-targets --locked -- -D warnings
+run test   cargo test -p agentex-app -p agentex-voice-input --locked
 
 run stress scripts/perf.sh --smoke
 
-post success "fmt, build, clippy -D warnings, test and stress passed for agentex-app"
+post success "fmt, build, clippy -D warnings, test and stress passed for the macOS crates"
 echo "app-check: passed"

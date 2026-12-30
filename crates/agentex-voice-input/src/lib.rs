@@ -1,0 +1,27 @@
+//! Local speech recognition for the desktop app: microphone capture, speech
+//! boundaries and live text, with Parakeet TDT 0.6B v3 running on this
+//! machine. Audio never leaves the process and is never written to disk.
+//!
+//! [`VoiceInput`] is the app-wide entry point: it owns the model and one
+//! inference thread. [`VoiceInput::start`] opens a [`Session`] bound to one
+//! chat, with its own [`Events`] stream. Nothing here blocks the caller, needs
+//! an async runtime or knows about GPUI. See `README.md` for how to wire it up.
+
+mod audio;
+mod error;
+mod model;
+mod recognizer;
+mod resample;
+mod segment;
+mod session;
+mod turns;
+mod worker;
+
+pub use audio::{Microphone, Sink, SystemMicrophone};
+pub use error::Error;
+pub use model::{Download, DownloadEvent, ModelSpec, ModelStatus, ModelStore, PARAKEET_V3};
+pub use recognizer::{Engine, Recognizer};
+pub use session::{Event, Events, Mode, Options, Session, State, VoiceInput};
+
+/// The sample rate recognition works at, in Hz.
+pub const SAMPLE_RATE: u32 = 16_000;
