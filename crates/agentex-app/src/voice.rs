@@ -183,6 +183,8 @@ struct Dictation {
     /// What it put in the composer, and where.
     span: Range<usize>,
     text: String,
+    /// Composer after the last partial, to distinguish edits from repeated words.
+    previous: String,
     /// The user changed those words: what is left is theirs.
     edited: bool,
     /// Let go: the last words are on their way.
@@ -500,7 +502,7 @@ impl AgentexApp {
             self.end_talk(cx);
             return;
         }
-        let here = self.talking_here();
+        let here = self.talking_here() && self.no_talk_here().is_none();
         let live = self.voice_live();
         let speak = self.config.voice.speak;
         if here && speak && self.voice.talk.as_ref().is_some_and(|t| t.loud.is_none()) {
@@ -688,7 +690,7 @@ impl AgentexApp {
     /// What is heard in a conversation.
     fn on_talk(&mut self, run: u64, event: Heard, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let here = self.talking_here();
+        let here = self.talking_here() && self.no_talk_here().is_none();
         let Some(talk) = self.voice.talk.as_mut().filter(|t| {
             // Checked again where it counts: only the open chat, and only
             // from the microphone that is open for it.
@@ -862,6 +864,7 @@ impl AgentexApp {
             since: Instant::now(),
             session: Some(session),
             span: 0..0,
+            previous: String::new(),
             text: String::new(),
             edited: false,
             finishing: false,
@@ -978,12 +981,22 @@ impl AgentexApp {
             if words.is_empty() {
                 return;
             }
-            cursor
-        } else if value.get(d.span.clone()) == Some(d.text.as_str()) {
+            // A retracted partial must never delete a selection.
+            cursor.end..cursor.end
+        } else if value.as_str() == d.previous {
             d.span.clone()
-        } else if let Some(at) = value.find(&d.text) {
-            // Something was typed before it.
+        } else if d.previous.matches(&d.text).count() == 1
+            && value.matches(&d.text).count() == 1
+            && value.ends_with(&d.previous[d.span.start..])
+        {
+            // Only the prefix changed. Anchor to the unchanged suffix.
+            let at = value.len() - (d.previous.len() - d.span.start);
             at..at + d.text.len()
+        } else if value.starts_with(&d.previous[..d.span.end])
+            && d.previous.matches(&d.text).count() == 1
+            && value.matches(&d.text).count() == 1
+        {
+            d.span.clone()
         } else {
             d.edited = true;
             return;
@@ -991,6 +1004,7 @@ impl AgentexApp {
         let (span, text) = self.write_words(span, words, window, cx);
         if let Some(d) = &mut self.voice.dictation {
             (d.span, d.text) = (span, text);
+            d.previous = self.input.read(cx).value().to_string();
         }
     }
 

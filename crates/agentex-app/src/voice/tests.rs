@@ -239,6 +239,25 @@ fn what_is_said_is_sent_and_the_draft_stays(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn changing_to_a_worktree_discards_pending_speech(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    let run = r.run(cx);
+    r.hear(partial("borra"), cx);
+    r.t.app.update(cx, |app, cx| {
+        app.set_worktree_mode(true, cx);
+        app.sync_voice(cx);
+        assert!(talk(app).mic.is_none());
+        app.set_worktree_mode(false, cx);
+        app.sync_voice(cx);
+    });
+    r.hear_from(run, finally("Borra la rama."), cx);
+    r.t.app
+        .read_with(cx, |app, _| assert_eq!(prompts(app, &a), ["hello"]));
+}
+
+#[gpui_kit::test]
 fn words_never_reach_another_chat(cx: &mut TestAppContext) {
     let (r, cx) = Rig::open(cx);
     let (a, b) = (r.t.saved_chat(cx), r.t.saved_chat(cx));
@@ -541,6 +560,26 @@ fn dictation_writes_at_the_cursor_and_stays_editable(cx: &mut TestAppContext) {
     assert_eq!(r.composer(cx), "");
     r.t.go(&a, cx);
     assert_eq!(r.composer(cx), mine);
+}
+
+#[gpui_kit::test]
+fn retracting_or_deleting_a_partial_keeps_the_draft(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.t.go(&a, cx);
+    r.t.write("hola ", cx);
+    r.t.app.update_in(cx, |app, window, cx| {
+        app.input.update(cx, |s, cx| s.set_selected_range(0..5, cx));
+        app.start_dictation(window, cx);
+    });
+    r.dictated(partial("hola"), cx);
+    assert_eq!(r.composer(cx), "hola hola");
+    r.dictated(Heard::NothingSaid { turn: 1 }, cx);
+    assert_eq!(r.composer(cx), "hola ");
+    r.dictated(partial("hola"), cx);
+    r.t.write("hola ", cx);
+    r.dictated(finally("Hola mundo."), cx);
+    assert_eq!(r.composer(cx), "hola ");
 }
 
 #[gpui_kit::test]

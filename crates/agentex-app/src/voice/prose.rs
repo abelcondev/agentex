@@ -20,6 +20,7 @@ pub(crate) struct Prose {
     leaving_out: bool,
     /// Whether the line before was blank: indented code needs one.
     after_blank: bool,
+    in_hunk: bool,
 }
 
 /// What a line of the reply is.
@@ -41,7 +42,7 @@ impl Prose {
                 self.end_line(&mut out);
             } else if self.flowing {
                 out.push_str(&std::mem::take(&mut self.line));
-            } else if self.fence.is_none() && flows(&self.line, self.after_blank) {
+            } else if self.fence.is_none() && !self.in_hunk && flows(&self.line, self.after_blank) {
                 self.flowing = true;
                 self.leaving_out = false;
                 out.push_str(&std::mem::take(&mut self.line));
@@ -80,7 +81,13 @@ impl Prose {
             }
             return;
         }
-        self.after_blank = kind == Line::Blank;
+        if self.in_hunk && line.starts_with([' ', '+', '-', '\\']) {
+            return;
+        }
+        self.in_hunk = line.starts_with("@@ ");
+        // An indented code block continues across consecutive indented lines.
+        self.after_blank =
+            kind == Line::Blank || (self.after_blank && kind == Line::Shown && indented(&line));
         match kind {
             Line::Blank => {}
             Line::Prose => {
@@ -101,6 +108,10 @@ impl Prose {
     }
 }
 
+fn indented(line: &str) -> bool {
+    line.starts_with("    ") || line.starts_with('\t')
+}
+
 fn kind(line: &str, after_blank: bool) -> Line {
     let text = line.trim();
     if text.is_empty() {
@@ -113,8 +124,7 @@ fn kind(line: &str, after_blank: bool) -> Line {
             return Line::Fence(mark, length);
         }
     }
-    let indented = line.starts_with("    ") || line.starts_with('\t');
-    let shown = indented && after_blank && !is_item(text)
+    let shown = indented(line) && after_blank && !is_item(text)
         || text.starts_with('|')
         || text.starts_with('<') && text.ends_with('>')
         || ["diff --git ", "@@ ", "+++ ", "--- ", "index "]
@@ -195,6 +205,14 @@ mod tests {
         );
         for size in [1, 2, 7, 40, 1000] {
             assert_eq!(said(reply, size), whole, "in pieces of {size}");
+        }
+    }
+
+    #[test]
+    fn multiline_code_and_diff_bodies_stay_on_screen() {
+        let reply = "Así:\n\n    let a = 1;\n    let b = 2;\n\n@@ -1,2 +1,2 @@\n-old\n+new\n this context has several words here\nListo.";
+        for size in [1, 5, 1000] {
+            assert_eq!(said(reply, size), format!("Así:\n{SHOWN}\nListo.\n"));
         }
     }
 
