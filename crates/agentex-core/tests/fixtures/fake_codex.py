@@ -484,6 +484,9 @@ while True:
         # Works until it is steered; what follows "steer-" is how that goes.
         if text.startswith("steer-"):
             how = text.splitlines()[0]
+            if how == "steer-after-image":
+                notify("item/completed", {"threadId": tid, "turnId": turn_id,
+                                          "item": dict(type="imageGeneration", id="exec-1", status="completed")})
             command = {"id": f"cmd{turns}", "type": "commandExecution", "command": "sleep 5",
                        "status": "inProgress"}
             notify("item/started", {"threadId": tid, "turnId": turn_id, "startedAtMs": 1, "item": command})

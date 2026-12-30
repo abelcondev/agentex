@@ -934,6 +934,9 @@ struct TurnState {
     called: HashSet<String>,
     /// Tool items completed via `AgentEvent::ToolResult`.
     finished: HashSet<String>,
+    /// Image completions can arrive both live and in the rollout. They
+    /// never leave an outstanding tool call for a guide to wait on.
+    generated_images: HashSet<String>,
     /// Agent/plan items that already streamed deltas.
     streamed_items: HashSet<String>,
     /// File change metadata keyed by `itemId`.
@@ -2115,7 +2118,7 @@ impl Agent {
         state: &mut TurnState,
         tx: &mpsc::UnboundedSender<AgentEvent>,
     ) {
-        if !image.valid(thread) || !state.finished.insert(image.id.clone()) {
+        if !image.valid(thread) || !state.generated_images.insert(image.id.clone()) {
             return;
         }
         // Reuse the paired transcript blocks so the UI can rebuild the row
