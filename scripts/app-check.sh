@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Build, lint and test agentex-app and agentex-voice-input in this worktree, then
-# post the result to the PR head commit as the commit status `app (local)`. Stands
-# in for the macOS CI job on PRs while the hosted runner is a bottleneck (#238).
+# Build, lint and test agentex-app and the two voice crates (agentex-voice-input
+# and agentex-voice-output) in this worktree, then post the result to the PR head
+# commit as the commit status `app (local)`. Stands in for the macOS CI job on
+# PRs while the hosted runner is a bottleneck (#238).
 #
 # Usage: scripts/app-check.sh [--dry-run]   (--dry-run: run the checks, post nothing)
 set -euo pipefail
@@ -74,9 +75,9 @@ run() { # name command...
 }
 
 run fmt    cargo fmt --all --check
-run build  cargo build -p agentex-app -p agentex-voice-input --all-targets --locked
-run clippy cargo clippy -p agentex-app -p agentex-voice-input --all-targets --locked -- -D warnings
-run test   cargo test -p agentex-app -p agentex-voice-input --locked
+run build  cargo build -p agentex-app -p agentex-voice-input -p agentex-voice-output --all-targets --locked
+run clippy cargo clippy -p agentex-app -p agentex-voice-input -p agentex-voice-output --all-targets --locked -- -D warnings
+run test   cargo test -p agentex-app -p agentex-voice-input -p agentex-voice-output --locked
 
 run stress scripts/perf.sh --smoke
 

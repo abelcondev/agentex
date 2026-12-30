@@ -11,6 +11,7 @@ agent, without the browser, emulator, document or presentation plugins.
 | `crates/agentex-cli` | `agentex` binary: terminal REPL for using and testing the core. |
 | `crates/agentex-app` | `agentex-app` binary: desktop interface built with GPUI ([gpui-kit](https://github.com/longbridge/gpui-kit)). |
 | `crates/agentex-voice-input` | Local speech recognition for the desktop app, [not wired in yet](crates/agentex-voice-input/README.md). Building it needs CMake. |
+| `crates/agentex-voice-output` | Spanish speech on this Mac with Pocket TTS, not wired into the app yet. [How to use it](crates/agentex-voice-output/README.md). |
 
 ### Tools
 

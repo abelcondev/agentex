@@ -1,0 +1,25 @@
+[package]
+name = "agentex-voice-output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+futures.workspace = true
+# Gradium's Rust runtime for Pocket TTS, on the CPU: the one Kyutai's own
+# standalone binary is built on.
+ptts = { version = "0.10.2", features = ["hf"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+safetensors = "0.7"
+serde_json.workspace = true
+sha2 = "0.10"
+# The tensors that cross ptts's API: must be the version ptts uses.
+xn = "0.2.16"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+coreaudio-rs = { version = "0.14", default-features = false, features = ["audio_toolbox"] }
+libc = "0.2"
+
+[dev-dependencies]
+anyhow.workspace = true
+tokio.workspace = true
