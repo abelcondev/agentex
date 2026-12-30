@@ -18,6 +18,7 @@ transcribe-cpp = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"
+coreaudio-rs = { version = "0.14", default-features = false, features = ["audio_toolbox"] }
 objc2 = "0.6"
 objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
 

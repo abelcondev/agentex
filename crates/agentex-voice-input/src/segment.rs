@@ -106,6 +106,12 @@ impl Segmenter {
         Step::Started(self.before.drain(..).collect())
     }
 
+    /// Starts over, forgetting speech that was going on: whether there was.
+    pub(crate) fn reset(&mut self) -> bool {
+        self.interrupted();
+        std::mem::take(&mut self.speaking)
+    }
+
     /// The audio that follows does not continue what came before (a pause).
     /// Speech that was going on still is, and its silence is counted anew.
     pub(crate) fn interrupted(&mut self) {

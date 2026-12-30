@@ -392,6 +392,27 @@ fn a_pause_frees_the_microphone_and_keeps_the_turn() {
 }
 
 #[test]
+fn a_muted_session_drops_the_turn_and_keeps_the_microphone() {
+    let (mic, voice) = voice(Mic::default(), Engine::default());
+    let (session, mut events) = voice.start("a", Options::conversation()).unwrap();
+    assert_eq!(next(&mut events), Some(Event::State(State::Listening)));
+    mic.speak(0.2, 0.5);
+    assert_eq!(next(&mut events), Some(Event::SpeechStarted));
+    session.mute(true);
+    let dropped = std::iter::from_fn(|| next(&mut events))
+        .find(|e| !matches!(e, Event::Partial { .. } | Event::SpeechEnded));
+    assert_eq!(dropped, Some(Event::NothingSaid { turn: 1 }));
+    mic.speak(0.3, 2.0);
+    mic.speak(0.0, 1.0);
+    assert!(mic.is_open());
+    session.mute(false);
+    mic.speak(0.4, 0.5);
+    mic.speak(0.0, 1.0);
+    session.finish();
+    assert_eq!(finals(&all(events)), ["4"]);
+}
+
+#[test]
 fn problems_are_reported_and_a_new_session_can_start() {
     let missing = Engine {
         missing: true,

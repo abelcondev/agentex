@@ -164,6 +164,7 @@ impl VoiceInput {
             jobs: self.inner.jobs.clone(),
             allowed: false,
             paused: false,
+            muted: false,
             finishing: false,
             failure: None,
             capture: None,
@@ -173,6 +174,7 @@ impl VoiceInput {
             segmenter: Segmenter::new((self.inner.detector)(), options.end_silence),
             turn: None,
             turns: 0,
+            dropped: 0,
             texts: HashMap::new(),
             partial: None,
             runs: 0,
@@ -232,6 +234,16 @@ impl Session {
     /// Takes the microphone again and goes on with the open turn.
     pub fn resume(&self) {
         self.handle.send(Msg::Resume);
+    }
+
+    /// Stops hearing without releasing the microphone, or hears again. What was
+    /// being said is dropped, with a [`Event::NothingSaid`].
+    ///
+    /// For the first seconds an [echo canceller](crate::EchoCancellingMicrophone)
+    /// spends learning the room: it learns only from an open microphone, and
+    /// until then what it lets through is not the user.
+    pub fn mute(&self, muted: bool) {
+        self.handle.send(Msg::Mute(muted));
     }
 
     /// Releases the microphone, delivers the text of what was said and ends
@@ -321,6 +333,7 @@ pub(crate) enum Msg {
     },
     Pause,
     Resume,
+    Mute(bool),
     Finish,
     Cancel,
 }
@@ -349,6 +362,7 @@ struct Run {
     jobs: Sender<Job>,
     allowed: bool,
     paused: bool,
+    muted: bool,
     finishing: bool,
     /// What to report once the last text is out.
     failure: Option<Error>,
@@ -362,6 +376,8 @@ struct Run {
     segmenter: Segmenter,
     turn: Option<Turn>,
     turns: u64,
+    /// The last turn dropped by muting: late text of its parts is ignored.
+    dropped: u64,
     /// The text of the closed parts of each turn without a final text.
     texts: HashMap<u64, String>,
     /// The partial being worked on: its run, and what tells it is stale.
@@ -445,6 +461,12 @@ impl Run {
                     self.listen()?;
                 }
             }
+            Msg::Mute(muted) => {
+                if muted && !self.muted && !self.finishing {
+                    self.drop_turn();
+                }
+                self.muted = muted;
+            }
             Msg::Finish => self.finish(),
             Msg::Cancel => return Err(Over(None)),
         }
@@ -460,6 +482,21 @@ impl Run {
             self.release();
             self.emit(Event::State(State::Finishing));
             self.end_turn();
+        }
+    }
+
+    /// Forgets the open turn as if nothing had been said.
+    fn drop_turn(&mut self) {
+        if self.segmenter.reset() {
+            self.emit(Event::SpeechEnded);
+        }
+        self.pending.clear();
+        self.shared.level.store(0, Ordering::Relaxed);
+        self.drop_partial();
+        if let Some(turn) = self.turn.take() {
+            self.dropped = turn.id;
+            self.texts.remove(&turn.id);
+            self.emit(Event::NothingSaid { turn: turn.id });
         }
     }
 
@@ -492,6 +529,9 @@ impl Run {
     }
 
     fn audio(&mut self, samples: &[f32], rate: u32) {
+        if self.muted {
+            return;
+        }
         self.shared
             .level
             .store(loudness(samples).to_bits(), Ordering::Relaxed);
@@ -613,6 +653,9 @@ impl Run {
             self.waiting -= 1;
         }
         let ran = result.map_err(|e| Over(Some(e)))?;
+        if kind == Kind::Part && turn == self.dropped {
+            return Ok(());
+        }
         let before = self.texts.get(&turn).map_or("", String::as_str);
         let text = join(before, &ran.text);
         match kind {

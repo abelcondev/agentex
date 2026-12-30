@@ -17,6 +17,14 @@ pub use model::{ATTRIBUTION, DOWNLOAD_BYTES, Model};
 pub use pocket::SAMPLE_RATE;
 pub use speaker::{Event, Events, Speaker, State, Turn, TurnId};
 
+/// For the tests of the app: a [`Speaker`] over a stand-in for the model and
+/// for the sound output.
+#[doc(hidden)]
+pub mod parts {
+    pub use crate::output::Output;
+    pub use crate::speaker::{Sound, Voice};
+}
+
 /// Says `text` into memory instead of the speakers, for tests and
 /// measurements: blocks until it is all done, calling `audio` with each piece.
 #[doc(hidden)]
