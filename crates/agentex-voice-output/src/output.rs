@@ -93,3 +93,14 @@ impl Output for DefaultOutput {
 
     fn stop(&mut self) {}
 }
+
+/// Puts the calling thread ahead of builds and other background work. Speech
+/// is heard as it is made: on a busy Mac it would otherwise stutter.
+pub fn hurry() {
+    #[cfg(target_os = "macos")]
+    // SAFETY: it only changes the scheduling of the calling thread. If it is
+    // refused, the thread stays as it was.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+}

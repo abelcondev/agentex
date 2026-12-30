@@ -107,11 +107,13 @@ fn ends_after(before: &str, after: &str) -> Option<bool> {
         return Some(false);
     }
     let word = line.rsplit([' ', '(']).next().unwrap_or(line);
-    if word != "p" && abbreviation(word).is_none() {
+    let next = after.trim_start();
+    let is_p = word.eq_ignore_ascii_case("p");
+    let ends_line = after[..after.len() - next.len()].contains('\n');
+    if ends_line || (!is_p && abbreviation(word).is_none()) {
         return Some(true);
     }
-    let next = after.trim_start();
-    if word == "p" {
+    if is_p {
         return (next.len() > 1).then(|| !next.to_lowercase().starts_with("ej"));
     }
     // These can close a sentence; the rest come before a name.
@@ -218,8 +220,13 @@ mod tests {
         );
         assert_eq!(sentences.finish(""), ["Ahora no."]);
         assert_eq!(
-            sentences.finish("Usa otro, p. ej. este mismo."),
-            ["Usa otro, por ejemplo este mismo."]
+            sentences.finish("P. ej. este mismo archivo."),
+            ["Por ejemplo este mismo archivo."]
+        );
+        // The end of the line settles it, whenever the next one comes.
+        assert_eq!(
+            sentences.push("Los servidores están en EE. UU.\n"),
+            ["Los servidores están en estados unidos."]
         );
     }
 

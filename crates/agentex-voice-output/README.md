@@ -87,6 +87,8 @@ On an M4 with 16 GB, in release, while other builds were running:
 
 The Python package (4.0.1) took 33–49 ms to the first warm block on an M4, so the Rust version is at least as fast. Its first block is silence, some 300 ms of it before each sentence. Here that lead is cut to 40 ms, which is why the second row is the one that is heard.
 
+The speech threads run at user-interactive priority, because agents build while Lola talks. With a load average of 90 that kept synthesis at 1.8 to 3.3 times real time and the first sound at 60 to 170 ms (medians). Without it, synthesis fell to 0.5 to 1.0 times, which stutters.
+
 Quality was checked by transcribing the audio back with Whisper (small). Spanish prose came back right, including sentences of up to 50 tokens and paragraphs of 25 s, and there was no clipping. Known limits:
 
 - Some English terms keep a strong Spanish accent, and were not always recognized: "merge", "squash", "build", "issue". No respelling did better.

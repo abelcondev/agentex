@@ -59,10 +59,13 @@ const UNITS: &[(&str, &str, &str)] = &[
     ("€", "un euro", "euros"),
 ];
 
-/// Whether `word`, on its own after a number, is its unit: the "ms" of
-/// "33 ms". "x" and "k" are more likely variables.
-pub fn is_unit(word: &str) -> bool {
-    !["x", "k", "K"].contains(&word) && UNITS.iter().any(|(unit, ..)| *unit == word)
+/// The unit `word` is, on its own after a number: the "ms" of "33 ms". "x" and
+/// "k" are more likely variables.
+pub fn unit(word: &str) -> Option<&'static str> {
+    let (_, _, many) = UNITS
+        .iter()
+        .find(|(unit, ..)| *unit == word && !["x", "k", "K"].contains(unit))?;
+    Some(many)
 }
 
 /// `word` in words when it is a number or something made of numbers: a
@@ -94,6 +97,7 @@ pub fn say(word: &str, form: Form) -> Option<String> {
         .or_else(|| time(word))
         .or_else(|| date(word))
         .or_else(|| between(word, '/', "de", form))
+        .or_else(|| between(word, ':', "a", form))
         .or_else(|| between(word, '-', "a", form))
         .or_else(|| between(word, '–', "a", form))
         .or_else(|| quantity(word))
@@ -144,21 +148,25 @@ fn price(amount: &str, dollars: bool) -> Option<String> {
     Some(format!("{said} {of}{currency}"))
 }
 
+/// "14:30", "14:30:05".
 fn time(word: &str) -> Option<String> {
-    let (hours, minutes) = word.split_once(':')?;
-    if minutes.len() != 2 || hours.len() > 2 {
+    let mut fields = word.split(':');
+    let hours = fields.next().filter(|h| h.len() <= 2)?;
+    let rest: Vec<&str> = fields.collect();
+    if !(1..=2).contains(&rest.len()) || rest.iter().any(|f| f.len() != 2) {
         return None;
     }
-    let (h, m): (u64, u64) = (hours.parse().ok()?, minutes.parse().ok()?);
-    if h > 23 || m > 59 {
-        return None;
+    let hours = hours.parse().ok().filter(|h| *h < 24)?;
+    let mut said = integer(hours, Form::Feminine);
+    if rest == ["00"] {
+        return Some(said + " en punto");
     }
-    let hours = integer(h, Form::Feminine);
-    Some(match m {
-        0 => format!("{hours} en punto"),
-        1..=9 => format!("{hours} cero {}", integer(m, Form::Alone)),
-        _ => format!("{hours} {}", integer(m, Form::Alone)),
-    })
+    for field in rest {
+        let n = field.parse().ok().filter(|n| *n < 60)?;
+        said += if n < 10 && n > 0 { " cero " } else { " " };
+        said += &integer(n, Form::Alone);
+    }
+    Some(said)
 }
 
 fn date(word: &str) -> Option<String> {
@@ -395,23 +403,15 @@ mod tests {
         check(&[
             ("14:30", "catorce treinta"),
             ("9:05", "nueve cero cinco"),
+            ("14:30:05", "catorce treinta cero cinco"),
+            ("16:9", "dieciséis a nueve"),
             ("2026-12-30", "treinta de diciembre de dos mil veintiséis"),
         ]);
     }
 
     #[test]
     fn what_is_not_a_number_is_refused() {
-        for word in [
-            "",
-            ".",
-            "a5cbf41",
-            "3.",
-            "sha256",
-            "99:99",
-            "2026-13-01",
-            "/",
-            "1/",
-        ] {
+        for word in ["", ".", "a5cbf41", "3.", "sha256", "2026-13-01", "/", "1/"] {
             assert_eq!(say(word, Form::Alone), None, "{word:?}");
         }
     }

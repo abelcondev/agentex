@@ -22,6 +22,7 @@ pub use speaker::{Event, Events, Speaker, State, Turn, TurnId};
 #[doc(hidden)]
 pub fn render(model: &Model, texts: &[&str], mut audio: impl FnMut(usize, &[f32])) -> Result<()> {
     use speaker::Voice as _;
+    output::hurry();
     let mut voice = pocket::Pocket::load(model)?;
     for (i, text) in texts.iter().enumerate() {
         for sentence in text::Sentences::default().finish(text) {

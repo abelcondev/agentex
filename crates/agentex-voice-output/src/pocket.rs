@@ -6,6 +6,7 @@
 //! on an M4, so a second thread would buy nothing.
 
 use crate::model::Model;
+use crate::output::hurry;
 use crate::speaker::Voice;
 use crate::text::split_long;
 use crate::{Error, Result};
@@ -177,7 +178,10 @@ fn start_threads() {
     xn::threadpool::start_pool_with(config, |work| {
         std::thread::Builder::new()
             .name("agentex-voice-output-worker".into())
-            .spawn(work)
+            .spawn(move || {
+                hurry();
+                work();
+            })
             .expect("could not start a speech worker thread");
     });
 }

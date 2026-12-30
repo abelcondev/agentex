@@ -15,6 +15,8 @@ use number::Form;
 
 /// Stripped from around a word: quotes, brackets and Markdown marks.
 const AROUND: &str = "\"'“”‘’«»()[]{}<>*_`~¿¡|";
+/// The part of those that is never an operator.
+const QUOTES: &str = "\"'“”‘’«»()*`";
 const PAUSES: &str = ".,;:!?…";
 
 /// One sentence as it is said, with its capital and final mark; empty when
@@ -22,24 +24,41 @@ const PAUSES: &str = ".,;:!?…";
 pub fn spoken(sentence: &str) -> String {
     let mut sentence = without_link_targets(sentence);
     if is_shouted(&sentence) {
-        sentence = sentence.to_lowercase();
+        sentence = lowered(&sentence);
     }
-    let sentence = sentence.trim_start().trim_start_matches(['>', '#']);
-    let words: Vec<&str> = sentence.split_whitespace().collect();
+    let mut words: Vec<&str> = sentence.split_whitespace().collect();
+    // The marks of a heading or a quote.
+    let marks = words
+        .iter()
+        .take_while(|w| w.chars().all(|c| c == '#' || c == '>'));
+    words.drain(..marks.count());
     let mut out = String::new();
     let mut i = 0;
     while let Some(raw) = words.get(i) {
         i += 1;
+        let next_raw = words.get(i).copied().unwrap_or("");
         // Before trimming, which takes "<" for a bracket.
-        if let Some(symbol) = lexicon::symbol(raw) {
-            push(&mut out, symbol, None);
+        let (operator, pause) = trim_marks(raw, QUOTES);
+        if let Some(symbol) = lexicon::symbol(operator) {
+            // "Ajustes > Privacidad" compares nothing.
+            let is_menu =
+                operator == ">" && !raw.contains('`') && !next_raw.contains(char::is_numeric);
+            push(&mut out, if is_menu { "," } else { symbol }, pause);
             continue;
         }
+        let raw = match limit(raw) {
+            Some((said, rest)) => {
+                push(&mut out, said, None);
+                rest
+            }
+            None => raw,
+        };
         let (core, pause) = trim(raw);
-        let (next, next_pause) = words.get(i).map_or(("", None), |w| trim(w));
+        let (next, next_pause) = trim(next_raw);
         if pause == Some('.') {
             // Its period is not a pause.
-            let whole = if core == "p" && next.eq_ignore_ascii_case("ej") {
+            let is_por = core.eq_ignore_ascii_case("p") && next.eq_ignore_ascii_case("ej");
+            let whole = if is_por {
                 Some("por")
             } else {
                 abbreviation(core)
@@ -49,64 +68,86 @@ pub fn spoken(sentence: &str) -> String {
                 continue;
             }
         }
-        if let Some(bound) = bound(raw, core) {
-            push(&mut out, bound, None);
-        }
-        // "1 MB" is one amount: "un mega".
-        if pause.is_none()
-            && number::is_unit(next)
-            && let Some(said) = number::say(&format!("{core}{next}"), Form::Alone)
-        {
-            push(&mut out, &said, next_pause);
-            i += 1;
-            continue;
-        }
         // "3 commits": what comes next decides between "uno", "un" and "una".
         let form = if pause.is_some() {
             Form::Alone
         } else {
             Form::before(next)
         };
+        // "1 MB" is one amount: "un mega".
+        if pause.is_none()
+            && core.ends_with(|c: char| c.is_ascii_digit())
+            && let Some(unit) = number::unit(next)
+        {
+            let said = number::say(&format!("{core}{next}"), Form::Alone);
+            push(
+                &mut out,
+                &said.unwrap_or_else(|| format!("{} {unit}", word(core, form))),
+                next_pause,
+            );
+            i += 1;
+            continue;
+        }
         push(&mut out, &word(core, form), pause);
     }
     finish(&out)
 }
 
-/// Whether it is written in capitals, so that they don't mean acronyms.
+/// Whether it is written in capitals, so that they don't mean acronyms: at
+/// least one is too long to be one.
 fn is_shouted(sentence: &str) -> bool {
     let words = sentence.split_whitespace().map(|w| trim(w).0);
-    let words: Vec<&str> = words
-        .filter(|w| w.chars().count() > 1 && w.chars().all(char::is_alphabetic))
-        .collect();
-    let capitals = words
-        .iter()
-        .filter(|w| w.chars().all(char::is_uppercase))
-        .count();
-    capitals > 2 && capitals * 3 > words.len() * 2
+    let words = words.filter(|w| w.chars().count() > 1 && w.chars().all(char::is_alphabetic));
+    let (capitals, rest): (Vec<&str>, Vec<&str>) =
+        words.partition(|w| w.chars().all(char::is_uppercase));
+    capitals.len() > 2
+        && capitals.len() > 2 * rest.len()
+        && capitals.iter().any(|w| w.chars().count() > 5)
 }
 
-/// What "<", ">" or "~" says of the number after it.
-fn bound(raw: &str, core: &str) -> Option<&'static str> {
-    if !core.starts_with(|c: char| c.is_ascii_digit() || c == '=') {
-        return None;
-    }
-    let mark = raw.trim_start_matches(['`', '*', '(', '"']);
-    [
+/// In lower case, but for units: "219 MB".
+fn lowered(sentence: &str) -> String {
+    let mut after_number = false;
+    let words = sentence.split_whitespace().map(|raw| {
+        let is_unit = after_number && number::unit(trim(raw).0).is_some();
+        after_number = trim(raw).0.ends_with(|c: char| c.is_ascii_digit());
+        if is_unit {
+            raw.to_string()
+        } else {
+            raw.to_lowercase()
+        }
+    });
+    words.collect::<Vec<_>>().join(" ")
+}
+
+/// What a sign stuck to a number says of it, and the number: "<10", "~$5".
+fn limit(raw: &str) -> Option<(&'static str, &str)> {
+    let raw = raw.trim_start_matches(|c| QUOTES.contains(c));
+    let (said, rest) = [
         ("<=", "como mucho"),
         (">=", "al menos"),
+        ("≤", "como mucho"),
+        ("≥", "al menos"),
         ("<", "menos de"),
         (">", "más de"),
         ("~", "unos"),
     ]
     .iter()
-    .find(|(sign, _)| mark.starts_with(sign))
-    .map(|(_, said)| *said)
+    .find_map(|(sign, said)| Some((*said, raw.strip_prefix(sign)?)))?;
+    let amount = rest.trim_start_matches(['$', '€', '-']);
+    amount
+        .starts_with(|c: char| c.is_ascii_digit())
+        .then_some((said, rest))
 }
 
 /// The word inside its quotes and marks, and the pause written after it.
 fn trim(raw: &str) -> (&str, Option<char>) {
-    let raw = raw.trim_start_matches(|c| AROUND.contains(c));
-    let core = raw.trim_end_matches(|c| AROUND.contains(c) || PAUSES.contains(c));
+    trim_marks(raw, AROUND)
+}
+
+fn trim_marks<'a>(raw: &'a str, marks: &str) -> (&'a str, Option<char>) {
+    let raw = raw.trim_start_matches(|c| marks.contains(c));
+    let core = raw.trim_end_matches(|c| marks.contains(c) || PAUSES.contains(c));
     let pause = raw[core.len()..].chars().find(|c| PAUSES.contains(*c));
     (core, pause)
 }
@@ -167,11 +208,6 @@ fn word(core: &str, form: Form) -> String {
     if let Some(number) = number::say(core, form) {
         return number;
     }
-    if let Some(rest) = core.strip_prefix('=')
-        && let Some(number) = number::say(rest, form)
-    {
-        return number;
-    }
     if core.chars().all(char::is_alphabetic) && !is_code(core) {
         return piece(core);
     }
@@ -226,7 +262,7 @@ fn dotted(core: &str) -> String {
     if let Some(number) = numbers.last() {
         let end = name.rsplit('.').next().unwrap_or("");
         let is_host = name == "localhost"
-            || end.chars().all(|c| c.is_ascii_digit())
+            || name.parse::<std::net::Ipv4Addr>().is_ok()
             || ["app", "com", "dev", "io", "local", "net", "org"].contains(&end);
         let what = match () {
             () if is_host => ", puerto",
@@ -398,6 +434,11 @@ mod tests {
             ("La CPU y el SDK", "La ce pe u y el ese de ka."),
             ("Las APIs y las URLs", "Las apis y las u erre eles."),
             ("NO SE HA GUARDADO EL PLAN", "No se ha guardado el plan."),
+            (
+                "LA DESCARGA OCUPA 219 MB",
+                "La descarga ocupa doscientos diecinueve megas.",
+            ),
+            ("Usa CPU, GPU y RAM", "Usa ce pe u, ge pe u y ram."),
         ]);
     }
 
@@ -424,6 +465,21 @@ mod tests {
             ("Tarda <10 ms", "Tarda menos de diez milisegundos."),
             ("Con Node >=20 basta", "Con nóud al menos veinte basta."),
             ("> Una cita", "Una cita."),
+            (
+                "Usa `!=` en vez de `==`.",
+                "Usa distinto de en vez de igual a.",
+            ),
+            (
+                ">90% de cobertura",
+                "Más de noventa por ciento de cobertura.",
+            ),
+            (">= 20 basta", "Mayor o igual que veinte basta."),
+            ("Tarda >=20 ms", "Tarda al menos veinte milisegundos."),
+            (
+                "Node ≥20 por <$5",
+                "Nóud al menos veinte por menos de cinco dólares.",
+            ),
+            ("Ve a Ajustes > Privacidad", "Ve a Ajustes, Privacidad."),
         ]);
     }
 

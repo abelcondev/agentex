@@ -8,7 +8,7 @@
 //! audio whatever the model is doing.
 
 use crate::model::Model;
-use crate::output::{DefaultOutput, Output};
+use crate::output::{DefaultOutput, Output, hurry};
 use crate::pocket::{Pocket, SAMPLE_RATE};
 use crate::text::Sentences;
 use crate::{Error, Result};
@@ -104,6 +104,7 @@ impl Speaker {
         std::thread::Builder::new()
             .name("agentex-voice-output".into())
             .spawn(move || {
+                hurry();
                 let output = output(shared.clone());
                 Worker {
                     sound: shared,
@@ -376,6 +377,10 @@ impl Shared {
     fn fail_turn(&mut self, number: Option<u64>, error: Error) {
         if number.is_some() && self.number() == number {
             self.fail(error);
+        } else if self.turn.is_none() {
+            // The fading end of an interrupted turn, or the output would be
+            // opened again and again for it.
+            self.samples.clear();
         }
     }
 

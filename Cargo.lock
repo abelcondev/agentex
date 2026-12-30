@@ -269,6 +269,7 @@ dependencies = [
  "anyhow",
  "coreaudio-rs",
  "futures",
+ "libc",
  "ptts",
  "reqwest",
  "safetensors",

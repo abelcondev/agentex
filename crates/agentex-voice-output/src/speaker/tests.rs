@@ -44,12 +44,19 @@ struct Switch {
     on: AtomicBool,
     starts: AtomicUsize,
     broken: AtomicBool,
+    /// Makes opening it last until this is false.
+    stuck: AtomicBool,
+    tries: AtomicUsize,
 }
 
 struct FakeOutput(Arc<Switch>);
 
 impl Output for FakeOutput {
     fn start(&mut self) -> Result<()> {
+        self.0.tries.fetch_add(1, Ordering::SeqCst);
+        while self.0.stuck.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         if self.0.broken.load(Ordering::SeqCst) {
             return Err(Error::Output("no hay altavoz".into()));
         }
@@ -363,6 +370,23 @@ fn a_broken_output_is_reported_and_tried_again() {
     assert!(!rig.output.on.load(Ordering::SeqCst));
     turn.push("Una frase cualquiera aquí. ");
     rig.wait_for("output", |r| r.output.on.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_stop_while_a_broken_output_opens_is_not_a_failure() {
+    let mut rig = rig(1, None);
+    rig.output.broken.store(true, Ordering::SeqCst);
+    rig.output.stuck.store(true, Ordering::SeqCst);
+    let turn = rig.speaker.begin("a");
+    turn.push("Una frase cualquiera aquí. ");
+    assert!(matches!(rig.event(), Event::Started(_)));
+    rig.wait_for("opening", |r| r.output.tries.load(Ordering::SeqCst) == 1);
+    rig.speaker.stop();
+    assert!(matches!(rig.event(), Event::Stopped(_)));
+    rig.output.stuck.store(false, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(rig.events.try_recv().is_err());
+    assert_eq!(rig.output.tries.load(Ordering::SeqCst), 1);
 }
 
 #[test]
