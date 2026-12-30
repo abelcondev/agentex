@@ -149,7 +149,14 @@ while True:
         # The history it replays is agentex's already.
         update(params["sessionId"], {"sessionUpdate": "agent_message_chunk",
                                      "content": {"type": "text", "text": "replayed"}})
-        send({"id": rid, "result": {"configOptions": options()}})
+        if params["sessionId"] == "legacy-plan-modes":
+            mode = "plan"
+            send({"id": rid, "result": {"modes": {"currentModeId": "plan"}}})
+        elif params["sessionId"] == "legacy-omitted-mode":
+            mode = "plan"
+            send({"id": rid, "result": {}})
+        else:
+            send({"id": rid, "result": {"configOptions": options()}})
     elif method == "session/set_config_option":
         if params["configId"] == "model":
             model = params["value"]
@@ -190,6 +197,10 @@ while True:
                 {"content": "paint", "status": "pending", "priority": "medium"}]})
             mode = "plan"
             update(sid, {"sessionUpdate": "current_mode_update", "currentModeId": "plan"})
+            answer(rid)
+        elif text.startswith("drift-config"):
+            mode = "plan"
+            update(sid, {"sessionUpdate": "config_option_update", "configOptions": options()})
             answer(rid)
         elif text.startswith("run:"):
             command(sid, turns, text.splitlines()[0][4:])

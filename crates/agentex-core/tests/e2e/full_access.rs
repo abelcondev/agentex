@@ -450,3 +450,164 @@ async fn switching_engines_keeps_full_access_and_never_reactivates_old_modes() {
     assert!(dir.path().join("native2.txt").exists());
     assert!(mock.requests()[2].text().contains("step one"));
 }
+
+/// Protected Project chat keeps Codex inside its read-only sandbox even if
+/// Codex requests widened permissions via `item/permissions/requestApproval`.
+#[tokio::test]
+async fn codex_permissions_approval_refuses_escalation_in_protected_project_chat() {
+    let dir = TempDir::new();
+    main_checkout(dir.path());
+    let agent = cli(Engine::Codex, &dir);
+    assert!(agent.local_read_only());
+    let (_, events) = run_turn(agent, "perms", no_permissions).await;
+    assert!(!asked(&events), "{events:#?}");
+    assert!(
+        events.contains(&"text:perms:denied".to_string()),
+        "{events:#?}"
+    );
+}
+
+/// Saving a migrated legacy Codex Plan session before its first turn (e.g.
+/// rename, effort change, or Codex model change) still resets Codex's persisted
+/// collaborationMode to `"default"` on the first resumed turn.
+#[tokio::test]
+async fn codex_resumed_thread_resets_collaboration_mode_even_after_pre_turn_save() {
+    let dir = TempDir::new();
+    let base = cli(Engine::Codex, &dir);
+    let raw = json!({
+        "id": "legacy-codex-saved-before-turn",
+        "cwd": dir.path(),
+        "title": "Old Codex plan",
+        "provider": base.provider.name,
+        "model": base.provider.model,
+        "mode": "plan",
+        "created_at": 1_750_000_000_000u64,
+        "updated_at": 1_750_000_000_001u64,
+        "history": [
+            { "role": "user", "content": [{ "type": "text", "text": "plan it" }] },
+            { "role": "assistant", "content": [{ "type": "text", "text": "planned" }] }
+        ],
+        "engine_session": "th1"
+    });
+    let saved: Session = serde_json::from_value(raw).unwrap();
+    let opened = Agent::resume(saved, base.provider.clone());
+    // Simulate saving before any turn runs (clears legacy `"mode": "plan"` on disk).
+    let resaved: Session =
+        serde_json::from_str(&serde_json::to_string(&opened.to_session()).unwrap()).unwrap();
+    assert_eq!(resaved.migrated_from, None);
+
+    let resumed = Agent::resume(resaved, base.provider);
+    let (resumed, _) = run_turn(resumed, "edit", no_permissions).await;
+    let (_, _) = run_turn(resumed, "ls", no_permissions).await;
+    let turns: Vec<Value> = codex_calls(&dir)
+        .into_iter()
+        .filter(|(m, _)| m == "turn/start")
+        .map(|(_, p)| p)
+        .collect();
+    assert_eq!(turns.len(), 2, "{turns:#?}");
+    assert_eq!(turns[0]["collaborationMode"]["mode"], json!("default"));
+    assert!(turns[1].get("collaborationMode").is_none(), "{turns:#?}");
+}
+
+/// Antigravity resets back to ACP `"default"` when a resumed session reports a
+/// non-default mode via `modes.currentModeId`, omits mode from `session/load`,
+/// or drifts via `config_option_update`.
+#[tokio::test]
+async fn antigravity_resets_mode_on_load_variants_and_config_option_update() {
+    for session_id in ["legacy-plan-modes", "legacy-omitted-mode"] {
+        let dir = TempDir::new();
+        let base = cli(Engine::Antigravity, &dir);
+        let raw = json!({
+            "id": format!("agy-{session_id}"),
+            "cwd": dir.path(),
+            "title": "Old Agy",
+            "provider": base.provider.name,
+            "model": base.provider.model,
+            "mode": "bypass",
+            "created_at": 1_750_000_000_000u64,
+            "updated_at": 1_750_000_000_001u64,
+            "history": [
+                { "role": "user", "content": [{ "type": "text", "text": "hi" }] },
+                { "role": "assistant", "content": [{ "type": "text", "text": "hello" }] }
+            ],
+            "engine_session": session_id
+        });
+        let saved: Session = serde_json::from_value(raw).unwrap();
+        let resumed = Agent::resume(saved, base.provider);
+        let (_, _) = run_turn(resumed, "ls", no_permissions).await;
+        assert!(
+            agy_calls(&dir)
+                .iter()
+                .any(|(m, p)| m == "session/set_mode" && p["modeId"] == "default"),
+            "{session_id}: {:?}",
+            agy_calls(&dir)
+        );
+    }
+
+    // Mid-turn drift reported via `config_option_update` is also reset.
+    let dir = TempDir::new();
+    let agent = cli(Engine::Antigravity, &dir);
+    let (_, _) = run_turn(agent, "drift-config", no_permissions).await;
+    assert!(
+        agy_calls(&dir)
+            .iter()
+            .any(|(m, p)| m == "session/set_mode" && p["modeId"] == "default"),
+        "{:?}",
+        agy_calls(&dir)
+    );
+}
+
+/// If Claude Code reports a non-default `permissionMode` in `system/init`,
+/// agentex immediately sends `set_permission_mode("default")`.
+#[tokio::test]
+async fn claude_code_resets_non_default_permission_mode_from_init() {
+    let dir = TempDir::new();
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(msg):
+    sys.stdout.write(json.dumps(msg) + "\n")
+    sys.stdout.flush()
+
+def read():
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    return json.loads(line)
+
+while True:
+    msg = read()
+    if msg.get("type") == "control_request":
+        rid = msg["request_id"]
+        req = msg["request"]
+        with open("controls.log", "a") as f:
+            f.write(json.dumps(req) + "\n")
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}})
+    elif msg.get("type") == "user":
+        uuid = msg.get("uuid")
+        send(dict(msg, session_id="s1"))
+        send({"type": "system", "subtype": "init", "session_id": "s1", "model": "fake", "permissionMode": "plan"})
+        # Read the expected set_permission_mode reset before finishing the turn.
+        ctrl = read()
+        with open("controls.log", "a") as f:
+            f.write(json.dumps(ctrl["request"]) + "\n")
+        send({"type": "control_response", "response": {"subtype": "success", "request_id": ctrl["request_id"], "response": {}}})
+        send({"type": "stream_event", "parent_tool_use_id": None,
+              "event": {"type": "content_block_delta", "index": 0,
+                        "delta": {"type": "text_delta", "text": "ok"}}})
+        send({"type": "assistant", "parent_tool_use_id": None, "session_id": "s1",
+              "message": {"id": "m1", "role": "assistant", "model": "fake", "content": [{"type": "text", "text": "ok"}]}})
+        send({"type": "result", "subtype": "success", "is_error": False, "result": "ok",
+              "session_id": "s1", "user_message_uuids": [uuid] if uuid else []})
+"#;
+    let agent = fake_claude(&dir, script);
+    let (_, events) = run_turn(agent, "hello", no_permissions).await;
+    assert!(events.contains(&"text:ok".to_string()), "{events:#?}");
+    let controls = log_lines(&dir, "controls.log");
+    assert!(
+        controls
+            .iter()
+            .any(|c| c["subtype"] == "set_permission_mode" && c["mode"] == "default"),
+        "{controls:#?}"
+    );
+}

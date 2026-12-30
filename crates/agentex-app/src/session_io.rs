@@ -279,7 +279,13 @@ impl AgentexApp {
                     app.show_activity(Some(task.info), cx);
                 }
                 app.session_io.prompt = prompt;
-                if let Some(text) = notice {
+                if let Some(text) = notice
+                    && !app
+                        .conv()
+                        .items
+                        .iter()
+                        .any(|i| matches!(i, Item::Notice(existing) if existing == &text))
+                {
                     app.conv_mut().items.push(Item::Notice(text));
                 }
                 cx.notify();

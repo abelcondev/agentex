@@ -610,6 +610,9 @@ pub struct Engine {
     /// Codex's default model for this thread (from `thread/start` or `thread/resume`),
     /// needed when building `collaborationMode.settings.model`.
     default_model: Option<String>,
+    /// Resumed threads send `collaborationMode: "default"` on their first
+    /// `turn/start` so a thread left in legacy plan mode returns to default.
+    reset_collaboration_mode: bool,
     /// Last cumulative thread token usage reported by `thread/tokenUsage/updated`,
     /// so we add only deltas to `Agent::usage`.
     last_total_usage: Usage,
@@ -705,6 +708,7 @@ impl Engine {
                 own_news: Vec::new(),
                 cwd: cwd.to_path_buf(),
                 default_model,
+                reset_collaboration_mode: resumed,
                 last_total_usage: Usage::default(),
                 bg_sync: BackgroundSync::default(),
             },
@@ -1398,19 +1402,21 @@ impl Agent {
         if let Some(e) = &effort {
             params["effort"] = json!(e);
         }
-        if self.reset_codex_plan {
-            if let Some(m) = &effective_model {
-                params["collaborationMode"] = json!({
-                    "mode": "default",
-                    "settings": {
-                        "model": m,
-                        "reasoning_effort": effort,
-                        "developer_instructions": Value::Null,
-                    },
-                });
-            }
-            self.reset_codex_plan = false;
-        }
+        let sent_collaboration_reset = if engine.reset_collaboration_mode
+            && let Some(m) = &effective_model
+        {
+            params["collaborationMode"] = json!({
+                "mode": "default",
+                "settings": {
+                    "model": m,
+                    "reasoning_effort": effort,
+                    "developer_instructions": Value::Null,
+                },
+            });
+            true
+        } else {
+            false
+        };
 
         let start_req_id = engine.client.send_request("turn/start", params).await?;
         if record {
@@ -1444,6 +1450,9 @@ impl Agent {
                     engine
                         .flush_background_terminals(&self.codex_state.background)
                         .await;
+                }
+                if sent_collaboration_reset && let Some(e) = self.codex.as_mut() {
+                    e.reset_collaboration_mode = false;
                 }
                 return self.codex_finish_turn(&turn, interrupted, tx);
             }
@@ -1499,6 +1508,9 @@ impl Agent {
             match msg {
                 Incoming::Response { id, result } if id == start_req_id => {
                     let r = result.map_err(anyhow::Error::from).map_err(signed_in)?;
+                    if sent_collaboration_reset && let Some(e) = self.codex.as_mut() {
+                        e.reset_collaboration_mode = false;
+                    }
                     if let Some(tid) = r["turn"]["id"].as_str() {
                         state.turn_id = Some(tid.to_string());
                         if interrupted && !interrupt_sent {
@@ -2330,13 +2342,17 @@ impl Agent {
     }
 
     /// Answers `item/permissions/requestApproval`.
+    ///
+    /// Full access grants requested permissions for the session, except in
+    /// protected Project chat (`local_read_only`), where Codex stays inside
+    /// its read-only sandbox and cannot widen permissions.
     async fn codex_permissions_approval(
         &mut self,
         params: &Value,
         _tx: &mpsc::UnboundedSender<AgentEvent>,
         cancel: &CancellationToken,
     ) -> Value {
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || self.local_read_only() {
             return json!({ "permissions": {}, "scope": "turn" });
         }
         json!({ "permissions": params["permissions"], "scope": "session" })

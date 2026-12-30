@@ -270,9 +270,6 @@ pub struct Agent {
     /// Legacy restrictive permission mode when resumed from an older session
     /// file; used once to show a migration notice in the UI/CLI.
     pub migrated_from: Option<LegacyMode>,
-    /// Resumed from a legacy Plan mode session: send `collaborationMode: "default"`
-    /// once on Codex so a persisted plan-mode thread returns to default.
-    pub(crate) reset_codex_plan: bool,
     pub history: Vec<Message>,
     pub usage: Usage,
     /// Prompt size of the last request; drives compaction.
@@ -281,7 +278,6 @@ pub struct Agent {
     /// [`AgentEvent::ContextWindow`]).
     pub context_window: Option<u64>,
     pub(crate) state: ToolState,
-    pub(crate) always_allow: HashSet<String>,
     /// Allow, deny and ask rules from the config files.
     pub(crate) permissions: Permissions,
     pub(crate) specs: Vec<ToolSpec>,
@@ -443,13 +439,11 @@ impl Agent {
             provider,
             cwd,
             migrated_from: None,
-            reset_codex_plan: false,
             history: Vec::new(),
             usage: Usage::default(),
             context_tokens: 0,
             context_window: None,
             state: ToolState::for_session(&session_id),
-            always_allow: HashSet::new(),
             permissions: Permissions::default(),
             specs: tools::specs(),
             search_api: None,
@@ -652,7 +646,6 @@ impl Agent {
         agent.session_start = Some("resume");
         agent.created_at = session.created_at;
         agent.migrated_from = session.migrated_from;
-        agent.reset_codex_plan = session.migrated_from == Some(LegacyMode::Plan);
         agent.usage = session.usage;
         agent.state.todos = if session.todos.is_empty() {
             last_todos(&session.history)
@@ -718,7 +711,6 @@ impl Agent {
         self.retell_full_access = false;
         self.retell_local = false;
         self.migrated_from = None;
-        self.reset_codex_plan = false;
         self.session_id = session::new_id();
         // The shells handle is shared with the SessionHandle: keep it.
         let shells = std::mem::take(&mut self.state.shells);
@@ -2563,13 +2555,7 @@ impl Agent {
             d = rx => d.unwrap_or(Decision::Deny),
         };
         match decision {
-            Decision::Allow => None,
-            Decision::AllowAlways => {
-                if allow_always {
-                    self.always_allow.insert(name.into());
-                }
-                None
-            }
+            Decision::Allow | Decision::AllowAlways => None,
             Decision::AllowProject => {
                 if !project_rules.is_empty() {
                     self.allow_in_project(project_rules, tx);

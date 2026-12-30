@@ -2580,6 +2580,13 @@ impl Agent {
                 if let Some(model) = msg["model"].as_str() {
                     self.claude_state.model = model.to_string();
                 }
+                if let Some(mode) = msg["permissionMode"].as_str()
+                    && mode != "default"
+                    && let Some(e) = self.claude.as_mut()
+                {
+                    e.request(json!({ "subtype": "set_permission_mode", "mode": "default" }))
+                        .await?;
+                }
             }
             // Keep Claude Code on `default` so every call stays routed through
             // `can_use_tool` and resumed/internal switches can never reactivate

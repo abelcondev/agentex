@@ -600,12 +600,23 @@ impl Engine {
         let options = &r["configOptions"];
         crate::claude_code::remember_models_at(&models_path(), &parse_config_models(options));
         let model = config_value(options, "model");
+        let reported_mode = config_value(options, "mode")
+            .or_else(|| r["modes"]["currentModeId"].as_str().map(String::from));
+        let mode = match reported_mode {
+            Some(m) => m,
+            // `session/load` replays notifications before returning, and
+            // `acp::Client::call` drops them; if the load response omits the
+            // active mode, treat it as unknown so `agy_engine` resets to
+            // `"default"`.
+            None if resumed => String::new(),
+            None => "default".into(),
+        };
         let engine = Self {
             client,
             session,
             mcp,
             bridge,
-            mode: config_value(options, "mode").unwrap_or_else(|| "default".into()),
+            mode,
             own_model: model.clone(),
             model,
             effort: config_value(options, "thought_level"),
@@ -629,13 +640,16 @@ impl Engine {
         Ok(r["configOptions"].clone())
     }
 
-    /// Notes the model and level a switch left it on.
+    /// Notes the model, level, and mode a switch or update left it on.
     fn take_options(&mut self, options: &Value) {
         if let Some(m) = config_value(options, "model") {
             self.model = Some(m);
         }
         if let Some(e) = config_value(options, "thought_level") {
             self.effort = Some(e);
+        }
+        if let Some(mode) = config_value(options, "mode") {
+            self.mode = mode;
         }
     }
 }
@@ -802,7 +816,7 @@ impl Agent {
         }
         if self.agy.is_none() {
             let resume = self.engine_session.clone();
-            let (engine, resumed) = Engine::start(
+            let (mut engine, resumed) = Engine::start(
                 &self.provider.base_url,
                 &self.cwd,
                 mcp,
@@ -819,6 +833,10 @@ impl Agent {
                 // The history goes with the next prompt (see
                 // `claude_carried_conversation`).
                 self.engine_session = None;
+            } else if resumed && self.migrated_from.is_some() {
+                // Force a `session/set_mode("default")` on resumed migrated
+                // sessions even if the load response didn't report a drift.
+                engine.mode.clear();
             }
             self.agy = Some(engine);
         }
