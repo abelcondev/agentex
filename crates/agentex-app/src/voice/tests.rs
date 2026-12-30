@@ -1,0 +1,634 @@
+//! The voice in the real window, with a microphone that hears what the test
+//! says it hears and a Lola that only takes note.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use agentex_voice_input::{Engine, Error, Microphone, Recognizer, Sink};
+use agentex_voice_output::parts::{Output, Sound, Voice as Synth};
+use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, point, px, size};
+use tokio::sync::oneshot;
+
+use super::{Heard, LEARNING, OrbLook, Parts, Silence, Talk, repeats};
+use crate::draft::tests::Fixture;
+use crate::{AgentEvent, AgentexApp, Decision, Item};
+
+/// How many microphones are open.
+#[derive(Clone, Default)]
+struct Mic(Arc<AtomicUsize>);
+type Arc<T> = std::sync::Arc<T>;
+
+struct Open(Arc<AtomicUsize>);
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+impl Microphone for Mic {
+    fn authorize(&self, reply: Box<dyn FnOnce(Result<(), Error>) + Send>) {
+        reply(Ok(()));
+    }
+    fn open(&self, _: Sink) -> Result<Box<dyn std::any::Any + Send>, Error> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(Open(self.0.clone())))
+    }
+}
+
+struct Deaf;
+impl Recognizer for Deaf {
+    fn transcribe(&mut self, _: &[f32]) -> Result<String, Error> {
+        Ok(String::new())
+    }
+}
+impl Engine for Deaf {
+    fn check(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn load(&self) -> Result<Box<dyn Recognizer>, Error> {
+        Ok(Box::new(Deaf))
+    }
+}
+
+/// Notes what it is given to say, and makes a second of sound of it that
+/// nobody plays: she speaks until she is stopped.
+#[derive(Clone, Default)]
+struct Lola(Arc<Mutex<Vec<String>>>);
+impl Synth for Lola {
+    fn speak(
+        &mut self,
+        text: &str,
+        play: &mut dyn FnMut(&[f32]) -> bool,
+    ) -> agentex_voice_output::Result<()> {
+        self.0.lock().unwrap().push(text.into());
+        play(&[0.1; 24_000]);
+        Ok(())
+    }
+}
+struct Nowhere;
+impl Output for Nowhere {
+    fn start(&mut self) -> agentex_voice_output::Result<()> {
+        Ok(())
+    }
+    fn stop(&mut self) {}
+}
+
+struct Rig {
+    t: Fixture,
+    mic: Mic,
+    lola: Lola,
+}
+
+impl Rig {
+    fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+        let (t, cx) = Fixture::open(cx);
+        let (mic, lola) = (Mic::default(), Lola::default());
+        let (hears, says) = (mic.clone(), lola.clone());
+        t.app.update(cx, |app, _| {
+            app.voice.window_active = true;
+            app.voice.parts = Parts {
+                ready: Box::new(|_, _| true),
+                input: Box::new(move |_| {
+                    super::VoiceInput::with_parts(Arc::new(hears.clone()), Arc::new(Deaf))
+                }),
+                speaker: Box::new(move |_| {
+                    let says = says.clone();
+                    super::Speaker::with_parts(
+                        move || Ok(Box::new(says.clone()) as Box<dyn Synth>),
+                        |_: Arc<Sound>| Box::new(Nowhere),
+                    )
+                }),
+            };
+        });
+        (Self { t, mic, lola }, cx)
+    }
+
+    /// Lets the voice threads catch up, until `done`.
+    fn until(&self, what: &str, cx: &mut VisualTestContext, done: impl Fn(&AgentexApp) -> bool) {
+        for _ in 0..400 {
+            cx.run_until_parked();
+            if self.t.app.read_with(cx, |app, _| done(app)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("never happened: {what}");
+    }
+
+    /// Opens `chat` and starts talking to it.
+    fn talk(&self, chat: &str, cx: &mut VisualTestContext) {
+        self.t.go(chat, cx);
+        self.t
+            .app
+            .update_in(cx, |app, window, cx| app.toggle_talk(window, cx));
+        self.until("listening", cx, |app| listening(app));
+    }
+
+    fn run(&self, cx: &mut VisualTestContext) -> u64 {
+        self.t
+            .app
+            .read_with(cx, |app, _| talk(app).mic.as_ref().unwrap().run)
+    }
+
+    fn hear_from(&self, run: u64, event: Heard, cx: &mut VisualTestContext) {
+        self.t
+            .app
+            .update_in(cx, |app, window, cx| app.on_talk(run, event, window, cx));
+    }
+
+    fn hear(&self, event: Heard, cx: &mut VisualTestContext) {
+        let run = self.run(cx);
+        self.hear_from(run, event, cx);
+    }
+
+    fn agent(&self, ev: AgentEvent, cx: &mut VisualTestContext) {
+        self.t.app.update(cx, |app, cx| {
+            let token = app.conv().token;
+            app.dispatch(token, ev, cx)
+        });
+    }
+
+    fn dictated(&self, event: Heard, cx: &mut VisualTestContext) {
+        self.t.app.update_in(cx, |app, window, cx| {
+            let run = app.voice.dictation.as_ref().unwrap().run;
+            app.on_dictation(run, event, window, cx)
+        });
+    }
+
+    fn said(&self) -> String {
+        self.lola.0.lock().unwrap().join(" ")
+    }
+
+    fn composer(&self, cx: &mut VisualTestContext) -> String {
+        self.t.draw(cx);
+        self.t.composer(cx).0
+    }
+
+    /// Lola in the middle of a reply that goes on.
+    fn speaking(&self, cx: &mut VisualTestContext) {
+        self.agent(AgentEvent::TurnStarted, cx);
+        self.agent(delta("Estoy revisando todo el código. "), cx);
+        self.until("speaking", cx, |app| talk(app).speaking());
+    }
+}
+
+fn talk(app: &AgentexApp) -> &Talk {
+    app.voice.talk.as_ref().expect("a conversation")
+}
+
+fn listening(app: &AgentexApp) -> bool {
+    let mic = app.voice.talk.as_ref().and_then(|t| t.mic.as_ref());
+    mic.is_some_and(|m| m.listening)
+}
+
+fn delta(text: &str) -> AgentEvent {
+    AgentEvent::TextDelta(text.into())
+}
+
+fn partial(text: &str) -> Heard {
+    Heard::Partial {
+        turn: 1,
+        text: text.into(),
+    }
+}
+
+fn finally(text: &str) -> Heard {
+    Heard::Final {
+        turn: 1,
+        text: text.into(),
+    }
+}
+
+/// What the user said in a chat, if it is open or still in memory.
+fn prompts(app: &AgentexApp, chat: &str) -> Vec<String> {
+    let Some(conv) = app.conversation(chat) else {
+        return Vec::new();
+    };
+    let sent = conv.items.iter().filter_map(|i| match i {
+        Item::User { text, .. } => Some(text.to_string()),
+        _ => None,
+    });
+    let queued = conv.pending_attachments.iter().filter_map(|(_, d)| {
+        let content = d.content.as_ref()?;
+        Some(content.text().to_string())
+    });
+    sent.chain(queued).collect()
+}
+
+#[gpui_kit::test]
+fn what_is_said_is_sent_and_the_draft_stays(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    r.t.write("a medio escribir", cx);
+    r.hear(Heard::SpeechStarted, cx);
+    r.hear(partial("corre los"), cx);
+    r.hear(finally("Corre los tests."), cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert_eq!(prompts(app, &a), ["hello", "Corre los tests."]);
+        assert!(app.conv().turn_active());
+    });
+    // While it works, it waits its turn like a typed message.
+    r.hear(finally("Y el linter."), cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert_eq!(app.conv().pending_attachments.len(), 1);
+        assert_eq!(prompts(app, &a).last().unwrap(), "Y el linter.");
+    });
+    assert_eq!(r.composer(cx), "a medio escribir");
+}
+
+#[gpui_kit::test]
+fn words_never_reach_another_chat(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let (a, b) = (r.t.saved_chat(cx), r.t.saved_chat(cx));
+    r.talk(&a, cx);
+    assert_eq!(r.mic.0.load(Ordering::SeqCst), 1);
+    let before = r.run(cx);
+    r.hear(Heard::SpeechStarted, cx);
+    r.hear(partial("borra la"), cx);
+
+    // Opened from the list, with a turn still being recognized.
+    r.t.go(&b, cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert!(talk(app).mic.is_none() && talk(app).words.is_empty());
+    });
+    r.hear_from(before, finally("Borra la rama."), cx);
+    r.until("the microphone is released", cx, |_| {
+        r.mic.0.load(Ordering::SeqCst) == 0
+    });
+    r.t.app.read_with(cx, |app, _| {
+        assert_eq!(prompts(app, &b), ["hello"]);
+        assert!(!prompts(app, &a).iter().any(|p| p.contains("Borra")));
+    });
+    assert_eq!(r.composer(cx), "");
+
+    // Back in its chat it listens again, but not to what was left behind.
+    r.t.go(&a, cx);
+    r.until("listening again", cx, listening);
+    r.hear_from(before, finally("Borra la rama."), cx);
+    r.t.app
+        .read_with(cx, |app, _| assert_eq!(prompts(app, &a), ["hello"]));
+    r.hear(finally("Hola otra vez."), cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert_eq!(prompts(app, &a).last().unwrap(), "Hola otra vez.");
+        assert_eq!(prompts(app, &b), Vec::<String>::new());
+    });
+}
+
+#[gpui_kit::test]
+fn a_reply_is_heard_only_from_its_chat(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let (a, b) = (r.t.saved_chat(cx), r.t.saved_chat(cx));
+    r.talk(&a, cx);
+    r.speaking(cx);
+    r.t.go(&b, cx);
+    // Held where it was, and the open chat's own reply isn't read.
+    r.t.app.read_with(cx, |app, _| {
+        assert!(!talk(app).speaking() && talk(app).loud.as_ref().unwrap().paused)
+    });
+    r.agent(AgentEvent::TurnStarted, cx);
+    r.agent(delta("Esto es de otro chat. "), cx);
+    r.agent(AgentEvent::TurnEnded, cx);
+    r.t.go(&a, cx);
+    r.until("Lola goes on", cx, |app| talk(app).speaking());
+    assert_eq!(r.said(), "Estoy revisando todo el código.");
+}
+
+#[gpui_kit::test]
+fn talking_over_lola_quiets_her_until_the_next_reply(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    r.speaking(cx);
+
+    // A voice lowers hers; a noise gives it back.
+    r.hear(Heard::SpeechStarted, cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert!(talk(app).speaking() && talk(app).loud.as_ref().unwrap().ducked)
+    });
+    r.hear(Heard::NothingSaid { turn: 1 }, cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert!(talk(app).speaking() && !talk(app).loud.as_ref().unwrap().ducked)
+    });
+
+    // Words stop her, and the agent goes on.
+    r.hear(Heard::SpeechStarted, cx);
+    r.hear(partial("espera"), cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert!(!talk(app).speaking());
+        assert!(app.conv().running && !app.conv().stopping);
+    });
+    r.agent(delta("Y ahora sigo con otra cosa. "), cx);
+    r.hear(finally("Espera, primero el README."), cx);
+    r.agent(
+        AgentEvent::FollowupSent {
+            id: 0,
+            text: "Espera, primero el README.".into(),
+            guided: true,
+        },
+        cx,
+    );
+    r.agent(delta("Claro, empiezo por ahí. "), cx);
+    r.until("the next reply", cx, |app| talk(app).speaking());
+    assert_eq!(
+        r.said(),
+        "Estoy revisando todo el código. Claro, empiezo por ahí."
+    );
+}
+
+#[gpui_kit::test]
+fn lola_waits_for_the_user_to_finish(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    r.agent(AgentEvent::TurnStarted, cx);
+    r.hear(Heard::SpeechStarted, cx);
+    r.agent(delta("Ya casi termino con esto. "), cx);
+    let held = |app: &AgentexApp| talk(app).loud.as_ref().unwrap().paused;
+    r.t.app.read_with(cx, |app, _| assert!(held(app)));
+    r.hear(Heard::NothingSaid { turn: 1 }, cx);
+    r.t.app.read_with(cx, |app, _| assert!(!held(app)));
+    r.until("she speaks", cx, |app| talk(app).speaking());
+}
+
+#[gpui_kit::test]
+fn it_does_not_listen_while_the_canceller_learns(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    let muted = |app: &AgentexApp| talk(app).mic.as_ref().unwrap().muted;
+    r.t.app.read_with(cx, |app, _| assert!(!muted(app)));
+    r.speaking(cx);
+    r.t.app.update(cx, |app, cx| {
+        app.voice_passes(LEARNING / 2, cx);
+        assert!(muted(app));
+        app.voice_passes(LEARNING / 2, cx);
+        assert!(!muted(app));
+        // Opening the microphone again starts over.
+        app.voice.window_active = false;
+        app.sync_voice(cx);
+        app.voice.window_active = true;
+        app.sync_voice(cx);
+    });
+    r.until("listening again", cx, |app| {
+        listening(app) && talk(app).speaking() && muted(app)
+    });
+}
+
+#[gpui_kit::test]
+fn it_rests_while_the_app_is_not_in_front(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    let front = |on: bool, cx: &mut VisualTestContext| {
+        r.t.app.update(cx, |app, cx| {
+            app.voice.window_active = on;
+            app.sync_voice(cx);
+        })
+    };
+    let open = |n: usize| {
+        let mic = r.mic.clone();
+        move |_: &AgentexApp| mic.0.load(Ordering::SeqCst) == n
+    };
+    front(false, cx);
+    r.until("the microphone is released", cx, open(0));
+    r.t.app
+        .read_with(cx, |app, _| assert_eq!(talk(app).look, OrbLook::Paused));
+    front(true, cx);
+    r.until("it is taken again", cx, open(1));
+
+    // Settings in front counts too, and the user's own pause outlasts both.
+    r.t.app.update_in(cx, |app, window, cx| {
+        app.toggle_settings(window, cx);
+        app.sync_voice(cx);
+    });
+    r.until("released for Settings", cx, open(0));
+    r.t.app.update_in(cx, |app, window, cx| {
+        app.toggle_talk_pause(cx);
+        app.toggle_settings(window, cx);
+        app.sync_voice(cx);
+    });
+    front(false, cx);
+    front(true, cx);
+    r.until("still paused", cx, |app| {
+        talk(app).look == OrbLook::Paused && r.mic.0.load(Ordering::SeqCst) == 0
+    });
+    r.t.app.update(cx, |app, cx| app.toggle_talk_pause(cx));
+    r.until("listening", cx, listening);
+}
+
+#[gpui_kit::test]
+fn a_permission_is_never_answered_by_voice(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    r.agent(AgentEvent::TurnStarted, cx);
+    let (reply, mut answer) = oneshot::channel::<Decision>();
+    r.agent(
+        AgentEvent::PermissionRequest {
+            tool: "bash".into(),
+            summary: "rm -rf build".into(),
+            diff: None,
+            allow_always: false,
+            project_rules: vec![],
+            reply,
+        },
+        cx,
+    );
+    r.until("she says so", cx, |app| talk(app).speaking());
+    assert!(r.said().contains("permiso"), "{}", r.said());
+    r.hear(finally("Sí, permitir."), cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert_eq!(app.conv().pending.len(), 1);
+        assert_eq!(prompts(app, &a).last().unwrap(), "Sí, permitir.");
+    });
+    assert!(answer.try_recv().is_err());
+}
+
+#[gpui_kit::test]
+fn what_cannot_be_sent_joins_the_draft(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    r.t.write("Antes:", cx);
+    r.t.app.update(cx, |app, _| app.conv_mut().stopping = true);
+    r.hear(finally("revisa esto."), cx);
+    assert_eq!(r.composer(cx), "Antes: revisa esto.");
+    r.t.app.read_with(cx, |app, _| {
+        assert_eq!(prompts(app, &a), ["hello"]);
+        assert!(app.voice.note.is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn code_stays_on_screen_and_a_tool_ends_a_sentence(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    r.agent(AgentEvent::TurnStarted, cx);
+    r.agent(delta("Cambio esto:\n```rust\nlet secreto"), cx);
+    r.agent(delta(" = 1;\n```\nY corro los tests"), cx);
+    r.agent(
+        AgentEvent::ToolCall {
+            id: "1".into(),
+            name: "bash".into(),
+            summary: String::new(),
+            input: Default::default(),
+            diff: None,
+        },
+        cx,
+    );
+    r.until("all said", cx, |_| r.said().contains("corro"));
+    assert!(!r.said().contains("secreto"), "{}", r.said());
+}
+
+#[gpui_kit::test]
+fn a_fork_leaves_the_voice_behind(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    r.t.app.update(cx, |app, cx| {
+        // The id changes under the same conversation.
+        app.conv_mut().session_id = "otro".into();
+        app.sync_voice(cx);
+        assert!(talk(app).mic.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn dictation_writes_at_the_cursor_and_stays_editable(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let (a, b) = (r.t.saved_chat(cx), r.t.saved_chat(cx));
+    r.t.go(&a, cx);
+    r.t.write("Primero y al final esto", cx);
+    r.t.app.update_in(cx, |app, window, cx| {
+        app.input.update(cx, |s, cx| s.set_selected_range(7..7, cx));
+        app.start_dictation(window, cx);
+    });
+    r.dictated(partial("corre"), cx);
+    assert_eq!(r.composer(cx), "Primero corre y al final esto");
+    r.dictated(partial("corré los tests"), cx);
+    assert_eq!(r.composer(cx), "Primero corré los tests y al final esto");
+
+    // Typing before the words moves them; typing in them makes them the
+    // user's.
+    let edit = |at: std::ops::Range<usize>, text: &'static str, cx: &mut VisualTestContext| {
+        r.t.app.update_in(cx, |app, window, cx| {
+            app.input.update(cx, |s, cx| {
+                s.set_selected_range(at, cx);
+                s.replace(text, window, cx);
+            })
+        })
+    };
+    edit(0..0, "1. ", cx);
+    r.dictated(partial("corré los tests ya"), cx);
+    assert_eq!(
+        r.composer(cx),
+        "1. Primero corré los tests ya y al final esto"
+    );
+    edit(11..17, "pasá", cx);
+    r.dictated(finally("Corré los tests ya."), cx);
+    let mine = "1. Primero pasá los tests ya y al final esto";
+    assert_eq!(r.composer(cx), mine);
+
+    // Another chat ends it. What was written stays where it was written.
+    r.t.go(&b, cx);
+    r.t.app
+        .read_with(cx, |app, _| assert!(app.voice.dictation.is_none()));
+    assert_eq!(r.composer(cx), "");
+    r.t.go(&a, cx);
+    assert_eq!(r.composer(cx), mine);
+}
+
+#[gpui_kit::test]
+fn enter_waits_for_the_last_words(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.t.go(&a, cx);
+    r.t.app.update_in(cx, |app, window, cx| {
+        app.start_dictation(window, cx);
+        let run = app.voice.dictation.as_ref().unwrap().run;
+        app.on_dictation(run, partial("corre los"), window, cx);
+        app.submit(window, cx);
+        assert_eq!(prompts(app, &a), ["hello"]);
+        app.on_dictation(run, finally("Corre los tests."), window, cx);
+        app.on_dictation(run, Heard::Finished, window, cx);
+        assert_eq!(prompts(app, &a), ["hello", "Corre los tests."]);
+    });
+    assert_eq!(r.composer(cx), "");
+}
+
+#[gpui_kit::test]
+fn a_conversation_joined_midway_waits_for_the_next_step(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.t.go(&a, cx);
+    r.agent(AgentEvent::TurnStarted, cx);
+    r.agent(delta("```\nesto es código"), cx);
+    r.talk(&a, cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert!(talk(app).reply.silence == Some(Silence::Joined))
+    });
+    r.agent(delta(" que ya venía y no se debe decir. "), cx);
+    r.agent(
+        AgentEvent::ToolCall {
+            id: "1".into(),
+            name: "read".into(),
+            summary: String::new(),
+            input: Default::default(),
+            diff: None,
+        },
+        cx,
+    );
+    r.agent(delta("Encontré el error que buscaba. "), cx);
+    r.until("she speaks", cx, |app| talk(app).speaking());
+    assert_eq!(r.said(), "Encontré el error que buscaba.");
+}
+
+#[gpui_kit::test]
+fn the_orb_keeps_its_place_at_any_width(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    for (width, height) in [(720., 480.), (900., 700.), (1400., 900.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        r.t.draw(cx);
+        let orb = cx.debug_bounds("voice-orb").expect("the orb");
+        let base = cx.debug_bounds("composer-base").expect("the composer");
+        assert_eq!(orb.size.height, px(94.), "{width}");
+        assert!(orb.bottom() <= base.top(), "{width}");
+        assert!((orb.center().x - base.center().x).abs() < px(1.), "{width}");
+        // Its controls show only with the mouse over it.
+        cx.simulate_mouse_move(point(px(1.), px(1.)), None, Modifiers::default());
+        r.t.draw(cx);
+        assert!(cx.debug_bounds("voice-close").is_none(), "{width}");
+        cx.simulate_mouse_move(orb.center(), None, Modifiers::default());
+        r.t.draw(cx);
+        let close = cx.debug_bounds("voice-close").expect("its controls");
+        assert!(close.right() <= base.right(), "{width}");
+        // Words don't move it.
+        r.hear(partial(&"palabra ".repeat(60)), cx);
+        r.t.draw(cx);
+        assert_eq!(cx.debug_bounds("voice-orb"), Some(orb), "{width}");
+        r.hear(Heard::NothingSaid { turn: 1 }, cx);
+    }
+    r.t.app.update(cx, |app, cx| app.minimize_talk(true, cx));
+    r.t.draw(cx);
+    assert!(cx.debug_bounds("voice-orb").is_none());
+    r.t.app.read_with(cx, |app, _| assert!(listening(app)));
+}
+
+#[test]
+fn only_long_repetitions_count_as_echo() {
+    let said = "Terminé de revisar el módulo de autenticación y encontré dos errores.";
+    assert!(repeats("revisar el modulo de autenticación", said));
+    assert!(repeats(
+        "Terminé de revisar un módulo de autenticación.",
+        said
+    ));
+    assert!(!repeats("dos errores", said));
+    assert!(!repeats("revisa el otro módulo y corre los tests", said));
+    assert!(!repeats(
+        "no toques autenticación, encontré otra cosa",
+        said
+    ));
+}

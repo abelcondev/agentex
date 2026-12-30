@@ -174,6 +174,8 @@ struct FileConfig {
     default_mode: Option<String>,
     #[serde(default)]
     sounds: Sounds,
+    #[serde(default)]
+    voice: Voice,
     /// Where task worktrees are made; see [`worktrees_dir`].
     worktrees_dir: Option<PathBuf>,
 }
@@ -201,6 +203,39 @@ impl Default for Sounds {
             done: "Glass".into(),
             attention: "Ping".into(),
             failed: "Basso".into(),
+        }
+    }
+}
+
+/// The app's voice mode (`[voice]` in the config file); the CLI ignores it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Voice {
+    /// Whether replies are read aloud in a voice conversation.
+    pub speak: bool,
+    /// The silence, in milliseconds, that ends what the user is saying and
+    /// sends it.
+    pub end_silence_ms: u64,
+}
+
+impl Voice {
+    /// The range `end_silence_ms` is kept in: less cuts sentences in two,
+    /// more feels like nobody is there.
+    const END_SILENCE: std::ops::RangeInclusive<u64> = 300..=5000;
+
+    pub fn end_silence(&self) -> std::time::Duration {
+        let ms = self
+            .end_silence_ms
+            .clamp(*Self::END_SILENCE.start(), *Self::END_SILENCE.end());
+        std::time::Duration::from_millis(ms)
+    }
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Self {
+            speak: true,
+            end_silence_ms: 1000,
         }
     }
 }
@@ -259,6 +294,8 @@ pub struct Config {
     pub migrated_default_mode: Option<LegacyMode>,
     /// The app's notification sounds; the CLI ignores them.
     pub sounds: Sounds,
+    /// The app's voice mode; the CLI ignores it.
+    pub voice: Voice,
 }
 
 /// A plain provider: no Anthropic-only extras.
@@ -573,6 +610,7 @@ impl Config {
             migrated_default_mode: file.default_mode.as_deref().and_then(LegacyMode::parse),
             appearance: file.appearance,
             sounds: file.sounds,
+            voice: file.voice,
         })
     }
 
@@ -619,6 +657,11 @@ impl Config {
     /// Writes the `[sounds]` table to the config file, keeping the rest.
     pub fn save_sounds(sounds: &Sounds) -> Result<()> {
         save_sounds_to(&config_path(), sounds)
+    }
+
+    /// Writes the `[voice]` table to the config file, keeping the rest.
+    pub fn save_voice(voice: &Voice) -> Result<()> {
+        save_voice_to(&config_path(), voice)
     }
 
     /// Writes `appearance = "<look>"` to the config file, keeping the rest.
@@ -858,6 +901,17 @@ fn save_sounds_to(path: &Path, sounds: &Sounds) -> Result<()> {
     t["done"] = toml_edit::value(sounds.done.as_str());
     t["attention"] = toml_edit::value(sounds.attention.as_str());
     t["failed"] = toml_edit::value(sounds.failed.as_str());
+    write_doc(path, &doc)
+}
+
+fn save_voice_to(path: &Path, voice: &Voice) -> Result<()> {
+    let mut doc = read_doc(path)?;
+    if !doc.contains_table("voice") {
+        doc["voice"] = toml_edit::table();
+    }
+    let t = &mut doc["voice"];
+    t["speak"] = toml_edit::value(voice.speak);
+    t["end_silence_ms"] = toml_edit::value(voice.end_silence_ms as i64);
     write_doc(path, &doc)
 }
 
@@ -1124,6 +1178,36 @@ mod tests {
     }
 
     #[test]
+    fn voice_default_and_round_trip() {
+        let file: FileConfig = toml::from_str("[voice]\nspeak = false\n").unwrap();
+        assert!(!file.voice.speak);
+        assert_eq!(file.voice.end_silence_ms, Voice::default().end_silence_ms);
+
+        let path = tmp("voice");
+        std::fs::write(&path, "# mine\nmemory = false\n").unwrap();
+        let voice = Voice {
+            speak: false,
+            end_silence_ms: 1500,
+        };
+        save_voice_to(&path, &voice).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("# mine") && text.contains("memory = false"),
+            "{text}"
+        );
+        let file: FileConfig = toml::from_str(&text).unwrap();
+        assert_eq!(file.voice, voice);
+
+        // Typed by hand, it stays usable.
+        let typed = |ms| Voice {
+            end_silence_ms: ms,
+            ..Voice::default()
+        };
+        assert_eq!(typed(0).end_silence().as_millis(), 300);
+        assert_eq!(typed(60_000).end_silence().as_millis(), 5000);
+    }
+
+    #[test]
     fn image_support_by_model() {
         let supports =
             |model: &str| ProviderConfig::new("p", ApiKind::Openai, "u", model).supports_images();
@@ -1369,6 +1453,7 @@ mod tests {
             has_legacy_default_mode: false,
             migrated_default_mode: None,
             sounds: Default::default(),
+            voice: Default::default(),
         };
         assert!(config("zai").has_default());
         assert!(!config("gone").has_default());

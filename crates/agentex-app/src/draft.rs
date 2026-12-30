@@ -269,7 +269,7 @@ pub(crate) mod tests {
             cx.run_until_parked();
         }
 
-        fn write(&self, content: impl Into<InputContent>, cx: &mut VisualTestContext) {
+        pub(crate) fn write(&self, content: impl Into<InputContent>, cx: &mut VisualTestContext) {
             let content = content.into();
             self.app.update_in(cx, |app, window, cx| {
                 app.set_composer(content, window, cx);
@@ -283,7 +283,7 @@ pub(crate) mod tests {
         }
 
         /// The composer's text and the names of its images.
-        fn composer(&self, cx: &mut VisualTestContext) -> (String, Vec<String>) {
+        pub(crate) fn composer(&self, cx: &mut VisualTestContext) -> (String, Vec<String>) {
             self.app.read_with(cx, |app, cx| {
                 (
                     app.input.read(cx).value().to_string(),

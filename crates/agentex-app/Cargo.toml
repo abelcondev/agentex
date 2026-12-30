@@ -10,6 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 agentex-core.workspace = true
+agentex-voice-input = { path = "../agentex-voice-input" }
+agentex-voice-output = { path = "../agentex-voice-output" }
 anyhow.workspace = true
 alacritty_terminal = "0.26"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

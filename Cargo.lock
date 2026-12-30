@@ -194,6 +194,8 @@ name = "agentex-app"
 version = "0.8.8"
 dependencies = [
  "agentex-core",
+ "agentex-voice-input",
+ "agentex-voice-output",
  "alacritty_terminal",
  "anyhow",
  "chrono",

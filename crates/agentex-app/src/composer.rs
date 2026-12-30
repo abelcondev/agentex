@@ -691,6 +691,7 @@ impl AgentexApp {
                         .gap_2()
                         .children(self.render_ask(window, cx))
                         .children(self.render_worktree_status(&style::palette(cx)))
+                        .children(self.render_voice(window, cx))
                         .child(self.render_composer(true, narrow, window, cx)),
                 )
                 .into_any_element();
@@ -760,7 +761,9 @@ impl AgentexApp {
                     // takes the composer's place.
                     .map(|col| match self.render_history_note(&p, cx) {
                         Some(note) => col.child(note),
-                        None => col.child(self.render_composer(false, narrow, window, cx)),
+                        None => col
+                            .children(self.render_voice(window, cx))
+                            .child(self.render_composer(false, narrow, window, cx)),
                     }),
             )
             .into_any_element()
@@ -1012,6 +1015,7 @@ impl AgentexApp {
                     .rounded(style::RADIUS_SM)
                     .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
             )
+            .child(self.render_voice_buttons(p, cx))
             .child(div().flex_1().min_w_0())
             .child(model_menu)
             .children(stop)

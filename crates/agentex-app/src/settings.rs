@@ -37,6 +37,7 @@ use crate::providers::{ProvidersEvent, ProvidersPage};
 use crate::sidebar::folder_name;
 use crate::style::{self, IconSize, Palette};
 use crate::update::{self, State, Updater};
+use crate::voice::{ModelState, Models, Which};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -49,6 +50,7 @@ pub enum Section {
     Memory,
     Browser,
     Notifications,
+    Voice,
     Appearance,
     About,
 }
@@ -85,7 +87,12 @@ impl Group {
                 Section::Plugins,
             ],
             Group::Code => &[Section::Permissions, Section::Hooks],
-            Group::App => &[Section::Appearance, Section::Notifications, Section::About],
+            Group::App => &[
+                Section::Appearance,
+                Section::Voice,
+                Section::Notifications,
+                Section::About,
+            ],
         }
     }
 }
@@ -102,6 +109,7 @@ impl Section {
             Section::Memory => "Memory",
             Section::Browser => "Browser",
             Section::Notifications => "Notifications",
+            Section::Voice => "Voice",
             Section::Appearance => "Appearance",
             Section::About => "About",
         }
@@ -118,6 +126,7 @@ impl Section {
             Section::Memory => Lucide::Brain,
             Section::Browser => Lucide::Globe,
             Section::Notifications => Lucide::Bell,
+            Section::Voice => Lucide::AudioLines,
             Section::Appearance => Lucide::Palette,
             Section::About => Lucide::Info,
         })
@@ -145,6 +154,9 @@ impl Section {
             }
             Section::Notifications => {
                 "Sounds for tasks that finish, fail or need your approval while you look elsewhere."
+            }
+            Section::Voice => {
+                "Dictate, or talk with a chat. Your voice is recognized and replies are spoken on this Mac; nothing you say leaves it as audio."
             }
             Section::Appearance => "How agentex looks.",
             Section::About => "The version you run, and updates from agentex's GitHub releases.",
@@ -177,6 +189,9 @@ pub enum SettingsEvent {
     Appearance(Appearance),
     Memory(bool),
     Sounds(Sounds),
+    Voice(config::Voice),
+    /// One of the voice models was deleted.
+    VoiceModelRemoved,
     /// Install the downloaded update.
     RestartToUpdate,
 }
@@ -246,6 +261,8 @@ pub struct SettingsView {
     /// What is installed; `None` while it is looked up.
     browser: Option<browser::Status>,
     sounds: Sounds,
+    voice: config::Voice,
+    voice_models: Entity<Models>,
     /// The macOS system sounds, to pick from.
     system_sounds: Vec<String>,
     mcp: Option<Arc<Mcp>>,
@@ -281,12 +298,14 @@ impl SettingsView {
         cwd: PathBuf,
         mcp: Option<Arc<Mcp>>,
         updater: Entity<Updater>,
+        voice_models: Entity<Models>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let appearance = config.appearance;
         let memory_on = config.memory;
         let sounds = config.sounds.clone();
+        let voice = config.voice.clone();
         let mcp_config = config
             .mcp_servers
             .iter()
@@ -300,6 +319,7 @@ impl SettingsView {
             }
         });
         let updater_sub = cx.observe(&updater, |_, _, cx| cx.notify());
+        let models_sub = cx.observe(&voice_models, |_, _, cx| cx.notify());
         let rule_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Rule, like bash(git status:*) or read(.env)")
         });
@@ -312,6 +332,8 @@ impl SettingsView {
             browser_on: browser::enabled(),
             browser: None,
             sounds,
+            voice,
+            voice_models,
             system_sounds: notify::system_sounds(),
             mcp,
             mcp_config,
@@ -326,7 +348,7 @@ impl SettingsView {
             data: Data::load(&cwd_for_data),
             message: None,
             mono: SharedString::default(),
-            _subscriptions: vec![sub, updater_sub],
+            _subscriptions: vec![sub, updater_sub, models_sub],
         }
     }
 
@@ -553,6 +575,18 @@ impl SettingsView {
                 self.sounds = sounds.clone();
                 self.message = None;
                 cx.emit(SettingsEvent::Sounds(sounds));
+            }
+            Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+        cx.notify();
+    }
+
+    fn set_voice(&mut self, voice: config::Voice, cx: &mut Context<Self>) {
+        match Config::save_voice(&voice) {
+            Ok(()) => {
+                self.voice = voice.clone();
+                self.message = None;
+                cx.emit(SettingsEvent::Voice(voice));
             }
             Err(e) => self.message = Some((format!("{e:#}"), true)),
         }
@@ -1605,6 +1639,183 @@ impl SettingsView {
             .into_any_element()
     }
 
+    fn render_voice(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        const SILENCES: [(u64, &str); 4] = [
+            (600, "Short (0.6 s)"),
+            (1000, "Normal (1 s)"),
+            (1500, "Long (1.5 s)"),
+            (2500, "Very long (2.5 s)"),
+        ];
+        let models = card(p)
+            .child(self.render_voice_model(
+                Which::Hearing,
+                0,
+                "Speech recognition",
+                "Parakeet, for dictation and conversations.",
+                p,
+                cx,
+            ))
+            .child(self.render_voice_model(
+                Which::Speech,
+                1,
+                "Lola",
+                "The Spanish voice that reads replies aloud.",
+                p,
+                cx,
+            ));
+        let current = self.voice.end_silence().as_millis() as u64;
+        let label = SILENCES
+            .iter()
+            .find(|(ms, _)| *ms == current)
+            .map_or_else(|| format!("{current} ms"), |(_, label)| label.to_string());
+        let this = cx.entity().downgrade();
+        let options = card(p)
+            .child(
+                row("voice-speak-row", 0, p)
+                    .child(setting(
+                        "Read replies aloud",
+                        "In a conversation. Code, diffs and logs stay on screen.",
+                        p,
+                    ))
+                    .child(
+                        Switch::new("voice-speak")
+                            .checked(self.voice.speak)
+                            .small()
+                            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                                let voice = config::Voice {
+                                    speak: *on,
+                                    ..this.voice.clone()
+                                };
+                                this.set_voice(voice, cx)
+                            })),
+                    ),
+            )
+            .child(
+                row("voice-silence-row", 1, p)
+                    .child(setting(
+                        "Silence that sends",
+                        "How long you stop talking before what you said goes to the agent.",
+                        p,
+                    ))
+                    .child(
+                        Button::new("voice-silence")
+                            .outline()
+                            .small()
+                            .w(px(148.))
+                            .label(label)
+                            .dropdown_caret(true)
+                            .dropdown_menu(move |menu, _, _| {
+                                let mut menu = menu.min_w(px(180.));
+                                for (ms, label) in SILENCES {
+                                    let this = this.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label).checked(ms == current).on_click(
+                                            move |_, _, cx| {
+                                                let _ = this.update(cx, |this, cx| {
+                                                    let voice = config::Voice {
+                                                        end_silence_ms: ms,
+                                                        ..this.voice.clone()
+                                                    };
+                                                    this.set_voice(voice, cx)
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            }),
+                    ),
+            );
+        v_flex()
+            .gap_4()
+            .child(models)
+            .child(options)
+            .child(div().text_xs().text_color(p.muted).child(
+                "Hold ⌃⇧D, or the microphone in the composer, to dictate. ⌃⇧V starts and ends a conversation. \
+                 It hears everyone near the microphone and sends what they say: pause it when you talk to someone else. \
+                 If other voices get in, choose Voice Isolation in Control Center › Mic Mode.",
+            ))
+            .into_any_element()
+    }
+
+    /// One of the voice models: what it is, its credit, and what can be done
+    /// with it now.
+    fn render_voice_model(
+        &self,
+        which: Which,
+        ix: usize,
+        title: &'static str,
+        hint: &'static str,
+        p: &Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let models = self.voice_models.read(cx);
+        let total = update::megabytes(models.bytes(which));
+        let state = models.state(which);
+        let error = models.error(which);
+        let credit = models.credit(which);
+        let (status, label) = match &state {
+            ModelState::Ready => (format!("Downloaded, {total}."), "Remove"),
+            ModelState::Missing { kept: 0 } => (format!("{total} to download."), "Download"),
+            ModelState::Missing { kept } => (
+                format!("{} of {total} downloaded.", update::megabytes(*kept)),
+                "Resume",
+            ),
+            ModelState::Downloading { done, .. } => (
+                format!("Downloading… {} of {total}", update::megabytes(*done)),
+                "Cancel",
+            ),
+            ModelState::Verifying => ("Checking the download…".into(), "Cancel"),
+        };
+        let button = Button::new(("voice-model", ix))
+            .small()
+            .label(if error.is_some() && label == "Download" {
+                "Try again"
+            } else {
+                label
+            })
+            .map(|b| match state {
+                ModelState::Missing { .. } => b.primary(),
+                _ => b.outline(),
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let removed = this.voice_models.update(cx, |models, cx| {
+                    match models.state(which) {
+                        ModelState::Missing { .. } => models.download(which, cx),
+                        ModelState::Downloading { .. } | ModelState::Verifying => {
+                            models.cancel(which, cx)
+                        }
+                        ModelState::Ready => {
+                            models.remove(which, cx);
+                            return true;
+                        }
+                    }
+                    false
+                });
+                if removed {
+                    cx.emit(SettingsEvent::VoiceModelRemoved);
+                }
+            }));
+        row(("voice-model-row", ix), ix, p)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(div().text_sm().child(title))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.muted)
+                            .child(format!("{hint} {status}")),
+                    )
+                    .children(error.map(|e| div().text_xs().text_color(p.danger).child(e)))
+                    .child(div().text_xs().text_color(p.faint).child(credit)),
+            )
+            .child(button)
+            .into_any_element()
+    }
+
     fn render_appearance(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         card(p)
             .child(
@@ -1818,6 +2029,7 @@ impl Render for SettingsView {
             Section::Memory => self.render_memory(&p, cx),
             Section::Browser => self.render_browser(&p, cx),
             Section::Notifications => self.render_notifications(&p, cx),
+            Section::Voice => self.render_voice(&p, cx),
             Section::Appearance => self.render_appearance(&p, cx),
             Section::About => self.render_about(&p, cx),
         };
@@ -1987,6 +2199,15 @@ fn row(id: impl Into<ElementId>, ix: usize, p: &Palette) -> Stateful<Div> {
 }
 
 /// A list's title, with a button that opens the file it is saved in.
+/// A setting's name and what it does, at the left of its row.
+fn setting(title: &'static str, hint: &'static str, p: &Palette) -> impl IntoElement {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .child(div().text_sm().child(title))
+        .child(div().text_xs().text_color(p.muted).child(hint))
+}
+
 fn subheading(title: &'static str, file: Option<PathBuf>, p: &Palette) -> impl IntoElement {
     h_flex()
         .gap_2()

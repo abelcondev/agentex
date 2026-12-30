@@ -43,6 +43,7 @@ mod titles;
 mod transcript;
 mod update;
 mod usage;
+mod voice;
 mod workspace;
 mod worktree;
 mod worktree_chat;
@@ -110,6 +111,7 @@ actions!(
         ToggleSidePane,
         CloseSidePane,
         ToggleTerminal,
+        ToggleVoice,
         GoBack,
         GoForward,
         PopupUp,
@@ -209,6 +211,8 @@ fn bind_keys(cx: &mut App) {
         // Inside the drawer; the terminal keeps Esc for the shell.
         KeyBinding::new("escape", CloseSidePane, Some(side::SIDE_CONTEXT)),
         KeyBinding::new("ctrl-`", ToggleTerminal, Some(APP_CONTEXT)),
+        // Holding ⌃⇧D dictates: AgentexApp::voice_key_down.
+        KeyBinding::new("ctrl-shift-v", ToggleVoice, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-[", GoBack, Some(APP_CONTEXT)),
         KeyBinding::new("cmd-]", GoForward, Some(APP_CONTEXT)),
         // Digits, arrows and Enter on a card: AgentexApp::card_key.
@@ -345,6 +349,8 @@ struct AgentexApp {
     notifications: notify::Notifications,
     /// Task branches kept current with main, and those that conflict.
     main_sync: keep_current::MainSync,
+    /// Dictation and the voice conversation with a chat.
+    voice: voice::Voice,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -419,6 +425,8 @@ impl AgentexApp {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
             this.notifications.set_window_active(active);
+            this.voice.window_active = active;
+            this.sync_voice(cx);
             if active {
                 this.mark_open_read(cx);
             } else {
@@ -434,6 +442,7 @@ impl AgentexApp {
             items.push(Item::Notice(notice.clone()));
         }
         let conv = Conversation::new(1, session, events, session_id, provider, cwd, mcp, items);
+        let voice = voice::Voice::new(rt.clone(), window, cx);
         let mut this = Self {
             rt,
             config,
@@ -497,6 +506,7 @@ impl AgentexApp {
             updater,
             notifications: Default::default(),
             main_sync: Default::default(),
+            voice,
             _subscriptions: vec![
                 subscription,
                 updater_sub,
@@ -522,6 +532,7 @@ impl AgentexApp {
                     }
                     this.sync_composer_stack(cx);
                     this.sync_clock(false, cx);
+                    this.sync_voice(cx);
                 }),
             ],
         };
@@ -930,6 +941,9 @@ impl AgentexApp {
         self.conv_mut().focus_permission = has_card;
         self.renaming = None;
         self.settings = None;
+        // Now, not at the next redraw: words said to the chat just left must
+        // not find this one open.
+        self.sync_voice(cx);
         self.git_menu_open = false;
         self.model_picker_open = false;
         self.git_snapshot = None;
@@ -1004,6 +1018,9 @@ impl AgentexApp {
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.conv().stopping {
+            return;
+        }
+        if self.submit_after_dictation(cx) {
             return;
         }
         let text = self.input.read(cx).value().trim().to_string();
@@ -1126,22 +1143,8 @@ impl AgentexApp {
             }
             let content = self.input.read(cx).content();
             self.set_composer("", window, cx);
-            let cwd = self.conv().cwd.clone();
-            self.unhide_project(&cwd, cx);
             let attachments = std::mem::take(&mut self.conv_mut().attachments);
-            let pending = self.conv().session.follow_up(
-                Prompt {
-                    text,
-                    images: attachments.iter().map(|a| a.source.clone()).collect(),
-                },
-                Followup::Guide,
-            );
-            self.note_asked(Some(pending.id));
-            self.conv_mut().pending_attachments.push((
-                pending.id,
-                draft::Draft::background(Some(content), attachments),
-            ));
-            cx.notify();
+            self.send_guide(text, content, attachments, cx);
             return;
         }
         if self.conv().attachments.is_empty() {
@@ -1220,8 +1223,39 @@ impl AgentexApp {
             cx.notify();
             return;
         }
-        self.note_asked(None);
         let attached = std::mem::take(&mut self.conv_mut().attachments);
+        self.send_prompt(text, attached, cx);
+    }
+
+    /// Hands a message to the open chat's agent while it works: it takes it at
+    /// its next step. `content` is what goes back to a composer if it doesn't.
+    fn send_guide(
+        &mut self,
+        text: String,
+        content: gpui_kit::component::input::InputContent,
+        attachments: Vec<Attached>,
+        cx: &mut Context<Self>,
+    ) {
+        let cwd = self.conv().cwd.clone();
+        self.unhide_project(&cwd, cx);
+        let pending = self.conv().session.follow_up(
+            Prompt {
+                text,
+                images: attachments.iter().map(|a| a.source.clone()).collect(),
+            },
+            Followup::Guide,
+        );
+        self.note_asked(Some(pending.id));
+        self.conv_mut().pending_attachments.push((
+            pending.id,
+            draft::Draft::background(Some(content), attachments),
+        ));
+        cx.notify();
+    }
+
+    /// Starts a turn of the open chat with a prompt.
+    fn send_prompt(&mut self, text: String, attached: Vec<Attached>, cx: &mut Context<Self>) {
+        self.note_asked(None);
         // A task made in this folder: it comes back to the list if it was
         // removed from it.
         let cwd = self.conv().cwd.clone();
@@ -1442,6 +1476,7 @@ impl AgentexApp {
 
     /// Returns whether anything outside the transcript may need a redraw.
     fn on_event(&mut self, token: u64, ev: AgentEvent, cx: &mut Context<Self>) -> bool {
+        self.voice_event(token, &ev, cx);
         let open = self.is_active(token);
         let mut restate = !streaming::is_delta(&ev);
         let ended = matches!(ev, AgentEvent::TurnEnded);
@@ -1921,6 +1956,7 @@ impl AgentexApp {
         if self.conv().turn_active() && !self.conv().stopping {
             self.conv_mut().stopping = true;
             self.stop_continuations();
+            self.hush_voice();
             self.conv().session.cancel();
             let id = self.conv().session_id.clone();
             self.follow_ups.hold(&id);
@@ -1938,8 +1974,10 @@ impl AgentexApp {
             let rt = self.rt.clone();
             let (cwd, mcp) = (self.conv().cwd.clone(), self.conv().mcp.clone());
             let updater = self.updater.clone();
-            let view =
-                cx.new(|cx| SettingsView::new(rt, config, current, cwd, mcp, updater, window, cx));
+            let models = self.voice.models.clone();
+            let view = cx.new(|cx| {
+                SettingsView::new(rt, config, current, cwd, mcp, updater, models, window, cx)
+            });
             let sub = cx.subscribe_in(&view, window, |this, _, ev: &SettingsEvent, window, cx| {
                 match ev {
                     SettingsEvent::Use(p) => {
@@ -1963,6 +2001,8 @@ impl AgentexApp {
                     }
                     SettingsEvent::Memory(on) => this.config.memory = *on,
                     SettingsEvent::Sounds(s) => this.config.sounds = s.clone(),
+                    SettingsEvent::Voice(v) => this.set_voice(v.clone(), cx),
+                    SettingsEvent::VoiceModelRemoved => this.forget_voice_models(cx),
                     SettingsEvent::RestartToUpdate => this.restart_to_update(window, cx),
                 }
                 cx.notify();
@@ -2837,7 +2877,11 @@ impl Render for AgentexApp {
             .relative()
             .track_focus(&self.root_focus)
             .key_context(APP_CONTEXT)
-            .capture_key_down(cx.listener(Self::capture_project_switcher_key))
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.capture_project_switcher_key(ev, window, cx);
+                this.voice_key_down(ev, window, cx);
+            }))
+            .capture_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| this.voice_key_up(ev, cx)))
             .on_modifiers_changed(cx.listener(Self::on_project_switcher_modifiers_changed))
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop_or_fold(cx)))
             .on_action(
@@ -2855,6 +2899,9 @@ impl Render for AgentexApp {
                 cx.listener(|this, _: &ToggleTerminal, window, cx| {
                     this.toggle_terminal(window, cx)
                 }),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleVoice, window, cx| this.toggle_talk(window, cx)),
             )
             .on_action(cx.listener(|this, _: &GoBack, _, cx| this.go_back(cx)))
             .on_action(cx.listener(|this, _: &GoForward, _, cx| this.go_forward(cx)))

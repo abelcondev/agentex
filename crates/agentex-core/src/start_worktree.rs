@@ -835,6 +835,7 @@ pub(crate) mod tests {
             has_legacy_default_mode: false,
             migrated_default_mode: None,
             sounds: Default::default(),
+            voice: Default::default(),
         }
     }
 
