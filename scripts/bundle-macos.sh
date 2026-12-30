@@ -19,6 +19,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# C and C++ dependencies are otherwise built for this Mac's own version, and
+# then crash on an older one.
+export MACOSX_DEPLOYMENT_TARGET=11.0
+
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 cargo build --release -p agentex-app ${target:+--target "$target"}
 bin="target/${target:+$target/}release/agentex-app"
@@ -54,15 +58,16 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$version</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSMicrophoneUsageDescription</key><string>agentex listens when you dictate or talk to it. Your voice is recognized on this Mac and never leaves it.</string>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
 </dict>
 </plist>
 PLIST
 
-sign=(--force --sign "$identity")
+sign=(--force --sign "$identity" --entitlements scripts/entitlements.plist)
 # A real identity gets the hardened runtime and a timestamp, as notarization needs.
 [[ "$identity" != "-" ]] && sign+=(--options runtime --timestamp)
 codesign "${sign[@]}" "$app"
