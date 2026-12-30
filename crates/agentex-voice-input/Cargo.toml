@@ -1,0 +1,25 @@
+[package]
+name = "agentex-voice-input"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local speech recognition for the agentex app: microphone, turns, Parakeet"
+
+[dependencies]
+cpal = "0.18"
+earshot = "2.0.0"
+futures.workspace = true
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+sha2 = "0.10"
+tokio = { workspace = true }
+# Builds transcribe.cpp from source: needs CMake and a C++ compiler.
+transcribe-cpp = "0.6"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "AVCaptureDevice", "AVMediaFormat"] }
+
+[dev-dependencies]
+hound = "3.5"
