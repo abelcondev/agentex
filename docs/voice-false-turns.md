@@ -127,7 +127,7 @@ replies, most of them "sí", and none of the background voices from -45 up.
 | Someone else's voice, or a device's, in the room | High | The only one tried that gives complete sentences, and it always does from -45 dBFS |
 | Sound from another app on this Mac | Medium | It gets the lower limit and no comparison with what is playing. Not tested with real speakers |
 | Echo of the app's own reply | Low to medium | None in 15 replies in the README's test, but short or badly recognized echoes pass `is_echo`. The message would resemble the reply |
-| A turn left open | Low | Leaving the window pauses and keeps the open turn; on return, silence ends it and it is sent, however long after. The words would still have been heard before |
+| A turn left open | Low | Leaving the window pauses and keeps the open turn; on return, silence ends it and it is sent, however long after. The words would still have been heard before. Since #536 leaving the window no longer pauses |
 | Noise alone | Low | Only interjections |
 
 ## Recommended fix
@@ -148,6 +148,7 @@ In this order. The first two are one change.
    instead of sending them, as is done when the agent is stopping. A genuine
    "yeah" is then one key away and noise never reaches the agent.
 4. **Drop the open turn when the window is left**, or at least when the pause was long.
+   Superseded by #536: the conversation goes on, so there is no such pause.
 5. **Note numbers for each voice message, on this Mac only**: length, voiced time,
    median level, confidence, and whether the app was speaking. No audio or text. Without them the next incident
    will be as hard to explain as these two.

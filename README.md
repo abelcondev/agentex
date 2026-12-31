@@ -609,10 +609,13 @@ model. Dictation keeps the original wording in all three modes.
   conversation. When minimized, the capsule in the composer shows the state
   and audio activity. Click it to expand the orb again.
 
-Talk over a reply, or click the orb, to interrupt it. Listening stops while
-agentex is not in front or another chat is open, and what you say never goes to
-a chat other than the one the conversation started with. Permissions are asked
-for as always, and are not answered by voice.
+Talk over a reply, or click the orb, to interrupt it. The conversation goes on
+while you use another app, with agentex behind, hidden or minimized: the
+microphone stays open until you pause or end it. Listening stops while another
+chat or Settings is open, and what you say never goes to a chat other than the
+one the conversation started with. Dictation ends, without sending, when you
+leave the window. Permissions are asked for as always, and are not answered by
+voice.
 
 Through speakers, the app's own voice is taken out of what the microphone hears.
 Learning it takes some 3 seconds of speech each time the microphone opens, when

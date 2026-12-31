@@ -52,7 +52,7 @@ No method of `Speaker` or `Turn` blocks, so call them from the UI thread. Read `
 ### Left to the integration
 
 - **Code blocks, diffs and logs**: `push` says everything it is given, so leave them out. Inline Markdown (`**`, backticks, links, headings) is fine.
-- **Focus and chat changes**: call `pause()` when the app loses focus, and `stop()` when the chat changes.
+- **Chat changes**: call `pause()` or `stop()` when the chat changes. Losing focus needs neither: playback goes on behind other apps.
 - **Self-triggering**: `Finished` means that the output took the last sample. The device still has its own buffer to play, tens of milliseconds, or a few hundred over Bluetooth. Echo cancellation is not done here: `agentex-voice-input` has it.
 - **Credit**: show `ATTRIBUTION` and `EN_ATTRIBUTION` with the sources and licenses in Settings › About › Acknowledgments.
 

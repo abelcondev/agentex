@@ -396,11 +396,16 @@ fn it_does_not_listen_while_the_canceller_learns(cx: &mut TestAppContext) {
         assert!(!muted(app));
         // From then on, only a clear voice interrupts her.
         assert!(talk(app).mic.as_ref().unwrap().over_lola);
-        // Opening the microphone again starts over.
+        // Leaving the window doesn't make it learn again.
         app.voice.window_active = false;
         app.sync_voice(cx);
         app.voice.window_active = true;
         app.sync_voice(cx);
+        assert!(listening(app) && !muted(app));
+        assert_eq!(talk(app).mic.as_ref().unwrap().learned, LEARNING);
+        // Opening the microphone again does.
+        app.toggle_talk_pause(cx);
+        app.toggle_talk_pause(cx);
     });
     r.until("listening again", cx, |app| {
         listening(app) && talk(app).speaking() && muted(app)
@@ -408,53 +413,102 @@ fn it_does_not_listen_while_the_canceller_learns(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn it_rests_while_the_app_is_not_in_front(cx: &mut TestAppContext) {
+fn it_goes_on_behind_another_app(cx: &mut TestAppContext) {
     let (r, cx) = Rig::open(cx);
     let a = r.t.saved_chat(cx);
     r.talk(&a, cx);
-    let front = |on: bool, cx: &mut VisualTestContext| {
-        r.t.app.update(cx, |app, cx| {
-            app.voice.window_active = on;
+    let run = r.run(cx);
+    r.speaking(cx);
+    r.hear(Heard::SpeechStarted, cx);
+    r.t.app.update(cx, |app, cx| {
+        app.voice.window_active = false;
+        app.clock.visible = false;
+        app.sync_voice(cx);
+        // The same microphone, the reply, and what was being said.
+        assert!(listening(app) && talk(app).hearing.is_some());
+        assert!(talk(app).speaking() && !talk(app).loud.as_ref().unwrap().paused);
+        assert_eq!(talk(app).look, OrbLook::Speaking);
+    });
+    r.hear(partial("corre los"), cx);
+    r.t.app
+        .read_with(cx, |app, _| assert!(!talk(app).speaking()));
+    r.agent(AgentEvent::TurnEnded, cx);
+    r.hear(finally("Corre los tests."), cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert_eq!(prompts(app, &a), ["hello", "Corre los tests."])
+    });
+    r.agent(AgentEvent::TurnStarted, cx);
+    r.agent(delta("Los tests pasan. "), cx);
+    r.until("the reply is read", cx, |app| talk(app).speaking());
+    assert!(r.said().ends_with("Los tests pasan."), "{}", r.said());
+    assert_eq!(r.run(cx), run);
+    assert_eq!(r.mic.0.load(Ordering::SeqCst), 1);
+}
+
+#[gpui_kit::test]
+fn nothing_is_drawn_while_the_window_is_hidden(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    r.t.app.update(cx, |app, cx| {
+        app.minimize_talk(true, cx);
+        for visible in [false, true] {
+            app.clock.visible = visible;
+            app.sync_voice(cx);
+            assert_eq!(talk(app).meter.read(cx).moving(), visible);
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn pausing_and_settings_retire_the_microphone(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    r.t.write("draft", cx);
+    let settings = |cx: &mut VisualTestContext| {
+        r.t.app.update_in(cx, |app, window, cx| {
+            app.toggle_settings(window, cx);
             app.sync_voice(cx);
         })
     };
-    let open = |n: usize| {
-        let mic = r.mic.clone();
-        move |_: &AgentexApp| mic.0.load(Ordering::SeqCst) == n
+    let pause =
+        |cx: &mut VisualTestContext| r.t.app.update(cx, |app, cx| app.toggle_talk_pause(cx));
+    let released = |cx: &mut VisualTestContext| {
+        r.until("the microphone is released", cx, |app| {
+            talk(app).look == OrbLook::Paused && r.mic.0.load(Ordering::SeqCst) == 0
+        })
     };
-    let old = r.run(cx);
-    r.t.write("draft", cx);
-    r.hear(partial("stale"), cx);
-    front(false, cx);
-    r.until("the microphone is released", cx, open(0));
-    r.t.app
-        .read_with(cx, |app, _| assert_eq!(talk(app).look, OrbLook::Paused));
-    front(true, cx);
-    r.until("it is taken again", cx, open(1));
-    r.hear_from(old, finally("stale"), cx);
-    assert_eq!(r.composer(cx), "draft");
-    r.t.app.read_with(cx, |app, _| {
-        assert!(talk(app).words.is_empty());
-        assert_eq!(prompts(app, &a), ["hello"]);
-    });
+    let ways: [&dyn Fn(&mut VisualTestContext); 2] = [&pause, &settings];
+    for leave_or_return in ways {
+        let old = r.run(cx);
+        r.hear(Heard::SpeechStarted, cx);
+        r.hear(partial("stale"), cx);
+        leave_or_return(cx);
+        released(cx);
+        r.hear_from(old, finally("stale"), cx);
+        leave_or_return(cx);
+        r.until("listening again", cx, listening);
+        r.hear_from(old, finally("stale"), cx);
+        assert_eq!(r.composer(cx), "draft");
+        r.t.app.read_with(cx, |app, _| {
+            assert!(talk(app).words.is_empty());
+            assert_eq!(prompts(app, &a), ["hello"]);
+        });
+    }
 
-    // Settings in front counts too, and the user's own pause outlasts both.
-    r.t.app.update_in(cx, |app, window, cx| {
-        app.toggle_settings(window, cx);
-        app.sync_voice(cx);
+    // The user's own pause outlasts Settings and the window.
+    settings(cx);
+    pause(cx);
+    settings(cx);
+    r.t.app.update(cx, |app, cx| {
+        for active in [false, true] {
+            app.voice.window_active = active;
+            app.sync_voice(cx);
+        }
     });
-    r.until("released for Settings", cx, open(0));
-    r.t.app.update_in(cx, |app, window, cx| {
-        app.toggle_talk_pause(cx);
-        app.toggle_settings(window, cx);
-        app.sync_voice(cx);
-    });
-    front(false, cx);
-    front(true, cx);
-    r.until("still paused", cx, |app| {
-        talk(app).look == OrbLook::Paused && r.mic.0.load(Ordering::SeqCst) == 0
-    });
-    r.t.app.update(cx, |app, cx| app.toggle_talk_pause(cx));
+    released(cx);
+    pause(cx);
     r.until("listening", cx, listening);
 }
 
