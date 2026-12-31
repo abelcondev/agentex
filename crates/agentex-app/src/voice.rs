@@ -8,14 +8,22 @@
 //! decided, from the app's state as it is; everything that changes that state
 //! ends up calling it.
 //!
+//! A conversation goes on while another app is in front, or the window is
+//! hidden: the user works elsewhere and keeps talking. A dictation doesn't,
+//! since it writes in a composer they left. Locking the Mac pauses the
+//! conversation until the user resumes it: nobody else should talk to the agent.
+//!
 //! Through speakers, the microphone hears Lola too. Apple's echo canceller
 //! takes her out, but only after hearing her for a few seconds each time the
 //! microphone opens ([`LEARNING`]); until then the app doesn't listen while
 //! she speaks.
 
+mod awake;
 mod language;
+mod lock;
 use agentex_core::{agent::ReplyLanguage as Language, config::VoiceLanguage as Mode};
 mod meter;
+use awake::Awake;
 use meter::Meter;
 mod models;
 mod orb;
@@ -93,6 +101,7 @@ pub(crate) struct Voice {
     pub(crate) models: Entity<Models>,
     parts: Parts,
     window: AnyWindowHandle,
+    /// Only a dictation depends on it.
     pub(crate) window_active: bool,
     input: Option<VoiceInput>,
     talk: Option<Talk>,
@@ -103,6 +112,8 @@ pub(crate) struct Voice {
     run: u64,
     /// Frees the recognizer after a while.
     rest: Option<Task<()>>,
+    /// Pauses the conversation when the Mac is locked.
+    _lock: Option<Task<()>>,
 }
 
 /// A hands-free conversation with one chat.
@@ -143,6 +154,8 @@ struct Mic {
     over_lola: bool,
     /// How much of Lola it has heard since it was last turned on.
     learned: Duration,
+    /// The beat stays on time while the window is hidden.
+    _awake: Awake,
     _events: Task<()>,
 }
 
@@ -226,6 +239,18 @@ impl Voice {
             note: None,
             run: 0,
             rest: None,
+            // A test isn't paused by the Mac it runs on.
+            _lock: (!cfg!(test)).then(|| {
+                let (watch, mut left) = lock::watch();
+                cx.spawn(async move |this, cx| {
+                    let _watch = watch;
+                    while left.next().await.is_some() {
+                        if this.update(cx, |this, cx| this.lock_voice(cx)).is_err() {
+                            break;
+                        }
+                    }
+                })
+            }),
         }
     }
 
@@ -472,6 +497,18 @@ impl AgentexApp {
         }
     }
 
+    /// The user left the Mac: what is said near it isn't theirs. Only they
+    /// resume the conversation, also if another chat is open now.
+    fn lock_voice(&mut self, cx: &mut Context<Self>) {
+        self.finish_dictation(cx);
+        if let Some(talk) = &mut self.voice.talk {
+            // An error already keeps it stopped until they try again.
+            talk.paused |= talk.error.is_none();
+            self.sync_voice(cx);
+            cx.notify();
+        }
+    }
+
     /// A question can take the orb's space temporarily.
     pub(crate) fn fit_voice(&mut self, tight: bool, cx: &mut Context<Self>) {
         if let Some(talk) = &mut self.voice.talk
@@ -553,8 +590,8 @@ impl AgentexApp {
     }
 
     /// Makes the microphone and the speaker match the app: they are on only
-    /// for the chat they belong to, while it is in front of the user. Cheap,
-    /// and safe to call at any time.
+    /// for the chat they belong to, while it is the open one and Settings
+    /// isn't. Cheap, and safe to call at any time.
     pub(crate) fn sync_voice(&mut self, cx: &mut Context<Self>) {
         self.sync_dictation(cx);
         let Some(chat) = self.voice.talk.as_ref().map(|t| t.chat.clone()) else {
@@ -591,11 +628,11 @@ impl AgentexApp {
         self.settle_voice(cx);
     }
 
-    /// Whether the conversation should be listening and talking now.
+    /// Whether the conversation should be listening and talking now. Not a
+    /// matter of the window being active: the user may be in another app.
     fn voice_live(&self) -> bool {
         self.talking_here()
             && self.settings.is_none()
-            && self.voice.window_active
             && self.no_talk_here().is_none()
             && self
                 .voice
@@ -607,6 +644,8 @@ impl AgentexApp {
     fn settle_voice(&mut self, cx: &mut Context<Self>) {
         let live = self.voice_live();
         let here = self.talking_here();
+        // Behind other windows, minimized or hidden, there is nothing to draw.
+        let seen = here && self.clock.visible;
         let working = here && self.conv().turn_active() && !self.conv().has_card();
         let Some(talk) = &mut self.voice.talk else {
             return;
@@ -628,9 +667,9 @@ impl AgentexApp {
             OrbLook::Listening
         };
         talk.meter.update(cx, |meter, cx| {
-            meter.show(look, here && (talk.minimized || talk.tight), cx)
+            meter.show(look, seen && (talk.minimized || talk.tight), cx)
         });
-        let visible = here && !talk.minimized && !talk.tight;
+        let visible = seen && !talk.minimized && !talk.tight;
         talk.orb.update(cx, |orb, cx| orb.show(look, visible, cx));
         if std::mem::replace(&mut talk.look, look) != look {
             cx.notify();
@@ -710,6 +749,7 @@ impl AgentexApp {
                     muted: false,
                     over_lola: false,
                     learned: Duration::ZERO,
+                    _awake: Awake::new(),
                     _events: events,
                 })
             }
