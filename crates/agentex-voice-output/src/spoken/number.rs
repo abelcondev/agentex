@@ -71,9 +71,6 @@ pub fn unit(word: &str) -> Option<&'static str> {
 /// `word` in words when it is a number or something made of numbers: a
 /// version, a time, a date, a range, a share, an amount.
 pub fn say(word: &str, form: Form) -> Option<String> {
-    if let Some(reference) = word.strip_prefix('#') {
-        return number(reference, Form::Alone);
-    }
     if let Some(version) = word.strip_prefix(['v', 'V']) {
         return Some(format!("uve {}", parts_of(version, '.')?.join(" punto ")));
     }

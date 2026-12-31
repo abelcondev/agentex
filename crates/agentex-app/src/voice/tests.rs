@@ -100,6 +100,7 @@ impl Rig {
                     opens.lock().unwrap().push((language, voice));
                     let says = says.clone();
                     super::Speaker::with_parts(
+                        language == super::Language::English,
                         move || Ok(Box::new(says.clone()) as Box<dyn Synth>),
                         |_: Arc<Sound>| Box::new(Nowhere),
                     )
@@ -937,6 +938,46 @@ fn english_notices_and_original_spanish_dictation(cx: &mut TestAppContext) {
     });
     r.dictated(finally("Revisa el código."), cx);
     assert_eq!(r.composer(cx), "Revisa el código.");
+}
+
+#[gpui_kit::test]
+fn references_are_heard_digit_by_digit_and_shown_as_written(cx: &mut TestAppContext) {
+    let written = "[PR #525](https://github.com/o/r/pull/525) v0.9.0\n\n\
+        #536, #537, #538\n\n```\n#999 0x00\n```\n\n**#531**";
+    for (mode, heard) in [
+        (
+            super::Mode::English,
+            "PR number five two five version zero point nine point zero. \
+             Number five three six, number five three seven, number five three eight. \
+             You can see it on screen. Number five three one.",
+        ),
+        (
+            super::Mode::Spanish,
+            "Pe erre número cinco dos cinco uve cero punto nueve punto cero. \
+             Número cinco tres seis, número cinco tres siete, número cinco tres ocho. \
+             Te lo dejo en pantalla. Número cinco tres uno.",
+        ),
+    ] {
+        let (r, cx) = Rig::open(cx);
+        let a = r.t.saved_chat(cx);
+        r.t.app
+            .update(cx, |app, _| app.config.voice.language = mode);
+        r.talk(&a, cx);
+        r.agent(AgentEvent::TurnStarted, cx);
+        for piece in written.as_bytes().chunks(3) {
+            r.agent(delta(std::str::from_utf8(piece).unwrap()), cx);
+        }
+        r.agent(AgentEvent::TurnEnded, cx);
+        r.until("said", cx, |_| r.said().len() >= heard.len());
+        assert_eq!(r.said(), heard);
+        r.t.app.read_with(cx, |app, _| {
+            let shown = app.conv().items.iter().rev().find_map(|i| match i {
+                Item::Assistant { text, .. } => Some(text.as_str()),
+                _ => None,
+            });
+            assert_eq!(shown, Some(written));
+        });
+    }
 }
 
 #[gpui_kit::test]

@@ -99,10 +99,11 @@ impl Speaker {
 
     #[doc(hidden)]
     pub fn with_parts(
+        english: bool,
         load: impl Fn() -> Result<Box<dyn Voice>> + Send + 'static,
         output: impl FnOnce(Arc<Sound>) -> Box<dyn Output> + Send + 'static,
     ) -> (Self, Events) {
-        Self::open(false, load, output)
+        Self::open(english, load, output)
     }
 
     fn open(

@@ -166,21 +166,41 @@ fn is_rule(text: &str) -> bool {
 }
 
 /// A line of output pasted without a fence: it opens with a time, a level or a
-/// prompt, or is mostly symbols.
+/// prompt, or is mostly symbols, not counting references: "#536, #537".
 fn is_log(text: &str) -> bool {
     let first = text.split_whitespace().next().unwrap_or("");
     let bare = first.trim_matches(|c: char| "[]():".contains(c));
     let digits = bare.chars().filter(char::is_ascii_digit).count();
-    let is_time = digits >= 4 && (bare.contains(':') || bare.matches('-').count() == 2);
+    let is_time = !is_reference(first)
+        && digits >= 4
+        && (bare.contains(':') || bare.matches('-').count() == 2);
     let is_level = ["ERROR", "WARN", "WARNING", "INFO", "DEBUG", "TRACE"].contains(&bare)
         || text.starts_with("error[")
         || text.starts_with("warning:");
-    let letters = text
-        .chars()
-        .filter(|c| c.is_alphabetic() || c.is_whitespace())
-        .count();
+    let letters: usize = text
+        .split_inclusive(char::is_whitespace)
+        .map(|word| {
+            let said = |c: &char| is_reference(word) || c.is_alphabetic() || c.is_whitespace();
+            word.chars().filter(said).count()
+        })
+        .sum();
     let total = text.chars().count();
     is_time || is_level || text.starts_with("$ ") || total > 12 && letters * 2 < total
+}
+
+/// Whether `word` only names issues or pull requests: "(#536),", "#536/#537",
+/// "**[#536](https://…)**".
+fn is_reference(word: &str) -> bool {
+    let shown = word.split("](").next().unwrap_or(word);
+    let mut names = shown
+        .split(|c: char| c != '#' && !c.is_alphanumeric())
+        .filter(|name| !name.is_empty())
+        .peekable();
+    let number = |name: &str| {
+        name.strip_prefix('#')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    names.peek().is_some() && names.all(number)
 }
 
 #[cfg(test)]
@@ -210,6 +230,35 @@ mod tests {
         );
         for size in [1, 2, 7, 40, 1000] {
             assert_eq!(said(reply, size), whole, "in pieces of {size}");
+        }
+    }
+
+    #[test]
+    fn lines_of_references_are_prose() {
+        for line in [
+            "#536, #537, #538",
+            "#536-#537-#538",
+            "- [#536](https://github.com/o/r/pull/536)",
+            "**#536**/**#537**, `#538` (#539).",
+            "[#536](https://github.com/o/r/pull/536), [#537](https://github.com/o/r/pull/537)",
+        ] {
+            for size in [1, 3, 7, 1000] {
+                assert_eq!(said(line, size), format!("{line}\n"), "in pieces of {size}");
+            }
+        }
+        for line in [
+            "#12 0.345 56.7% 1/8",
+            "#0 0x00007f8a 0x1 ()",
+            "#525abc; #00ff00; #123456ff",
+            "[1](2)[3](4)[5](6)",
+            "    #536, #537, #538",
+            "| #536 | #537 |",
+        ] {
+            assert_eq!(
+                said(&format!("Así:\n\n{line}"), 1),
+                format!("Así:\n{SHOWN}\n"),
+                "{line}"
+            );
         }
     }
 

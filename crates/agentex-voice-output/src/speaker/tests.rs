@@ -86,6 +86,7 @@ fn rig(frames: usize, gate: Option<mpsc::Receiver<()>>) -> Rig {
     let (log, switch, here) = (said.clone(), output.clone(), installed.clone());
     let gate = Mutex::new(gate);
     let (speaker, events) = Speaker::with_parts(
+        false,
         move || {
             if !here.load(Ordering::SeqCst) {
                 return Err(Error::ModelMissing);
@@ -488,6 +489,7 @@ fn the_default_output_plays_a_turn_in_real_time() {
     let said = Arc::new(Mutex::new(vec![]));
     let log = said.clone();
     let (speaker, mut events) = Speaker::with_parts(
+        false,
         move || {
             Ok(Box::new(Fake {
                 said: log.clone(),
@@ -541,6 +543,7 @@ impl Voice for Quiet {
 fn the_real_model_speaks_is_interrupted_and_starts_again() {
     let model = Model::new(std::env::var("AGENTEX_VOICE_MODEL").unwrap());
     let (speaker, mut events) = Speaker::with_parts(
+        false,
         move || Pocket::load(&model).map(|p| Box::new(Quiet(p)) as Box<dyn Voice>),
         |sound| Box::new(DefaultOutput::new(sound)),
     );
