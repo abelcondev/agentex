@@ -513,6 +513,73 @@ fn pausing_and_settings_retire_the_microphone(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn locking_the_mac_pauses_until_the_user_resumes(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let (a, b) = (r.t.saved_chat(cx), r.t.saved_chat(cx));
+    r.talk(&a, cx);
+    r.t.write("draft", cx);
+    r.speaking(cx);
+    let old = r.run(cx);
+    r.hear(Heard::SpeechStarted, cx);
+    let front = |on: bool, cx: &mut VisualTestContext| {
+        r.t.app.update(cx, |app, cx| {
+            app.voice.window_active = on;
+            app.sync_voice(cx);
+        })
+    };
+    let stays_paused = |cx: &mut VisualTestContext| {
+        r.until("the microphone is released", cx, |app| {
+            talk(app).look == OrbLook::Paused && r.mic.0.load(Ordering::SeqCst) == 0
+        });
+        r.t.app.read_with(cx, |app, _| {
+            assert!(talk(app).mic.is_none() && talk(app).words.is_empty());
+            assert!(!talk(app).speaking());
+        });
+    };
+    front(false, cx);
+    r.t.app.update(cx, |app, cx| app.lock_voice(cx));
+    stays_paused(cx);
+    r.hear_from(old, partial("stale"), cx);
+    r.hear_from(old, finally("Mm-hmm."), cx);
+    r.hear_from(old, finally("Borra la rama."), cx);
+
+    // Unlocked, the window is in front again. A second lock isn't a toggle.
+    front(true, cx);
+    stays_paused(cx);
+    r.t.app.update(cx, |app, cx| app.lock_voice(cx));
+    stays_paused(cx);
+
+    r.t.app.update(cx, |app, cx| app.toggle_talk_pause(cx));
+    r.until("resumed by the user", cx, listening);
+    r.hear_from(old, finally("Borra la rama."), cx);
+    assert_eq!(r.composer(cx), "draft");
+    r.t.app
+        .read_with(cx, |app, _| assert_eq!(prompts(app, &a), ["hello"]));
+
+    // Locked with another chat open, going back doesn't resume it either.
+    r.t.go(&b, cx);
+    r.t.app.update(cx, |app, cx| app.lock_voice(cx));
+    r.t.go(&a, cx);
+    stays_paused(cx);
+}
+
+#[gpui_kit::test]
+fn locking_the_mac_finishes_a_dictation_without_sending(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.t.go(&a, cx);
+    click(&r, "dictate", cx);
+    r.dictated(partial("Keep this text"), cx);
+    r.t.app.update(cx, |app, cx| app.lock_voice(cx));
+    r.until("capture released", cx, |app| {
+        app.voice.dictation.is_none() && r.mic.0.load(Ordering::SeqCst) == 0
+    });
+    assert_eq!(r.composer(cx), "Keep this text");
+    r.t.app
+        .read_with(cx, |app, _| assert_eq!(prompts(app, &a), ["hello"]));
+}
+
+#[gpui_kit::test]
 fn a_permission_is_never_answered_by_voice(cx: &mut TestAppContext) {
     let (r, cx) = Rig::open(cx);
     let a = r.t.saved_chat(cx);

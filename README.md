@@ -611,7 +611,8 @@ model. Dictation keeps the original wording in all three modes.
 
 Talk over a reply, or click the orb, to interrupt it. The conversation goes on
 while you use another app, with agentex behind, hidden or minimized: the
-microphone stays open until you pause or end it. Listening stops while another
+microphone stays open until you pause or end it. Locking the Mac, or switching
+to another user, pauses it until you resume it yourself. Listening stops while another
 chat or Settings is open, and what you say never goes to a chat other than the
 one the conversation started with. Dictation ends, without sending, when you
 leave the window. Permissions are asked for as always, and are not answered by

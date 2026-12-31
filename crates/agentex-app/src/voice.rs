@@ -10,7 +10,8 @@
 //!
 //! A conversation goes on while another app is in front, or the window is
 //! hidden: the user works elsewhere and keeps talking. A dictation doesn't,
-//! since it writes in a composer they left.
+//! since it writes in a composer they left. Locking the Mac pauses the
+//! conversation until the user resumes it: nobody else should talk to the agent.
 //!
 //! Through speakers, the microphone hears Lola too. Apple's echo canceller
 //! takes her out, but only after hearing her for a few seconds each time the
@@ -19,6 +20,7 @@
 
 mod awake;
 mod language;
+mod lock;
 use agentex_core::{agent::ReplyLanguage as Language, config::VoiceLanguage as Mode};
 mod meter;
 use awake::Awake;
@@ -110,6 +112,8 @@ pub(crate) struct Voice {
     run: u64,
     /// Frees the recognizer after a while.
     rest: Option<Task<()>>,
+    /// Pauses the conversation when the Mac is locked.
+    _lock: Option<Task<()>>,
 }
 
 /// A hands-free conversation with one chat.
@@ -235,6 +239,18 @@ impl Voice {
             note: None,
             run: 0,
             rest: None,
+            // A test isn't paused by the Mac it runs on.
+            _lock: (!cfg!(test)).then(|| {
+                let (watch, mut left) = lock::watch();
+                cx.spawn(async move |this, cx| {
+                    let _watch = watch;
+                    while left.next().await.is_some() {
+                        if this.update(cx, |this, cx| this.lock_voice(cx)).is_err() {
+                            break;
+                        }
+                    }
+                })
+            }),
         }
     }
 
@@ -476,6 +492,18 @@ impl AgentexApp {
             if talk.error.take().is_none() {
                 talk.paused = !talk.paused;
             }
+            self.sync_voice(cx);
+            cx.notify();
+        }
+    }
+
+    /// The user left the Mac: what is said near it isn't theirs. Only they
+    /// resume the conversation, also if another chat is open now.
+    fn lock_voice(&mut self, cx: &mut Context<Self>) {
+        self.finish_dictation(cx);
+        if let Some(talk) = &mut self.voice.talk {
+            // An error already keeps it stopped until they try again.
+            talk.paused |= talk.error.is_none();
             self.sync_voice(cx);
             cx.notify();
         }
