@@ -19,6 +19,7 @@ use crate::icons::Lucide;
 use crate::style::{Palette, TypeExt};
 
 /// An image waiting in the composer to go with the next prompt.
+#[derive(Clone)]
 pub(crate) struct Attached {
     pub(crate) source: ImageSource,
     pub(crate) preview: Arc<Image>,
@@ -638,6 +639,7 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        self.fit_voice(self.tight(window), cx);
         let conversation = self.conversation_width(window);
         // Below this the mode and model labels no longer fit: icons only.
         let narrow = conversation < LABELS_FROM;
@@ -981,6 +983,17 @@ impl AgentexApp {
         } else {
             None
         };
+        let compact = self.conversation_width(window) < 370.;
+        if let Some(controls) = self.render_dictation(cx) {
+            return h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .flex_wrap()
+                .child(controls)
+                .child(div().flex_1())
+                .children(stop);
+        }
         let send = Button::new("send")
             .icon(IconName::ArrowUp)
             .rounded(ButtonRounded::Size(px(15.)))
@@ -1004,7 +1017,8 @@ impl AgentexApp {
             })
             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
             .into_any_element();
-        h_flex()
+        let separate = compact && self.compact_voice();
+        let bar = h_flex()
             .w_full()
             .min_w_0()
             .gap(px(2.))
@@ -1015,13 +1029,22 @@ impl AgentexApp {
                     .rounded(style::RADIUS_SM)
                     .on_click(cx.listener(|this, _, window, cx| this.pick_attachments(window, cx))),
             )
-            .child(self.render_voice_buttons(p, cx))
+            .when(!separate, |bar| bar.child(self.render_voice_buttons(p, cx)))
             .child(div().flex_1().min_w_0())
             .child(model_menu)
             .children(stop)
             .when(can_send || (!active && !self.conv().stopping), |bar| {
                 bar.child(send)
-            })
+            });
+        if separate {
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(self.render_voice_buttons(p, cx))
+                .child(bar)
+        } else {
+            bar
+        }
     }
 
     /// How full the context is: a ring, its tokens and share beside it where

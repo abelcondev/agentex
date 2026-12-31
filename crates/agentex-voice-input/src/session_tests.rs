@@ -208,7 +208,7 @@ fn dictation_is_one_turn_with_live_text() {
         panic!("live text while speaking");
     };
     assert_eq!(text, "2");
-    mic.speak(0.0, 3.0);
+    mic.speak(0.0, 65.0);
     mic.speak(0.3, 1.0);
     session.finish();
     let events = all(events);

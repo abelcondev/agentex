@@ -460,6 +460,14 @@ fn a_permission_is_never_answered_by_voice(cx: &mut TestAppContext) {
     );
     r.until("she says so", cx, |app| talk(app).speaking());
     assert!(r.said().contains("permiso"), "{}", r.said());
+    // The permission card temporarily occupies the orb's space.
+    cx.simulate_resize(size(px(720.), px(480.)));
+    r.t.draw(cx);
+    click(&r, "voice-capsule", cx);
+    assert!(cx.debug_bounds("voice-capsule").is_some());
+    cx.simulate_resize(size(px(900.), px(740.)));
+    r.t.draw(cx);
+    assert!(cx.debug_bounds("voice-orb").is_some());
     r.hear(finally("Sí, permitir."), cx);
     r.t.app.read_with(cx, |app, _| {
         assert_eq!(app.conv().pending.len(), 1);
@@ -820,4 +828,134 @@ fn queued_replies_keep_their_language_and_a_missing_voice_stops_capture(cx: &mut
         assert!(app.voice.talk.is_none());
         assert!(app.models_ready(false, cx));
     });
+}
+
+fn click(r: &Rig, selector: &'static str, cx: &mut VisualTestContext) {
+    r.t.draw(cx);
+    let bounds = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing {selector}"));
+    cx.simulate_click(bounds.center(), Modifiers::none());
+    r.t.draw(cx);
+}
+
+#[gpui_kit::test]
+fn mouse_dictation_stops_without_sending_and_cancel_restores_the_draft(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.t.go(&a, cx);
+    r.t.app.update(cx, |app, _| {
+        app.sidebar_width = px(crate::style::SIDEBAR_MAX)
+    });
+    cx.simulate_resize(size(px(720.), px(480.)));
+    r.t.write("Mi borrador", cx);
+    r.t.app.update(cx, |app, cx| {
+        app.input.update(cx, |s, cx| s.set_selected_range(0..2, cx))
+    });
+    click(&r, "dictate", cx);
+    r.dictated(partial("nuevo"), cx);
+    assert_eq!(r.composer(cx), "Mi nuevo borrador");
+    let base = cx.debug_bounds("composer-base").unwrap();
+    let stop = cx.debug_bounds("dictation-stop").unwrap();
+    let cancel = cx.debug_bounds("dictation-cancel").unwrap();
+    assert!(
+        stop.left() >= base.left()
+            && stop.right() <= cancel.left()
+            && cancel.right() <= base.right()
+    );
+    click(&r, "dictation-cancel", cx);
+    assert_eq!(r.composer(cx), "Mi borrador");
+    r.t.app.read_with(cx, |app, cx| {
+        assert_eq!(app.input.read(cx).selected_range(), 0..2)
+    });
+    click(&r, "dictate", cx);
+    r.dictated(partial("primer"), cx);
+    r.dictated(Heard::SpeechEnded, cx);
+    r.dictated(partial("primer y segundo"), cx);
+    click(&r, "dictation-stop", cx);
+    r.until("dictation finished", cx, |app| {
+        app.voice.dictation.is_none()
+    });
+    assert_eq!(r.composer(cx), "Mi primer y segundo borrador");
+    r.t.app
+        .read_with(cx, |app, _| assert_eq!(prompts(app, &a), ["hello"]));
+}
+
+#[gpui_kit::test]
+fn leaving_the_window_finishes_mouse_dictation_without_sending(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.t.go(&a, cx);
+    click(&r, "dictate", cx);
+    r.dictated(partial("Keep this text"), cx);
+    r.t.app.update(cx, |app, cx| {
+        app.voice.window_active = false;
+        app.sync_voice(cx)
+    });
+    r.until("capture released", cx, |app| {
+        app.voice.dictation.is_none() && r.mic.0.load(Ordering::SeqCst) == 0
+    });
+    assert_eq!(r.composer(cx), "Keep this text");
+    r.t.app
+        .read_with(cx, |app, _| assert_eq!(prompts(app, &a), ["hello"]));
+}
+
+#[gpui_kit::test]
+fn minimized_meter_tracks_the_conversation_and_expands_on_click(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    r.t.app.update(cx, |app, _| {
+        app.sidebar_width = px(crate::style::SIDEBAR_MAX)
+    });
+    cx.simulate_resize(size(px(720.), px(480.)));
+    r.t.app.update(cx, |app, cx| app.minimize_talk(true, cx));
+    r.t.draw(cx);
+    let base = cx.debug_bounds("composer-base").unwrap();
+    let capsule = cx.debug_bounds("voice-capsule").unwrap();
+    assert!(
+        capsule.left() >= base.left()
+            && capsule.right() <= base.right()
+            && capsule.size.width > px(80.)
+    );
+    let check = |look, animated, cx: &mut VisualTestContext| {
+        r.t.app.read_with(cx, |app, cx| {
+            assert_eq!(talk(app).look, look);
+            assert_eq!(talk(app).meter.read(cx).moving(), animated);
+        });
+    };
+    check(OrbLook::Listening, true, cx);
+    r.agent(AgentEvent::TurnStarted, cx);
+    check(OrbLook::Working, true, cx);
+    r.agent(delta("Estoy revisando todo el código. "), cx);
+    r.until("speaking", cx, |app| talk(app).look == OrbLook::Speaking);
+    check(OrbLook::Speaking, true, cx);
+    r.t.app.update(cx, |app, cx| app.toggle_talk_pause(cx));
+    check(OrbLook::Paused, false, cx);
+    click(&r, "voice-capsule", cx);
+    assert!(cx.debug_bounds("voice-orb").is_some());
+    assert!(cx.debug_bounds("voice-capsule").is_none());
+}
+
+#[gpui_kit::test]
+fn recovering_another_draft_detaches_the_previous_recording(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.t.go(&a, cx);
+    click(&r, "dictate", cx);
+    r.dictated(partial("in progress"), cx);
+    r.t.app.update_in(cx, |app, window, cx| {
+        let run = app.voice.dictation.as_ref().unwrap().run;
+        app.conv_mut()
+            .recovered
+            .push(crate::draft::Draft::background(
+                Some("recovered".into()),
+                vec![],
+            ));
+        app.recover_prompt(0, cx);
+        app.on_dictation(run, finally("late"), window, cx);
+        app.discard_dictation(window, cx);
+        assert!(app.voice.dictation.is_none());
+    });
+    assert_eq!(r.composer(cx), "recovered");
 }

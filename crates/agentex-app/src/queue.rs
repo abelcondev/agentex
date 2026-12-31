@@ -4,6 +4,8 @@ use super::*;
 
 impl AgentexApp {
     pub(crate) fn recover_prompt(&mut self, index: usize, cx: &mut Context<Self>) {
+        // A later dictation result or X must never replace the recovered message.
+        self.cancel_dictation(cx);
         // Swap instead of overwriting a draft (including inline tokens).
         let current = self.take_draft(cx);
         let held = &mut self.conv_mut().recovered;

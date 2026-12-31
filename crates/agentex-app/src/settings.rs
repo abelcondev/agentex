@@ -1790,7 +1790,7 @@ impl SettingsView {
             .child(models)
             .child(options)
             .child(div().text_xs().text_color(p.muted).child(
-                "Hold ⌃⇧D, or the microphone in the composer, to dictate. ⌃⇧V starts and ends a conversation. \
+                "Click the microphone to dictate. Stop keeps the text, X restores the draft. You can also hold ⌃⇧D. ⌃⇧V starts and ends a conversation. \
                  It hears everyone near the microphone and sends what they say: pause it when you talk to someone else. \
                  If other voices get in, choose Voice Isolation in Control Center › Mic Mode.",
             ))

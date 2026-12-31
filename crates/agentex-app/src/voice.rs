@@ -1,4 +1,4 @@
-//! Talking to a chat: hold to dictate into the composer, or a hands-free
+//! Talking to a chat: click to dictate into the composer, or a hands-free
 //! conversation where what is said is sent and the replies are read aloud.
 //!
 //! Both belong to one chat from the start. A conversation goes with its
@@ -15,6 +15,8 @@
 
 mod language;
 use agentex_core::{agent::ReplyLanguage as Language, config::VoiceLanguage as Mode};
+mod meter;
+use meter::Meter;
 mod models;
 mod orb;
 mod prose;
@@ -50,8 +52,6 @@ const WORDLESS: Duration = Duration::from_millis(1200);
 const BEAT: Duration = Duration::from_millis(50);
 /// Without use for this long, the recognizer's memory is freed.
 const REST: Duration = Duration::from_secs(120);
-/// A press shorter than this wasn't meant to hold.
-const TAP: Duration = Duration::from_millis(300);
 
 /// Lola's spoken notices.
 const NEEDS_PERMISSION: &str = "\nNecesito tu permiso para seguir. Está en pantalla.\n";
@@ -107,6 +107,7 @@ pub(crate) struct Voice {
 
 /// A hands-free conversation with one chat.
 struct Talk {
+    meter: Entity<Meter>,
     /// The voice of the reply being played.
     language: Language,
     /// An ambiguous utterance follows the most recent input, even if queued.
@@ -119,6 +120,7 @@ struct Talk {
     loud: Option<Loud>,
     paused: bool,
     minimized: bool,
+    tight: bool,
     error: Option<SharedString>,
     /// What the user is saying.
     words: SharedString,
@@ -183,12 +185,16 @@ enum Silence {
     Interrupted,
 }
 
-/// Holding the microphone to write in the composer.
+/// A click starts dictation, or the keyboard shortcut can be held.
 struct Dictation {
     run: u64,
     /// The draft it writes in.
     key: DraftKey,
-    since: Instant,
+    original: gpui_kit::component::input::InputContent,
+    selection: Range<usize>,
+    attachments: Vec<Attached>,
+    meter: Entity<Meter>,
+    held: bool,
     /// None for the moment it takes to start.
     session: Option<Listening>,
     /// What it put in the composer, and where.
@@ -198,7 +204,7 @@ struct Dictation {
     previous: String,
     /// The user changed those words: what is left is theirs.
     edited: bool,
-    /// Let go: the last words are on their way.
+    /// Capture stopped and the last words are on their way.
     finishing: bool,
     /// Enter was pressed meanwhile: it is sent once they are here.
     submit: bool,
@@ -397,6 +403,7 @@ impl AgentexApp {
             ..Reply::default()
         };
         self.voice.talk = Some(Talk {
+            meter: cx.new(|_| Meter::new(app.clone(), false)),
             language: language::resolve(self.config.voice.language, "", Language::Spanish),
             last_input: language::resolve(self.config.voice.language, "", Language::Spanish),
             chat: conv.session_id.clone(),
@@ -404,6 +411,7 @@ impl AgentexApp {
             loud: None,
             paused: false,
             minimized: false,
+            tight: false,
             error: None,
             words: SharedString::default(),
             hearing: None,
@@ -464,6 +472,25 @@ impl AgentexApp {
             self.sync_voice(cx);
             cx.notify();
         }
+    }
+
+    /// A question can take the orb's space temporarily.
+    pub(crate) fn fit_voice(&mut self, tight: bool, cx: &mut Context<Self>) {
+        if let Some(talk) = &mut self.voice.talk
+            && talk.tight != tight
+        {
+            talk.tight = tight;
+            self.settle_voice(cx);
+        }
+    }
+
+    pub(crate) fn compact_voice(&self) -> bool {
+        self.talking_here()
+            && self
+                .voice
+                .talk
+                .as_ref()
+                .is_some_and(|t| t.minimized || t.tight)
     }
 
     fn minimize_talk(&mut self, minimized: bool, cx: &mut Context<Self>) {
@@ -614,7 +641,10 @@ impl AgentexApp {
         } else {
             OrbLook::Listening
         };
-        let visible = here && !talk.minimized;
+        talk.meter.update(cx, |meter, cx| {
+            meter.show(look, here && (talk.minimized || talk.tight), cx)
+        });
+        let visible = here && !talk.minimized && !talk.tight;
         talk.orb.update(cx, |orb, cx| orb.show(look, visible, cx));
         if std::mem::replace(&mut talk.look, look) != look {
             cx.notify();
@@ -911,12 +941,6 @@ impl AgentexApp {
 
     // Dictation.
 
-    /// Whether words are being written in the open chat's composer.
-    fn dictating(&self) -> bool {
-        self.voice.dictation.as_ref().is_some_and(|d| !d.finishing)
-    }
-
-    /// The microphone button or its keys went down.
     pub(crate) fn start_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.voice.dictation.is_some() || self.settings.is_some() || self.read_only() {
             return;
@@ -935,10 +959,20 @@ impl AgentexApp {
                 Ok(started) => started,
                 Err(e) => return self.voice_note(sentence(&e.to_string()), cx),
             };
+        let app = cx.entity().downgrade();
+        let meter = cx.new(|cx| {
+            let mut meter = Meter::new(app, true);
+            meter.show(OrbLook::Starting, true, cx);
+            meter
+        });
         self.voice.dictation = Some(Dictation {
             run,
             key: self.draft_key(),
-            since: Instant::now(),
+            original: self.composer_content(cx),
+            selection: self.input.read(cx).selected_range(),
+            attachments: self.conv().attachments.clone(),
+            held: false,
+            meter,
             session: Some(session),
             span: 0..0,
             previous: String::new(),
@@ -952,24 +986,38 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// Let go: the last words are still to arrive.
+    /// Stop capture and wait for the recognizer to finish.
     pub(crate) fn finish_dictation(&mut self, cx: &mut Context<Self>) {
         let Some(d) = self.voice.dictation.as_mut().filter(|d| !d.finishing) else {
             return;
         };
-        if d.since.elapsed() < TAP && d.text.is_empty() {
-            self.cancel_dictation(cx);
-            self.voice_note("Hold the button while you talk, and let go when done.", cx);
-            return;
-        }
         d.finishing = true;
+        d.meter
+            .update(cx, |m, cx| m.show(OrbLook::Paused, false, cx));
         if let Some(session) = &d.session {
             session.finish();
         }
         cx.notify();
     }
 
-    fn cancel_dictation(&mut self, cx: &mut Context<Self>) {
+    /// Only the explicit X rolls back the draft.
+    fn discard_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(d) = self.voice.dictation.take() else {
+            return;
+        };
+        self.voice.rest(cx);
+        if d.key == self.draft_key() {
+            self.conv_mut().attachments = d.attachments;
+            self.set_composer(d.original, window, cx);
+            self.input.update(cx, |s, cx| {
+                s.set_selected_range(d.selection, cx);
+                s.focus(window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_dictation(&mut self, cx: &mut Context<Self>) {
         if self.voice.dictation.take().is_some() {
             self.voice.rest(cx);
             cx.notify();
@@ -985,7 +1033,7 @@ impl AgentexApp {
         if d.key != self.draft_key() || self.settings.is_some() || self.read_only() {
             self.cancel_dictation(cx);
         } else if !self.voice.window_active {
-            // The button's release may never be told.
+            // Finish locally when leaving the app, including a held shortcut.
             self.finish_dictation(cx);
         }
     }
@@ -997,13 +1045,7 @@ impl AgentexApp {
             return false;
         };
         d.submit = true;
-        if !d.finishing {
-            d.finishing = true;
-            if let Some(session) = &d.session {
-                session.finish();
-            }
-        }
-        cx.notify();
+        self.finish_dictation(cx);
         true
     }
 
@@ -1039,6 +1081,9 @@ impl AgentexApp {
                 self.cancel_dictation(cx);
                 self.voice_note(sentence(&e.to_string()), cx);
             }
+            Heard::State(MicState::Listening) if !d.finishing => d
+                .meter
+                .update(cx, |m, cx| m.show(OrbLook::Listening, true, cx)),
             Heard::State(_) | Heard::SpeechStarted | Heard::SpeechEnded => {}
         }
     }
@@ -1136,14 +1181,19 @@ impl AgentexApp {
     ) {
         if is_dictation_key(&ev.keystroke) {
             cx.stop_propagation();
-            if !ev.is_held {
+            if !ev.is_held && self.voice.dictation.is_none() {
                 self.start_dictation(window, cx);
+                if let Some(d) = &mut self.voice.dictation {
+                    d.held = true;
+                }
             }
         }
     }
 
     pub(crate) fn voice_key_up(&mut self, ev: &KeyUpEvent, cx: &mut Context<Self>) {
-        if ev.keystroke.key.eq_ignore_ascii_case("d") {
+        if ev.keystroke.key.eq_ignore_ascii_case("d")
+            && self.voice.dictation.as_ref().is_some_and(|d| d.held)
+        {
             self.finish_dictation(cx);
         }
     }

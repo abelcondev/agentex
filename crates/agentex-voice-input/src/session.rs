@@ -49,7 +49,7 @@ impl Options {
         Self {
             mode: Mode::Dictation,
             end_silence: Duration::from_millis(500),
-            // The user is holding a button: even a whisper counts.
+            // Dictation stays editable, so even a whisper counts.
             least_level: -100.0,
         }
     }

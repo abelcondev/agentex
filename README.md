@@ -597,14 +597,17 @@ An ambiguous turn such as “GitHub” keeps the previous language, initially Sp
 requests English and uses Alba. Each manual mode only needs its own playback
 model. Dictation keeps the original wording in all three modes.
 
-- **Dictate**: hold the microphone button, or ⌃⇧D, and the words appear at the
-  cursor as you say them. Nothing is sent: edit it and press Enter.
+- **Dictate** by clicking the microphone. Words appear at the cursor as you
+  speak. Pause as long as you like. The square stops recording and leaves the
+  text editable without sending. X restores your previous draft. You can also
+  hold ⌃⇧D and release to finish.
 - **Talk**: the button beside it, or ⌃⇧V, starts a conversation with the open
   chat, shown as an orb above the composer. When you stop talking, what you said
   is sent, as if you had typed it; a draft in the box stays there. Replies are
   read aloud as they are written, except for code, tables, diffs and
   logs, which stay on screen. Hover over the orb to pause, minimize or end the
-  conversation.
+  conversation. When minimized, the capsule in the composer shows the state
+  and audio activity. Click it to expand the orb again.
 
 Talk over a reply, or click the orb, to interrupt it. Listening stops while
 agentex is not in front or another chat is open, and what you say never goes to

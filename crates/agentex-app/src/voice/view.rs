@@ -135,80 +135,109 @@ impl AgentexApp {
         )
     }
 
-    /// The composer's buttons: hold to dictate, and the conversation.
-    pub(crate) fn render_voice_buttons(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
-        let dictating = self.dictating();
-        let finishing = self.voice.dictation.is_some() && !dictating;
-        let here = self.talking_here();
-        let talk = self.voice.talk.as_ref().filter(|_| here);
-        // A plain element: a button acts when let go, and this is about being
-        // held.
-        let dictate = div()
-            .id("dictate")
-            .debug_selector(|| "dictate".into())
-            .flex_none()
+    pub(crate) fn render_dictation(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let d = self.voice.dictation.as_ref()?;
+        let p = style::palette(cx);
+        let stop = div()
+            .id("dictation-stop")
+            .debug_selector(|| "dictation-stop".into())
             .size(style::BUTTON_SM_HEIGHT)
+            .rounded_full()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(style::RADIUS_SM)
+            .bg(p.ember)
             .cursor_pointer()
-            .text_color(if dictating { p.ember } else { p.muted })
-            .when(dictating, |d| d.bg(p.ember_soft))
-            .when(!dictating, |d| {
-                d.hover(|d| d.bg(p.hover).text_color(p.ink))
-                    .tooltip(|window, cx| Tooltip::new("Hold to dictate (⌃⇧D)").build(window, cx))
+            .hover(|s| s.opacity(0.85))
+            .child(div().size(px(10.)).rounded(px(2.)).bg(p.on_primary))
+            .tooltip(|window, cx| {
+                Tooltip::new("Stop dictation and keep the text").build(window, cx)
             })
-            .when(finishing, |d| d.opacity(0.5))
-            .child(Icon::new(Lucide::Mic).medium())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
-                    // The composer keeps the keys.
-                    window.prevent_default();
-                    this.start_dictation(window, cx)
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_dictation(cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_dictation(cx)),
+            .on_click(cx.listener(|this, _, _, cx| this.finish_dictation(cx)));
+        Some(
+            h_flex()
+                .flex_none()
+                .h(style::BUTTON_HEIGHT)
+                .gap_2()
+                .child(
+                    h_flex()
+                        .rounded_full()
+                        .bg(p.ember_soft)
+                        .pl_2()
+                        .pr(px(2.))
+                        .gap_2()
+                        .h(style::BUTTON_HEIGHT)
+                        .when(!d.finishing, |bar| bar.child(d.meter.clone()).child(stop))
+                        .when(d.finishing, |bar| {
+                            bar.child(
+                                div()
+                                    .pr_2()
+                                    .type_style(style::LABEL)
+                                    .text_color(p.ink)
+                                    .child("Finishing…"),
+                            )
+                        }),
+                )
+                .child(
+                    control(
+                        "dictation-cancel",
+                        Lucide::X,
+                        "Cancel dictation and restore the previous draft",
+                    )
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.discard_dictation(window, cx)),
+                    ),
+                ),
+        )
+    }
+
+    pub(crate) fn render_voice_buttons(&self, p: &Palette, cx: &mut Context<Self>) -> Div {
+        let here = self.talking_here();
+        let row = h_flex().flex_none().gap(px(2.));
+        if let Some(talk) = self.voice.talk.as_ref().filter(|_| self.compact_voice()) {
+            let tip = if talk.tight {
+                "The orb returns when the request closes"
+            } else {
+                "Expand voice conversation"
+            };
+            return row.child(
+                div()
+                    .id("talk")
+                    .debug_selector(|| "voice-capsule".into())
+                    .flex()
+                    .items_center()
+                    .h(style::BUTTON_SM_HEIGHT)
+                    .px_2()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(p.ember_soft)
+                    .hover(|s| s.bg(p.hover))
+                    .child(talk.meter.clone())
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    .on_click(cx.listener(|this, _, _, cx| this.minimize_talk(false, cx))),
             );
-        let minimized = talk.filter(|t| t.minimized);
-        let (icon, tip): (_, SharedString) = match (talk, minimized) {
-            (_, Some(t)) => (
-                match t.look {
-                    OrbLook::Paused | OrbLook::Failed => Lucide::Pause,
-                    _ => Lucide::AudioLines,
-                },
-                format!("{} — show the voice conversation", state_label(t.look)).into(),
-            ),
-            (Some(_), None) => (
-                Lucide::AudioLines,
-                "End the voice conversation (⌃⇧V)".into(),
-            ),
-            (None, _) => (Lucide::AudioLines, "Talk to this chat (⌃⇧V)".into()),
+        }
+        let dictate = sidebar::icon_button(
+            "dictate",
+            Lucide::Mic,
+            "Click to dictate, then click Stop. Or hold ⌃⇧D.",
+        )
+        .debug_selector(|| "dictate".into())
+        .size(style::BUTTON_SM_HEIGHT)
+        .rounded(style::RADIUS_SM)
+        .on_click(cx.listener(|this, _, window, cx| this.start_dictation(window, cx)));
+        let tip = if here {
+            "End the voice conversation (⌃⇧V)"
+        } else {
+            "Talk to this chat (⌃⇧V)"
         };
-        let expand = minimized.is_some();
-        let icon = Icon::new(icon).when(here, |icon| icon.text_color(p.ember));
-        let conversation = sidebar::icon_button("talk", icon, tip)
-            .size(style::BUTTON_SM_HEIGHT)
-            .rounded(style::RADIUS_SM)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                if expand {
-                    this.minimize_talk(false, cx)
-                } else {
-                    this.toggle_talk(window, cx)
-                }
-            }));
-        h_flex()
-            .flex_none()
-            .gap(px(2.))
-            .child(dictate)
-            .child(conversation)
+        let icon = Icon::new(Lucide::AudioLines).when(here, |icon| icon.text_color(p.ember));
+        row.child(dictate).child(
+            sidebar::icon_button("talk", icon, tip)
+                .size(style::BUTTON_SM_HEIGHT)
+                .rounded(style::RADIUS_SM)
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_talk(window, cx))),
+        )
     }
 }
 
@@ -223,7 +252,7 @@ fn control(id: &'static str, icon: Lucide, tip: &'static str) -> Button {
         .tooltip(tip)
 }
 
-fn state_label(look: OrbLook) -> &'static str {
+pub(super) fn state_label(look: OrbLook) -> &'static str {
     match look {
         OrbLook::Starting => "Getting ready…",
         OrbLook::Listening => "Listening",
