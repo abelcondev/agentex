@@ -169,7 +169,7 @@ impl VoiceInput {
         if let Some(previous) = previous {
             previous.cancel();
         }
-        let run = Run {
+        let mut run = Run {
             mode: options.mode,
             tx,
             events: events_tx,
@@ -199,6 +199,7 @@ impl VoiceInput {
             took: Duration::ZERO,
             waiting: 0,
         };
+        run.segmenter.conversation = options.mode == Mode::Conversation;
         std::thread::Builder::new()
             .name("voice-session".into())
             .spawn(move || run.run(rx))
@@ -589,7 +590,14 @@ impl Run {
                 }
                 self.push(&audio, ONSET as usize * FRAME);
             }
-            Step::Speech { voiced } => self.push(frame, if voiced { FRAME } else { 0 }),
+            Step::Speech { voiced } => self.push(
+                if self.segmenter.suppress {
+                    &[0.; FRAME]
+                } else {
+                    frame
+                },
+                if voiced { FRAME } else { 0 },
+            ),
             Step::Ended => {
                 self.push(frame, 0);
                 self.emit(Event::SpeechEnded);
@@ -608,7 +616,8 @@ impl Run {
         let id = turn.id;
         if let Some(pcm) = turn.overlong() {
             self.ask(Kind::Part, id, pcm);
-        } else if self.partial.is_none()
+        } else if !self.segmenter.too_faint()
+            && self.partial.is_none()
             && let Some(pcm) = turn.partial(self.took)
         {
             self.ask(Kind::Partial, id, pcm);
@@ -622,6 +631,10 @@ impl Run {
     }
 
     fn end_turn(&mut self) {
+        if self.segmenter.too_faint() {
+            self.drop_turn();
+            return;
+        }
         if let Some(mut turn) = self.turn.take() {
             // Asked for even if empty: the text of its other parts may still
             // be on its way, and results come in order.

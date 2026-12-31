@@ -236,9 +236,15 @@ pub struct Voice {
     /// The silence, in milliseconds, that ends what the user is saying and
     /// sends it.
     pub end_silence_ms: u64,
+    /// Minimum conversation level in dBFS.
+    pub least_level_db: i32,
 }
 
 impl Voice {
+    pub fn least_level(&self) -> i32 {
+        self.least_level_db.clamp(-55, -25)
+    }
+
     /// The range `end_silence_ms` is kept in: less cuts sentences in two,
     /// more feels like nobody is there.
     const END_SILENCE: std::ops::RangeInclusive<u64> = 300..=5000;
@@ -257,6 +263,7 @@ impl Default for Voice {
             language: VoiceLanguage::Auto,
             speak: true,
             end_silence_ms: 1000,
+            least_level_db: -45,
         }
     }
 }
@@ -933,6 +940,7 @@ fn save_voice_to(path: &Path, voice: &Voice) -> Result<()> {
     let t = &mut doc["voice"];
     t["speak"] = toml_edit::value(voice.speak);
     t["language"] = toml_edit::value(voice.language.key());
+    t["least_level_db"] = toml_edit::value(voice.least_level() as i64);
     t["end_silence_ms"] = toml_edit::value(voice.end_silence_ms as i64);
     write_doc(path, &doc)
 }
@@ -1203,6 +1211,7 @@ mod tests {
     fn voice_default_and_round_trip() {
         let file: FileConfig = toml::from_str("[voice]\nspeak = false\n").unwrap();
         assert!(!file.voice.speak);
+        assert_eq!(file.voice.least_level(), -45);
         assert_eq!(file.voice.end_silence_ms, Voice::default().end_silence_ms);
 
         let path = tmp("voice");
@@ -1211,6 +1220,7 @@ mod tests {
             language: VoiceLanguage::English,
             speak: false,
             end_silence_ms: 1500,
+            least_level_db: -38,
         };
         save_voice_to(&path, &voice).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

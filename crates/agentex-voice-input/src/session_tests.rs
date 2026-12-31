@@ -534,3 +534,69 @@ fn levels_follow_the_voice() {
     assert!(0.0 < quiet && quiet < loud && loud < 1.0);
     assert_eq!(loudness(&[1.0; 160]), 1.0);
 }
+
+#[test]
+fn loud_onset_cannot_admit_a_faint_turn_but_endings_can_fade() {
+    let (mic, voice) = voice(Mic::default(), Engine::default());
+    let (session, mut events) = voice
+        .start(
+            "a",
+            Options {
+                least_level: -12.,
+                ..Options::conversation()
+            },
+        )
+        .unwrap();
+    assert_eq!(next(&mut events), LISTENING);
+    mic.speak(0.3, 0.1);
+    mic.speak(0.2, 1.);
+    mic.speak(0., 1.);
+    mic.speak(0.3, 0.5);
+    mic.speak(0.2, 0.2);
+    session.finish();
+    let events = all(events);
+    assert!(events.contains(&Event::NothingSaid { turn: 1 }));
+    assert_eq!(finals(&events), ["3 2"]);
+}
+
+#[test]
+fn meter_respects_denial_and_releases_on_drop() {
+    for denied in [true, false] {
+        let mic = Mic {
+            denied,
+            ..Mic::default()
+        };
+        let open = mic.open.clone();
+        let mut meter = crate::meter::Meter::start(mic).unwrap();
+        if denied {
+            assert!(block_on(meter.readings.next()).is_none());
+        } else {
+            eventually("meter opens", || open.load(Ordering::SeqCst) == 1);
+        }
+        drop(meter);
+        eventually("meter closes", || open.load(Ordering::SeqCst) == 0);
+    }
+}
+
+#[test]
+fn a_pause_allows_the_user_back_but_not_a_faint_second_voice() {
+    let (mic, voice) = voice(Mic::default(), Engine::default());
+    let (session, mut events) = voice
+        .start(
+            "a",
+            Options {
+                least_level: -12.,
+                ..Options::conversation()
+            },
+        )
+        .unwrap();
+    assert_eq!(next(&mut events), LISTENING);
+    mic.speak(0.5, 0.4);
+    mic.speak(0., 0.24);
+    mic.speak(0.2, 0.32);
+    mic.speak(0.4, 0.4);
+    mic.speak(0., 0.24);
+    mic.speak(0.2, 1.);
+    session.finish();
+    assert_eq!(finals(&all(events)), ["5 4"]);
+}

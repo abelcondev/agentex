@@ -7,7 +7,7 @@
 //!
 //! Runs the real detector, turns and model over synthetic audio, faster than
 //! real time. It opens no microphone, plays nothing and knows no chat: a
-//! "message" here is an [`Event::Final`], which is what the app would send.
+//! "message" here is an [`Event::Final`], excluding interjections left as drafts.
 //! Voices come from macOS `say`, written to a temporary folder.
 //!
 //! One line per clip, separated by tabs: group, what it is, its level in dBFS,
@@ -147,7 +147,7 @@ impl Bench {
             while let Some(event) = events.next().await {
                 match event {
                     Event::SpeechStarted => starts += 1,
-                    Event::Final { text, .. } => messages.push(text),
+                    Event::Final { text, .. } if !interjection(&text) => messages.push(text),
                     Event::Failed(e) => panic!("{}: {e}", clip.name),
                     _ => {}
                 }
