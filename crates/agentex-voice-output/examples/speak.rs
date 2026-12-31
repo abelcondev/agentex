@@ -2,23 +2,21 @@
 //!
 //! ```sh
 //! cargo run --release -p agentex-voice-output --example speak -- MODEL_DIR install
-//! cargo run --release -p agentex-voice-output --example speak -- MODEL_DIR say "Hola, soy Lola."
+//! cargo run --release -p agentex-voice-output --example speak -- MODEL_DIR say "Hola, soy George."
 //! cargo run --release -p agentex-voice-output --example speak -- MODEL_DIR wav out "Hola." "Otra."
 //! cargo run --release -p agentex-voice-output --example speak -- MODEL_DIR bench
 //! ```
 //!
-//! `--english` and `--george`, before the folder, choose the model and the voice.
+//! `--english`, before the folder, chooses the English model.
 
-use agentex_voice_output::{
-    ATTRIBUTION, EN_ATTRIBUTION, Event, GEORGE_ATTRIBUTION, Model, SAMPLE_RATE, Speaker, VoiceName,
-};
+use agentex_voice_output::{ATTRIBUTION, Event, Model, SAMPLE_RATE, Speaker};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use std::time::Instant;
 
 /// From a couple of words to a sentence at the model's limit.
 const BENCH: [&str; 4] = [
-    "Hola, soy Lola.",
+    "Hola, soy George.",
     "He terminado de refactorizar el módulo de autenticación.",
     "Ahora hago un commit, abro la PR #514 en GitHub y espero al pipeline.",
     "Cambié src/main.rs para que la función get_user_name devuelva un Result, y los 42 tests pasan.",
@@ -30,29 +28,22 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let mut args = &args[..];
-    let (mut english, mut george) = (false, false);
-    while let [flag @ ("--english" | "--george"), rest @ ..] = args {
-        english |= *flag == "--english";
-        george |= *flag == "--george";
+    let mut english = false;
+    if let ["--english", rest @ ..] = args {
+        english = true;
         args = rest;
     }
     let [dir, command, rest @ ..] = args else {
-        bail!(
-            "usage: speak [--english] [--george] MODEL_DIR install | say TEXT… | wav PREFIX TEXT… | bench"
-        );
+        bail!("usage: speak [--english] MODEL_DIR install | say TEXT… | wav PREFIX TEXT… | bench");
     };
-    let (mut model, mut credit) = if english {
-        (Model::english(dir), EN_ATTRIBUTION)
+    let model = if english {
+        Model::english(dir)
     } else {
-        (Model::new(dir), ATTRIBUTION)
+        Model::new(dir)
     };
-    if george {
-        model = model.with_voice(VoiceName::George);
-        credit = GEORGE_ATTRIBUTION;
-    }
     match *command {
         "install" => {
-            println!("{credit}");
+            println!("{ATTRIBUTION}");
             let shown = std::cell::Cell::new(0);
             let progress = |done: u64, total: u64| {
                 let percent = done * 100 / total;

@@ -21,10 +21,7 @@
 mod awake;
 mod language;
 mod lock;
-use agentex_core::{
-    agent::ReplyLanguage as Language,
-    config::{VoiceLanguage as Mode, VoiceName},
-};
+use agentex_core::{agent::ReplyLanguage as Language, config::VoiceLanguage as Mode};
 mod meter;
 use awake::Awake;
 use meter::Meter;
@@ -77,26 +74,25 @@ struct Parts {
     speaker: OpenSpeaker,
 }
 
-type Ready = Box<dyn Fn(&Models, Which, VoiceName) -> bool>;
-type OpenSpeaker =
-    Box<dyn Fn(&Models, Language, VoiceName) -> (Speaker, agentex_voice_output::Events)>;
+type Ready = Box<dyn Fn(&Models, Which) -> bool>;
+type OpenSpeaker = Box<dyn Fn(&Models, Language) -> (Speaker, agentex_voice_output::Events)>;
 
 impl Default for Parts {
     fn default() -> Self {
         Self {
-            ready: Box::new(|models, which, voice| models.ready(which, voice)),
+            ready: Box::new(|models, which| models.ready(which)),
             input: Box::new(|models| {
                 VoiceInput::with_parts(
                     Arc::new(EchoCancellingMicrophone),
                     Arc::new(models.hearing.clone()),
                 )
             }),
-            speaker: Box::new(|models, language, voice| {
+            speaker: Box::new(|models, language| {
                 let which = match language {
                     Language::English => Which::English,
                     Language::Spanish => Which::Speech,
                 };
-                Speaker::new(models.reader(which, voice).expect("a model that reads"))
+                Speaker::new(models.reader(which).expect("a model that reads").clone())
             }),
         }
     }
@@ -126,9 +122,6 @@ struct Talk {
     meter: Entity<Meter>,
     /// The language of the reply being played.
     language: Language,
-    /// Who reads it. Another chosen in Settings waits for the next reply, and
-    /// for its files: meanwhile this one goes on.
-    voice: VoiceName,
     /// An ambiguous utterance follows the most recent input, even if queued.
     last_input: Language,
     /// The session id of the chat it belongs to.
@@ -422,7 +415,7 @@ impl AgentexApp {
             self.voice_note(why, cx);
             return;
         }
-        let (speak, voice) = (self.config.voice.speak, self.config.voice.name);
+        let speak = self.config.voice.speak;
         if !self.voice_ready(speak, window, cx) {
             return;
         }
@@ -436,7 +429,6 @@ impl AgentexApp {
         self.voice.talk = Some(Talk {
             meter: cx.new(|_| Meter::new(app.clone(), false)),
             language: language::resolve(self.config.voice.language, "", Language::Spanish),
-            voice,
             last_input: language::resolve(self.config.voice.language, "", Language::Spanish),
             chat: conv.session_id.clone(),
             mic: None,
@@ -463,11 +455,11 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// Whether what a conversation needs is here, to be read by `voice` if it
-    /// is to `speak`.
-    fn models_ready(&self, speak: bool, voice: VoiceName, cx: &Context<Self>) -> bool {
+    /// Whether what a conversation needs is here, with the voice if it is to
+    /// `speak`.
+    fn models_ready(&self, speak: bool, cx: &Context<Self>) -> bool {
         let models = self.voice.models.read(cx);
-        let installed = |which| (self.voice.parts.ready)(models, which, voice);
+        let installed = |which| (self.voice.parts.ready)(models, which);
         installed(Which::Hearing)
             && (!speak
                 || match self.config.voice.language {
@@ -479,7 +471,7 @@ impl AgentexApp {
 
     /// Whether the models are here; opens Settings › Voice when they aren't.
     fn voice_ready(&mut self, speak: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let ready = self.models_ready(speak, self.config.voice.name, cx);
+        let ready = self.models_ready(speak, cx);
         if !ready {
             self.toggle_settings(window, cx);
             if let Some(view) = &self.settings {
@@ -572,23 +564,7 @@ impl AgentexApp {
     /// Settings › Voice changed.
     pub(crate) fn set_voice(&mut self, voice: agentex_core::config::Voice, cx: &mut Context<Self>) {
         self.config.voice = voice;
-        let (speak, chosen) = (self.config.voice.speak, self.config.voice.name);
-        // A new voice waits for the next reply, unless the one in use can't
-        // read with these settings.
-        if let Some(voice) = self.voice.talk.as_ref().map(|t| t.voice)
-            && !self.models_ready(speak, voice, cx)
-            && self.models_ready(speak, chosen, cx)
-            && let Some(talk) = &mut self.voice.talk
-        {
-            if talk.loud.is_some() {
-                talk.hush(Silence::Interrupted);
-                talk.loud = None;
-            }
-            talk.voice = chosen;
-        }
-        if let Some(voice) = self.voice.talk.as_ref().map(|t| t.voice)
-            && !self.models_ready(speak, voice, cx)
-        {
+        if self.voice.talk.is_some() && !self.models_ready(self.config.voice.speak, cx) {
             self.end_talk(cx);
             self.voice_note("Conversation ended. Download the selected voices in Settings › Voice to start again.",cx);
             return;
@@ -727,27 +703,10 @@ impl AgentexApp {
         self.settle_voice(cx);
     }
 
-    /// Between replies, the voice chosen in Settings takes over from the one in
-    /// use, once its files are here.
-    fn change_voice(&mut self, cx: &mut Context<Self>) {
-        let chosen = self.config.voice.name;
-        let Some(talk) = &self.voice.talk else { return };
-        if talk.voice == chosen || !self.models_ready(true, chosen, cx) {
-            return;
-        }
-        let Some(talk) = &mut self.voice.talk else {
-            return;
-        };
-        talk.voice = chosen;
-        if talk.loud.take().is_some() {
-            self.open_speaker(cx);
-        }
-    }
-
     fn open_speaker(&mut self, cx: &mut Context<Self>) {
         let Some(talk) = &self.voice.talk else { return };
         let (speaker, mut events) =
-            (self.voice.parts.speaker)(self.voice.models.read(cx), talk.language, talk.voice);
+            (self.voice.parts.speaker)(self.voice.models.read(cx), talk.language);
         speaker.prepare();
         let task = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -933,33 +892,12 @@ impl AgentexApp {
         let Some(conv) = self.conversations.get(&token) else {
             return;
         };
-        if self
+        let Some(talk) = self
             .voice
             .talk
-            .as_ref()
-            .is_none_or(|t| t.chat != conv.session_id)
-        {
-            return;
-        }
-        let Some(talk) = &self.voice.talk else { return };
-        let between = match ev {
-            // The reply before may still be playing: it is heard to its end,
-            // or until this one has something to say.
-            AgentEvent::TurnStarted | AgentEvent::FollowupSent { .. } => talk
-                .loud
-                .as_ref()
-                .is_none_or(|l| l.speaker.state() == SpeakerState::Idle),
-            AgentEvent::TextDelta(_)
-            | AgentEvent::PermissionRequest { .. }
-            | AgentEvent::HookReview { .. }
-            | AgentEvent::Question { .. }
-            | AgentEvent::Error(_) => talk.reply.turn.is_none() && talk.reply.text.is_empty(),
-            _ => false,
-        };
-        if between {
-            self.change_voice(cx);
-        }
-        let Some(talk) = &mut self.voice.talk else {
+            .as_mut()
+            .filter(|t| t.chat == conv.session_id)
+        else {
             return;
         };
         if let AgentEvent::FollowupSent {

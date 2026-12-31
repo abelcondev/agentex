@@ -7,9 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use agentex_core::config::VoiceName;
 use agentex_voice_input::{DownloadEvent, ModelStatus, ModelStore};
-use agentex_voice_output::{ATTRIBUTION, EN_ATTRIBUTION, Model};
+use agentex_voice_output::Model;
 use futures::StreamExt as _;
 use gpui_kit::{Context, SharedString, Task};
 
@@ -54,7 +53,7 @@ pub(crate) enum State {
 /// A download under way. Dropping it stops it.
 struct Download {
     done: Arc<AtomicU64>,
-    /// What it downloads, which may be only a voice.
+    /// What it downloads, which may be only the voice.
     total: u64,
     verifying: bool,
     _task: Task<()>,
@@ -86,21 +85,17 @@ impl Models {
         }
     }
 
-    /// The model `which` reads with, if it is one that reads, with `voice`.
-    pub(crate) fn reader(&self, which: Which, voice: VoiceName) -> Option<Model> {
-        let model = match which {
-            Which::Hearing => return None,
-            Which::Speech => &self.speech,
-            Which::English => &self.english,
-        };
-        Some(model.clone().with_voice(match voice {
-            VoiceName::Default => agentex_voice_output::VoiceName::Native,
-            VoiceName::George => agentex_voice_output::VoiceName::George,
-        }))
+    /// The model `which` reads with, if it is one that reads.
+    pub(crate) fn reader(&self, which: Which) -> Option<&Model> {
+        match which {
+            Which::Hearing => None,
+            Which::Speech => Some(&self.speech),
+            Which::English => Some(&self.english),
+        }
     }
 
-    /// Where `which` is, to read with `voice`.
-    pub(crate) fn state(&self, which: Which, voice: VoiceName) -> State {
+    /// Where `which` is.
+    pub(crate) fn state(&self, which: Which) -> State {
         if let Some(d) = &self.slots[which as usize].download {
             if d.verifying {
                 return State::Verifying;
@@ -110,12 +105,12 @@ impl Models {
                 total: d.total,
             };
         }
-        match self.reader(which, voice) {
+        match self.reader(which) {
             None => match self.hearing.status() {
                 ModelStatus::Ready => State::Ready,
                 ModelStatus::Missing { downloaded } => State::Missing {
                     kept: downloaded,
-                    total: self.bytes(which, voice),
+                    total: self.bytes(which),
                 },
             },
             Some(model) if model.is_installed() => State::Ready,
@@ -127,41 +122,27 @@ impl Models {
         }
     }
 
-    /// Whether `which` can be used, to read with `voice`: also while another
-    /// voice of the same language is being downloaded.
-    pub(crate) fn ready(&self, which: Which, voice: VoiceName) -> bool {
-        match self.reader(which, voice) {
-            Some(model) => model.is_installed(),
-            None => self.state(which, voice) == State::Ready,
-        }
+    pub(crate) fn ready(&self, which: Which) -> bool {
+        self.state(which) == State::Ready
     }
 
     pub(crate) fn error(&self, which: Which) -> Option<SharedString> {
         self.slots[which as usize].error.clone()
     }
 
-    /// What `which` takes once installed, to read with `voice`.
-    pub(crate) fn bytes(&self, which: Which, voice: VoiceName) -> u64 {
-        self.reader(which, voice)
+    /// What `which` takes once installed.
+    pub(crate) fn bytes(&self, which: Which) -> u64 {
+        self.reader(which)
             .map_or(self.hearing.spec().bytes, |model| model.bytes())
-    }
-
-    /// Full attribution for Settings › About › Acknowledgments.
-    pub(crate) fn credit(&self, which: Which) -> &'static str {
-        match which {
-            Which::Hearing => self.hearing.spec().credit,
-            Which::Speech => ATTRIBUTION,
-            Which::English => EN_ATTRIBUTION,
-        }
     }
 
     /// Downloads what is missing, going on from where an earlier try stopped
     /// if the model allows it.
-    pub(crate) fn download(&mut self, which: Which, voice: VoiceName, cx: &mut Context<Self>) {
-        let model = self.reader(which, voice);
+    pub(crate) fn download(&mut self, which: Which, cx: &mut Context<Self>) {
+        let model = self.reader(which).cloned();
         let total = model
             .as_ref()
-            .map_or_else(|| self.bytes(which, voice), Model::missing_bytes);
+            .map_or_else(|| self.bytes(which), Model::missing_bytes);
         let slot = &mut self.slots[which as usize];
         if slot.download.is_some() {
             return;
@@ -251,8 +232,7 @@ impl Models {
         cx.notify();
     }
 
-    /// Deletes a model's files, with every voice it has. Whoever has it loaded
-    /// lets go of it first.
+    /// Deletes a model's files. Whoever has it loaded lets go of it first.
     pub(crate) fn remove(&mut self, which: Which, cx: &mut Context<Self>) {
         let removed = match which {
             Which::Hearing => self.hearing.remove(),
