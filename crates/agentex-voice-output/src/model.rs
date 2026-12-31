@@ -12,8 +12,8 @@ use std::time::Duration;
 /// account or terms gate. Pinned, so an install is reproducible.
 const SOURCE: &str = "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/languages";
 
-/// The credit the model's license (CC BY 4.0) asks for. Show it or link
-/// directly to it beside the download.
+/// The credit the model's license (CC BY 4.0) asks for. Show it in
+/// Settings › About › Acknowledgments.
 pub const ATTRIBUTION: &str =
     "Pocket TTS by Kyutai, CC BY 4.0. Voice: Lola, from Mozilla Common Voice (CC0).";
 

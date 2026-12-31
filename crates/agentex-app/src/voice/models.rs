@@ -119,7 +119,7 @@ impl Models {
         }
     }
 
-    /// Full attribution for the Acknowledgments link beside the downloads.
+    /// Full attribution for Settings › About › Acknowledgments.
     pub(crate) fn credit(&self, which: Which) -> &'static str {
         match which {
             Which::Hearing => self.hearing.spec().credit,

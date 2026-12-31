@@ -634,6 +634,14 @@ impl SettingsView {
                             || (s == Section::About && self.section == Section::Acknowledgments);
                         h_flex()
                             .id(("settings-section", s as usize))
+                            .when(s == Section::About, |d| {
+                                d.debug_selector(|| "settings-about".into())
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .role(accesskit::Role::Button)
+                                    .aria_label(s.label())
+                                    .focus_visible(|d| d.border_1().border_color(p.ink))
+                            })
                             .w_full()
                             .h(style::ROW_HEIGHT)
                             .pl(px(8.))
@@ -1766,9 +1774,7 @@ impl SettingsView {
             );
         v_flex()
             .gap_4()
-            .child(v_flex().gap_1().child(models).child(
-                h_flex().justify_end().child(self.credits_link(cx))
-            ))
+            .child(models)
             .child(options)
             .child(div().text_xs().text_color(p.muted).child(
                 "Conversations automatically send nearby speech as text to the agent. Pause before talking to someone else. To reduce background voices, use Voice Isolation in Control Center › Mic Mode.",
@@ -2116,8 +2122,8 @@ impl SettingsView {
             .child(h_flex().gap_2()
                 .child(div().flex_1().min_w_0().text_sm().child("Models are downloaded without further changes and provided without warranty."))
                 .child(link("CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/")))
-            .child(h_flex().child(Button::new("voice-settings").outline().small().label("Voice settings")
-                .on_click(cx.listener(|this, _, _, cx| this.show(Section::Voice, cx)))))
+            .child(h_flex().child(Button::new("back-to-about").outline().small().label("Back to About")
+                .on_click(cx.listener(|this, _, _, cx| this.show(Section::About, cx)))))
             .into_any_element()
     }
 }

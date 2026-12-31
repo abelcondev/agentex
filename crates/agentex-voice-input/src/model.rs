@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModelSpec {
     pub name: &'static str,
-    /// Show or link beside the download: its licence asks for attribution.
+    /// Attribution for Settings › About › Acknowledgments.
     pub credit: &'static str,
     pub file: &'static str,
     pub url: &'static str,
