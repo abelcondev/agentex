@@ -36,5 +36,10 @@ Starts when the user says so (e.g. "me voy, modo autónomo") and ends when they 
 - **Before asking to merge**, run `scripts/app-check.sh` from the task's worktree once the PR's head is pushed: it builds, lints and tests `agentex-app` locally and posts the `app (local)` status, because the hosted macOS runner only runs on `main`. A merge needs `core` and `app (local)` green.
 - **QA with a copy of the user's data**: point `AGENTEX_DATA_DIR` at a copy of `~/.local/share/agentex`, never the real one. Prompts sent during QA still reach real providers and cost money.
 - **No agent attribution**: no `Co-Authored-By` for an AI, no "Generated with …" lines in commits or PRs; the repo is public and commits are the user's.
-- **End messages to the user with a "Pendiente de ti" block**: numbered decisions, each naming its PR, branch or issue, so they can answer "1 sí, 2 no".
 - While the user is doing manual QA, batch non-urgent updates until they're done.
+
+## How to end a reply
+
+- **Worktree chats** — Finish authorized work independently, report the outcome and how you verified it, then stop. Avoid open-ended follow-ups. Ask only when a genuine blocker needs the user's help, a decision is theirs to make, or approval is required.
+- **Project chat** — When useful, recommend one concrete next step and briefly explain why. Skip the suggestion when there is no meaningful next action. A recommendation never authorizes execution.
+- **Both chats** — Match the current conversation language, including headings, and follow the user when they switch languages. Omit empty pending-action sections. Identify the relevant issue, branch or PR for each decision or approval. Number them when there is more than one. All approval rules above still apply.
