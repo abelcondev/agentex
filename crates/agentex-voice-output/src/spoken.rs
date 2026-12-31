@@ -224,7 +224,7 @@ fn word(core: &str, form: Form) -> String {
     dotted(core)
 }
 
-/// Whether an all-letters word is an identifier: `getUserName`, not `Lola`.
+/// Whether an all-letters word is an identifier: `getUserName`, not `George`.
 fn is_code(word: &str) -> bool {
     let mut chars = word.chars();
     chars.next();

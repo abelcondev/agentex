@@ -12,13 +12,9 @@ use std::time::Duration;
 /// account or terms gate. Pinned, so an install is reproducible.
 const SOURCE: &str = "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/languages";
 
-/// The credits the licenses of the model and the voices ask for. Show them in
+/// The credit the licenses of the model and the voice ask for. Show it in
 /// Settings › About › Acknowledgments.
-pub const ATTRIBUTION: &str =
-    "Pocket TTS by Kyutai, CC BY 4.0. Voice: Lola, from Mozilla Common Voice (CC0).";
-pub const EN_ATTRIBUTION: &str = "Pocket TTS by Kyutai, CC BY 4.0. Voice: Alba MacKenna.";
-/// George's, for both languages: it goes with the two above.
-pub const GEORGE_ATTRIBUTION: &str = "Voice: George, speaker p315 of the CSTR VCTK Corpus, University of Edinburgh, CC BY 4.0. Enhanced by Kyutai.";
+pub const ATTRIBUTION: &str = "Pocket TTS by Kyutai, CC BY 4.0. Voice: George, speaker p315 of the CSTR VCTK Corpus, University of Edinburgh, CC BY 4.0. Enhanced by Kyutai.";
 
 /// Untouched for this long, a partial file has nobody writing it.
 const LEFTOVER: Duration = Duration::from_secs(10 * 60);
@@ -44,12 +40,6 @@ const TOKENIZER: File = File {
     sha256: "9ade09bbdc64ab2b59952b90773fa0890b780ece4fd5aef0d36a00c6ad5f0531",
 };
 const VOICE: File = File {
-    source: "embeddings/lola.safetensors",
-    name: "lola.safetensors",
-    size: 5_457_720,
-    sha256: "967b8f08639345ff5ad1a912a5542fe421518c3f80b87d52078c6726348ab1e7",
-};
-const GEORGE: File = File {
     source: "embeddings/george.safetensors",
     name: "george.safetensors",
     size: 5_900_088,
@@ -69,34 +59,17 @@ const EN_TOKENIZER: File = File {
     sha256: "f498428e1eafee50492f7be13dc9bfafcfc12e508cd0eb1b01c92ecd5d8c6687",
 };
 const EN_VOICE: File = File {
-    source: "embeddings/alba.safetensors",
-    name: "alba.safetensors",
-    size: 6_244_152,
-    sha256: "5850f417028fb2bf6de31e5e395e56ee7a21ac0e52ef31aebd4a6a2847d72e9c",
-};
-const EN_GEORGE: File = File {
     source: "embeddings/george.safetensors",
     name: "george.safetensors",
     size: 5_900_088,
     sha256: "566330f66e20f95efd4fbea1e399e26dd84cf8e3ab1606e0114604e473dbc9fd",
 };
 
-/// Who reads. The model is the same for all: only a small file changes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum VoiceName {
-    /// The language's own voice: Lola in Spanish, Alba in English.
-    #[default]
-    Native,
-    /// The same man in both languages.
-    George,
-}
-
-/// The model of one language, and the voice it reads with.
+/// The model of one language, read by the same voice in both: George.
 #[derive(Debug, Clone)]
 pub struct Model {
     dir: PathBuf,
     pub(crate) english: bool,
-    voice: VoiceName,
 }
 
 impl Model {
@@ -105,7 +78,6 @@ impl Model {
         Self {
             dir: dir.into(),
             english: false,
-            voice: VoiceName::Native,
         }
     }
 
@@ -116,25 +88,20 @@ impl Model {
         }
     }
 
-    /// The same model, in the same folder, read by `voice`.
-    pub fn with_voice(self, voice: VoiceName) -> Self {
-        Self { voice, ..self }
-    }
-
     fn files(&self) -> [&'static File; 3] {
         if self.english {
-            [&EN_WEIGHTS, &EN_TOKENIZER, self.voice_file()]
+            [&EN_WEIGHTS, &EN_TOKENIZER, &EN_VOICE]
         } else {
-            [&WEIGHTS, &TOKENIZER, self.voice_file()]
+            [&WEIGHTS, &TOKENIZER, &VOICE]
         }
     }
 
-    fn voice_file(&self) -> &'static File {
-        match (self.voice, self.english) {
-            (VoiceName::Native, false) => &VOICE,
-            (VoiceName::Native, true) => &EN_VOICE,
-            (VoiceName::George, false) => &GEORGE,
-            (VoiceName::George, true) => &EN_GEORGE,
+    /// The voice agentex 0.9.1 and earlier installed here.
+    fn old_voice(&self) -> &'static str {
+        if self.english {
+            "alba.safetensors"
+        } else {
+            "lola.safetensors"
         }
     }
 
@@ -143,7 +110,7 @@ impl Model {
         self.files().iter().map(|f| f.size).sum()
     }
 
-    /// What is left to download of them, by size: with another voice already
+    /// What is left to download of them, by size: with the model already
     /// here, only the voice's file. Cheap enough to ask while drawing.
     pub fn missing_bytes(&self) -> u64 {
         let missing = |f: &&&File| !has_size(&self.dir.join(f.name), f.size);
@@ -165,7 +132,8 @@ impl Model {
     /// runtime.
     ///
     /// Each file only takes its place once its SHA-256 matches, so dropping
-    /// the future cancels cleanly.
+    /// the future cancels cleanly. The voice of older versions is deleted at
+    /// the end, once everything is here and verified.
     pub async fn install(&self, progress: impl Fn(u64, u64)) -> Result<()> {
         let language = if self.english { "english" } else { "spanish" };
         self.install_from(&format!("{SOURCE}/{language}"), &self.files(), progress)
@@ -199,6 +167,8 @@ impl Model {
                 .await?;
             done += file.size;
         }
+        // Nothing reads it any more; if it can't be deleted, it only takes space.
+        let _ = std::fs::remove_file(self.dir.join(self.old_voice()));
         Ok(())
     }
 
@@ -260,7 +230,7 @@ impl Model {
     }
 
     pub(crate) fn voice(&self) -> PathBuf {
-        self.dir.join(self.voice_file().name)
+        self.dir.join(VOICE.name)
     }
 }
 
@@ -467,34 +437,111 @@ mod tests {
     }
 
     #[test]
-    fn each_voice_needs_its_own_file_and_shares_the_rest() {
-        for (model, native, native_file) in [
-            (Model::new(temp("es")), "lola", &VOICE),
-            (Model::english(temp("en")), "alba", &EN_VOICE),
-        ] {
-            let george = model.clone().with_voice(VoiceName::George);
-            assert_eq!(
-                model.voice(),
-                model.dir().join(format!("{native}.safetensors"))
-            );
-            assert_eq!(george.voice(), model.dir().join("george.safetensors"));
-
-            // An install from before there was a choice.
-            put(&model, &model.files());
-            assert!(model.is_installed() && !george.is_installed());
-            assert_eq!(george.missing_bytes(), 5_900_088);
-
-            // Both stay, so going back and forth needs nothing.
-            put(&george, &[george.voice_file()]);
-            assert!(model.is_installed() && george.is_installed());
-
-            // And the other way round.
-            std::fs::remove_file(model.voice()).unwrap();
-            assert!(!model.is_installed() && george.is_installed());
-            assert_eq!(model.missing_bytes(), native_file.size);
+    fn an_install_from_0_9_1_only_lacks_the_voice() {
+        for model in [Model::new(temp("es")), Model::english(temp("en"))] {
+            let [weights, tokenizer, voice] = model.files();
+            put(&model, &[weights, tokenizer]);
+            std::fs::write(model.dir().join(model.old_voice()), "old").unwrap();
+            assert!(!model.is_installed());
+            assert_eq!(model.missing_bytes(), 5_900_088);
+            put(&model, &[voice]);
+            assert!(model.is_installed());
+            assert_eq!(model.voice(), model.dir().join("george.safetensors"));
             std::fs::remove_dir_all(model.dir()).unwrap();
         }
-        assert_ne!(GEORGE.sha256, EN_GEORGE.sha256);
+        assert_ne!(VOICE.sha256, EN_VOICE.sha256);
+    }
+
+    #[test]
+    fn an_install_is_the_model_and_george() {
+        for model in [Model::new("es"), Model::english("en")] {
+            assert_eq!(
+                model.files().map(|f| f.source),
+                [
+                    "model.safetensors",
+                    "tokenizer.json",
+                    "embeddings/george.safetensors"
+                ]
+            );
+        }
+    }
+
+    const OLD: [&str; 2] = ["alba.safetensors", "lola.safetensors"];
+
+    /// A folder with both old voices and a file of the user's.
+    fn with_old_voices(model: &Model) {
+        std::fs::create_dir_all(model.dir()).unwrap();
+        for name in OLD.iter().chain(&["lola.safetensors.bak"]) {
+            std::fs::write(model.dir().join(name), "old").unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_old_voice_goes_once_the_new_one_is_verified() {
+        for (model, gone, stays) in [
+            (Model::new(temp("old-es")), OLD[1], OLD[0]),
+            (Model::english(temp("old-en")), OLD[0], OLD[1]),
+        ] {
+            with_old_voices(&model);
+            let before = names(model.dir()).len();
+
+            // Damaged, then refused: both stay, and it can be tried again.
+            let (damaged, _) = serve("jello").await;
+            for url in [damaged.as_str(), "http://127.0.0.1:1"] {
+                let result = model.install_from(url, &[&HELLO], |_, _| {}).await;
+                assert!(result.is_err());
+                assert_eq!(names(model.dir()).len(), before);
+                assert!(model.dir().join(gone).exists());
+            }
+
+            let (url, _) = serve("hello").await;
+            model
+                .install_from(&url, &[&HELLO], |_, _| {})
+                .await
+                .unwrap();
+            let mut left = names(model.dir());
+            left.sort();
+            let mut expected = [stays, "hello.txt", "lola.safetensors.bak"];
+            expected.sort();
+            assert_eq!(left, expected);
+            std::fs::remove_dir_all(model.dir()).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_download_leaves_the_old_voice() {
+        // Sends part of the file and then nothing more.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 2048]).await;
+            let head = b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhel";
+            socket.write_all(head).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let model = Model::new(temp("cancelled"));
+        with_old_voices(&model);
+        let mut before = names(model.dir());
+        let (tx, mut started) = tokio::sync::mpsc::unbounded_channel();
+        tokio::select! {
+            _ = model.install_from(&url, &[&HELLO], |_, _| { let _ = tx.send(()); }) => {
+                panic!("it never ends")
+            }
+            _ = started.recv() => {}
+        }
+        let mut after = names(model.dir());
+        before.sort();
+        after.sort();
+        assert_eq!(after, before);
+
+        let (url, _) = serve("hello").await;
+        model
+            .install_from(&url, &[&HELLO], |_, _| {})
+            .await
+            .unwrap();
+        assert!(!model.dir().join("lola.safetensors").exists());
+        std::fs::remove_dir_all(model.dir()).unwrap();
     }
 
     #[tokio::test]
