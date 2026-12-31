@@ -62,7 +62,7 @@ No method of `Speaker` or `Turn` blocks, so call them from the UI thread. Read `
 
 A sentence is said when it is complete, or at the end of its line: half a sentence comes out with the wrong intonation. So the first audio waits for the first sentence, and an assistant that opens with a short one is heard sooner.
 
-References to issues and pull requests are read digit by digit in both languages (`src/reference.rs`), and a long sentence is never cut inside one. The same digit three or more times running is said in twos, because the voices lose count of it.
+References to issues and pull requests are read digit by digit in both languages (`src/reference.rs`), and a long sentence is never cut inside one. The same digit three or more times running gets pauses in between, except zeros: without them the voices lose count.
 
 The English model says amounts and percentages well as they are written, so `src/english.rs` only writes out what it skips or garbles:
 
@@ -119,7 +119,7 @@ Quality was checked by transcribing the audio back with Whisper (small). Spanish
 - "C++" and "C#" in Spanish are transcribed as "C" and "César" with either voice.
 - Sentences of one or two words are a little less steady. They are said together with the next one when it has already arrived.
 - There is one speed. Kyutai also has a 24-layer Spanish model, of higher quality by their account and three times bigger; it is not supported.
-- Four equal digits, as in #5555, can come out as five.
+- Three or more equal digits, as in #888, now and then come out with one too many.
 - Numbers guess the gender of what they count from its ending.
 
 ### Hardware

@@ -13,6 +13,8 @@ pub struct Words {
     and: &'static str,
     /// Two of this digit in a row run together: "uno uno".
     merges: Option<u8>,
+    /// How many of a digit said three times or more go between pauses.
+    together: usize,
 }
 
 pub const SPANISH: Words = Words {
@@ -24,6 +26,7 @@ pub const SPANISH: Words = Words {
     to: "a",
     and: "y",
     merges: Some(b'1'),
+    together: 2,
 };
 
 pub const ENGLISH: Words = Words {
@@ -35,6 +38,7 @@ pub const ENGLISH: Words = Words {
     to: "to",
     and: "and",
     merges: None,
+    together: 1,
 };
 
 impl Words {
@@ -97,11 +101,16 @@ impl Words {
     }
 
     fn push_digits(&self, out: &mut String, digits: &str) {
-        // The voices lose count of the same digit three times running, so they
-        // are said in twos, with a pause in between.
+        // The voices lose count of the same digit three times running, unless
+        // there are pauses in between. Zeros come out right only without them.
         for run in digits.as_bytes().chunk_by(|a, b| a == b) {
             let digit = self.digits[usize::from(run[0] - b'0')];
-            let together = if self.merges == Some(run[0]) { 1 } else { 2 };
+            let together = match run[0] {
+                b'0' => run.len(),
+                one if self.merges == Some(one) => 1,
+                _ if run.len() == 2 => 2,
+                _ => self.together,
+            };
             for i in 0..run.len() {
                 if i > 0 && i % together == 0 {
                     out.push(',');
@@ -164,7 +173,7 @@ mod tests {
             ("number #525", "number five two five"),
             ("#525's branch", "number five two five's branch"),
             ("owner/repo#1004", "owner/repo number one zero zero four"),
-            ("#1000", "number one zero zero, zero"),
+            ("#1000", "number one zero zero zero"),
             ("#5/#6", "number five, number six"),
             ("#5,#6", "number five, number six"),
             ("#5+#6", "number five and number six"),
@@ -172,13 +181,14 @@ mod tests {
             ("#536–538.", "number five three six to five three eight."),
             ("#536-2", "number five three six-2"),
             ("(#007)", "(number zero zero seven)"),
-            ("#5550", "number five five, five zero"),
+            ("#5550", "number five, five, five zero"),
             ("#5511", "number five five one one"),
         ];
         for (written, said) in cases {
             assert_eq!(ENGLISH.expand(written), said, "{written:?}");
         }
         assert_eq!(SPANISH.expand("#5511"), "número cinco cinco uno, uno");
+        assert_eq!(SPANISH.expand("#5550"), "número cinco cinco, cinco cero");
         for same in [
             "C#12",
             "(F#8)",
