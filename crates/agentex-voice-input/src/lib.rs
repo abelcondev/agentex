@@ -11,6 +11,7 @@ mod audio;
 #[cfg(target_os = "macos")]
 mod echo;
 mod error;
+pub mod meter;
 mod model;
 mod recognizer;
 mod resample;
@@ -29,3 +30,32 @@ pub use session::{Event, Events, Mode, Options, Session, State, VoiceInput};
 
 /// The sample rate recognition works at, in Hz.
 pub const SAMPLE_RATE: u32 = 16_000;
+
+/// Standalone fillers often produced by noise. Keep these editable in
+/// conversation mode. Dictation never uses this policy.
+pub fn interjection(text: &str) -> bool {
+    let normalized: String = text
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "mmhmm"
+            | "mhm"
+            | "mmhm"
+            | "hmm"
+            | "mmm"
+            | "mm"
+            | "oh"
+            | "yeah"
+            | "ohyeah"
+            | "well"
+            | "uh"
+            | "uhhuh"
+            | "um"
+            | "ah"
+            | "eh"
+            | "ajá"
+    )
+}

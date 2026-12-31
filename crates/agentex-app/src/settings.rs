@@ -5,6 +5,8 @@
 //! way to open the file that defines them. A chat's model is picked in the
 //! chat, not here.
 
+mod sensitivity;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -263,6 +265,9 @@ pub struct SettingsView {
     browser: Option<browser::Status>,
     sounds: Sounds,
     voice: config::Voice,
+    check: sensitivity::Check,
+    pub(crate) start_meter:
+        Box<dyn Fn() -> Result<agentex_voice_input::meter::Meter, agentex_voice_input::Error>>,
     voice_models: Entity<Models>,
     /// The macOS system sounds, to pick from.
     system_sounds: Vec<String>,
@@ -320,6 +325,12 @@ impl SettingsView {
             }
         });
         let updater_sub = cx.observe(&updater, |_, _, cx| cx.notify());
+        let activation = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                this.check = Default::default();
+                cx.notify();
+            }
+        });
         let models_sub = cx.observe(&voice_models, |_, _, cx| cx.notify());
         let rule_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Rule, like bash(git status:*) or read(.env)")
@@ -334,6 +345,12 @@ impl SettingsView {
             browser: None,
             sounds,
             voice,
+            check: Default::default(),
+            start_meter: Box::new(|| {
+                agentex_voice_input::meter::Meter::start(
+                    agentex_voice_input::EchoCancellingMicrophone,
+                )
+            }),
             voice_models,
             system_sounds: notify::system_sounds(),
             mcp,
@@ -349,7 +366,7 @@ impl SettingsView {
             data: Data::load(&cwd_for_data),
             message: None,
             mono: SharedString::default(),
-            _subscriptions: vec![sub, updater_sub, models_sub],
+            _subscriptions: vec![sub, updater_sub, models_sub, activation],
         }
     }
 
@@ -365,6 +382,7 @@ impl SettingsView {
     }
 
     pub fn show(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.check = Default::default();
         self.section = section;
         self.message = None;
         self.reload(cx);
@@ -1771,7 +1789,8 @@ impl SettingsView {
                                 menu
                             }),
                     ),
-            );
+            )
+            .child(self.sensitivity(p, cx));
         v_flex()
             .gap_4()
             .child(models)

@@ -28,7 +28,8 @@ impl Microphone for Mic {
     fn authorize(&self, reply: Box<dyn FnOnce(Result<(), Error>) + Send>) {
         reply(Ok(()));
     }
-    fn open(&self, _: Sink) -> Result<Box<dyn std::any::Any + Send>, Error> {
+    fn open(&self, sink: Sink) -> Result<Box<dyn std::any::Any + Send>, Error> {
+        sink.push(vec![0.; 1280], agentex_voice_input::SAMPLE_RATE);
         self.0.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Open(self.0.clone())))
     }
@@ -114,11 +115,19 @@ impl Rig {
         panic!("never happened: {what}");
     }
 
-    /// Opens `chat` and starts talking to it. What its agent does is up to
-    /// the test: sending a prompt would start the real one.
+    /// Use a session on a runtime that never runs. Even a stray prompt
+    /// cannot reach a provider.
     fn talk(&self, chat: &str, cx: &mut VisualTestContext) {
         self.t.go(chat, cx);
-        self.t.app.update(cx, |app, _| app.conv_mut().unplug());
+        self.t.app.update(cx, |app, _| {
+            let conv = app.conv_mut();
+            conv.unplug();
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            let agent = agentex_core::Agent::new(conv.provider.clone(), conv.cwd.clone());
+            conv.session = agentex_core::SessionHandle::spawn(rt.handle(), agent).0;
+        });
         self.t
             .app
             .update_in(cx, |app, window, cx| app.toggle_talk(window, cx));
@@ -413,12 +422,21 @@ fn it_rests_while_the_app_is_not_in_front(cx: &mut TestAppContext) {
         let mic = r.mic.clone();
         move |_: &AgentexApp| mic.0.load(Ordering::SeqCst) == n
     };
+    let old = r.run(cx);
+    r.t.write("draft", cx);
+    r.hear(partial("stale"), cx);
     front(false, cx);
     r.until("the microphone is released", cx, open(0));
     r.t.app
         .read_with(cx, |app, _| assert_eq!(talk(app).look, OrbLook::Paused));
     front(true, cx);
     r.until("it is taken again", cx, open(1));
+    r.hear_from(old, finally("stale"), cx);
+    assert_eq!(r.composer(cx), "draft");
+    r.t.app.read_with(cx, |app, _| {
+        assert!(talk(app).words.is_empty());
+        assert_eq!(prompts(app, &a), ["hello"]);
+    });
 
     // Settings in front counts too, and the user's own pause outlasts both.
     r.t.app.update_in(cx, |app, window, cx| {
@@ -973,9 +991,56 @@ fn voice_acknowledgments_are_only_in_about(cx: &mut TestAppContext) {
         })
     };
     assert_eq!(section(cx), Section::Voice);
+    assert!(cx.debug_bounds("voice-sensitivity").is_some());
+    r.t.app.update(cx, |app, cx| {
+        app.settings.as_ref().unwrap().update(cx, |view, _| {
+            let mic = r.mic.clone();
+            view.start_meter =
+                Box::new(move || agentex_voice_input::meter::Meter::start(mic.clone()));
+        })
+    });
+    assert!(cx.debug_bounds("level-meter").is_none());
+    click(&r, "test-microphone", cx);
+    r.until("explicit microphone test", cx, |_| {
+        r.mic.0.load(Ordering::SeqCst) == 1
+    });
+    for _ in 0..100 {
+        r.t.draw(cx);
+        if cx.debug_bounds("level-meter").is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(cx.debug_bounds("level-meter").is_some());
     assert!(cx.debug_bounds("voice-credits").is_none());
     click(&r, "settings-about", cx);
+    r.until("test stops outside Voice", cx, |_| {
+        r.mic.0.load(Ordering::SeqCst) == 0
+    });
     assert_eq!(section(cx), Section::About);
     click(&r, "voice-credits", cx);
     assert_eq!(section(cx), Section::Acknowledgments);
+}
+
+#[gpui_kit::test]
+fn fillers_preserve_playback_and_clear_answers_are_hands_free(cx: &mut TestAppContext) {
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.talk(&a, cx);
+    r.t.write("draft", cx);
+    r.speaking(cx);
+    r.hear(Heard::SpeechStarted, cx);
+    r.hear(partial("Mm-hmm"), cx);
+    r.hear(finally("Mm-hmm."), cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert!(talk(app).speaking());
+        assert_eq!(prompts(app, &a), ["hello"]);
+    });
+    for answer in ["Yes.", "No.", "Sí.", "Vale."] {
+        r.hear(finally(answer), cx);
+        r.t.app.read_with(cx, |app, _| {
+            assert_eq!(prompts(app, &a).last().unwrap(), answer)
+        });
+    }
+    assert_eq!(r.composer(cx), "draft Mm-hmm.");
 }

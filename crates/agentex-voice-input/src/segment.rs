@@ -70,6 +70,15 @@ pub(crate) struct Segmenter {
     /// The last eight frames, one bit each: whether they had voice.
     recent: u8,
     speaking: bool,
+    pub(crate) conversation: bool,
+    // Detector hits in the onset window, including those below the limit.
+    recent_voice: u8,
+    // Comparing the upper median to the threshold needs only the difference
+    // between counts on either side, even across a long turn's part cuts.
+    balance: i64,
+    strong: usize,
+    /// Replace this frame with silence in the recognition buffer.
+    pub(crate) suppress: bool,
     quiet: usize,
     /// Quiet frames that end the speech.
     end: usize,
@@ -85,6 +94,11 @@ impl Segmenter {
             before: VecDeque::with_capacity(BEFORE + FRAME),
             recent: 0,
             speaking: false,
+            conversation: false,
+            recent_voice: 0,
+            balance: 0,
+            strong: 0,
+            suppress: false,
             quiet: 0,
             end: (samples / FRAME).max(1),
         }
@@ -94,27 +108,47 @@ impl Segmenter {
     pub(crate) fn frame(&mut self, frame: &[f32]) -> Step {
         let score = self.detector.score(frame);
         let level = decibels(frame) - self.raised;
+        self.suppress = false;
         if self.speaking {
+            // After a clear answer and 160 ms of quiet, require a comparable
+            // voice to resume. Keep the pause but exclude faint background
+            // audio from recognition, including its trailing context.
+            self.suppress = self.conversation
+                && self.strong >= 8
+                && self.quiet >= 10
+                && level < self.least.max(-39.0);
             // Lower than what starts speech, to not lose soft endings.
-            let voiced = score >= 0.35 && level >= self.least - SOFTER;
+            let voiced = !self.suppress && score >= 0.35 && level >= self.least - SOFTER;
+            if voiced {
+                self.balance += if level >= self.least { 1 } else { -1 };
+                self.strong += usize::from(level >= -32.0);
+            }
             self.quiet = if voiced { 0 } else { self.quiet + 1 };
             if self.quiet < self.end {
                 return Step::Speech { voiced };
             }
             self.speaking = false;
             self.recent = 0;
+            self.recent_voice = 0;
             return Step::Ended;
         }
         self.before.extend(frame);
         let extra = self.before.len().saturating_sub(BEFORE);
         self.before.drain(..extra);
+        self.recent_voice = self.recent_voice << 1 | u8::from(score >= 0.5);
         self.recent = self.recent << 1 | u8::from(score >= 0.5 && level >= self.least);
         if self.recent.count_ones() < ONSET {
             return Step::Quiet;
         }
+        self.balance = i64::from(2 * ONSET - self.recent_voice.count_ones());
+        self.strong = 0;
         self.speaking = true;
         self.quiet = 0;
         Step::Started(self.before.drain(..).collect())
+    }
+
+    pub(crate) fn too_faint(&self) -> bool {
+        self.conversation && self.balance < 0
     }
 
     /// Asks for a voice `louder` dB louder than usual, from now on.
@@ -131,6 +165,7 @@ impl Segmenter {
     /// The audio that follows does not continue what came before (a pause).
     /// Speech that was going on still is, and its silence is counted anew.
     pub(crate) fn interrupted(&mut self) {
+        self.recent_voice = 0;
         self.detector.reset();
         self.before.clear();
         self.recent = 0;

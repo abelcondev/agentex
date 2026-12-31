@@ -45,7 +45,18 @@ milliseconds after the call.
 pauses included. `Options::conversation()` ends a turn after 0.8 s of silence
 and keeps listening. `end_silence` can be changed in both, and `least_level`:
 the quietest voice, in dBFS, that starts a turn. Dictation takes any; a
-conversation starts at -45, because nobody is holding a button.
+conversation defaults to -45. In conversation mode the upper median of voiced
+frames must also meet the limit, including the playback adjustment on each
+frame. Soft endings still count. After a strong answer and a pause, faint
+audio is replaced by silence until a clearer voice resumes or the turn ends.
+
+Settings › Voice offers a manual limit and an explicit Test mic action.
+The test uses the echo-cancelled microphone for up to 20 seconds without a
+recognizer. It skips startup, checks 2.4 seconds for steady room noise, and
+offers a limit 12 dB above the upper decile (at least -45 dBFS). Only choosing
+a limit saves it. Speech, silence, loud or unstable samples give no suggestion.
+Keep other audio paused during the test. A steady external sound can resemble
+room noise. No volume setting identifies who is speaking.
 
 **Events**, in order:
 
@@ -55,8 +66,8 @@ conversation starts at -45, because nobody is holding a button.
   `SpeechStarted` takes about 0.1 s and is the cue to interrupt playback.
 - `Partial { turn, text }`: the whole turn so far. It replaces the previous one,
   words already shown included.
-- `Final { turn, text }`: the definitive text, never empty. Only this is meant
-  to be sent.
+- `Final { turn, text }`: the definitive text, never empty. The app leaves isolated
+  interjections in the draft and checks for echoes before sending.
 - `NothingSaid { turn }`: it was a noise. Remove the turn's partials.
 - `Finished`, `Failed(Error)`: the last event. A cancelled session just ends.
 

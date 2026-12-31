@@ -137,8 +137,6 @@ struct Talk {
 struct Mic {
     run: u64,
     session: Listening,
-    /// It was asked to be on; `listening` once it is.
-    on: bool,
     listening: bool,
     muted: bool,
     /// Whether it was told that Lola can be heard.
@@ -579,7 +577,7 @@ impl AgentexApp {
         if !speak && talk.loud.take().is_some() {
             talk.reply.turn = None;
         }
-        if !here {
+        if !live {
             // Dropped, not paused: from here on nothing of what was being
             // said, or is still being recognized, can arrive.
             if talk.mic.take().is_some() {
@@ -587,19 +585,7 @@ impl AgentexApp {
                 talk.words = SharedString::default();
                 self.voice.rest(cx);
             }
-        } else if let Some(mic) = &mut talk.mic {
-            if mic.on != live {
-                mic.on = live;
-                mic.listening = false;
-                // Open again, the canceller starts from nothing.
-                mic.learned = Duration::ZERO;
-                if live {
-                    mic.session.resume();
-                } else {
-                    mic.session.pause();
-                }
-            }
-        } else if live {
+        } else if talk.mic.is_none() {
             self.open_microphone(chat, cx);
         }
         self.settle_voice(cx);
@@ -708,6 +694,7 @@ impl AgentexApp {
     fn open_microphone(&mut self, chat: String, cx: &mut Context<Self>) {
         let options = Options {
             end_silence: self.config.voice.end_silence(),
+            least_level: self.config.voice.least_level() as f32,
             ..Options::conversation()
         };
         let started = self.listen(chat, options, Self::on_talk, cx);
@@ -719,7 +706,6 @@ impl AgentexApp {
                 talk.mic = Some(Mic {
                     run,
                     session,
-                    on: true,
                     listening: false,
                     muted: false,
                     over_lola: false,
@@ -771,7 +757,7 @@ impl AgentexApp {
         match event {
             Heard::State(state) => {
                 if let Some(mic) = &mut talk.mic {
-                    mic.listening = state == MicState::Listening && mic.on;
+                    mic.listening = state == MicState::Listening;
                 }
             }
             Heard::SpeechStarted => {
@@ -785,7 +771,7 @@ impl AgentexApp {
             Heard::SpeechEnded => {}
             Heard::Partial { text, .. } => {
                 let echo = talk.is_echo(&text);
-                if !text.is_empty() && !echo {
+                if !text.is_empty() && !echo && !agentex_voice_input::interjection(&text) {
                     talk.hush(Silence::Interrupted);
                 }
                 talk.words = if echo { "".into() } else { text.into() };
@@ -800,7 +786,9 @@ impl AgentexApp {
                 let echo = talk.is_echo(&text);
                 talk.hearing = None;
                 talk.words = SharedString::default();
-                if !echo {
+                if !echo && agentex_voice_input::interjection(&text) {
+                    self.append_spoken(&text, window, cx);
+                } else if !echo {
                     talk.hush(Silence::Interrupted);
                     self.send_spoken(text, window, cx);
                 }
@@ -818,6 +806,13 @@ impl AgentexApp {
         self.settle_voice(cx);
     }
 
+    fn append_spoken(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let end = self.input.read(cx).value().len();
+        self.input
+            .update(cx, |s, cx| s.set_selected_range(end..end, cx));
+        self.write_words(end..end, text, window, cx);
+    }
+
     /// Sends what was said to the open chat as a prompt of its own: what is
     /// being written in the composer stays there. If it can't be sent now, it
     /// joins the draft.
@@ -830,10 +825,7 @@ impl AgentexApp {
             None
         };
         if let Some(why) = blocked {
-            let end = self.input.read(cx).value().len();
-            self.input
-                .update(cx, |s, cx| s.set_selected_range(end..end, cx));
-            self.write_words(end..end, &text, window, cx);
+            self.append_spoken(&text, window, cx);
             self.voice_note(why, cx);
             return;
         }
