@@ -70,9 +70,10 @@ sizes. Accessible names were checked only by reading the code.
   sentence, and mark saved allow and ask rules as unused.
 - **Text, if the behavior stays:**
   - Intro: "Deny rules apply only in Project chat while its checkout is
-    protected. Everywhere else, agentex runs tools without asking."
-  - Footer: "1 rule in this project also applies." / "{n} rules in this project
-    also apply."
+    protected. Everywhere else, tools run without asking, unless a hook asks."
+  - Footer: "1 deny rule in this project also applies." / "{n} deny rules in this
+    project also apply." The count (`saved_rule_count`) must then skip allow and ask
+    rules, which it includes today.
 
 ### P1-3. The broken-rules error says the opposite of what happens
 
@@ -129,11 +130,14 @@ sizes. Accessible names were checked only by reading the code.
 - **Actual:** any error event during a turn marks the whole turn as failed.
 - **Impact:** the sidebar and the bell send people to fix work that is done, and
   hide "PR ready to merge".
-- **Change:** use the failed state only when the turn itself ends in an error.
-- **Text:** hook error: "Hook `{command}` failed, so it didn't check this step.
+- **Change:** stop ignored hook errors, and similar warnings, from marking the turn as
+  failed. Keep the failed state for everything else, including project checks that
+  still fail after the last round: that turn ends normally but needs the user
+  (`core/agent.rs:2287`).
+- **Text:** ignored hook error: "{event} hook `{command}` failed and was ignored.
   {error}". Real failure: "Failed: the last turn ended with an error".
-- **Keep:** a hook with `on_error = "deny"` does block the call. Its text must
-  keep saying so.
+- **Keep:** the event name, and separate text for a hook with `on_error = "deny"`,
+  which does block the call.
 
 ### P1-8. The trust card can hide part of what it asks to trust
 
@@ -180,7 +184,8 @@ sizes. Accessible names were checked only by reading the code.
 
 - **Where:** worktree row ⋯ › Delete…, `task_worktree.rs:846`, `:864`, and
   `core/worktree.rs:625`. First dialog seen; the rest in code.
-- **Now:** "Removes the worktree {name} and deletes its chat."
+- **Now:** "Removes the worktree {name} and deletes its chat.", plus, when they apply,
+  "Its agent is stopped first." and "Its older chat stays in History, read-only."
 - **Actual:** the app checks the worktree after that dialog. A second one, which names
   the branch and "Files git ignores there (such as .env.local) are deleted with it",
   opens only when there are uncommitted changes or commits on no branch. Ignored files
@@ -189,7 +194,8 @@ sizes. Accessible names were checked only by reading the code.
 - **Text for the first dialog:** "Delete this worktree?" / "This deletes {name}, its chat
   and files Git ignores, such as .env.local. A merged task branch is deleted too. You'll
   be asked again before uncommitted work is lost." / **Delete worktree**
-- **Keep:** the second dialog, its consequences and **Discard and delete**.
+- **Keep:** the lines about the working agent and older chats, after the new text; the
+  second dialog, its consequences and **Discard and delete**.
 
 ## P2: gets in the way
 
@@ -237,7 +243,7 @@ sizes. Accessible names were checked only by reading the code.
 | Screen | Repeated | Keep |
 |---|---|---|
 | New task | "New worktree" row, "new branch" chip, "New worktree" label | The row and the branch menu. Remove the right-hand label (`composer_stack.rs:307`). |
-| Worktree chat | Branch in the row, header and composer, plus a "Worktree" label | Row and composer. Remove it from the header, unless it is the only way into the git popover at narrow widths. |
+| Worktree chat | Branch in the row, header and composer, plus a "Worktree" label | Header and composer. The header button is the only way into the git popover and shows the uncommitted changes dot, so it stays. The row shows the task name instead (P2-14). Remove the "Worktree" label. |
 | Project chat | "Protected checkout" and three tooltips with different words (`composer_stack.rs:318`, `task_worktree.rs:323`, `sidebar.rs:1869`) | One label, "Protected checkout", and one tooltip: "Project chat can't edit files here. Use a worktree for code changes." |
 | Settings scope | "Applying settings for [All projects]", then the heading "All projects" (`settings.rs:693`, `:866`) | The menu. Replace the second heading with "Rules" or "Hooks" and keep the file link. |
 
@@ -267,7 +273,7 @@ An intro should stay only when it says something the controls don't. All in
 | MCP servers | "Model Context Protocol servers whose tools the agent can use." | "Servers that give agents more tools." |
 | Skills | "Instructions the agent loads when a task calls for them." | Keep. Remove the "Available" heading (`:1232`). |
 | Hooks | "Commands that run on agent events, such as before a tool call." | Keep. |
-| Memory | "Facts the agent saves about this project and loads into every session." | Keep, with "every chat". Remove the helper under "Use memory" (`:1393`), which says it again. |
+| Memory | "Facts the agent saves about this project and loads into every session." | Keep, with "every new chat". Shorten the helper under "Use memory" (`:1393`) to what the intro doesn't say: "Changes apply to new chats." |
 | Notifications | "Sounds for tasks that finish, fail or need your approval while you look elsewhere." | Remove. Each row says when it plays. |
 | Browser | "A real browser for every agent, through ego lite: to test web apps and read pages that need one." | "Lets agents test web apps and read pages with ego lite." |
 | Permissions | See P1-2 | See P1-2 |
@@ -309,8 +315,9 @@ An intro should stay only when it says something the controls don't. All in
   conversation hears and sends everyone near the microphone. Pause it to talk to
   someone else." Shortcuts go in the button tooltips; keep the Voice Isolation tip.
 - **Microphone with no model** opens Settings with no reason (`voice.rs:446`, code).
-  Show there: "Download speech recognition to dictate." or, for a conversation,
-  "Download speech recognition and a voice to talk."
+  Show there: "Download speech recognition to dictate." For a
+  conversation, name exactly what is missing. Automatic needs both voices, and no voice
+  is needed when "Read replies aloud" is off: "Download these to talk: {models}."
 
 ### P2-10. "Stopped" describes tasks nobody stopped
 
@@ -335,8 +342,8 @@ An intro should stay only when it says something the controls don't. All in
   issue has a worktree, offer **Open worktree** first in every chat.
 - **`issues.rs:536`:** "gh failed without saying why." → "Couldn't load issues, and `gh`
   gave no reason. Refresh to try again."
-- **`issues.rs:1326`:** "Showing cached issues ({n}m old)." → "Showing issues from {n}
-  min ago."
+- **`issues.rs:1326`:** "Showing cached issues ({n}m old). {error}" → "Showing issues from
+  {n} min ago. {error}" Keep the error: it often holds the recovery step.
 
 ### P2-13. Settings that can't work look usable
 
@@ -351,7 +358,8 @@ An intro should stay only when it says something the controls don't. All in
 
 - **Where:** `sidebar.rs:1922`. Code. The row shows the branch; the new name shows only
   in the header and tooltip, so Rename looks broken.
-- **Change:** show the name in the row and leave the branch to the composer.
+- **Change:** show the name in the row and leave the branch to the header and
+  composer, and to the row's tooltip for chats that aren't open.
 
 ## P3: consistency and polish
 
