@@ -12,8 +12,8 @@ use std::time::Duration;
 /// account or terms gate. Pinned, so an install is reproducible.
 const SOURCE: &str = "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/languages";
 
-/// The credit the model's license (CC BY 4.0) asks for. Show it wherever the
-/// model is offered or configured.
+/// The credit the model's license (CC BY 4.0) asks for. Show it or link
+/// directly to it beside the download.
 pub const ATTRIBUTION: &str =
     "Pocket TTS by Kyutai, CC BY 4.0. Voice: Lola, from Mozilla Common Voice (CC0).";
 
@@ -175,11 +175,15 @@ impl Model {
             .send()
             .await
             .and_then(|r| r.error_for_status())
-            .map_err(failed)?;
+            .map_err(|e| failed(e.without_url()))?;
         let part = Part::new(&self.dir, file.name);
         let mut out = std::fs::File::create(&part.0).map_err(failed)?;
         let (mut hash, mut got) = (Sha256::new(), 0);
-        while let Some(chunk) = response.chunk().await.map_err(failed)? {
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| failed(e.without_url()))?
+        {
             got += chunk.len() as u64;
             if got > file.size {
                 break;
@@ -189,7 +193,9 @@ impl Model {
             progress(got);
         }
         if got != file.size || hex(&hash.finalize()) != file.sha256 {
-            return Err(Error::Download(format!("{} arrived damaged", file.name)));
+            return Err(Error::Download(
+                "the downloaded file arrived damaged".into(),
+            ));
         }
         out.sync_all().map_err(failed)?;
         std::fs::rename(&part.0, self.dir.join(file.name)).map_err(failed)
@@ -363,6 +369,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(matches!(error, Error::Download(_)), "{error}");
+            assert!(!error.to_string().contains(HELLO.name));
             assert!(names(model.dir()).is_empty());
             std::fs::remove_dir_all(model.dir()).unwrap();
         }

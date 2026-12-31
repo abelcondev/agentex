@@ -22,6 +22,16 @@ pub(crate) enum Which {
     English,
 }
 
+impl Which {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Hearing => "Speech recognition",
+            Self::Speech => "Spanish voice",
+            Self::English => "English voice",
+        }
+    }
+}
+
 /// Where a model is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum State {
@@ -109,7 +119,7 @@ impl Models {
         }
     }
 
-    /// The credit its licence asks to show next to it.
+    /// Full attribution for the Acknowledgments link beside the downloads.
     pub(crate) fn credit(&self, which: Which) -> &'static str {
         match which {
             Which::Hearing => self.hearing.spec().credit,

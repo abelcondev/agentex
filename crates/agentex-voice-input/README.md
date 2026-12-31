@@ -74,7 +74,7 @@ in the middle of a turn, that turn's `Final` comes first, after
 **Model.** `store.status()` is cheap. `store.download()` is a stream of
 `Progress`, `Verifying`, and `Ready` or `Failed`; dropping it stops the
 download, and the next one resumes. `voice.preload()` loads the model ahead
-of time and `voice.unload()` frees it. Show `store.spec().credit` next to it: the
+of time and `voice.unload()` frees it. Show `store.spec().credit` or a direct Acknowledgments link next to it: the
 model is CC BY 4.0. It is 740 MB, at a pinned revision with a checked SHA-256.
 
 ### For the integration
