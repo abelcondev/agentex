@@ -133,7 +133,9 @@ pub fn splits(before: &str, after: &str) -> bool {
     };
     [SPANISH, ENGLISH].iter().any(|words| {
         let is_digit = |word: &&str| words.digits.contains(&&*bare(word));
-        let label = before.split_whitespace().rev().find(|w| !is_digit(w));
+        // Back over the first end of a range, too.
+        let mut back = before.split_whitespace().rev();
+        let label = back.find(|w| !is_digit(w) && *w != words.to);
         after
             .split_whitespace()
             .next()
@@ -187,6 +189,9 @@ mod tests {
         for (written, said) in cases {
             assert_eq!(ENGLISH.expand(written), said, "{written:?}");
         }
+        assert!(splits("number five three six to five", "three eight."));
+        assert!(!splits("number five three six", "to five three eight."));
+        assert!(!splits("from two", "three times"));
         assert_eq!(SPANISH.expand("#5511"), "número cinco cinco uno, uno");
         assert_eq!(SPANISH.expand("#5550"), "número cinco cinco, cinco cero");
         for same in [

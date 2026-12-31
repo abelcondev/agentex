@@ -21,7 +21,11 @@ pub fn spoken(sentence: &str) -> String {
         // The marks around it are its pauses, but for those of "_this_".
         let tail = word.trim_start_matches(marks);
         let core = tail.trim_end_matches(marks);
-        let head = word[..word.len() - tail.len()].replace('_', "");
+        let mut head = word[..word.len() - tail.len()].replace('_', "");
+        if head.ends_with(['-', '−']) && core.starts_with(|c: char| c.is_ascii_digit()) {
+            head.pop();
+            head.push_str("minus ");
+        }
         let tail = tail[core.len()..].replace('_', "");
         let after_version = i > 0 && raw[i - 1].eq_ignore_ascii_case("version");
         let next = raw.get(i + 1).map_or("", |w| w.trim_matches(marks));
@@ -51,16 +55,25 @@ fn without_opening_marks(text: &str) -> &str {
     }
 }
 
-/// "v0.9.0", "0.9.1", "v2", "v1.0.0-beta.2".
+/// "v0.9.0", "0.9.1", "v2", "v1.0.0-beta.2", "v0.9.0-v0.9.1".
 fn version(word: &str, after_version: bool) -> Option<String> {
-    let bare = word.strip_prefix(['v', 'V']);
+    if let Some((from, to)) = word.split_once(['-', '–'])
+        && let Some(to) = version(to, true)
+    {
+        return Some(format!("{} to {to}", version(from, after_version)?));
+    }
+    // "V8" is a name.
+    let bare = word
+        .strip_prefix('v')
+        .or_else(|| word.strip_prefix('V').filter(|n| n.contains('.')));
     let (numbers, label) = match bare.unwrap_or(word).split_once('-') {
         Some((numbers, label)) => (numbers, Some(label)),
         None => (bare.unwrap_or(word), None),
     };
     let parts: Vec<&str> = numbers.split('.').collect();
-    // Without the "v", "0.9" is a decimal.
-    let is_version = bare.is_some() || parts.len() > 2;
+    // Without the "v", "0.9" is a decimal and "1.000.000" an amount.
+    let is_amount = parts[0] != "0" && parts[1..].iter().all(|p| p.len() == 3);
+    let is_version = bare.is_some() || parts.len() > 2 && !is_amount;
     if !is_version || !parts.iter().all(|p| is_digits(p)) {
         return None;
     }
@@ -93,6 +106,10 @@ fn time(word: &str, before_half: bool) -> Option<String> {
         return None;
     }
     let mut said = small(hour);
+    let rest = match rest {
+        [minutes, "00"] => &[*minutes],
+        _ => rest,
+    };
     if rest == ["00"] {
         // Neither "twelve o'clock PM" nor "fourteen o'clock" is said.
         match hour.parse::<u8>().ok()? {
@@ -224,8 +241,28 @@ mod tests {
             "Coverage is 75% now, up from 0.5%.",
             "See main.rs:42 and 16:9.",
             "Use 2-3 threads for 1.5 s.",
+            "The V8 engine took 1.000.000 steps.",
         ] {
             check(&[(same, same)]);
         }
+        check(&[
+            ("-5 degrees", "Minus 5 degrees."),
+            ("- 3 commits", "3 commits."),
+        ]);
+    }
+
+    #[test]
+    fn ranges_of_versions_and_whole_minutes() {
+        check(&[
+            (
+                "From v0.9.0-v0.9.1 or 0.8.0–0.9.0",
+                "From version zero point nine point zero to zero point nine point one \
+                 or zero point eight point zero to zero point nine point zero.",
+            ),
+            (
+                "At 12:00:00, 14:30:00 or 14:00:05",
+                "At twelve o'clock, fourteen thirty or fourteen zero zero oh five.",
+            ),
+        ]);
     }
 }
