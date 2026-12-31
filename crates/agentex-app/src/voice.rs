@@ -572,9 +572,22 @@ impl AgentexApp {
     /// Settings › Voice changed.
     pub(crate) fn set_voice(&mut self, voice: agentex_core::config::Voice, cx: &mut Context<Self>) {
         self.config.voice = voice;
-        // A new voice waits for the next reply: what counts is the one in use.
+        let (speak, chosen) = (self.config.voice.speak, self.config.voice.name);
+        // A new voice waits for the next reply, unless the one in use can't
+        // read with these settings.
         if let Some(voice) = self.voice.talk.as_ref().map(|t| t.voice)
-            && !self.models_ready(self.config.voice.speak, voice, cx)
+            && !self.models_ready(speak, voice, cx)
+            && self.models_ready(speak, chosen, cx)
+            && let Some(talk) = &mut self.voice.talk
+        {
+            if talk.loud.is_some() {
+                talk.hush(Silence::Interrupted);
+                talk.loud = None;
+            }
+            talk.voice = chosen;
+        }
+        if let Some(voice) = self.voice.talk.as_ref().map(|t| t.voice)
+            && !self.models_ready(speak, voice, cx)
         {
             self.end_talk(cx);
             self.voice_note("Conversation ended. Download the selected voices in Settings › Voice to start again.",cx);
@@ -928,10 +941,22 @@ impl AgentexApp {
         {
             return;
         }
-        if matches!(
-            ev,
-            AgentEvent::TurnStarted | AgentEvent::FollowupSent { .. }
-        ) {
+        let Some(talk) = &self.voice.talk else { return };
+        let between = match ev {
+            // The reply before may still be playing: it is heard to its end,
+            // or until this one has something to say.
+            AgentEvent::TurnStarted | AgentEvent::FollowupSent { .. } => talk
+                .loud
+                .as_ref()
+                .is_none_or(|l| l.speaker.state() == SpeakerState::Idle),
+            AgentEvent::TextDelta(_)
+            | AgentEvent::PermissionRequest { .. }
+            | AgentEvent::HookReview { .. }
+            | AgentEvent::Question { .. }
+            | AgentEvent::Error(_) => talk.reply.turn.is_none() && talk.reply.text.is_empty(),
+            _ => false,
+        };
+        if between {
             self.change_voice(cx);
         }
         let Some(talk) = &mut self.voice.talk else {

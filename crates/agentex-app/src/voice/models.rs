@@ -127,8 +127,13 @@ impl Models {
         }
     }
 
+    /// Whether `which` can be used, to read with `voice`: also while another
+    /// voice of the same language is being downloaded.
     pub(crate) fn ready(&self, which: Which, voice: VoiceName) -> bool {
-        self.state(which, voice) == State::Ready
+        match self.reader(which, voice) {
+            Some(model) => model.is_installed(),
+            None => self.state(which, voice) == State::Ready,
+        }
     }
 
     pub(crate) fn error(&self, which: Which) -> Option<SharedString> {

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentex_voice_input::{Engine, Error, Microphone, Recognizer, Sink};
 use agentex_voice_output::parts::{Output, Sound, Voice as Synth};
-use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, point, px, size};
+use gpui_kit::{AppContext as _, Modifiers, TestAppContext, VisualTestContext, point, px, size};
 use tokio::sync::oneshot;
 
 use super::{Heard, LEARNING, OrbLook, Parts, Silence, Talk, repeats};
@@ -1212,7 +1212,13 @@ fn a_new_voice_reads_from_the_next_reply(cx: &mut TestAppContext) {
     });
     assert_eq!(opened(), [(Spanish, Native)]);
     r.agent(AgentEvent::TurnEnded, cx);
-    r.speaking(cx);
+    // Its last words are heard until the next one has something to say.
+    r.agent(AgentEvent::TurnStarted, cx);
+    r.t.app
+        .read_with(cx, |app, _| assert!(talk(app).speaking()));
+    assert_eq!(opened(), [(Spanish, Native)]);
+    r.agent(delta("Ya está todo listo. "), cx);
+    r.until("the new voice speaks", cx, |app| talk(app).speaking());
     assert_eq!(opened(), [(Spanish, Native), (Spanish, George)]);
 
     // The other language is read by the same man.
@@ -1240,6 +1246,26 @@ fn a_new_voice_reads_from_the_next_reply(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_chosen_voice_takes_over_when_the_one_in_use_cannot_read(cx: &mut TestAppContext) {
+    use super::VoiceName::{Default as Native, George};
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.t.app.update(cx, |app, _| {
+        app.voice.parts.ready =
+            Box::new(|_, which, voice| which == super::Which::Hearing || voice == Native);
+        app.config.voice.name = George;
+        app.config.voice.speak = false;
+    });
+    r.talk(&a, cx);
+    r.t.app.update(cx, |app, cx| {
+        assert_eq!(talk(app).voice, George);
+        app.set_voice(Default::default(), cx);
+        assert_eq!(talk(app).voice, Native);
+        assert!(talk(app).loud.is_some());
+    });
+}
+
+#[gpui_kit::test]
 fn a_conversation_needs_the_chosen_voice_to_begin(cx: &mut TestAppContext) {
     use super::VoiceName::{Default as Native, George};
     let (r, cx) = Rig::open(cx);
@@ -1255,8 +1281,8 @@ fn a_conversation_needs_the_chosen_voice_to_begin(cx: &mut TestAppContext) {
     });
 }
 
-#[test]
-fn an_installed_language_only_lacks_the_new_voice() {
+#[gpui_kit::test]
+fn an_installed_language_only_lacks_the_new_voice(cx: &mut TestAppContext) {
     use super::{
         ModelState, Models,
         VoiceName::{Default as Native, George},
@@ -1285,5 +1311,23 @@ fn an_installed_language_only_lacks_the_new_voice() {
     put("george.safetensors", 5_900_088);
     assert!(models.ready(Which::Speech, George) && models.ready(Which::Speech, Native));
     assert!(!models.ready(Which::English, George));
+
+    // While a voice is downloaded, the one already here can be used.
+    std::fs::remove_file(data.join("voice/pocket-tts-es/george.safetensors")).unwrap();
+    let models = cx.new(|_| models);
+    models.update(cx, |models, cx| {
+        // The runtime never runs: nothing is fetched.
+        models.download(Which::Speech, George, cx);
+        assert!(matches!(
+            models.state(Which::Speech, George),
+            ModelState::Downloading {
+                total: 5_900_088,
+                ..
+            }
+        ));
+        assert!(models.ready(Which::Speech, Native));
+        assert!(!models.ready(Which::Speech, George));
+        models.cancel(Which::Speech, cx);
+    });
     std::fs::remove_dir_all(data).unwrap();
 }
