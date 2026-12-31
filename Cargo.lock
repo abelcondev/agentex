@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "agentex-app"
-version = "0.8.8"
+version = "0.9.0"
 dependencies = [
  "agentex-core",
  "agentex-voice-input",
@@ -215,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "agentex-cli"
-version = "0.8.8"
+version = "0.9.0"
 dependencies = [
  "agentex-core",
  "anyhow",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "agentex-core"
-version = "0.8.8"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -252,7 +252,7 @@ dependencies = [
 
 [[package]]
 name = "agentex-eval"
-version = "0.8.8"
+version = "0.9.0"
 dependencies = [
  "agentex-core",
  "anyhow",
@@ -268,7 +268,7 @@ dependencies = [
 
 [[package]]
 name = "agentex-voice-input"
-version = "0.8.8"
+version = "0.9.0"
 dependencies = [
  "block2 0.6.2",
  "coreaudio-rs",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "agentex-voice-output"
-version = "0.8.8"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "coreaudio-rs",
