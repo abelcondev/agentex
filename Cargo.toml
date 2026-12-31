@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/agentex-core", "crates/agentex-cli", "crates/agentex-app", "crates/agentex-eval", "crates/agentex-voice-input", "crates/agentex-voice-output"]
 
 [workspace.package]
-version = "0.9.1"
+version = "0.9.2"
 edition = "2024"
 license = "MIT"
 
