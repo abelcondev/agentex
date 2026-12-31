@@ -593,9 +593,13 @@ the text as usual and may require a connection.
 **Automático** follows the language of each spoken turn. Download both voices
 for automatic playback. Common technical terms are ignored during detection.
 An ambiguous turn such as “GitHub” keeps the previous language, initially Spanish.
-**Español** always requests a Spanish reply and uses Lola. **Inglés** always
-requests English and uses Alba. Each manual mode only needs its own playback
-model. Dictation keeps the original wording in all three modes.
+**Español** always requests a Spanish reply and **Inglés** always requests
+English. Each manual mode only needs its own playback model. Dictation keeps the original wording in all three modes.
+
+**Voice** chooses who reads: Lola in Spanish and Alba in English, or George, a
+man's voice, in both. With a language installed, George only needs a download of
+about 6 MB for it, and the voices already here are kept. A change during a
+conversation applies from the next reply, once the voice is downloaded.
 
 - **Dictate** by clicking the microphone. Words appear at the cursor as you
   speak. Pause as long as you like. The square stops recording and leaves the
@@ -626,6 +630,7 @@ is told apart from the echo only while nothing is being read.
 ```toml
 [voice]
 language = "auto"      # auto, spanish or english
+name = "default"       # default (Lola and Alba) or george
 speak = true           # read replies aloud in a conversation
 end_silence_ms = 1000  # the silence that ends what you say, 300 to 5000
 ```

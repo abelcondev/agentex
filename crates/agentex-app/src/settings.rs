@@ -1726,9 +1726,52 @@ impl SettingsView {
                 }
                 menu
             });
+        let voices = [
+            (config::VoiceName::Default, "Lola and Alba"),
+            (config::VoiceName::George, "George"),
+        ];
+        let name = self.voice.name;
+        let name_label = voices.iter().find(|(n, _)| *n == name).unwrap().1;
+        let owner = this.clone();
+        let voice_menu = Button::new("voice-name")
+            .outline()
+            .small()
+            .w(px(148.))
+            .label(name_label)
+            .accessibility_label(format!("Voice, {name_label}"))
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu.min_w(px(180.));
+                for (choice, label) in voices {
+                    let owner = owner.clone();
+                    menu = menu.item(PopupMenuItem::new(label).checked(choice == name).on_click(
+                        move |_, _, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                this.set_voice(
+                                    config::Voice {
+                                        name: choice,
+                                        ..this.voice.clone()
+                                    },
+                                    cx,
+                                );
+                            });
+                        },
+                    ));
+                }
+                menu
+            });
         let options = card(p)
             .child(
-                row("voice-language-row", 0, p)
+                row("voice-name-row", 0, p)
+                    .child(setting(
+                        "Voice",
+                        "Lola reads Spanish and Alba reads English. George reads both.",
+                        p,
+                    ))
+                    .child(voice_menu),
+            )
+            .child(
+                row("voice-language-row", 1, p)
                     .child(setting(
                         "Conversation language",
                         "Automatic follows your speech and needs both voices for playback.",
@@ -1737,7 +1780,7 @@ impl SettingsView {
                     .child(language_menu),
             )
             .child(
-                row("voice-speak-row", 1, p)
+                row("voice-speak-row", 2, p)
                     .child(setting(
                         "Read replies aloud",
                         "Code, diffs and logs stay on screen.",
@@ -1758,7 +1801,7 @@ impl SettingsView {
                     ),
             )
             .child(
-                row("voice-silence-row", 2, p)
+                row("voice-silence-row", 3, p)
                     .child(div().flex_1().text_sm().child("Pause before sending"))
                     .child(
                         Button::new("voice-silence")
@@ -1809,19 +1852,36 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let models = self.voice_models.read(cx);
-        let total = update::megabytes(models.bytes(which));
-        let state = models.state(which);
+        let voice = self.voice.name;
+        let state = models.state(which, voice);
         let error = models.error(which);
         let title = which.label();
         let (status, label) = match &state {
-            ModelState::Ready => (format!("Installed · {total}"), "Remove"),
-            ModelState::Missing { kept: 0 } => (format!("{total} to download"), "Download"),
-            ModelState::Missing { kept } => (
-                format!("{} of {total} downloaded.", update::megabytes(*kept)),
+            ModelState::Ready => (
+                format!(
+                    "Installed · {}",
+                    update::megabytes(models.bytes(which, voice))
+                ),
+                "Remove",
+            ),
+            ModelState::Missing { kept: 0, total } => (
+                format!("{} to download", update::megabytes(*total)),
+                "Download",
+            ),
+            ModelState::Missing { kept, total } => (
+                format!(
+                    "{} of {} downloaded.",
+                    update::megabytes(*kept),
+                    update::megabytes(*total)
+                ),
                 "Resume",
             ),
-            ModelState::Downloading { done, .. } => (
-                format!("Downloading… {} of {total}", update::megabytes(*done)),
+            ModelState::Downloading { done, total } => (
+                format!(
+                    "Downloading… {} of {}",
+                    update::megabytes(*done),
+                    update::megabytes(*total)
+                ),
                 "Cancel",
             ),
             ModelState::Verifying => ("Checking the download…".into(), "Cancel"),
@@ -1841,8 +1901,8 @@ impl SettingsView {
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 let removed = this.voice_models.update(cx, |models, cx| {
-                    match models.state(which) {
-                        ModelState::Missing { .. } => models.download(which, cx),
+                    match models.state(which, voice) {
+                        ModelState::Missing { .. } => models.download(which, voice, cx),
                         ModelState::Downloading { .. } | ModelState::Verifying => {
                             models.cancel(which, cx)
                         }
@@ -2126,7 +2186,16 @@ impl SettingsView {
                     )),
             )
             .child(
-                row("speech-credit", 2, p)
+                row("george-credit", 2, p)
+                    .child(setting(
+                        "Voice for both languages",
+                        agentex_voice_output::GEORGE_ATTRIBUTION,
+                        p,
+                    ))
+                    .child(link("VCTK", "https://datashare.ed.ac.uk/handle/10283/3443")),
+            )
+            .child(
+                row("speech-credit", 3, p)
                     .child(note(
                         "Kyutai prohibits unauthorized impersonation, deception and harmful use.",
                     ))

@@ -13,7 +13,7 @@ mod spoken;
 mod text;
 
 pub use error::{Error, Result};
-pub use model::{ATTRIBUTION, DOWNLOAD_BYTES, EN_ATTRIBUTION, EN_DOWNLOAD_BYTES, Model};
+pub use model::{ATTRIBUTION, EN_ATTRIBUTION, GEORGE_ATTRIBUTION, Model, VoiceName};
 pub use pocket::SAMPLE_RATE;
 pub use speaker::{Event, Events, Speaker, State, Turn, TurnId};
 

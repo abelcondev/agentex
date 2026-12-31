@@ -226,11 +226,31 @@ impl VoiceLanguage {
     }
 }
 
+/// Who reads replies aloud, in every language.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VoiceName {
+    /// Each language's own: Lola in Spanish, Alba in English.
+    #[default]
+    Default,
+    George,
+}
+
+impl VoiceName {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::George => "george",
+        }
+    }
+}
+
 /// The app's voice mode (`[voice]` in the config file); the CLI ignores it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Voice {
     pub language: VoiceLanguage,
+    pub name: VoiceName,
     /// Whether replies are read aloud in a voice conversation.
     pub speak: bool,
     /// The silence, in milliseconds, that ends what the user is saying and
@@ -261,6 +281,7 @@ impl Default for Voice {
     fn default() -> Self {
         Self {
             language: VoiceLanguage::Auto,
+            name: VoiceName::Default,
             speak: true,
             end_silence_ms: 1000,
             least_level_db: -45,
@@ -940,6 +961,7 @@ fn save_voice_to(path: &Path, voice: &Voice) -> Result<()> {
     let t = &mut doc["voice"];
     t["speak"] = toml_edit::value(voice.speak);
     t["language"] = toml_edit::value(voice.language.key());
+    t["name"] = toml_edit::value(voice.name.key());
     t["least_level_db"] = toml_edit::value(voice.least_level() as i64);
     t["end_silence_ms"] = toml_edit::value(voice.end_silence_ms as i64);
     write_doc(path, &doc)
@@ -1211,6 +1233,7 @@ mod tests {
     fn voice_default_and_round_trip() {
         let file: FileConfig = toml::from_str("[voice]\nspeak = false\n").unwrap();
         assert!(!file.voice.speak);
+        assert_eq!(file.voice.name, VoiceName::Default);
         assert_eq!(file.voice.least_level(), -45);
         assert_eq!(file.voice.end_silence_ms, Voice::default().end_silence_ms);
 
@@ -1218,6 +1241,7 @@ mod tests {
         std::fs::write(&path, "# mine\nmemory = false\n").unwrap();
         let voice = Voice {
             language: VoiceLanguage::English,
+            name: VoiceName::George,
             speak: false,
             end_silence_ms: 1500,
             least_level_db: -38,
@@ -1230,6 +1254,10 @@ mod tests {
         );
         let file: FileConfig = toml::from_str(&text).unwrap();
         assert_eq!(file.voice, voice);
+        save_voice_to(&path, &Voice::default()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file: FileConfig = toml::from_str(&text).unwrap();
+        assert_eq!(file.voice, Voice::default());
 
         // Typed by hand, it stays usable.
         let typed = |ms| Voice {

@@ -7,8 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use agentex_core::config::VoiceName;
 use agentex_voice_input::{DownloadEvent, ModelStatus, ModelStore};
-use agentex_voice_output::{ATTRIBUTION, DOWNLOAD_BYTES, Model};
+use agentex_voice_output::{ATTRIBUTION, EN_ATTRIBUTION, Model};
 use futures::StreamExt as _;
 use gpui_kit::{Context, SharedString, Task};
 
@@ -17,8 +18,9 @@ use gpui_kit::{Context, SharedString, Task};
 pub(crate) enum Which {
     /// What hears the user: Parakeet.
     Hearing,
-    /// What reads replies aloud: Pocket TTS, with the voice Lola.
+    /// What reads Spanish replies aloud: Pocket TTS.
     Speech,
+    /// The same for English.
     English,
 }
 
@@ -35,9 +37,10 @@ impl Which {
 /// Where a model is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum State {
-    /// `kept` bytes are left from a download that stopped.
+    /// `kept` bytes, of `total`, are left from a download that stopped.
     Missing {
         kept: u64,
+        total: u64,
     },
     Downloading {
         done: u64,
@@ -51,6 +54,8 @@ pub(crate) enum State {
 /// A download under way. Dropping it stops it.
 struct Download {
     done: Arc<AtomicU64>,
+    /// What it downloads, which may be only a voice.
+    total: u64,
     verifying: bool,
     _task: Task<()>,
 }
@@ -65,8 +70,8 @@ struct Slot {
 pub(crate) struct Models {
     rt: tokio::runtime::Handle,
     pub(crate) hearing: ModelStore,
-    pub(crate) speech: Model,
-    pub(crate) english: Model,
+    speech: Model,
+    english: Model,
     slots: [Slot; 3],
 }
 
@@ -81,42 +86,64 @@ impl Models {
         }
     }
 
-    pub(crate) fn state(&self, which: Which) -> State {
+    /// The model `which` reads with, if it is one that reads, with `voice`.
+    pub(crate) fn reader(&self, which: Which, voice: VoiceName) -> Option<Model> {
+        let model = match which {
+            Which::Hearing => return None,
+            Which::Speech => &self.speech,
+            Which::English => &self.english,
+        };
+        Some(model.clone().with_voice(match voice {
+            VoiceName::Default => agentex_voice_output::VoiceName::Native,
+            VoiceName::George => agentex_voice_output::VoiceName::George,
+        }))
+    }
+
+    /// Where `which` is, to read with `voice`.
+    pub(crate) fn state(&self, which: Which, voice: VoiceName) -> State {
         if let Some(d) = &self.slots[which as usize].download {
             if d.verifying {
                 return State::Verifying;
             }
             return State::Downloading {
                 done: d.done.load(Ordering::Relaxed),
-                total: self.bytes(which),
+                total: d.total,
             };
         }
-        let kept = match which {
-            Which::Hearing => match self.hearing.status() {
-                ModelStatus::Ready => return State::Ready,
-                ModelStatus::Missing { downloaded } => downloaded,
+        match self.reader(which, voice) {
+            None => match self.hearing.status() {
+                ModelStatus::Ready => State::Ready,
+                ModelStatus::Missing { downloaded } => State::Missing {
+                    kept: downloaded,
+                    total: self.bytes(which, voice),
+                },
             },
-            Which::Speech if self.speech.is_installed() => return State::Ready,
-            Which::English if self.english.is_installed() => return State::Ready,
-            Which::English | Which::Speech => 0,
-        };
-        State::Missing { kept }
+            Some(model) if model.is_installed() => State::Ready,
+            // With the model here, only the voice is downloaded.
+            Some(model) => State::Missing {
+                kept: 0,
+                total: model.missing_bytes(),
+            },
+        }
     }
 
-    pub(crate) fn ready(&self, which: Which) -> bool {
-        self.state(which) == State::Ready
+    /// Whether `which` can be used, to read with `voice`: also while another
+    /// voice of the same language is being downloaded.
+    pub(crate) fn ready(&self, which: Which, voice: VoiceName) -> bool {
+        match self.reader(which, voice) {
+            Some(model) => model.is_installed(),
+            None => self.state(which, voice) == State::Ready,
+        }
     }
 
     pub(crate) fn error(&self, which: Which) -> Option<SharedString> {
         self.slots[which as usize].error.clone()
     }
 
-    pub(crate) fn bytes(&self, which: Which) -> u64 {
-        match which {
-            Which::Hearing => self.hearing.spec().bytes,
-            Which::Speech => DOWNLOAD_BYTES,
-            Which::English => agentex_voice_output::EN_DOWNLOAD_BYTES,
-        }
+    /// What `which` takes once installed, to read with `voice`.
+    pub(crate) fn bytes(&self, which: Which, voice: VoiceName) -> u64 {
+        self.reader(which, voice)
+            .map_or(self.hearing.spec().bytes, |model| model.bytes())
     }
 
     /// Full attribution for Settings › About › Acknowledgments.
@@ -124,21 +151,25 @@ impl Models {
         match which {
             Which::Hearing => self.hearing.spec().credit,
             Which::Speech => ATTRIBUTION,
-            Which::English => agentex_voice_output::EN_ATTRIBUTION,
+            Which::English => EN_ATTRIBUTION,
         }
     }
 
     /// Downloads what is missing, going on from where an earlier try stopped
     /// if the model allows it.
-    pub(crate) fn download(&mut self, which: Which, cx: &mut Context<Self>) {
+    pub(crate) fn download(&mut self, which: Which, voice: VoiceName, cx: &mut Context<Self>) {
+        let model = self.reader(which, voice);
+        let total = model
+            .as_ref()
+            .map_or_else(|| self.bytes(which, voice), Model::missing_bytes);
         let slot = &mut self.slots[which as usize];
         if slot.download.is_some() {
             return;
         }
         slot.error = None;
         let done = Arc::new(AtomicU64::new(0));
-        let task = match which {
-            Which::Hearing => {
+        let task = match model {
+            None => {
                 let mut events = self.hearing.download();
                 let done = done.clone();
                 cx.spawn(async move |this, cx| {
@@ -160,16 +191,11 @@ impl Models {
                     }
                 })
             }
-            Which::Speech | Which::English => {
+            Some(model) => {
                 let got = done.clone();
-                let model = if which == Which::English {
-                    self.english.clone()
-                } else {
-                    self.speech.clone()
-                };
                 let job = Abort(self.rt.spawn(async move {
                     model
-                        .install(|bytes| got.store(bytes, Ordering::Relaxed))
+                        .install(|bytes, _| got.store(bytes, Ordering::Relaxed))
                         .await
                 }));
                 cx.spawn(async move |this, cx| {
@@ -200,6 +226,7 @@ impl Models {
         };
         self.slots[which as usize].download = Some(Download {
             done,
+            total,
             verifying: false,
             _task: task,
         });
@@ -224,7 +251,8 @@ impl Models {
         cx.notify();
     }
 
-    /// Deletes a model's files. Whoever has it loaded lets go of it first.
+    /// Deletes a model's files, with every voice it has. Whoever has it loaded
+    /// lets go of it first.
     pub(crate) fn remove(&mut self, which: Which, cx: &mut Context<Self>) {
         let removed = match which {
             Which::Hearing => self.hearing.remove(),

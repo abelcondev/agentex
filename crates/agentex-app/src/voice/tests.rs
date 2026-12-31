@@ -1,12 +1,12 @@
 //! The voice in the real window, with a microphone that hears what the test
-//! says it hears and a Lola that only takes note.
+//! says it hears and a voice that only takes note.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agentex_voice_input::{Engine, Error, Microphone, Recognizer, Sink};
 use agentex_voice_output::parts::{Output, Sound, Voice as Synth};
-use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, point, px, size};
+use gpui_kit::{AppContext as _, Modifiers, TestAppContext, VisualTestContext, point, px, size};
 use tokio::sync::oneshot;
 
 use super::{Heard, LEARNING, OrbLook, Parts, Silence, Talk, repeats};
@@ -51,10 +51,10 @@ impl Engine for Deaf {
 }
 
 /// Notes what it is given to say, and makes a second of sound of it that
-/// nobody plays: she speaks until she is stopped.
+/// nobody plays: it speaks until it is stopped.
 #[derive(Clone, Default)]
-struct Lola(Arc<Mutex<Vec<String>>>);
-impl Synth for Lola {
+struct Reader(Arc<Mutex<Vec<String>>>);
+impl Synth for Reader {
     fn speak(
         &mut self,
         text: &str,
@@ -76,22 +76,28 @@ impl Output for Nowhere {
 struct Rig {
     t: Fixture,
     mic: Mic,
-    lola: Lola,
+    reader: Reader,
+    /// The language and voice of each speaker opened.
+    opened: Opened,
 }
+type Opened = Arc<Mutex<Vec<(super::Language, super::VoiceName)>>>;
 
 impl Rig {
     fn open(cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
         let (t, cx) = Fixture::open(cx);
-        let (mic, lola) = (Mic::default(), Lola::default());
-        let (hears, says) = (mic.clone(), lola.clone());
+        let (mic, reader) = (Mic::default(), Reader::default());
+        let (hears, says) = (mic.clone(), reader.clone());
+        let opened = Opened::default();
+        let opens = opened.clone();
         t.app.update(cx, |app, _| {
             app.voice.window_active = true;
             app.voice.parts = Parts {
-                ready: Box::new(|_, _| true),
+                ready: Box::new(|_, _, _| true),
                 input: Box::new(move |_| {
                     super::VoiceInput::with_parts(Arc::new(hears.clone()), Arc::new(Deaf))
                 }),
-                speaker: Box::new(move |_, _| {
+                speaker: Box::new(move |_, language, voice| {
+                    opens.lock().unwrap().push((language, voice));
                     let says = says.clone();
                     super::Speaker::with_parts(
                         move || Ok(Box::new(says.clone()) as Box<dyn Synth>),
@@ -100,7 +106,15 @@ impl Rig {
                 }),
             };
         });
-        (Self { t, mic, lola }, cx)
+        (
+            Self {
+                t,
+                mic,
+                reader,
+                opened,
+            },
+            cx,
+        )
     }
 
     /// Lets the voice threads catch up, until `done`.
@@ -166,7 +180,7 @@ impl Rig {
     }
 
     fn said(&self) -> String {
-        self.lola.0.lock().unwrap().join(" ")
+        self.reader.0.lock().unwrap().join(" ")
     }
 
     fn composer(&self, cx: &mut VisualTestContext) -> String {
@@ -174,7 +188,7 @@ impl Rig {
         self.t.composer(cx).0
     }
 
-    /// Lola in the middle of a reply that goes on.
+    /// The voice in the middle of a reply that goes on.
     fn speaking(&self, cx: &mut VisualTestContext) {
         self.agent(AgentEvent::TurnStarted, cx);
         self.agent(delta("Estoy revisando todo el código. "), cx);
@@ -319,12 +333,12 @@ fn a_reply_is_heard_only_from_its_chat(cx: &mut TestAppContext) {
     r.agent(delta("Esto es de otro chat. "), cx);
     r.agent(AgentEvent::TurnEnded, cx);
     r.t.go(&a, cx);
-    r.until("Lola goes on", cx, |app| talk(app).speaking());
+    r.until("the reply goes on", cx, |app| talk(app).speaking());
     assert_eq!(r.said(), "Estoy revisando todo el código.");
 }
 
 #[gpui_kit::test]
-fn talking_over_lola_quiets_her_until_the_next_reply(cx: &mut TestAppContext) {
+fn talking_over_a_reply_quiets_it_until_the_next_reply(cx: &mut TestAppContext) {
     let (r, cx) = Rig::open(cx);
     let a = r.t.saved_chat(cx);
     r.talk(&a, cx);
@@ -340,7 +354,7 @@ fn talking_over_lola_quiets_her_until_the_next_reply(cx: &mut TestAppContext) {
         assert!(talk(app).speaking() && !talk(app).loud.as_ref().unwrap().ducked)
     });
 
-    // Words stop her, and the agent goes on.
+    // Words stop it, and the agent goes on.
     r.hear(Heard::SpeechStarted, cx);
     r.hear(partial("espera"), cx);
     r.t.app.read_with(cx, |app, _| {
@@ -367,7 +381,7 @@ fn talking_over_lola_quiets_her_until_the_next_reply(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn lola_waits_for_the_user_to_finish(cx: &mut TestAppContext) {
+fn the_voice_waits_for_the_user_to_finish(cx: &mut TestAppContext) {
     let (r, cx) = Rig::open(cx);
     let a = r.t.saved_chat(cx);
     r.talk(&a, cx);
@@ -378,7 +392,7 @@ fn lola_waits_for_the_user_to_finish(cx: &mut TestAppContext) {
     r.t.app.read_with(cx, |app, _| assert!(held(app)));
     r.hear(Heard::NothingSaid { turn: 1 }, cx);
     r.t.app.read_with(cx, |app, _| assert!(!held(app)));
-    r.until("she speaks", cx, |app| talk(app).speaking());
+    r.until("the voice speaks", cx, |app| talk(app).speaking());
 }
 
 #[gpui_kit::test]
@@ -394,8 +408,8 @@ fn it_does_not_listen_while_the_canceller_learns(cx: &mut TestAppContext) {
         assert!(muted(app));
         app.voice_passes(LEARNING / 2, cx);
         assert!(!muted(app));
-        // From then on, only a clear voice interrupts her.
-        assert!(talk(app).mic.as_ref().unwrap().over_lola);
+        // From then on, only a clear voice interrupts it.
+        assert!(talk(app).mic.as_ref().unwrap().over_voice);
         // Leaving the window doesn't make it learn again.
         app.voice.window_active = false;
         app.sync_voice(cx);
@@ -597,7 +611,7 @@ fn a_permission_is_never_answered_by_voice(cx: &mut TestAppContext) {
         },
         cx,
     );
-    r.until("she says so", cx, |app| talk(app).speaking());
+    r.until("the voice says so", cx, |app| talk(app).speaking());
     assert!(r.said().contains("permiso"), "{}", r.said());
     // The permission card temporarily occupies the orb's space.
     cx.simulate_resize(size(px(720.), px(480.)));
@@ -771,7 +785,7 @@ fn a_conversation_joined_midway_waits_for_the_next_step(cx: &mut TestAppContext)
         cx,
     );
     r.agent(delta("Encontré el error que buscaba. "), cx);
-    r.until("she speaks", cx, |app| talk(app).speaking());
+    r.until("the voice speaks", cx, |app| talk(app).speaking());
     assert_eq!(r.said(), "Encontré el error que buscaba.");
 }
 
@@ -954,7 +968,7 @@ fn queued_replies_keep_their_language_and_a_missing_voice_stops_capture(cx: &mut
         });
     }
     r.t.app.update(cx, |app, cx| {
-        app.voice.parts.ready = Box::new(|_, which| which != Which::English);
+        app.voice.parts.ready = Box::new(|_, which, _| which != Which::English);
         app.set_voice(
             agentex_core::config::Voice {
                 language: Mode::Spanish,
@@ -965,7 +979,7 @@ fn queued_replies_keep_their_language_and_a_missing_voice_stops_capture(cx: &mut
         assert!(app.voice.talk.is_some());
         app.set_voice(Default::default(), cx);
         assert!(app.voice.talk.is_none());
-        assert!(app.models_ready(false, cx));
+        assert!(app.models_ready(false, Default::default(), cx));
     });
 }
 
@@ -1103,8 +1117,9 @@ fn recovering_another_draft_detaches_the_previous_recording(cx: &mut TestAppCont
 fn voice_acknowledgments_are_only_in_about(cx: &mut TestAppContext) {
     use crate::settings::Section;
     let (r, cx) = Rig::open(cx);
-    r.t.app
-        .update(cx, |app, _| app.voice.parts.ready = Box::new(|_, _| false));
+    r.t.app.update(cx, |app, _| {
+        app.voice.parts.ready = Box::new(|_, _, _| false)
+    });
     click(&r, "dictate", cx);
     let section = |cx: &mut VisualTestContext| {
         r.t.app.read_with(cx, |app, cx| {
@@ -1164,4 +1179,155 @@ fn fillers_preserve_playback_and_clear_answers_are_hands_free(cx: &mut TestAppCo
         });
     }
     assert_eq!(r.composer(cx), "draft Mm-hmm.");
+}
+
+#[gpui_kit::test]
+fn a_new_voice_reads_from_the_next_reply(cx: &mut TestAppContext) {
+    use super::{
+        Language::{English, Spanish},
+        VoiceName::{Default as Native, George},
+    };
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    let choose = |name, cx: &mut VisualTestContext| {
+        r.t.app.update(cx, |app, cx| {
+            let voice = agentex_core::config::Voice {
+                name,
+                ..app.config.voice.clone()
+            };
+            app.set_voice(voice, cx);
+        });
+        r.until("still listening", cx, listening);
+    };
+    let opened = || r.opened.lock().unwrap().clone();
+    r.talk(&a, cx);
+    r.speaking(cx);
+
+    // The reply being read keeps its voice to the end.
+    choose(George, cx);
+    r.agent(delta("Queda una cosa. "), cx);
+    r.t.app.read_with(cx, |app, _| {
+        assert_eq!(talk(app).voice, Native);
+        assert!(talk(app).speaking());
+    });
+    assert_eq!(opened(), [(Spanish, Native)]);
+    r.agent(AgentEvent::TurnEnded, cx);
+    // Its last words are heard until the next one has something to say.
+    r.agent(AgentEvent::TurnStarted, cx);
+    r.t.app
+        .read_with(cx, |app, _| assert!(talk(app).speaking()));
+    assert_eq!(opened(), [(Spanish, Native)]);
+    r.agent(delta("Ya está todo listo. "), cx);
+    r.until("the new voice speaks", cx, |app| talk(app).speaking());
+    assert_eq!(opened(), [(Spanish, Native), (Spanish, George)]);
+
+    // The other language is read by the same man.
+    r.hear(finally("Please check the server."), cx);
+    assert_eq!(opened().last(), Some(&(English, George)));
+
+    // A voice that isn't here yet leaves the conversation as it is, and takes
+    // over once it is downloaded.
+    r.t.app.update(cx, |app, _| {
+        app.voice.parts.ready = Box::new(|_, _, voice| voice == George);
+    });
+    choose(Native, cx);
+    let before = opened().len();
+    r.agent(AgentEvent::TurnStarted, cx);
+    r.t.app
+        .read_with(cx, |app, _| assert_eq!(talk(app).voice, George));
+    assert_eq!(opened().len(), before);
+    r.t.app.update(cx, |app, _| {
+        app.voice.parts.ready = Box::new(|_, _, _| true);
+    });
+    r.agent(AgentEvent::TurnStarted, cx);
+    assert_eq!(opened().last(), Some(&(English, Native)));
+    r.t.app
+        .read_with(cx, |app, _| assert_eq!(talk(app).voice, Native));
+}
+
+#[gpui_kit::test]
+fn the_chosen_voice_takes_over_when_the_one_in_use_cannot_read(cx: &mut TestAppContext) {
+    use super::VoiceName::{Default as Native, George};
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.t.app.update(cx, |app, _| {
+        app.voice.parts.ready =
+            Box::new(|_, which, voice| which == super::Which::Hearing || voice == Native);
+        app.config.voice.name = George;
+        app.config.voice.speak = false;
+    });
+    r.talk(&a, cx);
+    r.t.app.update(cx, |app, cx| {
+        assert_eq!(talk(app).voice, George);
+        app.set_voice(Default::default(), cx);
+        assert_eq!(talk(app).voice, Native);
+        assert!(talk(app).loud.is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn a_conversation_needs_the_chosen_voice_to_begin(cx: &mut TestAppContext) {
+    use super::VoiceName::{Default as Native, George};
+    let (r, cx) = Rig::open(cx);
+    let a = r.t.saved_chat(cx);
+    r.t.go(&a, cx);
+    r.t.app.update_in(cx, |app, window, cx| {
+        app.voice.parts.ready = Box::new(|_, _, voice| voice == Native);
+        app.config.voice.name = George;
+        app.toggle_talk(window, cx);
+        assert!(app.voice.talk.is_none());
+        let settings = app.settings.as_ref().expect("the download").read(cx);
+        assert_eq!(settings.section, crate::settings::Section::Voice);
+    });
+}
+
+#[gpui_kit::test]
+fn an_installed_language_only_lacks_the_new_voice(cx: &mut TestAppContext) {
+    use super::{
+        ModelState, Models,
+        VoiceName::{Default as Native, George},
+        Which,
+    };
+    let data = std::env::temp_dir().join(format!("agentex-george-{}", std::process::id()));
+    let put = |file: &str, size| {
+        let path = data.join("voice/pocket-tts-es").join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(path).unwrap().set_len(size).unwrap();
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let models = Models::new(rt.handle().clone(), &data);
+    let missing = |total| ModelState::Missing { kept: 0, total };
+    let whole = models.bytes(Which::Speech, George);
+    assert_eq!(models.state(Which::Speech, George), missing(whole));
+
+    put("model.safetensors", 219_029_196);
+    put("tokenizer.json", 246_610);
+    put("lola.safetensors", 5_457_720);
+    assert!(models.ready(Which::Speech, Native));
+    assert_eq!(models.state(Which::Speech, George), missing(5_900_088));
+    // Each language has its own.
+    put("george.safetensors", 5_900_088);
+    assert!(models.ready(Which::Speech, George) && models.ready(Which::Speech, Native));
+    assert!(!models.ready(Which::English, George));
+
+    // While a voice is downloaded, the one already here can be used.
+    std::fs::remove_file(data.join("voice/pocket-tts-es/george.safetensors")).unwrap();
+    let models = cx.new(|_| models);
+    models.update(cx, |models, cx| {
+        // The runtime never runs: nothing is fetched.
+        models.download(Which::Speech, George, cx);
+        assert!(matches!(
+            models.state(Which::Speech, George),
+            ModelState::Downloading {
+                total: 5_900_088,
+                ..
+            }
+        ));
+        assert!(models.ready(Which::Speech, Native));
+        assert!(!models.ready(Which::Speech, George));
+        models.cancel(Which::Speech, cx);
+    });
+    std::fs::remove_dir_all(data).unwrap();
 }
