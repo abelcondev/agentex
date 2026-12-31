@@ -45,17 +45,31 @@ post() { # state description
 }
 
 if [ "$dry_run" = 0 ]; then
-  if ! pr=$(gh pr view --json number,headRefOid -q '"\(.number) \(.headRefOid)"'); then
+  if ! pr=$(gh pr view --json number,headRefOid,baseRefOid -q '"\(.number) \(.headRefOid) \(.baseRefOid)"'); then
     echo "app-check: no PR found for this branch" >&2
     exit 1
   fi
-  head=${pr#* }
+  read -r number head base <<< "$pr"
   if [ "$sha" != "$head" ]; then
     echo "app-check: HEAD $sha is not the PR head $head; push or pull first" >&2
     exit 1
   fi
-  echo "app-check: PR #${pr%% *} at $sha"
+  echo "app-check: PR #$number at $sha"
 fi
+
+# A dry run always exercises the full gate. Only trust a live PR comparison
+# for the same pushed head. Missing metadata or history means full checks.
+if [ "$dry_run" = 0 ] && command -v python3 >/dev/null; then
+  if python3 scripts/check-docs.py "$base" "$sha"; then
+    echo "app-check: docs only, skipping fmt, build, clippy, test and stress"
+    post success "Docs only: nonempty UTF-8 Markdown, no NUL and git diff --check passed. Rust checks skipped."
+    exit 0
+  elif [ "$?" = 1 ]; then
+    post failure "Documentation validation failed"
+    exit 1
+  fi
+fi
+echo "app-check: running full macOS validation"
 
 if ! command -v cmake >/dev/null; then
   echo "app-check: cmake is missing (agentex-voice-input builds transcribe.cpp); brew install cmake" >&2

@@ -279,3 +279,58 @@ flush. **Memory warrants investigation.** The early-to-late RSS increase
 (`rss_growth_mib`) was 298.7 MiB, above the 32 MiB review threshold.
 The headless process includes GPUI test infrastructure. Profile allocations
 and repeat in the native app before attributing this to retained chat state.
+
+## Local Cargo checks across worktrees
+
+Keep Cargo's default per-worktree `target/`. Never point different revisions
+at the same target or build directory, even for a quick comparison (see the
+same-version example above). Only compiler cache entries should be shared.
+
+For an optional repo-only setup on macOS, verify the sccache release archive
+against its published SHA-256 and put the extracted executable in the shared
+Git directory once per clone. From the repo root, with a verified binary
+at `/path/to/sccache`, run
+
+```sh
+tools="$(git rev-parse --path-format=absolute --git-common-dir)/agentex-sccache"
+mkdir -p -m 700 "$tools"
+install -m 755 /path/to/sccache "$tools/sccache"
+```
+
+Cargo and the local gate discover it automatically in every linked worktree
+containing this wrapper. The server socket and disk cache live next to the
+binary, separate from the default sccache server. No PATH or global Cargo
+changes are needed. After building, inspect the shared server from any
+worktree with
+
+```sh
+tools="$(git rev-parse --path-format=absolute --git-common-dir)/agentex-sccache"
+SCCACHE_SERVER_UDS="$tools/server.sock" "$tools/sccache" --show-stats
+```
+
+Without the repo executable, the wrapper tries `sccache` on PATH with its
+normal settings, then runs rustc directly if absent. Set `RUSTC_WRAPPER=`
+to bypass the wrapper for a command (also useful if an installed server is
+broken). An existing wrapper override takes precedence. Only eligible
+dependency libraries use the cache. Cargo incremental compilation stays
+enabled. Test binaries, build scripts and their output stay local.
+
+During iteration, run the narrowest relevant check, for example
+
+```sh
+cargo check --locked -p agentex-core
+cargo test --locked -p agentex-core --lib shell::tests
+cargo test --locked -p agentex-core --test e2e -- worktree
+cargo test --locked -p agentex-app --bin agentex-app -- update::tests
+scripts/test-check-docs.sh
+```
+
+After pushing the final head run `scripts/app-check.sh`. It posts
+`app (local)`. Only additions and edits to regular, non-executable
+`README.md` at the root or simple Markdown filenames directly under `docs/`
+qualify for documentation validation. The script checks nonempty UTF-8 text,
+NUL bytes and `git diff --check` against the unique merge base with the PR
+base SHA. Mixed changes, missing history and uncertain classifications run
+the full gate. Keep the allowlist out of build inputs. Use
+`scripts/app-check.sh --dry-run` for full validation without posting.
+Hosted CI and the required statuses are unchanged.
