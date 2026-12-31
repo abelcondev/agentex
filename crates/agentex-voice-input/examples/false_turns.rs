@@ -22,11 +22,15 @@ use std::f32::consts::TAU;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use transcribe_cpp::{Model, RunOptions, SessionOptions, TimestampKind};
 
 const RATE: usize = SAMPLE_RATE as usize;
 /// The noise of a quiet room, under everything.
 const ROOM: f32 = -65.0;
+/// What the app asks for unless Settings › Voice says otherwise, which is not
+/// the crate's own default.
+const END_SILENCE: Duration = Duration::from_secs(1);
 
 /// Hands the test the way in to each session.
 struct Line(Mutex<Sender<Sink>>);
@@ -86,10 +90,14 @@ impl Recognizer for Listener {
             timestamps: TimestampKind::Token,
             ..RunOptions::default()
         };
-        let heard = self
-            .session
-            .run(pcm, &options)
-            .map_err(|e| Error::Recognition(e.to_string()))?;
+        // What a run that went wrong got to say counts too, as in the app.
+        let heard = match self.session.run(pcm, &options) {
+            Ok(heard) => heard,
+            Err(e) => match e.partial() {
+                Some(heard) => heard.clone(),
+                None => return Err(Error::Recognition(e.to_string())),
+            },
+        };
         let text = heard.text.trim().to_string();
         let sure = heard.tokens.iter().map(|t| t.p).collect();
         self.runs.lock().unwrap().push((text.clone(), sure));
@@ -116,6 +124,7 @@ impl Bench {
     fn hear(&self, clip: &Clip, least_level: f32) {
         let options = Options {
             least_level,
+            end_silence: END_SILENCE,
             ..Options::conversation()
         };
         self.runs.lock().unwrap().clear();
@@ -372,10 +381,10 @@ fn main() {
         for seed in 1..=5 {
             for (name, audio) in noises(seed) {
                 for to in [-50.0, -40.0, -30.0, -20.0] {
-                    bench.hear(
-                        &clip("noise", name, to, at_level(&audio, to), false),
-                        product,
-                    );
+                    let audio = at_level(&audio, to);
+                    // With the app quiet, and while it reads a reply.
+                    bench.hear(&clip("noise", name, to, audio.clone(), false), product);
+                    bench.hear(&clip("noise over a reply", name, to, audio, true), product);
                 }
             }
         }

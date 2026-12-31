@@ -25,7 +25,7 @@ cause is inferred, not confirmed.
 | Capture | `echo.rs`, `open` | Removes what this Mac plays, imperfectly. Everything else in the room stays |
 | Onset | `segment.rs`, `Segmenter::frame` | 5 of 8 frames (80 ms) that score 0.5 as voice and reach -45 dBFS; -37 while the app speaks |
 | Going on | same, `SOFTER` | Once started, 8 dB less is enough: anything voiced from -53 dBFS joins the turn and delays its end |
-| End | same, and `turns.rs`, `close` | 0.8 s without voice. The turn needs 190 ms of voice in total, at the lower level |
+| End | same, and `turns.rs`, `close` | 1 s without voice, or what Settings › Voice says. The turn needs 190 ms of voice in total, at the lower level |
 | Recognition | `recognizer.rs`, `transcribe` | Returns text only. The confidence of each token is available and dropped |
 | Echo of the reply | `voice.rs`, `is_echo` | Drops 4 words or more that repeat the current reply. Shorter echoes pass, and so does the sound of other apps |
 | Submission | `voice.rs`, `on_talk`, `send_spoken` | Any text that is not empty is sent, with no confirmation |
@@ -40,8 +40,8 @@ microphone and sends what they say". The incidents fit that description.
 
 `crates/agentex-voice-input/examples/false_turns.rs` runs the real detector,
 turns and model over synthetic audio. It opens no microphone, plays nothing and
-has no chat or agent: a "message" is the `Final` event the app would send. A
-second full run gave the same 857 lines.
+has no chat or agent: a "message" is the `Final` event the app would send. It uses
+the app's default silence of 1 s. A second full run gave the same 1017 lines.
 
 ```sh
 cargo run --release -p agentex-voice-input --example false_turns -- ~/.local/share/agentex/models
@@ -60,12 +60,14 @@ A minute of quiet room started nothing. Of the noises, 5 clips of 4 s per level:
 | Keyboard, knocks, dishes, mains hum | 0 of 20 | 0 | 0 | 0 |
 | White noise | 0 of 5 | 0 | 0 | 1 |
 | Fan | 0 of 5 | 0 | 1 | 0 |
-| Cough-like bursts | 0 of 5 | 0 | 0 | 3 |
-| Melody | 0 of 5 | 4 | 3 | 3 |
+| Cough-like bursts | 0 of 5 | 0 | 0 | 2 |
+| Melody | 0 of 5 | 4 | 2 | 1 |
 
-All 15 were "Yeah.", "Mm-hmm.", "Oh.", "Ooh.", "Oh, yeah." or "Well,". More clips start
-speech without sending anything: 20 of the 40 at -20 dBFS and 13 at -30. That is enough to
-lower or pause a reply for a moment. At -50 none did.
+All 11 were "Yeah.", "Mm-hmm.", "Oh.", "Oh, yeah." or "Well,".
+
+The same clips with the limit used while the app reads a reply: at -40 dBFS and below
+none starts speech, so a reply is not disturbed. At -30, 17 of 40 start it and 3 are sent; at
+-20, 27 and 4. Speech that starts lowers or pauses the reply for up to 1.2 s; text ends it.
 
 Background voices, 8 sentences by 4 voices, with the sound of a room added:
 
@@ -86,7 +88,7 @@ at -45, 5 at -40 and 8 at -35. The README's test through real speakers agrees: w
 -45, the echo of the app's voice was sent in 4 of 10 replies. **Sound from other
 apps on this Mac gets only that -45**: `over_playback` follows the app's own speaker.
 
-After a genuine "Vale." at -28 dBFS, a background sentence was added to the
+After a genuine "Vale." at -28 dBFS, a background sentence got into the
 message in 5 of 8 clips at -50 dBFS and 2 of 8 at -55, below what could start a turn. At
 -60 one "Vale." was lost.
 
@@ -110,12 +112,12 @@ Mean token confidence of what was sent with today's level:
 
 | | Lowest | Median | Highest |
 |---|---|---|---|
-| Noise | 0.75 | 0.86 | 0.96 |
+| Noise, app quiet | 0.75 | 0.86 | 0.96 |
 | Short replies | 0.67 | 0.94 | 0.97 |
 | Background voices at -45 and up | 0.96 | 1.00 | 1.00 |
 | Sentences by the user | 0.98 | 0.99 | 1.00 |
 
-Dropping what is under 0.85 removes 6 of the 15 noises and 13 of the 59 short
+Dropping what is under 0.85 removes 5 of the 11 noises and 13 of the 59 short
 replies, most of them "sí", and none of the background voices from -45 up.
 
 ## Causes, by how likely they are
