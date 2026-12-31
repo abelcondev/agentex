@@ -194,6 +194,8 @@ name = "agentex-app"
 version = "0.8.8"
 dependencies = [
  "agentex-core",
+ "agentex-voice-input",
+ "agentex-voice-output",
  "alacritty_terminal",
  "anyhow",
  "chrono",
@@ -203,6 +205,8 @@ dependencies = [
  "libc",
  "markdown",
  "merman",
+ "objc2-foundation 0.3.2",
+ "objc2-natural-language",
  "reqwest",
  "serde",
  "serde_json",
@@ -267,13 +271,16 @@ name = "agentex-voice-input"
 version = "0.8.8"
 dependencies = [
  "block2 0.6.2",
+ "coreaudio-rs",
  "cpal",
  "earshot",
  "futures",
  "hound",
  "libc",
  "objc2 0.6.5",
+ "objc2-audio-toolbox",
  "objc2-av-foundation",
+ "objc2-core-audio-types",
  "reqwest",
  "sha2 0.10.9",
  "tokio",
@@ -6168,6 +6175,16 @@ dependencies = [
  "bitflags 2.13.2",
  "block2 0.6.2",
  "dispatch2",
+ "objc2 0.6.5",
+ "objc2-foundation 0.3.2",
+]
+
+[[package]]
+name = "objc2-natural-language"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "43f3395c4eda23486f1ca42da8256021a99cf94ebe3cf189bfafeb7e197f8a6d"
+dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
 ]

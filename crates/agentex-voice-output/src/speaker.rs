@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 const AHEAD: usize = 10 * SAMPLE_RATE as usize;
 /// Interruptions and pauses fade over 5 ms: a hard cut clicks.
 const FADE: usize = SAMPLE_RATE as usize / 200;
+/// How loud speech goes on while [ducked](Speaker::duck).
+const DUCKED: f32 = 0.25;
 /// Quiet time after which the sound output is released.
 const REST: Duration = Duration::from_secs(3);
 /// An output that asks for nothing for this long is gone.
@@ -88,13 +90,23 @@ pub struct Speaker {
 impl Speaker {
     /// Costs nothing until it is used: the model may even be installed later.
     pub fn new(model: Model) -> (Self, Events) {
-        Self::with(
+        Self::open(
+            model.english,
             move || Pocket::load(&model).map(|pocket| Box::new(pocket) as Box<dyn Voice>),
             |sound| Box::new(DefaultOutput::new(sound)),
         )
     }
 
-    fn with(
+    #[doc(hidden)]
+    pub fn with_parts(
+        load: impl Fn() -> Result<Box<dyn Voice>> + Send + 'static,
+        output: impl FnOnce(Arc<Sound>) -> Box<dyn Output> + Send + 'static,
+    ) -> (Self, Events) {
+        Self::open(false, load, output)
+    }
+
+    fn open(
+        english: bool,
         load: impl Fn() -> Result<Box<dyn Voice>> + Send + 'static,
         output: impl FnOnce(Arc<Sound>) -> Box<dyn Output> + Send + 'static,
     ) -> (Self, Events) {
@@ -113,7 +125,7 @@ impl Speaker {
                     since: Instant::now(),
                     renders: 0,
                 }
-                .run(load);
+                .run(load, english);
             })
             .expect("could not start the speech thread");
         (Self { sound }, received)
@@ -170,6 +182,13 @@ impl Speaker {
     fn set_paused(&self, paused: bool) {
         self.sound.lock().paused = paused;
         self.sound.changed.notify_all();
+    }
+
+    /// Goes on in a low voice, or back to normal: someone may have started to
+    /// talk, and it isn't known yet whether it is worth stopping for. It lasts
+    /// as [`pause`](Self::pause) does.
+    pub fn duck(&self, ducked: bool) {
+        self.sound.lock().ducked = ducked;
     }
 
     pub fn state(&self) -> State {
@@ -269,7 +288,8 @@ struct Shared {
     /// one just interrupted.
     samples: VecDeque<f32>,
     paused: bool,
-    /// Goes to 0 when paused and back to 1.
+    ducked: bool,
+    /// Goes to 0 when paused, to [`DUCKED`] when ducked, and back to 1.
     gain: f32,
     /// Times the output asked for audio: whether it is alive.
     renders: u64,
@@ -297,6 +317,7 @@ impl Sound {
                 turns: 0,
                 samples: VecDeque::with_capacity(AHEAD + SAMPLE_RATE as usize),
                 paused: false,
+                ducked: false,
                 gain: 1.0,
                 renders: 0,
                 prepare: false,
@@ -326,7 +347,11 @@ impl Sound {
     pub fn render(&self, out: &mut [f32]) {
         let mut state = self.lock();
         state.renders += 1;
-        let target = if state.paused { 0.0 } else { 1.0 };
+        let target = match (state.paused, state.ducked) {
+            (true, _) => 0.0,
+            (false, true) => DUCKED,
+            (false, false) => 1.0,
+        };
         let mut energy = 0.0;
         for sample in out.iter_mut() {
             let step = 1.0 / FADE as f32;
@@ -416,9 +441,9 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, load: impl Fn() -> Result<Box<dyn Voice>>) {
+    fn run(mut self, load: impl Fn() -> Result<Box<dyn Voice>>, english: bool) {
         let mut voice: Option<Box<dyn Voice>> = None;
-        let mut sentences = Sentences::default();
+        let mut sentences = Sentences::new(english);
         let mut turn = 0;
         while let Some(job) = self.next(voice.is_some()) {
             match job {
@@ -434,7 +459,7 @@ impl Worker {
                     let Some(voice) = &mut voice else { continue };
                     if turn != number {
                         turn = number;
-                        sentences = Sentences::default();
+                        sentences = Sentences::new(english);
                     }
                     let ready = guarded(|| {
                         Ok(if last {

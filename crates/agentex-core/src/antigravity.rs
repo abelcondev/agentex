@@ -929,6 +929,7 @@ impl Agent {
                 .chain(self.claude_task_reminder())
                 .chain(self.checks_reminder.take())
                 .chain(self.update_reminder.take())
+                .chain(self.voice_reminder.take())
                 .chain(self.agy_take_refusals())
                 .collect()
         } else {

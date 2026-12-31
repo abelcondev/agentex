@@ -1368,6 +1368,7 @@ async fn a_session_settles_as_stopped_or_failed() {
     let blind = agent(ApiKind::Openai, &mock.url, dir.path());
     let (session, mut rx) = SessionHandle::spawn(&tokio::runtime::Handle::current(), blind);
     session.send(Command::Prompt(Prompt {
+        reply_language: None,
         text: "look".into(),
         images: vec![png(dir.path(), "a.png")],
     }));
@@ -2876,6 +2877,7 @@ fn png(dir: &Path, name: &str) -> agentex_core::image::ImageSource {
 
 fn with_image(text: &str, image: &agentex_core::image::ImageSource) -> Prompt {
     Prompt {
+        reply_language: None,
         text: text.into(),
         images: vec![image.clone()],
     }
@@ -6996,5 +6998,42 @@ async fn codex_background_terminals_unsupported_disconnect_resume_and_isolation(
         assert_eq!(tasks.len(), 1, "{tasks:?}");
         assert_eq!(tasks[0].title, "tail -f app.log");
         assert!(tasks[0].running && tasks[0].can_stop());
+    }
+}
+
+#[tokio::test]
+async fn voice_instructions_follow_each_turn_and_leave_typed_prompts_alone() {
+    use agentex_core::agent::ReplyLanguage::{English, Spanish};
+    let dir = TempDir::new();
+    let mock = MockProvider::start((0..4).map(|_| Reply::Sse(o_text_sse("OK."))).collect()).await;
+    let mut a = agent(ApiKind::Openai, &mock.url, dir.path());
+    for (i, (text, language, expected)) in [
+        ("Hola", Some(Spanish), "Spanish"),
+        ("Hello", Some(English), "English"),
+        ("Gracias", Some(Spanish), "Spanish"),
+        ("Typed", None, ""),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let prompt = Prompt {
+            text: text.into(),
+            reply_language: language,
+            ..Default::default()
+        };
+        (a, _) = run_turn(a, prompt, no_permissions).await;
+        let requests = mock.requests();
+        let last = requests[i].body["messages"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .to_string();
+        assert!(last.contains(text));
+        if language.is_some() {
+            assert!(last.contains(&format!("respond in {expected}")), "{last}");
+        } else {
+            assert!(!last.contains("voice turn"));
+        }
     }
 }

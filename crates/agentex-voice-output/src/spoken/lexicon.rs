@@ -6,6 +6,7 @@
 #[rustfmt::skip]
 const TERMS: &[(&str, &str)] = &[
     ("backend", "bákend"),
+    ("build", "bild"),
     ("c#", "ce sharp"),
     ("c++", "ce más más"),
     ("file", "fáil"),
@@ -14,6 +15,7 @@ const TERMS: &[(&str, &str)] = &[
     ("gitlab", "guítlab"),
     ("hook", "juk"),
     ("hotfix", "jótfix"),
+    ("issue", "íschuu"),
     ("js", "yei es"),
     ("json", "yeison"),
     ("main", "mein"),

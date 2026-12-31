@@ -267,6 +267,7 @@ fn what_comes_next_and_the_worktrees_card_tell_one_story(cx: &mut TestAppContext
         message
     });
     let taken = AgentEvent::FollowupSent {
+        reply_language: None,
         id: message,
         text: follow::message(&sent.delivery_id, "Merge main"),
         guided: false,
@@ -652,6 +653,7 @@ fn a_queued_request_is_the_one_that_counts(cx: &mut TestAppContext) {
     // The run before it, and someone else's message.
     t.events(task, vec![AgentEvent::Settled(Outcome::Finished)], cx);
     let sent = |id| AgentEvent::FollowupSent {
+        reply_language: None,
         id,
         text: "x".into(),
         guided: false,
@@ -766,6 +768,7 @@ fn a_follow_up_with_work_after_it_waits_for_that_message(cx: &mut TestAppContext
     t.run(task, "Done with the first thing.", cx);
     assert_eq!(t.stands(&id, cx), waits);
     let taken = AgentEvent::FollowupSent {
+        reply_language: None,
         id: message,
         text: follow::message(&sent.delivery_id, "Merge main"),
         guided: false,

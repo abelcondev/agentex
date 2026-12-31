@@ -85,7 +85,7 @@ fn rig(frames: usize, gate: Option<mpsc::Receiver<()>>) -> Rig {
     let installed = Arc::new(AtomicBool::new(true));
     let (log, switch, here) = (said.clone(), output.clone(), installed.clone());
     let gate = Mutex::new(gate);
-    let (speaker, events) = Speaker::with(
+    let (speaker, events) = Speaker::with_parts(
         move || {
             if !here.load(Ordering::SeqCst) {
                 return Err(Error::ModelMissing);
@@ -268,6 +268,24 @@ fn a_pause_holds_the_audio_and_loses_none() {
     let (event, heard) = rig.play_to_event();
     assert!(matches!(event, Event::Finished(_)));
     assert_eq!(values(&heard).last(), Some(&1));
+}
+
+#[test]
+fn ducking_lowers_the_voice_and_loses_nothing() {
+    let mut rig = rig(4, None);
+    let turn = rig.speaker.begin("a");
+    turn.push("Una frase cualquiera aquí.");
+    turn.finish();
+    assert!(matches!(rig.event(), Event::Started(_)));
+    rig.wait_for("audio", |r| r.buffered() == 4 * FRAME);
+    assert_eq!(rig.hear(FRAME).last(), Some(&0.001));
+    rig.speaker.duck(true);
+    let heard = rig.hear(FRAME);
+    assert!((heard[FRAME - 1] - 0.001 * DUCKED).abs() < 1e-7);
+    assert_eq!(rig.speaker.state(), State::Speaking);
+    rig.speaker.duck(false);
+    assert_eq!(rig.hear(FRAME).last(), Some(&0.001));
+    assert_eq!(rig.buffered(), FRAME);
 }
 
 #[test]
@@ -469,7 +487,7 @@ fn dropping_the_speaker_stops_everything() {
 fn the_default_output_plays_a_turn_in_real_time() {
     let said = Arc::new(Mutex::new(vec![]));
     let log = said.clone();
-    let (speaker, mut events) = Speaker::with(
+    let (speaker, mut events) = Speaker::with_parts(
         move || {
             Ok(Box::new(Fake {
                 said: log.clone(),
@@ -522,7 +540,7 @@ impl Voice for Quiet {
 #[ignore = "needs the model and a sound output"]
 fn the_real_model_speaks_is_interrupted_and_starts_again() {
     let model = Model::new(std::env::var("AGENTEX_VOICE_MODEL").unwrap());
-    let (speaker, mut events) = Speaker::with(
+    let (speaker, mut events) = Speaker::with_parts(
         move || Pocket::load(&model).map(|p| Box::new(Quiet(p)) as Box<dyn Voice>),
         |sound| Box::new(DefaultOutput::new(sound)),
     );

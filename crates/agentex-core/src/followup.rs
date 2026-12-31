@@ -372,6 +372,9 @@ pub(crate) fn guide_blocks(prompt: &Prompt) -> Vec<Block> {
         text: wrap_guide(&prompt.text),
     })
     .chain(images.map(|source| Block::Image { source }))
+    .chain(prompt.reply_language.map(|lang| Block::Text {
+        text: lang.reminder(),
+    }))
     .collect()
 }
 
@@ -408,6 +411,19 @@ pub fn unwrap_guide(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_spoken_guide_carries_its_language_separately_from_the_transcript() {
+        let mut prompt = Prompt::from("Please wait.");
+        prompt.reply_language = Some(crate::agent::ReplyLanguage::Spanish);
+        let blocks = guide_blocks(&prompt);
+        let [Block::Text { text: guide }, Block::Text { text: hint }] = blocks.as_slice() else {
+            panic!()
+        };
+        assert_eq!(unwrap_guide(guide), Some("Please wait."));
+        assert!(hint.contains("respond in Spanish"));
+        assert!(prompt.guide_text().ends_with(hint));
+    }
 
     #[test]
     fn guides_wrap_and_unwrap() {
@@ -461,6 +477,7 @@ mod tests {
 
     fn with_image(text: &str) -> Prompt {
         Prompt {
+            reply_language: None,
             text: text.into(),
             images: vec![crate::image::ImageSource::Base64 {
                 media_type: "image/png".into(),

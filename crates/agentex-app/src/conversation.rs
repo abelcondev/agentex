@@ -101,6 +101,12 @@ pub(crate) struct Conversation {
 }
 
 impl Conversation {
+    /// Its agent goes unheard: a test plays its part.
+    #[cfg(test)]
+    pub(crate) fn unplug(&mut self) {
+        self._events = Task::ready(());
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         token: u64,

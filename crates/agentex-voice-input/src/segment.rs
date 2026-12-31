@@ -11,6 +11,9 @@ pub(crate) const FRAME: usize = 256;
 /// press or a click does not start it.
 pub(crate) const ONSET: u32 = 5;
 
+/// Once speaking, this much quieter still counts: words trail off.
+const SOFTER: f32 = 8.0;
+
 /// Audio kept from before the start, so the first consonant is not lost.
 const BEFORE: usize = SAMPLE_RATE as usize * 320 / 1000;
 
@@ -58,6 +61,11 @@ impl Detector {
 
 pub(crate) struct Segmenter {
     detector: Detector,
+    /// Below this, in dBFS, it is nobody's voice: the detector only tells
+    /// what it sounds like, however faint.
+    least: f32,
+    /// How much louder than that it has to be for now.
+    raised: f32,
     before: VecDeque<f32>,
     /// The last eight frames, one bit each: whether they had voice.
     recent: u8,
@@ -68,10 +76,12 @@ pub(crate) struct Segmenter {
 }
 
 impl Segmenter {
-    pub(crate) fn new(detector: Detector, end_silence: Duration) -> Self {
+    pub(crate) fn new(detector: Detector, end_silence: Duration, least: f32) -> Self {
         let samples = end_silence.as_millis() as usize * SAMPLE_RATE as usize / 1000;
         Self {
             detector,
+            least,
+            raised: 0.0,
             before: VecDeque::with_capacity(BEFORE + FRAME),
             recent: 0,
             speaking: false,
@@ -83,9 +93,10 @@ impl Segmenter {
     /// Takes the next [`FRAME`] samples.
     pub(crate) fn frame(&mut self, frame: &[f32]) -> Step {
         let score = self.detector.score(frame);
+        let level = decibels(frame) - self.raised;
         if self.speaking {
             // Lower than what starts speech, to not lose soft endings.
-            let voiced = score >= 0.35;
+            let voiced = score >= 0.35 && level >= self.least - SOFTER;
             self.quiet = if voiced { 0 } else { self.quiet + 1 };
             if self.quiet < self.end {
                 return Step::Speech { voiced };
@@ -97,13 +108,24 @@ impl Segmenter {
         self.before.extend(frame);
         let extra = self.before.len().saturating_sub(BEFORE);
         self.before.drain(..extra);
-        self.recent = self.recent << 1 | u8::from(score >= 0.5);
+        self.recent = self.recent << 1 | u8::from(score >= 0.5 && level >= self.least);
         if self.recent.count_ones() < ONSET {
             return Step::Quiet;
         }
         self.speaking = true;
         self.quiet = 0;
         Step::Started(self.before.drain(..).collect())
+    }
+
+    /// Asks for a voice `louder` dB louder than usual, from now on.
+    pub(crate) fn raise(&mut self, louder: f32) {
+        self.raised = louder;
+    }
+
+    /// Starts over, forgetting speech that was going on: whether there was.
+    pub(crate) fn reset(&mut self) -> bool {
+        self.interrupted();
+        std::mem::take(&mut self.speaking)
     }
 
     /// The audio that follows does not continue what came before (a pause).
@@ -116,6 +138,12 @@ impl Segmenter {
     }
 }
 
+/// The power of `samples` in dBFS: 0 is as loud as it gets, -100 silence.
+pub(crate) fn decibels(samples: &[f32]) -> f32 {
+    let power = samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32;
+    10.0 * power.max(1e-10).log10()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,7 +153,7 @@ mod tests {
 
     fn segmenter() -> Segmenter {
         // Ten frames.
-        Segmenter::new(Detector::Loudness, Duration::from_millis(160))
+        Segmenter::new(Detector::Loudness, Duration::from_millis(160), -45.0)
     }
 
     #[test]
@@ -181,8 +209,29 @@ mod tests {
     }
 
     #[test]
+    fn a_faint_voice_is_nobodys() {
+        let level = |value: f32| [value; FRAME];
+        // -6, -14 and 0 dBFS.
+        let (loud, soft, louder) = (level(0.5), level(0.2), level(1.0));
+        let mut s = Segmenter::new(Detector::Loudness, Duration::from_millis(160), -10.0);
+        let starts = |s: &mut Segmenter, frame: &[f32]| {
+            s.reset();
+            (0..20).any(|_| matches!(s.frame(frame), Step::Started(_)))
+        };
+        assert!(!starts(&mut s, &soft));
+        assert!(starts(&mut s, &loud));
+        // Words trail off without ending the speech.
+        assert_eq!(s.frame(&soft), Step::Speech { voiced: true });
+        s.raise(8.0);
+        assert!(!starts(&mut s, &loud));
+        assert!(starts(&mut s, &louder));
+        s.raise(0.0);
+        assert!(starts(&mut s, &loud));
+    }
+
+    #[test]
     fn the_voice_detector_ignores_silence_and_noise() {
-        let mut s = Segmenter::new(Detector::voice(), Duration::from_millis(500));
+        let mut s = Segmenter::new(Detector::voice(), Duration::from_millis(500), -100.0);
         let mut seed = 7u32;
         for i in 0..1_000 {
             let mut frame = SILENT;

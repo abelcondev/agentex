@@ -72,7 +72,12 @@ icon_assets!(
         Maximize2,
         Minus,
         Plus,
-        Scan
+        Scan,
+        Mic,
+        AudioLines,
+        Pause,
+        Play,
+        Minimize2
     ]
 );
 

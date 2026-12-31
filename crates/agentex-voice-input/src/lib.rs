@@ -8,6 +8,8 @@
 //! an async runtime or knows about GPUI. See `README.md` for how to wire it up.
 
 mod audio;
+#[cfg(target_os = "macos")]
+mod echo;
 mod error;
 mod model;
 mod recognizer;
@@ -18,6 +20,8 @@ mod turns;
 mod worker;
 
 pub use audio::{Microphone, Sink, SystemMicrophone};
+#[cfg(target_os = "macos")]
+pub use echo::EchoCancellingMicrophone;
 pub use error::Error;
 pub use model::{Download, DownloadEvent, ModelSpec, ModelStatus, ModelStore, PARAKEET_V3};
 pub use recognizer::{Engine, Recognizer};

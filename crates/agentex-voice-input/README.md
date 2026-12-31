@@ -3,8 +3,8 @@
 Local speech recognition for the desktop app: the microphone, where speech
 starts and ends, and live text from Parakeet TDT 0.6B v3 through
 [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp). Built for
-Apple Silicon. It does not depend on the other agentex crates or on GPUI, and
-nothing in the app uses it yet: that is #515.
+Apple Silicon. It does not depend on the other agentex crates or on GPUI. The
+app uses it for dictation and conversations: `crates/agentex-app/src/voice.rs`.
 
 Audio stays in memory and is dropped once it is transcribed. The network is
 used only by `ModelStore::download`.
@@ -32,6 +32,7 @@ has a thread for its audio, and one more thread runs the model.
 | Call | Microphone | Text |
 |---|---|---|
 | `pause()` / `resume()` | released / taken again | the open turn is kept and goes on |
+| `mute(true)` / `mute(false)` | stays open | nothing is heard meanwhile, and the open turn is dropped |
 | `finish()` | released | the last `Final`, then `Finished` |
 | `cancel()`, or dropping the `Session` | released | nothing more, not even events already queued |
 | `voice.start(…)` again, for any chat | moves to the new session | the previous session is cancelled |
@@ -42,7 +43,9 @@ milliseconds after the call.
 
 **Modes.** `Options::dictation()` makes one turn of everything until `finish()`,
 pauses included. `Options::conversation()` ends a turn after 0.8 s of silence
-and keeps listening. `end_silence` can be changed in both.
+and keeps listening. `end_silence` can be changed in both, and `least_level`:
+the quietest voice, in dBFS, that starts a turn. Dictation takes any; a
+conversation starts at -45, because nobody is holding a button.
 
 **Events**, in order:
 
@@ -76,9 +79,14 @@ model is CC BY 4.0. It is 740 MB, at a pinned revision with a checked SHA-256.
 
 ### For the integration
 
-- There is **no echo cancellation**: through speakers, the microphone hears the
-  app's own voice. Pause while speaking, or implement `Microphone` over Apple's
-  voice processing and pass it to `VoiceInput::with_parts`.
+- **Through speakers**, the default microphone hears the app's own voice. Pass
+  `EchoCancellingMicrophone` to `VoiceInput::with_parts` to use Apple's voice
+  processing, which takes out whatever the Mac plays. It needs to hear about 3 s
+  of it each time the microphone opens: `mute` the session meanwhile.
+- **What is left of the echo still sounds like a voice**, only fainter, and the
+  recognizer turns it into words such as "Yeah". `least_level` keeps it out, and
+  `over_playback(true)` asks for 8 dB more while the app speaks. See
+  [the measurements](#through-speakers).
 - After `resume()`, silence ends a turn that was open before the pause, and its
   `Final` arrives. Cancel instead of pausing if it should not be sent.
 - macOS shows the permission question only for an app whose `Info.plist` has
@@ -102,6 +110,27 @@ cargo run --release -p agentex-voice-input --example voice -- ~/voice-models mic
 
 Run `mic` from Terminal.app, which may ask for the microphone. `wav a.wav …`
 plays recordings in real time instead, and prints when each text arrives.
+
+## Through speakers
+
+A Mac mini's own speakers and a microphone in the same room, with
+`EchoCancellingMicrophone`, after the 3 s it takes to learn. Levels are of the
+frames that sound like a voice:
+
+| | Median | Loudest tenth |
+|---|---|---|
+| What is left of the app's voice, nobody talking | -50 to -65 dBFS | -41 to -60 |
+| A macOS voice from the same speakers, at several volumes | -35 to -47 | -28 to -40 |
+
+| Replies of the app with nobody talking | Turns that were sent |
+|---|---|
+| No least level | 4 of 6 replies |
+| -45 dBFS | 4 in 10 |
+| -45 dBFS, and -37 while the app speaks | none in 15 |
+
+The price is that a quiet voice doesn't interrupt: speak up, or stop it by hand.
+Talking over the app, a sentence comes through whole; one or two words often come
+out wrong.
 
 ## What to expect
 

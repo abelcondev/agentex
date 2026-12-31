@@ -36,17 +36,48 @@ pub enum Decision {
     Deny,
 }
 
+/// Resolved per spoken turn. Typed prompts never set this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplyLanguage {
+    Spanish,
+    English,
+}
+
+impl ReplyLanguage {
+    pub(crate) fn reminder(self) -> String {
+        let language = match self {
+            Self::Spanish => "Spanish",
+            Self::English => "English",
+        };
+        format!(
+            "<system-reminder>For this voice turn, respond in {language}. Keep code and identifiers in their original form.</system-reminder>"
+        )
+    }
+}
+
 /// What the user sends: text, and images for a vision model.
 #[derive(Clone, Debug, Default)]
 pub struct Prompt {
+    pub reply_language: Option<ReplyLanguage>,
     pub text: String,
     pub images: Vec<ImageSource>,
+}
+
+impl Prompt {
+    /// A live guide goes directly to the external engine without the usual turn reminders.
+    pub(crate) fn guide_text(&self) -> std::borrow::Cow<'_, str> {
+        match self.reply_language {
+            Some(language) => format!("{}\n\n{}", self.text, language.reminder()).into(),
+            None => self.text.as_str().into(),
+        }
+    }
 }
 
 impl From<String> for Prompt {
     fn from(text: String) -> Self {
         Self {
             text,
+            reply_language: None,
             images: Vec::new(),
         }
     }
@@ -215,6 +246,7 @@ pub enum AgentEvent {
     /// the model: into the running turn when `guided`, else as the prompt of
     /// the turn that starts next.
     FollowupSent {
+        reply_language: Option<ReplyLanguage>,
         id: u64,
         text: String,
         guided: bool,
@@ -335,6 +367,7 @@ pub struct Agent {
     /// (see [`crate::keep_current`]). Kept across `/clear`: it is about the
     /// branch, not the conversation.
     pub(crate) update_reminder: Option<String>,
+    pub(crate) voice_reminder: Option<String>,
     /// The engine may have lost what it was told about Full access (it
     /// compacted its conversation, or a message never reached the model), so
     /// it is told again; see [`Agent::full_access_news`].
@@ -475,6 +508,7 @@ impl Agent {
             turn_edited: false,
             checks_reminder: None,
             update_reminder: None,
+            voice_reminder: None,
             retell_full_access: false,
             retell_local: false,
             browser: None,
@@ -968,9 +1002,11 @@ impl Agent {
         cancel: &CancellationToken,
     ) -> bool {
         let Prompt {
+            reply_language,
             text: prompt,
             images,
         } = prompt.into();
+        self.voice_reminder = reply_language.map(ReplyLanguage::reminder);
         self.prompt_blocked = false;
         if let Some(r) = crate::keep_current::take_reminder_async(&self.cwd).await {
             self.update_reminder = Some(r);
@@ -1083,6 +1119,7 @@ impl Agent {
             .chain(std::mem::take(&mut self.pending_context))
             .chain(self.checks_reminder.take())
             .chain(self.update_reminder.take())
+            .chain(self.voice_reminder.take())
             .chain(hooks::context_text(
                 HookEvent::UserPromptSubmit,
                 &out.contexts,
@@ -1785,6 +1822,7 @@ impl Agent {
             inbox.taken(g.id);
         }
         let _ = tx.send(AgentEvent::FollowupSent {
+            reply_language: g.prompt.reply_language,
             id: g.id,
             text: g.prompt.text.clone(),
             guided: true,
@@ -1835,6 +1873,7 @@ impl Agent {
                     .map(|text| Block::Text { text }),
             );
             let _ = tx.send(AgentEvent::FollowupSent {
+                reply_language: g.prompt.reply_language,
                 id: g.id,
                 text,
                 guided: true,
@@ -2911,6 +2950,7 @@ impl SessionHandle {
                                 Some(p) => {
                                     queued = Some(p.prompt.text.clone());
                                     let _ = ev_tx.send(AgentEvent::FollowupSent {
+                                        reply_language: p.prompt.reply_language,
                                         id: p.id,
                                         text: p.prompt.text.clone(),
                                         guided: false,
@@ -3811,6 +3851,7 @@ mod tests {
         session.send(Command::Prompt("first".into()));
         let queued = session.follow_up(
             Prompt {
+                reply_language: None,
                 text: "old".into(),
                 images: vec![image.clone()],
             },
