@@ -111,6 +111,9 @@ cargo run --release -p agentex-voice-input --example voice -- ~/voice-models mic
 Run `mic` from Terminal.app, which may ask for the microphone. `wav a.wav …`
 plays recordings in real time instead, and prints when each text arrives.
 
+`--example false_turns` measures what a conversation would send without the user
+speaking: see [the report](../../docs/voice-false-turns.md).
+
 ## Through speakers
 
 A Mac mini's own speakers and a microphone in the same room, with
