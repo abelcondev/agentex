@@ -286,16 +286,34 @@ Keep Cargo's default per-worktree `target/`. Never point different revisions
 at the same target or build directory, even for a quick comparison (see the
 same-version example above). Only compiler cache entries should be shared.
 
-Cargo in this repo automatically uses `sccache` on PATH for dependency library
-compilations. For an optional local setup, put a trusted sccache binary in
-`target/tools/` and run `export PATH="$PWD/target/tools:$PATH"` before starting
-Cargo or the local gate. Keep that PATH in the shells that should share the
-cache. No user Cargo configuration is needed. The normal sccache server and
-its cache are shared by default. Inspect with `sccache --show-stats`. Without
-the executable the wrapper runs rustc directly. Set `RUSTC_WRAPPER=` to bypass
-the wrapper for a command (also useful if an installed server is broken).
-An existing wrapper override takes precedence. Cargo incremental compilation
-stays enabled. Test binaries, build scripts and their output stay local.
+For an optional repo-only setup on macOS, verify the sccache release archive
+against its published SHA-256 and put the extracted executable in the shared
+Git directory once per clone. From the repo root, with a verified binary
+at `/path/to/sccache`, run
+
+```sh
+tools="$(git rev-parse --path-format=absolute --git-common-dir)/agentex-sccache"
+mkdir -p -m 700 "$tools"
+install -m 755 /path/to/sccache "$tools/sccache"
+```
+
+Cargo and the local gate discover it automatically in every linked worktree
+containing this wrapper. The server socket and disk cache live next to the
+binary, separate from the default sccache server. No PATH or global Cargo
+changes are needed. After building, inspect the shared server from any
+worktree with
+
+```sh
+tools="$(git rev-parse --path-format=absolute --git-common-dir)/agentex-sccache"
+SCCACHE_SERVER_UDS="$tools/server.sock" "$tools/sccache" --show-stats
+```
+
+Without the repo executable, the wrapper tries `sccache` on PATH with its
+normal settings, then runs rustc directly if absent. Set `RUSTC_WRAPPER=`
+to bypass the wrapper for a command (also useful if an installed server is
+broken). An existing wrapper override takes precedence. Only eligible
+dependency libraries use the cache. Cargo incremental compilation stays
+enabled. Test binaries, build scripts and their output stay local.
 
 During iteration, run the narrowest relevant check, for example
 
