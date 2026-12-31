@@ -568,19 +568,20 @@ copies the folder; in a new chat it picks Project chat or a new worktree), and
 on the right where edits land (a worktree, the local checkout, or a protected
 checkout, where code goes in a worktree) and how full the context is.
 
-Two cards tuck in behind it while they have something to say: **Worktrees**,
-in Project chat (see [Tasks in their own worktree](#tasks-in-their-own-worktree)),
+Two cards tuck in behind it while they have something to say: **Worktrees**, in
+Project chat (see [Tasks in their own worktree](#tasks-in-their-own-worktree)),
 and **Background tasks**, in any chat: the background shells of this
 conversation and its subagents and workflows. It lists what runs, one line per
 task with its elapsed time and Stop (Codex subagents have none), then what
 failed and how it ended. A task under another belongs to it. Open a task for its
 latest output; ↑ and ↓ scroll the list from a row that has the keyboard. Tasks
 that finish or are stopped leave the list, unless they are open. Failed ones
-stay until nothing runs and the card is closed. Quitting agentex ends what runs. Agents are told to stop the local
-servers they start, and to say when they leave one on; a server a command
-detached with `&` isn't in the list, and quitting can't stop it. A click, or Tab and Enter, opens one at a time, upward; the
-prompt keeps its place and the keyboard. In a low window, the closed cards make way
-for a permission or question card until it is answered.
+stay until nothing runs and the card is closed. Quitting agentex ends what runs.
+Agents are told to stop the local servers they start, and to say when they leave
+one on; a server a command detached with `&` isn't in the list, and quitting
+can't stop it. A click, or Tab and Enter, opens one at a time, upward; the
+prompt keeps its place and the keyboard. In a low window, the closed cards make
+way for a permission or question card until it is answered.
 
 Permission and question cards sit on top of the composer, numbered as
 in ZCode: a permission card offers Allow, Allow for session, Always allow in

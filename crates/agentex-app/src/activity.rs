@@ -111,10 +111,10 @@ impl ActivityBody {
             .position(|id| self.rows[id].contains_focused(window, cx));
         let focused = at.map(|ix| (ix, ids[ix].clone()));
         let id = |f: &Option<(usize, String)>| f.as_ref().map(|(_, id)| id.clone());
-        if id(&focused) != id(&self.focused) {
-            if let Some(ix) = at {
-                self.scroll.scroll_to_item(ix);
-            }
+        if id(&focused) != id(&self.focused)
+            && let Some(ix) = at
+        {
+            self.scroll.scroll_to_item(ix);
         }
         self.focused = focused;
     }
