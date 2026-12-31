@@ -4,7 +4,9 @@
 use super::Fixture;
 use crate::{AgentEvent, Decision, Item, subagents};
 use agentex_core::tasks::{TaskInfo, TaskKind};
-use gpui_kit::{ListOffset, Modifiers, TestAppContext, px, size};
+use gpui_kit::{
+    Focusable as _, KeyUpEvent, Keystroke, ListOffset, Modifiers, TestAppContext, px, size,
+};
 use tokio::sync::oneshot;
 
 fn running_task(id: &str, kind: TaskKind, title: &str) -> TaskInfo {
@@ -102,7 +104,7 @@ fn the_card_opens_in_the_stack_and_never_covers_the_arrow_or_scrolls(cx: &mut Te
     cx.simulate_visibility_change(gpui_kit::WindowVisibility::Visible);
     assert!(t.app.read_with(cx, |app, _| app.clock.deadline().is_some()));
 
-    // The last task ends while it is open: it stays open to be read.
+    // The last tasks end while the card is open: it stays open.
     t.app.update(cx, |app, cx| {
         for task in &mut app.activity.tasks {
             task.running = false;
@@ -161,7 +163,9 @@ fn subagent_click_opens_detail_across_async_chat_switch_and_isolates_sessions(
         assert!(app.activity.open);
         assert!(app.activity.selected(&completed.id));
     });
-    assert!(cx.debug_bounds("activity-detail").is_some());
+    let row = |cx: &mut gpui_kit::VisualTestContext| cx.debug_bounds("task-agent-done");
+    assert!(row(cx).is_some());
+    assert!(cx.debug_bounds("task-output-agent-done").is_some());
 
     // Switching back to chat A clears stale card/task state.
     t.go(&a, cx);
@@ -170,7 +174,183 @@ fn subagent_click_opens_detail_across_async_chat_switch_and_isolates_sessions(
         assert!(!app.activity.open);
         assert!(!app.activity.selected(&completed.id));
     });
-    assert!(cx.debug_bounds("activity-detail").is_none());
+    assert!(row(cx).is_none());
+
+    // It ended, so closing it takes it off the list.
+    let target = subagents::LiveTask {
+        session_id: b,
+        info: completed,
+    };
+    t.app.update(cx, |app, cx| app.open_subagent(target, cx));
+    t.draw(cx);
+    let at = row(cx).expect("the task again").center();
+    cx.simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert!(row(cx).is_none());
+    assert!(cx.debug_bounds("activity-list").is_some());
+}
+
+/// Every row keeps its one line whatever its task says, and an open one's
+/// output comes before the next row.
+#[gpui_kit::test]
+fn rows_never_overlap(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let chat = t.saved_chat(cx);
+    t.go(&chat, cx);
+    let script = "python3 - <<'EOF'\nimport time\nprint('a')\ntime.sleep(9)\nEOF";
+    let long = "word ".repeat(400);
+    let ended = |id: &str, title: &str, status: &str| TaskInfo {
+        running: false,
+        status: status.into(),
+        ended_ms: crate::session::now_ms(),
+        ..running_task(id, TaskKind::Shell, title)
+    };
+    let mut tasks = vec![
+        running_task("a", TaskKind::Shell, "Lint\nand test"),
+        running_task("b", TaskKind::Shell, script),
+        running_task("c", TaskKind::Agent, &long),
+        running_task("d", TaskKind::Workflow, ""),
+        ended("e", &long, "exit 1"),
+        ended("f", script, "failed: it\ncould not start"),
+        ended("g", script, "killed"),
+        ended("h", &long, "exit 0"),
+    ];
+    for task in &mut tasks {
+        task.command = script.repeat(3);
+        task.agent_type = "general-purpose\nand more".into();
+        task.model = long.clone();
+    }
+    let ids = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    for (width, height) in [(1180., 780.), (720., 480.), (420., 480.)] {
+        for open in [false, true] {
+            cx.simulate_resize(size(px(width), px(height)));
+            t.app.update(cx, |app, cx| {
+                app.sidebar_open = false;
+                app.close_activity(cx);
+                app.activity.tasks = tasks.clone();
+                app.show_activity(None, cx);
+                for id in ids.iter().filter(|_| open) {
+                    app.toggle_task(id, cx);
+                }
+            });
+            t.draw(cx);
+            let list = cx.debug_bounds("activity-list").unwrap();
+            assert!(list.size.height <= crate::composer_stack::max_body(px(height)));
+            let mut rows = Vec::new();
+            for id in ids {
+                let bounds = |what: &str, cx: &mut gpui_kit::VisualTestContext| {
+                    cx.debug_bounds(Box::leak(format!("{what}-{id}").into_boxed_str()))
+                };
+                let Some(row) = bounds("task", cx) else {
+                    // Only these two leave the list, unless they are open.
+                    assert!(!open && ["g", "h"].contains(&id), "{id} {width}");
+                    continue;
+                };
+                assert_eq!(row.size.height, px(32.), "{id} {width}");
+                assert!(row.left() >= list.left() && row.right() <= list.right());
+                let how = bounds("task-how", cx).unwrap();
+                assert!(how.top() >= row.top() && how.bottom() <= row.bottom());
+                assert!(how.right() <= row.right(), "{id} {width}");
+                rows.push(row);
+                let output = bounds("task-output", cx);
+                assert_eq!(output.is_some(), open);
+                if let Some(output) = output {
+                    assert!(output.right() <= list.right(), "{id} {width}");
+                    rows.push(output);
+                }
+            }
+            rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+            for pair in rows.windows(2) {
+                assert!(pair[0].bottom() <= pair[1].top(), "{pair:?} {width}");
+            }
+        }
+    }
+}
+
+/// Tab and Enter open a task and reach its Stop, the list follows the keys,
+/// and they go home when their row leaves it.
+#[gpui_kit::test]
+fn the_keyboard_reaches_every_task(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let chat = t.saved_chat(cx);
+    t.go(&chat, cx);
+    cx.update(|_, cx| crate::bind_keys(cx));
+    cx.simulate_resize(size(px(720.), px(480.)));
+    let kinds = [TaskKind::Shell, TaskKind::Agent, TaskKind::Workflow];
+    t.app.update(cx, |app, cx| {
+        app.activity.tasks = (0..12)
+            .map(|i| running_task(&format!("t{i}"), kinds[i % 3], "Watch"))
+            .collect();
+        app.show_activity(None, cx);
+    });
+    t.draw(cx);
+    let list = cx.debug_bounds("activity-list").unwrap();
+    assert!(cx.debug_bounds("task-t11").unwrap().top() >= list.bottom());
+
+    let on = |cx: &mut gpui_kit::VisualTestContext| {
+        t.draw(cx);
+        t.app
+            .read_with(cx, |app, cx| app.activity_body.read(cx).focused().cloned())
+    };
+    let next = |cx: &mut gpui_kit::VisualTestContext| {
+        cx.update(|window, cx| window.focus_next(cx));
+    };
+    // A press clicks when the key is let go.
+    let press = |key: &'static str, cx: &mut gpui_kit::VisualTestContext| {
+        cx.simulate_keystrokes(key);
+        let keystroke = Keystroke::parse(key).unwrap();
+        cx.simulate_event(KeyUpEvent { keystroke });
+        t.draw(cx);
+    };
+    // Into the list, on its first row.
+    for _ in 0..60 {
+        if on(cx).is_some() {
+            break;
+        }
+        next(cx);
+    }
+    for i in 0..12 {
+        let id = format!("t{i}");
+        // The row, then its Stop, both in sight.
+        for _ in 0..2 {
+            assert_eq!(on(cx).as_ref(), Some(&id));
+            let row = cx
+                .debug_bounds(Box::leak(format!("task-{id}").into_boxed_str()))
+                .unwrap();
+            assert!(
+                row.top() >= list.top() && row.bottom() <= list.bottom(),
+                "{id} is out of sight: {row:?} {list:?}"
+            );
+            next(cx);
+        }
+    }
+    for _ in 0..24 {
+        cx.update(|window, cx| window.focus_prev(cx));
+    }
+    assert_eq!(on(cx).as_deref(), Some("t0"));
+
+    // Enter opens the row that has the keys; the arrows scroll.
+    press("enter", cx);
+    assert!(t.app.read_with(cx, |app, _| app.activity.selected("t0")));
+    let top = cx.debug_bounds("task-t0").unwrap().top();
+    press("down", cx);
+    assert!(cx.debug_bounds("task-t0").unwrap().top() < top);
+    press("up", cx);
+    assert_eq!(cx.debug_bounds("task-t0").unwrap().top(), top);
+    press("enter", cx);
+    assert!(!t.app.read_with(cx, |app, _| app.activity.selected("t0")));
+
+    // Its task ends and leaves the list: the keys go back to the prompt.
+    t.app.update(cx, |app, cx| {
+        app.activity.tasks[0].running = false;
+        cx.notify();
+    });
+    t.draw(cx);
+    t.draw(cx);
+    assert!(cx.debug_bounds("task-t0").is_none());
+    t.app.update_in(cx, |app, window, cx| {
+        assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
+    });
 }
 
 #[gpui_kit::test]

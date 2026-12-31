@@ -10,6 +10,7 @@ use agentex_core::{
 };
 use gpui_kit::{Task, component::input::InputContent};
 
+use crate::activity::Activity;
 use crate::cards::{PendingPermission, PendingQuestions};
 use crate::composer::Attached;
 use crate::transcript::{Item, TranscriptCache};
@@ -98,6 +99,9 @@ pub(crate) struct Conversation {
     /// Waits for its background work to end, while a continuation waits for
     /// this chat (see [`crate::continuation`]).
     pub(crate) background_watch: Option<Task<()>>,
+    /// What the Background tasks card knew of this chat when it was left; the
+    /// open chat's is `AgentexApp::activity`.
+    pub(crate) activity: Activity,
 }
 
 impl Conversation {
@@ -156,6 +160,7 @@ impl Conversation {
             unseen_error: false,
             reclaim_watch: None,
             background_watch: None,
+            activity: Activity::default(),
         }
     }
 
