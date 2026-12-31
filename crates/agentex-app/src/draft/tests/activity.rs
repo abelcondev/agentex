@@ -340,17 +340,63 @@ fn the_keyboard_reaches_every_task(cx: &mut TestAppContext) {
     press("enter", cx);
     assert!(!t.app.read_with(cx, |app, _| app.activity.selected("t0")));
 
-    // Its task ends and leaves the list: the keys go back to the prompt.
-    t.app.update(cx, |app, cx| {
-        app.activity.tasks[0].running = false;
-        cx.notify();
-    });
-    t.draw(cx);
-    t.draw(cx);
+    // Its task ends and leaves the list: the keys go to the next row, and
+    // stay in the card without any.
+    let end = |n: usize, cx: &mut gpui_kit::VisualTestContext| {
+        t.app.update(cx, |app, cx| {
+            for task in &mut app.activity.tasks[..n] {
+                task.running = false;
+            }
+            cx.notify();
+        });
+        t.draw(cx);
+    };
+    end(1, cx);
     assert!(cx.debug_bounds("task-t0").is_none());
+    assert_eq!(on(cx).as_deref(), Some("t1"));
+    end(12, cx);
+    assert_eq!(on(cx), None);
     t.app.update_in(cx, |app, window, cx| {
-        assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
+        assert!(window.focused(cx).is_some());
+        assert!(!app.input.read(cx).focus_handle(cx).is_focused(window));
     });
+
+    // It opens at its top again.
+    t.app.update(cx, |app, cx| {
+        app.close_activity(cx);
+        for task in &mut app.activity.tasks {
+            task.running = true;
+        }
+        app.show_activity(None, cx);
+        app.activity_body.read(cx).scroll_to_end();
+    });
+    t.draw(cx);
+    t.draw(cx);
+    assert!(cx.debug_bounds("task-t0").unwrap().top() < list.top());
+    t.app.update(cx, |app, cx| {
+        app.close_activity(cx);
+        app.show_activity(None, cx);
+    });
+    t.draw(cx);
+    assert!(cx.debug_bounds("task-t0").unwrap().top() >= list.top());
+}
+
+/// A link to a task its session already forgot must not show it running.
+#[gpui_kit::test]
+fn a_link_to_a_forgotten_task_shows_it_ended(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let chat = t.saved_chat(cx);
+    t.go(&chat, cx);
+    let task = running_task("gone", TaskKind::Agent, "Audit");
+    t.app
+        .update(cx, |app, cx| app.show_activity(Some(task), cx));
+    t.draw(cx);
+    assert!(cx.debug_bounds("task-output-gone").is_some());
+    assert!(cx.debug_bounds("task-stop-gone").is_none());
+    assert_eq!(t.app.read_with(cx, |app, _| app.activity.label()), None);
+    t.app.update(cx, |app, cx| app.close_activity(cx));
+    t.draw(cx);
+    assert!(cx.debug_bounds("background-header").is_none());
 }
 
 #[gpui_kit::test]

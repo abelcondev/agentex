@@ -25,6 +25,9 @@ const INDENT: f32 = 18.;
 const SCROLL_STEP: f32 = 48.;
 /// Characters of a title worth laying out: more than any row shows.
 const TITLE_MAX: usize = 400;
+/// The end of an output that an open task shows, in lines and characters.
+const OUTPUT_LINES: usize = 40;
+const OUTPUT_MAX: usize = 8000;
 
 #[derive(Default)]
 pub(super) struct Activity {
@@ -58,46 +61,71 @@ pub(super) struct ActivityBody {
     scroll: ScrollHandle,
     /// The focus of each row, by its task.
     rows: HashMap<String, FocusHandle>,
-    /// The task whose row, or its Stop, has the keys.
-    focused: Option<String>,
+    /// The task whose row, or its Stop, has the keys, and its place.
+    focused: Option<(usize, String)>,
+    /// Holds the keys once the last row leaves.
+    list: FocusHandle,
 }
 
 impl ActivityBody {
     pub(super) fn new(cx: &mut Context<AgentexApp>) -> Entity<Self> {
         let app = cx.weak_entity();
-        cx.new(|_| Self {
+        cx.new(|cx| Self {
             app,
             height: px(0.),
             scroll: ScrollHandle::new(),
             rows: HashMap::new(),
             focused: None,
+            list: cx.focus_handle(),
         })
     }
 
     #[cfg(test)]
     pub(super) fn focused(&self) -> Option<&String> {
-        self.focused.as_ref()
+        self.focused.as_ref().map(|(_, id)| id)
     }
 
     /// Gives each row in `ids` its focus, and scrolls to the one the keys
-    /// moved to.
-    fn follow_focus(&mut self, ids: &[String], window: &Window, cx: &mut Context<Self>) {
+    /// moved to. When the row that has them leaves, they go to the one that
+    /// takes its place, not to the prompt: an Enter there would send it.
+    fn follow_focus(&mut self, ids: &[String], window: &mut Window, cx: &mut Context<Self>) {
+        let left = self.focused.take_if(|(_, id)| {
+            !ids.contains(id)
+                && self
+                    .rows
+                    .get(id)
+                    .is_some_and(|row| row.contains_focused(window, cx))
+        });
         self.rows.retain(|id, _| ids.contains(id));
         for id in ids {
             self.rows
                 .entry(id.clone())
                 .or_insert_with(|| cx.focus_handle().tab_stop(true));
         }
+        if let Some((ix, _)) = left {
+            let next = ids.get(ix).or(ids.last()).map(|id| &self.rows[id]);
+            window.focus(next.unwrap_or(&self.list), cx);
+        }
         let at = ids
             .iter()
             .position(|id| self.rows[id].contains_focused(window, cx));
-        let focused = at.map(|ix| ids[ix].clone());
-        if focused != self.focused {
+        let focused = at.map(|ix| (ix, ids[ix].clone()));
+        let id = |f: &Option<(usize, String)>| f.as_ref().map(|(_, id)| id.clone());
+        if id(&focused) != id(&self.focused) {
             if let Some(ix) = at {
                 self.scroll.scroll_to_item(ix);
             }
-            self.focused = focused;
         }
+        self.focused = focused;
+    }
+
+    #[cfg(test)]
+    pub(super) fn scroll_to_end(&self) {
+        self.scroll.scroll_to_bottom();
+    }
+
+    pub(super) fn scroll_to_top(&self) {
+        self.scroll.set_offset(Point::default());
     }
 
     /// The arrow keys scroll the list, and the output open in it, while one
@@ -131,6 +159,7 @@ impl Render for ActivityBody {
             .max_h(self.height)
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
+            .track_focus(&self.list)
             .on_key_down(cx.listener(Self::scroll_key))
             .px(px(6.))
             .pb_1()
@@ -183,6 +212,25 @@ fn first_line(text: &str) -> Option<String> {
     Some(line.chars().take(TITLE_MAX).collect())
 }
 
+/// `t`, which the session forgot: if it ran, it ended, nobody knows how.
+fn forgotten(mut t: TaskInfo, now: u64) -> TaskInfo {
+    if t.running {
+        t.running = false;
+        t.ended_ms = now;
+        t.status.clear();
+    }
+    t
+}
+
+/// The end of a task's output: its last lines, and not a huge one whole.
+fn output_end(out: &str) -> String {
+    let text = transcript::last_lines(out, OUTPUT_LINES);
+    match text.char_indices().rev().nth(OUTPUT_MAX - 1) {
+        Some((at, _)) if at > 0 => format!("…{}", &text[at..]),
+        _ => text,
+    }
+}
+
 /// Its mark: a turning loader while it runs, else how it ended.
 fn task_mark(t: &TaskInfo, p: &Palette) -> AnyElement {
     let (icon, color) = if t.running {
@@ -191,6 +239,8 @@ fn task_mark(t: &TaskInfo, p: &Palette) -> AnyElement {
         (Lucide::X, p.danger)
     } else if t.stopped() {
         (Lucide::CircleSlash, p.faint)
+    } else if t.status.is_empty() {
+        (Lucide::Minus, p.faint)
     } else {
         (Lucide::Check, p.success)
     };
@@ -291,13 +341,7 @@ impl Activity {
         for t in &self.tasks {
             let failed = t.failed() && !self.dismissed.contains(&t.id);
             if (failed || self.open_tasks.contains(&t.id)) && !tasks.iter().any(|n| n.id == t.id) {
-                let mut t = t.clone();
-                if t.running {
-                    t.running = false;
-                    t.ended_ms = now;
-                    t.status = "stopped".into();
-                }
-                tasks.push(t);
+                tasks.push(forgotten(t.clone(), now));
             }
         }
         for t in tasks.iter().filter(|t| t.running) {
@@ -316,13 +360,17 @@ impl Activity {
         }
     }
 
-    /// The same for the time its conversation wasn't watched.
-    fn dismiss_past(&mut self) {
+    /// The same for the time its conversation wasn't watched. `known` is what
+    /// it had when it was left: the session may have forgotten what ran on.
+    fn dismiss_past(&mut self, mut known: Vec<TaskInfo>) {
+        known.retain(|k| !self.tasks.iter().any(|t| t.id == k.id));
+        known.extend(self.tasks.iter().cloned());
         let past = self
             .tasks
             .iter()
-            .filter(|t| !t.running && !ran_on_since(&self.tasks, t.ended_ms.max(t.started_ms)))
-            .map(|t| t.id.clone());
+            .filter(|t| !t.running && !ran_on_since(&known, t.ended_ms.max(t.started_ms)))
+            .map(|t| t.id.clone())
+            .collect::<Vec<_>>();
         self.dismissed.extend(past);
     }
 
@@ -364,9 +412,10 @@ impl AgentexApp {
         }
         self.activity = std::mem::take(&mut self.conv_mut().activity);
         self.activity.token = self.conv().token;
+        let known = self.activity.tasks.clone();
         let mut changes = self.conv().session.tasks_changes();
         self.refresh_tasks(cx);
-        self.activity.dismiss_past();
+        self.activity.dismiss_past(known);
         self.activity._changes = Some(cx.spawn(async move |this, cx| {
             while changes.changed().await.is_ok() {
                 // Let a burst of changes gather, and take them all.
@@ -384,12 +433,14 @@ impl AgentexApp {
         // One card at a time.
         self.fold_worktrees_card(cx);
         self.activity.open = true;
+        self.activity_body.read(cx).scroll_to_top();
         self.activity.open_tasks.clear();
         self.activity.target = target.as_ref().map(|t| t.id.clone());
         if let Some(t) = target {
             self.activity.open_tasks.insert(t.id.clone());
             // The session may have forgotten it.
             if !self.activity.tasks.iter().any(|o| o.id == t.id) {
+                let t = forgotten(t, session::now_ms());
                 self.activity.tasks.push(t);
             }
         }
@@ -470,8 +521,10 @@ impl AgentexApp {
                 continue;
             }
             let (new, old) = (self.conv().session.task_output(&t.id), old.remove(&t.id));
-            changed |= new.is_some() && new != old;
-            if let Some(out) = new.or(old) {
+            // One that runs again starts with none.
+            let out = if t.running { new } else { new.or(old.clone()) };
+            changed |= out != old;
+            if let Some(out) = out {
                 outputs.insert(t.id.clone(), out);
             }
         }
@@ -627,7 +680,7 @@ impl AgentexApp {
             .get(&t.id)
             .filter(|out| !out.trim().is_empty());
         let text = match out {
-            Some(out) => transcript::last_lines(out, 40),
+            Some(out) => output_end(out),
             // Nothing yet is only true while it runs.
             None if t.running => "Waiting for output…".to_string(),
             None => "No output".to_string(),
@@ -668,7 +721,7 @@ impl AgentexApp {
 
 #[cfg(test)]
 mod tests {
-    use super::{Activity, can_stop, failure, first_line, ran_on_since};
+    use super::{Activity, can_stop, failure, first_line, output_end, ran_on_since};
     use agentex_core::tasks::{TaskInfo, TaskKind, TaskParent};
 
     #[test]
@@ -805,7 +858,9 @@ mod tests {
         // One ends well. The session forgets the other while it runs.
         a.update(vec![task("a", TaskKind::Shell, false, None)], 9000);
         assert_eq!(rows(&a), [("b", 0), ("a", 0)]);
-        assert!(a.tasks[1].stopped() && a.tasks[1].ended_ms == 9000);
+        // Nobody knows how that one ended.
+        let b = &a.tasks[1];
+        assert!(!b.running && b.status.is_empty() && b.ended_ms == 9000);
         a.open_tasks.remove("a");
         assert_eq!(rows(&a), [("b", 0)]);
         a.close();
@@ -855,8 +910,22 @@ mod tests {
         assert!(!ran_on_since(&gap, 2000));
 
         let mut a = listing(vec![failed("bad", 2000, None), at("c", 4000, 0)]);
-        a.dismiss_past();
+        a.dismiss_past(vec![]);
         assert_eq!(rows(&a), [("c", 0)]);
+
+        // What ran in between was forgotten by the session, not by the chat.
+        let mut a = listing(vec![failed("bad", 2000, None), at("c", 4000, 0)]);
+        a.dismiss_past(vec![at("a", 1000, 5000)]);
+        assert_eq!(rows(&a), [("c", 0), ("bad", 0)]);
+    }
+
+    #[test]
+    fn a_huge_line_of_output_is_cut_to_its_end() {
+        assert_eq!(output_end("a\nb\n"), "a\nb");
+        assert_eq!(output_end(&"x".repeat(8000)).len(), 8000);
+        let cut = output_end(&format!("start{}end", "é".repeat(9000)));
+        assert!(cut.starts_with("…é") && cut.ends_with("end"));
+        assert_eq!(cut.chars().count(), 8001);
     }
 
     #[test]
