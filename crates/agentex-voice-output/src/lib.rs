@@ -4,10 +4,12 @@
 //! arrives, without the network. See the crate's `README.md` for how to use it
 //! from the app, the model's terms and what was measured.
 
+mod english;
 mod error;
 mod model;
 mod output;
 mod pocket;
+mod reference;
 mod speaker;
 mod spoken;
 mod text;

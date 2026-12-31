@@ -62,11 +62,21 @@ No method of `Speaker` or `Turn` blocks, so call them from the UI thread. Read `
 
 A sentence is said when it is complete, or at the end of its line: half a sentence comes out with the wrong intonation. So the first audio waits for the first sentence, and an assistant that opens with a short one is heard sooner.
 
-The English model uses native spelling and strips Markdown link targets. The Spanish model reads Spanish prose. Digits, acronyms, paths and identifiers come out as noise if they reach it raw, so `src/spoken.rs` writes them the way they are read aloud:
+References to issues and pull requests are read digit by digit in both languages (`src/reference.rs`), and a long sentence is never cut inside one. The same digit three or more times running is said in twos, because the voices lose count of it.
+
+The English model says amounts and percentages well as they are written, so `src/english.rs` only writes out what it skips or garbles:
 
 | Written | Said |
 |---|---|
-| la PR #514 con 3 commits | la pe erre quinientos catorce con tres commits |
+| PR #514 with 3 commits | PR number five one four with 3 commits |
+| v0.9.0 | version zero point nine point zero |
+| 9:05, 12:00 | nine oh five, twelve o'clock |
+
+The Spanish model reads Spanish prose. Digits, acronyms, paths and identifiers come out as noise if they reach it raw, so `src/spoken.rs` writes them the way they are read aloud:
+
+| Written | Said |
+|---|---|
+| la PR #514 con 3 commits | la pe erre número cinco uno cuatro con tres commits |
 | 33 ms, un 45% menos | treinta y tres milisegundos, un cuarenta y cinco por ciento menos |
 | `src/speaker.rs:42` | speaker punto erre ese, línea cuarenta y dos |
 | `get_user_name()` | get iúser néim |
@@ -109,6 +119,7 @@ Quality was checked by transcribing the audio back with Whisper (small). Spanish
 - "C++" and "C#" in Spanish are transcribed as "C" and "César" with either voice.
 - Sentences of one or two words are a little less steady. They are said together with the next one when it has already arrived.
 - There is one speed. Kyutai also has a 24-layer Spanish model, of higher quality by their account and three times bigger; it is not supported.
+- Four equal digits, as in #5555, can come out as five.
 - Numbers guess the gender of what they count from its ending.
 
 ### Hardware

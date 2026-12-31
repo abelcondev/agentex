@@ -3,6 +3,7 @@
 //! The model is trained on whole sentences, so nothing is said until one is
 //! complete: half a sentence comes out with the wrong intonation.
 
+use crate::reference;
 use crate::spoken::{abbreviation, spoken};
 
 /// Characters without a sentence end after which it is cut anyway.
@@ -59,10 +60,7 @@ fn say(sentences: Vec<String>, english: bool) -> Vec<String> {
         .iter()
         .map(|s| {
             if english {
-                crate::spoken::without_link_targets(s)
-                    .trim()
-                    .trim_start_matches(['#', '>', ' '])
-                    .replace(['*', '`', '[', ']'], "")
+                crate::english::spoken(s)
             } else {
                 spoken(s)
             }
@@ -141,16 +139,18 @@ fn ends_after(before: &str, after: &str) -> Option<bool> {
 }
 
 /// Splits a sentence of more than `max` tokens at its commas, then between
-/// words, into chunks that fit.
+/// words, into chunks that fit. Never inside a reference: the model skips the
+/// one or two digits that would be left on their own.
 pub fn split_long(text: &str, max: usize, tokens: &dyn Fn(&str) -> usize) -> Vec<String> {
     if tokens(text) <= max {
         return vec![text.to_string()];
     }
-    let clauses = text.split_inclusive([',', ';', ':']).flat_map(|clause| {
+    let clauses = whole_numbers(text, &[',', ';', ':']);
+    let clauses = clauses.into_iter().flat_map(|clause| {
         if tokens(clause) <= max {
             vec![clause]
         } else {
-            clause.split_inclusive(' ').collect()
+            whole_numbers(clause, &[' '])
         }
     });
     let mut chunks = vec![String::new()];
@@ -167,6 +167,21 @@ pub fn split_long(text: &str, max: usize, tokens: &dyn Fn(&str) -> usize) -> Vec
         .map(|c| c.trim().to_string())
         .filter(|c| !c.is_empty())
         .collect()
+}
+
+/// `text` cut after each of `marks`, except between the digits of a reference.
+fn whole_numbers<'a>(text: &'a str, marks: &[char]) -> Vec<&'a str> {
+    let mut parts = vec![];
+    let (mut start, mut end) = (0, 0);
+    for part in text.split_inclusive(marks) {
+        end += part.len();
+        if !reference::splits(&text[start..end], &text[end..]) {
+            parts.push(&text[start..end]);
+            start = end;
+        }
+    }
+    parts.extend((start < end).then(|| &text[start..end]));
+    parts
 }
 
 #[cfg(test)]
@@ -325,5 +340,13 @@ mod tests {
             ["uno dos, tres cuatro,", "cinco seis"]
         );
         assert_eq!(split("a b c d e f g h i"), ["a b c d", "e f g h", "i"]);
+        assert_eq!(
+            split("see the fix in number one two seven."),
+            ["see the fix in", "number one two seven."]
+        );
+        assert_eq!(
+            split("está en la número cinco, cinco, cinco, y ya"),
+            ["está en la", "número cinco, cinco, cinco,", "y ya"]
+        );
     }
 }

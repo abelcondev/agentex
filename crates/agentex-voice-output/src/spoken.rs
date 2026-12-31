@@ -6,6 +6,8 @@
 //! numbers become words, acronyms letters, code its words, and the English of
 //! everyday coding is respelled by ear.
 
+use crate::reference::SPANISH;
+
 mod lexicon;
 mod number;
 
@@ -26,6 +28,7 @@ pub fn spoken(sentence: &str) -> String {
     if is_shouted(&sentence) {
         sentence = lowered(&sentence);
     }
+    let sentence = SPANISH.expand(&sentence);
     let mut words: Vec<&str> = sentence.split_whitespace().collect();
     // The marks of a heading or a quote.
     let marks = words
@@ -174,7 +177,8 @@ fn push(out: &mut String, said: &str, pause: Option<char>) {
     }
 }
 
-fn finish(out: &str) -> String {
+/// With a capital and a final mark.
+pub(crate) fn finish(out: &str) -> String {
     let out = out.trim_matches([' ', ',', '-']);
     let mut chars = out.chars();
     let Some(first) = chars.next() else {
@@ -489,6 +493,34 @@ mod tests {
     }
 
     #[test]
+    fn references_are_read_digit_by_digit() {
+        check(&[
+            ("Ya está en #525", "Ya está en número cinco dos cinco."),
+            (
+                "#511 está lista, y el issue número #100 no",
+                "Número cinco uno, uno está lista, y el íschuu número uno cero cero no.",
+            ),
+            ("## #525: hecho", "Número cinco dos cinco: hecho."),
+            (
+                "Mira [la PR #525](https://github.com/o/r/pull/525), **#536** y `#537`.",
+                "Mira la pe erre número cinco dos cinco, número cinco tres seis y número cinco tres siete.",
+            ),
+            (
+                "Van #536/#537 (y o/r#538)",
+                "Van número cinco tres seis, número cinco tres siete y o r número cinco tres ocho.",
+            ),
+            (
+                "FALLA EL DESPLIEGUE DE #514",
+                "Falla el despliegue de número cinco uno cuatro.",
+            ),
+            (
+                "Sale en v0.9.0 a las 12:30 con un 75%",
+                "Sale en uve cero punto nueve punto cero a las doce treinta con un setenta y cinco por ciento.",
+            ),
+        ]);
+    }
+
+    #[test]
     fn numbers_agree_with_what_follows() {
         check(&[
             ("1 test, 21 líneas y 1", "Un test, veintiuna líneas y uno."),
@@ -498,7 +530,7 @@ mod tests {
             ),
             (
                 "La PR #514 arregla el fallo",
-                "La pe erre quinientos catorce arregla el fallo.",
+                "La pe erre número cinco uno cuatro arregla el fallo.",
             ),
             (
                 "Ocupa 1 MB y tarda 21 h.",
