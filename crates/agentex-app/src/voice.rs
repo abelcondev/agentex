@@ -13,15 +13,18 @@
 //! since it writes in a composer they left. Locking the Mac pauses the
 //! conversation until the user resumes it: nobody else should talk to the agent.
 //!
-//! Through speakers, the microphone hears Lola too. Apple's echo canceller
-//! takes her out, but only after hearing her for a few seconds each time the
+//! Through speakers, the microphone hears the replies too. Apple's echo canceller
+//! takes them out, but only after hearing them for a few seconds each time the
 //! microphone opens ([`LEARNING`]); until then the app doesn't listen while
-//! she speaks.
+//! the voice speaks.
 
 mod awake;
 mod language;
 mod lock;
-use agentex_core::{agent::ReplyLanguage as Language, config::VoiceLanguage as Mode};
+use agentex_core::{
+    agent::ReplyLanguage as Language,
+    config::{VoiceLanguage as Mode, VoiceName},
+};
 mod meter;
 use awake::Awake;
 use meter::Meter;
@@ -48,20 +51,20 @@ pub(crate) use models::{Models, State as ModelState, Which};
 use orb::{Look as OrbLook, Orb};
 use prose::Prose;
 
-/// How long the echo canceller has to hear Lola, each time the microphone
+/// How long the echo canceller has to hear the voice, each time the microphone
 /// opens, before what it lets through can be trusted.
 const LEARNING: Duration = Duration::from_secs(3);
-/// Lola is still in the room, and in the sound output's buffer, for this long
-/// after the last of her.
+/// The voice is still in the room, and in the sound output's buffer, for this
+/// long after the last of it.
 const TAIL: Duration = Duration::from_millis(300);
-/// A voice without words after this long is a noise: Lola goes on.
+/// A voice without words after this long is a noise: the reply goes on.
 const WORDLESS: Duration = Duration::from_millis(1200);
-/// How often what Lola and the microphone are doing is looked at.
+/// How often what the voice and the microphone are doing is looked at.
 const BEAT: Duration = Duration::from_millis(50);
 /// Without use for this long, the recognizer's memory is freed.
 const REST: Duration = Duration::from_secs(120);
 
-/// Lola's spoken notices.
+/// The spoken notices, in Spanish.
 const NEEDS_PERMISSION: &str = "\nNecesito tu permiso para seguir. Está en pantalla.\n";
 const HAS_QUESTION: &str = "\nTengo una pregunta. Está en pantalla.\n";
 const HAD_ERROR: &str = "\nHubo un error. Está en pantalla.\n";
@@ -74,24 +77,26 @@ struct Parts {
     speaker: OpenSpeaker,
 }
 
-type Ready = Box<dyn Fn(&Models, Which) -> bool>;
-type OpenSpeaker = Box<dyn Fn(&Models, Language) -> (Speaker, agentex_voice_output::Events)>;
+type Ready = Box<dyn Fn(&Models, Which, VoiceName) -> bool>;
+type OpenSpeaker =
+    Box<dyn Fn(&Models, Language, VoiceName) -> (Speaker, agentex_voice_output::Events)>;
 
 impl Default for Parts {
     fn default() -> Self {
         Self {
-            ready: Box::new(|models, which| models.ready(which)),
+            ready: Box::new(|models, which, voice| models.ready(which, voice)),
             input: Box::new(|models| {
                 VoiceInput::with_parts(
                     Arc::new(EchoCancellingMicrophone),
                     Arc::new(models.hearing.clone()),
                 )
             }),
-            speaker: Box::new(|models, language| {
-                Speaker::new(match language {
-                    Language::English => models.english.clone(),
-                    Language::Spanish => models.speech.clone(),
-                })
+            speaker: Box::new(|models, language, voice| {
+                let which = match language {
+                    Language::English => Which::English,
+                    Language::Spanish => Which::Speech,
+                };
+                Speaker::new(models.reader(which, voice).expect("a model that reads"))
             }),
         }
     }
@@ -119,8 +124,11 @@ pub(crate) struct Voice {
 /// A hands-free conversation with one chat.
 struct Talk {
     meter: Entity<Meter>,
-    /// The voice of the reply being played.
+    /// The language of the reply being played.
     language: Language,
+    /// Who reads it. Another chosen in Settings waits for the next reply, and
+    /// for its files: meanwhile this one goes on.
+    voice: VoiceName,
     /// An ambiguous utterance follows the most recent input, even if queued.
     last_input: Language,
     /// The session id of the chat it belongs to.
@@ -150,9 +158,9 @@ struct Mic {
     session: Listening,
     listening: bool,
     muted: bool,
-    /// Whether it was told that Lola can be heard.
-    over_lola: bool,
-    /// How much of Lola it has heard since it was last turned on.
+    /// Whether it was told that the voice can be heard.
+    over_voice: bool,
+    /// How much of the voice it has heard since it was last turned on.
     learned: Duration,
     /// The beat stays on time while the window is hidden.
     _awake: Awake,
@@ -164,16 +172,16 @@ struct Loud {
     /// What it was last told.
     paused: bool,
     ducked: bool,
-    /// When she was last heard.
+    /// When the voice was last heard.
     heard: Option<Instant>,
     _events: Task<()>,
 }
 
 struct Hearing {
     since: Instant,
-    /// Lola was speaking at some point of it.
+    /// The voice was speaking at some point of it.
     over: bool,
-    /// She was, when it began: she goes on in a low voice, instead of waiting.
+    /// It was, when this began: it goes on in a low voice, instead of waiting.
     ducks: bool,
 }
 
@@ -281,7 +289,7 @@ impl Talk {
         }
     }
 
-    /// Lola says nothing more of this reply.
+    /// Nothing more of this reply is said.
     fn hush(&mut self, why: Silence) {
         self.reply.turn = None;
         self.reply.prose = Prose::default();
@@ -312,14 +320,14 @@ impl Talk {
         self.reply = Reply::default();
     }
 
-    /// Lola is making sound, or is about to.
+    /// The voice is making sound, or is about to.
     fn speaking(&self) -> bool {
         self.loud
             .as_ref()
             .is_some_and(|l| l.speaker.state() == SpeakerState::Speaking)
     }
 
-    /// Whether she can still be heard.
+    /// Whether the voice can still be heard.
     fn audible(&self, now: Instant) -> bool {
         self.speaking()
             || self
@@ -357,7 +365,7 @@ impl Talk {
             if std::mem::replace(&mut mic.muted, muted) != muted {
                 mic.session.mute(muted);
             }
-            if std::mem::replace(&mut mic.over_lola, audible) != audible {
+            if std::mem::replace(&mut mic.over_voice, audible) != audible {
                 mic.session.over_playback(audible);
             }
         }
@@ -414,7 +422,7 @@ impl AgentexApp {
             self.voice_note(why, cx);
             return;
         }
-        let speak = self.config.voice.speak;
+        let (speak, voice) = (self.config.voice.speak, self.config.voice.name);
         if !self.voice_ready(speak, window, cx) {
             return;
         }
@@ -428,6 +436,7 @@ impl AgentexApp {
         self.voice.talk = Some(Talk {
             meter: cx.new(|_| Meter::new(app.clone(), false)),
             language: language::resolve(self.config.voice.language, "", Language::Spanish),
+            voice,
             last_input: language::resolve(self.config.voice.language, "", Language::Spanish),
             chat: conv.session_id.clone(),
             mic: None,
@@ -454,9 +463,11 @@ impl AgentexApp {
         cx.notify();
     }
 
-    fn models_ready(&self, speak: bool, cx: &Context<Self>) -> bool {
+    /// Whether what a conversation needs is here, to be read by `voice` if it
+    /// is to `speak`.
+    fn models_ready(&self, speak: bool, voice: VoiceName, cx: &Context<Self>) -> bool {
         let models = self.voice.models.read(cx);
-        let installed = |which| (self.voice.parts.ready)(models, which);
+        let installed = |which| (self.voice.parts.ready)(models, which, voice);
         installed(Which::Hearing)
             && (!speak
                 || match self.config.voice.language {
@@ -468,7 +479,7 @@ impl AgentexApp {
 
     /// Whether the models are here; opens Settings › Voice when they aren't.
     fn voice_ready(&mut self, speak: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let ready = self.models_ready(speak, cx);
+        let ready = self.models_ready(speak, self.config.voice.name, cx);
         if !ready {
             self.toggle_settings(window, cx);
             if let Some(view) = &self.settings {
@@ -536,7 +547,7 @@ impl AgentexApp {
         }
     }
 
-    /// A click on the orb: quiets Lola, or ends a pause.
+    /// A click on the orb: quiets the voice, or ends a pause.
     fn orb_clicked(&mut self, cx: &mut Context<Self>) {
         let Some(talk) = &mut self.voice.talk else {
             return;
@@ -549,7 +560,7 @@ impl AgentexApp {
         }
     }
 
-    /// Lola says nothing more of the open chat's reply: the user stopped it.
+    /// Nothing more of the open chat's reply is said: the user stopped it.
     pub(crate) fn hush_voice(&mut self) {
         if self.talking_here()
             && let Some(talk) = &mut self.voice.talk
@@ -561,7 +572,10 @@ impl AgentexApp {
     /// Settings › Voice changed.
     pub(crate) fn set_voice(&mut self, voice: agentex_core::config::Voice, cx: &mut Context<Self>) {
         self.config.voice = voice;
-        if self.voice.talk.is_some() && !self.models_ready(self.config.voice.speak, cx) {
+        // A new voice waits for the next reply: what counts is the one in use.
+        if let Some(voice) = self.voice.talk.as_ref().map(|t| t.voice)
+            && !self.models_ready(self.config.voice.speak, voice, cx)
+        {
             self.end_talk(cx);
             self.voice_note("Conversation ended. Download the selected voices in Settings › Voice to start again.",cx);
             return;
@@ -700,10 +714,27 @@ impl AgentexApp {
         self.settle_voice(cx);
     }
 
+    /// Between replies, the voice chosen in Settings takes over from the one in
+    /// use, once its files are here.
+    fn change_voice(&mut self, cx: &mut Context<Self>) {
+        let chosen = self.config.voice.name;
+        let Some(talk) = &self.voice.talk else { return };
+        if talk.voice == chosen || !self.models_ready(true, chosen, cx) {
+            return;
+        }
+        let Some(talk) = &mut self.voice.talk else {
+            return;
+        };
+        talk.voice = chosen;
+        if talk.loud.take().is_some() {
+            self.open_speaker(cx);
+        }
+    }
+
     fn open_speaker(&mut self, cx: &mut Context<Self>) {
         let Some(talk) = &self.voice.talk else { return };
         let (speaker, mut events) =
-            (self.voice.parts.speaker)(self.voice.models.read(cx), talk.language);
+            (self.voice.parts.speaker)(self.voice.models.read(cx), talk.language, talk.voice);
         speaker.prepare();
         let task = cx.spawn(async move |this, cx| {
             while let Some(event) = events.next().await {
@@ -747,7 +778,7 @@ impl AgentexApp {
                     session,
                     listening: false,
                     muted: false,
-                    over_lola: false,
+                    over_voice: false,
                     learned: Duration::ZERO,
                     _awake: Awake::new(),
                     _events: events,
@@ -889,12 +920,21 @@ impl AgentexApp {
         let Some(conv) = self.conversations.get(&token) else {
             return;
         };
-        let Some(talk) = self
+        if self
             .voice
             .talk
-            .as_mut()
-            .filter(|t| t.chat == conv.session_id)
-        else {
+            .as_ref()
+            .is_none_or(|t| t.chat != conv.session_id)
+        {
+            return;
+        }
+        if matches!(
+            ev,
+            AgentEvent::TurnStarted | AgentEvent::FollowupSent { .. }
+        ) {
+            self.change_voice(cx);
+        }
+        let Some(talk) = &mut self.voice.talk else {
             return;
         };
         if let AgentEvent::FollowupSent {
@@ -1237,9 +1277,9 @@ fn is_dictation_key(key: &Keystroke) -> bool {
 }
 
 impl Talk {
-    /// Whether `text`, heard while Lola spoke, is what she was saying: the
-    /// canceller let some of her through. A last resort, so only for several
-    /// words in a row: the user may well repeat one of hers.
+    /// Whether `text`, heard while the voice spoke, is what it was saying: the
+    /// canceller let some of it through. A last resort, so only for several
+    /// words in a row: the user may well repeat one of its.
     fn is_echo(&self, text: &str) -> bool {
         self.hearing.as_ref().is_some_and(|h| h.over) && repeats(text, &self.reply.text)
     }

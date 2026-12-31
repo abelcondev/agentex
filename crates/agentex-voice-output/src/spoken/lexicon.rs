@@ -1,6 +1,7 @@
 //! How the English of everyday coding is spelled so that a Spanish voice says
 //! it right. An entry earns its place by a test: a speech recognizer listening
-//! to Lola understood this spelling, and not the original.
+//! to Lola understood this spelling, and not the original. George was checked
+//! with the same spellings and needs none of his own.
 
 /// In lower case and in singular; each word of "pull request" on its own.
 #[rustfmt::skip]

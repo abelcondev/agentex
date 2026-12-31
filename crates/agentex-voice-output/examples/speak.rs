@@ -6,8 +6,12 @@
 //! cargo run --release -p agentex-voice-output --example speak -- MODEL_DIR wav out "Hola." "Otra."
 //! cargo run --release -p agentex-voice-output --example speak -- MODEL_DIR bench
 //! ```
+//!
+//! `--english` and `--george`, before the folder, choose the model and the voice.
 
-use agentex_voice_output::{ATTRIBUTION, DOWNLOAD_BYTES, Event, Model, SAMPLE_RATE, Speaker};
+use agentex_voice_output::{
+    ATTRIBUTION, EN_ATTRIBUTION, Event, GEORGE_ATTRIBUTION, Model, SAMPLE_RATE, Speaker, VoiceName,
+};
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use std::time::Instant;
@@ -25,25 +29,33 @@ const ROUNDS: usize = 5;
 async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let english = args.first() == Some(&"--english");
-    let [dir, command, rest @ ..] = &args[usize::from(english)..] else {
-        bail!("usage: speak [--english] MODEL_DIR install | say TEXT… | wav PREFIX TEXT… | bench");
+    let mut args = &args[..];
+    let (mut english, mut george) = (false, false);
+    while let [flag @ ("--english" | "--george"), rest @ ..] = args {
+        english |= *flag == "--english";
+        george |= *flag == "--george";
+        args = rest;
+    }
+    let [dir, command, rest @ ..] = args else {
+        bail!(
+            "usage: speak [--english] [--george] MODEL_DIR install | say TEXT… | wav PREFIX TEXT… | bench"
+        );
     };
-    let (model, credit, bytes) = if english {
-        (
-            Model::english(dir),
-            agentex_voice_output::EN_ATTRIBUTION,
-            agentex_voice_output::EN_DOWNLOAD_BYTES,
-        )
+    let (mut model, mut credit) = if english {
+        (Model::english(dir), EN_ATTRIBUTION)
     } else {
-        (Model::new(dir), ATTRIBUTION, DOWNLOAD_BYTES)
+        (Model::new(dir), ATTRIBUTION)
     };
+    if george {
+        model = model.with_voice(VoiceName::George);
+        credit = GEORGE_ATTRIBUTION;
+    }
     match *command {
         "install" => {
             println!("{credit}");
             let shown = std::cell::Cell::new(0);
-            let progress = |done: u64| {
-                let percent = done * 100 / bytes;
+            let progress = |done: u64, total: u64| {
+                let percent = done * 100 / total;
                 if percent >= shown.get() + 10 {
                     shown.set(percent);
                     println!("{percent}%");

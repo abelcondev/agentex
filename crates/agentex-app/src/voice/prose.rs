@@ -2,7 +2,7 @@
 //! and raw HTML stay on screen, where they can be read.
 
 /// Said in place of what is only shown, the first time in a run of prose.
-/// Lola speaks Spanish.
+/// This is the Spanish one.
 const SHOWN: &str = "Te lo dejo en pantalla.";
 
 /// Takes a reply in Markdown as it arrives and gives back what to say.

@@ -12,10 +12,13 @@ use std::time::Duration;
 /// account or terms gate. Pinned, so an install is reproducible.
 const SOURCE: &str = "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning/resolve/0fc18535ef60b43603130f82832a2b6dbbe6b04b/languages";
 
-/// The credit the model's license (CC BY 4.0) asks for. Show it in
+/// The credits the licenses of the model and the voices ask for. Show them in
 /// Settings › About › Acknowledgments.
 pub const ATTRIBUTION: &str =
     "Pocket TTS by Kyutai, CC BY 4.0. Voice: Lola, from Mozilla Common Voice (CC0).";
+pub const EN_ATTRIBUTION: &str = "Pocket TTS by Kyutai, CC BY 4.0. Voice: Alba MacKenna.";
+/// George's, for both languages: it goes with the two above.
+pub const GEORGE_ATTRIBUTION: &str = "Voice: George, speaker p315 of the CSTR VCTK Corpus, University of Edinburgh, CC BY 4.0. Enhanced by Kyutai.";
 
 /// Untouched for this long, a partial file has nobody writing it.
 const LEFTOVER: Duration = Duration::from_secs(10 * 60);
@@ -46,10 +49,12 @@ const VOICE: File = File {
     size: 5_457_720,
     sha256: "967b8f08639345ff5ad1a912a5542fe421518c3f80b87d52078c6726348ab1e7",
 };
-const FILES: [&File; 3] = [&WEIGHTS, &TOKENIZER, &VOICE];
-
-/// Bytes [`Model::install`] downloads into an empty folder.
-pub const DOWNLOAD_BYTES: u64 = WEIGHTS.size + TOKENIZER.size + VOICE.size;
+const GEORGE: File = File {
+    source: "embeddings/george.safetensors",
+    name: "george.safetensors",
+    size: 5_900_088,
+    sha256: "8b5557373a1089c736b417871d64562b113a71d132b0b831c98cf4f0a391f4ce",
+};
 
 const EN_WEIGHTS: File = File {
     source: "model.safetensors",
@@ -69,38 +74,80 @@ const EN_VOICE: File = File {
     size: 6_244_152,
     sha256: "5850f417028fb2bf6de31e5e395e56ee7a21ac0e52ef31aebd4a6a2847d72e9c",
 };
-const EN_FILES: [&File; 3] = [&EN_WEIGHTS, &EN_TOKENIZER, &EN_VOICE];
+const EN_GEORGE: File = File {
+    source: "embeddings/george.safetensors",
+    name: "george.safetensors",
+    size: 5_900_088,
+    sha256: "566330f66e20f95efd4fbea1e399e26dd84cf8e3ab1606e0114604e473dbc9fd",
+};
 
-/// Bytes [`Model::install`] downloads into an empty folder.
-pub const EN_DOWNLOAD_BYTES: u64 = EN_WEIGHTS.size + EN_TOKENIZER.size + EN_VOICE.size;
+/// Who reads. The model is the same for all: only a small file changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum VoiceName {
+    /// The language's own voice: Lola in Spanish, Alba in English.
+    #[default]
+    Native,
+    /// The same man in both languages.
+    George,
+}
 
-pub const EN_ATTRIBUTION: &str = "Pocket TTS by Kyutai, CC BY 4.0. Voice: Alba MacKenna.";
-
-/// One native model and its matching voice.
+/// The model of one language, and the voice it reads with.
 #[derive(Debug, Clone)]
 pub struct Model {
     dir: PathBuf,
     pub(crate) english: bool,
+    voice: VoiceName,
 }
 
 impl Model {
-    /// The model in `dir`, which doesn't need to exist yet.
+    /// The Spanish model in `dir`, which doesn't need to exist yet.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         Self {
             dir: dir.into(),
             english: false,
+            voice: VoiceName::Native,
         }
     }
 
     pub fn english(dir: impl Into<PathBuf>) -> Self {
         Self {
-            dir: dir.into(),
             english: true,
+            ..Self::new(dir)
         }
     }
 
+    /// The same model, in the same folder, read by `voice`.
+    pub fn with_voice(self, voice: VoiceName) -> Self {
+        Self { voice, ..self }
+    }
+
     fn files(&self) -> [&'static File; 3] {
-        if self.english { EN_FILES } else { FILES }
+        if self.english {
+            [&EN_WEIGHTS, &EN_TOKENIZER, self.voice_file()]
+        } else {
+            [&WEIGHTS, &TOKENIZER, self.voice_file()]
+        }
+    }
+
+    fn voice_file(&self) -> &'static File {
+        match (self.voice, self.english) {
+            (VoiceName::Native, false) => &VOICE,
+            (VoiceName::Native, true) => &EN_VOICE,
+            (VoiceName::George, false) => &GEORGE,
+            (VoiceName::George, true) => &EN_GEORGE,
+        }
+    }
+
+    /// What the model and its voice take on disk.
+    pub fn bytes(&self) -> u64 {
+        self.files().iter().map(|f| f.size).sum()
+    }
+
+    /// What is left to download of them, by size: with another voice already
+    /// here, only the voice's file. Cheap enough to ask while drawing.
+    pub fn missing_bytes(&self) -> u64 {
+        let missing = |f: &&&File| !has_size(&self.dir.join(f.name), f.size);
+        self.files().iter().filter(missing).map(|f| f.size).sum()
     }
 
     pub fn dir(&self) -> &Path {
@@ -110,17 +157,16 @@ impl Model {
     /// Whether every file is here, by size: cheap enough to ask while drawing.
     /// [`install`](Self::install) is what checks their contents.
     pub fn is_installed(&self) -> bool {
-        self.files()
-            .iter()
-            .all(|f| has_size(&self.dir.join(f.name), f.size))
+        self.missing_bytes() == 0
     }
 
     /// Downloads what is missing or damaged, calling `progress` with the bytes
-    /// ready so far, out of [`DOWNLOAD_BYTES`]. Needs a tokio runtime.
+    /// downloaded so far and how many there are to download. Needs a tokio
+    /// runtime.
     ///
     /// Each file only takes its place once its SHA-256 matches, so dropping
     /// the future cancels cleanly.
-    pub async fn install(&self, progress: impl Fn(u64)) -> Result<()> {
+    pub async fn install(&self, progress: impl Fn(u64, u64)) -> Result<()> {
         let language = if self.english { "english" } else { "spanish" };
         self.install_from(&format!("{SOURCE}/{language}"), &self.files(), progress)
             .await
@@ -130,7 +176,7 @@ impl Model {
         &self,
         source: &str,
         files: &[&File],
-        progress: impl Fn(u64),
+        progress: impl Fn(u64, u64),
     ) -> Result<()> {
         std::fs::create_dir_all(&self.dir).map_err(failed)?;
         remove_leftovers(&self.dir);
@@ -140,14 +186,18 @@ impl Model {
             .read_timeout(Duration::from_secs(60))
             .build()
             .map_err(failed)?;
-        let mut done = 0;
+        let mut needed = vec![];
         for file in files {
             if !self.is_intact(file).await {
-                self.fetch(&client, source, file, |got| progress(done + got))
-                    .await?;
+                needed.push(*file);
             }
+        }
+        let total = needed.iter().map(|f| f.size).sum();
+        let mut done = 0;
+        for file in needed {
+            self.fetch(&client, source, file, |got| progress(done + got, total))
+                .await?;
             done += file.size;
-            progress(done);
         }
         Ok(())
     }
@@ -210,7 +260,7 @@ impl Model {
     }
 
     pub(crate) fn voice(&self) -> PathBuf {
-        self.dir.join(self.files()[2].name)
+        self.dir.join(self.voice_file().name)
     }
 }
 
@@ -337,21 +387,27 @@ mod tests {
         let (url, asked) = serve("hello").await;
         let model = Model::new(temp("install"));
         let seen = Mutex::new(vec![]);
-        let progress = |n| seen.lock().unwrap().push(n);
+        let progress = |done, total| seen.lock().unwrap().push((done, total));
         model.install_from(&url, &[&HELLO], progress).await.unwrap();
         assert_eq!(
             std::fs::read(model.dir().join("hello.txt")).unwrap(),
             b"hello"
         );
         assert_eq!(names(model.dir()), ["hello.txt"]);
-        assert_eq!(seen.lock().unwrap().last(), Some(&5));
+        assert_eq!(seen.lock().unwrap().last(), Some(&(5, 5)));
 
-        model.install_from(&url, &[&HELLO], |_| {}).await.unwrap();
+        model
+            .install_from(&url, &[&HELLO], |_, _| {})
+            .await
+            .unwrap();
         assert_eq!(asked.lock().unwrap().as_slice(), ["/sub/hello.txt"]);
 
         // The right size with the wrong contents: only the hash can tell.
         std::fs::write(model.dir().join("hello.txt"), "jello").unwrap();
-        model.install_from(&url, &[&HELLO], |_| {}).await.unwrap();
+        model
+            .install_from(&url, &[&HELLO], |_, _| {})
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read(model.dir().join("hello.txt")).unwrap(),
             b"hello"
@@ -365,7 +421,7 @@ mod tests {
             let (url, _) = serve(body).await;
             let model = Model::new(temp("damaged"));
             let error = model
-                .install_from(&url, &[&HELLO], |_| {})
+                .install_from(&url, &[&HELLO], |_, _| {})
                 .await
                 .unwrap_err();
             assert!(matches!(error, Error::Download(_)), "{error}");
@@ -384,7 +440,10 @@ mod tests {
         old.set_modified(std::time::SystemTime::now() - 2 * LEFTOVER)
             .unwrap();
         std::fs::write(model.dir().join(".hello.txt.2-0.part"), "hel").unwrap();
-        model.install_from(&url, &[&HELLO], |_| {}).await.unwrap();
+        model
+            .install_from(&url, &[&HELLO], |_, _| {})
+            .await
+            .unwrap();
         let mut left = names(model.dir());
         left.sort();
         assert_eq!(left, [".hello.txt.2-0.part", "hello.txt"]);
@@ -393,6 +452,78 @@ mod tests {
 
     #[test]
     fn an_empty_folder_is_not_installed() {
-        assert!(!Model::new(temp("none")).is_installed());
+        let model = Model::new(temp("none"));
+        assert!(!model.is_installed());
+        assert_eq!(model.missing_bytes(), model.bytes());
+    }
+
+    /// Files of the right size, as [`Model::is_installed`] sees them.
+    fn put(model: &Model, files: &[&File]) {
+        std::fs::create_dir_all(model.dir()).unwrap();
+        for file in files {
+            let out = std::fs::File::create(model.dir().join(file.name)).unwrap();
+            out.set_len(file.size).unwrap();
+        }
+    }
+
+    #[test]
+    fn each_voice_needs_its_own_file_and_shares_the_rest() {
+        for (model, native, native_file) in [
+            (Model::new(temp("es")), "lola", &VOICE),
+            (Model::english(temp("en")), "alba", &EN_VOICE),
+        ] {
+            let george = model.clone().with_voice(VoiceName::George);
+            assert_eq!(
+                model.voice(),
+                model.dir().join(format!("{native}.safetensors"))
+            );
+            assert_eq!(george.voice(), model.dir().join("george.safetensors"));
+
+            // An install from before there was a choice.
+            put(&model, &model.files());
+            assert!(model.is_installed() && !george.is_installed());
+            assert_eq!(george.missing_bytes(), 5_900_088);
+
+            // Both stay, so going back and forth needs nothing.
+            put(&george, &[george.voice_file()]);
+            assert!(model.is_installed() && george.is_installed());
+
+            // And the other way round.
+            std::fs::remove_file(model.voice()).unwrap();
+            assert!(!model.is_installed() && george.is_installed());
+            assert_eq!(model.missing_bytes(), native_file.size);
+            std::fs::remove_dir_all(model.dir()).unwrap();
+        }
+        assert_ne!(GEORGE.sha256, EN_GEORGE.sha256);
+    }
+
+    #[tokio::test]
+    async fn only_what_is_missing_is_downloaded_and_counted() {
+        const OTHER: File = File {
+            source: "sub/other.txt",
+            name: "other.txt",
+            ..HELLO
+        };
+        let (url, asked) = serve("hello").await;
+        let model = Model::new(temp("voice-only"));
+        model
+            .install_from(&url, &[&HELLO], |_, _| {})
+            .await
+            .unwrap();
+        let seen = Mutex::new(vec![]);
+        let progress = |done, total| seen.lock().unwrap().push((done, total));
+        model
+            .install_from(&url, &[&HELLO, &OTHER], progress)
+            .await
+            .unwrap();
+        assert_eq!(
+            asked.lock().unwrap().as_slice(),
+            ["/sub/hello.txt", "/sub/other.txt"]
+        );
+        assert_eq!(seen.lock().unwrap().last(), Some(&(5, 5)));
+        let mut here = names(model.dir());
+        here.sort();
+        assert_eq!(here, ["hello.txt", "other.txt"]);
+        std::fs::remove_dir_all(model.dir()).unwrap();
     }
 }

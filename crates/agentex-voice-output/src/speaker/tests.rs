@@ -521,7 +521,7 @@ fn the_default_output_plays_a_turn_in_real_time() {
     }
 }
 
-/// Lola, a thousand times quieter.
+/// The model, a thousand times quieter.
 #[cfg(target_os = "macos")]
 struct Quiet(Pocket);
 
