@@ -53,6 +53,7 @@ pub enum Section {
     Voice,
     Appearance,
     About,
+    Acknowledgments,
 }
 
 /// The groups the sections are listed under in the sidebar.
@@ -112,6 +113,7 @@ impl Section {
             Section::Voice => "Voice",
             Section::Appearance => "Appearance",
             Section::About => "About",
+            Section::Acknowledgments => "Acknowledgments",
         }
     }
 
@@ -128,7 +130,7 @@ impl Section {
             Section::Notifications => Lucide::Bell,
             Section::Voice => Lucide::AudioLines,
             Section::Appearance => Lucide::Palette,
-            Section::About => Lucide::Info,
+            Section::About | Section::Acknowledgments => Lucide::Info,
         })
     }
 
@@ -155,10 +157,9 @@ impl Section {
             Section::Notifications => {
                 "Sounds for tasks that finish, fail or need your approval while you look elsewhere."
             }
-            Section::Voice => {
-                "Dictate, or talk with a chat. Your voice is recognized and replies are spoken on this Mac; nothing you say leaves it as audio."
-            }
+            Section::Voice => "Speech recognition and playback run on this Mac. Audio stays here.",
             Section::Appearance => "How agentex looks.",
+            Section::Acknowledgments => "Voice downloads and their licenses.",
             Section::About => "The version you run, and updates from agentex's GitHub releases.",
         }
     }
@@ -629,9 +630,18 @@ impl SettingsView {
                     )
                     .children(group.sections().iter().map(|s| {
                         let s = *s;
-                        let selected = s == self.section;
+                        let selected = s == self.section
+                            || (s == Section::About && self.section == Section::Acknowledgments);
                         h_flex()
                             .id(("settings-section", s as usize))
+                            .when(s == Section::About, |d| {
+                                d.debug_selector(|| "settings-about".into())
+                                    .focusable()
+                                    .tab_stop(true)
+                                    .role(accesskit::Role::Button)
+                                    .aria_label(s.label())
+                                    .focus_visible(|d| d.border_1().border_color(p.ink))
+                            })
                             .w_full()
                             .h(style::ROW_HEIGHT)
                             .pl(px(8.))
@@ -1641,36 +1651,15 @@ impl SettingsView {
 
     fn render_voice(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
         const SILENCES: [(u64, &str); 4] = [
-            (600, "Short (0.6 s)"),
-            (1000, "Normal (1 s)"),
-            (1500, "Long (1.5 s)"),
-            (2500, "Very long (2.5 s)"),
+            (600, "0.6 seconds"),
+            (1000, "1 second"),
+            (1500, "1.5 seconds"),
+            (2500, "2.5 seconds"),
         ];
         let models = card(p)
-            .child(self.render_voice_model(
-                Which::Hearing,
-                0,
-                "Speech recognition",
-                "Parakeet, for dictation and conversations.",
-                p,
-                cx,
-            ))
-            .child(self.render_voice_model(
-                Which::Speech,
-                1,
-                "Lola",
-                "The Spanish voice that reads replies aloud.",
-                p,
-                cx,
-            ))
-            .child(self.render_voice_model(
-                Which::English,
-                2,
-                "Alba",
-                "The English voice that reads replies aloud.",
-                p,
-                cx,
-            ));
+            .child(self.render_voice_model(Which::Hearing, 0, p, cx))
+            .child(self.render_voice_model(Which::Speech, 1, p, cx))
+            .child(self.render_voice_model(Which::English, 2, p, cx));
         let current = self.voice.end_silence().as_millis() as u64;
         let label = SILENCES
             .iter()
@@ -1679,23 +1668,23 @@ impl SettingsView {
         let this = cx.entity().downgrade();
         use config::VoiceLanguage::{Auto, English, Spanish};
         let languages = [
-            (Auto, "Automático"),
-            (Spanish, "Español"),
-            (English, "Inglés"),
+            (Auto, "Automatic"),
+            (Spanish, "Spanish"),
+            (English, "English"),
         ];
         let selected = self.voice.language;
+        let language_label = languages
+            .iter()
+            .find(|(lang, _)| *lang == selected)
+            .unwrap()
+            .1;
         let owner = this.clone();
         let language_menu = Button::new("voice-language")
             .outline()
             .small()
             .w(px(148.))
-            .label(
-                languages
-                    .iter()
-                    .find(|(lang, _)| *lang == selected)
-                    .unwrap()
-                    .1,
-            )
+            .label(language_label)
+            .accessibility_label(format!("Conversation language, {language_label}"))
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu.min_w(px(180.));
@@ -1724,7 +1713,7 @@ impl SettingsView {
                 row("voice-language-row", 0, p)
                     .child(setting(
                         "Conversation language",
-                        "Automatic follows each spoken turn and needs both voices for playback. Dictation keeps your words.",
+                        "Automatic follows your speech and needs both voices for playback.",
                         p,
                     ))
                     .child(language_menu),
@@ -1733,11 +1722,12 @@ impl SettingsView {
                 row("voice-speak-row", 1, p)
                     .child(setting(
                         "Read replies aloud",
-                        "In a conversation. Code, diffs and logs stay on screen.",
+                        "Code, diffs and logs stay on screen.",
                         p,
                     ))
                     .child(
                         Switch::new("voice-speak")
+                            .accessibility_label("Read replies aloud")
                             .checked(self.voice.speak)
                             .small()
                             .on_click(cx.listener(|this, on: &bool, _, cx| {
@@ -1751,13 +1741,10 @@ impl SettingsView {
             )
             .child(
                 row("voice-silence-row", 2, p)
-                    .child(setting(
-                        "Silence that sends",
-                        "How long you stop talking before what you said goes to the agent.",
-                        p,
-                    ))
+                    .child(div().flex_1().text_sm().child("Pause before sending"))
                     .child(
                         Button::new("voice-silence")
+                            .accessibility_label(format!("Pause before sending, {label}"))
                             .outline()
                             .small()
                             .w(px(148.))
@@ -1790,21 +1777,15 @@ impl SettingsView {
             .child(models)
             .child(options)
             .child(div().text_xs().text_color(p.muted).child(
-                "Click the microphone to dictate. Stop keeps the text, X restores the draft. You can also hold ⌃⇧D. ⌃⇧V starts and ends a conversation. \
-                 It hears everyone near the microphone and sends what they say: pause it when you talk to someone else. \
-                 If other voices get in, choose Voice Isolation in Control Center › Mic Mode.",
+                "Conversations automatically send nearby speech as text to the agent. Pause before talking to someone else. To reduce background voices, use Voice Isolation in Control Center › Mic Mode.",
             ))
             .into_any_element()
     }
 
-    /// One of the voice models: what it is, its credit, and what can be done
-    /// with it now.
     fn render_voice_model(
         &self,
         which: Which,
         ix: usize,
-        title: &'static str,
-        hint: &'static str,
         p: &Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1812,10 +1793,10 @@ impl SettingsView {
         let total = update::megabytes(models.bytes(which));
         let state = models.state(which);
         let error = models.error(which);
-        let credit = models.credit(which);
+        let title = which.label();
         let (status, label) = match &state {
-            ModelState::Ready => (format!("Downloaded, {total}."), "Remove"),
-            ModelState::Missing { kept: 0 } => (format!("{total} to download."), "Download"),
+            ModelState::Ready => (format!("Installed · {total}"), "Remove"),
+            ModelState::Missing { kept: 0 } => (format!("{total} to download"), "Download"),
             ModelState::Missing { kept } => (
                 format!("{} of {total} downloaded.", update::megabytes(*kept)),
                 "Resume",
@@ -1826,13 +1807,15 @@ impl SettingsView {
             ),
             ModelState::Verifying => ("Checking the download…".into(), "Cancel"),
         };
+        let label = if error.is_some() && label == "Download" {
+            "Try again"
+        } else {
+            label
+        };
         let button = Button::new(("voice-model", ix))
             .small()
-            .label(if error.is_some() && label == "Download" {
-                "Try again"
-            } else {
-                label
-            })
+            .label(label)
+            .accessibility_label(format!("{label} · {title}, {status}"))
             .map(|b| match state {
                 ModelState::Missing { .. } => b.primary(),
                 _ => b.outline(),
@@ -1862,14 +1845,8 @@ impl SettingsView {
                     .min_w_0()
                     .gap(px(2.))
                     .child(div().text_sm().child(title))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(format!("{hint} {status}")),
-                    )
-                    .children(error.map(|e| div().text_xs().text_color(p.danger).child(e)))
-                    .child(div().text_xs().text_color(p.faint).child(credit)),
+                    .child(div().text_xs().text_color(p.muted).child(status))
+                    .children(error.map(|e| div().text_xs().text_color(p.danger).child(e))),
             )
             .child(button)
             .into_any_element()
@@ -2069,7 +2046,85 @@ impl SettingsView {
                     .small()
                     .on_click(cx.listener(|this, on: &bool, _, cx| this.set_auto_update(*on, cx))),
             );
-        card(p).child(version).child(auto_row).into_any_element()
+        v_flex()
+            .gap_4()
+            .child(card(p).child(version).child(auto_row))
+            .child(h_flex().child(self.credits_link(cx)))
+            .into_any_element()
+    }
+
+    fn credits_link(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().debug_selector(|| "voice-credits".into()).child(
+            Button::new("voice-credits")
+                .small()
+                .link()
+                .label(Section::Acknowledgments.label())
+                .accessibility_label("Acknowledgments for voice downloads")
+                .on_click(cx.listener(|this, _, _, cx| this.show(Section::Acknowledgments, cx))),
+        )
+    }
+
+    fn render_acknowledgments(&self, p: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let models = self.voice_models.read(cx);
+        let link = |label: &'static str, url: &'static str| {
+            Button::new(label)
+                .small()
+                .link()
+                .label(label)
+                .on_click(move |_, _, cx| cx.open_url(url))
+        };
+        let credit = |which: Which| setting(which.label(), models.credit(which), p);
+        let note = |text: &'static str| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(p.muted)
+                .child(text)
+        };
+        let recognition = card(p)
+            .child(row("recognition-credit", 0, p)
+                .child(credit(Which::Hearing))
+                .child(link("NVIDIA", "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3")))
+            .child(row("conversion-credit", 1, p)
+                .child(note("handy-computer repackaged and quantized the weights (Q8_0) for transcribe.cpp without retraining."))
+                .child(link("Conversion notice", "https://huggingface.co/handy-computer/parakeet-tdt-0.6b-v3-gguf/blob/d8d8c32cb2017c57e5307767343e97870f8a7f53/NOTICE")));
+        let playback = card(p)
+            .child(
+                row("spanish-credit", 0, p)
+                    .child(credit(Which::Speech))
+                    .child(link(
+                        "CC0",
+                        "https://creativecommons.org/publicdomain/zero/1.0/",
+                    )),
+            )
+            .child(
+                row("english-credit", 1, p)
+                    .child(credit(Which::English))
+                    .child(link(
+                        "Voice credits",
+                        "https://huggingface.co/kyutai/tts-voices",
+                    )),
+            )
+            .child(
+                row("speech-credit", 2, p)
+                    .child(note(
+                        "Kyutai prohibits unauthorized impersonation, deception and harmful use.",
+                    ))
+                    .child(link(
+                        "Pocket TTS",
+                        "https://huggingface.co/kyutai/pocket-tts-without-voice-cloning",
+                    )),
+            );
+        v_flex().gap_4()
+            .child(recognition)
+            .child(playback)
+            .child(h_flex().gap_2()
+                .child(div().flex_1().min_w_0().text_sm().child("Models are downloaded without further changes and provided without warranty."))
+                .child(link("CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/")))
+            .child(h_flex().child(Button::new("back-to-about").outline().small().label("Back to About")
+                .on_click(cx.listener(|this, _, _, cx| this.show(Section::About, cx)))))
+            .into_any_element()
     }
 }
 
@@ -2091,6 +2146,7 @@ impl Render for SettingsView {
             Section::Voice => self.render_voice(&p, cx),
             Section::Appearance => self.render_appearance(&p, cx),
             Section::About => self.render_about(&p, cx),
+            Section::Acknowledgments => self.render_acknowledgments(&p, cx),
         };
         let scope = section.scope_in_header().then(|| {
             div()

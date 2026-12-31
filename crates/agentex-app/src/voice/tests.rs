@@ -959,3 +959,23 @@ fn recovering_another_draft_detaches_the_previous_recording(cx: &mut TestAppCont
     });
     assert_eq!(r.composer(cx), "recovered");
 }
+
+#[gpui_kit::test]
+fn voice_acknowledgments_are_only_in_about(cx: &mut TestAppContext) {
+    use crate::settings::Section;
+    let (r, cx) = Rig::open(cx);
+    r.t.app
+        .update(cx, |app, _| app.voice.parts.ready = Box::new(|_, _| false));
+    click(&r, "dictate", cx);
+    let section = |cx: &mut VisualTestContext| {
+        r.t.app.read_with(cx, |app, cx| {
+            app.settings.as_ref().unwrap().read(cx).section
+        })
+    };
+    assert_eq!(section(cx), Section::Voice);
+    assert!(cx.debug_bounds("voice-credits").is_none());
+    click(&r, "settings-about", cx);
+    assert_eq!(section(cx), Section::About);
+    click(&r, "voice-credits", cx);
+    assert_eq!(section(cx), Section::Acknowledgments);
+}
