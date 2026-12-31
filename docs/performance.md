@@ -279,3 +279,40 @@ flush. **Memory warrants investigation.** The early-to-late RSS increase
 (`rss_growth_mib`) was 298.7 MiB, above the 32 MiB review threshold.
 The headless process includes GPUI test infrastructure. Profile allocations
 and repeat in the native app before attributing this to retained chat state.
+
+## Local Cargo checks across worktrees
+
+Keep Cargo's default per-worktree `target/`. Never point different revisions
+at the same target or build directory, even for a quick comparison (see the
+same-version example above). Only compiler cache entries should be shared.
+
+Cargo in this repo automatically uses `sccache` on PATH for dependency library
+compilations. For an optional local setup, put a trusted sccache binary in
+`target/tools/` and run `export PATH="$PWD/target/tools:$PATH"` before starting
+Cargo or the local gate. Keep that PATH in the shells that should share the
+cache. No user Cargo configuration is needed. The normal sccache server and
+its cache are shared by default. Inspect with `sccache --show-stats`. Without
+the executable the wrapper runs rustc directly. Set `RUSTC_WRAPPER=` to bypass
+the wrapper for a command (also useful if an installed server is broken).
+An existing wrapper override takes precedence. Cargo incremental compilation
+stays enabled. Test binaries, build scripts and their output stay local.
+
+During iteration, run the narrowest relevant check, for example
+
+```sh
+cargo check --locked -p agentex-core
+cargo test --locked -p agentex-core --lib shell::tests
+cargo test --locked -p agentex-core --test e2e -- worktree
+cargo test --locked -p agentex-app --bin agentex-app -- update::tests
+scripts/test-check-docs.sh
+```
+
+After pushing the final head run `scripts/app-check.sh`. It posts
+`app (local)`. Only additions and edits to regular, non-executable
+`README.md` at the root or simple Markdown filenames directly under `docs/`
+qualify for documentation validation. The script checks nonempty UTF-8 text,
+NUL bytes and `git diff --check` against the unique merge base with the PR
+base SHA. Mixed changes, missing history and uncertain classifications run
+the full gate. Keep the allowlist out of build inputs. Use
+`scripts/app-check.sh --dry-run` for full validation without posting.
+Hosted CI and the required statuses are unchanged.
