@@ -338,8 +338,8 @@ union of the rows below.
 | Level | What qualifies | Checks |
 |---|---|---|
 | docs only | Additions and edits to `README.md` at the root or simple Markdown names directly under `docs/`, regular and not executable | Nonempty UTF-8, no NUL, `git diff --check` |
-| `comments` | Plain comments and line breaks. Doc comments don't count, since clippy reads them | fmt and build |
-| `text` | In the app, only the text given to `.child`, `.label`, `.tooltip` or `.placeholder`, the icon given to `Icon::new` or `.icon`, or the names in `icon_assets!` | fmt, build of the app, and the tests that look at the view (below) |
+| `comments` | Plain comments and line breaks. Doc comments don't count, since clippy reads them | fmt, build and clippy, which checks blank lines after doc comments |
+| `text` | In the app, only the text given to `.child`, `.label`, `.tooltip` or `.placeholder`, the icon given to `Icon::new` or `.icon`, or the names in `icon_assets!` | fmt, build of the app, and the tests that look at the view (below). Clippy when blank lines moved |
 | `drawing` | A free function, used only in its file, that returns a `Div` from plain values with element builders and styling methods, and the calls to it. An event handler or a context disqualifies it | The same plus clippy on the app |
 | `default` | Whole numbers and booleans in an `impl Default` of the core `config.rs` | fmt, build of the app, and the tests of the core and app modules that read the value: by name, through a function of `config.rs` or by passing on the struct |
 | `tests` | `#[cfg(test)]` code, and the voice crates' examples | fmt, build, and clippy and tests of that crate. For the core crate, that module's tests |
@@ -397,4 +397,4 @@ any code change.
 The app's tests took 327 of the 354 seconds, so a change that needs them all,
 like #553, gains little. Skipping stress saved about 7 seconds there. In a new
 worktree, building took 235 seconds and clippy 104 more on a busier machine, and
-`text` and `default` skip clippy.
+`text` and `default` normally skip clippy.

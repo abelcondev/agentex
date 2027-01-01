@@ -133,6 +133,11 @@ def split_tests(toks):
     return code, tests
 
 
+def blank_lines(source):
+    """Where the blank lines are: clippy rejects one after a doc comment."""
+    return [not line.strip() for line in source.splitlines()]
+
+
 def has_tests(toks):
     """Whether an attribute like `#[test]` or `#[gpui_kit::test]` is here."""
     words = texts(toks)
@@ -562,7 +567,7 @@ def view_tests(tree, path):
     module = tree.modules[path][0]
     if not module:
         return {None}
-    found = {module_tests(tree, APP, module)} - {None}
+    found, maybe = {module_tests(tree, APP, module)} - {None}, set()
     toks = split_tests(tree.tokens(path))[0]
     selectors = set()
     for i, word in enumerate(texts(toks)):
@@ -585,12 +590,16 @@ def view_tests(tree, path):
             for i, word in enumerate(words[:-1]) if word == "debug_bounds" and words[i + 1] == "("
             for text in strings(toks[i + 1:closing(toks, i + 1)]))
         looked_for = set(strings(toks))
-        if names_it or any_selector or any(
+        # `tests::` would match every module's tests, so name the root's.
+        filters = {"::".join(name)} if name else \
+            {f"tests::{words[i + 1]}" for i, word in enumerate(words) if word == "fn"}
+        if names_it or any(
                 same_selector(text, selector) for text in looked_for for selector in selectors):
-            # `tests::` would match every module's tests, so name the root's.
-            found |= {"::".join(name)} if name else \
-                {f"tests::{words[i + 1]}" for i, word in enumerate(words) if word == "fn"}
-    return found or {None}
+            found |= filters
+        elif any_selector:
+            maybe |= filters
+    # Tests that could look at any view don't show that this one is covered.
+    return found | maybe if found else {None}
 
 
 def used_elsewhere(trees, path, functions):
@@ -643,8 +652,11 @@ def plan(base, head):
             (old, old_tests), (new, new_tests) = (split_tests(t.tokens(path)) for t in trees)
             test_only = old == new and old_tests != new_tests
             if old == new and not test_only:
-                # Plain comments or line breaks: nothing to run, but it has to build.
+                # Plain comments or line breaks: nothing to run, but it has to
+                # build, and clippy reads where they are.
                 kinds.add("comments")
+                if crate != CORE:
+                    lint.add(crate)
                 if crate not in (APP, CORE):
                     whole.add(crate)
                 continue
@@ -658,6 +670,8 @@ def plan(base, head):
                         lint.add(APP)
                     else:
                         kinds.add("text")
+                        if len({str(blank_lines(SOURCES[t.paths[path]])) for t in trees}) > 1:
+                            lint.add(APP)
                     filters[APP] |= view_tests(new_tree, path)
                     continue
             if crate == CORE and path == "crates/agentex-core/src/config.rs":

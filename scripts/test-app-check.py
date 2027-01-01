@@ -258,7 +258,7 @@ class Plan(Repo):
 
     def test_comments_only(self):
         level, stages = self.sidebar(("// A comment.", "// Another one, \"quoted\"."))
-        self.assertEqual((level, list(stages)), ("comments", ["fmt", "build"]))
+        self.assertEqual((level, list(stages)), ("comments", ["fmt", "build", "clippy"]))
         self.reset()
         self.assertEqual(self.sidebar(("/// A shortcut.", "/// A key."))[0], "module")
 
@@ -289,6 +289,21 @@ class Plan(Repo):
         self.edit("crates/agentex-app/src/plain.rs", ("Nothing yet", "Nothing"))
         level, stages = self.plan()
         self.assertEqual((level, stages["test"]), ("text", "cargo test -p agentex-app --locked"))
+
+    def test_tests_of_any_view_do_not_cover_one(self):
+        self.edit("crates/agentex-app/src/talk/tests/window.rs",
+                  ('bounds("help-row")', 'cx.debug_bounds(format!("{what}-{id}"))'))
+        self.base = self.commit()
+        self.edit("crates/agentex-app/src/plain.rs", ("Nothing yet", "Nothing"))
+        self.assertEqual(self.plan()[1]["test"], "cargo test -p agentex-app --locked")
+        self.reset()
+        level, stages = self.sidebar(('"Open folder"', '"Choose folder"'))
+        self.assertTrue(stages["app tests"].endswith("-- icons:: sidebar:: talk::tests::window::"))
+
+    def test_blank_lines_are_linted(self):
+        level, stages = self.sidebar(('"Open folder"', '"Choose folder"'),
+                                     ("/// A shortcut.\n", "/// A shortcut.\n\n"))
+        self.assertEqual((level, "clippy" in stages), ("text", True))
 
     def test_core_module_tests(self):
         self.edit("crates/agentex-core/src/shell.rs", ("run() {}", "run() { x() }"))
