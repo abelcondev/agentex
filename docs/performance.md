@@ -353,7 +353,8 @@ These always get the full gate: manifests, `Cargo.lock`, scripts, assets,
 fixtures, the CLI and eval crates, undeclared modules, mode changes, production
 code in several crates (apart from defaults), Markdown embedded in the build,
 syntax the tokenizer doesn't know, and missing or ambiguous history. A text that
-appears anywhere else, or that a test has part of, is a `module` change.
+appears elsewhere in the app, or that a test may match by a part the edit adds or
+removes, is a `module` change.
 To support a new kind of small change, add what proves it is safe and a test
 for what must not pass. Use `scripts/app-check.sh --dry-run` for full
 validation without posting. It neither reads nor leaves evidence.

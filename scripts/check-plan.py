@@ -343,14 +343,14 @@ def presentation(old, new):
                 for toks, f in zip((old, new), functions))
     if len(old) != len(new):
         return None
-    strings = set()
+    swaps = []
     for i, (a, b) in enumerate(zip(old, new)):
         if a == b or swapped_icon(old, new, i):
             continue
         if not swapped_text(old, new, i):
             return None
-        strings |= {a[1], b[1]}
-    return bool(changed), strings
+        swaps.append((a[1], b[1]))
+    return bool(changed), swaps
 
 
 # ---- Changes to a setting's default value ----
@@ -440,12 +440,14 @@ def changed_files(start, head):
             raise Full("unusual path")
 
 
-def read_elsewhere(trees, path, strings):
+def read_elsewhere(trees, path, swaps):
     """Whether a changed text may matter outside its own call: the same literal
-    appears again, or a test has part of it."""
+    appears again, or a test has a part that only the old or the new text has."""
+    strings = {text for swap in swaps for text in swap}
     for tree in trees:
         for other in tree.paths:
-            if not other.endswith(".rs"):
+            # No other crate can see what the app draws.
+            if not re.fullmatch(f"crates/{APP}/.*\\.rs", other):
                 continue
             toks = tree.tokens(other)
             hits = [t for k, t in toks if k == "str" and t in strings]
@@ -454,7 +456,7 @@ def read_elsewhere(trees, path, strings):
             tests = toks if tree.modules.get(other, ((), True))[1] else split_tests(toks)[1]
             for kind, text in tests:
                 part = text.strip('"')
-                if kind == "str" and len(part) > 2 and any(part in s for s in strings):
+                if kind == "str" and any((part in old) != (part in new) for old, new in swaps):
                     return True
     return False
 
