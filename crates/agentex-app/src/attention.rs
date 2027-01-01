@@ -639,7 +639,13 @@ impl AgentexApp {
     /// read of a repository's pull requests).
     pub(crate) fn note_status(&mut self, id: &str, open: bool, quiet: bool) {
         let now = self.status(id);
-        let goes_on = self.sound_waits(id, now);
+        let cwd = self.cwd_of(id);
+        let conflict = cwd.is_some_and(|c| self.main_trouble(c).is_some());
+        let pr_waits = cwd
+            .and_then(|c| self.pr_for(c))
+            .is_some_and(|pr| !matches!(pr.state, PrState::Ready | PrState::Failing));
+        self.notifications.branch_changed(id, conflict, pr_waits);
+        let goes_on = self.sound_waits(id, now, conflict);
         self.notifications.note_status(
             id,
             now,
@@ -657,7 +663,7 @@ impl AgentexApp {
     /// request, a conflict with main) between turns: what runs may be a
     /// server that never ends. The same news after each turn that work
     /// starts is not news.
-    fn sound_waits(&mut self, id: &str, now: Option<Status>) -> bool {
+    fn sound_waits(&mut self, id: &str, now: Option<Status>, conflict: bool) -> bool {
         let (_, card) = self.live(id);
         if card.is_some() || !self.goes_on(id) {
             return false;
@@ -669,7 +675,7 @@ impl AgentexApp {
             self.notifications.turn_end(id),
             Some(TurnEnd::Failed | TurnEnd::Question)
         );
-        in_turn || of_turn || !self.notifications.branch_news(id, now)
+        in_turn || of_turn || !self.notifications.branch_news(id, now, conflict)
     }
 
     /// Whether task `id` isn't over though its turn is: its session may have

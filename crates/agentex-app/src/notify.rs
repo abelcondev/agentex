@@ -226,8 +226,9 @@ pub(crate) struct Notifications {
     /// left to run.
     unsounded: HashSet<String>,
     /// What was last told of the branch of each task with work in the
-    /// background, until that ends.
-    branch_told: HashMap<String, Status>,
+    /// background, and whether for a conflict with main (else its pull
+    /// request), until that work ends or the cause is gone.
+    branch_told: HashMap<String, (Status, bool)>,
     /// How each task's last turn ended, until its next one starts.
     turn_ends: HashMap<String, TurnEnd>,
     /// The state each task was last seen in, to notice when one starts
@@ -398,11 +399,24 @@ impl Notifications {
     }
 
     /// Whether `status`, which the task's branch gave it, needs the user and
-    /// differs from the last one told. Notes it as told.
-    pub(crate) fn branch_news(&mut self, id: &str, status: Option<Status>) -> bool {
-        status
-            .filter(|s| s.needs_user())
-            .is_some_and(|s| self.branch_told.insert(id.to_string(), s) != Some(s))
+    /// differs from the last one told, or has another cause: a `conflict`
+    /// with main or the pull request. Notes it as told.
+    pub(crate) fn branch_news(&mut self, id: &str, status: Option<Status>, conflict: bool) -> bool {
+        status.filter(|s| s.needs_user()).is_some_and(|s| {
+            let told = (s, conflict);
+            self.branch_told.insert(id.to_string(), told) != Some(told)
+        })
+    }
+
+    /// Forgets what was told once its cause is gone, so that it is news if it
+    /// comes back. `pr_waits`: the pull request was read and needs nobody; one
+    /// not read since the last turn says nothing.
+    pub(crate) fn branch_changed(&mut self, id: &str, conflict: bool, pr_waits: bool) {
+        if let Some(&(_, of_conflict)) = self.branch_told.get(id)
+            && (if of_conflict { !conflict } else { pr_waits })
+        {
+            self.branch_told.remove(id);
+        }
     }
 
     pub(crate) fn forget_branch_news(&mut self, id: &str) {
@@ -811,5 +825,22 @@ mod tests {
             &sounds,
             5
         ));
+    }
+
+    #[test]
+    fn branch_news_is_told_again_only_after_its_cause_went() {
+        let mut n = Notifications::default();
+        let blocked = Some(Status::Blocked);
+        assert!(!n.branch_news("a", None, false));
+        assert!(n.branch_news("a", blocked, true));
+        // The conflict stands, whatever its pull request does.
+        n.branch_changed("a", true, true);
+        assert!(!n.branch_news("a", blocked, true));
+        // Failing checks are something else, and stay told until read anew.
+        assert!(n.branch_news("a", blocked, false));
+        n.branch_changed("a", false, false);
+        assert!(!n.branch_news("a", blocked, false));
+        n.branch_changed("a", false, true);
+        assert!(n.branch_news("a", blocked, false));
     }
 }

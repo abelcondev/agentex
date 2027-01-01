@@ -316,8 +316,12 @@ fn news_of_the_pull_request_sounds_once_while_a_server_runs(cx: &mut TestAppCont
         read("FAILURE", cx);
     }
     assert_eq!(t.cues(cx), [Cue::Failed]);
+    // Checks that ran again and failed again are new, and so is their success.
+    read("PENDING", cx);
+    read("FAILURE", cx);
+    assert_eq!(t.cues(cx), [Cue::Failed, Cue::Failed]);
     read("SUCCESS", cx);
-    assert_eq!(t.cues(cx), [Cue::Failed, Cue::Attention]);
+    assert_eq!(t.cues(cx), [Cue::Failed, Cue::Failed, Cue::Attention]);
 }
 
 #[gpui_kit::test]
