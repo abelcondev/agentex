@@ -43,6 +43,8 @@ icon_assets!(
         Hash,
         Image,
         Keyboard,
+        ArrowBigUp,
+        Command,
         ListTodo,
         Circle,
         CircleDot,
