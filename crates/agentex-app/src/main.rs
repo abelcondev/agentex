@@ -1631,6 +1631,8 @@ impl AgentexApp {
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     conv.stopping = false;
                 }
+                // A turn stopped as it ended may not say that it settled.
+                self.sound_settled(token, cx);
             }
             AgentEvent::Settled(outcome) => {
                 self.chat_settled(token, outcome, cx);

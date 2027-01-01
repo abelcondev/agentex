@@ -639,18 +639,37 @@ impl AgentexApp {
     /// read of a repository's pull requests).
     pub(crate) fn note_status(&mut self, id: &str, open: bool, quiet: bool) {
         let now = self.status(id);
-        // A card waits for the user whatever else runs.
-        let (_, card) = self.live(id);
+        let goes_on = self.sound_waits(id, now);
         self.notifications.note_status(
             id,
             now,
             open,
             self.settings.is_some(),
             quiet,
-            card.is_none() && self.goes_on(id),
+            goes_on,
             &self.config.sounds,
             session::now_ms(),
         );
+    }
+
+    /// Whether the sound of task `id` reaching `now` waits for the task to be
+    /// over. A card never waits. Nor does news of its branch (its pull
+    /// request, a conflict with main) between turns: what runs may be a
+    /// server that never ends. The same news after each turn that work
+    /// starts is not news.
+    fn sound_waits(&mut self, id: &str, now: Option<Status>) -> bool {
+        let (_, card) = self.live(id);
+        if card.is_some() || !self.goes_on(id) {
+            return false;
+        }
+        let in_turn = self
+            .conversation(id)
+            .is_some_and(|c| c.running || c.settling);
+        let of_turn = matches!(
+            self.notifications.turn_end(id),
+            Some(TurnEnd::Failed | TurnEnd::Question)
+        );
+        in_turn || of_turn || !self.notifications.branch_news(id, now)
     }
 
     /// Whether task `id` isn't over though its turn is: its session may have
@@ -677,6 +696,8 @@ impl AgentexApp {
         let goes_on = self.goes_on(&id);
         if goes_on {
             self.watch_task_background(token, cx);
+        } else {
+            self.notifications.forget_branch_news(&id);
         }
         let status = self.status(&id);
         if !goes_on || status == Some(Status::Question) {

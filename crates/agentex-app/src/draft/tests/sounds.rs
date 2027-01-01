@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 
 use super::Fixture;
 use super::continuation::Mock;
+use super::project_activity::Project;
 use crate::attention::Status;
 use crate::notify::Cue;
 
@@ -152,7 +153,7 @@ fn concurrent_background_commands_sound_once_when_the_last_was_told(cx: &mut Tes
         background(&[
             "for i in $(seq 300); do echo \"test $i ok\"; done; exit 1",
             "sleep 1; echo lint",
-            "sleep 2; echo suite",
+            "sleep 4; echo suite",
         ]),
         say("Three checks are running."),
         say("One ended."),
@@ -187,7 +188,8 @@ fn work_the_user_stops_sounds_once(cx: &mut TestAppContext) {
     let (_, token) = t.prompted(cx);
     t.settled(token, cx);
     assert!(t.cues(cx).is_empty());
-    // Codex's commands end without a turn: this has the session settle again.
+    // For work that ends without a turn, as Codex's does; a shell's has one,
+    // so only that the watch is there is checked.
     t.app.read_with(cx, |app, _| {
         assert!(app.conversations[&token].background_watch.is_some());
     });
@@ -278,4 +280,52 @@ fn distinct_tasks_sound_each_and_a_seen_one_does_not(cx: &mut TestAppContext) {
     t.app.update(cx, |app, _| app.config.sounds.enabled = false);
     t.events(four, ended("Done."), cx);
     assert_eq!(t.cues(cx).len(), 2);
+}
+
+#[gpui_kit::test]
+fn news_of_the_pull_request_sounds_once_while_a_server_runs(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let mock = Mock::start(vec![background(&["sleep 600"]), say("The server is up.")]);
+    mock.serve(&t, cx);
+    let p = Project::new(&t.home, &["feature"]);
+    t.list(&[&p], cx);
+    let id = &p.tasks[0];
+    let token = t.park(id, cx);
+    t.app.update(cx, |app, _| {
+        let conv = app.conversations.get_mut(&token).unwrap();
+        conv.running = true;
+        conv.session.send(Command::Prompt("Open a PR.".into()));
+    });
+    t.settled(token, cx);
+    assert!(t.cues(cx).is_empty());
+
+    let read = |check: &str, cx: &mut VisualTestContext| {
+        let prs = json!([{
+            "number": 5, "state": "OPEN", "headRefName": "feature",
+            "statusCheckRollup": [{ "state": check }]
+        }]);
+        t.read_prs(&p.main, &prs.to_string(), cx);
+        t.app.update(cx, |app, _| app.note_status(id, false, false));
+    };
+    read("FAILURE", cx);
+    assert_eq!(t.cues(cx), [Cue::Failed]);
+    // Turns that change nothing: the same checks are read after each.
+    for _ in 0..3 {
+        t.events(token, vec![AgentEvent::TurnStarted], cx);
+        t.events(token, ended("Still at it."), cx);
+        read("FAILURE", cx);
+    }
+    assert_eq!(t.cues(cx), [Cue::Failed]);
+    read("SUCCESS", cx);
+    assert_eq!(t.cues(cx), [Cue::Failed, Cue::Attention]);
+}
+
+#[gpui_kit::test]
+fn a_stop_that_says_nothing_of_settling_leaves_no_sound_waiting(cx: &mut TestAppContext) {
+    let (t, cx) = Fixture::open(cx);
+    let (_, token) = t.unseen(cx);
+    t.events(token, vec![AgentEvent::TurnEnded], cx);
+    assert!(t.cues(cx).is_empty());
+    t.events(token, vec![AgentEvent::CancelConfirmed], cx);
+    assert_eq!(t.cues(cx), [Cue::Done]);
 }

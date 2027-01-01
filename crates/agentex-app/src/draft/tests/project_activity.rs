@@ -146,7 +146,7 @@ impl Fixture {
     }
 
     /// Puts a good read of `main`'s pull requests in the cache.
-    fn read_prs(&self, main: &Path, prs: &str, cx: &mut VisualTestContext) {
+    pub(super) fn read_prs(&self, main: &Path, prs: &str, cx: &mut VisualTestContext) {
         let key = crate::worktree::path_key(main);
         let prs = parse_prs(prs.as_bytes()).unwrap();
         self.app.update(cx, |app, cx| {

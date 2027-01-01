@@ -225,6 +225,9 @@ pub(crate) struct Notifications {
     /// Tasks with a notice whose sound waits for the task to have nothing
     /// left to run.
     unsounded: HashSet<String>,
+    /// What was last told of the branch of each task with work in the
+    /// background, until that ends.
+    branch_told: HashMap<String, Status>,
     /// How each task's last turn ended, until its next one starts.
     turn_ends: HashMap<String, TurnEnd>,
     /// The state each task was last seen in, to notice when one starts
@@ -251,6 +254,7 @@ impl Default for Notifications {
             inbox: Inbox::default(),
             sounds: Player::default(),
             unsounded: HashSet::new(),
+            branch_told: HashMap::new(),
             turn_ends: HashMap::new(),
             attention: HashMap::new(),
             prs: PrCache::default(),
@@ -393,6 +397,18 @@ impl Notifications {
         }
     }
 
+    /// Whether `status`, which the task's branch gave it, needs the user and
+    /// differs from the last one told. Notes it as told.
+    pub(crate) fn branch_news(&mut self, id: &str, status: Option<Status>) -> bool {
+        status
+            .filter(|s| s.needs_user())
+            .is_some_and(|s| self.branch_told.insert(id.to_string(), s) != Some(s))
+    }
+
+    pub(crate) fn forget_branch_news(&mut self, id: &str) {
+        self.branch_told.remove(id);
+    }
+
     /// The cues asked for so far.
     #[cfg(test)]
     pub(crate) fn cues(&self) -> &[Cue] {
@@ -501,6 +517,7 @@ impl Notifications {
         self.inbox.forget(id);
         self.held.remove(id);
         self.unsounded.remove(id);
+        self.branch_told.remove(id);
         self.turn_ends.remove(id);
         self.attention.remove(id);
     }
