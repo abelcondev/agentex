@@ -113,12 +113,10 @@ impl AgentexApp {
                 Outcome::Finished if conv.turn_failed => {
                     self.task_ended(&id, Outcome::Failed, cx);
                 }
-                // A CI watch, say: its end starts another turn.
+                // A CI watch, say: its end starts another turn, and
+                // [`Self::sound_settled`] has it settle again without one.
                 Outcome::Finished
-                    if conv.session.has_running_tasks() || conv.session.background_busy() =>
-                {
-                    self.watch_task_background(token, cx);
-                }
+                    if conv.session.has_running_tasks() || conv.session.background_busy() => {}
                 // It asks the user something: the answer goes on with it.
                 Outcome::Finished if turn_asks(&conv.items) => {}
                 outcome => self.task_ended(&id, outcome, cx),
@@ -148,7 +146,7 @@ impl AgentexApp {
     /// say again that it settled: a task that ends without a turn (one the
     /// user stopped) says nothing by itself. The answer comes after every
     /// event before it.
-    fn watch_task_background(&mut self, token: u64, cx: &mut Context<Self>) {
+    pub(crate) fn watch_task_background(&mut self, token: u64, cx: &mut Context<Self>) {
         let Some(conv) = self.conversations.get_mut(&token) else {
             return;
         };

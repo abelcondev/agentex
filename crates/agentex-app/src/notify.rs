@@ -6,8 +6,13 @@
 //! (see [`crate::attention`]), and only when the user isn't looking at it:
 //! another task is open, or the window isn't active. Unlike ZCode, the
 //! notices stay in the app (the bell), not in macOS's Notification Center.
+//!
+//! A turn that ends is not always the end of the task: work in the background
+//! may wake the agent again, many times. Each end updates the notice, but the
+//! sound waits until nothing is left to run and plays once. Requests for the
+//! user sound as they arrive.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -160,6 +165,9 @@ pub(crate) fn system_sounds() -> Vec<String> {
 #[derive(Default)]
 pub(crate) struct Player {
     last: Option<Instant>,
+    /// Every cue asked for, for the tests.
+    #[cfg(test)]
+    asked: Vec<Cue>,
 }
 
 impl Player {
@@ -167,6 +175,8 @@ impl Player {
         let Some(path) = sound_path(sounds, cue) else {
             return;
         };
+        #[cfg(test)]
+        self.asked.push(cue);
         let now = Instant::now();
         if self.last.is_some_and(|t| now.duration_since(t) < SOUND_GAP) {
             return;
@@ -176,8 +186,12 @@ impl Player {
     }
 }
 
-/// Plays `path` with `afplay`, without waiting for it.
+/// Plays `path` with `afplay`, without waiting for it. Silent in tests: each
+/// one that ends a turn would be heard by whoever runs them.
 pub(crate) fn play_file(path: &Path) {
+    if cfg!(test) {
+        return;
+    }
     let child = Command::new("/usr/bin/afplay")
         .arg(path)
         .stdin(Stdio::null())
@@ -198,7 +212,7 @@ pub(crate) enum FinishNotice {
     Ignored,
     /// Held until the branch's pull request is re-read (or [`HOLD_MAX`] elapses).
     Held,
-    /// Added to the inbox and sounded immediately.
+    /// Added to the inbox.
     Notified,
 }
 
@@ -208,6 +222,9 @@ pub(crate) struct Notifications {
     /// Finished turns and waiting transitions the user wasn't looking at, behind the bell.
     inbox: Inbox,
     sounds: Player,
+    /// Tasks with a notice whose sound waits for the task to have nothing
+    /// left to run.
+    unsounded: HashSet<String>,
     /// How each task's last turn ended, until its next one starts.
     turn_ends: HashMap<String, TurnEnd>,
     /// The state each task was last seen in, to notice when one starts
@@ -233,6 +250,7 @@ impl Default for Notifications {
         Self {
             inbox: Inbox::default(),
             sounds: Player::default(),
+            unsounded: HashSet::new(),
             turn_ends: HashMap::new(),
             attention: HashMap::new(),
             prs: PrCache::default(),
@@ -303,6 +321,8 @@ impl Notifications {
     pub(crate) fn record_turn_started(&mut self, id: &str) {
         self.revision += 1;
         self.turn_ends.remove(id);
+        // This turn's end says how the task stands.
+        self.unsounded.remove(id);
     }
 
     pub(crate) fn record_turn_ended(
@@ -350,9 +370,39 @@ impl Notifications {
         self.attention.remove(id);
     }
 
+    /// Adds a notice and plays its cue, or leaves the cue for
+    /// [`Self::sound_settled`] while the task `goes_on`.
+    fn notify(&mut self, id: &str, status: Status, goes_on: bool, sounds: &Sounds, now_ms: u64) {
+        self.revision += 1;
+        self.inbox.push(id, status, now_ms);
+        if goes_on {
+            self.unsounded.insert(id.to_string());
+        } else {
+            self.unsounded.remove(id);
+            self.sounds.play(sounds, status.cue());
+        }
+    }
+
+    /// The task has nothing left to run, or waits for an answer: plays the
+    /// cue its notice left waiting, for how the task stands now, unless the
+    /// user saw the notice meanwhile.
+    pub(crate) fn sound_settled(&mut self, id: &str, status: Option<Status>, sounds: &Sounds) {
+        if self.unsounded.remove(id) && self.unread(id).is_some() {
+            let status = status.filter(|s| s.needs_user()).unwrap_or(Status::Done);
+            self.sounds.play(sounds, status.cue());
+        }
+    }
+
+    /// The cues asked for so far.
+    #[cfg(test)]
+    pub(crate) fn cues(&self) -> &[Cue] {
+        &self.sounds.asked
+    }
+
     /// Notes a task's current status. When it transitions into a state that
     /// needs the user while unseen (and not `quiet`), pushes a notice and plays
-    /// its cue. Returns whether a notice was pushed.
+    /// its cue ([`Self::sound_settled`] does, if the task `goes_on`). Returns
+    /// whether a notice was pushed.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn note_status(
         &mut self,
@@ -361,6 +411,7 @@ impl Notifications {
         open: bool,
         settings_open: bool,
         quiet: bool,
+        goes_on: bool,
         sounds: &Sounds,
         now_ms: u64,
     ) -> bool {
@@ -375,9 +426,7 @@ impl Notifications {
         if let Some(s) = now.filter(|s| s.needs_user())
             && !self.seen(open, settings_open)
         {
-            self.revision += 1;
-            self.inbox.push(id, s, now_ms);
-            self.sounds.play(sounds, s.cue());
+            self.notify(id, s, goes_on, sounds, now_ms);
             return true;
         }
         false
@@ -394,6 +443,7 @@ impl Notifications {
         open: bool,
         settings_open: bool,
         branch: Option<(&Path, &str)>,
+        goes_on: bool,
         sounds: &Sounds,
         now: Instant,
         now_ms: u64,
@@ -407,9 +457,7 @@ impl Notifications {
             self.held.insert(id.to_string(), now);
             return FinishNotice::Held;
         }
-        self.revision += 1;
-        self.inbox.push(id, Status::Done, now_ms);
-        self.sounds.play(sounds, Status::Done.cue());
+        self.notify(id, Status::Done, goes_on, sounds, now_ms);
         FinishNotice::Notified
     }
 
@@ -425,6 +473,7 @@ impl Notifications {
         settings_open: bool,
         branch: Option<(&Path, &str)>,
         force: bool,
+        goes_on: bool,
         sounds: &Sounds,
         now: Instant,
         now_ms: u64,
@@ -442,9 +491,7 @@ impl Notifications {
         {
             return false;
         }
-        self.revision += 1;
-        self.inbox.push(id, Status::Done, now_ms);
-        self.sounds.play(sounds, Status::Done.cue());
+        self.notify(id, Status::Done, goes_on, sounds, now_ms);
         true
     }
 
@@ -453,6 +500,7 @@ impl Notifications {
         self.revision += 1;
         self.inbox.forget(id);
         self.held.remove(id);
+        self.unsounded.remove(id);
         self.turn_ends.remove(id);
         self.attention.remove(id);
     }
@@ -536,14 +584,14 @@ mod tests {
 
         // Active chat in an active window without Settings is seen: no unread mark.
         assert_eq!(
-            n.notify_turn_finished("a", None, true, false, None, &sounds, now, 1),
+            n.notify_turn_finished("a", None, true, false, None, false, &sounds, now, 1),
             FinishNotice::Ignored
         );
         assert_eq!(n.unread("a"), None);
 
         // Background chat completion creates an unread Done indicator.
         assert_eq!(
-            n.notify_turn_finished("b", None, false, false, None, &sounds, now, 2),
+            n.notify_turn_finished("b", None, false, false, None, false, &sounds, now, 2),
             FinishNotice::Notified
         );
         assert_eq!(n.unread("b"), Some(Status::Done));
@@ -551,7 +599,7 @@ mod tests {
         // Active chat finishing while the window is inactive creates an unread mark.
         n.set_window_active(false);
         assert_eq!(
-            n.notify_turn_finished("a", None, true, false, None, &sounds, now, 3),
+            n.notify_turn_finished("a", None, true, false, None, false, &sounds, now, 3),
             FinishNotice::Notified
         );
         assert_eq!(n.unread("a"), Some(Status::Done));
@@ -601,6 +649,7 @@ mod tests {
                 false,
                 false,
                 Some((repo, branch)),
+                false,
                 &sounds,
                 t1,
                 10
@@ -616,6 +665,7 @@ mod tests {
             false,
             false,
             Some((repo, branch)),
+            false,
             false,
             &sounds,
             t1 + Duration::from_secs(10),
@@ -634,6 +684,7 @@ mod tests {
             false,
             Some((repo, branch)),
             false,
+            false,
             &sounds,
             t2,
             30,
@@ -650,6 +701,7 @@ mod tests {
                 false,
                 false,
                 Some((repo, branch)),
+                false,
                 &sounds,
                 t3,
                 40
@@ -663,6 +715,7 @@ mod tests {
             false,
             Some((repo, branch)),
             true,
+            false,
             &sounds,
             t3 + HOLD_MAX,
             50,
@@ -676,18 +729,54 @@ mod tests {
         let sounds = silent_sounds();
 
         // Quiet reads (initial PR fetch) record state without pushing to inbox.
-        assert!(!n.note_status("a", Some(Status::PrReady), false, false, true, &sounds, 1));
+        assert!(!n.note_status(
+            "a",
+            Some(Status::PrReady),
+            false,
+            false,
+            true,
+            false,
+            &sounds,
+            1
+        ));
         assert_eq!(n.unread("a"), None);
 
         // Transitioning into Question while unseen notifies once.
-        assert!(n.note_status("a", Some(Status::Question), false, false, false, &sounds, 2));
+        assert!(n.note_status(
+            "a",
+            Some(Status::Question),
+            false,
+            false,
+            false,
+            false,
+            &sounds,
+            2
+        ));
         assert_eq!(n.unread("a"), Some(Status::Question));
 
         // Repeating the same status does not notify again.
-        assert!(!n.note_status("a", Some(Status::Question), false, false, false, &sounds, 3));
+        assert!(!n.note_status(
+            "a",
+            Some(Status::Question),
+            false,
+            false,
+            false,
+            false,
+            &sounds,
+            3
+        ));
 
         // Transitioning while visible does not notify.
-        assert!(!n.note_status("b", Some(Status::Blocked), true, false, false, &sounds, 4));
+        assert!(!n.note_status(
+            "b",
+            Some(Status::Blocked),
+            true,
+            false,
+            false,
+            false,
+            &sounds,
+            4
+        ));
         assert_eq!(n.unread("b"), None);
 
         // Forgetting clears inbox, turn_ends, held, and attention history.
@@ -695,6 +784,15 @@ mod tests {
         n.forget("a");
         assert_eq!(n.unread("a"), None);
         assert_eq!(n.turn_end("a"), None);
-        assert!(n.note_status("a", Some(Status::Question), false, false, false, &sounds, 5));
+        assert!(n.note_status(
+            "a",
+            Some(Status::Question),
+            false,
+            false,
+            false,
+            false,
+            &sounds,
+            5
+        ));
     }
 }

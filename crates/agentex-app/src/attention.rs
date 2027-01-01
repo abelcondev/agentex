@@ -639,15 +639,50 @@ impl AgentexApp {
     /// read of a repository's pull requests).
     pub(crate) fn note_status(&mut self, id: &str, open: bool, quiet: bool) {
         let now = self.status(id);
+        // A card waits for the user whatever else runs.
+        let (_, card) = self.live(id);
         self.notifications.note_status(
             id,
             now,
             open,
             self.settings.is_some(),
             quiet,
+            card.is_none() && self.goes_on(id),
             &self.config.sounds,
             session::now_ms(),
         );
+    }
+
+    /// Whether task `id` isn't over though its turn is: its session may have
+    /// another to run, or work in the background may start one.
+    pub(crate) fn goes_on(&self, id: &str) -> bool {
+        self.conversation(id).is_some_and(|c| {
+            c.running || c.settling || c.session.has_running_tasks() || c.session.background_busy()
+        })
+    }
+
+    /// Chat `token` has no turn left to run. Its notice sounds now, unless
+    /// work in the background goes on and nothing is asked: then once that
+    /// ends, with the turn it starts or, without one, when the session says
+    /// again that it settled.
+    pub(crate) fn sound_settled(&mut self, token: u64, cx: &mut Context<Self>) {
+        let Some(conv) = self.conversations.get_mut(&token) else {
+            return;
+        };
+        conv.settling = false;
+        if conv.running {
+            return;
+        }
+        let id = conv.session_id.clone();
+        let goes_on = self.goes_on(&id);
+        if goes_on {
+            self.watch_task_background(token, cx);
+        }
+        let status = self.status(&id);
+        if !goes_on || status == Some(Status::Question) {
+            self.notifications
+                .sound_settled(&id, status, &self.config.sounds);
+        }
     }
 
     /// A turn ended or started in conversation `token`.
@@ -715,6 +750,7 @@ impl AgentexApp {
                 .as_ref()
                 .map(|t| (t.repo.as_path(), t.branch.as_str())),
             force,
+            self.goes_on(id),
             &self.config.sounds,
             Instant::now(),
             session::now_ms(),
