@@ -26,7 +26,7 @@ fn git(dir: &Path, args: &[&str]) {
     );
 }
 
-fn repo_with_worktree(home: &Path, branch: &str) -> (PathBuf, PathBuf) {
+pub(super) fn repo_with_worktree(home: &Path, branch: &str) -> (PathBuf, PathBuf) {
     let main = folder(home);
     git(&main, &["init", "-q", "-b", "main", "."]);
     git(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);

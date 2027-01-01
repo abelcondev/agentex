@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use agentex_core::session;
 
+use crate::worktree::{linked_worktree, path_key};
+
 /// Whether this binary runs from inside a `.app` bundle.
 pub fn is_bundled() -> bool {
     std::env::current_exe()
@@ -86,30 +88,95 @@ fn parse_env(out: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn last_folder_file() -> PathBuf {
-    session::data_dir().join("last-folder")
+/// Whether `dir` is the user's home directory.
+fn is_home(dir: &Path) -> bool {
+    std::env::var_os("HOME").is_some_and(|home| path_key(dir) == path_key(Path::new(&home)))
 }
 
-/// The folder open when the app last ran, if it still exists.
-pub fn last_folder() -> Option<PathBuf> {
-    let text = std::fs::read_to_string(last_folder_file()).ok()?;
-    let dir = PathBuf::from(text.trim());
-    dir.is_dir().then_some(dir)
+/// What the app remembers of the user's folders between launches: the one
+/// open last, and those removed from the sidebar.
+#[derive(Clone, Debug)]
+pub struct Folders {
+    dir: PathBuf,
 }
 
-pub fn remember_folder(dir: &Path) {
-    let file = last_folder_file();
-    let saved = file
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|_| std::fs::write(&file, dir.to_string_lossy().as_bytes()));
-    if let Err(e) = saved {
-        eprintln!("could not save the last folder: {e}");
+impl Folders {
+    /// The folders remembered in the files of `dir`.
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    fn last_file(&self) -> PathBuf {
+        self.dir.join("last-folder")
+    }
+
+    fn hidden_file(&self) -> PathBuf {
+        self.dir.join("hidden-folders")
+    }
+
+    /// The project open when the app last ran, if it still exists and wasn't
+    /// removed from the sidebar.
+    pub fn last(&self) -> Option<PathBuf> {
+        let text = std::fs::read_to_string(self.last_file()).ok()?;
+        let dir = PathBuf::from(text.trim());
+        if !dir.is_dir() {
+            return None;
+        }
+        // Versions before the empty state saved the home directory when no
+        // folder was chosen, without the line end `remember` writes.
+        if !text.ends_with('\n') && is_home(&dir) {
+            return None;
+        }
+        let mut keys = vec![path_key(&dir)];
+        keys.extend(linked_worktree(&dir).map(|w| path_key(&w.main_cwd)));
+        let removed = self.hidden().iter().any(|d| keys.contains(&path_key(d)));
+        (!removed).then_some(dir)
+    }
+
+    /// The next launch opens on `dir`.
+    pub fn remember(&self, dir: &Path) {
+        let mut text = dir.to_string_lossy().into_owned();
+        text.push('\n');
+        let saved =
+            std::fs::create_dir_all(&self.dir).and_then(|_| std::fs::write(self.last_file(), text));
+        if let Err(e) = saved {
+            eprintln!("could not save the last folder: {e}");
+        }
+    }
+
+    /// The next launch opens on no project.
+    pub fn forget_last(&self) {
+        if let Err(e) = std::fs::remove_file(self.last_file())
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("could not forget the last folder: {e}");
+        }
+    }
+
+    /// The folders the sidebar leaves out.
+    pub fn hidden(&self) -> Vec<PathBuf> {
+        read_hidden(&self.hidden_file()).unwrap_or_else(|e| {
+            eprintln!("could not read the hidden folders: {e}");
+            Vec::new()
+        })
+    }
+
+    /// Leaves `dir` out of the sidebar, keeping its tasks; the list as it is
+    /// now.
+    pub fn hide(&self, dir: &Path) -> Vec<PathBuf> {
+        hide_in(&self.hidden_file(), dir)
+    }
+
+    /// Puts `dir` back in the sidebar; the list as it is now.
+    pub fn unhide(&self, dir: &Path) -> Vec<PathBuf> {
+        unhide_in(&self.hidden_file(), dir)
     }
 }
 
-fn hidden_folders_file() -> PathBuf {
-    session::data_dir().join("hidden-folders")
+/// The folder of the conversation that stands in while no project is open: an
+/// empty one of the app's own, so nothing of the user's is read or run there.
+pub fn no_project_dir() -> PathBuf {
+    session::data_dir().join("no-project")
 }
 
 /// Whether `dir` can be stored one path per line and read back unchanged.
@@ -212,42 +279,21 @@ fn unhide_in(file: &Path, dir: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-/// The folders the task list leaves out.
-pub fn hidden_folders() -> Vec<PathBuf> {
-    match read_hidden(&hidden_folders_file()) {
-        Ok(dirs) => dirs,
-        Err(e) => {
-            eprintln!("could not read the hidden folders: {e}");
-            Vec::new()
-        }
-    }
-}
-
-/// Leaves `dir` out of the task list, keeping its tasks; the list as it is
-/// now.
-pub fn hide_folder(dir: &Path) -> Vec<PathBuf> {
-    hide_in(&hidden_folders_file(), dir)
-}
-
-/// Puts `dir` back in the task list; the list as it is now.
-pub fn unhide_folder(dir: &Path) -> Vec<PathBuf> {
-    unhide_in(&hidden_folders_file(), dir)
-}
-
 /// The folder to open: the command-line argument, else the working directory
-/// unless it is `/` (as when launched from Finder), else the last folder, else
-/// `home`.
+/// the app was started in from a terminal, else the last project. `None` when
+/// there is none: `/` (as when launched from Finder) and the home directory (a
+/// new terminal's) are not a choice of folder unless given as the argument.
 pub fn initial_folder(
     arg: Option<PathBuf>,
     cwd: Option<PathBuf>,
-    home: Option<PathBuf>,
-) -> PathBuf {
+    folders: &Folders,
+) -> Option<PathBuf> {
     let path = arg
-        .or_else(|| cwd.filter(|d| d != Path::new("/")))
-        .or_else(last_folder)
-        .or(home)
-        .unwrap_or_else(|| PathBuf::from("."));
-    std::path::absolute(&path).unwrap_or(path)
+        .or_else(|| cwd.filter(|d| d != Path::new("/") && !is_home(d)))
+        .or_else(|| folders.last())?;
+    // Keep the user's spelling, but never persist a folder relative to a
+    // future bundled launch's working directory. Do not resolve symlinks.
+    Some(std::path::absolute(&path).unwrap_or(path))
 }
 
 #[cfg(test)]
@@ -273,32 +319,76 @@ mod tests {
         assert!(parse_env("PATH=/x\0").is_empty());
     }
 
+    /// A data directory of its own, with a project folder in it.
+    fn profile() -> (Folders, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("agentex-folders-{}", session::new_id()));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        (Folders::new(dir.join("data")), project)
+    }
+
+    fn home() -> PathBuf {
+        PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+    }
+
     #[test]
-    fn folder_precedence() {
+    fn explicit_folders_come_before_the_last_one() {
+        let (folders, project) = profile();
+        folders.remember(&project);
         let p = |s: &str| Some(PathBuf::from(s));
-        assert_eq!(
-            initial_folder(p("/arg"), p("/cwd"), p("/home")),
-            PathBuf::from("/arg")
-        );
-        assert_eq!(
-            initial_folder(None, p("/cwd"), p("/home")),
-            PathBuf::from("/cwd")
-        );
+        assert_eq!(initial_folder(p("/arg"), p("/cwd"), &folders), p("/arg"));
+        assert_eq!(initial_folder(None, p("/cwd"), &folders), p("/cwd"));
+        assert_eq!(initial_folder(None, p("/"), &folders), Some(project));
+    }
+
+    #[test]
+    fn a_fresh_profile_opens_no_folder() {
+        let (folders, _) = profile();
+        assert_eq!(initial_folder(None, None, &folders), None);
+        assert_eq!(initial_folder(None, Some("/".into()), &folders), None);
+        // A terminal's first folder is not a choice; the argument is.
+        assert_eq!(initial_folder(None, Some(home()), &folders), None);
+        assert_eq!(initial_folder(Some(home()), None, &folders), Some(home()));
+    }
+
+    #[test]
+    fn the_last_folder_must_still_be_a_project() {
+        let (folders, project) = profile();
+        folders.remember(&project);
+        assert_eq!(folders.last(), Some(project.clone()));
+        // Removed from the sidebar, then put back.
+        folders.hide(&project);
+        assert_eq!(folders.last(), None);
+        folders.unhide(&project);
+        assert_eq!(folders.last(), Some(project.clone()));
+        folders.forget_last();
+        assert_eq!(folders.last(), None);
+        folders.remember(&project);
+        std::fs::remove_dir(&project).unwrap();
+        assert_eq!(folders.last(), None);
+    }
+
+    #[test]
+    fn only_a_home_directory_the_user_chose_is_restored() {
+        let (folders, project) = profile();
+        folders.remember(&project);
+        // As older versions wrote it: a project, and the home they fell back to.
+        std::fs::write(folders.last_file(), project.to_str().unwrap()).unwrap();
+        assert_eq!(folders.last(), Some(project));
+        std::fs::write(folders.last_file(), home().to_str().unwrap()).unwrap();
+        assert_eq!(folders.last(), None);
+        folders.remember(&home());
+        assert_eq!(folders.last(), Some(home()));
     }
 
     #[test]
     fn initial_folder_is_absolute_without_resolving_symlinks() {
-        let p = |s: &str| Some(PathBuf::from(s));
+        let (folders, _) = profile();
+        let open = |s: &str| initial_folder(Some(PathBuf::from(s)), None, &folders).unwrap();
+        assert_eq!(open("."), std::path::absolute(".").unwrap());
+        assert_eq!(open("../repo"), std::path::absolute("../repo").unwrap());
         assert_eq!(
-            initial_folder(p("."), None, None),
-            std::path::absolute(".").unwrap()
-        );
-        assert_eq!(
-            initial_folder(p("../repo"), None, None),
-            std::path::absolute("../repo").unwrap()
-        );
-        assert_eq!(
-            initial_folder(p("/tmp/link/../repo"), None, None),
+            open("/tmp/link/../repo"),
             PathBuf::from("/tmp/link/../repo")
         );
     }

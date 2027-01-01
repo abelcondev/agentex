@@ -285,6 +285,12 @@ impl AgentexApp {
 
     /// Opens the pane on `tab`, loading what it shows.
     pub(crate) fn show_side_tab(&mut self, tab: SideTab, cx: &mut Context<Self>) {
+        // The other tabs show the open project.
+        if self.no_project() && tab != SideTab::Notifications {
+            self.side.open = false;
+            cx.notify();
+            return;
+        }
         self.side.open = true;
         self.side.tab = tab;
         match tab {
@@ -360,6 +366,8 @@ impl AgentexApp {
     pub(crate) fn focus_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.conv().has_card() {
             window.focus(&self.permission_focus, cx);
+        } else if self.no_project() {
+            window.focus(&self.root_focus, cx);
         } else {
             self.input.update(cx, |s, cx| s.focus(window, cx));
         }
@@ -376,6 +384,16 @@ impl AgentexApp {
         let nowhere = window.focused(cx).is_none();
         if self.settings.is_some() {
             if nowhere || input_focused || self.side_focus.contains_focused(window, cx) {
+                window.focus(&self.root_focus, cx);
+            }
+            return;
+        }
+        if self.no_project() {
+            // No composer and no card; the drawer only if it still shows.
+            let gone = input_focused
+                || self.permission_focus.is_focused(window)
+                || (!self.side.open && self.side_focus.contains_focused(window, cx));
+            if nowhere || gone {
                 window.focus(&self.root_focus, cx);
             }
             return;
@@ -465,6 +483,9 @@ impl AgentexApp {
 
     /// Opens Terminal and types into it.
     pub(crate) fn focus_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.no_project() {
+            return;
+        }
         if self.side.tab != SideTab::Terminal || !self.side.open {
             self.show_side_tab(SideTab::Terminal, cx);
         }
@@ -654,7 +675,8 @@ impl AgentexApp {
                 );
             }
             for &t in *tabs {
-                keys.push(rail_button(t, shown == Some(t), None, &p, cx));
+                let off = self.no_project() && t != SideTab::Notifications;
+                keys.push(rail_button(t, shown == Some(t), off, None, &p, cx));
             }
         }
         // Needs you: a still ember dot; else unread notices: a muted one.
@@ -675,7 +697,14 @@ impl AgentexApp {
             .gap_1()
             .children(keys)
             .child(div().flex_1())
-            .child(rail_button(bell, shown == Some(bell), bell_dot, &p, cx))
+            .child(rail_button(
+                bell,
+                shown == Some(bell),
+                false,
+                bell_dot,
+                &p,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -784,10 +813,12 @@ impl AgentexApp {
 
 /// A tab's key in the rail: a 28px ghost icon button, `selected` with an
 /// ink icon while its tab shows, and a small dot in `dot`'s colour: muted
-/// for unread notifications, ember when a task needs you.
+/// for unread notifications, ember when a task needs you. `off` is a tab that
+/// needs an open project while there is none.
 fn rail_button(
     tab: SideTab,
     active: bool,
+    off: bool,
     dot: Option<Hsla>,
     p: &Palette,
     cx: &mut Context<AgentexApp>,
@@ -802,10 +833,13 @@ fn rail_button(
         .items_center()
         .justify_center()
         .rounded(style::RADIUS_MD)
-        .cursor_pointer()
         .text_color(if active { p.ink } else { p.muted })
+        .when(off, |b| b.opacity(0.4))
+        .when(!off, |b| b.cursor_pointer())
         .when(active, |b| b.bg(p.selected))
-        .when(!active, |b| b.hover(|b| b.bg(p.hover).text_color(p.ink)))
+        .when(!active && !off, |b| {
+            b.hover(|b| b.bg(p.hover).text_color(p.ink))
+        })
         .child(Icon::new(tab.icon()).medium())
         .when_some(dot, |b, color| {
             b.child(
@@ -819,7 +853,9 @@ fn rail_button(
             )
         })
         .tooltip(move |window, cx| Tooltip::new(name).build(window, cx))
-        .on_click(cx.listener(move |this, _, window, cx| this.pick_side_tab(tab, window, cx)))
+        .when(!off, |b| {
+            b.on_click(cx.listener(move |this, _, window, cx| this.pick_side_tab(tab, window, cx)))
+        })
         .into_any_element()
 }
 

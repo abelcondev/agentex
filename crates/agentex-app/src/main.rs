@@ -8,6 +8,7 @@ mod composer_stack;
 mod continuation;
 mod conversation;
 mod draft;
+mod empty;
 mod follow_up;
 mod fonts;
 mod icons;
@@ -250,6 +251,8 @@ struct AgentexApp {
     conversations: std::collections::BTreeMap<u64, Conversation>,
     /// The runtime identity of the currently open conversation.
     active: u64,
+    /// The project open last and those removed from the sidebar, as saved.
+    folders: launch::Folders,
     /// Project, session catalog, worktree grouping, visibility, and navigation state.
     workspace: workspace::Workspace,
     session_io: session_io::SessionIo,
@@ -355,9 +358,10 @@ struct AgentexApp {
 }
 
 impl AgentexApp {
+    /// Opens on `cwd`, or on the empty state without one.
     fn new(
         rt: tokio::runtime::Handle,
-        cwd: PathBuf,
+        cwd: impl Into<Option<PathBuf>>,
         initial_prompt: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -369,20 +373,27 @@ impl AgentexApp {
         if config.has_legacy_default_mode {
             let _ = Config::clear_legacy_default_mode();
         }
-        Self::with_config(rt, config, cwd, initial_prompt, window, cx)
+        let folders = launch::Folders::new(app_state_dir());
+        Self::with_config(rt, config, folders, cwd, initial_prompt, window, cx)
     }
 
     fn with_config(
         rt: tokio::runtime::Handle,
         config: Config,
-        cwd: PathBuf,
+        folders: launch::Folders,
+        cwd: impl Into<Option<PathBuf>>,
         initial_prompt: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let cwd = cwd.into();
+        // Without a project there is nobody to send a prompt to.
+        let initial_prompt = initial_prompt.filter(|_| cwd.is_some());
+        let project = cwd.is_some();
+        let cwd = cwd.unwrap_or_else(empty::placeholder_dir);
         let config_migration_notice = config.migration_notice();
         let provider = config.provider(None).expect("default provider");
-        let hidden_folders = launch::hidden_folders();
+        let hidden_folders = folders.hidden();
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(2, 10)
@@ -405,7 +416,9 @@ impl AgentexApp {
         input.update(cx, |s, cx| s.focus(window, cx));
 
         let usage = usage::Usage::default();
-        let mcp = Mcp::start(&rt, &config.mcp_servers, &cwd);
+        let mcp = project
+            .then(|| Mcp::start(&rt, &config.mcp_servers, &cwd))
+            .flatten();
         let (permissions, rules_error) = load_permissions(&cwd);
         let (hooks, hooks_error) = load_hooks(&cwd);
         let agent = Agent::new(provider.clone(), cwd.clone())
@@ -448,6 +461,7 @@ impl AgentexApp {
             config,
             conversations: std::collections::BTreeMap::from([(1, conv)]),
             active: 1,
+            folders,
             workspace: workspace::Workspace::new(sidebar::archived_sessions(), hidden_folders),
             session_io: session_io::SessionIo::startup(initial_prompt, config_migration_notice),
             sidebar_open: true,
@@ -677,6 +691,9 @@ impl AgentexApp {
     /// The MCP servers for `cwd`: the open conversation's or a parked one's
     /// if they run there, else new ones.
     fn mcp_for(&self, cwd: &std::path::Path) -> Option<Arc<Mcp>> {
+        if cwd == launch::no_project_dir() {
+            return None;
+        }
         self.conversations()
             .filter_map(|c| c.mcp.as_ref())
             .find(|m| worktree::path_key(m.cwd()) == worktree::path_key(cwd))
@@ -694,6 +711,8 @@ impl AgentexApp {
         mcp: Option<Arc<Mcp>>,
         cx: &mut Context<Self>,
     ) {
+        // Opened by the user: a project removed from the sidebar comes back.
+        self.unhide_project(&agent.cwd, cx);
         let token = self.open_agent(agent, provider, mcp, cx);
         let (key, draft) = (self.draft_key(), self.take_draft(cx));
         let old_token = self.active;
@@ -730,8 +749,6 @@ impl AgentexApp {
         self.next_token += 1;
         let token = self.next_token;
         let (session_id, cwd) = (agent.session_id.clone(), agent.cwd.clone());
-        // Opened, or made here: a folder removed from the list comes back.
-        self.unhide_project(&cwd, cx);
         let (todos, usage, context_tokens) =
             (agent.todos().to_vec(), agent.usage, agent.context_tokens);
         let (session, events) = Self::start_session(&self.rt, agent, token, cx);
@@ -899,6 +916,14 @@ impl AgentexApp {
     /// holds unsaved/protected state; else cancels and removes it, and its
     /// draft waits under `key`.
     fn leave(&mut self, old_token: u64, key: draft::DraftKey, draft: draft::Draft) {
+        if self
+            .conversations
+            .get(&old_token)
+            .is_some_and(Conversation::is_placeholder)
+        {
+            self.leave_placeholder(old_token);
+            return;
+        }
         let keep = self.conversations.get(&old_token).is_some_and(|old| {
             // Reopening from disk before a queued rename or provider save finishes
             // would start a second agent with stale metadata; unsaved results and
@@ -1017,7 +1042,7 @@ impl AgentexApp {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.conv().stopping {
+        if self.conv().stopping || self.no_project() {
             return;
         }
         if self.submit_after_dictation(cx) {
@@ -2080,8 +2105,8 @@ impl AgentexApp {
             if let Ok(Ok(Some(mut paths))) = paths.await
                 && let Some(dir) = paths.pop()
             {
-                launch::remember_folder(&dir);
                 let _ = this.update_in(cx, |this, window, cx| {
+                    this.folders.remember(&dir);
                     this.open_project(dir, window, cx);
                 });
             }
@@ -2194,6 +2219,9 @@ impl AgentexApp {
     /// One git snapshot at a time. Repeated opens or turn completions coalesce
     /// into a single follow-up for the current folder.
     fn refresh_git_snapshot(&mut self, full: bool, cx: &mut Context<Self>) {
+        if self.no_project() {
+            return;
+        }
         if full {
             self.git_menu_pending = true;
         } else {
@@ -2498,8 +2526,12 @@ impl AgentexApp {
             .as_ref()
             .filter(|(id, _)| *id == self.conv().session_id && self.settings.is_none())
             .map(|(_, input)| input.clone());
+        // The empty state says it all: the header is only a place to drag.
+        let bare = self.no_project() && self.settings.is_none();
         let title = if self.settings.is_some() {
             "Settings".to_string()
+        } else if bare {
+            String::new()
         } else {
             self.session_title()
         };
@@ -2698,7 +2730,7 @@ impl AgentexApp {
                     )
                 }),
         )
-        .child(
+        .children((!bare).then(|| {
             div()
                 .id("header-folder")
                 .flex_none()
@@ -2714,8 +2746,8 @@ impl AgentexApp {
                 .tooltip({
                     let path = self.conv().cwd.display().to_string();
                     move |window, cx| Tooltip::new(path.clone()).build(window, cx)
-                }),
-        )
+                })
+        }))
         .map(|row| match renaming {
             Some(input) => row.child(div().w(px(320.)).child(Input::new(&input).small())),
             None => row.child(
@@ -2727,7 +2759,7 @@ impl AgentexApp {
                     .child(title),
             ),
         })
-        .when(self.settings.is_none(), |row| {
+        .when(self.settings.is_none() && !bare, |row| {
             let home = self.conv().items.is_empty() && !self.conv().running;
             row.child(menu)
                 .when(!home || behind.is_some(), |row| row.children(git_popover))
@@ -2871,7 +2903,11 @@ impl Render for AgentexApp {
                 .min_h_0()
                 .w_full()
                 .pr(covered)
-                .child(self.render_conversation(window, cx))
+                .child(if self.no_project() {
+                    self.render_empty(cx)
+                } else {
+                    self.render_conversation(window, cx).into_any_element()
+                })
                 .into_any_element(),
         };
         // The side pane: a drawer over the main panel.
@@ -3021,15 +3057,15 @@ fn main() {
     let handle = rt.handle().clone();
     // agentex-app [FOLDER] [PROMPT].
     let initial_prompt = std::env::args().nth(2);
+    let folders = launch::Folders::new(session::data_dir());
     let cwd = launch::initial_folder(
         std::env::args().nth(1).map(PathBuf::from),
         std::env::current_dir().ok(),
-        std::env::var_os("HOME").map(PathBuf::from),
+        &folders,
     );
-    // Keep the user's spelling, but never persist a folder relative to a
-    // future bundled launch's working directory. Do not resolve symlinks.
-    let cwd = std::path::absolute(&cwd).unwrap_or(cwd);
-    launch::remember_folder(&cwd);
+    if let Some(cwd) = &cwd {
+        folders.remember(cwd);
+    }
     snapshot::start_from_env();
 
     gpui_kit::application()

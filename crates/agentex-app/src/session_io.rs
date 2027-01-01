@@ -168,7 +168,11 @@ impl AgentexApp {
 
     fn scan_sessions(&mut self, mut scanner: Scanner, refresh: Refresh, cx: &mut Context<Self>) {
         let revision = self.workspace.title_revision();
-        let folders = self.conversations().map(|c| c.cwd.clone()).collect();
+        let folders = self
+            .conversations()
+            .filter(|c| !c.is_placeholder())
+            .map(|c| c.cwd.clone())
+            .collect();
         let hidden = self.workspace.hidden_folders().to_vec();
         let task = cx.background_executor().spawn(async move {
             let snapshot = scanner.snapshot(refresh, folders, hidden);
