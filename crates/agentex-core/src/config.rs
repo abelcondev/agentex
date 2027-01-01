@@ -262,8 +262,8 @@ impl Default for Voice {
         Self {
             language: VoiceLanguage::Auto,
             speak: true,
-            end_silence_ms: 1000,
-            least_level_db: -45,
+            end_silence_ms: 1500,
+            least_level_db: -40,
         }
     }
 }
@@ -1212,18 +1212,31 @@ mod tests {
     }
 
     #[test]
-    fn voice_default_and_round_trip() {
-        let file: FileConfig = toml::from_str("[voice]\nspeak = false\n").unwrap();
-        assert!(!file.voice.speak);
-        assert_eq!(file.voice.least_level(), -45);
-        assert_eq!(file.voice.end_silence_ms, Voice::default().end_silence_ms);
+    fn voice_defaults_only_fill_missing_fields() {
+        for (text, level, pause) in [
+            ("", -40, 1500),
+            ("[voice]\nleast_level_db = -45", -45, 1500),
+            ("[voice]\nend_silence_ms = 1000", -40, 1000),
+            (
+                "[voice]\nleast_level_db = -45\nend_silence_ms = 1000",
+                -45,
+                1000,
+            ),
+        ] {
+            let file: FileConfig = toml::from_str(text).unwrap();
+            assert_eq!(file.voice.least_level(), level, "{text}");
+            assert_eq!(file.voice.end_silence().as_millis(), pause, "{text}");
+        }
+    }
 
+    #[test]
+    fn voice_round_trip() {
         let path = tmp("voice");
         std::fs::write(&path, "# mine\nmemory = false\n").unwrap();
         let voice = Voice {
             language: VoiceLanguage::English,
             speak: false,
-            end_silence_ms: 1500,
+            end_silence_ms: 2500,
             least_level_db: -38,
         };
         save_voice_to(&path, &voice).unwrap();

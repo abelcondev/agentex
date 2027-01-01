@@ -1278,7 +1278,7 @@ impl AgentexApp {
                         "New task in worktree",
                         &p,
                     )
-                    .child(kbd("⇧⌘N", &p))
+                    .child(kbd("N", true, &p))
                     .on_click(
                         cx.listener(|this, _, window, cx| this.new_worktree_task(None, window, cx)),
                     ),
@@ -1568,7 +1568,7 @@ impl AgentexApp {
                                                 ),
                                         )
                                         .child(div().flex_1().child("Open folder"))
-                                        .child(kbd("⌘O", &p))
+                                        .child(kbd("O", false, &p))
                                 })
                                 .on_click(move |_, window, cx| {
                                     let _ =
@@ -2226,9 +2226,10 @@ fn section_header(label: &'static str, p: &Palette) -> Div {
         .child(div().flex_1().child(label))
 }
 
-/// A keyboard shortcut: mono, faint, in a hairline ring.
-pub(crate) fn kbd(keys: &'static str, p: &Palette) -> Div {
-    div()
+/// A Command shortcut with an optional Shift modifier.
+fn kbd(key: &'static str, shift: bool, p: &Palette) -> Div {
+    h_flex()
+        .gap(px(1.))
         .flex_none()
         .px(px(5.))
         .rounded(style::RADIUS_XS)
@@ -2237,7 +2238,11 @@ pub(crate) fn kbd(keys: &'static str, p: &Palette) -> Div {
         .text_size(px(11.))
         .line_height(px(16.))
         .text_color(p.faint)
-        .child(keys)
+        .when(shift, |row| {
+            row.child(Icon::new(Lucide::ArrowBigUp).size(px(13.)))
+        })
+        .child(Icon::new(Lucide::Command).size(px(11.)))
+        .child(key)
 }
 
 /// A worktree agent's state: working, needing the user, done with its PR

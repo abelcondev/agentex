@@ -683,7 +683,7 @@ fn through_pause(session: &Session, events: &mut Events) -> Vec<Event> {
 #[test]
 fn complete_turns_finish_at_the_configured_frame_and_hesitations_at_five_seconds() {
     for phrases in [SPANISH, ENGLISH, &["Necesito esto para.", "¡Para!"]] {
-        for ms in [400, 1000, 2000] {
+        for ms in [400, 1000, 1500, 2000] {
             let (mic, session, mut events) = talk(phrases, ms, None);
             let frames = |value, n| mic.sink().push(vec![value; n * FRAME], SAMPLE_RATE);
             let baseline = ms as usize / 16;

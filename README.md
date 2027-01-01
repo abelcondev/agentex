@@ -634,7 +634,8 @@ is told apart from the echo only while nothing is being read.
 [voice]
 language = "auto"      # auto, spanish or english
 speak = true           # read replies aloud in a conversation
-end_silence_ms = 1000  # the silence that ends what you say, 300 to 5000
+least_level_db = -40   # minimum voice level in dBFS, -55 to -25
+end_silence_ms = 1500  # pause before sending in ms, 300 to 5000
 ```
 
 ### Side pane (app)
