@@ -82,9 +82,10 @@ impl SettingsView {
             .dropdown_caret(true)
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;
+                let default = config::Voice::default().least_level();
                 for level in (-55..=-25).step_by(5) {
                     let owner = owner.clone();
-                    let suffix = if level == -45 { " (default)" } else { "" };
+                    let suffix = if level == default { " (default)" } else { "" };
                     menu = menu.item(
                         PopupMenuItem::new(format!("{level} dBFS{suffix}"))
                             .checked(db == level)
