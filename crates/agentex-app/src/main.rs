@@ -1868,9 +1868,9 @@ impl AgentexApp {
         restate || self.runs.changed
     }
 
-    /// A turn ended: if the user didn't see it, it goes in the inbox, and
-    /// sounds once the task is over ([`Self::sound_settled`]), as finished unless it now needs the user (then
-    /// [`Self::note_status`] told them).
+    /// A turn ended: if the user didn't see it, it goes in the inbox as
+    /// finished, unless it now needs the user (then [`Self::note_status`]
+    /// told them). It sounds once the task is over ([`Self::sound_settled`]).
     fn turn_ended_unseen(&mut self, token: u64, cx: &mut Context<Self>) {
         let open = self.is_active(token);
         let Some((id, cwd)) = self

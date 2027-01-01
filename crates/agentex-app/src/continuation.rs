@@ -113,10 +113,12 @@ impl AgentexApp {
                 Outcome::Finished if conv.turn_failed => {
                     self.task_ended(&id, Outcome::Failed, cx);
                 }
-                // A CI watch, say: its end starts another turn, and
-                // [`Self::sound_settled`] has it settle again without one.
+                // A CI watch, say: its end starts another turn.
                 Outcome::Finished
-                    if conv.session.has_running_tasks() || conv.session.background_busy() => {}
+                    if conv.session.has_running_tasks() || conv.session.background_busy() =>
+                {
+                    self.watch_task_background(token, cx);
+                }
                 // It asks the user something: the answer goes on with it.
                 Outcome::Finished if turn_asks(&conv.items) => {}
                 outcome => self.task_ended(&id, outcome, cx),
