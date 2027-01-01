@@ -111,18 +111,44 @@ CFG_TEST = ["#", "[", "cfg", "(", "test", ")", "]"]
 
 
 def split_tests(toks):
-    """The tokens outside and inside `#[cfg(test)] mod name { ... }` blocks."""
+    """The tokens outside and inside items marked `#[cfg(test)]`."""
     words, code, tests, at = texts(toks), [], [], 0
     while at < len(toks):
-        if (words[at:at + 7] == CFG_TEST and words[at + 7:at + 8] == ["mod"]
-                and words[at + 9:at + 10] == ["{"]):
-            end = closing(toks, at + 9) + 1
-            tests += toks[at:end]
-            at = end
-        else:
+        if words[at:at + 7] != CFG_TEST:
             code.append(toks[at])
             at += 1
+            continue
+        end = at + 7
+        while words[end:end + 2] == ["#", "["]:
+            end = closing(toks, end + 1) + 1
+        # The item ends at its `;`, its `{ ... }` or, for a field, its `,`.
+        while end < len(toks) and words[end] not in (";", ",", "{", "}"):
+            end = closing(toks, end) + 1 if words[end] in ("(", "[") else end + 1
+        if words[end:end + 1] == ["{"]:
+            end = closing(toks, end)
+        elif words[end:end + 1] == ["}"]:
+            end -= 1
+        tests += toks[at:end + 1]
+        at = end + 1
     return code, tests
+
+
+def has_tests(toks):
+    """Whether an attribute like `#[test]` or `#[gpui_kit::test]` is here."""
+    words = texts(toks)
+    return any(word == "test" and words[i + 1:i + 2] in (["]"], ["("])
+               and (words[i - 2:i] == ["#", "["] or words[i - 1] == ":")
+               for i, word in enumerate(words))
+
+
+def strings(toks):
+    """What the string literals say, whichever way they are written."""
+    found = []
+    for kind, text in toks:
+        if kind in ("str", "raw", "bytes"):
+            text = re.sub(r'^[bcr]*#*"|"#*$', "", text)
+            found.append(text if kind == "raw" else re.sub(r'\\(["\\])', r"\1", text))
+    return found
 
 
 # ---- The tree at one revision ----
@@ -175,10 +201,11 @@ class Tree:
             self.modules[path] = (known[0], known[1] and test)
             return
         self.modules[path] = (name, test)
-        toks = self.tokens(path)
+        self.declared(path, self.tokens(path), folder, name, test, posixpath.dirname(path))
+
+    def declared(self, path, toks, folder, name, test, beside):
         words = texts(toks)
-        depth, attrs = 0, []
-        i = 0
+        attrs, i = [], 0
         while i < len(words):
             word = words[i]
             if word == "#" and words[i + 1:i + 2] == ["["]:
@@ -186,22 +213,25 @@ class Tree:
                 attrs.append(words[i:end + 1])
                 i = end + 1
                 continue
-            if depth == 0 and word == "mod" and words[i + 2:i + 3] == [";"]:
+            if word == "mod" and words[i + 2:i + 3] in ([";"], ["{"]):
                 child = words[i + 1]
+                inner = (f"{folder}{child}/", name + (child,), test or CFG_TEST in attrs)
+                if words[i + 2] == "{":
+                    end = closing(toks, i + 2)
+                    self.declared(path, toks[i + 3:end], *inner, f"{folder}{child}")
+                    i, attrs = end + 1, []
+                    continue
                 given = [a[4] for a in attrs if a[2:4] == ["path", "="]]
-                if given:
-                    options = [posixpath.join(posixpath.dirname(path), given[0].strip('"'))]
-                else:
-                    options = [f"{folder}{child}.rs", f"{folder}{child}/mod.rs"]
+                options = ([posixpath.normpath(posixpath.join(beside, given[0].strip('"')))]
+                           if given else [f"{folder}{child}.rs", f"{folder}{child}/mod.rs"])
                 for option in options:
                     if option in self.paths:
-                        self.walk(option, f"{folder}{child}/", name + (child,),
-                                  test or CFG_TEST in attrs)
+                        self.walk(option, *inner)
             if word in CLOSE:
-                depth += 1
-            elif word in CLOSE.values():
-                depth -= 1
-            if word not in ("pub", "crate", "super", "in", "(", ")"):
+                # `pub(crate) mod` keeps its attributes, a body has its own.
+                i, attrs = closing(toks, i) + 1, attrs if words[i - 1:i] == ["pub"] else []
+                continue
+            if word != "pub":
                 attrs = []
             i += 1
 
@@ -210,18 +240,21 @@ class Tree:
 
 # Methods that only draw the text they get.
 TEXT_METHODS = {"child", "label", "tooltip", "placeholder"}
-# What a drawing function may call by name or path. Methods are fine: without
-# `self`, a context or a window it holds nothing but elements and plain values.
+# What a drawing function may call by name or path, and its methods: styling only.
 DRAWING = {
     "div", "h_flex", "v_flex", "px", "rems", "relative", "svg", "Icon::new",
     "SharedString::from", "crate::fonts::mono",
 }
 DRAWING_PATH = re.compile(r"(?:Lucide|FontWeight|style)::\w+")
+DRAWING_METHOD = re.compile(
+    r"(?:child|children|when|to_string|hairline_ring|raised_shadow|type_style|small|medium|truncate)"
+    r"|(?:bg|border|flex|font|gap|h|items|justify|line|max|mb|min|ml|mr|mt|mx|my|opacity|overflow"
+    r"|p|pb|pl|pr|pt|px|py|rounded|shadow|size|text|w|whitespace)(?:_\w+)?")
 PLAIN_TYPES = {
     "&", "'static", "str", "bool", "Palette", "Pixels", "Lucide", "SharedString",
     "String", "usize", "u32", "f32",
 }
-FORBIDDEN = {"unsafe", "loop", "while", "for", "static", "extern", "self", "fn", "return", "!"}
+FORBIDDEN = {"unsafe", "loop", "while", "for", "static", "extern", "self", "fn", "return", "move", "!"}
 
 
 def drawing_functions(toks):
@@ -259,12 +292,33 @@ def only_draws(body):
     words = texts(body)
     if FORBIDDEN & set(words):
         return False
-    i = 0
+    calls, i = [], 0
     while i < len(body):
-        if body[i][0] != "ident" or words[i - 1:i] == ["."]:
+        kind, word = body[i]
+        if kind == "punct":
+            if word in CLOSE:
+                calls.append(words[i - 2:i] if i > 1 else [])
+            elif word in CLOSE.values():
+                calls.pop()
+            elif word == "|":
+                # Only `.when(condition, |element| ...)`. Any other closure could
+                # be an event handler, which gets a context.
+                if (calls[-1:] != [[".", "when"]] or words[i - 1] != ","
+                        or body[i + 1][0] != "ident" or words[i + 2] != "|"):
+                    return False
+                i += 3
+                continue
             i += 1
             continue
-        path, j = words[i], i + 1
+        if kind != "ident":
+            i += 1
+            continue
+        if words[i - 1:i] == ["."]:
+            if words[i + 1:i + 2] in (["("], [":"]) and not DRAWING_METHOD.fullmatch(word):
+                return False
+            i += 1
+            continue
+        path, j = word, i + 1
         while words[j:j + 2] == [":", ":"]:
             if j + 2 >= len(body) or body[j + 2][0] != "ident":
                 return False
@@ -279,14 +333,15 @@ def only_draws(body):
 
 def without_drawing(toks, functions):
     """`toks` with these functions, their doc comments and the arguments of
-    calls to them removed."""
+    calls to them removed, and the strings that went with them."""
     words, spans = texts(toks), sorted(functions.values())
-    out, i = [], 0
+    out, removed, i = [], [], 0
     while i < len(toks):
         if spans and spans[0][0] == i:
             while out and out[-1][0] == "doc":
                 out.pop()
-            i = spans.pop(0)[1]
+            start, i = spans.pop(0)
+            removed += strings(toks[start:i])
             continue
         out.append(toks[i])
         # A call whose arguments are plain values: `name("x", true, &p)`.
@@ -296,10 +351,11 @@ def without_drawing(toks, functions):
             args = toks[i + 2:end]
             if all(k in ("str", "num", "ident") or t in ("&", ",") for k, t in args):
                 out += [("punct", "("), ("punct", ")")]
+                removed += strings(args)
                 i = end + 1
                 continue
         i += 1
-    return out
+    return out, removed
 
 
 def without_bundled_icons(toks):
@@ -332,25 +388,25 @@ def swapped_text(old, new, i):
 
 
 def presentation(old, new):
-    """None unless old -> new only changes what is drawn. Otherwise whether a
-    drawing function changed, and the texts that did."""
+    """None unless old -> new only changes what is drawn. Otherwise the drawing
+    functions that changed, and (old, new) texts."""
     old, new = without_bundled_icons(old), without_bundled_icons(new)
     functions = [drawing_functions(old), drawing_functions(new)]
     both = functions[0].keys() & functions[1].keys()
     changed = {name for name in both
                if texts(old[slice(*functions[0][name])]) != texts(new[slice(*functions[1][name])])}
-    old, new = (without_drawing(toks, {n: f[n] for n in changed})
-                for toks, f in zip((old, new), functions))
+    (old, before), (new, after) = (without_drawing(toks, {n: f[n] for n in changed})
+                                   for toks, f in zip((old, new), functions))
     if len(old) != len(new):
         return None
-    swaps = []
+    swaps = [(text, "") for text in set(before) ^ set(after)]
     for i, (a, b) in enumerate(zip(old, new)):
         if a == b or swapped_icon(old, new, i):
             continue
         if not swapped_text(old, new, i):
             return None
-        swaps.append((a[1], b[1]))
-    return bool(changed), swaps
+        swaps.append((*strings([a]), *strings([b])))
+    return changed, swaps
 
 
 # ---- Changes to a setting's default value ----
@@ -397,28 +453,38 @@ def readers(toks, names):
     return names
 
 
-def modules_using(tree, crate, names):
-    """Top-level modules of `crate` with a file that mentions any of `names`.
-    None when the crate root does, which means all of them."""
+def holders(toks, struct):
+    """The fields of this file's structs that hold a `struct`."""
+    words = texts(toks)
+    return {words[i - 2] for i, word in enumerate(words)
+            if word == struct and words[i - 1] == ":" and words[i - 2] != ":"
+            and toks[i - 2][0] == "ident" and words[i + 1] in (",", "}")}
+
+
+def files_using(tree, crate, names, fields):
+    """The files of `crate` that mention any of `names` or read any of `fields`."""
     inside = {path: name for path, (name, _) in tree.modules.items()
               if path.startswith(f"crates/{crate}/src/")}
     # `voice::Voice` and `Event::Voice` name this crate's own items, not config's.
     own = {part for name in inside.values() for part in name} - {"config"}
-    found = set()
-    for path, name in inside.items():
+    # The app's views have fields of their own with the same names. A view that
+    # keeps a setting in one names the setting's type, so it is found by that.
+    views = {"self", "this", "app"} if crate == APP else set()
+    for path in inside:
         toks = tree.tokens(path)
         words = texts(toks)
         for i, (kind, text) in enumerate(toks):
+            if (kind == "ident" and text in fields and words[i - 1] == "."
+                    and words[i - 2] not in views):
+                yield path
+                break
             if kind != "ident" or text not in names:
                 continue
             if text[0].isupper() and i > 2 and words[i - 2:i] == [":", ":"] \
                     and (words[i - 3] in own or words[i - 3][0].isupper()):
                 continue
-            if not name:
-                return None
-            found.add(name[0])
+            yield path
             break
-    return found
 
 
 # ---- The plan ----
@@ -440,25 +506,97 @@ def changed_files(start, head):
             raise Full("unusual path")
 
 
-def read_elsewhere(trees, path, swaps):
-    """Whether a changed text may matter outside its own call: the same literal
-    appears again, or a test has a part that only the old or the new text has."""
-    strings = {text for swap in swaps for text in swap}
+def test_tokens(tree, path):
+    toks = tree.tokens(path)
+    test_only = tree.modules.get(path, ((), True))[1]
+    return toks if test_only else split_tests(toks)[1]
+
+
+def app_files(tree):
+    # No other crate can see what the app draws.
+    return [path for path in tree.paths if re.fullmatch(f"crates/{APP}/.*\\.rs", path)]
+
+
+def tests_read(trees, swaps):
+    """Whether a test may look for a text: one that is, or is part of, only the
+    old or only the new one."""
     for tree in trees:
-        for other in tree.paths:
-            # No other crate can see what the app draws.
-            if not re.fullmatch(f"crates/{APP}/.*\\.rs", other):
-                continue
-            toks = tree.tokens(other)
-            hits = [t for k, t in toks if k == "str" and t in strings]
-            if hits and (other != path or len(hits) != len(set(hits))):
-                return True
-            tests = toks if tree.modules.get(other, ((), True))[1] else split_tests(toks)[1]
-            for kind, text in tests:
-                part = text.strip('"')
-                if kind == "str" and any((part in old) != (part in new) for old, new in swaps):
+        for path in app_files(tree):
+            for part in strings(test_tokens(tree, path)):
+                if any((part in old) != (part in new) for old, new in swaps):
                     return True
     return False
+
+
+def module_tests(tree, crate, module):
+    """The filter for a top-level module's own tests, or None without any."""
+    if module and any(name[:1] == module[:1] and has_tests(tree.tokens(path))
+                      for path, (name, _) in tree.modules.items()
+                      if path.startswith(f"crates/{crate}/src/")):
+        return module[0]
+    return None
+
+
+def pieces(text):
+    """The fixed parts of a text completed at run time, like "task-{id}"."""
+    return re.split(r"\{[^{}]*\}", text)
+
+
+def same_selector(a, b):
+    """Whether a text in a test can be this selector, either one completed at
+    run time. A test's text with no fixed part says nothing ("{}")."""
+    one, other = pieces(a), pieces(b)
+    if len(one) > 1 and max(map(len, one)) < 3:
+        return False
+    if len(one) > 1 and len(other) > 1:
+        return any(len(part) > 2 and part in text
+                   for parts, text in ((one, b), (other, a)) for part in parts)
+    return any(re.fullmatch(".*".join(map(re.escape, parts)), text, re.DOTALL)
+               for parts, text in ((one, b), (other, a)))
+
+
+def view_tests(tree, path):
+    """Filters for the tests that may look at what this app file draws or does:
+    its module's own, and those that name the module or look for an element by a
+    selector it gives. {None}, every test, when that finds none or can't tell."""
+    module = tree.modules[path][0]
+    if not module:
+        return {None}
+    found = {module_tests(tree, APP, module)} - {None}
+    toks = split_tests(tree.tokens(path))[0]
+    selectors = set()
+    for i, word in enumerate(texts(toks)):
+        if word == "debug_selector" and i + 1 < len(toks) and toks[i + 1][1] == "(":
+            given = strings(toks[i + 1:closing(toks, i + 1)])
+            if not given or not all(any(pieces(text)) for text in given):
+                return {None}
+            selectors.update(given)
+    for other in app_files(tree):
+        name = tree.modules.get(other, ((), True))[0]
+        toks = test_tokens(tree, other)
+        words = texts(toks)
+        if name[:1] == module[:1] or not has_tests(toks):
+            continue
+        names_it = any(word == module[0] and words[i + 1:i + 3] == [":", ":"]
+                       for i, word in enumerate(words))
+        # A selector made only of values, "{what}-{id}", can be any.
+        any_selector = any(
+            len(pieces(text)) > 1 and max(map(len, pieces(text))) < 3
+            for i, word in enumerate(words[:-1]) if word == "debug_bounds" and words[i + 1] == "("
+            for text in strings(toks[i + 1:closing(toks, i + 1)]))
+        looked_for = set(strings(toks))
+        if names_it or any_selector or any(
+                same_selector(text, selector) for text in looked_for for selector in selectors):
+            # `tests::` would match every module's tests, so name the root's.
+            found |= {"::".join(name)} if name else \
+                {f"tests::{words[i + 1]}" for i, word in enumerate(words) if word == "fn"}
+    return found or {None}
+
+
+def used_elsewhere(trees, path, functions):
+    return bool(functions) and any(
+        functions & set(texts(tree.tokens(other)))
+        for tree in trees for other in app_files(tree) if other != path)
 
 
 def embeds_markdown(tree):
@@ -476,7 +614,7 @@ def plan(base, head):
     trees = Tree(start), Tree(head)
     new_tree = trees[1]
     # Crates to build and test whole, crates to lint, and test filters.
-    whole, lint, filters = set(), set(), {}
+    whole, lint, filters = set(), set(), {APP: set(), CORE: set()}
     owners, kinds, stress = set(), set(), False
 
     for status, path in changed_files(start, head):
@@ -505,41 +643,43 @@ def plan(base, head):
             (old, old_tests), (new, new_tests) = (split_tests(t.tokens(path)) for t in trees)
             test_only = old == new and old_tests != new_tests
             if old == new and not test_only:
-                # Comments or layout only: it still has to build.
-                kinds.add("text")
-                if crate in (APP, CORE):
-                    filters.setdefault(crate, set()).add(module[0] if module else None)
-                else:
+                # Plain comments or line breaks: nothing to run, but it has to build.
+                kinds.add("comments")
+                if crate not in (APP, CORE):
                     whole.add(crate)
                 continue
             if crate == APP and not test_only:
                 shown = presentation(old, new)
                 if shown and old_tests == new_tests and module \
-                        and not read_elsewhere(trees, path, shown[1]):
+                        and not used_elsewhere(trees, path, shown[0]) \
+                        and not tests_read(trees, shown[1]):
                     if shown[0]:
                         kinds.add("drawing")
                         lint.add(APP)
                     else:
                         kinds.add("text")
-                    filters.setdefault(APP, set()).add(module[0])
+                    filters[APP] |= view_tests(new_tree, path)
                     continue
             if crate == CORE and path == "crates/agentex-core/src/config.rs":
                 names = changed_defaults(old, new)
                 if names:
                     kinds.add("default")
+                    # The struct's name and the field's.
+                    fields = set()
+                    for struct in names:
+                        fields |= holders(new, struct)
                     names = readers(new, names)
-                    # The hosted `core` job lints and tests the rest of the crate.
-                    for owner in (CORE, APP):
-                        using = modules_using(new_tree, owner, names)
-                        if using is None:
-                            whole.add(owner)
-                        else:
-                            filters.setdefault(owner, set()).update(using)
+                    for user in files_using(new_tree, CORE, names, fields):
+                        filters[CORE].add(module_tests(new_tree, CORE, new_tree.modules[user][0]))
+                    for user in files_using(new_tree, APP, names, fields):
+                        filters[APP] |= ({new_tree.modules[user][0][0]}
+                                         if new_tree.modules[user][1] else
+                                         view_tests(new_tree, user))
                     continue
         if test_only:
             kinds.add("tests")
             if crate == CORE:
-                filters.setdefault(CORE, set()).add(module[0] if module else None)
+                filters[CORE].add(module_tests(new_tree, CORE, module))
             else:
                 whole.add(crate)
                 lint.add(crate)
@@ -550,7 +690,7 @@ def plan(base, head):
             raise Full("production code changed in several crates")
         for affected in (crate, *DEPENDENTS[crate]):
             if affected == CORE:
-                filters.setdefault(CORE, set()).add(module[0] if module else None)
+                filters[CORE].add(module_tests(new_tree, CORE, module))
             else:
                 whole.add(affected)
                 lint.add(affected)
@@ -587,7 +727,7 @@ def stages(whole, lint, filters, stress):
         yield "clippy", ["cargo", "clippy", *packages(lint), "--all-targets", "--locked",
                          "--", "-D", "warnings"]
     for crate, names in sorted(filters.items()):
-        if crate in whole:
+        if crate in whole or not names:
             continue
         if None in names:
             whole.add(crate)
@@ -596,7 +736,8 @@ def stages(whole, lint, filters, stress):
         names = names | {"icons"} if crate == APP else names
         target = ["--bin", APP] if crate == APP else ["--lib"]
         yield f"{crate[8:]} tests", ["cargo", "test", "-p", crate, *target, "--locked", "--",
-                                     *(f"{name}::" for name in sorted(names))]
+                                     *(name if name.startswith("tests::") else f"{name}::"
+                                       for name in sorted(names))]
     if CORE in whole:
         yield "core tests", ["cargo", "test", "-p", CORE, "--lib", "--locked"]
     tested = whole - {CORE}

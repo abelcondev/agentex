@@ -338,23 +338,28 @@ union of the rows below.
 | Level | What qualifies | Checks |
 |---|---|---|
 | docs only | Additions and edits to `README.md` at the root or simple Markdown names directly under `docs/`, regular and not executable | Nonempty UTF-8, no NUL, `git diff --check` |
-| `text` | In the app, only the text given to `.child`, `.label`, `.tooltip` or `.placeholder`, the icon given to `Icon::new` or `.icon`, the names in `icon_assets!`, or plain comments | fmt, build of the app, its `icons` tests and those of the changed module |
-| `drawing` | A free function that returns a `Div` and takes only plain values, and calls to it. It may call only element builders | The same plus clippy on the app |
-| `default` | Whole numbers and booleans in an `impl Default` of the core `config.rs` | fmt, build of the app, and the tests of the core and app modules that read the value, directly or through functions of `config.rs` |
-| `tests` | `#[cfg(test)]` modules, and the voice crates' examples | fmt, build, and clippy and tests of that crate. For the core crate, that module's tests |
-| `module` | Any other edit to declared modules of one of the four crates | fmt, build, clippy and every test of that crate and of the app if it links it. For the core crate, the changed modules' tests, and the hosted `core` job runs the rest |
+| `comments` | Plain comments and line breaks. Doc comments don't count, since clippy reads them | fmt and build |
+| `text` | In the app, only the text given to `.child`, `.label`, `.tooltip` or `.placeholder`, the icon given to `Icon::new` or `.icon`, or the names in `icon_assets!` | fmt, build of the app, and the tests that look at the view (below) |
+| `drawing` | A free function, used only in its file, that returns a `Div` from plain values with element builders and styling methods, and the calls to it. An event handler or a context disqualifies it | The same plus clippy on the app |
+| `default` | Whole numbers and booleans in an `impl Default` of the core `config.rs` | fmt, build of the app, and the tests of the core and app modules that read the value: by name, through a function of `config.rs` or by passing on the struct |
+| `tests` | `#[cfg(test)]` code, and the voice crates' examples | fmt, build, and clippy and tests of that crate. For the core crate, that module's tests |
+| `module` | Any other edit to declared modules of one of the four crates | fmt, build, clippy and every test of that crate and of the app if it links it. For the core crate, that module's tests, and the hosted `core` job runs the rest |
 | `full` | Everything else | fmt, build, clippy and tests of the three macOS crates, and stress |
 
+The tests that look at a view are its own module's, those that name the module,
+those that find an element by a `debug_selector` of the file, and the `icons`
+tests, which also check that every icon the app names is bundled (a missing one
+compiles and draws nothing). When none is found or a selector can't be read, the
+whole app suite runs. So it does for a default that `main.rs` reads.
+
 `module` also runs the stress smoke when the core crate changes or when an app
-module outside `OFF_STRESS` does. That list holds the modules the stress test
-never reaches. Markdown next to code adds no checks.
+module outside `OFF_STRESS` does. Markdown next to code adds no checks.
 
 These always get the full gate: manifests, `Cargo.lock`, scripts, assets,
 fixtures, the CLI and eval crates, undeclared modules, mode changes, production
 code in several crates (apart from defaults), Markdown embedded in the build,
 syntax the tokenizer doesn't know, and missing or ambiguous history. A text that
-appears elsewhere in the app, or that a test may match by a part the edit adds or
-removes, is a `module` change.
+a test may look for, whole or in part, is a `module` change.
 To support a new kind of small change, add what proves it is safe and a test
 for what must not pass. Use `scripts/app-check.sh --dry-run` for full
 validation without posting. It neither reads nor leaves evidence.

@@ -37,7 +37,7 @@ impl App {
         if self.name == "Other" { self.stop() }
         div().child("Open folder").child(kbd("O", &p)).tooltip("Shared")
             .child(Icon::new(Lucide::Plus)).label("Shared").child("Part of a title")
-            .id("open")
+            .id("open").debug_selector(|| format!("open-{}", self.id))
     }
 }
 #[cfg(test)]
@@ -46,7 +46,20 @@ mod tests {
     fn shows() { assert!(text().contains("of a title")); }
 }
 """
-CONFIG = """pub struct Voice { pub pause: u64, pub level: i32, pub speak: bool, pub name: String }
+# Draws text and has no tests. Those that look at it are in `talk`.
+HELP = """pub fn hint(text: &'static str, p: &Palette) -> Div { div().child(text) }
+fn view(p: &Palette) -> Div { row().child("Read the guide").debug_selector(|| "help-row".into()) }
+"""
+TALK = """fn hold(c: &Config) { c.voice.wait() }
+#[cfg(test)]
+pub(crate) mod tests {
+    mod window;
+    #[gpui_kit::test]
+    fn holds() { assert!(label().contains(r#"Say "stop""#)); }
+}
+"""
+CONFIG = """pub struct Config { pub voice: Voice }
+pub struct Voice { pub pause: u64, pub level: i32, pub speak: bool, pub name: String }
 impl Default for Voice {
     fn default() -> Self {
         Self { pause: 1000, level: -45, speak: true, name: "a".into() }
@@ -63,7 +76,7 @@ FILES = {
     "Cargo.toml": "[workspace]\n",
     "crates/agentex-app/Cargo.toml": "[package]\n",
     "crates/agentex-app/src/main.rs":
-        "mod icons;\nmod settings;\nmod sidebar;\nmod talk;\nfn main() { talk::Voice::new(); Event::Voice; }\n",
+        "mod help;\nmod icons;\nmod plain;\nmod settings;\nmod sidebar;\nmod talk;\nfn main() { talk::Voice::new(); Event::Voice; }\n",
     "crates/agentex-app/src/icons.rs":
         "icon_assets!(ExtraIcons, [CirclePlus, Hash]);\nconst STROKE: f32 = 1.5;\n",
     "crates/agentex-app/src/settings.rs":
@@ -71,11 +84,16 @@ FILES = {
     "crates/agentex-app/src/settings/level.rs": "fn shown(db: i32) -> bool { db == -45 }\n",
     "crates/agentex-app/src/settings/tests.rs": "#[test]\nfn saves() {}\n",
     "crates/agentex-app/src/sidebar.rs": SIDEBAR,
-    "crates/agentex-app/src/talk.rs": "fn hold(c: &Config) { c.voice.wait() }\n",
+    "crates/agentex-app/src/help.rs": HELP,
+    "crates/agentex-app/src/plain.rs": "fn view() { row().child(\"Nothing yet\") }\n",
+    "crates/agentex-app/src/talk.rs": TALK,
+    "crates/agentex-app/src/talk/tests/window.rs":
+        "#[gpui_kit::test]\nfn shows() { bounds(\"help-row\") }\n",
     "crates/agentex-app/src/orphan.rs": "fn nobody() {}\n",
-    "crates/agentex-core/src/lib.rs": "pub mod config;\npub mod shell;\n",
+    "crates/agentex-core/src/lib.rs": "pub mod config;\npub mod shell;\npub mod untested;\n",
     "crates/agentex-core/src/config.rs": CONFIG,
-    "crates/agentex-core/src/shell.rs": "pub fn run() {}\n",
+    "crates/agentex-core/src/shell.rs": "pub fn run() {}\n#[cfg(test)]\nmod tests { #[test] fn a() {} }\n",
+    "crates/agentex-core/src/untested.rs": "pub fn run() {}\n",
     "crates/agentex-voice-input/src/lib.rs":
         "mod session;\nmod tests;\n",
     "crates/agentex-voice-input/src/session.rs":
@@ -184,9 +202,8 @@ class Plan(Repo):
         for old, new in [
             ('"Other"', '"Another"'),  # compared
             ('.id("open")', '.id("close")'),  # an identifier, not shown
-            ('.tooltip("Shared")', '.tooltip("New")'),  # also used elsewhere
             ('"Part of a title"', '"A name"'),  # part of it is in a test
-            ('"Open folder"', '"Other"'),  # now equal to a compared one
+            ('"Open folder"', '"Say \\"stop\\""'),  # in a raw string of a test
             ("limit = 3", "limit = 4"),
             ('.child("Open folder")', ""),
         ]:
@@ -220,6 +237,20 @@ class Plan(Repo):
             with self.subTest(body):
                 self.assertEqual(self.sidebar(("    div().px", f"    {body}div().px"))[0], "module")
                 self.reset()
+        for call in (".on_click(quit)", ".child(div().on_click(|_, _, cx| cx.quit()))",
+                     ".when(true, move |row| row)", ".map(|cx| cx)"):
+            with self.subTest(call):
+                self.assertEqual(self.sidebar((".child(keys)", call + ".child(keys)"))[0], "module")
+                self.reset()
+        # Drawn by other modules too, which this PR doesn't touch.
+        self.edit("crates/agentex-app/src/help.rs", ("div().child", "div().px(px(1.)).child"))
+        self.assertEqual(self.plan()[0], "drawing")
+        self.reset()
+        self.edit("crates/agentex-app/src/plain.rs", ("row()", "hint()"))
+        self.base = self.commit()
+        self.edit("crates/agentex-app/src/help.rs", ("div().child", "div().px(px(1.)).child"))
+        self.assertEqual(self.plan()[0], "module")
+        self.reset()
         for params in ("keys: &'static str, cx: &mut App, p", "keys: impl Draw, p"):
             with self.subTest(params):
                 self.assertEqual(self.sidebar(("keys: &'static str, p", params))[0], "module")
@@ -227,7 +258,7 @@ class Plan(Repo):
 
     def test_comments_only(self):
         level, stages = self.sidebar(("// A comment.", "// Another one, \"quoted\"."))
-        self.assertEqual((level, list(stages)), ("text", ["fmt", "build", "app tests"]))
+        self.assertEqual((level, list(stages)), ("comments", ["fmt", "build"]))
         self.reset()
         self.assertEqual(self.sidebar(("/// A shortcut.", "/// A key."))[0], "module")
 
@@ -241,6 +272,34 @@ class Plan(Repo):
         self.assertTrue(stages["core tests"].endswith("--lib --locked -- config::"))
         # `talk` reads the value through `Voice::wait`.
         self.assertTrue(stages["app tests"].endswith("-- icons:: settings:: talk::"))
+
+    def test_default_read_by_the_crate_root(self):
+        self.edit("crates/agentex-app/src/main.rs", ("fn main() {", "fn main() { hush(&config.voice);"))
+        self.base = self.commit()
+        self.edit("crates/agentex-core/src/config.rs", ("-45", "-40"))
+        self.assertEqual(self.plan()[1]["test"], "cargo test -p agentex-app --locked")
+
+    def test_view_tests_in_other_modules(self):
+        self.edit("crates/agentex-app/src/help.rs", ("Read the guide", "See the guide"))
+        level, stages = self.plan()
+        self.assertEqual(level, "text")
+        self.assertTrue(stages["app tests"].endswith("-- icons:: talk::tests::window::"))
+        self.reset()
+        # No test is known to look at this one.
+        self.edit("crates/agentex-app/src/plain.rs", ("Nothing yet", "Nothing"))
+        level, stages = self.plan()
+        self.assertEqual((level, stages["test"]), ("text", "cargo test -p agentex-app --locked"))
+
+    def test_core_module_tests(self):
+        self.edit("crates/agentex-core/src/shell.rs", ("run() {}", "run() { x() }"))
+        self.assertTrue(self.plan()[1]["core tests"].endswith("--lib --locked -- shell::"))
+        self.reset()
+        self.edit("crates/agentex-core/src/untested.rs", ("run() {}", "run() { x() }"))
+        self.assertTrue(self.plan()[1]["core tests"].endswith("--lib --locked"))
+
+    def test_nested_test_modules(self):
+        self.edit("crates/agentex-app/src/talk/tests/window.rs", ("help-row", "help-row-2"))
+        self.assertEqual(self.plan()[0], "tests")
 
     def test_other_config_changes_are_module_changes(self):
         for old, new in [("pause: 7", "pause: 8"), ('"a"', '"b"'), ("level: -45", "level: 45"),
