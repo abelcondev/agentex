@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Build, lint and test agentex-app and the two voice crates (agentex-voice-input
-# and agentex-voice-output) in this worktree, then post the result to the PR head
+# Check agentex-app and the two voice crates (agentex-voice-input and
+# agentex-voice-output) in this worktree, then post the result to the PR head
 # commit as the commit status `app (local)`. Stands in for the macOS CI job on
 # PRs while the hosted runner is a bottleneck (#238).
 #
-# Usage: scripts/app-check.sh [--dry-run]   (--dry-run: run the checks, post nothing)
+# The PR's diff decides what runs (scripts/check-plan.py): everything unless it
+# is recognized as smaller. A check that already passed on the same commit, base
+# and environment is reused (scripts/check-evidence.py). See docs/performance.md.
+#
+# Usage: scripts/app-check.sh [--dry-run]   (--dry-run: run every check, post nothing)
 set -euo pipefail
 
 dry_run=0
@@ -69,31 +73,93 @@ if [ "$dry_run" = 0 ] && command -v python3 >/dev/null; then
     exit 1
   fi
 fi
-echo "app-check: running full macOS validation"
+
+plan_dir=$(mktemp -d)
+trap 'rm -rf "$plan_dir"' EXIT
+plan=$plan_dir/plan
+
+# One tab-separated `stage NAME COMMAND...` line per check.
+full_plan() {
+  local crates=$'-p\tagentex-app\t-p\tagentex-voice-input\t-p\tagentex-voice-output'
+  printf '%s\n' \
+    $'plan\tfull' \
+    $'stage\tfmt\tcargo\tfmt\t--all\t--check' \
+    $'stage\tbuild\tcargo\tbuild\t'"$crates"$'\t--all-targets\t--locked' \
+    $'stage\tclippy\tcargo\tclippy\t'"$crates"$'\t--all-targets\t--locked\t--\t-D\twarnings' \
+    $'stage\ttest\tcargo\ttest\t'"$crates"$'\t--locked' \
+    $'stage\tstress\tscripts/perf.sh\t--smoke'
+}
+
+# A smaller plan needs a live PR comparison and a diff that check-plan.py
+# recognizes in full. Anything else runs everything.
+if [ "$dry_run" = 1 ] || ! command -v python3 >/dev/null ||
+  ! python3 scripts/check-plan.py "$base" "$sha" >"$plan"; then
+  full_plan >"$plan"
+fi
+level=$(sed -n $'s/^plan\t//p' "$plan")
+echo "app-check: plan: $level"
 
 if ! command -v cmake >/dev/null; then
   echo "app-check: cmake is missing (agentex-voice-input builds transcribe.cpp); brew install cmake" >&2
   exit 1
 fi
 
-post pending "Running fmt, build, clippy, test for the macOS crates"
+names=$(awk -F '\t' '$1 == "stage" { printf "%s%s", sep, $2; sep = ", " }' "$plan")
+post pending "$level: running $names"
 
+# The checks are about $sha, so it must still be what is checked out.
+unchanged() {
+  [ "$(git rev-parse HEAD)" = "$sha" ] && [ -z "$(git status --porcelain)" ]
+}
+
+ran=
+reused=
 run() { # name command...
-  local name=$1; shift
+  local name=$1 key= started=$SECONDS status=0; shift
+  # A dry run neither trusts nor leaves evidence.
+  if [ "$dry_run" = 0 ] && command -v python3 >/dev/null; then
+    key=$(python3 scripts/check-evidence.py key "$base" "$sha" "$@") || key=
+  fi
+  if [ -n "$key" ] && python3 scripts/check-evidence.py passed "$key"; then
+    echo "==> $name: reused, it passed on this commit, base and environment: $*"
+    reused="$reused${reused:+, }$name"
+    return
+  fi
   echo "==> $name: $*"
-  if ! "$@"; then
-    post failure "$name failed"
+  case "$name" in
+    # A filter that matches no test would pass without checking anything.
+    *" tests")
+      "$@" </dev/null 2>&1 | tee "$plan_dir/output" || status=$?
+      if [ "$status" = 0 ] && ! grep -Eq '^test result: ok\. [1-9]' "$plan_dir/output"; then
+        echo "app-check: $name ran no tests" >&2
+        status=1
+      fi ;;
+    *) "$@" </dev/null || status=$? ;;
+  esac
+  if [ "$status" != 0 ]; then
+    post failure "$name failed ($level)"
     echo "app-check: $name failed" >&2
     exit 1
   fi
+  if ! unchanged; then
+    post error "The worktree changed while $name ran"
+    echo "app-check: the worktree changed while $name ran; run it again" >&2
+    exit 1
+  fi
+  # Only when nothing it depends on changed meanwhile.
+  if [ -n "$key" ] && [ "$(python3 scripts/check-evidence.py key "$base" "$sha" "$@")" = "$key" ]; then
+    python3 scripts/check-evidence.py record "$key" "$name" || true
+  fi
+  echo "app-check: $name passed in $((SECONDS - started))s"
+  ran="$ran${ran:+, }$name"
 }
 
-run fmt    cargo fmt --all --check
-run build  cargo build -p agentex-app -p agentex-voice-input -p agentex-voice-output --all-targets --locked
-run clippy cargo clippy -p agentex-app -p agentex-voice-input -p agentex-voice-output --all-targets --locked -- -D warnings
-run test   cargo test -p agentex-app -p agentex-voice-input -p agentex-voice-output --locked
+while IFS=$'\t' read -r -u 3 -a step; do
+  if [ "${step[0]}" = stage ]; then
+    run "${step[@]:1}"
+  fi
+done 3<"$plan"
 
-run stress scripts/perf.sh --smoke
-
-post success "fmt, build, clippy -D warnings, test and stress passed for the macOS crates"
-echo "app-check: passed"
+summary="$level: ran ${ran:-nothing}${reused:+; reused $reused}"
+post success "$summary"
+echo "app-check: passed in ${SECONDS}s. $summary"

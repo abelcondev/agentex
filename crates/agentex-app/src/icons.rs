@@ -192,6 +192,41 @@ mod tests {
         }
     }
 
+    /// An icon that isn't bundled compiles and then draws nothing.
+    #[test]
+    fn every_icon_the_app_names_is_bundled() {
+        let plain = |name: &str| name.replace('-', "").to_lowercase();
+        let bundled: std::collections::HashSet<String> = AppAssets
+            .list("icons/")
+            .unwrap()
+            .iter()
+            .filter_map(|path| path.strip_prefix("icons/")?.strip_suffix(".svg").map(plain))
+            .collect();
+        let mut folders = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        let mut named = 0;
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap();
+                for rest in source.split("Lucide::").skip(1) {
+                    let name = rest.split(|c: char| !c.is_alphanumeric()).next().unwrap();
+                    if name.starts_with(char::is_uppercase) {
+                        named += 1;
+                        assert!(bundled.contains(&plain(name)), "{name} in {path:?}");
+                    }
+                }
+            }
+        }
+        assert!(named > 100, "only {named} icons found");
+    }
+
     #[test]
     fn provider_assets_render_as_svg() {
         let renderer = gpui_kit::SvgRenderer::new(std::sync::Arc::new(AppAssets));
