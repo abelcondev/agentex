@@ -151,8 +151,9 @@ pub(crate) fn unfinished(text: &str) -> bool {
         || (last == "este" && (previous.is_empty() || lower.contains(", este") || previous == "que"));
     let connector = matches!(
         last,
-        "que" | "porque" | "pero" | "para" | "con" | "del" | "una" | "un" | "y"
-    ) || matches!(last, "the" | "because" | "and" | "but" | "an" | "if");
+        "que" | "porque" | "pero" | "con" | "del" | "una" | "un" | "y"
+    ) || (last == "para" && !previous.is_empty()) // Standalone “¡Para!” means stop.
+        || matches!(last, "the" | "because" | "and" | "but" | "an" | "if");
     filler
         || connector
         || matches!(
