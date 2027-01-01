@@ -29,7 +29,7 @@ const OVER_PLAYBACK: f32 = 8.0;
 pub enum Mode {
     /// Everything said until [`Session::finish`] is one turn, pauses included.
     Dictation,
-    /// Each silence of [`Options::end_silence`] ends a turn, and listening goes on.
+    /// After [`Options::end_silence`], unfinished turns can wait up to five seconds total.
     Conversation,
 }
 
@@ -194,6 +194,9 @@ impl VoiceInput {
             turns: 0,
             dropped: 0,
             texts: HashMap::new(),
+            pauses: HashMap::new(),
+            extra: 0,
+            held: None,
             partial: None,
             runs: 0,
             took: Duration::ZERO,
@@ -377,6 +380,21 @@ pub(crate) enum Kind {
 /// The session over: `Some` if something went wrong.
 struct Over(Option<Error>);
 
+/// Audio and recognition can reach a boundary in either order. Absence
+/// means the deadline passed or the turn was complete.
+enum Pause {
+    Listening,
+    Resumed,
+    Muted,
+}
+
+struct Transcript {
+    turn: u64,
+    text: String,
+    /// Bytes from earlier segments that already passed the volume check.
+    accepted: usize,
+}
+
 /// The session's own thread: owns the capture and decides, one message at a
 /// time, what each piece of audio and each result means.
 struct Run {
@@ -405,7 +423,13 @@ struct Run {
     /// The last turn dropped by muting: late text of its parts is ignored.
     dropped: u64,
     /// The text of the closed parts of each turn without a final text.
-    texts: HashMap<u64, String>,
+    // Indexed by audio segment. Keep the first segment's ID across a pause.
+    texts: HashMap<u64, Transcript>,
+    pauses: HashMap<u64, Pause>,
+    /// Frames since SpeechEnded, beyond the configured threshold.
+    extra: usize,
+    /// Only the latest pause can still be waiting for speech.
+    held: Option<(u64, String)>,
     /// The partial being worked on: its run, and what tells it is stale.
     partial: Option<(u64, Arc<AtomicBool>)>,
     runs: u64,
@@ -489,7 +513,8 @@ impl Run {
             }
             Msg::Mute(muted) => {
                 if muted && !self.muted && !self.finishing {
-                    self.drop_turn();
+                    self.resolve_pause(Some(Pause::Muted));
+                    self.drop_turn(false);
                 }
                 self.muted = muted;
             }
@@ -511,12 +536,13 @@ impl Run {
             self.finishing = true;
             self.release();
             self.emit(Event::State(State::Finishing));
+            self.resolve_pause(None);
             self.end_turn();
         }
     }
 
     /// Forgets the open turn as if nothing had been said.
-    fn drop_turn(&mut self) {
+    fn drop_turn(&mut self, too_faint: bool) {
         if self.segmenter.reset() {
             self.emit(Event::SpeechEnded);
         }
@@ -525,8 +551,29 @@ impl Run {
         self.drop_partial();
         if let Some(turn) = self.turn.take() {
             self.dropped = turn.id;
-            self.texts.remove(&turn.id);
-            self.emit(Event::NothingSaid { turn: turn.id });
+            // A rejected continuation cannot invalidate earlier speech.
+            // Muting, on the other hand, discards the whole open message.
+            let previous = turn.id - 1;
+            if matches!(self.pauses.get(&previous), Some(Pause::Resumed)) {
+                if too_faint {
+                    self.pauses.remove(&previous);
+                } else {
+                    self.pauses.insert(previous, Pause::Muted);
+                }
+            }
+            let mut id = turn.id;
+            if let Some(mut transcript) = self.texts.remove(&turn.id) {
+                id = transcript.turn;
+                if too_faint && transcript.accepted > 0 {
+                    transcript.text.truncate(transcript.accepted);
+                    self.emit(Event::Final {
+                        turn: id,
+                        text: transcript.text,
+                    });
+                    return;
+                }
+            }
+            self.emit(Event::NothingSaid { turn: id });
         }
     }
 
@@ -581,10 +628,21 @@ impl Run {
 
     fn frame(&mut self, frame: &[f32]) {
         match self.segmenter.frame(frame) {
-            Step::Quiet => return,
+            Step::Quiet => {
+                if self.held.is_some()
+                    || matches!(self.pauses.get(&self.turns), Some(Pause::Listening))
+                {
+                    self.extra += 1;
+                    if !self.segmenter.can_resume(self.extra) {
+                        self.resolve_pause(None);
+                    }
+                }
+                return;
+            }
             Step::Started(audio) => {
                 self.emit(Event::SpeechStarted);
                 if self.turn.is_none() {
+                    self.resolve_pause(Some(Pause::Resumed));
                     self.turns += 1;
                     self.turn = Some(Turn::new(self.turns));
                 }
@@ -602,7 +660,13 @@ impl Run {
                 self.push(frame, 0);
                 self.emit(Event::SpeechEnded);
                 match self.mode {
-                    Mode::Conversation => self.end_turn(),
+                    Mode::Conversation => {
+                        if !self.segmenter.too_faint() && self.segmenter.can_resume(0) {
+                            self.extra = 0;
+                            self.pauses.insert(self.turns, Pause::Listening);
+                        }
+                        self.end_turn();
+                    }
                     Mode::Dictation => {
                         let part = self.turn.as_mut().and_then(|t| Some((t.id, t.paused()?)));
                         if let Some((turn, pcm)) = part {
@@ -630,9 +694,50 @@ impl Run {
         }
     }
 
+    /// None closes the window (timeout or explicit finish).
+    fn resolve_pause(&mut self, action: Option<Pause>) {
+        if let Some((turn, text)) = self.held.take() {
+            if let Some(action) = action {
+                self.continue_turn(self.turns, turn, text, action);
+            } else {
+                self.emit(Event::Final { turn, text });
+            }
+        } else if matches!(self.pauses.get(&self.turns), Some(Pause::Listening)) {
+            // Remember what happened until the recognizer catches up.
+            self.pauses.remove(&self.turns);
+            if let Some(action) = action {
+                self.pauses.insert(self.turns, action);
+            }
+        }
+    }
+
+    fn continue_turn(&mut self, segment: u64, turn: u64, text: String, action: Pause) {
+        match action {
+            Pause::Listening => {
+                self.emit(Event::Partial {
+                    turn,
+                    text: text.clone(),
+                });
+                self.held = Some((turn, text));
+            }
+            Pause::Resumed => {
+                // Recognition results arrive in order, before any of the next segment.
+                self.texts.insert(
+                    segment + 1,
+                    Transcript {
+                        turn,
+                        accepted: text.len(),
+                        text,
+                    },
+                );
+            }
+            Pause::Muted => self.emit(Event::NothingSaid { turn }),
+        }
+    }
+
     fn end_turn(&mut self) {
         if self.segmenter.too_faint() {
-            self.drop_turn();
+            self.drop_turn(true);
             return;
         }
         if let Some(mut turn) = self.turn.take() {
@@ -698,7 +803,11 @@ impl Run {
         if kind == Kind::Part && turn == self.dropped {
             return Ok(());
         }
-        let before = self.texts.get(&turn).map_or("", String::as_str);
+        let segment = turn;
+        let (turn, before, accepted) = self
+            .texts
+            .get(&segment)
+            .map_or((segment, "", 0), |t| (t.turn, t.text.as_str(), t.accepted));
         let text = join(before, &ran.text);
         match kind {
             Kind::Partial => {
@@ -710,15 +819,29 @@ impl Run {
             Kind::Part => {
                 // The words that no partial had time to show. With more speech
                 // under way, the next partial brings them.
-                let quiet = |t: &Turn| t.id == turn && t.is_closed();
+                let quiet = |t: &Turn| t.id == segment && t.is_closed();
                 if !text.is_empty() && self.turn.as_ref().is_some_and(quiet) {
                     let text = text.clone();
                     self.emit(Event::Partial { turn, text });
                 }
-                self.texts.insert(turn, text);
+                self.texts.insert(
+                    segment,
+                    Transcript {
+                        turn,
+                        text,
+                        accepted,
+                    },
+                );
             }
             Kind::Last => {
-                self.texts.remove(&turn);
+                self.texts.remove(&segment);
+                let pause = self.pauses.remove(&segment);
+                if let Some(action) = pause
+                    && crate::turns::unfinished(&text)
+                {
+                    self.continue_turn(segment, turn, text, action);
+                    return Ok(());
+                }
                 self.emit(if text.is_empty() {
                     Event::NothingSaid { turn }
                 } else {

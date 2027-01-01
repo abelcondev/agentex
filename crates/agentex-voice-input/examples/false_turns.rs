@@ -5,8 +5,9 @@
 //! `<folder>` is where the model is kept. Groups: `noise`, `far`, `playback`,
 //! `tail`, `short`, `speech`; all of them by default.
 //!
-//! Runs the real detector, turns and model over synthetic audio, faster than
-//! real time. It opens no microphone, plays nothing and knows no chat: a
+//! The optional `pauses` group replays Spanish and English in real time.
+//! Other groups run faster than real time. All use synthetic voices with the
+//! real detector and model. The bench opens no microphone and knows no chat. A
 //! "message" here is an [`Event::Final`], excluding interjections left as drafts.
 //! Voices come from macOS `say`, written to a temporary folder.
 //!
@@ -138,7 +139,12 @@ impl Bench {
         audio
             .iter_mut()
             .for_each(|s| *s = (*s + noise.next() * room * 1.7).clamp(-1.0, 1.0));
-        for chunk in audio.chunks(320) {
+        let start = std::time::Instant::now();
+        for (i, chunk) in audio.chunks(320).enumerate() {
+            if clip.group == "pauses" {
+                let at = Duration::from_millis(i as u64 * 20);
+                std::thread::sleep(at.saturating_sub(start.elapsed()));
+            }
             sink.push(chunk.to_vec(), SAMPLE_RATE);
         }
         session.finish();
@@ -372,6 +378,32 @@ fn main() {
         audio,
         playback,
     };
+
+    if groups.iter().any(|g| g == "pauses") {
+        for (voice, first, rest) in [
+            ("Mónica", "Quiero que, eh", "revises este cambio."),
+            ("Samantha", "Could you, um", "review this change?"),
+            ("Paulina", "Quiero que", "revises este cambio."),
+            ("Samantha", "Could you", "review this change?"),
+        ] {
+            // Exclude the padding say adds so the gap is measured between words.
+            let spoken = |text| {
+                let audio = at_level(&say(&dir, voice, text), -24.0);
+                let start = audio.iter().position(|s| s.abs() > 0.01).unwrap();
+                let end = audio.iter().rposition(|s| s.abs() > 0.01).unwrap();
+                audio[start..=end].to_vec()
+            };
+            let head = spoken(first);
+            let tail = spoken(rest);
+            for ms in [1500, 4900, 5200] {
+                let mut audio = head.clone();
+                audio.resize(audio.len() + ms * RATE / 1000, 0.);
+                audio.extend_from_slice(&tail);
+                let name = format!("{voice} {first} {ms}ms");
+                bench.hear(&clip("pauses", &name, -24., audio, false), product);
+            }
+        }
+    }
 
     if wanted("noise") {
         bench.hear(

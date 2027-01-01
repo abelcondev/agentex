@@ -42,8 +42,20 @@ earlier discards the last text. Release happens on the session's thread, a few
 milliseconds after the call.
 
 **Modes.** `Options::dictation()` makes one turn of everything until `finish()`,
-pauses included. `Options::conversation()` ends a turn after 0.8 s of silence
-and keeps listening. `end_silence` can be changed in both, and `least_level`:
+pauses included. `Options::conversation()` transcribes after 0.8 s of silence
+(Talk configures 1 s by default). Complete requests go out immediately at
+that point. Local Spanish and English cues such as “eh”, “mmm”, “este”,
+“quiero que”, “um” or “could you” keep the transcript open for up to **5 s
+of total silence**, including the configured wait. Speech that starts within
+the window can finish qualifying in the detector's eight-frame onset window.
+It continues the same message. Recognition time never restarts the clock.
+The cues are heuristic and depend on what Parakeet transcribes.
+
+Run `cargo run -p agentex-voice-input --example false_turns -- <models> pauses`
+on macOS with a local model to replay speech at real time. Expect one message
+at 1500 and 4900 ms and two at 5200 ms for each pair.
+
+`end_silence` can be changed in both, and `least_level`:
 the quietest voice, in dBFS, that starts a turn. Dictation takes any; a
 conversation defaults to -45. In conversation mode the upper median of voiced
 frames must also meet the limit, including the playback adjustment on each

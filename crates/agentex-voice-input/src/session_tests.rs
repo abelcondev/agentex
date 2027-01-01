@@ -73,6 +73,7 @@ struct Engine {
     missing: bool,
     invalid: bool,
     fails: bool,
+    phrases: &'static [&'static str],
     /// Holds each run until the test lets it go.
     gate: Option<Arc<Mutex<()>>>,
     longest: Arc<AtomicUsize>,
@@ -81,6 +82,7 @@ struct Engine {
 
 struct Fake {
     fails: bool,
+    phrases: &'static [&'static str],
     gate: Option<Arc<Mutex<()>>>,
     longest: Arc<AtomicUsize>,
     runs: Arc<AtomicUsize>,
@@ -101,6 +103,7 @@ impl crate::Engine for Engine {
         }
         Ok(Box::new(Fake {
             fails: self.fails,
+            phrases: self.phrases,
             gate: self.gate.clone(),
             longest: self.longest.clone(),
             runs: self.runs.clone(),
@@ -123,6 +126,13 @@ impl Recognizer for Fake {
         heard.dedup();
         // A cough: loud, but no words.
         heard.retain(|v| *v != 9);
+        if !self.phrases.is_empty() {
+            return Ok(heard
+                .iter()
+                .map(|v| self.phrases[*v as usize - 2])
+                .collect::<Vec<_>>()
+                .join(" "));
+        }
         let words: Vec<_> = heard.iter().map(i32::to_string).collect();
         Ok(words.join(" "))
     }
@@ -599,4 +609,186 @@ fn a_pause_allows_the_user_back_but_not_a_faint_second_voice() {
     mic.speak(0.2, 1.);
     session.finish();
     assert_eq!(finals(&all(events)), ["5 4"]);
+}
+
+const SPANISH: &[&str] = &["Quiero que… eh…", "revises este cambio."];
+const ENGLISH: &[&str] = &["Could you, um?", "review this change?"];
+
+fn talk(
+    phrases: &'static [&'static str],
+    ms: u64,
+    gate: Option<Arc<Mutex<()>>>,
+) -> (Arc<Mic>, Session, Events) {
+    let (mic, voice) = voice(
+        Mic::default(),
+        Engine {
+            phrases,
+            gate,
+            ..Engine::default()
+        },
+    );
+    let options = Options {
+        end_silence: Duration::from_millis(ms),
+        ..Options::conversation()
+    };
+    let (session, mut events) = voice.start("talk", options).unwrap();
+    assert_eq!(next(&mut events), LISTENING);
+    (mic, session, events)
+}
+
+#[test]
+fn resumed_speech_joins_even_when_recognition_is_behind() {
+    for phrases in [
+        SPANISH,
+        ENGLISH,
+        &["Este.", "hazlo."],
+        &["Mmm.", "go ahead."],
+        &["Quiero que.", "vengas."],
+        &["Could you?", "help me?"],
+    ] {
+        for gap in [1.5, 4.97, 5.1] {
+            let gate = Arc::new(Mutex::new(()));
+            let locked = gate.lock().unwrap();
+            let (mic, session, mut events) = talk(phrases, 1000, Some(gate.clone()));
+            mic.sink().push(vec![0.2; 32 * FRAME], SAMPLE_RATE);
+            mic.speak(0., gap);
+            mic.speak(0.3, 0.6);
+            mic.speak(0., 1.1);
+            assert!(finals(&through_pause(&session, &mut events)).is_empty());
+            session.finish();
+            drop(locked);
+            let events = all(events);
+            if gap < 5. {
+                assert_eq!(finals(&events), [phrases.join(" ")]);
+            } else {
+                assert_eq!(finals(&events), phrases);
+            }
+        }
+    }
+}
+
+// Pause is a barrier on the audio thread. It doesn't close an open turn.
+fn through_pause(session: &Session, events: &mut Events) -> Vec<Event> {
+    session.pause();
+    let mut seen = Vec::new();
+    while let Some(event) = block_on(events.next()) {
+        if event == Event::State(State::Paused) {
+            return seen;
+        }
+        seen.push(event);
+    }
+    panic!("session ended before pause")
+}
+
+#[test]
+fn complete_turns_finish_at_the_configured_frame_and_hesitations_at_five_seconds() {
+    for phrases in [SPANISH, ENGLISH, &["Necesito esto para.", "¡Para!"]] {
+        for ms in [400, 1000, 2000] {
+            let (mic, session, mut events) = talk(phrases, ms, None);
+            let frames = |value, n| mic.sink().push(vec![value; n * FRAME], SAMPLE_RATE);
+            let baseline = ms as usize / 16;
+            frames(0.3, 32);
+            frames(0., baseline - 1);
+            assert_eq!(through_pause(&session, &mut events), [Event::SpeechStarted]);
+            session.resume();
+            assert_eq!(next(&mut events), LISTENING);
+            // Resume restarts the silence counter.
+            frames(0., baseline);
+            assert_eq!(next(&mut events), Some(Event::SpeechEnded));
+            assert_eq!(
+                next(&mut events),
+                Some(Event::Final {
+                    turn: 1,
+                    text: phrases[1].into()
+                })
+            );
+            frames(0.2, 32);
+            frames(0., baseline);
+            assert_eq!(next(&mut events), Some(Event::SpeechStarted));
+            assert_eq!(next(&mut events), Some(Event::SpeechEnded));
+            assert_eq!(
+                block_on(events.next()),
+                Some(Event::Partial {
+                    turn: 2,
+                    text: phrases[0].into()
+                })
+            );
+            frames(0., 311 - baseline);
+            assert!(through_pause(&session, &mut events).is_empty());
+            session.resume();
+            assert_eq!(next(&mut events), LISTENING);
+            frames(0., 1);
+            assert_eq!(
+                through_pause(&session, &mut events),
+                [Event::Final {
+                    turn: 2,
+                    text: phrases[0].into()
+                }]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_held_transcript_can_resume_finish_or_be_muted() {
+    for action in ["resume", "finish", "mute"] {
+        let (mic, session, mut events) = talk(SPANISH, 1000, None);
+        mic.speak(0.2, 0.5);
+        mic.speak(0., 1.5);
+        assert_eq!(next(&mut events), Some(Event::SpeechStarted));
+        assert_eq!(next(&mut events), Some(Event::SpeechEnded));
+        assert_eq!(
+            block_on(events.next()),
+            Some(Event::Partial {
+                turn: 1,
+                text: SPANISH[0].into()
+            })
+        );
+        match action {
+            "resume" => {
+                mic.speak(0., 3.47);
+                mic.speak(0.3, 0.5);
+                mic.speak(0., 1.1);
+            }
+            "mute" => session.mute(true),
+            _ => {}
+        }
+        session.finish();
+        let events = all(events);
+        match action {
+            "resume" => assert_eq!(finals(&events), [SPANISH.join(" ")]),
+            "mute" => assert!(finals(&events).is_empty()),
+            _ => assert_eq!(finals(&events), [SPANISH[0]]),
+        }
+    }
+}
+
+#[test]
+fn a_faint_continuation_does_not_erase_clear_speech() {
+    let (mic, voice) = voice(
+        Mic::default(),
+        Engine {
+            phrases: &["noise", "Quiero que."],
+            ..Engine::default()
+        },
+    );
+    let options = Options {
+        least_level: -12.,
+        ..Options::conversation()
+    };
+    let (session, mut events) = voice.start("talk", options).unwrap();
+    assert_eq!(next(&mut events), LISTENING);
+    mic.speak(0.3, 0.5);
+    mic.speak(0., 1.);
+    assert_eq!(next(&mut events), Some(Event::SpeechStarted));
+    assert_eq!(next(&mut events), Some(Event::SpeechEnded));
+    assert!(matches!(
+        block_on(events.next()),
+        Some(Event::Partial { .. })
+    ));
+    mic.speak(0.3, 0.1);
+    mic.speak(0.2, 1.);
+    mic.speak(0., 1.);
+    session.finish();
+    assert_eq!(finals(&all(events)), ["Quiero que."]);
 }

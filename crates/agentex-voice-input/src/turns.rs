@@ -131,6 +131,39 @@ fn quietest(audio: &[f32], from: usize) -> usize {
     quietest + window / 2
 }
 
+/// Parakeet often punctuates even "Could you?" and "Quiero que." as
+/// complete sentences. Prefer lexical cues over its final period.
+pub(crate) fn unfinished(text: &str) -> bool {
+    let text = text.trim_end();
+    if text.ends_with(['…', '—']) || text.ends_with("...") {
+        return true;
+    }
+    let lower = text.to_lowercase();
+    let mut words = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .rev()
+        .filter(|s| !s.is_empty());
+    let last = words.next().unwrap_or_default();
+    let previous = words.next().unwrap_or_default();
+    let filler = matches!(last, "eh" | "ehh" | "em" | "emm" | "mm" | "mmm" | "mmmm" | "hmm")
+        || matches!(last, "um" | "umm" | "uh" | "uhh" | "erm")
+        // A demonstrative can finish a request ("revisa este").
+        || (last == "este" && (previous.is_empty() || lower.contains(", este") || previous == "que"));
+    let connector = matches!(
+        last,
+        "que" | "porque" | "pero" | "con" | "del" | "una" | "un" | "y"
+    ) || (last == "para" && !previous.is_empty()) // Standalone “¡Para!” means stop.
+        || matches!(last, "the" | "because" | "and" | "but" | "an" | "if");
+    filler
+        || connector
+        || matches!(
+            (previous, last),
+            ("could" | "would" | "can" | "will", "you")
+                | ("want" | "need" | "like" | "going" | "you", "to")
+                | ("me", "gustaría")
+        )
+}
+
 /// Adds the text of the next part to that of the ones before.
 pub(crate) fn join(before: &str, next: &str) -> String {
     match (before.is_empty(), next.is_empty()) {
