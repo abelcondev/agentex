@@ -213,7 +213,7 @@ last one built for either.
 ## Multi-agent regression checks
 
 Run `scripts/perf.sh --smoke` for the same isolated debug test as
-`app (local)` on PRs and the macOS job on main. Run
+the full `app (local)` gate on PRs and the macOS job on main. Run
 `scripts/perf.sh --soak | tee soak.log` for the release workload.
 Both start with 1,000 saved sessions. Each cycle opens ten distinct sessions,
 leaves nine running in the background and installs the mixed-height 5,000-item
@@ -322,15 +322,79 @@ cargo check --locked -p agentex-core
 cargo test --locked -p agentex-core --lib shell::tests
 cargo test --locked -p agentex-core --test e2e -- worktree
 cargo test --locked -p agentex-app --bin agentex-app -- update::tests
-scripts/test-check-docs.sh
 ```
 
 After pushing the final head run `scripts/app-check.sh`. It posts
-`app (local)`. Only additions and edits to regular, non-executable
-`README.md` at the root or simple Markdown filenames directly under `docs/`
-qualify for documentation validation. The script checks nonempty UTF-8 text,
-NUL bytes and `git diff --check` against the unique merge base with the PR
-base SHA. Mixed changes, missing history and uncertain classifications run
-the full gate. Keep the allowlist out of build inputs. Use
-`scripts/app-check.sh --dry-run` for full validation without posting.
-Hosted CI and the required statuses are unchanged.
+`app (local)`. Hosted CI and the required statuses are unchanged.
+
+### What the local gate runs
+
+`scripts/check-plan.py` compares the PR's head with the unique merge base of
+its base SHA and prints the checks the diff needs. It compares the Rust tokens
+of both versions and follows `mod` declarations. Line counts and filenames
+don't make a change small. Each file adds its own needs, so a PR runs the
+union of the rows below.
+
+| Level | What qualifies | Checks |
+|---|---|---|
+| docs only | Additions and edits to `README.md` at the root or simple Markdown names directly under `docs/`, regular and not executable | Nonempty UTF-8, no NUL, `git diff --check` |
+| `comments` | Plain comments and line breaks. Doc comments don't count, since clippy reads them | fmt, build and clippy, which checks blank lines after doc comments |
+| `text` | In the app, only the text given to `.child`, `.label`, `.tooltip` or `.placeholder`, the icon given to `Icon::new` or `.icon`, or the names in `icon_assets!` | fmt, build of the app, and the tests that look at the view (below). Clippy when blank lines moved |
+| `drawing` | A free function, used only in its file, that returns a `Div` from plain values with element builders and styling methods, and the calls to it. An event handler or a context disqualifies it | The same plus clippy on the app |
+| `default` | Whole numbers and booleans in an `impl Default` of the core `config.rs` | fmt, build of the app, and the tests of the core and app modules that read the value: by name, through a function of `config.rs` or by passing on the struct |
+| `tests` | `#[cfg(test)]` code, and the voice crates' examples | fmt, build, and clippy and tests of that crate. For the core crate, that module's tests |
+| `module` | Any other edit to declared modules of one of the four crates | fmt, build, clippy and every test of that crate and of the app if it links it. For the core crate, that module's tests, and the hosted `core` job runs the rest |
+| `full` | Everything else | fmt, build, clippy and tests of the three macOS crates, and stress |
+
+The tests that look at a view are its own module's, those that name the module,
+those that find an element by a `debug_selector` of the file, and the `icons`
+tests, which also check that every icon the app names is bundled (a missing one
+compiles and draws nothing). When none is found or a selector can't be read, the
+whole app suite runs. So it does for a default that `main.rs` reads.
+
+`module` also runs the stress smoke when the core crate changes or when an app
+module outside `OFF_STRESS` does. Markdown next to code adds no checks.
+
+These always get the full gate: manifests, `Cargo.lock`, scripts, assets,
+fixtures, the CLI and eval crates, undeclared modules, mode changes, production
+code in several crates (apart from defaults), Markdown embedded in the build,
+syntax the tokenizer doesn't know, and missing or ambiguous history. A text that
+a test may look for, whole or in part, is a `module` change.
+To support a new kind of small change, add what proves it is safe and a test
+for what must not pass. Use `scripts/app-check.sh --dry-run` for full
+validation without posting. It neither reads nor leaves evidence.
+
+Checks that already passed are not repeated, for example when a retry follows a
+failed test. `scripts/check-evidence.py` keeps the evidence in the worktree's
+own Git directory (`app-check/`) for 24 hours, so other worktrees never see it.
+It is keyed by head, base, command, every environment variable, tool and SDK
+versions, and Cargo and Git configuration outside the repo. Ignored files other
+than `target/`, hidden index flags, unreadable evidence or any doubt mean
+running the check again. To force that, delete the `app-check/` folder in
+`git rev-parse --absolute-git-dir`.
+
+The log and the status name the level, what ran and what was reused, for example
+`text: ran app tests; reused fmt, build`. Run `scripts/test-app-check.py` and
+`scripts/test-check-docs.sh` after changing any of these scripts.
+
+### Local gate timings (#557)
+
+Measured 2027-01-01 on an Apple M4 with macOS 27.3 and rustc 1.100.1, with a warm
+`target/`, one run each. Another worktree's gate ran at the same time, with load
+averages of 4 to 15, so read these as sizes and not as benchmarks. "Before" is the
+previous script with `--dry-run` on the copy edit. It ran the same checks for
+any code change.
+
+| Edit | Level | First run (s) | Repeated (s) |
+|---|---|---:|---:|
+| Before, any code change | all | 354 | the same checks again |
+| One text in `empty.rs` | `text` | 15 | 2 |
+| One icon in `sidebar.rs` | `text` | 15 | 2 |
+| One default in `config.rs` | `default` | 25 | 3 |
+| #555, icons in a shortcut | `drawing+text` | 29 | 3 |
+| #553, defaults with a settings edit and tests | `default+docs+module+tests` | 319 | 3 |
+
+The app's tests took 327 of the 354 seconds, so a change that needs them all,
+like #553, gains little. Skipping stress saved about 7 seconds there. In a new
+worktree, building took 235 seconds and clippy 104 more on a busier machine, and
+`text` and `default` normally skip clippy.
