@@ -376,3 +376,25 @@ running the check again. To force that, delete the `app-check/` folder in
 The log and the status name the level, what ran and what was reused, for example
 `text: ran app tests; reused fmt, build`. Run `scripts/test-app-check.py` and
 `scripts/test-check-docs.sh` after changing any of these scripts.
+
+### Local gate timings (#557)
+
+Measured 2027-01-01 on an Apple M4 with macOS 27.3 and rustc 1.100.1, with a warm
+`target/`, one run each. Another worktree's gate ran at the same time, with load
+averages of 4 to 15, so read these as sizes and not as benchmarks. "Before" is the
+previous script with `--dry-run` on the copy edit. It ran the same checks for
+any code change.
+
+| Edit | Level | First run (s) | Repeated (s) |
+|---|---|---:|---:|
+| Before, any code change | all | 354 | the same checks again |
+| One text in `empty.rs` | `text` | 15 | 2 |
+| One icon in `sidebar.rs` | `text` | 15 | 2 |
+| One default in `config.rs` | `default` | 25 | 3 |
+| #555, icons in a shortcut | `drawing+text` | 29 | 3 |
+| #553, defaults with a settings edit and tests | `default+docs+module+tests` | 319 | 3 |
+
+The app's tests took 327 of the 354 seconds, so a change that needs them all,
+like #553, gains little. Skipping stress saved about 7 seconds there. In a new
+worktree, building took 235 seconds and clippy 104 more on a busier machine, and
+`text` and `default` skip clippy.
