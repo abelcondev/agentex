@@ -96,8 +96,11 @@ pub(crate) struct Conversation {
     /// Wakes reclamation when a background conversation's tokio-side blocker
     /// (turn teardown, provider save, or background tasks) clears.
     pub(crate) reclaim_watch: Option<Task<()>>,
-    /// Waits for its background work to end, while a continuation waits for
-    /// this chat (see [`crate::continuation`]).
+    /// Whether its turn ended and the session hasn't said yet that none follows
+    /// ([`agentex_core::AgentEvent::Settled`]).
+    pub(crate) settling: bool,
+    /// Waits for its background work to end: the sound of its notice and a
+    /// continuation (see [`crate::continuation`]) wait for that.
     pub(crate) background_watch: Option<Task<()>>,
     /// What the Background tasks card knew of this chat when it was left; the
     /// open chat's is `AgentexApp::activity`.
@@ -164,6 +167,7 @@ impl Conversation {
             idle_seq: None,
             unseen_error: false,
             reclaim_watch: None,
+            settling: false,
             background_watch: None,
             activity: Activity::default(),
         }

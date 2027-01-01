@@ -52,7 +52,7 @@ impl Fixture {
     }
 
     /// Opens task `id` in the background.
-    fn park(&self, id: &str, cx: &mut VisualTestContext) -> u64 {
+    pub(super) fn park(&self, id: &str, cx: &mut VisualTestContext) -> u64 {
         let saved = session::Session::load(id).unwrap();
         self.app.update(cx, |app, cx| app.resume_saved(saved, cx))
     }
@@ -74,7 +74,7 @@ impl Fixture {
         })
     }
 
-    fn events(&self, token: u64, events: Vec<AgentEvent>, cx: &mut VisualTestContext) {
+    pub(super) fn events(&self, token: u64, events: Vec<AgentEvent>, cx: &mut VisualTestContext) {
         self.app
             .update(cx, |app, cx| app.dispatch_batch(token, events, cx));
     }
@@ -149,7 +149,7 @@ impl Fixture {
     }
 
     /// Runs the app until `done`, with the sessions on their own threads.
-    fn until(
+    pub(super) fn until(
         &self,
         what: &str,
         cx: &mut VisualTestContext,
@@ -559,13 +559,13 @@ fn a_hand_off_without_the_users_words_starts_nothing(cx: &mut TestAppContext) {
 
 /// A model that answers each request with the next reply, and keeps what it
 /// was asked. Past the last reply it says "Ok.".
-struct Mock {
+pub(super) struct Mock {
     url: String,
     asked: Arc<Mutex<Vec<String>>>,
 }
 
 impl Mock {
-    fn start(replies: Vec<serde_json::Value>) -> Self {
+    pub(super) fn start(replies: Vec<serde_json::Value>) -> Self {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let seen = asked.clone();
         let mut replies = replies.into_iter();
@@ -578,12 +578,12 @@ impl Mock {
         Self { url, asked }
     }
 
-    fn asked(&self) -> Vec<String> {
+    pub(super) fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
     }
 
     /// Has every chat opened from now on run on it.
-    fn serve(&self, t: &Fixture, cx: &mut VisualTestContext) {
+    pub(super) fn serve(&self, t: &Fixture, cx: &mut VisualTestContext) {
         t.app.update(cx, |app, _| {
             app.config.providers.get_mut("mock").unwrap().base_url = self.url.clone();
         });

@@ -148,7 +148,7 @@ impl AgentexApp {
     /// say again that it settled: a task that ends without a turn (one the
     /// user stopped) says nothing by itself. The answer comes after every
     /// event before it.
-    fn watch_task_background(&mut self, token: u64, cx: &mut Context<Self>) {
+    pub(crate) fn watch_task_background(&mut self, token: u64, cx: &mut Context<Self>) {
         let Some(conv) = self.conversations.get_mut(&token) else {
             return;
         };

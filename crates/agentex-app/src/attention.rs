@@ -639,15 +639,77 @@ impl AgentexApp {
     /// read of a repository's pull requests).
     pub(crate) fn note_status(&mut self, id: &str, open: bool, quiet: bool) {
         let now = self.status(id);
+        let cwd = self.cwd_of(id);
+        let conflict = cwd.is_some_and(|c| self.main_trouble(c).is_some());
+        let pr_waits = cwd
+            .and_then(|c| self.pr_for(c))
+            .is_some_and(|pr| !matches!(pr.state, PrState::Ready | PrState::Failing));
+        self.notifications.branch_changed(id, conflict, pr_waits);
+        let goes_on = self.sound_waits(id, now, conflict);
         self.notifications.note_status(
             id,
             now,
             open,
             self.settings.is_some(),
             quiet,
+            goes_on,
             &self.config.sounds,
             session::now_ms(),
         );
+    }
+
+    /// Whether the sound of task `id` reaching `now` waits for the task to be
+    /// over. A card never waits. Nor does news of its branch (its pull
+    /// request, a conflict with main) between turns: what runs may be a
+    /// server that never ends. The same news after each turn that work
+    /// starts is not news.
+    fn sound_waits(&mut self, id: &str, now: Option<Status>, conflict: bool) -> bool {
+        let (_, card) = self.live(id);
+        if card.is_some() || !self.goes_on(id) {
+            return false;
+        }
+        let in_turn = self
+            .conversation(id)
+            .is_some_and(|c| c.running || c.settling);
+        let of_turn = matches!(
+            self.notifications.turn_end(id),
+            Some(TurnEnd::Failed | TurnEnd::Question)
+        );
+        in_turn || of_turn || !self.notifications.branch_news(id, now, conflict)
+    }
+
+    /// Whether task `id` isn't over though its turn is: its session may have
+    /// another to run, or work in the background may start one.
+    pub(crate) fn goes_on(&self, id: &str) -> bool {
+        self.conversation(id).is_some_and(|c| {
+            c.running || c.settling || c.session.has_running_tasks() || c.session.background_busy()
+        })
+    }
+
+    /// Chat `token` has no turn left to run. Its notice sounds now, unless
+    /// work in the background goes on and nothing is asked: then once that
+    /// ends, with the turn it starts or, without one, when the session says
+    /// again that it settled.
+    pub(crate) fn sound_settled(&mut self, token: u64, cx: &mut Context<Self>) {
+        let Some(conv) = self.conversations.get_mut(&token) else {
+            return;
+        };
+        conv.settling = false;
+        if conv.running {
+            return;
+        }
+        let id = conv.session_id.clone();
+        let goes_on = self.goes_on(&id);
+        if goes_on {
+            self.watch_task_background(token, cx);
+        } else {
+            self.notifications.forget_branch_news(&id);
+        }
+        let status = self.status(&id);
+        if !goes_on || status == Some(Status::Question) {
+            self.notifications
+                .sound_settled(&id, status, &self.config.sounds);
+        }
     }
 
     /// A turn ended or started in conversation `token`.
@@ -715,6 +777,7 @@ impl AgentexApp {
                 .as_ref()
                 .map(|t| (t.repo.as_path(), t.branch.as_str())),
             force,
+            self.goes_on(id),
             &self.config.sounds,
             Instant::now(),
             session::now_ms(),

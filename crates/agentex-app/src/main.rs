@@ -804,6 +804,10 @@ impl AgentexApp {
         let Some(conv) = self.conversations.remove(&token) else {
             return;
         };
+        // Only an idle chat goes: what it had left to say is said now.
+        let status = self.status(&conv.session_id);
+        self.notifications
+            .sound_settled(&conv.session_id, status, &self.config.sounds);
         let draft = draft::Draft::background(conv.restore_input, conv.attachments);
         self.keep_draft(draft::DraftKey::Chat(conv.session_id), draft);
     }
@@ -1627,8 +1631,13 @@ impl AgentexApp {
                 if let Some(conv) = self.conversations.get_mut(&token) {
                     conv.stopping = false;
                 }
+                // A turn stopped as it ended may not say that it settled.
+                self.sound_settled(token, cx);
             }
-            AgentEvent::Settled(outcome) => self.chat_settled(token, outcome, cx),
+            AgentEvent::Settled(outcome) => {
+                self.chat_settled(token, outcome, cx);
+                self.sound_settled(token, cx);
+            }
             AgentEvent::TextDelta(_)
             | AgentEvent::ThinkingDelta(_)
             | AgentEvent::ToolCall { .. }
@@ -1820,6 +1829,9 @@ impl AgentexApp {
                 }
             }
             AgentEvent::TurnEnded => {
+                if let Some(conv) = self.conversations.get_mut(&token) {
+                    conv.settling = true;
+                }
                 self.note_turn(token, false);
                 if let Some(provider) = self.conversations.get(&token).map(|c| c.provider.clone()) {
                     self.usage_after_turn(&provider, cx);
@@ -1858,9 +1870,9 @@ impl AgentexApp {
         restate || self.runs.changed
     }
 
-    /// A turn ended: if the user didn't see it, it goes in the inbox and
-    /// sounds, as finished unless it now needs the user (then
-    /// [`Self::note_status`] told them).
+    /// A turn ended: if the user didn't see it, it goes in the inbox as
+    /// finished, unless it now needs the user (then [`Self::note_status`]
+    /// told them). It sounds once the task is over ([`Self::sound_settled`]).
     fn turn_ended_unseen(&mut self, token: u64, cx: &mut Context<Self>) {
         let open = self.is_active(token);
         let Some((id, cwd)) = self
@@ -1872,6 +1884,7 @@ impl AgentexApp {
         };
         let status = self.status(&id);
         let branch = self.task_branch(&cwd);
+        let goes_on = self.goes_on(&id);
         let outcome = self.notifications.notify_turn_finished(
             &id,
             status,
@@ -1880,6 +1893,7 @@ impl AgentexApp {
             branch
                 .as_ref()
                 .map(|t| (t.repo.as_path(), t.branch.as_str())),
+            goes_on,
             &self.config.sounds,
             std::time::Instant::now(),
             session::now_ms(),
