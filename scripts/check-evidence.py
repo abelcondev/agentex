@@ -36,7 +36,8 @@ def clean_at(head):
     if output(*git, "rev-parse", "HEAD").decode().strip() != head:
         return False
     status = output(*git, "status", "--porcelain", "-z", "--ignored", "--untracked-files=all")
-    if set(status.split(b"\0")) - {b"", b"!! target/"}:
+    # Git lists an ignored folder's files one by one here.
+    if any(entry and not entry.startswith(b"!! target/") for entry in status.split(b"\0")):
         return False
     # Files marked assume-unchanged or skip-worktree hide their edits.
     return all(line.startswith(b"H ") for line in output(*git, "ls-files", "-v").splitlines())

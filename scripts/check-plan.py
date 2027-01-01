@@ -507,11 +507,10 @@ def plan(base, head):
             if old == new and not test_only:
                 # Comments or layout only: it still has to build.
                 kinds.add("text")
-                if crate != APP:
-                    lint.add(crate)
-                    whole.add(crate)
+                if crate in (APP, CORE):
+                    filters.setdefault(crate, set()).add(module[0] if module else None)
                 else:
-                    filters.setdefault(APP, set()).add(module[0] if module else None)
+                    whole.add(crate)
                 continue
             if crate == APP and not test_only:
                 shown = presentation(old, new)

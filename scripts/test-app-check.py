@@ -57,6 +57,7 @@ impl Voice { pub fn wait(&self) -> u64 { let x = Y { pause: 7 }; self.pause } }
 mod tests { #[test] fn pause() { assert_eq!(Voice::default().pause, 1000); } }
 """
 FILES = {
+    ".gitignore": "/target\n",
     "README.md": "app\n",
     "docs/guide.md": "guide\n",
     "Cargo.toml": "[workspace]\n",
@@ -89,6 +90,7 @@ FILES = {
 CARGO = """#!/bin/sh
 case "$*" in -vV|*--version) echo "cargo ${FAKE_VERSION:-1}"; exit ;; esac
 echo "$*" >> "$LOG"
+mkdir -p target/debug && echo "$*" > "target/debug/$1"
 case "$*" in "${FAIL:-none}"*) exit 1 ;; esac
 [ -z "$TOUCH" ] || echo changed >> README.md
 case "$1" in test) echo "test result: ok. ${PASSED:-3} passed" ;; esac
