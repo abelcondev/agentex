@@ -403,7 +403,7 @@ impl AgentexApp {
 
     /// Starts a conversation with the open chat, or ends it.
     pub(crate) fn toggle_talk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings.is_some() {
+        if self.settings.is_some() || self.no_project() {
             return;
         }
         self.voice.note = None;
@@ -977,7 +977,11 @@ impl AgentexApp {
     // Dictation.
 
     pub(crate) fn start_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.voice.dictation.is_some() || self.settings.is_some() || self.read_only() {
+        if self.voice.dictation.is_some()
+            || self.settings.is_some()
+            || self.no_project()
+            || self.read_only()
+        {
             return;
         }
         self.voice.note = None;

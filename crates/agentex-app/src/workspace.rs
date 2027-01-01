@@ -301,7 +301,8 @@ impl Workspace {
         }
     }
 
-    /// The next visible project to focus after hiding `excluding_key`.
+    /// The next visible project, still on disk, to focus after hiding
+    /// `excluding_key`.
     pub(crate) fn next_visible_project(
         &self,
         current_cwd: &Path,
@@ -310,7 +311,7 @@ impl Workspace {
         self.sections(current_cwd, "", false, None)
             .projects
             .into_iter()
-            .find(|p| p.key != excluding_key)
+            .find(|p| p.key != excluding_key && p.cwd.is_dir())
             .map(|p| p.cwd)
     }
 
@@ -363,6 +364,10 @@ impl Workspace {
     }
 
     pub(crate) fn set_hidden_folders(&mut self, hidden_folders: Vec<PathBuf>) {
+        self.project_hidden = hidden_folders
+            .iter()
+            .map(|d| worktree::path_key(d))
+            .collect();
         self.hidden_folders = hidden_folders;
     }
 
@@ -487,20 +492,27 @@ mod tests {
 
     #[test]
     fn hiding_and_unhiding_projects_picks_next_visible_project() {
-        let mut ws = workspace_with(
-            vec![meta("a1", "/proj/a", 10), meta("b1", "/proj/b", 20)],
-            &["/proj/a", "/proj/b"],
-        );
-        let cwd_a = PathBuf::from("/proj/a");
-        let cwd_b = PathBuf::from("/proj/b");
+        let root = std::env::temp_dir().join(format!(
+            "agentex-next-project-{}",
+            agentex_core::session::new_id()
+        ));
+        let (cwd_a, cwd_b) = (root.join("a"), root.join("b"));
+        std::fs::create_dir_all(&cwd_a).unwrap();
+        std::fs::create_dir_all(&cwd_b).unwrap();
+        let (a, b) = (cwd_a.to_str().unwrap(), cwd_b.to_str().unwrap());
+        let mut ws = workspace_with(vec![meta("a1", a, 10), meta("b1", b, 20)], &[a, b]);
 
         assert!(ws.needs_hide(&cwd_a));
         ws.record_hidden(vec![cwd_a.clone()], &cwd_a);
         assert!(!ws.needs_hide(&cwd_a));
 
         let key_a = ws.project_key(&cwd_a);
-        assert_eq!(ws.next_visible_project(&cwd_a, &key_a), Some(cwd_b));
+        assert_eq!(ws.next_visible_project(&cwd_a, &key_a), Some(cwd_b.clone()));
         assert_eq!(ws.unhide_targets(&cwd_a), vec![cwd_a.clone()]);
+        // Gone from disk, it is not one to go to.
+        std::fs::remove_dir(&cwd_b).unwrap();
+        assert_eq!(ws.next_visible_project(&cwd_a, &key_a), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

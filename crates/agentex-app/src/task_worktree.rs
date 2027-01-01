@@ -99,6 +99,9 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if project.is_none() && self.no_project() {
+            return;
+        }
         let project = self.task_project(project);
         // Already making one here: keep at it.
         if !(self.creating_worktree() && self.conv().cwd == project) {

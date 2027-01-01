@@ -105,6 +105,11 @@ pub(crate) struct Conversation {
 }
 
 impl Conversation {
+    /// Stands in while no project is open: nothing is sent to it.
+    pub(crate) fn is_placeholder(&self) -> bool {
+        self.cwd == crate::launch::no_project_dir()
+    }
+
     /// Its agent goes unheard: a test plays its part.
     #[cfg(test)]
     pub(crate) fn unplug(&mut self) {

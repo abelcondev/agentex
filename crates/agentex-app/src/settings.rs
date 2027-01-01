@@ -495,6 +495,11 @@ impl SettingsView {
         .detach();
     }
 
+    /// Whether a project is open: without one, nothing of a project's shows.
+    fn has_project(&self) -> bool {
+        self.cwd != crate::launch::no_project_dir()
+    }
+
     /// The config file a scope's settings live in.
     fn scope_path(&self, scope: Scope) -> PathBuf {
         match scope {
@@ -873,8 +878,14 @@ impl SettingsView {
 
         v_flex()
             .gap_6()
-            .child(self.render_local_edits(p, cx))
-            .child(self.render_scope_selector(p, cx))
+            .children(
+                self.has_project()
+                    .then(|| self.render_local_edits(p, cx).into_any_element()),
+            )
+            .children(
+                self.has_project()
+                    .then(|| self.render_scope_selector(p, cx)),
+            )
             .child(
                 v_flex()
                     .gap_2()
@@ -899,7 +910,7 @@ impl SettingsView {
                         p,
                     ))
                     .child(body)
-                    .child(scope_note),
+                    .children(self.has_project().then_some(scope_note)),
             )
             .into_any_element()
     }
@@ -1431,7 +1442,7 @@ impl SettingsView {
                         ),
                 ),
             )
-            .child(
+            .children(self.has_project().then(|| {
                 v_flex()
                     .gap_2()
                     .child(
@@ -1460,8 +1471,8 @@ impl SettingsView {
                             ),
                     )
                     .child(mono_line(home_relative(&root), p, &self.mono))
-                    .child(files),
-            )
+                    .child(files)
+            }))
             .into_any_element()
     }
 
@@ -2175,7 +2186,10 @@ impl Render for SettingsView {
         let scope = section.scope_in_header().then(|| {
             div()
                 .pt_2()
-                .child(self.render_scope_selector(&p, cx))
+                .children(
+                    self.has_project()
+                        .then(|| self.render_scope_selector(&p, cx)),
+                )
                 .into_any_element()
         });
         h_flex().size_full().child(self.render_nav(&p, cx)).child(

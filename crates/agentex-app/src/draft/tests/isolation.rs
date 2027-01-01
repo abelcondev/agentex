@@ -648,6 +648,7 @@ fn legacy_config_default_mode_and_removed_mode_command_surface_notices(cx: &mut 
         crate::AgentexApp::with_config(
             rt.handle().clone(),
             legacy_config,
+            crate::launch::Folders::new(crate::app_state_dir()),
             fresh_dir,
             None,
             window,

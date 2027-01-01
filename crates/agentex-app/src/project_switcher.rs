@@ -246,6 +246,9 @@ impl AgentexApp {
     /// Records the currently open project in MRU order and remembers its active
     /// chat (skipping read-only History chats so a live destination is kept).
     pub(crate) fn record_active_project(&mut self) {
+        if self.no_project() {
+            return;
+        }
         let project_key = self.workspace.project_key(&self.conv().cwd);
         let project_cwd = self.workspace.project_cwd(&self.conv().cwd);
         self.project_switcher.touch_project(project_key.clone());
@@ -376,6 +379,7 @@ impl AgentexApp {
             let mut raw: Vec<(PathBuf, PathBuf)> = all
                 .projects
                 .iter()
+                .filter(|row| !self.workspace.project_hidden().contains(&row.key))
                 .map(|row| (row.key.clone(), row.cwd.clone()))
                 .collect();
             // Keep unsaved MRU projects reachable when they still hold a stashed
@@ -448,7 +452,8 @@ impl AgentexApp {
         if items.is_empty() {
             return;
         }
-        let selected = if items.len() == 1 {
+        // Without an open project the first is already another one.
+        let selected = if items.len() == 1 || (self.no_project() && !reverse) {
             0
         } else if reverse {
             items.len() - 1
@@ -504,16 +509,27 @@ impl AgentexApp {
             cx.notify();
             return;
         }
-        launch::remember_folder(&item.project_cwd);
-        self.unhide_project(&item.project_cwd, cx);
+        self.return_to_project(item.project_key, item.project_cwd, window, cx);
+    }
+
+    /// Opens a project on the chat it was left on, with its own draft.
+    pub(crate) fn return_to_project(
+        &mut self,
+        project_key: PathBuf,
+        project_cwd: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.folders.remember(&project_cwd);
+        self.unhide_project(&project_cwd, cx);
         // Update MRU immediately so rapid consecutive Ctrl+Tabs toggle cleanly
         // even while an async session load is in flight.
-        self.project_switcher
-            .touch_project(item.project_key.clone());
+        self.project_switcher.touch_project(project_key.clone());
 
-        // Re-resolve against current state in case something changed while previewing.
+        // Resolved against current state: something may have changed since it
+        // was left, or while previewing.
         let destination = self.with_all_sections(false, |all| {
-            self.resolve_project_destination(all, &item.project_key)
+            self.resolve_project_destination(all, &project_key)
         });
         match destination {
             ResolvedDestination::Session { id, .. } => {
@@ -523,12 +539,12 @@ impl AgentexApp {
             ResolvedDestination::NewWorktree => {
                 // Always stashes the outgoing project's draft under its own key
                 // and restores the target project's NewWorktree draft.
-                self.new_worktree_task(Some(item.project_cwd), window, cx);
+                self.new_worktree_task(Some(project_cwd), window, cx);
             }
             ResolvedDestination::ProjectChat => {
                 // Unlike `pick_project`, `open_project` never carries an empty
                 // NewWorktree draft over to the destination project.
-                self.open_project(item.project_cwd, window, cx);
+                self.open_project(project_cwd, window, cx);
                 self.focus_home(window, cx);
             }
         }

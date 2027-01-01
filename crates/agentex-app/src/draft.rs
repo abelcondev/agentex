@@ -142,6 +142,7 @@ impl AgentexApp {
 pub(crate) mod tests {
     mod activity;
     mod continuation;
+    mod empty;
     mod follow_up;
     mod isolation;
     mod local_checkout;

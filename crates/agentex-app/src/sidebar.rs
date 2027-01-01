@@ -700,6 +700,9 @@ impl AgentexApp {
     /// The open conversation's project's local chat (⌘N, the header's back
     /// link from a worktree).
     pub(crate) fn open_local_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.no_project() {
+            return;
+        }
         let project = self.workspace.project_cwd(&self.conv().cwd);
         self.open_project(project, window, cx);
     }
@@ -764,7 +767,7 @@ impl AgentexApp {
         let cur = self.conv().session_id.clone();
         self.workspace.record_new_task_visit(&cur);
         if let Some(cwd) = &cwd {
-            launch::remember_folder(cwd);
+            self.folders.remember(cwd);
         }
         self.reset(cwd, cx);
     }
@@ -937,24 +940,6 @@ impl AgentexApp {
         cx.notify();
     }
 
-    /// Takes a folder out of the task list: its tasks and files stay, and it
-    /// comes back when it is opened or a task is made in it.
-    /// The open project, taken out, gives the sidebar to the next one listed.
-    pub(crate) fn hide_project(&mut self, cwd: &Path, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.needs_hide(cwd) {
-            let hidden = launch::hide_folder(cwd);
-            self.workspace.record_hidden(hidden, cwd);
-        }
-        self.refresh_sessions(cx);
-        let key = self.project_key(cwd);
-        if key == self.project_key(&self.conv().cwd)
-            && let Some(next) = self.workspace.next_visible_project(&self.conv().cwd, &key)
-        {
-            self.pick_project(next, window, cx);
-        }
-        cx.notify();
-    }
-
     /// Puts a folder back in the task list, if it was taken out.
     pub(crate) fn unhide_project(&mut self, cwd: &Path, cx: &mut Context<Self>) {
         let targets = self.workspace.unhide_targets(cwd);
@@ -962,7 +947,7 @@ impl AgentexApp {
             return;
         }
         for hidden in targets {
-            let updated = launch::unhide_folder(&hidden);
+            let updated = self.folders.unhide(&hidden);
             self.workspace.set_hidden_folders(updated);
         }
         self.refresh_sessions(cx);
@@ -1259,6 +1244,8 @@ impl AgentexApp {
             cx,
         );
         let searching = !filter.trim().is_empty();
+        // Without a project there is nothing to list or start.
+        let empty = self.no_project();
         let history_open = self.history_open || (searching && !sections.history.is_empty());
         let sidebar = v_flex()
             .relative()
@@ -1283,7 +1270,7 @@ impl AgentexApp {
                     ),
             )
             .child(div().px_2().pb(px(6.)).child(switcher))
-            .child(
+            .children((!empty).then(|| {
                 v_flex().px_2().pb_1().gap_px().child(
                     nav_row(
                         "new-worktree-task",
@@ -1295,9 +1282,9 @@ impl AgentexApp {
                     .on_click(
                         cx.listener(|this, _, window, cx| this.new_worktree_task(None, window, cx)),
                     ),
-                ),
-            )
-            .child(
+                )
+            }))
+            .children((!empty).then(|| {
                 div()
                     .id("task-list")
                     .flex_1()
@@ -1362,8 +1349,10 @@ impl AgentexApp {
                                 .iter()
                                 .map(|meta| self.render_history_row(meta, &p, cx)),
                         )
-                    }),
-            )
+                    })
+            }))
+            // Settings stays at the foot without the list.
+            .when(empty, |d| d.child(div().flex_1()))
             .child(
                 v_flex()
                     .mx_2()
@@ -1430,7 +1419,12 @@ impl AgentexApp {
             .find(|row| row.key == active)
             .map(|row| row.cwd.clone())
             .unwrap_or_else(|| self.workspace.project_cwd(&self.conv().cwd));
-        let name = folder_name(&project_cwd);
+        let empty = self.no_project();
+        let name = if empty {
+            "No project".to_string()
+        } else {
+            folder_name(&project_cwd)
+        };
         let branch = self
             .workspace
             .worktrees()
@@ -1470,7 +1464,15 @@ impl AgentexApp {
         let key = h_flex()
             .w_full()
             .gap(px(10.))
-            .child(monogram(&name, px(24.), p))
+            .child(if empty {
+                h_flex()
+                    .size(px(24.))
+                    .flex_none()
+                    .justify_center()
+                    .child(Icon::new(IconName::Folder).medium().text_color(p.faint))
+            } else {
+                monogram(&name, px(24.), p)
+            })
             .child(
                 v_flex()
                     .flex_1()
@@ -1482,7 +1484,7 @@ impl AgentexApp {
                             .truncate()
                             .type_style(style::UI)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.ink)
+                            .text_color(if empty { p.muted } else { p.ink })
                             .text_left()
                             .child(name.clone()),
                     )
@@ -1517,7 +1519,11 @@ impl AgentexApp {
                     .px(px(8.))
                     .rounded(style::RADIUS_LG)
                     .child(key)
-                    .tooltip(project_cwd.display().to_string())
+                    .tooltip(if empty {
+                        "Open a project".to_string()
+                    } else {
+                        project_cwd.display().to_string()
+                    })
                     .dropdown_menu(move |menu, _, cx| {
                         let p = style::palette(cx);
                         let mut menu = menu.check_side(Side::Right).min_w(px(248.));
@@ -1544,25 +1550,31 @@ impl AgentexApp {
                             );
                         }
                         let this = this.clone();
-                        menu.separator().item(
-                            PopupMenuItem::element(move |_, _| {
-                                h_flex()
-                                    .w_full()
-                                    .gap(px(10.))
-                                    .child(
-                                        h_flex().size(px(20.)).flex_none().justify_center().child(
-                                            Icon::new(IconName::FolderOpen)
-                                                .medium()
-                                                .text_color(p.muted),
-                                        ),
-                                    )
-                                    .child(div().flex_1().child("Open folder"))
-                                    .child(kbd("⌘O", &p))
-                            })
-                            .on_click(move |_, window, cx| {
-                                let _ = this.update(cx, |this, cx| this.open_folder(window, cx));
-                            }),
-                        )
+                        menu.when(!projects.is_empty(), |menu| menu.separator())
+                            .item(
+                                PopupMenuItem::element(move |_, _| {
+                                    h_flex()
+                                        .w_full()
+                                        .gap(px(10.))
+                                        .child(
+                                            h_flex()
+                                                .size(px(20.))
+                                                .flex_none()
+                                                .justify_center()
+                                                .child(
+                                                    Icon::new(IconName::FolderOpen)
+                                                        .medium()
+                                                        .text_color(p.muted),
+                                                ),
+                                        )
+                                        .child(div().flex_1().child("Open folder"))
+                                        .child(kbd("⌘O", &p))
+                                })
+                                .on_click(move |_, window, cx| {
+                                    let _ =
+                                        this.update(cx, |this, cx| this.open_folder(window, cx));
+                                }),
+                            )
                     }),
             )
             .into_any_element()
@@ -1578,7 +1590,7 @@ impl AgentexApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        launch::remember_folder(&cwd);
+        self.folders.remember(&cwd);
         self.unhide_project(&cwd, cx);
         if self.is_empty_new_task() && self.worktree_draft().is_some() && !self.creating_worktree()
         {
@@ -1779,7 +1791,7 @@ impl AgentexApp {
                 .is_some_and(|f| f.project_key == project.key)
         });
         let menu: RowMenu = Rc::new(move |menu, _, _| {
-            let (hide, delete, task) = (this.clone(), this.clone(), this.clone());
+            let (remove, delete, task) = (this.clone(), this.clone(), this.clone());
             let (a, b, c) = (menu_cwd.clone(), menu_cwd.clone(), menu_cwd.clone());
             menu.item(
                 PopupMenuItem::new("New task in worktree")
@@ -1791,10 +1803,10 @@ impl AgentexApp {
                     }),
             )
             .item(
-                PopupMenuItem::new("Remove from list")
-                    .icon(Icon::new(Lucide::EyeOff).medium())
+                PopupMenuItem::new("Remove from Agentex")
+                    .icon(Icon::new(Lucide::FolderMinus).medium())
                     .on_click(move |_, window, cx| {
-                        let _ = hide.update(cx, |this, cx| this.hide_project(&a, window, cx));
+                        let _ = remove.update(cx, |this, cx| this.remove_project(&a, window, cx));
                     }),
             )
             .separator()

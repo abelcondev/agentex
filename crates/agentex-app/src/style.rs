@@ -460,6 +460,8 @@ pub fn apply_component_theme(cx: &mut App) {
         t.mono_font_size = CODE.size;
         t.radius = RADIUS_MD;
         t.radius_lg = RADIUS_LG;
+        // Toasts stay clear of the rail.
+        t.notification.margins.right = RAIL_WIDTH + px(12.);
         if let Some(h) = highlight_theme(&p) {
             t.highlight_theme = h;
         }
