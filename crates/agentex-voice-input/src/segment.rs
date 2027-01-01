@@ -147,6 +147,18 @@ impl Segmenter {
         Step::Started(self.before.drain(..).collect())
     }
 
+    /// Count the configured silence too. At the deadline, allow only
+    /// onset candidates already in the eight-frame window to qualify.
+    pub(crate) fn can_resume(&self, extra: usize) -> bool {
+        let limit = 5 * SAMPLE_RATE as usize / FRAME;
+        let elapsed = self.end + extra;
+        if elapsed < limit {
+            return true;
+        }
+        let late = elapsed - limit;
+        self.end < limit && late < 8 && self.recent >> late != 0
+    }
+
     pub(crate) fn too_faint(&self) -> bool {
         self.conversation && self.balance < 0
     }
